@@ -385,7 +385,8 @@ fn serve_pip_fixtures(world: &mut E2eWorld) {
 
 /// Points the next CLI call at the running pip fixtures. The scenario's
 /// environment is handed to one call and then dropped
-/// (`run_rocm_with_scenario_env`), so a scenario that runs the CLI twice has to
+/// (`scenario_command` in `tests/e2e.rs`, which `run_rocm_with_scenario_env_off_executor`
+/// calls), so a scenario that runs the CLI twice has to
 /// arm it again before the second; otherwise that call reads the live index.
 fn arm_pip_fixture_env(world: &mut E2eWorld) {
     allow_base_overrides(world);
@@ -598,7 +599,7 @@ fn plant_older_wheel_runtime(world: &mut E2eWorld, family: &str) {
 
 #[when("the user checks for updates against the pip index")]
 async fn check_updates_against_pip_index(world: &mut E2eWorld) {
-    preview_ok(world, &["update"]);
+    preview_ok(world, &["update"]).await;
 }
 
 #[when("the user previews applying the update to that wheel runtime")]
@@ -612,7 +613,8 @@ async fn preview_apply_update_to_older_wheel_runtime(world: &mut E2eWorld) {
             "--runtime",
             OLDER_WHEEL_RUNTIME_KEY,
         ],
-    );
+    )
+    .await;
 }
 
 /// The report reached a verdict (the runtime is behind the index) and says what
@@ -689,7 +691,8 @@ async fn install_pinned_wheel_without_confirming(world: &mut E2eWorld) {
             "--version",
             NEXT_ROCM_VERSION,
         ],
-    );
+    )
+    .await;
 }
 
 #[then("the install is refused without replacing the active default runtime")]
@@ -751,7 +754,8 @@ async fn preview_apply_pending_update(world: &mut E2eWorld) {
             "--runtime",
             NEXT_GROUPED_FAMILY_RUNTIME_KEY,
         ],
-    );
+    )
+    .await;
 }
 
 #[given("an untrusted ROCm 10 pip base override")]
@@ -1030,16 +1034,16 @@ async fn assert_spinner_lines_cleared(world: &mut E2eWorld) {
     );
 }
 
-fn preview(world: &mut E2eWorld, args: &[&str]) -> i32 {
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, args);
+async fn preview(world: &mut E2eWorld, args: &[&str]) -> i32 {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, args).await;
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
     rc
 }
 
-fn preview_ok(world: &mut E2eWorld, args: &[&str]) {
-    let rc = preview(world, args);
+async fn preview_ok(world: &mut E2eWorld, args: &[&str]) {
+    let rc = preview(world, args).await;
     assert!(
         rc == 0,
         "{}",
@@ -1058,8 +1062,8 @@ fn preview_ok(world: &mut E2eWorld, args: &[&str]) {
 /// makes (scenario runtime-34 asserts that on its own). The scenarios that use
 /// this helper are about what the plan resolved, so that refusal is the only
 /// failure they let through; any other failure still fails them.
-fn preview_plan(world: &mut E2eWorld, args: &[&str]) {
-    let rc = preview(world, args);
+async fn preview_plan(world: &mut E2eWorld, args: &[&str]) {
+    let rc = preview(world, args).await;
     assert!(
         rc == 0 || stdout(world).contains("\n  dry_run_refusal:"),
         "{}",
@@ -1087,7 +1091,8 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
             RAW_ARCH,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// A release pin below ROCm 10 is the one request that still reads the earlier
@@ -1113,7 +1118,8 @@ async fn preview_earlier_release_wheel_install(world: &mut E2eWorld) {
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// A `uv` the preview can use without fetching one. The resolution these
@@ -1121,10 +1127,17 @@ async fn preview_earlier_release_wheel_install(world: &mut E2eWorld) {
 /// so the stand-in `uv` of runtime-27 would not do; this installs the managed one
 /// the way a real install would have (from the network, into the scenario's own
 /// data folder, or, when `ROCM_CLI_UV_BINARY` names one, that one).
+///
+/// The download runs on a blocking thread: the suite is polled from one thread
+/// (see `run_rocm_with_scenario_env_off_executor` in `tests/e2e.rs`), so a
+/// synchronous download here stops every dashboard scenario's quit loop from
+/// being polled for as long as it takes (#1312).
 #[given("a uv is already installed")]
 async fn a_uv_is_already_installed(world: &mut E2eWorld) {
     let paths = world.app_paths();
-    rocm_core::ensure_uv_binary(&paths)
+    tokio::task::spawn_blocking(move || rocm_core::ensure_uv_binary(&paths))
+        .await
+        .unwrap_or_else(|error| panic!("the thread installing uv failed: {error}"))
         .unwrap_or_else(|error| panic!("failed to install uv for the scenario: {error:#}"));
 }
 
@@ -1145,7 +1158,8 @@ async fn preview_pinned_wheel_install(world: &mut E2eWorld) {
             NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when(
@@ -1169,7 +1183,8 @@ async fn preview_pinned_wheel_install_on_python_312(world: &mut E2eWorld) {
             "3.12",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when(
@@ -1193,7 +1208,8 @@ async fn try_preview_earlier_release_wheel_install_on_python_313(world: &mut E2e
             "3.13",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// The plan names the requested interpreter and its tag. The default's tag is
@@ -1246,7 +1262,8 @@ async fn preview_pinned_wheel_install_with_devel(world: &mut E2eWorld) {
             "--devel",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then("the preview requests the gfx1200 device extras with the toolchain")]
@@ -1290,7 +1307,8 @@ async fn preview_pinned_wheel_install_latest_next_version(world: &mut E2eWorld) 
             &version,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user tries to preview a wheel SDK install for family gfx120X-all with no version pin")]
@@ -1308,7 +1326,8 @@ async fn try_preview_unpinned_wheel_install_with_group_family(world: &mut E2eWor
             GROUP_FAMILY,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// The refusal for a group family names pinning an earlier release as the way
@@ -1334,7 +1353,8 @@ async fn preview_earlier_release_wheel_install_with_group_family(world: &mut E2e
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when(
@@ -1357,7 +1377,8 @@ async fn try_preview_earlier_release_wheel_install_with_group_family(world: &mut
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then(
@@ -1402,7 +1423,8 @@ async fn preview_pinned_wheel_install_with_group_family(world: &mut E2eWorld) {
             NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.1.0")]
@@ -1422,7 +1444,8 @@ async fn preview_newer_pinned_wheel_install(world: &mut E2eWorld) {
             NEWER_NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0")]
@@ -1442,7 +1465,8 @@ async fn try_preview_pinned_wheel_install(world: &mut E2eWorld) {
             NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user previews a tarball SDK install for arch gfx1200 with no version pin")]
@@ -1460,7 +1484,8 @@ async fn preview_unpinned_tarball_install_for_arch(world: &mut E2eWorld) {
             RAW_ARCH,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// A tarball catalog resolves a pin only in the newest layout, so a pin into the
@@ -1485,7 +1510,8 @@ async fn try_preview_earlier_release_tarball_install(world: &mut E2eWorld) {
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then("the failure points to a wheel install for that earlier release")]
@@ -1517,7 +1543,8 @@ async fn failure_points_to_a_wheel_install(world: &mut E2eWorld) {
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
     assert_contains(
         world,
         &format!("selected_rocm_version: {CURRENT_ROCM_VERSION}"),
@@ -1542,7 +1569,8 @@ async fn preview_pinned_tarball_install(world: &mut E2eWorld) {
             NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user previews a tarball SDK install for family gfx120X-all pinned to ROCm 10.0.0")]
@@ -1562,7 +1590,8 @@ async fn preview_pinned_tarball_install_with_group_family(world: &mut E2eWorld) 
             NEXT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// The install folder therock-next-15 asks for: inside the scenario's root, with
@@ -1573,7 +1602,7 @@ const QUOTED_FOLDER_NAME: &str = "it's-here";
     "the user previews a wheel SDK install for arch gfx1200 into a folder whose name has a quote"
 )]
 async fn preview_unpinned_wheel_install_into_quoted_folder(world: &mut E2eWorld) {
-    preview_unpinned_wheel_install_into(world, QUOTED_FOLDER_NAME);
+    preview_unpinned_wheel_install_into(world, QUOTED_FOLDER_NAME).await;
 }
 
 /// The install folder chat-22's assistant asks for, inside the scenario's root:
@@ -1589,10 +1618,10 @@ pub(crate) fn ampersand_folder(world: &E2eWorld) -> std::path::PathBuf {
 
 #[when("the user previews that install into the same folder themselves")]
 async fn preview_install_into_the_ampersand_folder(world: &mut E2eWorld) {
-    preview_unpinned_wheel_install_into(world, AMPERSAND_FOLDER_NAME);
+    preview_unpinned_wheel_install_into(world, AMPERSAND_FOLDER_NAME).await;
 }
 
-fn preview_unpinned_wheel_install_into(world: &mut E2eWorld, folder_name: &str) {
+async fn preview_unpinned_wheel_install_into(world: &mut E2eWorld, folder_name: &str) {
     let prefix = root(world).join(folder_name).to_string_lossy().into_owned();
     preview_ok(
         world,
@@ -1609,7 +1638,8 @@ fn preview_unpinned_wheel_install_into(world: &mut E2eWorld, folder_name: &str) 
             &prefix,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then("the dry-run command line names that folder as a single argument")]
@@ -1806,7 +1836,8 @@ async fn try_preview_earlier_release_wheel_install(world: &mut E2eWorld) {
             CURRENT_ROCM_VERSION,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// The refusal names the version and the tag rule, as a real install would
@@ -2371,7 +2402,7 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
         "--version",
         &version,
     ];
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(
         rc == 0,
         "{}",
@@ -2479,7 +2510,7 @@ async fn user_reinstalls_vllm(world: &mut E2eWorld) {
     // resolve, then reinstall pinned to what that reported) runs even though
     // the SDK install above may already have installed vLLM once.
     let args = ["engines", "install", "vllm", "--reinstall", "--yes"];
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(
         rc == 0,
         "{}",
@@ -2541,7 +2572,8 @@ async fn preview_unpinned_tarball_install(world: &mut E2eWorld) {
             RAW_ARCH,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then("the preview selects the newest SDK in the catalog")]
@@ -2664,7 +2696,8 @@ async fn try_preview_earlier_nightly_tarball_install(world: &mut E2eWorld) {
             "2026-08-22",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[then(
@@ -2688,7 +2721,8 @@ async fn failure_points_to_a_wheel_install_for_the_earlier_nightly(world: &mut E
     preview_plan(
         world,
         &nightly_wheel_preview_args(&["--build-date", "2026-08-22"]),
-    );
+    )
+    .await;
     assert_contains(
         world,
         &format!("selected_rocm_version: {EARLIER_NIGHTLY_ROCM_VERSION}"),
@@ -2714,7 +2748,7 @@ fn nightly_wheel_preview_args<'a>(pin: &[&'a str]) -> Vec<&'a str> {
 
 #[when("the user previews a nightly wheel SDK install for arch gfx1200 with no version pin")]
 async fn preview_unpinned_nightly_wheel_install(world: &mut E2eWorld) {
-    preview_ok(world, &nightly_wheel_preview_args(&[]));
+    preview_ok(world, &nightly_wheel_preview_args(&[])).await;
 }
 
 #[when(
@@ -2724,7 +2758,8 @@ async fn preview_earlier_nightly_wheel_install(world: &mut E2eWorld) {
     preview_plan(
         world,
         &nightly_wheel_preview_args(&["--build-date", "2026-08-22"]),
-    );
+    )
+    .await;
 }
 
 #[when(
@@ -2734,7 +2769,8 @@ async fn preview_next_nightly_wheel_install(world: &mut E2eWorld) {
     preview_ok(
         world,
         &nightly_wheel_preview_args(&["--build-date", "2026-11-10"]),
-    );
+    )
+    .await;
 }
 
 fn assert_nightly_preview(world: &E2eWorld, base: &str, version: &str, generation: &str) {
