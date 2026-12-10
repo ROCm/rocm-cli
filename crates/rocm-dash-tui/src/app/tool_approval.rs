@@ -138,6 +138,26 @@ impl AppState {
     /// as the user takes to decide, which is exactly the leave-and-return gap
     /// the liveness check was added for, and the drain behind `chat_dispatch`
     /// would answer a stopped endpoint with a raw transport error.
+    ///
+    /// **Why this site is pinned by a unit test while the other two also have
+    /// end-to-end scenarios** (`chat-37`, `chat-38`). The three no longer each
+    /// carry a copy of the rule — they call one guard, and `chat-37` already
+    /// drives that guard through the real binary, a real terminal and an
+    /// endpoint that really stopped. What is left here is *whether the guard is
+    /// called, and where it sits relative to the result turn*; both are decided
+    /// by the two statements below rather than by anything the process does
+    /// around them, and `an_approved_action_is_not_followed_up_to_a_stopped_
+    /// endpoint` fails if either is moved or removed.
+    ///
+    /// The cost of the e2e route is recorded too, so the tradeoff is not
+    /// re-litigated from scratch: no fixture here serves a *well-formed* tool
+    /// call over HTTP (`MockServer::start_with_tool_call`'s one caller scripts
+    /// the malformed call `chat-17` expects to be refused before any card
+    /// opens), the mock-assistant path the existing approval steps use is
+    /// `mock://offline-demo`, which `is_http_endpoint` exempts from liveness by
+    /// design, and the card's default button is Deny. A scenario would need a
+    /// new HTTP fixture, a new card-opening `Given` and a new approve step
+    /// before it asserted anything this comment has not already settled.
     pub(crate) fn on_approval_result(&mut self, text: String) {
         self.approval = None;
         self.chat.push(ChatTurn::agent(text));

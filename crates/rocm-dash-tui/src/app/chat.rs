@@ -35,8 +35,12 @@ impl AppState {
         };
         self.chat_llm = llm;
         // A new endpoint has its own liveness history; carrying the old latch
-        // over would report the new one stopped before it is seen.
+        // over would report the new one stopped before it is seen. The
+        // registry's last *opinion* goes with the latch: it was about the old
+        // port, and `refresh_chat_endpoint_health` compares the new port's live
+        // state against it to decide whether the registry changed its mind.
         self.chat_endpoint_managed = false;
+        self.chat_endpoint_registered = None;
         self.forget_chat_probe();
     }
 }
@@ -442,7 +446,21 @@ async fn get_models(base_url: &str) -> Option<reqwest::Response> {
     // be probed at all, so a `base_url` carrying accidental whitespace would
     // otherwise clear the loopback gate on its trimmed form and then build the
     // request from the untrimmed one.
-    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+    let authority = base_url.trim().trim_end_matches('/');
+    // The scheme default has to be applied here as well, for the same reason: the
+    // gate reads a missing scheme as HTTP (`parse_host_port` defaults it, and
+    // `is_http_endpoint` documents `127.0.0.1:8000/v1` as checked rather than
+    // exempted), so that form clears the gate and arrives here. `Url::parse` does
+    // not agree: a scheme must begin with an ASCII letter, so it reads `127.0.0.1`
+    // as the scheme, rejects the whole string as relative-without-base, and the
+    // request fails to *build*. That error reaches the same `.ok()` below as a
+    // refused connection, so a live, healthy server configured in the schemeless
+    // form would be reported silent — and reported again on every re-check.
+    let url = if authority.contains("://") {
+        format!("{authority}/models")
+    } else {
+        format!("http://{authority}/models")
+    };
     let client = reqwest::Client::builder()
         .timeout(MODELS_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -739,11 +757,56 @@ mod tests {
         assert!(endpoint_answers(&base).await);
     }
 
+    /// A schemeless endpoint is one the gate lets through, so it has to be one
+    /// this request can actually build.
+    ///
+    /// `is_http_endpoint` documents a missing scheme as HTTP and
+    /// `is_local_http_endpoint` admits `localhost:13305/api/v1` by its own test,
+    /// so `127.0.0.1:{port}/v1` reaches here. `Url::parse` rejects it — the text
+    /// before the first `:` is numeric and cannot be a scheme — so without the
+    /// default applied in [`get_models`] the request fails to build and the
+    /// endpoint below, which is answering, is reported stopped.
+    ///
+    /// The gate is asserted first rather than assumed: if it ever stopped
+    /// admitting this form the liveness question would never be asked and the
+    /// answer here would stop meaning anything.
+    #[tokio::test]
+    async fn a_schemeless_endpoint_that_is_serving_answers() {
+        let base = spawn_models_server(r#"{"data":[{"id":"served-model-id"}]}"#);
+        let schemeless = base
+            .strip_prefix("http://")
+            .expect("fixture builds an http:// base url")
+            .to_string();
+        assert!(
+            crate::llm::is_local_http_endpoint(&schemeless),
+            "{schemeless} must clear the gate, or this endpoint is never asked at all"
+        );
+        assert!(
+            endpoint_answers(&schemeless).await,
+            "{schemeless} is serving; a form the gate admits must not read as silent"
+        );
+    }
+
     /// The reported failure: the service is stopped, so the connection is
     /// refused. Silence is the only thing that counts as absence.
     #[tokio::test]
     async fn a_stopped_endpoint_does_not_answer() {
         assert!(!endpoint_answers(&dead_endpoint()).await);
+    }
+
+    /// The schemeless form must not be made alive by the defaulting either: the
+    /// scheme is added, nothing else is, so a dead port stays dead.
+    ///
+    /// Without this, a `get_models` that answered `Some` for anything it could
+    /// not reach would pass the test above and still be wrong.
+    #[tokio::test]
+    async fn a_schemeless_stopped_endpoint_still_does_not_answer() {
+        let dead = dead_endpoint();
+        let schemeless = dead
+            .strip_prefix("http://")
+            .expect("fixture builds an http:// base url")
+            .to_string();
+        assert!(!endpoint_answers(&schemeless).await);
     }
 
     /// A server that is up and unhappy is still up. Each of these would have

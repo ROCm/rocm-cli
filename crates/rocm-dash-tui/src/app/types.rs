@@ -474,6 +474,14 @@ pub(crate) struct ChatEndpointRebuild {
     /// accept clears the latch so the new endpoint starts with its own
     /// history; a revert hands the old endpoint its history back.
     pub(crate) endpoint_managed: bool,
+    /// What the registry last said about that endpoint's port. Travels with
+    /// `endpoint_managed` because the two are read together: the latch says
+    /// whether the port was ever watched, and this says what was last seen
+    /// there, which `refresh_chat_endpoint_health` compares the live
+    /// observation against to decide the registry has changed its mind.
+    /// Restoring one without the other would leave the old endpoint's latch
+    /// beside a stale opinion about the candidate that failed to build.
+    pub(crate) endpoint_registered: Option<ChatEndpointHealth>,
 }
 
 impl ChatProvider {

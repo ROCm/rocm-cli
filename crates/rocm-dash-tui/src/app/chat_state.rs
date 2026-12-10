@@ -422,10 +422,21 @@ impl AppState {
     }
 
     /// Decline the detected endpoint. Chat stays off (re-enable with `y`).
+    ///
+    /// Discards the liveness verdict on the way out, like every other site that
+    /// leaves `chat_llm` pointing somewhere the question was not asked about.
+    /// Not reachable with a verdict standing today — the only in-app path here
+    /// needs `chat_consent` to be `Pending`/`Declined`, and
+    /// [`ask_whether_endpoint_serves`](Self::ask_whether_endpoint_serves) will
+    /// not ask unless it is `Accepted`, so there is nothing to forget. It is
+    /// here so a future caller that reaches this from an accepted chat does not
+    /// reintroduce the gap silently: the invariant is that declining leaves no
+    /// verdict behind, not that nobody can currently arrive with one.
     pub const fn decline_chat_consent(&mut self) {
         if self.chat_llm.is_some() {
             self.chat_consent = ChatConsent::Declined;
             self.chat_focused = false;
+            self.forget_chat_probe();
         }
     }
 
@@ -535,13 +546,17 @@ impl AppState {
                 provider: self.active_provider,
                 llm: self.chat_llm.clone(),
                 endpoint_managed: self.chat_endpoint_managed,
+                endpoint_registered: self.chat_endpoint_registered,
             };
             self.chat_llm = Some(cfg);
             self.chat_consent = ChatConsent::Accepted;
             self.chat_focused = true;
             // A new endpoint has its own liveness history; carrying the old
             // latch over would report the new one stopped before it is seen.
+            // The registry's last opinion is cleared with it for the same
+            // reason it is captured above: it was about the old port.
             self.chat_endpoint_managed = false;
+            self.chat_endpoint_registered = None;
             self.forget_chat_probe();
             // The accepted endpoint is local; align the displayed provider and
             // raise the rebuild edge so `event_loop` swaps the live agent to it
@@ -1531,6 +1546,35 @@ mod tests {
         let last = s.chat.last().expect("a turn explaining the refusal");
         assert_eq!(last.role, ChatRole::Error);
         assert_eq!(last.content, ENDPOINT_DOWN_MSG);
+    }
+
+    /// Declining leaves no verdict behind, the same as every other site that
+    /// stops the question it asked being about anything.
+    ///
+    /// Driven through the state a decline would have to arrive in to matter —
+    /// an accepted chat whose endpoint has already answered silent — rather
+    /// than through the gate key, which cannot reach that state today. The
+    /// invariant is what is pinned: a `Down` must not survive the decline and
+    /// be waiting, stale, for whoever re-enables chat with `y`.
+    #[test]
+    fn declining_discards_the_liveness_verdict() {
+        let mut s = waiting_at_the_consent_gate();
+        s.accept_chat_consent();
+        answer_the_question_asked(&mut s, false);
+        assert_eq!(
+            s.chat_probe,
+            ChatProbe::Down,
+            "precondition: a verdict is standing to be discarded"
+        );
+
+        s.decline_chat_consent();
+
+        assert_eq!(s.chat_consent, ChatConsent::Declined, "the decline lands");
+        assert_eq!(
+            s.chat_probe,
+            ChatProbe::Unknown,
+            "and takes the verdict with it"
+        );
     }
 
     /// The case that made an earlier attempt at the above too early. With a

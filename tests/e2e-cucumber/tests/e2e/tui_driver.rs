@@ -465,30 +465,19 @@ impl TuiSession {
     /// Takes `&self` — the parser is behind the session's mutex, and the
     /// scrollback offset this moves is put back to the live view before the
     /// lock is released, so no other reader can observe it shifted.
+    ///
+    /// The walk itself is
+    /// [`e2e_cucumber::vt_transcript::transcript_of`], split out so it can be
+    /// driven by a bare parser with no PTY and its ordering and
+    /// no-duplication guarantees pinned directly: every caller here only
+    /// substring-matches the result, which catches a dropped line but not a
+    /// repeated one. All that is added here is the lock the walk runs under.
     pub fn transcript_text(&self) -> String {
         let mut p = self
             .parser
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_, cols) = screen_size(p.screen());
-        let retained = p.screen().scrollback_len();
-        let mut out: Vec<String> = Vec::with_capacity(retained + 1);
-        // At offset `k` the view starts `k` lines above the live screen's top
-        // row, so row 0 is the `k`-th retained line counting back from the
-        // newest. Walking `k` down from `retained` to 1 and taking only row 0
-        // yields every retained line exactly once, oldest first, without the
-        // overlap successive full windows would have.
-        for k in (1..=retained).rev() {
-            p.screen_mut().set_scrollback(k);
-            if let Some(row) = p.screen().rows(0, cols).next() {
-                out.push(row);
-            }
-        }
-        // Back to the live view while the lock is still held: `screen_text` and
-        // every other reader must be unaffected by this call.
-        p.screen_mut().set_scrollback(0);
-        out.push(p.screen().contents());
-        out.join("\n")
+        e2e_cucumber::vt_transcript::transcript_of(&mut p)
     }
 
     /// Whether the top-left cell carries the dimmed-backdrop wash a popup

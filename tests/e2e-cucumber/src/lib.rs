@@ -51,6 +51,7 @@ pub mod tasklist;
 pub mod terminal_size;
 pub mod torch_alignment_outcome;
 pub mod usermod_groups;
+pub mod vt_transcript;
 
 use std::path::{Path, PathBuf};
 

@@ -430,6 +430,12 @@ impl ChatRuntime {
                 // below, which asks about whatever `chat_llm` then holds.
                 state.chat_llm.clone_from(&replaced.llm);
                 state.chat_endpoint_managed = replaced.endpoint_managed;
+                // The registry's opinion goes back with the latch it is read
+                // beside: restoring only the latch would leave the old
+                // endpoint watched against what was last seen on the failed
+                // candidate's port, and `refresh_chat_endpoint_health` would
+                // read a change where nothing moved, or miss one where it did.
+                state.chat_endpoint_registered = replaced.endpoint_registered;
                 state.forget_chat_probe();
                 if replaced.provider == ChatProvider::Local {
                     // `accept_detect_offer` captures the provider *before* forcing
@@ -567,6 +573,7 @@ mod tests {
             provider,
             llm: None,
             endpoint_managed: false,
+            endpoint_registered: None,
         }
     }
 
@@ -1101,6 +1108,7 @@ mod tests {
             provider: ChatProvider::Local,
             llm: Some(endpoint("http://127.0.0.1:8000/v1", None)),
             endpoint_managed: true,
+            endpoint_registered: Some(crate::app::ChatEndpointHealth::Serving),
         });
         s.active_provider = ChatProvider::Local;
 
@@ -1152,6 +1160,7 @@ mod tests {
         s.active_provider = ChatProvider::Local;
         s.chat_llm = Some(endpoint("http://127.0.0.1:8000/v1", None));
         s.chat_endpoint_managed = true;
+        s.chat_endpoint_registered = Some(crate::app::ChatEndpointHealth::Serving);
         s.chat_detect_offer = Some(endpoint(
             "http://127.0.0.1:13305/v1",
             Some("not a header name"),
@@ -1162,6 +1171,10 @@ mod tests {
             s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
             Some("http://127.0.0.1:13305/v1"),
             "precondition: the accept swapped the endpoint optimistically"
+        );
+        assert_eq!(
+            s.chat_endpoint_registered, None,
+            "precondition: and dropped the registry's opinion about the old port"
         );
 
         rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
@@ -1181,6 +1194,12 @@ mod tests {
             "so the endpoint every liveness question reads must be that agent's"
         );
         assert!(s.chat_endpoint_managed, "with its registry history intact");
+        assert_eq!(
+            s.chat_endpoint_registered,
+            Some(crate::app::ChatEndpointHealth::Serving),
+            "and the opinion that history is compared against, or the next \
+             refresh reads a change where nothing moved"
+        );
     }
 
     #[test]

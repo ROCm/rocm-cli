@@ -864,6 +864,7 @@ Gherkin `.feature` files under `features/` backed by Rust step functions that dr
 | [`src/terminal_size.rs`](../tests/e2e-cucumber/src/terminal_size.rs) | Validates a requested terminal size and applies it to the emulated screen before the real PTY. | flat |
 | [`src/torch_alignment_outcome.rs`](../tests/e2e-cucumber/src/torch_alignment_outcome.rs) | Which `torch_alignment:` outcomes the runtime scenarios accept as settled, including `not_applicable` when the engine declares no torch pin, and the verdict on importing the engine's stack. | flat |
 | [`src/usermod_groups.rs`](../tests/e2e-cucumber/src/usermod_groups.rs) | The groups a `usermod` line in a diagnosis tells the user to join, read as a list from each spelling of the option (`-G`, `-aG`, `--groups`). A line it cannot read gives an empty list, never a guess, so a caller rejects it rather than comparing nothing. | flat |
+| [`src/vt_transcript.rs`](../tests/e2e-cucumber/src/vt_transcript.rs) | Everything an emulated terminal still holds, as one transcript: the retained scrollback oldest-first, then the live screen. Split out of the TUI driver so the walk can be driven by a bare `vt100` parser with no PTY, which is the only way its ordering and no-duplication guarantees get pinned — the driver's callers only substring-match the result. Restores the live view before returning, so a shared parser's other readers still see the visible grid. | flat |
 
 #### `src/bin/`
 
