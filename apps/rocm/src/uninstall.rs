@@ -1663,6 +1663,10 @@ mod tests {
                 result.is_err(),
                 "the blocked removal should fail: {lines:?}"
             );
+            assert!(
+                cache_real.exists(),
+                "the cut-off cache is reported left in place, so it must still be on disk"
+            );
             assert_eq!(
                 lines,
                 vec![

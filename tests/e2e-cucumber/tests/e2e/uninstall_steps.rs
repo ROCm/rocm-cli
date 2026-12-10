@@ -45,6 +45,19 @@ fn linked_config(world: &E2eWorld) -> PathBuf {
     home(world).join("linked-rocm")
 }
 
+/// The cache spelled through [`linked_config`] by way of a step back out of
+/// the plain folder, a spelling the plan does not match to the link.
+fn cache_with_step_back(world: &E2eWorld) -> PathBuf {
+    let link_name = linked_config(world)
+        .file_name()
+        .expect("the linked config has a file name")
+        .to_owned();
+    stepping_stone(world)
+        .join("..")
+        .join(link_name)
+        .join("cache")
+}
+
 /// Where [`linked_config`] points; its `cache` folder is the cache setting's
 /// real location.
 fn linked_config_target(world: &E2eWorld) -> PathBuf {
@@ -335,10 +348,7 @@ async fn plain_folder_in_home(world: &mut E2eWorld) {
 )]
 async fn uninstall_linked_config_and_cache_with_dotdot(world: &mut E2eWorld) {
     let config = linked_config(world);
-    let cache = stepping_stone(world)
-        .join("..")
-        .join("linked-rocm")
-        .join("cache");
+    let cache = cache_with_step_back(world);
     set_env(world, "ROCM_CLI_CONFIG_DIR", config);
     set_env(world, "ROCM_CLI_CACHE_DIR", cache);
     run_uninstall(world, &["--yes", "--keep-data"]);
@@ -348,10 +358,7 @@ async fn uninstall_linked_config_and_cache_with_dotdot(world: &mut E2eWorld) {
 async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
     // The plan does not match this spelling to the link, so unlike uninstall-29
     // the cache is not set aside: it is listed, and only the run finds it cut off.
-    let spelled = stepping_stone(world)
-        .join("..")
-        .join("linked-rocm")
-        .join("cache");
+    let spelled = cache_with_step_back(world);
     let line = format!("  - cache: {}", spelled.display());
     assert!(
         screen_lines(world).contains(&line),
@@ -362,10 +369,7 @@ async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
 
 #[then("the run says it left the cache in place where it still is")]
 async fn run_leaves_cache_in_place(world: &mut E2eWorld) {
-    let spelled = stepping_stone(world)
-        .join("..")
-        .join("linked-rocm")
-        .join("cache");
+    let spelled = cache_with_step_back(world);
     let really = crate::e2e::runtime_steps::canonical_without_verbatim(&home(world))
         .join("bigdisk")
         .join("rocm")
