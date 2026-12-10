@@ -91,9 +91,13 @@ pub(crate) fn serve_router<S: RouterSteps>(
         steps
             .wait_ready()
             .context("Lemonade server did not become ready")?;
+        // Not "failed to select ...": `select_backend` now also test-runs what it
+        // picked, so the common failure here is a backend that *was* selected and
+        // then would not run. Naming the step rather than its first half keeps the
+        // top line true for both, and the inner error says which one it was.
         let backend = steps
             .select_backend()
-            .context("failed to select a supported Lemonade llama.cpp backend")?;
+            .context("could not settle on a Lemonade llama.cpp backend to serve with")?;
         // A load failure is tagged `RouterLoadFailure`, which is what lets
         // `with_direct_fallback` serve a registered model directly on Linux. The
         // router's own error is kept and returned when no direct route is open.
@@ -588,7 +592,7 @@ exit 1
     fn router_failures_return_error_stop_server_and_mark_state_failed() {
         for (fail, expected, last_call) in [
             (Fail::Ready, "did not become ready", "ready"),
-            (Fail::Backend, "failed to select a supported", "backend"),
+            (Fail::Backend, "could not settle on a Lemonade", "backend"),
             (
                 Fail::Load,
                 "failed to load qwen-smoke with Lemonade",

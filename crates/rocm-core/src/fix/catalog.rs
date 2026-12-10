@@ -1112,7 +1112,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         notes: &[
             "The exit code is reported in hexadecimal as well as in decimal because the Windows status codes that name a crash are published in hex: 0xC0000005 is an access violation and 0xC0000135 a DLL that could not be found, while the same numbers in decimal (-1073741819 and -1073741515) say nothing.",
             "A backend that starts but lists no GPU device is a different failure, and this entry is not it: serving is refused there rather than run on the CPU, and what to look at is the GPU driver, through `rocm examine` and `rocm diagnose`.",
-            "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN=1 turns the test run off for a host where it is wrong about a backend that does work. It repairs nothing: the server that would not run is then started anyway, and the failure moves back to where it was, minutes later and without an exit code.",
+            "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN, set to any value including the empty string, turns the test run off for a host where it is wrong about a backend that does work; being set is the whole signal, exactly as it is for its siblings ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT and ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK. It repairs nothing: the server that would not run is then started anyway, and the failure moves back to where it was, minutes later and without an exit code.",
         ],
         doc_url: None,
         applies_on: PRINT_ON_LINUX_WINDOWS_AND_WSL,

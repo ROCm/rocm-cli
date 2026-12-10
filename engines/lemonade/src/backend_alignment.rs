@@ -695,10 +695,16 @@ fn try_llamacpp_backend_alignment(
                 "Warning: {attempt_label} installed for ROCm {target_version}, but its GPU \
                  backend does not resolve against rocm-cli's active ROCm SDK; not using it."
             ),
+            // Deliberately not "may predate this attempt": since the install
+            // test-runs the backend it just installed (ROCMAI-545), this branch
+            // is now reached just as often by a binary this very round wrote and
+            // that then would not run. Only `has_usable_binary` is known here —
+            // the libraries resolve — so that is all this says.
             Err(error) if has_usable_binary => eprintln!(
-                "Warning: could not install {attempt_label} for ROCm {target_version} \
-                 ({error:#}); a backend binary is present but may predate this alignment \
-                 attempt, so it is not trusted without a completed install."
+                "Warning: aligning {attempt_label} to ROCm {target_version} did not \
+                 complete ({error:#}); a backend binary is present and its libraries \
+                 resolve, but nothing in this attempt verified that it serves, so it \
+                 is not trusted."
             ),
             Err(error) => eprintln!(
                 "Warning: could not install {attempt_label} for ROCm {target_version}: {error:#}"

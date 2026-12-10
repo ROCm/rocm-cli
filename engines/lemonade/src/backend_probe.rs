@@ -65,6 +65,11 @@ const MAX_PROBE_OUTPUT_BYTES: u64 = 16 * 1024;
 /// How many of the output's last lines are quoted in a failure.
 const QUOTED_OUTPUT_LINES: usize = 6;
 
+/// Longest quoted line, in characters. Matches
+/// `direct_llama::READY_FAILURE_LOG_LINE_CHARS`: one untrusted line must not be
+/// able to push the rest of the refusal off the screen.
+const QUOTED_OUTPUT_LINE_CHARS: usize = 300;
+
 /// The run that answers "does this program start at all".
 const VERSION_ARGS: &[&str] = &["--version"];
 
@@ -216,7 +221,7 @@ fn verify_backend_runs_unless_disabled(
             backend_name,
             binary,
             DEVICE_ARGS,
-            "it did not answer"
+            "it was started and did not answer"
         ));
     };
     let devices = parse_listed_gpu_devices(&listing);
@@ -251,14 +256,20 @@ fn refuse_if_unusable(
     let failure = match run {
         ProbeRun::Ok(_) => return Ok(()),
         ProbeRun::Failed { status, output } => {
-            format!("it ended with {status}{}", quoted_output(output))
+            format!(
+                "it was started and ended with {status}{}",
+                quoted_output(output)
+            )
         }
         ProbeRun::TimedOut { output, after } => format!(
-            "it did not answer within {} seconds and was stopped{}",
+            "it was started and did not answer within {} seconds, so it was stopped{}",
             after.as_secs(),
             quoted_output(output)
         ),
-        ProbeRun::Unstartable(error) => format!("it could not be started: {error}"),
+        // Not "was started and ..." like the two above: `spawn` itself failed,
+        // so nothing ever ran. Saying it was started would contradict the rest
+        // of the sentence.
+        ProbeRun::Unstartable(error) => format!("it could not be started at all: {error}"),
         ProbeRun::CheckUnavailable(error) => {
             return Err(anyhow::Error::new(BackendCheckUnavailable)
                 .context(check_unavailable_message(backend_name, binary, args, error)));
@@ -271,11 +282,16 @@ fn refuse_if_unusable(
 /// binary, the exact command, the exit code and the catalog entry that explains
 /// the usual causes -- in that order, because the first three are what makes the
 /// last one worth following.
+///
+/// `failure` carries its own "it was started and ..." where that is true, rather
+/// than this template asserting it for every caller: the spawn-failure case
+/// never started anything, and a fixed prefix here made the sentence contradict
+/// itself ("was started and it could not be started").
 fn wont_run_message(backend_name: &str, binary: &Path, args: &[&str], failure: &str) -> String {
     format!(
-        "Lemonade's {backend_name} llama.cpp backend will not run: `{} {}` was started and \
+        "Lemonade's {backend_name} llama.cpp backend will not run: `{} {}` -- \
          {failure}\nThe backend is installed, and its libraries resolve, but the program itself \
-         does not start, so serving with it would fail minutes later with nothing to show for \
+         does not run, so serving with it would fail minutes later with nothing to show for \
          it.\napply with: rocm fix {}",
         binary.display(),
         args.join(" "),
@@ -326,9 +342,31 @@ fn no_gpu_device_message(backend_name: &str, binary: &Path, listing: &str) -> St
 }
 
 /// `output`'s last lines, indented, or nothing at all when it printed nothing.
+///
+/// The output is a child process's, so it is untrusted: a backend is free to
+/// print escape sequences that move the cursor or hide what follows, and this
+/// text goes straight to a terminal. Each line is therefore reduced to its last
+/// non-blank `\r`-delimited frame, stripped of whole escape sequences by
+/// [`rocm_core::strip_terminal_control_sequences`] and capped -- the same
+/// treatment `direct_llama::quoted_log_tail` gives a server log for the same
+/// reason. Credential redaction stays where that function leaves it too, at the
+/// surface that shows a log (`redact_log_line` in
+/// `apps/rocm/src/serve_progress.rs`): these two runs are `--version` and
+/// `--list-devices` banners printed before any model or key is in play.
 fn quoted_output(output: &str) -> String {
-    let lines: Vec<&str> = output
+    let lines: Vec<String> = output
         .lines()
+        .map(|line| {
+            let frame = line
+                .rsplit('\r')
+                .find(|part| !part.trim().is_empty())
+                .unwrap_or(line);
+            rocm_core::strip_terminal_control_sequences(frame)
+                .trim_end()
+                .chars()
+                .take(QUOTED_OUTPUT_LINE_CHARS)
+                .collect::<String>()
+        })
         .filter(|line| !line.trim().is_empty())
         .collect();
     if lines.is_empty() {
@@ -339,7 +377,7 @@ fn quoted_output(output: &str) -> String {
         .rev()
         .take(QUOTED_OUTPUT_LINES)
         .rev()
-        .map(|line| format!("  {}", line.trim_end()))
+        .map(|line| format!("  {line}"))
         .collect::<Vec<_>>()
         .join("\n");
     format!(" It printed:\n{tail}")
@@ -865,6 +903,103 @@ note: something: else
         assert!(
             format!("{error:#}").contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
             "{error:#}"
+        );
+    }
+
+    /// A backend that could not be spawned never started, so the refusal must
+    /// not say it did. The sentence used to read "was started and it could not
+    /// be started", which contradicts itself and invites the reader to trust
+    /// neither half.
+    #[test]
+    fn a_backend_that_never_started_is_not_described_as_having_started() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| {
+            ProbeRun::Unstartable("Exec format error (os error 8)".to_owned())
+        })
+        .expect_err("a backend that cannot be started is refused");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("could not be started at all"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("was started and"),
+            "nothing was started, so the refusal may not say so: {rendered}"
+        );
+    }
+
+    /// And a backend that did start says so, so the clause above is a
+    /// distinction rather than its blanket removal.
+    #[test]
+    fn a_backend_that_started_and_then_died_is_described_as_having_started() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| ProbeRun::Failed {
+            status: "exit code 134 (0x00000086)".to_owned(),
+            output: String::new(),
+        })
+        .expect_err("a crashing backend is refused");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("was started and ended with"),
+            "{rendered}"
+        );
+    }
+
+    /// The quoted output is a child process's and so untrusted. An escape
+    /// sequence in it reaches a terminal verbatim without this, where it can
+    /// move the cursor over the rest of the refusal -- the fix id included --
+    /// or hide it. The visible text is kept; only the sequences go.
+    #[test]
+    fn an_escape_sequence_in_the_backends_output_does_not_reach_the_refusal() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| ProbeRun::Failed {
+            status: "exit code 134 (0x00000086)".to_owned(),
+            output: "\u{1b}[2Jggml_vulkan: no device\u{1b}[31m found\n".to_owned(),
+        })
+        .expect_err("a crashing backend is refused");
+        let rendered = format!("{error:#}");
+        assert!(
+            !rendered.contains('\u{1b}'),
+            "an escape reached the terminal: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("ggml_vulkan: no device found"),
+            "what it printed is still the point: {rendered}"
+        );
+    }
+
+    /// A progress bar redraws one line with `\r`, so the whole line is quoted
+    /// as one unreadable run without this. Only the last frame is of interest.
+    #[test]
+    fn only_the_last_frame_of_a_redrawn_line_is_quoted() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| ProbeRun::Failed {
+            status: "exit code 134 (0x00000086)".to_owned(),
+            output: "loading 10%\rloading 90%\rloading done\n".to_owned(),
+        })
+        .expect_err("a crashing backend is refused");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("loading done"), "{rendered}");
+        assert!(
+            !rendered.contains("loading 10%"),
+            "an overwritten frame was quoted as if it were still on screen: {rendered}"
+        );
+    }
+
+    /// And one line cannot be long enough to push the rest of the refusal --
+    /// the binary, the exit code, the fix id -- out of a reader's view.
+    #[test]
+    fn one_very_long_output_line_cannot_bury_the_rest_of_the_refusal() {
+        let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| ProbeRun::Failed {
+            status: "exit code 134 (0x00000086)".to_owned(),
+            output: format!("{}\n", "x".repeat(QUOTED_OUTPUT_LINE_CHARS * 4)),
+        })
+        .expect_err("a crashing backend is refused");
+        let rendered = format!("{error:#}");
+        let longest = rendered.lines().map(|line| line.chars().count()).max();
+        assert!(
+            longest.is_some_and(|longest| longest <= QUOTED_OUTPUT_LINE_CHARS + 2),
+            "a quoted line was not capped: longest {longest:?}"
+        );
+        assert!(
+            rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{rendered}"
         );
     }
 
