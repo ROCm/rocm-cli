@@ -250,12 +250,14 @@ rocm version
 ```
 
 The output shows the ROCm CLI version with its release tag or branch and commit
-hash (a release build leads with its release version, such as
-`0.3.0 (v0.3.0, 07f72bb)`; a build from `main` leads with `0.0.0-dev`), the ROCm
-SDK that ROCm CLI would use on this computer, and the GPU driver version. A
-successful install prints the CLI version line. The SDK and driver lines read
-`not detected` when none is found, which is expected on a computer where you
-haven't installed ROCm or a driver yet.
+hash, the ROCm SDK that ROCm CLI would use on this computer, and the GPU driver
+version. A build from a release tag `vX.Y.Z` (optionally with a suffix such as
+`-rc.1`) leads with the tag without its `v`, such as `0.3.0 (v0.3.0, 07f72bb)`;
+a build from any other branch or ref, `main` and feature branches included,
+leads with `0.0.0-dev`; a build whose ref cannot be determined shows `unknown`
+in place of the ref. A successful install prints the CLI version line. The SDK
+and driver lines read `not detected` when none is found, which is expected on a
+computer where you haven't installed ROCm or a driver yet.
 
 If your shell can't find the `rocm` command, for example with
 `rocm: command not found`, confirm that the install directory is on your `PATH`.
@@ -476,7 +478,10 @@ separate service to start. Several dashboards open at once share one daemon,
 and when the dashboard running it closes, one that is still open takes it
 over, so the others reconnect and keep their chart history. After that
 hand-off the GPU figures can stay empty for a while (up to about 15 seconds on
-some hosts) while the new daemon detects the GPU again.
+some hosts) while the new daemon detects the GPU again. A dashboard that
+reconnects to the same daemon can show some recent chart points twice; the
+[release notes](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/release-notes.md)
+list it under Known issues.
 
 If the daemon was failing when you quit the dashboard
 (it could not start, or stopped serving and had not recovered), and no other
@@ -2550,7 +2555,7 @@ command yourself with that value. A folder the CLI takes from your own
 request, such as `install therock into <folder>`, is shown as you typed it; a
 folder that reaches the CLI through the assistant's request is held to the
 rule, even if you named it first.
-See the [LLM tool-use design notes](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
+See [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
 for the exact set.
 
 With `--provider local` and no `--model`, `--prompt` uses only the built-in
@@ -3020,4 +3025,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - [JSON output](https://github.com/ROCm/rocm-cli/blob/main/docs/json-output.md)
 - [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
 - [Automations](https://github.com/ROCm/rocm-cli/blob/main/docs/automations.md)
+- [Host probing](https://github.com/ROCm/rocm-cli/blob/main/docs/host-probing.md), a snapshot of how host detection is split across the CLI's two probing stacks, not maintained documentation
 - [Release notes](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/release-notes.md)
