@@ -53,7 +53,10 @@ const EXTENSION_LOAD_SCAN_LINES: usize = 2000;
 /// tail's shape, and leaves nothing weldable behind for the second read.
 ///
 /// Pinned by `the_echoed_tail_never_welds_two_rendered_rows_into_one_line`.
-pub(crate) fn startup_log_context(log_path: Option<&Path>) -> String {
+pub(crate) fn startup_log_context(
+    log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
+) -> String {
     let summary = log_path
         .and_then(|p| summarize_startup_log_tail(p, STARTUP_FAILURE_LOG_TAIL_LINES).ok())
         .unwrap_or_default();
@@ -62,7 +65,7 @@ pub(crate) fn startup_log_context(log_path: Option<&Path>) -> String {
     }
     let hint = format!(
         "{}{}{}",
-        oom_utilization_hint(&summary),
+        oom_utilization_hint(&summary, reservation),
         import_failure_hint(&summary),
         log_path
             .and_then(|p| summarize_startup_log_tail(p, EXTENSION_LOAD_SCAN_LINES).ok())
@@ -95,10 +98,14 @@ pub(crate) fn startup_log_context(log_path: Option<&Path>) -> String {
 /// planted log on a host with no GPU (`@id:serve-vllm-extension-load-hint`).
 /// Were the hook to spell the message itself, the scenario could keep passing
 /// against text the real failure no longer prints.
-pub(crate) fn exited_before_ready_message(status: &str, log_path: Option<&Path>) -> String {
+pub(crate) fn exited_before_ready_message(
+    status: &str,
+    log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
+) -> String {
     format!(
         "vLLM server process exited before becoming ready (status: {status}){}",
-        startup_log_context(log_path)
+        startup_log_context(log_path, reservation)
     )
 }
 
@@ -109,12 +116,16 @@ pub(crate) fn exited_before_ready_message(status: &str, log_path: Option<&Path>)
 /// Opens with [`rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX`], which is how the
 /// line it quotes is told apart from the engine's own output once the supervisor
 /// writes this message back into the same log.
-pub(crate) fn fatal_startup_message(fatal_line: &str, log_path: Option<&Path>) -> String {
+pub(crate) fn fatal_startup_message(
+    fatal_line: &str,
+    log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
+) -> String {
     format!(
         "{}{fatal_line}) in the startup log; the server will not become ready, so the wait \
          stopped instead of running out its readiness timeout{}",
         rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX,
-        startup_log_context(log_path)
+        startup_log_context(log_path, reservation)
     )
 }
 
@@ -218,12 +229,17 @@ impl FatalLogWatch {
     }
 }
 
-/// Appends [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`] when the startup-log
-/// tail shows an out-of-memory failure, and nothing otherwise so healthy
-/// failures are not cluttered with an irrelevant memory hint. Shares its wording
-/// with the `rocm` CLI's pre-launch low-VRAM note so both surfaces point the
-/// user at the same fix rather than drifting into different phrasing.
-fn oom_utilization_hint(log_tail: &str) -> String {
+/// Appends the remediation for an out-of-memory failure when the startup-log tail
+/// shows one, and nothing otherwise so healthy failures are not cluttered with an
+/// irrelevant memory hint. The remediation is
+/// [`rocm_core::VllmMemoryReservation::oom_hint`] for what this launch was given
+/// (`reservation`, read off the launch's recipe): for vLLM's own default that is
+/// [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`], shared with the `rocm` CLI's
+/// pre-launch low-VRAM note so both surfaces point the user at the same fix
+/// rather than drifting into different phrasing; for a launch that carried a
+/// fraction it names that fraction and points below it, since "vLLM reserves ~90%
+/// by default" is not what that launch ran with.
+fn oom_utilization_hint(log_tail: &str, reservation: rocm_core::VllmMemoryReservation) -> String {
     // Route the user's *actual* failing line into the `--symptom` example when
     // it can be rendered as one intact single-quoted argument; otherwise fall
     // back to the canonical symptom so the printed command always reports a
@@ -277,7 +293,7 @@ fn oom_utilization_hint(log_tail: &str) -> String {
         "\n\n{}{symptom_line}). {}\n\
          For conditional remediation, run `{} '{symptom}'`.",
         rocm_core::VLLM_OOM_DETECTED_PREFIX,
-        rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT,
+        reservation.oom_hint(),
         rocm_core::VLLM_OOM_DIAGNOSE_COMMAND,
     )
 }
@@ -472,7 +488,7 @@ mod tests {
         // A unit test on the hint alone cannot see it; only feeding the hint
         // back through the selector can.
         let real_line = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
-        let hint = oom_utilization_hint(real_line);
+        let hint = oom_utilization_hint(real_line, rocm_core::VllmMemoryReservation::VllmDefault);
         assert!(!hint.is_empty(), "the real line must produce a hint");
 
         let second_read = format!("{real_line}\nError: launch failed{hint}\n");
@@ -495,7 +511,7 @@ mod tests {
         // The exact PyTorch/HIP signature from the field report.
         let torch = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
         assert!(detects_oom(torch));
-        let hint = oom_utilization_hint(torch);
+        let hint = oom_utilization_hint(torch, rocm_core::VllmMemoryReservation::VllmDefault);
         assert!(
             hint.contains("--gpu-memory-utilization"),
             "an OOM tail must surface the utilization workaround: {hint}"
@@ -581,7 +597,7 @@ mod tests {
         let mut fell_back = 0;
         for (line, expected) in accepted_lines {
             assert!(detects_oom(line), "detector must accept: {line:?}");
-            let hint = oom_utilization_hint(line);
+            let hint = oom_utilization_hint(line, rocm_core::VllmMemoryReservation::VllmDefault);
             let symptom = quoted_symptom_argument(&hint);
             assert_eq!(
                 symptom, expected,
@@ -641,7 +657,8 @@ mod tests {
                 "detector must reject sub-threshold line: {line}"
             );
             assert!(
-                oom_utilization_hint(line).is_empty(),
+                oom_utilization_hint(line, rocm_core::VllmMemoryReservation::VllmDefault)
+                    .is_empty(),
                 "a sub-threshold line must not carry a memory hint: {line}"
             );
         }
@@ -668,7 +685,7 @@ mod tests {
             "Tried to allocate 7.21 GiB. GPU 0 can't allocate the model's weights."
         );
         assert!(detects_oom(log_tail));
-        let hint = oom_utilization_hint(log_tail);
+        let hint = oom_utilization_hint(log_tail, rocm_core::VllmMemoryReservation::VllmDefault);
 
         // The rendered command must be one intact single-quoted argument: no
         // user-controlled byte may close the quote, so nothing the subprocess
@@ -706,7 +723,7 @@ mod tests {
         // vLLM's logger colourises; an ANSI-coloured OOM line must not repaint
         // the user's terminal from inside rocm-cli's own error message.
         let log_tail = "\u{1b}[31mRuntimeError: HIP out of memory\u{1b}[0m\u{7}";
-        let hint = oom_utilization_hint(log_tail);
+        let hint = oom_utilization_hint(log_tail, rocm_core::VllmMemoryReservation::VllmDefault);
         assert!(
             !hint
                 .chars()
@@ -756,7 +773,10 @@ mod tests {
             &path,
             "\u{1b}[31mINFO starting\u{1b}[0m\n\u{1b}]0;pwned\u{7}RuntimeError: HIP out of memory\n",
         )?;
-        let context = startup_log_context(Some(path.as_path()));
+        let context = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
         fs::remove_file(&path).ok();
 
         assert!(
@@ -777,6 +797,46 @@ mod tests {
                 .and_then(|rest| rest.split("\n\nDetected").next()),
             Some("INFO starting\nRuntimeError: HIP out of memory"),
             "the tail must keep its text and its line structure, minus the escapes: {context:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_out_of_memory_launch_that_carried_a_reservation_is_not_told_about_vllms_default()
+    -> Result<()> {
+        // The recipe a managed launch carries can hold a reservation: the user's
+        // own, or the smaller one `rocm serve` applies on a GPU that shares system
+        // memory. Telling that launch "vLLM reserves ~90% by default ... lower the
+        // reservation (e.g. 0.5)" is advice about a launch it did not run, and on
+        // the shared-memory GPU it points above the value the launch had.
+        let path = std::env::temp_dir().join(format!(
+            "rocm-vllm-reserved-hint-{}-{}.log",
+            std::process::id(),
+            current_unix_millis()
+        ));
+        fs::write(
+            &path,
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.\n",
+        )?;
+        let carried = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::Chosen(0.3),
+        );
+        let own_default = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        fs::remove_file(&path).ok();
+
+        assert!(
+            carried.contains("--gpu-memory-utilization 0.3")
+                && carried.contains("below 0.3")
+                && !carried.contains("reserves ~90%"),
+            "a launch that reserved 0.3 must be advised on that: {carried}"
+        );
+        assert!(
+            own_default.contains(rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT),
+            "a launch on vLLM's own default keeps the shared hint verbatim: {own_default}"
         );
         Ok(())
     }
@@ -803,7 +863,10 @@ mod tests {
             current_unix_millis()
         ));
         fs::write(&path, format!("Loading weights: 90%\r{exception}\n"))?;
-        let context = startup_log_context(Some(path.as_path()));
+        let context = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
         fs::remove_file(&path).ok();
 
         assert!(
@@ -871,7 +934,10 @@ mod tests {
             current_unix_millis()
         ));
         fs::write(&path, format!("{repaint}\n"))?;
-        let context = startup_log_context(Some(path.as_path()));
+        let context = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
         fs::remove_file(&path).ok();
 
         // Branch 1 — the hint is computed from the *raw* tail. There the segment
@@ -939,7 +1005,10 @@ mod tests {
 
         // Read 1 — the engine. The raw segment carries escapes, so the guard
         // rejects it and the canonical symptom is printed.
-        let context = startup_log_context(Some(path.as_path()));
+        let context = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
         assert!(
             context.contains(&format!(
                 "`{} '{}'`",
@@ -1068,7 +1137,10 @@ mod tests {
         fs::write(&path, &log)?;
 
         // Read 1 — the engine. It sees the OOM and says so.
-        let context = startup_log_context(Some(path.as_path()));
+        let context = startup_log_context(
+            Some(path.as_path()),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
         assert!(
             context.contains(rocm_core::VLLM_OOM_DETECTED_PREFIX),
             "the engine must diagnose this OOM, or the test proves nothing: {context:?}"
@@ -1105,7 +1177,8 @@ mod tests {
         let unrelated = "ValueError: model architecture 'FooForCausalLM' is not supported";
         assert!(!detects_oom(unrelated));
         assert!(
-            oom_utilization_hint(unrelated).is_empty(),
+            oom_utilization_hint(unrelated, rocm_core::VllmMemoryReservation::VllmDefault)
+                .is_empty(),
             "non-OOM failures must not carry a memory hint"
         );
 
@@ -1116,7 +1189,8 @@ mod tests {
         let wrapper_only = "ERROR Engine core initialization failed";
         assert!(!detects_oom(wrapper_only));
         assert!(
-            oom_utilization_hint(wrapper_only).is_empty(),
+            oom_utilization_hint(wrapper_only, rocm_core::VllmMemoryReservation::VllmDefault)
+                .is_empty(),
             "the generic EngineCore wrapper alone must not be treated as OOM"
         );
     }
@@ -1154,7 +1228,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("vllm.log");
         std::fs::write(&log, IMPORT_TRACEBACK).expect("write log");
-        let context = startup_log_context(Some(&log));
+        let context =
+            startup_log_context(Some(&log), rocm_core::VllmMemoryReservation::VllmDefault);
         assert!(
             context.contains("Startup log, last 80 lines as the terminal drew them:"),
             "{context}"
@@ -1298,7 +1373,7 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("vllm.log");
         std::fs::write(&log, tail).expect("write log");
-        startup_log_context(Some(&log))
+        startup_log_context(Some(&log), rocm_core::VllmMemoryReservation::VllmDefault)
     }
 
     #[test]
@@ -1735,6 +1810,7 @@ WARNING Failed to import from vllm._C with ImportError('libtorch_cuda.so: cannot
         let message = fatal_startup_message(
             "ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception",
             Some(&path),
+            rocm_core::VllmMemoryReservation::VllmDefault,
         );
         assert!(
             message.starts_with(&format!(

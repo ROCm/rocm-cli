@@ -6,6 +6,7 @@
 //! line-by-line rendering of its [`ManagedLaunchReport`].
 
 use super::endpoint_auth::drop_orphaned_endpoint_key_on_already_running;
+use super::launch_recipe::RequestedRecipe;
 use super::readiness::{
     StopWatch, died_during_wait, finalize_managed_launch_readiness, record_wait_outcome,
     service_pid_is_alive, settle_ended_launch, wait_for_launch_startup, wait_for_record_ready,
@@ -21,7 +22,7 @@ use crate::status_for_readiness;
 use anyhow::Result;
 use rocm_core::format_http_base_url;
 use rocm_core::{AppPaths, EndpointReadiness};
-use rocm_engine_protocol::{DevicePolicy, EngineRecipeHint, ResolveModelResponse};
+use rocm_engine_protocol::{DevicePolicy, ResolveModelResponse};
 use std::fmt::Write as _;
 #[cfg(windows)]
 use std::thread;
@@ -41,7 +42,7 @@ use std::time::Duration;
 /// failure (the readiness wait, `record.write()`) leaves a record a live child actually owns, so it
 /// must not also wipe that key.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_managed_service(
+pub(crate) fn start_managed_service<'a>(
     paths: &AppPaths,
     engine: &str,
     service_id: &str,
@@ -53,7 +54,7 @@ pub(crate) fn start_managed_service(
     gpu_indices: &[u32],
     runtime_id: Option<&str>,
     env_id: Option<&str>,
-    engine_recipe: Option<&EngineRecipeHint>,
+    engine_recipe: impl Into<RequestedRecipe<'a>>,
     endpoint_api_key: Option<&str>,
     launch_lock: rocm_core::FileLock,
     require_api_key: bool,
@@ -63,6 +64,7 @@ pub(crate) fn start_managed_service(
     on_wait_begin: &mut dyn FnMut(&str, u16),
     on_view: &mut dyn FnMut(&ServeStartupView),
 ) -> Result<ManagedLaunchReport> {
+    let engine_recipe: RequestedRecipe<'_> = engine_recipe.into();
     // `--wait` keeps the label it started with: its wait reports no stage.
     let steady = ServeStartupView {
         phase: ServeStartupPhase::Unreachable,
@@ -85,47 +87,50 @@ pub(crate) fn start_managed_service(
             gpu_indices,
             runtime_id,
             env_id,
+            engine_recipe,
         );
     }
-    let (mut record, child_pid, mut liveness) = match spawn_managed_engine_child(
-        paths,
-        engine,
-        service_id,
-        requested_model,
-        resolve,
-        host,
-        port_request,
-        device_policy,
-        gpu_indices,
-        runtime_id,
-        env_id,
-        engine_recipe,
-        require_api_key,
-        gpu_refusal_waived_for_reuse,
-    )
-    .inspect_err(|_| {
-        drop_orphaned_endpoint_key_on_already_running(paths, service_id, endpoint_api_key);
-    })? {
-        ManagedSpawn::AlreadyRunning(report) => {
-            // `--wait` applies to a service that is still starting too: the
-            // natural retry after `rocm serve m` printed `starting`.
-            drop(launch_lock);
-            return wait_on_existing_service(
-                paths,
-                report,
-                wait_until_ready,
-                on_wait_begin,
-                &mut |_elapsed| {
-                    on_view(&steady);
-                },
-            );
-        }
-        ManagedSpawn::Spawned {
-            record,
-            child_pid,
-            liveness,
-        } => (*record, child_pid, liveness),
-    };
+    let (mut record, child_pid, mut liveness, shared_memory_default) =
+        match spawn_managed_engine_child(
+            paths,
+            engine,
+            service_id,
+            requested_model,
+            resolve,
+            host,
+            port_request,
+            device_policy,
+            gpu_indices,
+            runtime_id,
+            env_id,
+            engine_recipe,
+            require_api_key,
+            gpu_refusal_waived_for_reuse,
+        )
+        .inspect_err(|_| {
+            drop_orphaned_endpoint_key_on_already_running(paths, service_id, endpoint_api_key);
+        })? {
+            ManagedSpawn::AlreadyRunning(report) => {
+                // `--wait` applies to a service that is still starting too: the
+                // natural retry after `rocm serve m` printed `starting`.
+                drop(launch_lock);
+                return wait_on_existing_service(
+                    paths,
+                    report,
+                    wait_until_ready,
+                    on_wait_begin,
+                    &mut |_elapsed| {
+                        on_view(&steady);
+                    },
+                );
+            }
+            ManagedSpawn::Spawned {
+                record,
+                child_pid,
+                liveness,
+                shared_memory_default,
+            } => (*record, child_pid, liveness, shared_memory_default),
+        };
     // The transaction resolved the request to one concrete port; everything
     // below — readiness, the endpoint URL, the audit line — uses that.
     let port = record.port;
@@ -182,6 +187,7 @@ pub(crate) fn start_managed_service(
         readiness,
         false,
         service_pid_is_alive,
+        shared_memory_default,
     ) {
         return Err(error);
     }
@@ -197,7 +203,14 @@ pub(crate) fn start_managed_service(
         let message = stop.user_message(requested_model, engine, service_id);
         let why = format!("{:?}", stop.reason);
         return Err(serve_progress::ServeStartupFailed {
-            message: settle_ended_launch(paths, service_id, &why, message, &service_pid_is_alive),
+            message: settle_ended_launch(
+                paths,
+                service_id,
+                &why,
+                message,
+                &service_pid_is_alive,
+                shared_memory_default,
+            ),
             server_running: false,
         }
         .into());
@@ -268,6 +281,7 @@ pub(crate) fn start_managed_service(
         child_pid: Some(child_pid),
         log_path: Some(record.log_path),
         manifest_path: Some(record.manifest_path),
+        shared_memory_default,
     })
 }
 
@@ -794,6 +808,7 @@ mod tests {
                     &[],
                     None,
                     None,
+                    false,
                     None,
                     launch_lock,
                     false,

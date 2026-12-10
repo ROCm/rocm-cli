@@ -3026,6 +3026,17 @@ exit 1
         let (root, paths) = test_paths("python-install-env");
         let env = uv_python_install_env(&paths);
         let ambient_dir = std::env::var_os("UV_PYTHON_INSTALL_DIR").is_some();
+        // Resolved through symlinks while `root` still exists: `uv_command_env`
+        // now does the same before handing `UV_PYTHON_INSTALL_DIR` to `uv` (see
+        // `managed_python_dir` in `crates/rocm-core/src/uv.rs`, ROCMAI-1591), and
+        // `resolve_path_through_symlinks` only dereferences a symlink whose
+        // target is there to find — a plain, unresolved join would pass here on
+        // an ordinary host and still fail wherever the test work dir itself is
+        // reached through one (this repo's own `ROCM_TEST_WORK_DIR`, or a
+        // symlinked `$TMPDIR`, included).
+        let expected_python_dir = rocm_core::runtime::resolve_path_through_symlinks(
+            &rocm_core::runtime::normalize_runtime_path_for_host(&paths.data_dir).join("python"),
+        );
         fs::remove_dir_all(root).ok();
         let value_of = |key: &str| {
             env.iter()
@@ -3039,10 +3050,7 @@ exit 1
             // an unset one means the managed `python` leaf must be handed to uv.
             assert_eq!(
                 value_of("UV_PYTHON_INSTALL_DIR").map(PathBuf::from),
-                Some(
-                    rocm_core::runtime::normalize_runtime_path_for_host(&paths.data_dir)
-                        .join("python")
-                )
+                Some(expected_python_dir)
             );
         }
     }
@@ -3081,7 +3089,15 @@ exit 1
         let version = managed_python_version(requirement);
         let result = ensure_managed_python(&paths, requirement, version.clone());
         let calls = fs::read_to_string(&log).unwrap_or_default();
-        let expected_dir = paths.data_dir.join("python");
+        // Resolved through symlinks, the same way `managed_python_dir` resolves
+        // what it hands `uv` (see the same fix in
+        // `python_install_env_turns_launchers_and_registry_off_on_every_platform`
+        // above, and ROCMAI-1591):
+        // a bare join passes on an ordinary host and fails wherever the test work
+        // dir itself is reached through a link.
+        let expected_dir = rocm_core::runtime::resolve_path_through_symlinks(
+            &rocm_core::runtime::normalize_runtime_path_for_host(&paths.data_dir).join("python"),
+        );
         fs::remove_dir_all(root).ok();
         assert!(result.is_ok(), "install failed");
         let install = calls

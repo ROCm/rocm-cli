@@ -25,7 +25,7 @@ serving is Linux or WSL2 only (see
 
 ```{include} ../../../README.md
 :start-after: "only (see [docs/vllm.md](docs/vllm.md))."
-:end-before: "> [!IMPORTANT]"
+:end-before: "## Manifesto"
 ```
 
 ```{include} ../../../README.md

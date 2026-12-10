@@ -101,8 +101,8 @@ runs:
             # checks every `rocm ...` command in README.md, docs/ and skills/;
             # `rocm` compiles in the assistant skill; xtask reads the pinned
             # release key under docs/keys, docs/architecture.md
-            # (`check-architecture-doc`), docs/ci-hardware-testing.md and
-            # others; `cargo xtask eval-fixtures --check` reads
+            # (`check-architecture-doc`) and others;
+            # `cargo xtask eval-fixtures --check` reads
             # skills/rocm-doctor/evals/.
             - 'README.md'
             - 'docs/**'

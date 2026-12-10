@@ -49,9 +49,10 @@ use crate::disk_space::format_bytes;
 
 /// Longest a [`StepProgress`] stays silent.
 ///
-/// Kept under the ten seconds the install-progress requirement allows so
-/// scheduling jitter still lands inside it;
-/// `heartbeat_period_stays_inside_the_silence_budget` pins that.
+/// Kept under ten seconds, the longest silence the README promises for an engine
+/// install ("not quiet for more than about ten seconds"), so scheduling jitter
+/// still lands inside it; `heartbeat_period_stays_inside_the_silence_budget` pins
+/// that.
 pub const HEARTBEAT_PERIOD: Duration = Duration::from_secs(8);
 
 /// Fewest seconds between two throttled progress lines. Below
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn heartbeat_period_stays_inside_the_silence_budget() {
-        // The install-progress requirement: no silent gap beyond about ten seconds.
+        // The README's promise: no silent gap beyond about ten seconds.
         assert!(HEARTBEAT_PERIOD <= Duration::from_secs(10));
         assert!(MIN_PROGRESS_INTERVAL < HEARTBEAT_PERIOD);
     }
