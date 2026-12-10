@@ -1070,11 +1070,16 @@ mod tests {
         let (endpoint, server) = serve(|stream| {
             // More fields than `ureq` reads (100): its `BadHeader` comes after the
             // request was sent, unlike the one it raises for a request header.
-            stream.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+            // The client resets the connection as soon as it counts the 101st
+            // field, so the head goes out in one write whose result is ignored:
+            // what is under test is how the client classifies the head, not
+            // whether every byte of it arrived.
+            let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
             for index in 0..150 {
-                write!(stream, "X-Field-{index}: x\r\n").unwrap();
+                write!(head, "X-Field-{index}: x\r\n").unwrap();
             }
-            stream.write_all(b"\r\n").unwrap();
+            head.extend_from_slice(b"\r\n");
+            let _ = stream.write_all(&head);
         });
         let error = install_backend_at(
             &endpoint,
