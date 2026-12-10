@@ -4,8 +4,8 @@
 
 //! The checks on the host's configuration that run on more than one platform:
 //! wheel architecture, the HSA override, `PATH`, the wheel's ROCm against the
-//! system's, an integrated GPU beside a discrete one, and GPUs ROCm does not
-//! support.
+//! system's, an integrated GPU beside a discrete one, GPUs ROCm does not
+//! support, and an AMD GPU beside an NVIDIA one.
 
 use super::scoring::{
     KEYWORDS_INVALID_ISA, KEYWORDS_LIB_MISMATCH, KEYWORDS_PAGE_FAULT, KEYWORDS_PATH_MISSING,
@@ -861,6 +861,14 @@ fn release_line(s: &str) -> Option<String> {
     Some(format!("{}.{}", &caps[1], &caps[2]))
 }
 
+/// The part of the evidence line fix-9 adds, when no device mask is set, that
+/// does not vary with the platform.
+///
+/// fix-9 builds the line from this constant, so a test that asserts a
+/// diagnosis lacks it (the e2e scenarios for a set visibility variable) cannot
+/// drift from the wording and pass vacuously.
+pub const IGPU_BOTH_GPUS_VISIBLE_EVIDENCE: &str = "runtime sees BOTH GPUs";
+
 pub(super) fn check_9_igpu_dgpu_collision(e: &Examination, symptom: &str) -> Diagnosis {
     if !(e.has_apu && e.has_discrete_amd) {
         return zero("fix-9-igpu-dgpu", "iGPU+dGPU collision");
@@ -870,7 +878,7 @@ pub(super) fn check_9_igpu_dgpu_collision(e: &Examination, symptom: &str) -> Dia
     if !device_mask_is_set(e) {
         score += 25;
         evidence.push(format!(
-            "no {} is set; runtime sees BOTH GPUs",
+            "no {} is set; {IGPU_BOTH_GPUS_VISIBLE_EVIDENCE}",
             device_mask_names(e, "or")
         ));
     }
@@ -1047,10 +1055,144 @@ pub(super) fn check_20_gpu_unsupported_by_rocm(e: &Examination, _symptom: &str) 
     )
 }
 
+/// fix-26's id. Named here because [`super::report`] decides when it is advice.
+pub(super) const MIXED_VENDOR_FIX_ID: &str = "fix-26-mixed-vendor-gpus";
+
+/// fix-26's score as advice: below [`super::MIN_SCORE_FOR_MATCH`] on purpose,
+/// because on its own the host state says what HIP reads, not that it caused
+/// the failure.
+pub(super) const MIXED_VENDOR_ADVICE_SCORE: i32 = 30;
+
+/// fix-26's score when the pasted error is the failure its host state
+/// produces whatever the machine has: vLLM's refusal of differing lists, or no
+/// device under an empty CUDA list.
+pub(super) const MIXED_VENDOR_CAUSE_SCORE: i32 = 75;
+
+/// vLLM's refusal when `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` differ
+/// (`_sync_hip_cuda_env_vars` in its `vllm/platforms/rocm.py`), lowercased.
+const VLLM_VISIBILITY_CONFLICT_PATTERN: &str = r"inconsistent gpu visibility env vars";
+
+/// What a ROCm program prints when HIP sees no GPU, lowercased.
+const NO_HIP_DEVICE_PATTERN: &str =
+    r"(hiperrornodevice|no hip gpus are available|no rocm-capable device)";
+
+/// A CUDA device list reaching ROCm programs on a machine with an AMD GPU and
+/// an NVIDIA GPU.
+///
+/// HIP reads `CUDA_VISIBLE_DEVICES` as well as its own variable: it takes
+/// `HIP_VISIBLE_DEVICES` whenever that is set and `CUDA_VISIBLE_DEVICES`
+/// otherwise (the device-list choice in the ROCm runtime's `rocclr`, in
+/// `device/rocm/rocdevice.cpp` on Linux and `device/pal/paldevice.cpp` on
+/// Windows). A set but empty variable counts as set and selects no GPU: rocclr's
+/// flag loader (`utils/flags.cpp`) stores it as a space, which no device list
+/// accepts. A list written for the NVIDIA GPU therefore also picks the AMD
+/// GPUs. vLLM on ROCm refuses to start when the two variables are both
+/// non-empty and different (`_sync_hip_cuda_env_vars` in its
+/// `vllm/platforms/rocm.py`, which reads an empty value as unset); `rocm serve`
+/// sets `HIP_VISIBLE_DEVICES` for its vLLM engine (`apply_gpu_visibility` in
+/// `rocm-engine-protocol`), so an inherited CUDA list meets that check there
+/// even when the shell sets no HIP list.
+///
+/// Advice unless the pasted error confirms it. Which AMD GPUs a non-empty list
+/// leaves HIP depends on how rocclr parses it on each platform and on GPUs this
+/// examination cannot count the way HIP does, so the entry states what HIP
+/// reads and predicts nothing; [`super::report`]'s `is_advice_only` keeps it
+/// from standing in for the upstream route. It is a cause only where the paste
+/// is the failure the setting produces on any machine: vLLM's refusal while a
+/// non-empty CUDA list is set on Linux, or a no-device error under an empty
+/// CUDA list. With `HIP_VISIBLE_DEVICES` set, HIP ignores the CUDA list, so
+/// only the vLLM conflict is left, and vLLM does not run on native Windows.
+pub(super) fn check_26_mixed_vendor_gpus(e: &Examination, symptom: &str) -> Diagnosis {
+    const TITLE: &str =
+        "A CUDA device list reaches ROCm programs on a machine with AMD and NVIDIA GPUs";
+
+    if !(e.has_nvidia_gpu && amd_gpu_count(e) > 0) {
+        return zero(MIXED_VENDOR_FIX_ID, TITLE);
+    }
+    let Some(cuda) = e.env.get("CUDA_VISIBLE_DEVICES") else {
+        return zero(MIXED_VENDOR_FIX_ID, TITLE);
+    };
+    let windows = e.os_family == "windows";
+    let (finding, confirmed_by) = match e.env.get("HIP_VISIBLE_DEVICES") {
+        // HIP reads its own variable. An empty one hides every AMD GPU whatever
+        // the CUDA list says, which is not this entry's to report, and vLLM
+        // reads an empty value as unset, so only two non-empty, different lists
+        // conflict.
+        Some(hip) => {
+            if hip.is_empty() || cuda.is_empty() || hip == cuda || windows {
+                return zero(MIXED_VENDOR_FIX_ID, TITLE);
+            }
+            (
+                format!(
+                    "HIP_VISIBLE_DEVICES={hip} and CUDA_VISIBLE_DEVICES={cuda} are both set and \
+                     differ: HIP reads only HIP_VISIBLE_DEVICES, and vLLM refuses to start when \
+                     the two are non-empty and differ"
+                ),
+                VLLM_VISIBILITY_CONFLICT_PATTERN,
+            )
+        }
+        None if cuda.is_empty() => (
+            "CUDA_VISIBLE_DEVICES is set but empty and HIP_VISIBLE_DEVICES is unset, so HIP \
+             reads the empty list and sees no AMD GPU"
+                .to_owned(),
+            NO_HIP_DEVICE_PATTERN,
+        ),
+        None => (
+            format!(
+                "CUDA_VISIBLE_DEVICES={cuda} is set and HIP_VISIBLE_DEVICES is unset, so HIP \
+                 reads it as its own list of AMD GPUs; an index HIP does not have, or an NVIDIA \
+                 GPU UUID, first in the list hides every AMD GPU"
+            ),
+            // Whether this list leaves HIP a GPU depends on the count HIP sees,
+            // so no no-device paste confirms it. vLLM's refusal does on Linux:
+            // something set HIP_VISIBLE_DEVICES for the process that refused,
+            // as `rocm serve` does for its vLLM engine.
+            if windows {
+                ""
+            } else {
+                VLLM_VISIBILITY_CONFLICT_PATTERN
+            },
+        ),
+    };
+    let mut evidence = vec![
+        "machine has both an AMD GPU and an NVIDIA GPU".to_owned(),
+        finding,
+    ];
+    let score = if !confirmed_by.is_empty() && symptom_matches(symptom, confirmed_by) {
+        evidence.push("the pasted error is the failure this setting produces".to_owned());
+        MIXED_VENDOR_CAUSE_SCORE
+    } else {
+        MIXED_VENDOR_ADVICE_SCORE
+    };
+
+    // The catalog's plan, as the `fix-26` recipe in `fix/catalog.rs` prints
+    // it; `SAME_PLAN_IDS` holds the two copies' command lines and notes
+    // together, and `the_mixed_vendor_plan_matches_the_catalog_line_for_line`
+    // the comment lines too.
+    let fix = Fix {
+        summary: "Keep CUDA_VISIBLE_DEVICES out of the environment ROCm programs start with: HIP reads it whenever HIP_VISIBLE_DEVICES is unset, and vLLM refuses to start when the two are non-empty and differ.".to_owned(),
+        commands: vec![
+            "# Linux, in the shell you start ROCm programs from:".to_owned(),
+            "unset CUDA_VISIBLE_DEVICES".to_owned(),
+            "# Windows PowerShell, in the window you start ROCm programs from:".to_owned(),
+            "Remove-Item Env:CUDA_VISIBLE_DEVICES".to_owned(),
+        ],
+        fix_id: MIXED_VENDOR_FIX_ID.to_owned(),
+        verify: "rocm diagnose".to_owned(),
+        notes: vec![
+            "If a shell profile or the user environment sets CUDA_VISIBLE_DEVICES, remove it there and set it on the NVIDIA programs' own command lines instead, so ROCm programs never inherit it.".to_owned(),
+            "To choose among AMD GPUs, set HIP_VISIBLE_DEVICES. HIP numbers only the AMD GPUs, from 0, in the order rocminfo (Linux) or hipInfo (Windows) lists them; rocminfo also lists CPU agents, which HIP does not count.".to_owned(),
+            "Run the verify line in a shell that no longer has CUDA_VISIBLE_DEVICES: there rocm diagnose stops listing this entry.".to_owned(),
+        ],
+        ..Fix::default()
+    };
+    finalize(MIXED_VENDOR_FIX_ID, TITLE, score, evidence, fix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnose::test_support::{igpu_dgpu_host, linux_base, wsl_base};
+    use crate::diagnose::test_support::{igpu_dgpu_host, linux_base, mixed_vendor_host, wsl_base};
     #[cfg(unix)]
     use crate::diagnose::test_support::{run_in_sh, stub_bin_dir};
     use crate::diagnose::{
@@ -3028,5 +3170,376 @@ mod tests {
             fix.notes
                 .contains(&crate::fix::ARCH_SDK_INSTALL_NOTE.to_owned())
         );
+    }
+
+    /// Environment variables a test row sets, as `(name, value)` pairs.
+    type Vars<'a> = &'a [(&'a str, &'a str)];
+
+    /// Every state of the variables fix-26 reads, on both platforms it runs on,
+    /// with no symptom: whether it is listed, and the evidence line that says
+    /// why. A set but empty variable is set (rocclr's `utils/flags.cpp`).
+    #[test]
+    fn the_mixed_vendor_entry_follows_the_variables_hip_and_vllm_read() {
+        const ADVICE: i32 = MIXED_VENDOR_ADVICE_SCORE;
+        // (variables, Linux score, Windows score, a phrase the evidence must carry)
+        let rows: &[(Vars, i32, i32, &str)] = &[
+            (&[], 0, 0, ""),
+            // HIP reads the CUDA list, whatever it leaves.
+            (
+                &[("CUDA_VISIBLE_DEVICES", "0")],
+                ADVICE,
+                ADVICE,
+                "CUDA_VISIBLE_DEVICES=0 is set and HIP_VISIBLE_DEVICES is unset",
+            ),
+            // An empty list leaves HIP no GPU on any machine; other lists are
+            // read, not judged, since rocclr strips quotes and parses each
+            // platform differently.
+            (
+                &[("CUDA_VISIBLE_DEVICES", "")],
+                ADVICE,
+                ADVICE,
+                "set but empty",
+            ),
+            (
+                &[("CUDA_VISIBLE_DEVICES", "-1")],
+                ADVICE,
+                ADVICE,
+                "an index HIP does not have",
+            ),
+            (
+                &[("CUDA_VISIBLE_DEVICES", "\"0\"")],
+                ADVICE,
+                ADVICE,
+                "an index HIP does not have",
+            ),
+            // A UUID may name an AMD GPU, so it is only read, not judged.
+            (
+                &[("CUDA_VISIBLE_DEVICES", "GPU-8f3a1c2e")],
+                ADVICE,
+                ADVICE,
+                "an index HIP does not have, or an NVIDIA GPU UUID",
+            ),
+            // HIP_VISIBLE_DEVICES set, even empty: HIP ignores the CUDA list.
+            // vLLM refuses to start only when two non-empty lists differ, and
+            // does not run on native Windows.
+            (&[("HIP_VISIBLE_DEVICES", "0")], 0, 0, ""),
+            (
+                &[("HIP_VISIBLE_DEVICES", ""), ("CUDA_VISIBLE_DEVICES", "1")],
+                0,
+                0,
+                "",
+            ),
+            (
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "")],
+                0,
+                0,
+                "",
+            ),
+            (
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "0")],
+                0,
+                0,
+                "",
+            ),
+            (
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+                ADVICE,
+                0,
+                "are both set and differ",
+            ),
+        ];
+        for (env, linux, windows, phrase) in rows {
+            for (os, score) in [("linux", *linux), ("windows", *windows)] {
+                let d = check_26_mixed_vendor_gpus(&mixed_vendor_host(os, env), "");
+                assert_eq!(d.id, MIXED_VENDOR_FIX_ID);
+                assert_eq!(d.score, score, "{os} {env:?}: {:?}", d.evidence);
+                if score == 0 {
+                    assert!(
+                        d.fix.is_none(),
+                        "{os} {env:?}: a zero entry carries no plan"
+                    );
+                    continue;
+                }
+                assert!(
+                    d.evidence.iter().any(|line| line.contains(phrase)),
+                    "{os} {env:?}: no evidence line says {phrase:?}: {:?}",
+                    d.evidence
+                );
+                let fix = d.fix.expect("a listed entry carries a plan");
+                assert!(
+                    fix.commands
+                        .iter()
+                        .any(|c| c == "unset CUDA_VISIBLE_DEVICES")
+                        && fix
+                            .commands
+                            .iter()
+                            .any(|c| c == "Remove-Item Env:CUDA_VISIBLE_DEVICES"),
+                    "{os} {env:?}: the plan must take the list away on both platforms: {:?}",
+                    fix.commands
+                );
+            }
+        }
+        const {
+            assert!(
+                0 < ADVICE && ADVICE < MIN_SCORE_FOR_MATCH,
+                "fix-26 on host state alone is advice, never a match"
+            );
+        }
+    }
+
+    /// The pasted error turns the entry into a cause only where the host state
+    /// produces that error on any machine: vLLM's refusal while a non-empty CUDA
+    /// list is set on Linux, and no device under an empty CUDA list. A
+    /// non-empty list's outcome depends on how many GPUs HIP sees and how rocclr
+    /// parses it, so a no-device paste leaves it advice.
+    #[test]
+    fn the_mixed_vendor_entry_is_a_cause_only_where_the_paste_confirms_it() {
+        let vllm = "ValueError: Inconsistent GPU visibility env vars: \
+                    HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'.";
+        let no_device = "RuntimeError: No HIP GPUs are available";
+        let rows: &[(&str, Vars, &str, i32)] = &[
+            (
+                "linux",
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+                vllm,
+                MIXED_VENDOR_CAUSE_SCORE,
+            ),
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "")],
+                no_device,
+                MIXED_VENDOR_CAUSE_SCORE,
+            ),
+            (
+                "windows",
+                &[("CUDA_VISIBLE_DEVICES", "")],
+                no_device,
+                MIXED_VENDOR_CAUSE_SCORE,
+            ),
+            // `rocm serve` sets HIP_VISIBLE_DEVICES for its vLLM engine, so the
+            // refusal comes with only a CUDA list in the user's shell.
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "1")],
+                vllm,
+                MIXED_VENDOR_CAUSE_SCORE,
+            ),
+            // The wrong error for the state, a list whose outcome needs the
+            // count or the parser, or vLLM on native Windows.
+            (
+                "linux",
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+                no_device,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "")],
+                vllm,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "1")],
+                no_device,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "-1")],
+                no_device,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+            (
+                "linux",
+                &[("CUDA_VISIBLE_DEVICES", "\"0\"")],
+                no_device,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+            (
+                "windows",
+                &[("CUDA_VISIBLE_DEVICES", "1")],
+                vllm,
+                MIXED_VENDOR_ADVICE_SCORE,
+            ),
+        ];
+        for (os, env, symptom, score) in rows {
+            let d = check_26_mixed_vendor_gpus(&mixed_vendor_host(os, env), symptom);
+            assert_eq!(
+                d.score, *score,
+                "{os} {env:?} {symptom:?}: {:?}",
+                d.evidence
+            );
+        }
+        // Through `diagnose`: the confirmed entry is a match and the text
+        // report names it as the cause.
+        let report = diagnose(
+            &mixed_vendor_host(
+                "linux",
+                &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+            ),
+            vllm,
+        );
+        assert!(report.has_match);
+        let text = render_report_text(&report, 5);
+        assert!(
+            !text.contains("no known misconfiguration matched"),
+            "{text}"
+        );
+        assert!(text.contains(MIXED_VENDOR_FIX_ID), "{text}");
+    }
+
+    /// Both vendors have to be there: one alone has nothing to confuse. The
+    /// variables are ones that list the entry on a machine with both.
+    #[test]
+    fn the_mixed_vendor_entry_needs_an_amd_and_an_nvidia_gpu() {
+        let cuda = [("CUDA_VISIBLE_DEVICES", "1")];
+        assert_eq!(
+            check_26_mixed_vendor_gpus(&mixed_vendor_host("linux", &cuda), "").score,
+            MIXED_VENDOR_ADVICE_SCORE,
+            "fixture: both vendors list the entry"
+        );
+        let mut amd_only = mixed_vendor_host("linux", &cuda);
+        amd_only.has_nvidia_gpu = false;
+        amd_only.gpus.retain(|g| g.is_amd);
+        let mut nvidia_only = mixed_vendor_host("linux", &cuda);
+        nvidia_only.has_amd_gpu = false;
+        nvidia_only.has_discrete_amd = false;
+        nvidia_only.gpus.retain(|g| !g.is_amd);
+        for (what, e) in [("AMD only", amd_only), ("NVIDIA only", nvidia_only)] {
+            assert_eq!(check_26_mixed_vendor_gpus(&e, "").score, 0, "{what}");
+        }
+    }
+
+    /// Advice, not a cause: on a machine where it is the only entry and the
+    /// paste does not confirm it, the text report still says nothing matched
+    /// and routes upstream, and never calls it the top-ranked cause.
+    #[test]
+    fn the_mixed_vendor_entry_is_advice_and_keeps_the_upstream_route() {
+        for os in ["linux", "windows"] {
+            let report = diagnose(
+                &mixed_vendor_host(os, &[("CUDA_VISIBLE_DEVICES", "1")]),
+                "my app crashed with error 0xdeadbeef",
+            );
+            assert!(
+                report.matched.iter().any(|d| d.id == MIXED_VENDOR_FIX_ID),
+                "{os}: listed"
+            );
+            assert!(!report.has_match, "{os}: advice never sets has_match");
+            let text = render_report_text(&report, 5);
+            assert!(
+                text.contains("no known misconfiguration matched"),
+                "{os}: {text}"
+            );
+            assert!(
+                !text.contains(&format!(
+                    "run `rocm fix {MIXED_VENDOR_FIX_ID}` (the top-ranked"
+                )),
+                "{os}: {text}"
+            );
+        }
+    }
+
+    /// What the plan's note promises, held against `diagnose` itself: with the
+    /// list gone from the environment, the entry is no longer listed. And
+    /// WSL2, which lists no GPUs, never runs it.
+    #[test]
+    fn diagnose_stops_listing_the_mixed_vendor_entry_once_the_list_is_unset() {
+        let listed = |e: &Examination| {
+            diagnose(e, "")
+                .matched
+                .iter()
+                .any(|d| d.id == MIXED_VENDOR_FIX_ID)
+        };
+        for os in ["linux", "windows"] {
+            let masked = mixed_vendor_host(os, &[("CUDA_VISIBLE_DEVICES", "1")]);
+            let report = diagnose(&masked, "");
+            let fix = report
+                .matched
+                .iter()
+                .find(|d| d.id == MIXED_VENDOR_FIX_ID)
+                .and_then(|d| d.fix.as_ref())
+                .expect("listed with its plan");
+            assert!(
+                fix.notes
+                    .iter()
+                    .any(|n| n.contains("stops listing this entry")),
+                "{:?}",
+                fix.notes
+            );
+            assert!(
+                !listed(&mixed_vendor_host(os, &[])),
+                "{os}: the note says unsetting removes it"
+            );
+        }
+        let mut wsl = wsl_base();
+        wsl.has_nvidia_gpu = true;
+        wsl.gpus = mixed_vendor_host("linux", &[]).gpus;
+        wsl.env
+            .insert("CUDA_VISIBLE_DEVICES".to_owned(), "1".to_owned());
+        assert!(!listed(&wsl), "the catalog does not run fix-26 on WSL2");
+    }
+
+    /// fix-9 counts any of the variables that narrow what HIP sees, set even to
+    /// nothing, rather than saying the runtime sees both GPUs.
+    #[test]
+    fn the_igpu_entry_counts_every_variable_that_narrows_what_hip_sees() {
+        let unpinned = check_9_igpu_dgpu_collision(&igpu_dgpu_host("linux"), "");
+        assert!(
+            unpinned
+                .evidence
+                .iter()
+                .any(|l| l.contains(IGPU_BOTH_GPUS_VISIBLE_EVIDENCE)),
+            "{:?}",
+            unpinned.evidence
+        );
+        for (name, value) in [
+            ("CUDA_VISIBLE_DEVICES", "1"),
+            ("CUDA_VISIBLE_DEVICES", ""),
+            ("HIP_VISIBLE_DEVICES", ""),
+            ("ROCR_VISIBLE_DEVICES", ""),
+            ("HIP_VISIBLE_DEVICES", "1"),
+        ] {
+            let mut e = igpu_dgpu_host("linux");
+            e.env.insert(name.to_owned(), value.to_owned());
+            let narrowed = check_9_igpu_dgpu_collision(&e, "");
+            assert_eq!(
+                narrowed.score,
+                unpinned.score - 25,
+                "{name}={value:?}: {:?}",
+                narrowed.evidence
+            );
+            assert!(
+                !narrowed
+                    .evidence
+                    .iter()
+                    .any(|l| l.contains(IGPU_BOTH_GPUS_VISIBLE_EVIDENCE)),
+                "{name}={value:?}: {:?}",
+                narrowed.evidence
+            );
+        }
+        // Native Windows HIP has no ROCr layer, so ROCR_VISIBLE_DEVICES narrows
+        // nothing there.
+        let windows_unpinned = check_9_igpu_dgpu_collision(&igpu_dgpu_host("windows"), "");
+        let mut rocr = igpu_dgpu_host("windows");
+        rocr.env
+            .insert("ROCR_VISIBLE_DEVICES".to_owned(), "0".to_owned());
+        assert_eq!(
+            check_9_igpu_dgpu_collision(&rocr, "").score,
+            windows_unpinned.score
+        );
+    }
+
+    /// fix-26's plan, comment lines included, is the catalog's line for line:
+    /// `SAME_PLAN_IDS` compares only the lines that run.
+    #[test]
+    fn the_mixed_vendor_plan_matches_the_catalog_line_for_line() {
+        let d = check_26_mixed_vendor_gpus(
+            &mixed_vendor_host("linux", &[("CUDA_VISIBLE_DEVICES", "1")]),
+            "",
+        );
+        let fix = d.fix.expect("listed with its plan");
+        let commands: Vec<&str> = fix.commands.iter().map(String::as_str).collect();
+        crate::fix::assert_plan_matches_the_catalog_copy(&fix.fix_id, &commands);
     }
 }

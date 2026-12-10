@@ -348,6 +348,29 @@ mod tests {
     }
 
     #[test]
+    fn windows_gpu_probe_records_an_nvidia_card_beside_an_amd_one() {
+        // `fix-26-mixed-vendor-gpus` reads both: the NVIDIA card through
+        // `has_nvidia_gpu`, the AMD one as an AMD entry in `gpus`.
+        let out = "NVIDIA GeForce RTX 3090\t32.0.15.6094\tPCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1\\4&2283f625&0&0019\n\
+                   AMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019";
+        let mut e = Examination::default();
+        parse_gpus_windows_output(out, &mut e);
+        assert!(e.has_nvidia_gpu, "{:?}", e.gpus);
+        assert_eq!(
+            e.gpus.iter().filter(|g| g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+        assert_eq!(
+            e.gpus.iter().filter(|g| !g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+    }
+
+    #[test]
     fn windows_gpu_probe_does_not_misclassify_a_rembrandt_apu_as_discrete() {
         // Regression: the PNP-id path resolves gfx1035 for a Rembrandt/
         // Barcelo-R laptop (PNP id 164d), but `gfx_is_apu_family` used to have

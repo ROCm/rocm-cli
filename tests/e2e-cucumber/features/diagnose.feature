@@ -1630,3 +1630,67 @@ Feature: Diagnosing failures and listing fixes
     Given a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one
     When the user diagnoses that desktop with rocBLAS's error for the integrated GPU pasted
     Then the paste is credited to the integrated-GPU cause, not the architecture cause
+
+  # A machine with an AMD GPU and an NVIDIA GPU, simulated rather than required:
+  # a stand-in `lspci` ahead on PATH lists one card of each vendor, and an empty
+  # host root (the mechanism diagnose-40 uses) keeps the runner's KFD nodes out
+  # and has a WSL2 lane examined as Linux. Every `rocm` run starts without the
+  # runner's GPU-visibility variables and gets only the ones the scenario sets.
+  # HIP reads CUDA_VISIBLE_DEVICES whenever HIP_VISIBLE_DEVICES is unset, so a
+  # list set for the NVIDIA card also picks the AMD ones. With no error pasted
+  # the entry is advice: it says what HIP reads without predicting which GPUs
+  # that leaves, so it scores below the match threshold. Linux only: Windows
+  # lists its GPUs through WMI, which no scenario stands in for, so the Windows
+  # side of `check_26_mixed_vendor_gpus` is covered by the unit tests in
+  # crates/rocm-core/src/diagnose/host.rs.
+  @id:diagnose-mixed-vendor-cuda-list-reaches-hip @requires-os:linux
+  Scenario: diagnose-106 - On a machine with AMD and NVIDIA GPUs, a CUDA device list that HIP reads is listed as advice with a plan that removes it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the CLI lists the CUDA device list reaching HIP as advice, not as a cause
+    And the fix named for it prints a plan that takes the list away from ROCm programs
+    And once CUDA_VISIBLE_DEVICES is unset the entry is no longer listed
+
+  # fix-9 says the runtime sees both AMD GPUs only when nothing narrows what HIP
+  # sees, and a CUDA list HIP reads does. The simulated machine adds an AMD APU
+  # (a Radeon 780M, which the marketing-name table places as an APU) to the one
+  # in diagnose-106.
+  @id:diagnose-igpu-entry-counts-a-cuda-list-hip-reads @requires-os:linux
+  Scenario: diagnose-107 - With an APU, a discrete AMD GPU and an NVIDIA GPU, a CUDA device list keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
+
+  # vLLM refuses to start when HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES
+  # differ, and `rocm serve` sets the first for its vLLM engine, so with a CUDA
+  # list in the shell the refusal is this setting's on any machine: the pasted
+  # error turns the advice into the cause, and the text report names its fix as
+  # the next step. Same simulated machine as diagnose-106. The advice side of the
+  # text report (never the top-ranked cause) is held by a unit test,
+  # `the_mixed_vendor_entry_is_advice_and_keeps_the_upstream_route` in
+  # diagnose/host.rs: on a real runner other host entries outrank the advice
+  # score, so a scenario could not tell the two apart.
+  @id:diagnose-mixed-vendor-vllm-refusal-is-the-cause @requires-os:linux
+  Scenario: diagnose-108 - On a machine with AMD and NVIDIA GPUs, vLLM's refusal of differing device lists is reported as caused by the CUDA list
+    Given a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one
+    When the user pastes "ValueError: Inconsistent GPU visibility env vars: HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'." into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "1" as the established cause
+    And the text report names its fix as the next step
+
+  # An empty CUDA list, with HIP_VISIBLE_DEVICES unset, is the list HIP reads,
+  # and it selects no GPU on any machine (rocclr's flag loader stores the empty
+  # value as a space). A no-device error pasted under it is that setting's.
+  @id:diagnose-mixed-vendor-empty-cuda-list-is-the-cause-of-no-device @requires-os:linux
+  Scenario: diagnose-109 - On a machine with AMD and NVIDIA GPUs, a no-device error under an empty CUDA device list is reported as caused by it
+    Given a machine with an AMD GPU and an NVIDIA GPU, with CUDA_VISIBLE_DEVICES set empty and no HIP one
+    When the user pastes "RuntimeError: No HIP GPUs are available" into a diagnosis of that simulated machine, in machine-readable form
+    Then the CLI reports the CUDA device list "" as the established cause
+
+  # An empty HIP_VISIBLE_DEVICES is set, not unset: HIP reads it and sees no
+  # GPU, so fix-9 must not say the runtime sees both AMD GPUs. Same simulated
+  # machine as diagnose-107.
+  @id:diagnose-igpu-entry-counts-an-empty-hip-list @requires-os:linux
+  Scenario: diagnose-110 - With an APU, a discrete AMD GPU and an NVIDIA GPU, an empty HIP_VISIBLE_DEVICES keeps fix-9 from saying HIP sees both AMD GPUs
+    Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty
+    When the user asks the CLI to diagnose that simulated machine, in machine-readable form
+    Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
