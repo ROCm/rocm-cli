@@ -799,10 +799,14 @@ Feature: Runtime configuration
   # so the refusal comes from host detection. `@requires-no-gpu` because a
   # runner with a GPU resolves a family and never reaches it, and
   # `@requires-os:linux` because the likely-cause line and `rocm diagnose`'s
-  # ranking are the Linux ones. The WSL and Windows cause lines are covered by
+  # ranking are the Linux ones, and `@requires-bare-metal` because a WSL host
+  # with the Windows-side driver reports its gfx target even when the distro has
+  # no path to the device, so the install resolves a family there (the
+  # Strix Halo WSL2 lane did) while the harness counts that host as GPU-less.
+  # The WSL and Windows cause lines are covered by
   # `no_detected_gpu_message_names_cause_and_diagnose_before_families` in
   # apps/rocm/src/therock/family.rs only.
-  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-os:linux
+  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-bare-metal @requires-os:linux
   Scenario: runtime-35 - An SDK install on a host with no visible GPU says why and points at diagnose
     When the user installs the SDK without naming a package family
     Then the install is refused because no AMD GPU was detected
