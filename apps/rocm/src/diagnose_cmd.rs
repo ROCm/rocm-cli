@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn python_given_a_relative_path_is_made_absolute() {
         let root = crate::test_support::TestRoot::new("rocm-cli-diagnose-python-bare");
-        let python = root.join("python");
+        let python = root.join(rocm_core::runtime_python_executable_name());
         rocm_core::fake_executable::write_fake_executable(&python, "#!/bin/sh\n").unwrap();
         let cwd = std::env::current_dir().unwrap();
         let relative = pathdiff_from(&cwd, &python);
