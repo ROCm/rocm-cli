@@ -13351,9 +13351,9 @@ esac
         assert_eq!(run.code, 0, "{}", run.log);
         assert_eq!(run.report, ["platform.json", "report.json"], "{}", run.log);
         assert!(!run.output.contains("skipped"), "{}", run.output);
-        // The job says which model took the lane.
+        // The job says which model took the lane, first in its summary.
         assert!(
-            run.summary.contains("Ran on a `mi325x` worker."),
+            run.summary.starts_with("## E2E on mi325x (unknown)\n"),
             "{}",
             run.summary
         );
@@ -14384,7 +14384,8 @@ esac
             assert_eq!(run.code, 0, "{model}: {}", run.log);
             assert_eq!(run.report, ["platform.json", "report.json"], "{model}");
             assert!(
-                run.summary.contains(&format!("Ran on a `{model}` worker.")),
+                run.summary
+                    .starts_with(&format!("## E2E on {model} (unknown)\n")),
                 "{model}: {}",
                 run.summary
             );
@@ -14396,6 +14397,110 @@ esac
         });
         assert_eq!(unclaimed.code, 1, "{}", unclaimed.log);
         assert!(unclaimed.report.is_empty());
+    }
+
+    /// What a reader debugging a pull request needs first is where it ran: the
+    /// GPU model, the gfx target the lane probed, and what the queue recorded of
+    /// the worker, at the top of the job summary, with the record carried into the
+    /// report for the consolidated grid.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_puts_the_hardware_first_in_the_summary() {
+        if !jq_available() {
+            return;
+        }
+        let record = r#"{"model":"mi300x","worker":"1a2b3c4d","driver_version":"6.14.14","rocm_version":"7.1.0"}"#;
+        let platform = r#"{"versions":{"gfx_target":"gfx942"}}"#;
+        let run = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/release/results/platform.json", platform),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        let mut lines = run.summary.lines();
+        assert_eq!(lines.next(), Some("## E2E on mi300x (gfx942)"));
+        assert_eq!(
+            lines.next(),
+            Some(
+                "GPU model: `mi300x` · gfx target: `gfx942` · worker: `1a2b3c4d` · host driver: `6.14.14` · host ROCm: `7.1.0`"
+            )
+        );
+        // What the steps wrote before it follows, in its order.
+        assert!(
+            run.summary.contains("### gfx942 on the queue"),
+            "{}",
+            run.summary
+        );
+        // The record goes with the report, for the grid to name the GPU from.
+        assert!(
+            run.report.contains(&"queue-hardware.json".to_string()),
+            "{:?}",
+            run.report
+        );
+        // A run with no report still says where it ran.
+        let none = run_gate_script(&Gate {
+            results: vec![("mi300x/queue-hardware.json", record)],
+            ..Gate::default()
+        });
+        assert_eq!(none.code, 1, "{}", none.log);
+        assert!(
+            none.summary.starts_with("## E2E on mi300x (unknown)\n"),
+            "{}",
+            none.summary
+        );
+        // The lane's own results are the pull request's code's: a record in them
+        // is not the queue's, and does not go with the report.
+        let forged = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/release/results/queue-hardware.json",
+                    r#"{"model":"mi355x"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(forged.code, 0, "{}", forged.log);
+        assert_eq!(forged.report, ["report.json"], "{}", forged.log);
+        assert!(
+            forged.summary.starts_with("## E2E on mi300x ("),
+            "{}",
+            forged.summary
+        );
+        // A value that is not a plain one is not printed.
+        let odd = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","worker":"x`; echo bad","driver_version":"6.14.14"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd.code, 0, "{}", odd.log);
+        assert!(!odd.summary.contains("echo bad"), "{}", odd.summary);
+        assert!(odd.summary.contains("worker: `unknown`"), "{}", odd.summary);
+        // Nor is a version that names the queue's own parts.
+        let named = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","driver_version":"6.14.14-nodename"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert!(!named.summary.contains("nodename"), "{}", named.summary);
+        assert!(
+            named.summary.contains("host driver: `unknown`"),
+            "{}",
+            named.summary
+        );
     }
 
     /// The gate's half of the queue contract is in the script and in the doc

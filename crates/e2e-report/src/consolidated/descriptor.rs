@@ -119,6 +119,15 @@ pub fn queue_lane_gpu(lane: &str) -> String {
         .map_or_else(|| lane.to_uppercase(), |(_, gpu)| (*gpu).to_owned())
 }
 
+/// The platform label of a pull request's queue lane that ran on `model`
+/// (`mi350x`): the same `MI350X (queue)` a nightly queue lane of that model gets.
+/// The lane is claimed by GPU family, so neither its artifact name nor the
+/// `platform_slug` it probed can say which GPU took it (an MI350X probes as
+/// `mi350p`); the queue's own record, beside the report, can.
+pub(super) fn pr_queue_platform(model: &str) -> String {
+    format!("{} (queue)", queue_lane_gpu(model))
+}
+
 /// The artifact name `xtask e2e-queue-import` gives a queue lane's report.
 ///
 /// For one channel, or none for a lane that reported no channel at all. The lane

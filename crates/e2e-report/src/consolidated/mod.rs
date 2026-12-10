@@ -27,10 +27,12 @@ mod test_support;
 pub use descriptor::{
     ADVISORY_QUEUE_MARKER, artifact_name_for_platform_slug, queue_artifact_name, queue_lane_gpu,
 };
-use descriptor::{Descriptor, full_platform_label, parse_descriptor, with_paren_suffix};
+use descriptor::{
+    Descriptor, full_platform_label, parse_descriptor, pr_queue_platform, with_paren_suffix,
+};
 use sidecars::{
-    CommandRecord, ManifestExpectation, PlatformManifest, PlatformVersions, parse_commands,
-    parse_platform_manifest,
+    CommandRecord, ManifestExpectation, PlatformManifest, PlatformVersions, QueueHardware,
+    parse_commands, parse_platform_manifest, parse_queue_hardware,
 };
 
 /// A single platform/job's parsed report plus its derived health.
@@ -75,6 +77,9 @@ pub(crate) struct PlatformReport {
     /// `capability` and every `expectations` entry without a second parse of
     /// the same file.
     manifest: Option<PlatformManifest>,
+    /// The worker the queue says took a pull request's lane (`queue-hardware.json`);
+    /// `None` for every other report.
+    hardware: Option<QueueHardware>,
     /// Scenario `@id` → whether it passed, from this platform's already-parsed
     /// `features`. Kept (not just folded into `tally`) so [`Grid::build`] can
     /// reconcile `manifest.expectations` against it directly, instead of
@@ -649,7 +654,16 @@ impl PlatformReport {
             .iter()
             .flat_map(|f| &f.elements)
             .any(|el| el.tags.iter().any(|t| t.name == EXPECTED_FAILURE_TAG));
-        let desc = parse_descriptor(&artifact);
+        let mut desc = parse_descriptor(&artifact);
+        // A pull request's queue lane is claimed by GPU family, so neither the
+        // artifact name nor the slug can say which GPU took it (a lane downloaded
+        // without its artifact directory is named from the slug): the queue's own
+        // record, which only the gate that uploads the report puts beside it, can.
+        let hardware = parse_queue_hardware(json_path);
+        if let Some(model) = hardware.as_ref().and_then(QueueHardware::model) {
+            desc.platform = pr_queue_platform(&model);
+            "Linux".clone_into(&mut desc.os);
+        }
         let commands = parse_commands(json_path);
         // Parsed exactly once here: `tally` and `versions` are both derived
         // from this same `manifest`, and the manifest itself is kept on
@@ -674,6 +688,7 @@ impl PlatformReport {
             tally,
             versions,
             manifest,
+            hardware,
             actual,
         }
     }
@@ -1413,6 +1428,7 @@ mod tests {
                 ..Default::default()
             },
             manifest: None,
+            hardware: None,
             actual: std::collections::HashMap::new(),
         }
     }

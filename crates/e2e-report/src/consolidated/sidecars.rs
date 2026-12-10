@@ -158,6 +158,84 @@ pub(super) struct ManifestExpectation {
     pub(super) flaky: bool,
 }
 
+/// What the queue recorded of the worker that took a pull request's lane
+/// (`queue-hardware.json`, beside `report.json`): the GPU model, an 8-digit id of
+/// the worker (a hash of its name, which is not published) and the host driver
+/// and ROCm versions from its labels. Every field is optional and is kept only if
+/// it is a plain value, since the report prints them: the queue's files are not
+/// trusted to hold nothing else.
+#[derive(Deserialize, Default, Clone)]
+pub(super) struct QueueHardware {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    worker: String,
+    #[serde(default)]
+    driver_version: String,
+    #[serde(default)]
+    rocm_version: String,
+}
+
+/// `value` if it is 1 to `max` characters of the allowed kind, else empty.
+fn plain(value: &str, max: usize, allowed: impl Fn(char) -> bool) -> String {
+    if (1..=max).contains(&value.len()) && value.chars().all(allowed) {
+        value.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+impl QueueHardware {
+    /// The GPU model, as a lane name (`mi350x`): lowercase letters, digits and
+    /// hyphens; `None` when absent or anything else.
+    pub(super) fn model(&self) -> Option<String> {
+        let model = plain(&self.model, 20, |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+        });
+        (!model.is_empty()).then_some(model)
+    }
+
+    /// "queue worker 1a2b3c4d · host driver 6.14.14 · host ROCm 7.1.0" for
+    /// the summary-matrix Platform cell, skipping what is not there. Empty when
+    /// nothing is.
+    pub(super) fn line(&self) -> String {
+        // A version is numbers: it starts with a digit and holds no word of more
+        // than 3 letters, which is where a name could be.
+        let version = |v: &str| {
+            let longest_word = v
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            if longest_word > 3 || !v.starts_with(|c: char| c.is_ascii_digit()) {
+                return String::new();
+            }
+            plain(v, 64, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | ':' | '-')
+            })
+        };
+        let worker = plain(&self.worker, 8, |c| c.is_ascii_hexdigit());
+        let parts = [
+            (!worker.is_empty()).then(|| format!("queue worker {worker}")),
+            Some(version(&self.driver_version))
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("host driver {v}")),
+            Some(version(&self.rocm_version))
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("host ROCm {v}")),
+        ];
+        join_parts(parts)
+    }
+}
+
+/// Read a platform's `queue-hardware.json` (sibling of `report.json`). Missing or
+/// unreadable = `None`: only a pull request's queue lane has one.
+pub(super) fn parse_queue_hardware(json_path: &Path) -> Option<QueueHardware> {
+    let path = json_path.with_file_name("queue-hardware.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// Read a platform's `platform.json` (sibling of `report.json`). Missing =
 /// `None` (older artifacts predating the expectation system).
 pub(super) fn parse_platform_manifest(json_path: &Path) -> Option<PlatformManifest> {

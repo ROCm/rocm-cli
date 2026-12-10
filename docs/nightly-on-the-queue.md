@@ -189,6 +189,22 @@ the constants the script is checked against):
   The gate takes the one directory that has a release report, and says in the job
   summary which model it was. A run with none, or with more than one, fails the
   gate.
+- **The hardware.** The queue side also leaves `queue-hardware.json` beside the
+  lane's `release` directory (`<model>/queue-hardware.json`): the GPU `model`, a
+  `worker` id (8 hex digits of a hash of the worker's name, which is not
+  published), and `driver_version` and `rocm_version` from the worker's labels
+  where it has them. The gate puts the model, the lane's gfx target (from the
+  report's `platform.json`) and these at the top of the job summary, as
+  `## E2E on <model> (<gfx target>)` and a line under it, also for a run that left
+  no report, and copies the record beside the report it uploads. The consolidated
+  report then names the lane for that GPU (`MI350X (queue)`, not the artifact's
+  `MI300X`, and whatever the platform the lane probed was named) and adds the
+  worker's id and host versions under it. Only the queue's record counts: one of
+  that name in the lane's own results, which the pull request's code writes, is
+  removed before the report is uploaded. A value that is
+  not a plain model name, id or version is not printed (the gate shows `unknown`).
+  The job's own name stays `E2E tests (MI325X, queue)`, so branch protection is
+  unaffected; the model is in the summary and the consolidated report.
 
 `queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
 still pending when another one of the group was dispatched, and the gate would

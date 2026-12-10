@@ -195,7 +195,8 @@ jobs:
   # runner only for its call, so the runners do not limit how many pull request
   # runs go at once. It publishes the run's release-channel report as
   # `e2e-gpu-report`, from the directory of the model that took the lane, and
-  # says which model that was in the job summary. The consolidated grid labels
+  # puts that model, its gfx target and what the queue recorded of the worker (an
+  # id, the host driver and ROCm) at the top of the job summary. The consolidated grid labels
   # that artifact "MI300X" (an MI325X lane probes as `mi300x`), so the cell reads
   # MI300X though the queue ran it on another model. The queue run is the pull
   # request's only gfx942 check.
@@ -580,11 +581,58 @@ jobs:
           done
           model="${results#step-results/}"
           model="${model%%/*}"
-          # The name is the queue side's, and is printed: a model name only.
-          if [ "$found" -eq 1 ] && [[ "$model" =~ ^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$ ]]; then
+          # What the queue recorded of the worker that took the lane, kept beside
+          # the lane's results as `queue-hardware.json`: from the one lane
+          # directory that has it, so a run with no report still says where it
+          # ran. Everything it holds is the queue side's text and is printed, so
+          # each value is checked before use and an odd one reads as unknown.
+          hw=""
+          hw_count=0
+          for file in step-results/*/queue-hardware.json; do
+            if [ -f "$file" ]; then
+              hw="$file"
+              hw_count=$((hw_count + 1))
+            fi
+          done
+          [ "$hw_count" -eq 1 ] || hw=""
+          if [ "$found" -ne 1 ] && [ -n "$hw" ]; then
+            model="${hw#step-results/}"
+            model="${model%%/*}"
+          fi
+          fact() {
+            local value=""
+            [ -n "$hw" ] && value=$(jq -r --arg k "$1" '.[$k] // empty' "$hw" 2>/dev/null | head -c 64) || true
+            # A version is numbers: no word of more than 3 letters in it.
+            if [[ "$value" =~ ^[0-9][0-9A-Za-z._+~:-]*$ ]] && ! [[ "$value" =~ [A-Za-z]{4} ]]; then echo "$value"; else echo "unknown"; fi
+          }
+          gfx=unknown
+          if [ "$found" -eq 1 ] && [ -f "${results}/platform.json" ]; then
+            value=$(jq -r '.versions.gfx_target // empty' "${results}/platform.json" 2>/dev/null | head -c 32) || true
+            [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && gfx="$value"
+          fi
+          model_label=unknown
+          [[ "$model" =~ ^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$ ]] && model_label="$model"
+          # The hardware, at the top of the job's summary: what a reader debugging
+          # a red run needs first. The summary file is appended to by the steps
+          # above, so it is rewritten with this in front.
+          {
+            echo "## E2E on ${model_label} (${gfx})"
+            echo "GPU model: \`${model_label}\` · gfx target: \`${gfx}\` · worker: \`$(fact worker)\` · host driver: \`$(fact driver_version)\` · host ROCm: \`$(fact rocm_version)\`"
+            echo
+            cat "$GITHUB_STEP_SUMMARY"
+          } > "${RUNNER_TEMP}/queue-summary-top"
+          cat "${RUNNER_TEMP}/queue-summary-top" > "$GITHUB_STEP_SUMMARY"
+          rm -f "${RUNNER_TEMP}/queue-summary-top"
+          echo "queue lane ran on a ${model_label} worker (gfx target ${gfx})"
+          # The model must be a plain model name for the results to be this job's.
+          if [ "$found" -eq 1 ] && [ "$model_label" != unknown ]; then
             cp -R "${results}/." report/
-            echo "queue lane ran on a ${model} worker"
-            echo "Ran on a \`${model}\` worker." >> "$GITHUB_STEP_SUMMARY"
+            # The grid reads the record from beside the report, to name the GPU,
+            # and only the queue's own record may be there: the lane's results are
+            # written by the pull request's code, so one of that name in them is
+            # removed, and the queue's is copied in only where it is beside them.
+            rm -f report/queue-hardware.json
+            [ -n "$hw" ] && [ "$(dirname "$hw")" = "step-results/${model}" ] && cp "$hw" report/ || true
           else
             echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
             echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
