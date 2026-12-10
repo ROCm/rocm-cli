@@ -6082,15 +6082,20 @@ fn planted_backend_dir(world: &E2eWorld) -> PathBuf {
 /// A shell script rather than a built fixture binary: what matters is how it
 /// ends, and `sh` can be made to end any way at all -- including with the signal
 /// a crashing program dies of, which no Rust fixture can produce reliably.
+///
+/// Written through [`rocm_core::fake_executable::write_fake_executable`] rather
+/// than `std::fs::write`, like every other stand-in this suite plants: up to 64
+/// scenarios run as threads of this one process, so a plain write leaves a write
+/// fd that a sibling thread's spawn can inherit, and the first run of the script
+/// fails with `ETXTBSY`. That helper writes from a short-lived child instead, so
+/// this process never holds the fd at all.
 #[cfg(unix)]
 fn plant_backend_behaving_like(world: &mut E2eWorld, script: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = planted_backend_dir(world);
     std::fs::create_dir_all(&dir).expect("create the planted backend directory");
     let binary = dir.join("llama-server");
-    std::fs::write(&binary, script).expect("write the planted backend");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-        .expect("make the planted backend executable");
+    rocm_core::fake_executable::write_fake_executable(&binary, script)
+        .expect("write the planted backend");
     world.command_env.push((
         "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY",
         binary.into_os_string(),
