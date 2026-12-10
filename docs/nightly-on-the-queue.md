@@ -84,8 +84,9 @@ does the waiting itself:
 Each step holds the queue's runner only for its call, so the runners do not
 limit how many pull request runs go at once; the queue side does. The gate
 publishes the release-channel report of the queue lane as `e2e-gpu-report`.
-The consolidated report labels that cell MI300X, since an MI325X lane probes as
-`mi300x`. Every step uploads what it left as the artifact
+The consolidated report names that cell for the GPU the queue recorded as having
+taken the lane (see *The hardware* below); without a record it falls back to
+MI300X, since an MI325X lane probes as `mi300x`. Every step uploads what it left as the artifact
 `queue-pr-run-results` from `queue-pr-step.yml`, and the finish step's is the
 run's files, as `queue-run-results` is `queue-run.yml`'s.
 [`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml), which waits for

@@ -279,8 +279,8 @@ self-hosted runner can never stall `ci.yml`'s merge-required checks:
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
 
 The table lists the self-hosted lanes, so it has no row for `e2e-gpu-queue`, the
-same workflow's gfx942 lane: it runs on an MI325X of the shared GPU queue (the
-report labels that cell MI300X) and is the only gfx942 check on a pull request
+same workflow's gfx942 lane: it runs on an Instinct GPU of the shared GPU queue (the
+report names that cell for the GPU the queue recorded) and is the only gfx942 check on a pull request
 from this repository, since the self-hosted MI300X runners are retired. It
 dispatches the queue's own run and publishes that run's release report, so it is
 non-blocking like the lanes above, and `name_filter` and `include_nightly` do not

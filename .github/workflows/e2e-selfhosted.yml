@@ -196,10 +196,10 @@ jobs:
   # runs go at once. It publishes the run's release-channel report as
   # `e2e-gpu-report`, from the directory of the model that took the lane, and
   # puts that model, its gfx target and what the queue recorded of the worker (an
-  # id, the host driver and ROCm) at the top of the job summary. The consolidated grid labels
-  # that artifact "MI300X" (an MI325X lane probes as `mi300x`), so the cell reads
-  # MI300X though the queue ran it on another model. The queue run is the pull
-  # request's only gfx942 check.
+  # id, the host driver and ROCm) at the top of the job summary. The consolidated
+  # report names the cell for that model from the queue's record uploaded beside
+  # the report (`MI350X (queue)`); without a record it falls back to the label of
+  # the artifact, "MI300X". The queue run is the pull request's only gfx942 check.
   # This job runs on a GitHub-hosted runner and holds no queue credential:
   # dispatching needs `actions: write`, nothing more.
   #
