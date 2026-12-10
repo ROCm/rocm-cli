@@ -246,4 +246,8 @@ folders in use, and the environment's `bin` folder first on `PATH`.
 When the shell is zsh, ROCm CLI also points `ZDOTDIR` at a small folder of its own so
 that the prompt is marked, and sets `ROCM_CLI_ORIG_ZDOTDIR` to the `ZDOTDIR` you had,
 when that was not blank. The generated startup files read your own `.zshenv` and
-`.zshrc` from there, or from your home folder when it is not set.
+`.zshrc` from there, or from your home folder when it is blank or not set.
+
+On Linux and WSL2 the shell also gets `VIRTUAL_ENV_PROMPT` set to `(rocm:<engine>) `, for
+prompt tools that read it. For a shell other than bash or zsh, or when the zsh or
+bash prompt files cannot be written, `PS1` is set to `(rocm:<engine>) $ ` instead.
