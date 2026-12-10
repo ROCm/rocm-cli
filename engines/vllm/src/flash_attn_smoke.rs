@@ -669,6 +669,7 @@ mod tests {
     /// Stand-ins for torch, `flash_attn_2_cuda` and `flash_attn`, and a `flash-attn`
     /// dist-info, that [`SMOKE_SCRIPT`] imports from `PYTHONPATH`. `STUB_GPUS`,
     /// `STUB_TORCH`, `STUB_IMPORT` and `STUB_FORWARD` choose what they do.
+    #[cfg(target_os = "linux")]
     fn write_stub_environment(version: &str) -> rocm_core::test_scratch::TestRoot {
         let root = rocm_core::test_scratch::TestRoot::new("flash-attn-smoke");
         let write = |relative: &str, body: &str| {
@@ -710,6 +711,7 @@ mod tests {
 
     /// Runs the real script under `python3` against the stub environment, through
     /// the same judging a runtime's run goes through.
+    #[cfg(target_os = "linux")]
     fn run_script(version: &str, stubs: &[(&str, &str)]) -> Result<Vec<String>> {
         let root = write_stub_environment(version);
         let mut command = ProcessCommand::new("python3");
