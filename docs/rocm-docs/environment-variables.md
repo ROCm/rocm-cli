@@ -115,7 +115,7 @@ See [Model serving](commands.md#model-serving).
 
 ## Chat and dashboard
 
-See [Chat](commands.md#chat) and [Interactive interfaces](getting-started.md#interactive-interfaces).
+See [Chat](commands.md#chat-preview) and [Interactive interfaces](getting-started.md#interactive-interfaces).
 
 `rocm chat` has two forms. In a terminal, without `--prompt`, it opens the
 interactive dashboard chat, which chooses its own provider and ignores `--provider`
