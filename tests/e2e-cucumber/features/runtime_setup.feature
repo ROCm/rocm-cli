@@ -812,3 +812,19 @@ Feature: Runtime configuration
     Then the install is refused because no AMD GPU was detected
     And the refusal names the likely cause and `rocm diagnose` before any package family
     And running `rocm diagnose` reports a ranked cause
+
+  # ROCMAI-783. The second refusal, from a pinned install whose device target
+  # cannot be determined, said to run `rocm examine` and nothing more. When the
+  # cause is that no GPU target was detected it now also names `rocm diagnose`,
+  # and the scenario runs it for a ranked cause. Bare-metal Linux only, for the
+  # reasons runtime-35 gives: a WSL host reports a target of another family, which
+  # `rocm diagnose` does not rank, so that refusal leaves the pointer out
+  # (`the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu` in
+  # `apps/rocm/src/therock.rs`).
+  @id:runtime-install-preview-refusal-points-at-diagnose @requires-no-gpu @requires-bare-metal @requires-os:linux
+  Scenario: runtime-36 - A refused SDK install for want of a GPU target points at diagnose
+    Given a canonical release pip index fixture
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the refusal says no GPU target was detected and points at `rocm diagnose`
+    And running `rocm diagnose` reports a ranked cause
