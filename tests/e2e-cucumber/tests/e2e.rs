@@ -1266,6 +1266,47 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     stdout
 }
 
+/// The two folders `rocm storage report` measures that other tools share: the
+/// scenario's own empty `uv` cache and Hugging Face home.
+///
+/// Without them the report walks the host's real `~/.cache/uv` and
+/// `~/.cache/huggingface`, which hold gigabytes on a runner or a workstation.
+/// The walk runs inside a step, and a step blocks the one thread every
+/// concurrent scenario is polled on, so a slow walk stalled every dashboard
+/// scenario beside it for minutes (see [`e2e_cucumber::polled_deadline`]). The
+/// shared-cache lanes point both at one persistent directory (see
+/// [`E2eWorld::isolate_env`]); this overrides that too, because the report
+/// scenarios assert on the report's own rows and none of them wants a model
+/// cache in it.
+pub fn storage_report_cache_dirs(world: &E2eWorld) -> (PathBuf, PathBuf) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path();
+    (root.join("uv-cache"), root.join("hf-home"))
+}
+
+/// Run `rocm storage report` against this scenario's own copies of the caches
+/// it shares with other tools ([`storage_report_cache_dirs`]), and panic with
+/// the diagnostic bundle if it exits non-zero.
+pub fn run_storage_report(world: &E2eWorld) -> String {
+    let (uv, hf) = storage_report_cache_dirs(world);
+    let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
+    let args = ["storage", "report"];
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &args,
+        &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
+    );
+    assert!(
+        rc == 0,
+        "{}",
+        cli_failure_report(&args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
 /// [`run_rocm_ok`] that lets an SDK preview fail only with `dry_run_refusal:`.
 ///
 /// For a scenario about what an earlier-layout plan resolved, not about the GPU
