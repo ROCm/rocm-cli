@@ -12,8 +12,9 @@
 //!
 //! # What is compared
 //!
-//! Free functions in the production code of `apps/*/src`, `crates/*/src` and
-//! `engines/*/src`: the files [`module_size::production_source_files`] returns,
+//! Free functions in the production code under `apps/`, `crates/` and
+//! `engines/`, build scripts included: the files
+//! [`module_size::production_source_files`] returns that are under those trees,
 //! which leaves out every file the size check treats as test-only (a module
 //! declared under `#[cfg(test)]`, such as `test_support` or a proptest file). A
 //! function is skipped when it, or a `mod` around it, is test-gated by the same
@@ -21,30 +22,30 @@
 //! [`MIN_BODY_LINES`] lines, the lines of the opening and closing braces
 //! included, is skipped, so accessors and one-line wrappers are not reported.
 //!
-//! Methods and functions nested in another function are not compared. A method
-//! belongs to a type, so a copy of one means a copied type, which this check
-//! does not look for; the helpers the shared-component rule is about are free
-//! functions.
+//! Methods and functions nested in another function are not compared: matching
+//! a method means telling the types it belongs to apart, which this check does
+//! not do. The search before adding a helper (AGENTS.md section 6) and review
+//! cover them.
 //!
 //! Not seen at all: methods, nested functions, functions under
 //! [`MIN_BODY_LINES`], copies inside one file, a copy whose parameter names or
 //! types or body differ (a near-copy), and every file outside `apps/`,
-//! `crates/` and `engines/`. The search before adding a helper (AGENTS.md
-//! section 6) and review cover those.
+//! `crates/` and `engines/`. The same search and review cover those.
 //!
 //! # The two rules
 //!
 //! * `clone`: free functions in different files whose normalized tokens are
 //!   identical. Normalizing leaves out the name in the declaration, the
-//!   visibility, the function's own attributes, comments, and the layout of the
-//!   source outside macro calls (inside one the spacing of tokens is kept). It
-//!   keeps the signature, parameter attributes included, and the body, so a copy
-//!   with renamed parameters, a changed body or a recursive call to its own name
-//!   is not a clone.
+//!   visibility, the function's own attributes, plain comments, and the layout of
+//!   the source outside macro calls (inside one the spacing of tokens is kept). It
+//!   keeps the signature, parameter attributes included, and the body, with any
+//!   doc comment in it, so a copy with renamed parameters, a changed body or a
+//!   recursive call to its own name is not a clone.
 //! * `shadow`: a function in a crate other than `rocm-core` and
-//!   `rocm-engine-protocol` with the name of a `pub` function in one of those
-//!   two. A shadow whose signature and body equal the shared function's are
-//!   reported as a clone instead, once.
+//!   `rocm-engine-protocol` with the name of a function declared with a bare
+//!   `pub` (not `pub(crate)` and the like) in one of those two. A shadow whose
+//!   signature and body equal the shared function's are reported as a clone
+//!   instead, once.
 //!
 //! # The baseline
 //!
@@ -52,17 +53,19 @@
 //! repository root, each with a reason. The check fails on a group that is not
 //! listed, on a listed group that no longer exists, and on an entry without a
 //! reason. There is no bless flag: adding an entry is a reviewed edit to that
-//! file. The entries that exist today are acknowledged debt waiting to be
-//! merged; a new entry should meet the bar of a copy that has to stay, with its
-//! comment and a test holding it equal to its original (AGENTS.md section 6).
+//! file. Most entries that exist today are debt waiting to be merged, and one
+//! that cannot be merged says why in its reason; a new entry should meet the bar
+//! of a copy that has to stay, with its comment and a test holding it equal to
+//! its original (AGENTS.md section 6).
 //!
 //! A group is identified by its kind, name and the set of files it spans, and
 //! counted: two groups of one identity (same-named functions in two inline
 //! modules, or under two `cfg`s, in the same files) need two entries, which are
 //! written out in full and may look alike. A group that moves, loses a file or is
 //! renamed is a new group and its old entry is stale. The failure pairs the two
-//! (same kind and name, or same kind and files) and says to edit the old entry in
-//! place, keeping its reason.
+//! (same kind and name with a file in common, or same kind and files with one
+//! stale entry of them) and says to edit the old entry in place, keeping its
+//! reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -145,12 +148,25 @@ impl Group {
         text
     }
 
+    /// The group for a person: a shadow marks the files that are in a shared
+    /// crate, where the `pub` function it shadows lives.
     fn describe(&self) -> String {
+        let locations: Vec<String> = self
+            .locations
+            .iter()
+            .map(|location| {
+                if self.kind == Kind::Shadow && in_shared_crate(location) {
+                    format!("{location} (shared)")
+                } else {
+                    location.clone()
+                }
+            })
+            .collect();
         format!(
             "{} `{}` in:\n    {}",
             self.kind.as_str(),
             self.name,
-            self.locations.join("\n    ")
+            locations.join("\n    ")
         )
     }
 }
@@ -298,35 +314,47 @@ fn surplus(have: &BTreeMap<Group, usize>, other: &BTreeMap<Group, usize>) -> Vec
 }
 
 /// Pair each new group with the stale entry it most likely is: the same kind and
-/// either the same name (a move, or a merge of some of the copies) or the same
-/// files (a rename), preferring the same name and then the most files in common.
-/// A stale entry is paired at most once. Where several stale entries are the same
-/// group the first one's reason is printed, since nothing tells them apart.
+/// either the same name and a file in common (a move, or a merge of some of the
+/// copies) or, failing that, the same files with exactly one stale entry of them
+/// (a rename); among the first, the one with the most files in common, and the
+/// earliest on a tie. A stale entry and a listed reason are each used at most
+/// once, so two entries of one identity that both changed keep their own reasons.
 fn pair_successors(
     new_groups: &[Group],
     stale: &[Group],
     listed: &[(Group, String)],
 ) -> Vec<Successor> {
     let mut taken = vec![false; stale.len()];
+    let mut reason_used = vec![false; listed.len()];
     let mut pairs = Vec::new();
     for new in new_groups {
-        let best = stale
-            .iter()
-            .enumerate()
-            .filter(|(index, old)| !taken[*index] && old.kind == new.kind)
-            .filter(|(_, old)| old.name == new.name || old.locations == new.locations)
-            .max_by_key(|(_, old)| {
-                let shared = old
-                    .locations
-                    .iter()
-                    .filter(|file| new.locations.contains(file))
-                    .count();
-                (old.name == new.name, shared)
-            });
-        let Some((index, old)) = best else { continue };
-        let Some((_, reason)) = listed.iter().find(|(group, _)| group == old) else {
+        let shared = |old: &Group| {
+            old.locations
+                .iter()
+                .filter(|file| new.locations.contains(file))
+                .count()
+        };
+        let open = |index: &usize| !taken[*index] && stale[*index].kind == new.kind;
+        let by_name = (0..stale.len())
+            .filter(open)
+            .filter(|index| stale[*index].name == new.name && shared(&stale[*index]) > 0)
+            .max_by_key(|index| (shared(&stale[*index]), std::cmp::Reverse(*index)));
+        let same_files: Vec<usize> = (0..stale.len())
+            .filter(open)
+            .filter(|index| stale[*index].locations == new.locations)
+            .collect();
+        let rename = (same_files.len() == 1).then(|| same_files[0]);
+        let Some(index) = by_name.or(rename) else {
             continue;
         };
+        let old = &stale[index];
+        let Some(reason_index) = (0..listed.len())
+            .find(|position| !reason_used[*position] && listed[*position].0 == *old)
+        else {
+            continue;
+        };
+        let reason = &listed[reason_index].1;
+        reason_used[reason_index] = true;
         taken[index] = true;
         pairs.push(Successor {
             old: old.clone(),
@@ -396,20 +424,24 @@ fn fresh_text(groups: &[&Group]) -> String {
     if groups.iter().any(|group| group.kind == Kind::Clone) {
         text.push_str(
             "\nto fix a clone: move the helper to the lowest crate both callers may depend on, \
-             normally crates/rocm-core, and call it from each place; the group then no longer \
-             exists.",
+             normally crates/rocm-core, and call it from each place; where one copy is already \
+             in a shared crate, delete the others and call that one. The group then no longer \
+             exists, but a function of that name that stays elsewhere becomes a shadow of the \
+             shared one if it is `pub` there.",
         );
     }
     if groups.iter().any(|group| group.kind == Kind::Shadow) {
         text.push_str(
-            "\nto fix a shadow: call the shared function of that name, or rename the local one \
-             if the two do different jobs; the group then no longer exists.",
+            "\nto fix a shadow: call the shared function (marked shared above) and delete a \
+             local wrapper of it, or rename whichever of the two does a different job; the \
+             group then no longer exists.",
         );
     }
     let _ = write!(
         text,
-        "\nA group that has to stay is a reviewed entry in {BASELINE_FILE} that says why; \
-         write the reason into the entry:\n"
+        "\nA group that has to stay is a reviewed entry in {BASELINE_FILE} that says why: a copy \
+         that cannot be merged, with a comment saying so and a test holding it equal to its \
+         original (AGENTS.md section 6). Write the reason into the entry:\n"
     );
     for group in groups {
         let _ = write!(text, "\n{}", group.entry_text(""));
@@ -447,8 +479,9 @@ fn changed_text(successors: &[Successor]) -> String {
 
 fn gone_text(groups: &[&Group]) -> String {
     let mut text = format!(
-        "{} entry(ies) in {BASELINE_FILE} match no group in the tree, so their copies are gone \
-         or no longer match: delete each entry:",
+        "{} entry(ies) in {BASELINE_FILE} match no group in the tree, so their copies are \
+         merged, gone, or no longer match (if one copy was edited alone, the others still have \
+         the old behavior): delete each entry:",
         groups.len()
     );
     for group in groups {
@@ -699,7 +732,7 @@ mod tests {
     #[test]
     fn a_copy_is_found_whatever_its_name_visibility_comments_or_layout() {
         let first = "fn helper(value: u32) -> u32 {\n    let a = value + 1;\n    a * 2\n}\n";
-        let second = "// a comment\npub(crate) fn other_name( value : u32 ) -> u32 { let a = value+1; a*2 }\n";
+        let second = "// a comment\n#[inline]\npub(crate) fn other_name( value : u32 ) -> u32 { let a = value+1; a*2 }\n";
         let mut helpers = helpers_in(CLI_A, first).expect("parses");
         helpers.extend(helpers_in(CLI_B, second).expect("parses"));
         assert_eq!(
@@ -758,6 +791,31 @@ mod tests {
     }
 
     // --- what is not counted ------------------------------------------------
+
+    #[test]
+    fn the_line_floor_is_five_lines_with_the_braces_counted() {
+        assert_eq!(MIN_BODY_LINES, 5, "the docs and the help say five");
+        let four = function("", "helper", 1, 0);
+        let five = function("", "helper", 2, 0);
+        assert_eq!(helpers_in(CLI_A, &four).expect("parses")[0].body_lines, 4);
+        assert_eq!(helpers_in(CLI_A, &five).expect("parses")[0].body_lines, 5);
+        let outcome = found(&[(CLI_A, four.clone()), (CLI_B, four)], "");
+        assert!(outcome.new_groups.is_empty(), "four lines are not compared");
+        let outcome = found(&[(CLI_A, five.clone()), (CLI_B, five)], "");
+        assert_eq!(outcome.new_groups.len(), 1, "five lines are compared");
+    }
+
+    #[test]
+    fn a_public_function_of_the_protocol_crate_is_shadowed_too() {
+        let protocol = "crates/rocm-engine-protocol/src/lib.rs";
+        let shared = function("pub ", "helper", MIN_BODY_LINES, 0);
+        let other = function("", "helper", MIN_BODY_LINES, 7);
+        let outcome = found(&[(protocol, shared), (CLI_A, other)], "");
+        assert_eq!(
+            outcome.new_groups,
+            [group(Kind::Shadow, "helper", &[CLI_A, protocol])]
+        );
+    }
 
     #[test]
     fn short_helpers_methods_and_nested_functions_are_not_compared() {
@@ -1008,9 +1066,9 @@ mod tests {
 
     #[test]
     fn a_reason_with_control_characters_survives_the_printed_entry() {
-        let reason = "one\r\ntwo\tthree\u{1}four\u{7f}five\u{85}six";
+        let reason = "one\r\ntwo\tthree\u{1}four\u{7f}five\u{85}six say \"why\" in C:\\x";
         let baseline = format!(
-            "[[group]]\nkind = \"clone\"\nname = \"helper\"\nlocations = [{CLI_A:?}, {CLI_B:?}]\nreason = \"one\\r\\ntwo\\tthree\\u0001four\\u007Ffive\\u0085six\"\n"
+            "[[group]]\nkind = \"clone\"\nname = \"helper\"\nlocations = [{CLI_A:?}, {CLI_B:?}]\nreason = \"one\\r\\ntwo\\tthree\\u0001four\\u007Ffive\\u0085six say \\\"why\\\" in C:\\\\x\"\n"
         );
         let tree = [(CLI_A, long("helper")), (THIRD, long("helper"))];
         let text = verdict(&found(&tree, &baseline))
@@ -1021,7 +1079,14 @@ mod tests {
             !printed.chars().any(|c| c.is_control() && c != '\n'),
             "no control character but the newlines between lines is written literally: {printed:?}"
         );
-        for escape in ["\\r\\n", "\\t", "\\u0001", "\\u007F", "\\u0085"] {
+        for escape in [
+            "\\r\\n",
+            "\\t",
+            "\\u0001",
+            "\\u007F",
+            "\\u0085",
+            r#"say \"why\" in C:\\x"#,
+        ] {
             assert!(printed.contains(escape), "{escape} is written: {printed:?}");
         }
         let entries = parse_baseline(printed).expect("the printed entry is valid TOML");
@@ -1033,8 +1098,11 @@ mod tests {
     fn a_name_and_locations_with_unusual_characters_survive_the_printed_entry() {
         let moved = group(
             Kind::Clone,
-            "he\u{301}l\u{1}per",
-            &["apps/rocm/src/a\u{301}.rs", "apps/rocm/src/b\u{7f}.rs"],
+            "he\u{301}l\u{1}per \"q\" \\",
+            &[
+                "apps/rocm/src/a\u{301}\"q\".rs",
+                "apps/rocm/src/b\u{7f}\\.rs",
+            ],
         );
         let printed = moved.entry_text("why");
         assert!(
@@ -1044,6 +1112,90 @@ mod tests {
         let entries = parse_baseline(&printed).expect("the printed entry is valid TOML");
         assert_eq!(entries[0].0, moved);
         assert_eq!(entries[0].1, "why");
+    }
+
+    #[test]
+    fn a_new_clone_is_told_how_to_fix_it_and_what_a_kept_copy_needs() {
+        let text = verdict(&found(&clone_pair(), ""))
+            .expect_err("a new clone fails")
+            .to_string();
+        assert!(
+            text.contains("to fix a clone: move the helper") && !text.contains("to fix a shadow"),
+            "{text}"
+        );
+        assert!(
+            text.contains("a test holding it equal to its original"),
+            "the bar for an entry is stated: {text}"
+        );
+    }
+
+    #[test]
+    fn baseline_locations_need_not_be_sorted() {
+        let baseline = listing("clone", "helper", &[CLI_B, CLI_A], REASON);
+        verdict(&found(&clone_pair(), &baseline)).expect("the entry matches the group");
+    }
+
+    #[test]
+    fn two_changed_entries_of_one_identity_keep_their_own_reasons() {
+        let one = listing("clone", "helper", &[CLI_A, CLI_B], "FIRST reason");
+        let two = listing("clone", "helper", &[CLI_A, CLI_B], "SECOND reason");
+        let text = two_bodies_per_file("#[cfg(unix)]\n", "#[cfg(not(unix))]\n");
+        let tree = [(CLI_A, text.clone()), (THIRD, text)];
+        let outcome = found(&tree, &format!("{one}{two}"));
+        assert_eq!(outcome.successors.len(), 2, "{outcome:?}");
+        let printed = verdict(&outcome).expect_err("both changed").to_string();
+        assert!(
+            printed.contains("\"FIRST reason\"") && printed.contains("\"SECOND reason\""),
+            "each reason is printed once: {printed}"
+        );
+    }
+
+    #[test]
+    fn a_group_in_other_files_is_not_taken_for_a_changed_entry() {
+        let fourth = "apps/rocm/src/d.rs";
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let tree = [(THIRD, long("helper")), (fourth, long("helper"))];
+        let outcome = found(&tree, &baseline);
+        assert!(outcome.successors.is_empty(), "{outcome:?}");
+        let text = verdict(&outcome)
+            .expect_err("one new, one gone")
+            .to_string();
+        assert!(
+            text.contains("does not list") && text.contains("delete each entry"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_another_kind_is_not_taken_for_a_changed_entry() {
+        let baseline = listing("shadow", "helper", &[CORE, CLI_A], REASON);
+        let outcome = found(&clone_pair(), &baseline);
+        assert!(outcome.successors.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.new_groups.len(), 1);
+        assert_eq!(outcome.stale.len(), 1);
+    }
+
+    #[test]
+    fn two_renames_of_the_same_files_are_not_guessed() {
+        let two_names = |first: &str, second: &str| {
+            format!(
+                "{}{}",
+                function("", first, MIN_BODY_LINES, 0),
+                function("", second, MIN_BODY_LINES, 1)
+            )
+        };
+        let baseline = format!(
+            "{}{}",
+            listing("clone", "one", &[CLI_A, CLI_B], "reason one"),
+            listing("clone", "two", &[CLI_A, CLI_B], "reason two")
+        );
+        let text = two_names("x", "y");
+        let outcome = found(&[(CLI_A, text.clone()), (CLI_B, text)], &baseline);
+        assert_eq!(outcome.new_groups.len(), 2, "{outcome:?}");
+        assert!(
+            outcome.successors.is_empty(),
+            "which entry became which cannot be told: {outcome:?}"
+        );
     }
 
     #[test]
@@ -1066,6 +1218,11 @@ mod tests {
             text.contains("to fix a shadow: call the shared function")
                 && !text.contains("to fix a clone"),
             "{text}"
+        );
+        assert!(
+            text.contains(&format!("{CORE} (shared)"))
+                && !text.contains(&format!("{CLI_A} (shared)")),
+            "the file with the shared function is marked: {text}"
         );
 
         let renamed = function("", "local_helper", MIN_BODY_LINES, 7);

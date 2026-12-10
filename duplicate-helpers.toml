@@ -5,9 +5,10 @@
 # that no longer exists or has changed: remove the entry when its copies are
 # merged into one definition, and edit it in place when the group moved, lost a
 # copy or was renamed. An entry without a reason is refused. Adding an entry is a
-# reviewed edit. The entries below are acknowledged debt waiting to be merged; a
-# new entry should be a copy that has to stay, with a comment saying why and a
-# test holding it equal to its original, as AGENTS.md section 6 sets out. The
+# reviewed edit. Most entries below are debt waiting to be merged, and one that
+# cannot be merged says why in its reason; a new entry should be a copy that has
+# to stay, with a comment saying why and a test holding it equal to its original,
+# as AGENTS.md section 6 sets out. The
 # crates a shared helper may live in are the ones with a declared edge in
 # xtask/src/crate_edges.rs.
 #
