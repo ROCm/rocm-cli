@@ -809,8 +809,6 @@ Feature: Release install lifecycle
     And the installed rocm and rocmd binaries are gone
     And the isolated config, data, and cache folders are gone
 
-  # ── Windows user-PATH restoration, loopback HTTP install, isolated smoke ─
-
   @id:lifecycle-windows-uninstall-stops-managed-server @lifecycle @requires-os:windows
   Scenario: lifecycle-65 - Windows - uninstall stops the local server it manages
     Given a freshly built release tree
@@ -860,8 +858,9 @@ Feature: Release install lifecycle
     And the background helper is no longer running
     And the isolated config, data, and cache folders are gone
 
-  # EAI-8014: a run that keeps the binaries and data (and so removes only config and cache) keeps `rocm services stop` and the
-  # service records, so it must not force-stop a server it leaves stoppable.
+  # EAI-8014: a run that keeps the binaries and data (and so removes only
+  # config and cache) keeps `rocm services stop` and the service records, so it
+  # must not force-stop a server it leaves stoppable.
 
   @id:lifecycle-linux-uninstall-keep-binaries-data-leaves-server @lifecycle @requires-os:linux
   Scenario: lifecycle-68 - Linux - uninstall keeping binaries and data leaves the managed server running and stoppable
@@ -908,5 +907,3 @@ Feature: Release install lifecycle
     Then the removal is refused because the helper state cannot be read
     And the installed rocm binary and manifest are still present
     And the isolated XDG state is still present
-
-  # ── Uninstall: the installer's PATH change ──────────────────────────────

@@ -22,9 +22,9 @@
 //! calls `remove_managed_service_record`, `service_prune_min_age_hours` and
 //! `prune_managed_service_records`, and `cli.rs`'s clap
 //! `ServicesCommand::Prune` definition uses
-//! `DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, which `cli.rs` imports; all four
-//! are `pub(crate)`. Every other item has no caller outside this module and
-//! stays private.
+//! `DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, which `cli.rs` imports; and
+//! `uninstall_gate.rs` calls `managed_service_record_is_in_use`. Every other
+//! item has no caller outside this module and stays private.
 //!
 //! The cluster's regression tests live in this module's own `mod tests`,
 //! reaching the shared `test_paths`, `plant_service_record` and

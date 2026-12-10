@@ -253,20 +253,18 @@ fn run_uninstall_plan_with_stop(
         // stop it first; a cache-only run leaves `rocm services stop` and every
         // service record in place.
         let removes_recovery_tooling = plan_removes_recovery_tooling(plan, paths);
-        // Serialize against an in-flight `rocm serve --managed` launch that has
-        // written its `.endpoint-key` but not yet published its `<id>.json`
-        // manifest: holding the managed-launch lock ensures any in-flight launch
-        // finishes publishing its manifest before our scan reads `services_dir`,
-        // and blocks new launches while we stop and remove. Only acquire when
-        // `services_dir` already exists so we never create `services/launch.lock`
-        // on a clean host. On Windows, drop the lock right before `execute_plan`
-        // removes `data_dir` (which contains `launch.lock`) so open-handle
+        // Serialize against an in-flight `rocm serve --managed` launch (even a
+        // first-ever launch on a host where `services_dir` does not exist yet):
+        // holding the managed-launch lock ensures any in-flight launch finishes
+        // publishing its manifest before our scan reads `services_dir`, and
+        // blocks new launches while we stop and remove. `ManagedLaunchLockGuard`
+        // cleans up `launch.lock` and any newly created empty directories on
+        // drop so a `--keep-data` or refused run leaves no stray files behind.
+        // On Windows, the guard's OS handle is released right before
+        // `execute_plan_with` removes `data_dir`/`services_dir` so open-handle
         // sharing rules do not block directory removal.
-        let launch_lock = if removes_recovery_tooling && paths.services_dir().is_dir() {
-            Some(
-                rocm_core::FileLock::acquire(paths.managed_launch_lock_path())
-                    .context("failed to acquire managed-launch lock before uninstall")?,
-            )
+        let launch_lock = if removes_recovery_tooling {
+            Some(ManagedLaunchLockGuard::acquire(paths)?)
         } else {
             None
         };
@@ -311,9 +309,85 @@ fn stop_managed_services_then_remove(
     stop_then_remove_with(plan, stop_managed_services, remove_path)
 }
 
+/// Holds the managed-launch lock across the uninstall scan, stop, and removal
+/// pass. When `uninstall` created `services_dir` (and/or `data_dir`) solely to
+/// acquire the lock on a host with no prior managed services, dropping the
+/// guard removes `launch.lock` and prunes the newly created empty directories
+/// so a `--keep-data` or refused run leaves no stray files behind.
+struct ManagedLaunchLockGuard {
+    lock: Option<rocm_core::FileLock>,
+    lock_path: PathBuf,
+    services_dir: PathBuf,
+    data_dir: PathBuf,
+    created_services_dir: bool,
+    created_data_dir: bool,
+}
+
+impl ManagedLaunchLockGuard {
+    fn acquire(paths: &AppPaths) -> Result<Self> {
+        let data_dir = paths.data_dir.clone();
+        let services_dir = paths.services_dir();
+        let created_data_dir = !data_dir.exists();
+        let created_services_dir = !services_dir.exists();
+        let lock_path = paths.managed_launch_lock_path();
+        let lock = rocm_core::FileLock::acquire(&lock_path)
+            .context("failed to acquire managed-launch lock before uninstall")?;
+        Ok(Self {
+            lock: Some(lock),
+            lock_path,
+            services_dir,
+            data_dir,
+            created_services_dir,
+            created_data_dir,
+        })
+    }
+
+    #[cfg(windows)]
+    fn release_handle(&mut self) {
+        drop(self.lock.take());
+    }
+}
+
+impl Drop for ManagedLaunchLockGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if self.created_services_dir {
+            let has_other_entries = fs::read_dir(&self.services_dir)
+                .ok()
+                .is_some_and(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .any(|entry| entry.path() != self.lock_path)
+                });
+            if !has_other_entries {
+                let _ = fs::remove_file(&self.lock_path);
+                let _ = fs::remove_dir(&self.services_dir);
+            }
+        }
+        if self.created_data_dir {
+            let _ = fs::remove_dir(&self.data_dir);
+        }
+    }
+}
+
+/// Whether removing `entry_path` or its resolved `target` overlaps
+/// `services_dir`, so an open `services/launch.lock` handle must be released
+/// immediately before removal on Windows (to avoid `ERROR_SHARING_VIOLATION`).
+#[cfg(any(windows, test))]
+fn should_release_launch_lock_before_removal(
+    entry_path: &Path,
+    target: &Path,
+    services_dir: &Path,
+) -> bool {
+    entry_path.starts_with(services_dir)
+        || services_dir.starts_with(entry_path)
+        || target.starts_with(services_dir)
+        || services_dir.starts_with(target)
+}
+
 fn stop_managed_services_then_remove_with_lock(
     plan: &UninstallPlan,
-    launch_lock: Option<rocm_core::FileLock>,
+    launch_lock: Option<ManagedLaunchLockGuard>,
     services_dir: Option<&Path>,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
 ) -> Result<()> {
@@ -363,7 +437,7 @@ fn stop_then_remove_writing_to(
 
 fn stop_then_remove_writing_to_with_lock(
     plan: &UninstallPlan,
-    launch_lock: Option<rocm_core::FileLock>,
+    launch_lock: Option<ManagedLaunchLockGuard>,
     services_dir: Option<&Path>,
     stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
     remove: impl Fn(&Path) -> Result<()>,
@@ -456,10 +530,38 @@ impl RemovalStep<'_> {
     }
 }
 
+fn wrap_removal_failure(
+    error: anyhow::Error,
+    path: &Path,
+    name: &str,
+    removed: &[String],
+    remaining_steps: &[RemovalStep<'_>],
+    self_delete: Option<&PathBuf>,
+    stopped_note: &str,
+) -> anyhow::Error {
+    let untouched: Vec<String> = remaining_steps
+        .iter()
+        .map(|s| s.name().to_owned())
+        .chain(
+            self_delete
+                .iter()
+                .map(|exe| format!("binary {} (the running program)", exe.display())),
+        )
+        .collect();
+    error
+        .context(format!("failed to remove {}", path.display()))
+        .context(partial_removal_note(
+            removed,
+            name,
+            &untouched,
+            stopped_note,
+        ))
+}
+
 fn execute_plan_with(
     plan: &UninstallPlan,
     stopped_note: &str,
-    #[cfg_attr(not(windows), allow(unused_mut))] mut launch_lock: Option<rocm_core::FileLock>,
+    #[cfg_attr(not(windows), allow(unused_mut))] mut launch_lock: Option<ManagedLaunchLockGuard>,
     #[cfg_attr(not(windows), allow(unused_variables))] services_dir: Option<&Path>,
     report: &mut dyn FnMut(String),
     remove: &dyn Fn(&Path) -> Result<()>,
@@ -560,52 +662,36 @@ fn execute_plan_with(
                 // PATH-edit undo, other entries) remain serialized under the lock.
                 #[cfg(windows)]
                 if let Some(dir) = services_dir
-                    && (entry.path.starts_with(dir)
-                        || dir.starts_with(&entry.path)
-                        || target.starts_with(dir)
-                        || dir.starts_with(&target))
+                    && should_release_launch_lock_before_removal(&entry.path, &target, dir)
+                    && let Some(guard) = launch_lock.as_mut()
                 {
-                    drop(launch_lock.take());
+                    guard.release_handle();
                 }
                 if let Err(error) = remove(&target) {
-                    let untouched: Vec<String> =
-                        steps[index + 1..]
-                            .iter()
-                            .map(|s| s.name().to_owned())
-                            .chain(plan.self_delete.iter().map(|exe| {
-                                format!("binary {} (the running program)", exe.display())
-                            }))
-                            .collect();
-                    return Err(error
-                        .context(format!("failed to remove {}", entry.path.display()))
-                        .context(partial_removal_note(
-                            &removed,
-                            name,
-                            &untouched,
-                            stopped_note,
-                        )));
+                    return Err(wrap_removal_failure(
+                        error,
+                        &entry.path,
+                        name,
+                        &removed,
+                        &steps[index + 1..],
+                        plan.self_delete.as_ref(),
+                        stopped_note,
+                    ));
                 }
                 report(format!("removed {name}"));
                 removed.push(name.clone());
             }
             RemovalStep::PathRecord { name, path } => {
                 if let Err(error) = remove(path) {
-                    let untouched: Vec<String> =
-                        steps[index + 1..]
-                            .iter()
-                            .map(|s| s.name().to_owned())
-                            .chain(plan.self_delete.iter().map(|exe| {
-                                format!("binary {} (the running program)", exe.display())
-                            }))
-                            .collect();
-                    return Err(error
-                        .context(format!("failed to remove {}", path.display()))
-                        .context(partial_removal_note(
-                            &removed,
-                            name,
-                            &untouched,
-                            stopped_note,
-                        )));
+                    return Err(wrap_removal_failure(
+                        error,
+                        path,
+                        name,
+                        &removed,
+                        &steps[index + 1..],
+                        plan.self_delete.as_ref(),
+                        stopped_note,
+                    ));
                 }
                 report(format!("removed {name}"));
                 removed.push(name.clone());
@@ -3780,6 +3866,75 @@ mod stop_gate_tests {
         assert_stopped_within_grace(
             &mut server,
             "uninstall must stop the server whose manifest was published while it waited on the launch lock",
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn should_release_launch_lock_before_removal_matches_overlapping_paths_only() {
+        use std::path::Path;
+
+        let data = Path::new("/tmp/rocm-test/data");
+        let services = Path::new("/tmp/rocm-test/data/services");
+        let lock = Path::new("/tmp/rocm-test/data/services/launch.lock");
+        let cache = Path::new("/tmp/rocm-test/cache");
+        let symlink = Path::new("/tmp/rocm-test/alias");
+
+        assert!(super::should_release_launch_lock_before_removal(
+            data, data, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            services, services, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            lock, lock, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            symlink, data, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            symlink, lock, services
+        ));
+        assert!(!super::should_release_launch_lock_before_removal(
+            cache, cache, services
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uninstall_acquires_launch_lock_even_when_services_dir_does_not_exist_yet() {
+        let (root, paths) = crate::tests::test_paths("uninstall-lock-no-services-dir");
+        // Mark config/cache roots only; leave `data_dir` and `services_dir` absent
+        // so we prove uninstall still acquires the launch lock on a fresh host and
+        // leaves no stray `services/` directory behind on a `--keep-data` run.
+        rocm_core::create_marked_root(&paths.config_dir).expect("mark config");
+        let fake_bin = root.join("bin").join("rocm");
+        fs::create_dir_all(fake_bin.parent().expect("bin dir")).expect("create bin dir");
+        fs::write(&fake_bin, b"bin").expect("write fake bin");
+        assert!(!paths.services_dir().exists());
+
+        let mut plan = UninstallPlan::default();
+        plan.actions.push(UninstallPlanEntry {
+            kind: "binary",
+            path: fake_bin.clone(),
+            planned: super::PlannedAs::Unchecked,
+        });
+        let options = crate::UninstallOptions {
+            yes: true,
+            keep_data: true,
+            ..crate::UninstallOptions::default()
+        };
+
+        super::run_uninstall_plan_with_stop(Some(&paths), &plan, &options, || false, || Ok(true))
+            .expect("uninstall succeeds");
+        assert!(!fake_bin.exists(), "planned binary was removed");
+        assert!(
+            !paths.services_dir().exists(),
+            "fresh host must not be left with a stray services/ directory"
+        );
+        assert!(
+            !paths.data_dir.exists(),
+            "fresh host must not be left with a stray data/ directory"
         );
         let _ = fs::remove_dir_all(root);
     }

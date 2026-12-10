@@ -19,7 +19,8 @@
 //! `update_restarting_record`, `record_restarted_child`,
 //! `record_restart_readiness`).
 //!
-//! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
+//! `run_internal_sandbox_tool`, `restart_internal_managed_service`, and
+//! `stop_internal_managed_service_confirmed` (used by `uninstall_gate.rs`) are
 //! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
 //! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action` and
 //! `serve_cmd.rs`, which hands it to `service_launch.rs`'s

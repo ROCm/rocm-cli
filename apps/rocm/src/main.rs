@@ -5196,6 +5196,7 @@ pub(crate) mod tests {
             .expect("spawn a live managed server");
         let pid = child.id();
         let (root, paths) = test_paths("uninstall-plan-tickless");
+        paths.ensure().expect("create marked roots");
         let mut record = managed_record_for_pid(&paths, pid, None);
         record.status = "ready".to_owned();
         record.write().expect("write service record");
@@ -5264,6 +5265,7 @@ pub(crate) mod tests {
             .expect("spawn a live managed server");
         let pid = child.id();
         let (root, paths) = test_paths("uninstall-plan-bad-manifest");
+        paths.ensure().expect("create marked roots");
         let mut record = managed_record_for_pid(&paths, pid, rocm_core::process_start_ticks(pid));
         record.status = "ready".to_owned();
         record.write().expect("write service record");
@@ -5318,6 +5320,7 @@ pub(crate) mod tests {
             .spawn()
             .expect("spawn a tickless server");
         let (root, paths) = test_paths("uninstall-plan-partial-refusal");
+        paths.ensure().expect("create marked roots");
         let mut good = managed_record_named(
             &paths,
             "svc-good",
@@ -5382,6 +5385,7 @@ pub(crate) mod tests {
         let dead_pid = gone.id();
         gone.wait().expect("reap it");
         let (root, paths) = test_paths("uninstall-dead-tickless-engine");
+        paths.ensure().expect("create marked roots");
         let mut record = managed_record_for_pid(&paths, pid, rocm_core::process_start_ticks(pid));
         record.engine_pid = Some(dead_pid);
         record.engine_start_ticks = None;
@@ -5428,6 +5432,7 @@ pub(crate) mod tests {
             .expect("spawn the engine");
         let pid = child.id();
         let (root, paths) = test_paths("uninstall-failed-record-live-engine");
+        paths.ensure().expect("create marked roots");
         let mut record = managed_record_for_pid(&paths, pid, rocm_core::process_start_ticks(pid));
         record.status = "failed".to_owned();
         record.write().expect("write service record");
@@ -5616,6 +5621,7 @@ pub(crate) mod tests {
     #[test]
     fn an_unreadable_helper_state_makes_the_plan_refuse_and_the_stop_pass_say_which_file() {
         let (root, paths) = test_paths("uninstall-plan-helper-state-unreadable");
+        paths.ensure().expect("create marked roots");
         let state_file = paths.automation_state_path();
         fs::create_dir_all(state_file.parent().expect("a parent")).expect("create the dir");
         fs::write(&state_file, b"{ not json").expect("plant an unparseable state file");
@@ -6332,6 +6338,7 @@ pub(crate) mod tests {
             .expect("spawn a live managed server");
         let pid = child.id();
         let (root, paths) = test_paths("uninstall-warning-matches-behaviour");
+        paths.ensure().expect("create marked roots");
         let mut record = managed_record_for_pid(&paths, pid, rocm_core::process_start_ticks(pid));
         record.status = "ready".to_owned();
         record.write().expect("write service record");
