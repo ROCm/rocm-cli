@@ -107,6 +107,7 @@ repository.
 | clap_complete | 4.6.12 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
+| clap_mangen | 0.3.3 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
 | cmov | 0.5.4 | Apache-2.0 OR MIT |
 | color-eyre | 0.6.5 | MIT OR Apache-2.0 |
@@ -400,6 +401,7 @@ repository.
 | reqwest | 0.13.4 | MIT OR Apache-2.0 |
 | rig-core | 0.38.1 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
+| roff | 1.1.1 | MIT OR Apache-2.0 |
 | rpassword | 7.5.5 | Apache-2.0 |
 | rsa | 0.10.0 | MIT OR Apache-2.0 |
 | rtoolbox | 0.0.5 | Apache-2.0 |
