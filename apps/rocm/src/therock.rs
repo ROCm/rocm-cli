@@ -47,9 +47,9 @@ use self::python::{
     python_requirement_for_version,
 };
 use self::resolve::{
-    AggregateDeviceTarget, PipRuntimePlan, canonical_auto_select_needs_next_python,
-    preview_pip_runtime, resolve_pip_runtime, resolve_tarball_artifact, unverified_torchaudio_note,
-    wheel_runtime_composition,
+    AggregateDeviceTarget, NO_DETECTED_TARGET_REASON, PipRuntimePlan,
+    canonical_auto_select_needs_next_python, preview_pip_runtime, resolve_pip_runtime,
+    resolve_tarball_artifact, unverified_torchaudio_note, wheel_runtime_composition,
 };
 pub(crate) use self::source::RuntimeVersionSelector;
 #[cfg(test)]
@@ -353,10 +353,17 @@ pub(crate) fn install_sdk_for_update(
 /// rather than one fix. It never offers `--dry-run`: the preview refuses the same
 /// way.
 fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String {
+    // `rocm diagnose` ranks why no GPU is visible, so it helps only when none was
+    // detected; a GPU of another family or a missing payload is not what it checks.
+    let diagnose = if reason == NO_DETECTED_TARGET_REASON {
+        "\nRun `rocm diagnose` to see which check fails."
+    } else {
+        ""
+    };
     format!(
         "cannot compose a canonical TheRock {} runtime: {reason}.\n\
          The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
-         A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine` shows what this host reports.",
+         A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine` shows what this host reports.{diagnose}",
         channel.as_str()
     )
 }
@@ -1301,6 +1308,28 @@ mod tests {
                 .is_some(),
             "the refusal names `rocm examine`, which is not a command"
         );
+    }
+
+    /// `rocm diagnose` is named only when no GPU was detected, the one cause it
+    /// ranks. Scenario `runtime-install-sdk-without-gpu-names-cause` proves the
+    /// command runs and reports a cause on a host with no GPU.
+    #[test]
+    fn the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu() {
+        use clap::CommandFactory;
+        let missing =
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON);
+        assert!(missing.contains("`rocm diagnose`"), "{missing}");
+        assert!(
+            crate::cli::Cli::command()
+                .find_subcommand("diagnose")
+                .is_some(),
+            "the refusal names `rocm diagnose`, which is not a command"
+        );
+        let other_family = undetermined_target_refusal(
+            TheRockChannel::Release,
+            "detected GPU target `gfx1100` belongs to family `gfx110X-all`, not the resolved target family `gfx120X-all`",
+        );
+        assert!(!other_family.contains("rocm diagnose"), "{other_family}");
     }
 
     /// `--format tarball` installs no Python, so a Python choice cannot be honoured
