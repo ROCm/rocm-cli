@@ -14,6 +14,7 @@ mod family;
 mod fetch;
 mod io;
 mod kept_torch;
+mod no_gpu_cause;
 mod probe;
 mod process;
 mod python;
@@ -352,13 +353,22 @@ pub(crate) fn install_sdk_for_update(
 /// family, or no published payload for it), so the advice names the condition
 /// rather than one fix. It never offers `--dry-run`: the preview refuses the same
 /// way.
-fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String {
+///
+/// `top_cause` is what `rocm diagnose` ranks first on this host
+/// (`no_gpu_cause::top_cause`), quoted after the pointer to it so the user need
+/// not run it. It is used only for the missing-GPU reason, like the pointer.
+fn undetermined_target_refusal(
+    channel: TheRockChannel,
+    reason: &str,
+    top_cause: Option<&str>,
+) -> String {
     // `rocm diagnose` ranks why no GPU is visible, so it helps only when none was
     // detected; a GPU of another family or a missing payload is not what it checks.
     let diagnose = if reason == NO_DETECTED_TARGET_REASON {
-        "\nRun `rocm diagnose` to see which check fails."
+        let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
+        format!("\nRun `rocm diagnose` to see which check fails.{top_cause}")
     } else {
-        ""
+        String::new()
     };
     format!(
         "cannot compose a canonical TheRock {} runtime: {reason}.\n\
@@ -366,6 +376,16 @@ fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String 
          A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine` shows what this host reports.{diagnose}",
         channel.as_str()
     )
+}
+
+/// [`undetermined_target_refusal`] for this machine: probes it for what
+/// `rocm diagnose` ranks first, only when that is the reason (the probe runs on
+/// a refusal, never on an install that goes ahead).
+fn undetermined_target_refusal_here(channel: TheRockChannel, reason: &str) -> String {
+    let top_cause = (reason == NO_DETECTED_TARGET_REASON)
+        .then(no_gpu_cause::top_cause)
+        .flatten();
+    undetermined_target_refusal(channel, reason, top_cause.as_deref())
 }
 
 fn ensure_install_format_supported(format: &str) -> Result<()> {
@@ -580,7 +600,7 @@ fn install_wheel_runtime(
             );
             return Ok(SdkInstallResult::refused_plan(
                 output,
-                undetermined_target_refusal(channel, reason),
+                undetermined_target_refusal_here(channel, reason),
             ));
         }
         return Ok(SdkInstallResult::plan(output));
@@ -626,7 +646,7 @@ fn install_wheel_runtime(
     if let Some(reason) = device_target.reason() {
         bail!(
             "{}\n\n{}",
-            undetermined_target_refusal(channel, reason),
+            undetermined_target_refusal_here(channel, reason),
             detect_host_gpu_diagnostics()
         );
     }
@@ -1298,6 +1318,7 @@ mod tests {
         let text = undetermined_target_refusal(
             TheRockChannel::Release,
             "no AMD GPU target was detected on this host",
+            None,
         );
         assert!(text.contains("no AMD GPU target was detected on this host"));
         assert!(!text.contains("--dry-run"), "{text}");
@@ -1317,7 +1338,7 @@ mod tests {
     fn the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu() {
         use clap::CommandFactory;
         let missing =
-            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON);
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
         assert!(missing.contains("`rocm diagnose`"), "{missing}");
         assert!(
             crate::cli::Cli::command()
@@ -1328,8 +1349,31 @@ mod tests {
         let other_family = undetermined_target_refusal(
             TheRockChannel::Release,
             "detected GPU target `gfx1100` belongs to family `gfx110X-all`, not the resolved target family `gfx120X-all`",
+            Some("ranked first: ignored"),
         );
         assert!(!other_family.contains("rocm diagnose"), "{other_family}");
+        assert!(!other_family.contains("ranked first"), "{other_family}");
+    }
+
+    /// The quoted line follows the pointer to `rocm diagnose` and is absent when
+    /// none was found, so the refusal is otherwise the text it was. Scenario
+    /// `runtime-install-preview-quotes-what-diagnose-ranks-first` proves the line
+    /// is the one `rocm diagnose` ranks first, and that the refusal still fails.
+    #[test]
+    fn the_undetermined_target_refusal_quotes_what_diagnose_ranks_first() {
+        let line = "Ranked first by `rocm diagnose`: a title (fix-x)\n  - evidence";
+        let with = undetermined_target_refusal(
+            TheRockChannel::Release,
+            NO_DETECTED_TARGET_REASON,
+            Some(line),
+        );
+        let pointer = with.find("Run `rocm diagnose`").expect(&with);
+        let quoted = with.find(line).expect(&with);
+        let examine = with.find("`rocm examine` shows").expect(&with);
+        assert!(examine < pointer && pointer < quoted, "{with}");
+        let without =
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
+        assert_eq!(with.replace(&format!("\n{line}"), ""), without);
     }
 
     /// `--format tarball` installs no Python, so a Python choice cannot be honoured
