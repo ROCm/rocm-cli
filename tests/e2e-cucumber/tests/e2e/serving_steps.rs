@@ -1935,6 +1935,24 @@ async fn user_serves_hf_repo_without_variant(world: &mut E2eWorld) {
          quantization variant this scenario exists to see refused; pick an id \
          the catalog has no recipe for"
     );
+    // The engine install this serve performs first now test-runs the llama.cpp
+    // backend it picked, and refuses when that backend lists no GPU device
+    // (ROCMAI-545). On the Strix Halo Windows runner the ROCm llama.cpp build
+    // that `lemond` reports as best supported prints `Available devices:` and
+    // then `(none)`, so that refusal fires and this scenario's own refusal --
+    // the one about a missing GGUF variant -- never gets to. That is the same
+    // class of pre-emption the `@requires-gpu` tag was added for ("a host with
+    // no usable GPU is turned away earlier, for that reason instead"), except
+    // the harness's capability probe sees the iGPU that llama.cpp does not.
+    //
+    // Turning the backend test run off here is therefore not hiding its
+    // finding: this scenario asserts a refusal raised while planning the serve,
+    // and nothing it checks depends on the backend being able to serve. The
+    // check keeps its own scenarios (`backend_crashes_when_run` and
+    // `backend_reports_no_gpu` below), which assert it on a planted stand-in.
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN", "1".into()));
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[

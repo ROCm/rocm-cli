@@ -934,7 +934,11 @@ Feature: Model serving
   # repo that ships no GGUF at all. @requires-gpu because a host with no usable
   # GPU is turned away earlier, for that reason instead, and never reaches this
   # one. No @requires-os deliberately — Windows is the lane the failure was silent
-  # on, so it is the one most worth watching.
+  # on, so it is the one most worth watching. The step also turns the llama.cpp
+  # backend test run off (ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN) for that
+  # same reason: on the Strix Halo Windows runner the ROCm backend `lemond`
+  # picks lists no GPU device, and that refusal pre-empts this one. See the
+  # step's comment in `serving_steps.rs`.
   @id:serve-missing-gguf-variant-refused @requires-gpu @requires-engine:lemonade
   Scenario: serve-56 - Serving a Hugging Face repo with no quantization variant is refused
     When the user serves a Hugging Face repo with no quantization variant on Lemonade
