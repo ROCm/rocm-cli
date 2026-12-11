@@ -413,16 +413,33 @@ pub struct Examination {
     pub framework_rocm_version: String,
     pub framework_arch_list: Vec<String>,
     pub framework_notes: Vec<String>,
-    /// Which interpreter answered: `"managed-runtime"`, `"path"`, or `""` when
-    /// no framework was probed.
+    /// Which interpreter answered: `"managed-runtime"`, `"path"`,
+    /// `"python-flag"` (`rocm diagnose --python`), or `""` when no framework
+    /// was probed.
+    /// All but `"path"` and `""` are [`crate::InterpreterOrigin::framework_source`].
     ///
     /// The versions themselves carry no provenance — `hip=7.2.53211` reads the
     /// same whether it came from a managed runtime or an ambient pip wheel — and
     /// the distinction decides whether comparing it against the *system* ROCm
     /// means anything. A managed runtime ships its own ROCm and never loads the
-    /// system's, so for it the comparison is meaningless. See
-    /// `check_8_wheel_rocm_mismatch` in `diagnose/host.rs`.
+    /// system's, so for it the comparison is meaningless; nor does a torch
+    /// whose `framework_hip_library` sits in its Python packages. See
+    /// `framework_loads_system_rocm` in `diagnose/scoring.rs`.
     pub framework_source: String,
+    /// The HIP runtime library (`libamdhip64.so*`, or `amdhip64*.dll` on
+    /// Windows) the probed torch had loaded, as the interpreter's own process
+    /// reported it. Empty when torch loaded none, the probe could not tell, or
+    /// no torch was probed.
+    ///
+    /// Measured, not searched for: `hip_selected` emulates the loader for this
+    /// process, while this is the copy torch actually loaded, from wherever its
+    /// own wheel or environment put it.
+    #[serde(default)]
+    pub framework_hip_library: String,
+    /// Whether `torch_directml` is importable beside the probed torch: an app
+    /// that uses it runs its models through DirectML rather than ROCm.
+    #[serde(default)]
+    pub framework_directml: bool,
 
     // environment
     pub env: BTreeMap<String, String>,
@@ -518,6 +535,8 @@ impl Default for Examination {
             framework_arch_list: Vec::new(),
             framework_notes: Vec::new(),
             framework_source: String::new(),
+            framework_hip_library: String::new(),
+            framework_directml: false,
             env: BTreeMap::new(),
             in_container: false,
             container_kind: String::new(),
@@ -605,6 +624,23 @@ impl Examination {
         framework: FrameworkProbe,
         interpreter: Option<&FrameworkInterpreter>,
     ) -> Self {
+        Self::probe_with_interpreters(framework, interpreter, interpreter)
+    }
+
+    /// As [`Self::probe_with_interpreter`], with the framework probe run under
+    /// `framework_interpreter` -- a project environment `rocm diagnose` was
+    /// pointed at -- while
+    /// the library search still emulates a launch from `runtime`, the active
+    /// managed runtime. The two answer different questions: which torch the
+    /// user's environment holds, and which libraries a process this CLI
+    /// launches would load.
+    #[must_use]
+    pub fn probe_with_interpreters(
+        framework: FrameworkProbe,
+        runtime: Option<&FrameworkInterpreter>,
+        framework_interpreter: Option<&FrameworkInterpreter>,
+    ) -> Self {
+        let interpreter = framework_interpreter;
         let mut e = Self::default();
         probe_os(&mut e);
         if e.is_wsl {
@@ -631,7 +667,7 @@ impl Examination {
             // A wheel copy and a system copy collide on WSL2 exactly as they do
             // on bare metal, so skipping the search here would leave a WSL user
             // unable to see a conflict that is really there.
-            probe_comgr(&mut e, interpreter);
+            probe_comgr(&mut e, runtime);
             e.status = e.compute_status();
             return e;
         }
@@ -650,7 +686,7 @@ impl Examination {
             probe_env(&mut e);
             // After both: the search consults `LD_LIBRARY_PATH` (read by
             // `probe_env`) and the resolved ROCm install (`probe_rocm_install`).
-            probe_comgr(&mut e, interpreter);
+            probe_comgr(&mut e, runtime);
             probe_container(&mut e);
             probe_shared_memory(&mut e);
             probe_dmesg_amdgpu(&mut e);
@@ -841,6 +877,13 @@ mod tests {
             "framework_arch_list",
             "framework_notes",
             "framework_source",
+            // CLI additions beyond examine.py, added deliberately: which HIP
+            // runtime library torch actually loaded, and whether DirectML sits
+            // beside it. The version strings cannot tell a torch that loads its
+            // own HIP from one that loads the system's, nor a CPU torch that an
+            // app drives through DirectML from one that is simply CPU-only.
+            "framework_hip_library",
+            "framework_directml",
             "env",
             "in_container",
             "container_kind",
@@ -1091,6 +1134,83 @@ mod tests {
         assert_eq!(podman.container_kind, "podman");
         assert!(cgroup_only.in_container);
         assert_eq!(cgroup_only.container_kind, "container");
+    }
+
+    /// `rocm diagnose --python` on a host with an active managed runtime: the
+    /// torch is read from the project's interpreter, while the library search
+    /// still starts from the runtime's own directories. Each interpreter is
+    /// planted so that the other answering would show: the runtime's `python`
+    /// does not exist (so a torch read through it comes back empty) and the
+    /// project's interpreter names no library directory (so a library search
+    /// started from it finds no `active-runtime` copy).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_project_interpreter_answers_for_torch_and_the_runtime_for_the_library_search() {
+        use crate::fake_executable::write_fake_executable;
+
+        assert!(
+            crate::probe_exec::which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-examine-decoupled-{}",
+            crate::test_support::unique_suffix()
+        ));
+        let site = root.join("project-site");
+        let runtime_lib = root.join("runtime-lib");
+        std::fs::create_dir_all(site.join("torch")).unwrap();
+        std::fs::create_dir_all(&runtime_lib).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "__version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    \
+               @staticmethod\n    def is_available(): return True\n    \
+               @staticmethod\n    def device_count(): return 1\n    \
+               @staticmethod\n    def get_arch_list(): return ['gfx1100']\n",
+        )
+        .unwrap();
+        let comgr = runtime_lib.join("libamd_comgr.so.2");
+        std::fs::write(&comgr, b"fake").unwrap();
+        let project_python = site.join("python");
+        write_fake_executable(
+            &project_python,
+            format!(
+                "#!/bin/sh\nPYTHONPATH='{}' exec python3 \"$@\"\n",
+                site.display()
+            ),
+        )
+        .expect("plant the project interpreter");
+        let project = crate::FrameworkInterpreter {
+            python: project_python,
+            library_paths: Vec::new(),
+            origin: crate::InterpreterOrigin::PythonFlag,
+        };
+        let runtime = crate::FrameworkInterpreter {
+            python: root.join("runtime-python-that-does-not-exist"),
+            library_paths: vec![runtime_lib],
+            origin: crate::InterpreterOrigin::ManagedRuntime,
+        };
+
+        let e = Examination::probe_with_interpreters(
+            FrameworkProbe::Auto,
+            Some(&runtime),
+            Some(&project),
+        );
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(
+            e.framework_source, "python-flag",
+            "torch must come from the project's interpreter"
+        );
+        assert_eq!(e.framework_rocm_version, "hip=6.4.43482");
+        let selected = e
+            .comgr_selected
+            .as_ref()
+            .unwrap_or_else(|| panic!("the runtime's comgr is found: {:?}", e.comgr_paths));
+        assert_eq!(selected.source, "active-runtime");
+        assert_eq!(std::path::Path::new(&selected.path), comgr.as_path());
     }
 }
 
