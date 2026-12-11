@@ -1389,12 +1389,14 @@ mod tests {
     fn the_managed_environments_come_from_the_roots_the_runtime_and_the_shell() {
         let data = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-list");
         let engine_envs = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-engines");
-        let adopted =
-            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-adopted").to_path_buf();
-        let shell =
-            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-shell").to_path_buf();
-        let project =
-            crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-project").to_path_buf();
+        // The roots stay bound: a dropped one is removed, and the environment
+        // planted under it afterwards would be left behind.
+        let adopted_root = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-adopted");
+        let shell_root = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-shell");
+        let project_root = crate::test_support::TestRoot::new("rocm-cli-diagnose-managed-project");
+        let adopted = adopted_root.to_path_buf();
+        let shell = shell_root.to_path_buf();
+        let project = project_root.to_path_buf();
         let under_data = data.join("runtime").join("venv");
         let under_engines = engine_envs.join("vllm").join("venv");
         for env in [&under_data, &under_engines, &adopted, &shell, &project] {
