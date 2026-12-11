@@ -171,27 +171,43 @@ fn evaluate() -> Result<Outcome> {
 /// The whole check on one `cargo metadata --no-deps` document, so a test can feed
 /// it the output for a workspace of its own.
 fn evaluate_metadata(stdout: &[u8]) -> Result<Outcome> {
-    let (_, files) = counted_files(stdout)?;
+    let (_, files) = counted_files(stdout, None)?;
     outcome_of(&files, MAX_PRODUCTION_LINES)
 }
 
+/// What the walk calls for each source file it counts: the path relative to the
+/// workspace root with `/` separators, and the file's syntax tree.
+pub(crate) type FileSink<'a> = &'a mut dyn FnMut(&str, &syn::File) -> Result<()>;
+
 /// The workspace root and the production line count of every source file the
 /// size check counts, keyed by path relative to the root with `/` separators.
-fn counted_files(stdout: &[u8]) -> Result<(PathBuf, Vec<(String, usize)>)> {
+/// `sink`, when given, is called once with each of those files as the walk
+/// parses it.
+fn counted_files(
+    stdout: &[u8],
+    sink: Option<FileSink<'_>>,
+) -> Result<(PathBuf, Vec<(String, usize)>)> {
     let metadata: Metadata =
         serde_json::from_slice(stdout).context("failed to parse `cargo metadata` output")?;
     let packages: Vec<Package> = metadata.packages.iter().map(Package::from).collect();
-    let files = collect(&metadata.workspace_root, &packages)?;
+    let files = collect(&metadata.workspace_root, &packages, sink)?;
     Ok((metadata.workspace_root, files))
 }
 
-/// The workspace root and every source file the size check counts (not
-/// test-gated, not under a `tests`, `benches` or `examples` directory), as
-/// paths relative to the root with `/` separators. The duplicate-helper check
-/// reads these files, so it scans the same set the size check measures.
-pub(crate) fn production_source_files() -> Result<(PathBuf, Vec<String>)> {
-    let (root, files) = counted_files(&paths::run_cargo_metadata(&["--no-deps"])?)?;
-    Ok((root, files.into_iter().map(|(path, _)| path).collect()))
+/// Calls `visit` once with each source file the size check counts (not
+/// test-gated, not under a `tests`, `benches` or `examples` directory): its
+/// path relative to the workspace root with `/` separators, and its syntax tree.
+/// Returns the workspace root. The duplicate-helper check reads its files here,
+/// so it scans the same set the size check measures and takes the tree the walk
+/// has already parsed instead of parsing every file a second time.
+pub(crate) fn visit_production_files(
+    mut visit: impl FnMut(&str, &syn::File) -> Result<()>,
+) -> Result<PathBuf> {
+    let (root, _) = counted_files(
+        &paths::run_cargo_metadata(&["--no-deps"])?,
+        Some(&mut visit),
+    )?;
+    Ok(root)
 }
 
 /// Checking no files at all means the walk is broken, not that the tree is
@@ -315,6 +331,7 @@ fn reached_source_files_in(stdout: &[u8]) -> Result<Vec<ReachedPackage>> {
             counted_files: BTreeSet::new(),
             reached_files: BTreeSet::new(),
             seen: BTreeSet::new(),
+            sink: None,
         };
         for target_root in &Package::from(&named.package).roots {
             walk.visit(target_root, true, false)?;
@@ -331,13 +348,18 @@ fn reached_source_files_in(stdout: &[u8]) -> Result<Vec<ReachedPackage>> {
 
 /// Production line count of every source file in `packages`, keyed by its path
 /// relative to `root` with `/` separators.
-fn collect(root: &Path, packages: &[Package]) -> Result<Vec<(String, usize)>> {
+fn collect(
+    root: &Path,
+    packages: &[Package],
+    sink: Option<FileSink<'_>>,
+) -> Result<Vec<(String, usize)>> {
     let mut walk = Walk {
         root: normalize(root),
         counted: Vec::new(),
         counted_files: BTreeSet::new(),
         reached_files: BTreeSet::new(),
         seen: BTreeSet::new(),
+        sink,
     };
     for package in packages {
         for target_root in &package.roots {
@@ -369,7 +391,7 @@ fn collect(root: &Path, packages: &[Package]) -> Result<Vec<(String, usize)>> {
     Ok(walk.counted)
 }
 
-struct Walk {
+struct Walk<'a> {
     root: PathBuf,
     counted: Vec<(String, usize)>,
     /// Files already counted, so a file loaded twice is charged once.
@@ -381,9 +403,11 @@ struct Walk {
     /// modules resolve differently each way; it can also be declared once behind a
     /// test gate and once not, and must still be counted.
     seen: BTreeSet<(PathBuf, bool, bool)>,
+    /// Called once with each file when it is counted, while its tree is at hand.
+    sink: Option<FileSink<'a>>,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// `file` relative to the workspace root, with `/` separators. A file outside
     /// the root is an error, never a path that is tested as it stands, because
     /// the test-only directory rule reads these components.
@@ -415,13 +439,17 @@ impl Walk {
         let shown = self.relative(&file)?;
         let source =
             fs::read_to_string(&file).with_context(|| format!("failed to read {shown}"))?;
-        let analysis = analyze(&source).with_context(|| format!("failed to parse {shown}"))?;
+        let (parsed, analysis) =
+            analyze_file(&source).with_context(|| format!("failed to parse {shown}"))?;
 
         let gated = gated || analysis.gated_file;
         if !gated && !is_excluded(&shown) && self.counted_files.insert(file.clone()) {
             let total = source.lines().count();
             self.counted
                 .push((shown.clone(), production_lines(total, &analysis)));
+            if let Some(sink) = self.sink.as_mut() {
+                sink(&shown, &parsed)?;
+            }
         }
 
         for child in &analysis.children {
@@ -568,7 +596,13 @@ enum InlineDir {
     Path(String),
 }
 
+#[cfg(test)]
 fn analyze(source: &str) -> Result<Analysis> {
+    analyze_file(source).map(|(_, analysis)| analysis)
+}
+
+/// What parsing `source` yields, and the syntax tree it parsed.
+fn analyze_file(source: &str) -> Result<(syn::File, Analysis)> {
     let file =
         syn::parse_file(source).map_err(|e| anyhow!("{e} (line {})", e.span().start().line))?;
     let mut analysis = Analysis {
@@ -576,7 +610,7 @@ fn analyze(source: &str) -> Result<Analysis> {
         ..Analysis::default()
     };
     walk_items(&file.items, &mut Vec::new(), false, &mut analysis)?;
-    Ok(analysis)
+    Ok((file, analysis))
 }
 
 /// Collect the gated line ranges and the external module declarations under
@@ -821,7 +855,7 @@ mod tests {
     }
 
     fn counted(root: &Path) -> Result<Vec<(String, usize)>> {
-        collect(root, &lib_package(root))
+        collect(root, &lib_package(root), None)
     }
 
     // --- counting rules -----------------------------------------------------
@@ -1245,7 +1279,7 @@ trait T {
             src_dir: dir.path().join("tests/harness/src"),
             roots: vec![dir.path().join("tests/harness/src/lib.rs")],
         }];
-        assert!(collect(dir.path(), &packages).unwrap().is_empty());
+        assert!(collect(dir.path(), &packages, None).unwrap().is_empty());
     }
 
     #[test]
@@ -1435,9 +1469,68 @@ trait T {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "src/lib.rs", "fn a() {}\n");
         let elsewhere = dir.path().join("elsewhere");
-        let error = collect(&elsewhere, &lib_package(dir.path())).unwrap_err();
+        let error = collect(&elsewhere, &lib_package(dir.path()), None).unwrap_err();
         assert!(
             format!("{error:#}").contains("outside the workspace root"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_sink_gets_each_counted_file_once_with_its_own_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "src/lib.rs",
+            "mod a;\nmod b;\n#[path = \"b.rs\"]\nmod b_again;\n#[cfg(test)]\nmod tests;\n",
+        );
+        write(dir.path(), "src/a.rs", "fn one() {}\nfn two() {}\n");
+        write(dir.path(), "src/b.rs", "fn only() {}\n");
+        write(
+            dir.path(),
+            "src/tests.rs",
+            "fn t() {}\nfn u() {}\nfn v() {}\n",
+        );
+
+        let mut seen = Vec::new();
+        let mut sink = |path: &str, file: &syn::File| -> Result<()> {
+            seen.push((path.to_string(), file.items.len()));
+            Ok(())
+        };
+        let counted_paths: Vec<String> =
+            collect(dir.path(), &lib_package(dir.path()), Some(&mut sink))
+                .unwrap()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+        seen.sort();
+
+        assert_eq!(
+            seen,
+            [
+                ("src/a.rs".to_string(), 2),
+                ("src/b.rs".to_string(), 1),
+                ("src/lib.rs".to_string(), 4),
+            ],
+            "the test-gated file is not handed over and the aliased file is handed over once"
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            counted_paths,
+            "the sink sees exactly the files the size check counts"
+        );
+    }
+
+    #[test]
+    fn an_error_from_the_sink_fails_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "fn a() {}\n");
+        let mut sink = |_: &str, _: &syn::File| -> Result<()> { bail!("sink refused the file") };
+        let error = collect(dir.path(), &lib_package(dir.path()), Some(&mut sink)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("sink refused the file"),
             "{error:#}"
         );
     }

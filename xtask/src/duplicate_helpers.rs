@@ -14,7 +14,7 @@
 //!
 //! Free functions in the production code under `apps/`, `crates/` and
 //! `engines/`, build scripts included: the files
-//! [`module_size::production_source_files`] returns that are under those trees,
+//! [`module_size::visit_production_files`] hands over that are under those trees,
 //! which leaves out every file the size check treats as test-only (a module
 //! declared under `#[cfg(test)]`, such as `test_support` or a proptest file). A
 //! function is skipped when it, or a `mod` around it, is test-gated by the same
@@ -71,14 +71,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use proc_macro2::TokenTree;
 use quote::ToTokens;
 use serde::Deserialize;
 use syn::spanned::Spanned;
 use syn::{Item, ItemFn, Visibility};
 
-use crate::module_size::{attrs_are_test_gated, item_attrs, production_source_files};
+use crate::module_size::{attrs_are_test_gated, item_attrs, visit_production_files};
 
 /// The reviewed list of existing groups, relative to the repository root.
 const BASELINE_FILE: &str = "duplicate-helpers.toml";
@@ -237,39 +237,44 @@ pub(crate) struct Successor {
 /// group of duplicated helpers is not in the baseline or the baseline lists one
 /// that is gone.
 pub fn run() -> Result<()> {
-    let (root, files) = production_source_files()?;
-    let mut sources = Vec::new();
-    for file in compared_files(files) {
-        let text = fs::read_to_string(root.join(&file))
-            .with_context(|| format!("failed to read {file}"))?;
-        sources.push((file, text));
-    }
+    let mut helpers = Vec::new();
+    let mut files = 0;
+    let root = visit_production_files(|file, parsed| {
+        if is_compared(file) {
+            helpers.extend(helpers_of_file(file, parsed)?);
+            files += 1;
+        }
+        Ok(())
+    })?;
     let baseline_path = root.join(BASELINE_FILE);
     let baseline = fs::read_to_string(&baseline_path)
         .with_context(|| format!("failed to read {}", baseline_path.display()))?;
-    verdict(&evaluate(&sources, &baseline)?)
+    verdict(&evaluate_helpers(helpers, files, &baseline)?)
 }
 
-/// The root-relative `/` paths among `files` that are in a tree this check
-/// compares.
-fn compared_files(files: Vec<String>) -> Vec<String> {
-    files
-        .into_iter()
-        .filter(|file| COMPARED_TREES.iter().any(|tree| file.starts_with(tree)))
-        .collect()
+/// Whether a root-relative `/` path is in a tree this check compares.
+fn is_compared(file: &str) -> bool {
+    COMPARED_TREES.iter().any(|tree| file.starts_with(tree))
 }
 
 /// The whole check on `sources` (root-relative path and text) and the baseline
 /// file's text, so a test can feed it a tree of its own.
+#[cfg(test)]
 fn evaluate(sources: &[(String, String)], baseline: &str) -> Result<Outcome> {
-    if sources.is_empty() {
-        bail!("found no source files to compare; the module walk is broken, not the tree");
-    }
-    let listed = parse_baseline(baseline)?;
     let mut helpers = Vec::new();
     for (file, text) in sources {
         helpers.extend(helpers_in(file, text)?);
     }
+    evaluate_helpers(helpers, sources.len(), baseline)
+}
+
+/// The check on the helpers found in `files` source files, and the baseline
+/// file's text.
+fn evaluate_helpers(helpers: Vec<Helper>, files: usize, baseline: &str) -> Result<Outcome> {
+    if files == 0 {
+        bail!("found no source files to compare; the module walk is broken, not the tree");
+    }
+    let listed = parse_baseline(baseline)?;
     let found = count_groups(detect(&helpers, MIN_BODY_LINES));
     let listed_counts = count_groups(listed.iter().map(|(group, _)| group.clone()).collect());
     let new_groups = surplus(&found, &listed_counts);
@@ -280,7 +285,7 @@ fn evaluate(sources: &[(String, String)], baseline: &str) -> Result<Outcome> {
             .iter()
             .filter(|helper| helper.body_lines >= MIN_BODY_LINES)
             .count(),
-        files: sources.len(),
+        files,
         listed: listed.len(),
         new_groups,
         stale,
@@ -524,10 +529,16 @@ fn parse_baseline(text: &str) -> Result<Vec<(Group, String)>> {
 
 /// Every free function in one file's production code. A file `syn` cannot parse
 /// is an error, never skipped.
+#[cfg(test)]
 fn helpers_in(file: &str, source: &str) -> Result<Vec<Helper>> {
     let parsed = syn::parse_file(source)
-        .map_err(|e| anyhow!("{e} (line {})", e.span().start().line))
+        .map_err(|e| anyhow::anyhow!("{e} (line {})", e.span().start().line))
         .with_context(|| format!("failed to parse {file}"))?;
+    helpers_of_file(file, &parsed)
+}
+
+/// Every free function in the production code of one parsed file.
+fn helpers_of_file(file: &str, parsed: &syn::File) -> Result<Vec<Helper>> {
     let mut found = Vec::new();
     if !attrs_are_test_gated(&parsed.attrs)? {
         collect_functions(file, &parsed.items, &mut found)?;
@@ -893,7 +904,10 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert_eq!(
-            compared_files(walked),
+            walked
+                .into_iter()
+                .filter(|file| is_compared(file))
+                .collect::<Vec<_>>(),
             [
                 "apps/rocm/src/main.rs",
                 "crates/rocm-core/src/lib.rs",
