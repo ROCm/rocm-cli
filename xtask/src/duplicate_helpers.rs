@@ -498,7 +498,7 @@ fn gone_text(groups: &[&Group]) -> String {
 /// The baseline's entries as groups, each with its reason. A malformed file and
 /// an entry without a reason or with fewer than two locations are errors. The
 /// same entry may stand more than once, once for each group of that identity;
-/// `evaluate` reports an entry the tree has fewer groups for as stale.
+/// `evaluate_helpers` reports an entry the tree has fewer groups for as stale.
 fn parse_baseline(text: &str) -> Result<Vec<(Group, String)>> {
     let baseline: Baseline =
         toml::from_str(text).with_context(|| format!("{BASELINE_FILE} is malformed"))?;

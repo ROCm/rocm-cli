@@ -139,7 +139,7 @@ runs:
             # (`repo_root().join("...")`, `include_str!`) is missing from this
             # category, so it covers every entry such a read reaches. It does
             # not see a path held in a const or built at run time, nor a file
-            # only a command reads: for example `.github/scripts/gpu-preflight.sh`,
+            # only a command reads. Examples are `.github/scripts/gpu-preflight.sh`,
             # which a test reads through the `SHARED_PREFLIGHT` const,
             # `lychee.toml`, which the `cargo xtask lychee` command reads
             # through `LYCHEE_CONFIG` rather than a test, and

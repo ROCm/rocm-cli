@@ -1524,6 +1524,19 @@ trait T {
     }
 
     #[test]
+    fn a_file_that_does_not_parse_is_an_error_naming_it_even_with_a_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "mod broken;\n");
+        write(dir.path(), "src/broken.rs", "fn broken( {\n");
+        let mut sink = |_: &str, _: &syn::File| -> Result<()> { Ok(()) };
+        let error = collect(dir.path(), &lib_package(dir.path()), Some(&mut sink)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed to parse src/broken.rs"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn an_error_from_the_sink_fails_the_walk() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "src/lib.rs", "fn a() {}\n");
