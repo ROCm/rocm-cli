@@ -12,6 +12,11 @@
 # print completions, or a fish config that cannot be written, must not stop the
 # install or be reported as done.
 #
+# A macOS target, and an ARM target on Linux, are refused with the reason and
+# before an install folder is created. The rocm-doctor skill tells an agent that
+# both installers refuse these hosts, so this holds that claim (the test that
+# reads the skill's text is tests/e2e-cucumber/tests/skill_installer_claims.rs).
+#
 # Usage: tests/install-sh/run.sh
 # Set INSTALL_SH to test another copy of the installer (mutation checks).
 # Requires: openssl, tar, sha256sum, and a POSIX sh. No network and no GPU.
@@ -579,6 +584,45 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 else
   echo "skip: read-only fish config case needs a non-root user"
+fi
+
+# A host this installer has no build for is refused before anything is fetched
+# or written. rocm-doctor's SKILL.md tells an agent that both installers refuse
+# macOS and ARM hosts and that it must then stop rather than offer the command,
+# so the refusal is held here: the target is named explicitly, the way a
+# download-only run names a machine other than this one.
+# refusal_case <label> <ROCM_CLI_TARGET_OS> <ROCM_CLI_TARGET_ARCH> <message>
+refusal_case() {
+  label="$1"
+  target_os="$2"
+  target_arch="$3"
+  message="$4"
+  home="${WORK}/homes/refused-${label}"
+  log="${WORK}/refused-${label}.log"
+  mkdir -p "${home}"
+  if env -i \
+    HOME="${home}" \
+    PATH="${TOOLS}" \
+    TMPDIR="${WORK}/tmp" \
+    ROCM_CLI_INSTALL_DIR="${home}/.local/bin" \
+    ROCM_CLI_ARCHIVE="${ARCHIVE}" \
+    ROCM_CLI_SIGNING_PUBLIC_KEY_PATH="${WORK}/public.pem" \
+    ROCM_CLI_TARGET_OS="${target_os}" \
+    ROCM_CLI_TARGET_ARCH="${target_arch}" \
+    "${TOOLS}/sh" "${INSTALLER}" release < "${STDIN_FIXTURE}" > "${log}" 2>&1; then
+    fail "the installer accepted ${label}"
+    cat "${log}" >&2
+    return
+  fi
+  assert_log_contains "${log}" "${message}" "the refusal of ${label} did not say why"
+  assert_absent_file "${home}/.local/bin" "the installer wrote an install folder for ${label} before refusing"
+}
+
+refusal_case macos Darwin x86_64 "unsupported OS: Darwin"
+refusal_case macos-arm Darwin arm64 "unsupported OS: Darwin"
+refusal_case linux-arm Linux aarch64 "unsupported architecture: aarch64"
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "a macOS or ARM host is refused before anything is installed"
 fi
 
 if [ "${FAILURES}" -ne 0 ]; then
