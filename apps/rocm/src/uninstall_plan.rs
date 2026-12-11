@@ -1569,9 +1569,10 @@ mod tests {
 
     /// The prompt names the action it is asked for, and an uninstall's own text
     /// stays what it was. This pins the wording only; `uninstall-07`, `-13`, `-14`
-    /// and `-15` wait for that exact prompt on a terminal, and `storage-02` to
-    /// `-05` wait for the two storage commands' own prompts the same way, which is
-    /// what shows `storage.rs` passes each command's own action.
+    /// and `-15` wait for that exact prompt on a terminal, and the scenarios in
+    /// `storage.feature` that answer `remove-downloads`' and `remove-old-installs`'
+    /// questions wait for those commands' own prompts the same way, which is what
+    /// shows `storage.rs` passes each command's own action.
     #[test]
     fn the_confirmation_prompt_names_the_action_it_asks_about() {
         assert_eq!(
