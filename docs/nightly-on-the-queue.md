@@ -119,7 +119,12 @@ older runs of another commit. A gate cancelled with no new start after it (a
 closed pull request, a cancel by hand, or a new push whose gate does not run,
 such as one that changes nothing the lane tests) leaves its run's lanes to
 their own budgets. The queue run tests the branch as it is when the run starts, not
-the pull request's merge with its base. For a push or a dispatch the gate first
+the pull request's merge with its base: a fix that reached the base after the
+branch was cut is in a run only once the branch has been brought up to date and
+pushed, and re-running the gate job tests the same branch again. When a run
+leaves no MI325X release report and the branch is behind its base, the gate says
+so; its wording is in [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml).
+For a push or a dispatch the gate first
 reads the branch's tip and, when a newer commit has moved it since the run was
 started, skips with a note and dispatches nothing: the queue would test that newer
 commit (which has a run of its own where this is a push; a dispatch from a branch

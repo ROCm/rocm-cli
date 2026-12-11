@@ -282,6 +282,9 @@ jobs:
       # queue side cancels this pull request's older runs of another commit once
       # the new run's lanes are on the queue.
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      # The branch the pull request merges into, empty for a push or a dispatch:
+      # a missing report says how far the branch is behind it.
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
       QUEUE_PR_GATE: ${{ vars.QUEUE_PR_GATE }}
     steps:
       - name: Run on the queue
@@ -673,6 +676,24 @@ jobs:
           else
             echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
             echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
+            # The queue tests the branch as it is, not its merge with the base
+            # (docs/nightly-on-the-queue.md, "Pull requests"), so a fix that
+            # reached the base after the branch was cut is not in this run, and a
+            # re-run of this job starts another run of the same branch. Said when
+            # the branch is behind its base, and only then; a lookup that fails
+            # says nothing and changes nothing.
+            behind=""
+            if [ -n "${PR_NUMBER:-}" ] && [ -n "${BASE_REF:-}" ]; then
+              behind=$(gh api "repos/${GH_REPO}/compare/${BASE_REF}...${HEAD_REF}" --jq .behind_by 2> /dev/null) || behind=""
+            fi
+            case "$behind" in
+              "" | 0 | *[!0-9]*) ;;
+              *)
+                hint="${HEAD_REF} is ${behind} commit(s) behind ${BASE_REF}, and the queue tests the branch as it is, not its merge with ${BASE_REF}: a fix that reached ${BASE_REF} since the branch was cut is not in this run. If the lane's log (lane.log in the lane's directory of the finish step's queue-pr-run-results, named for the model that took it) shows a failure ${BASE_REF} has since fixed, bring the branch up to date with ${BASE_REF} (merge or rebase) and push; re-running this job tests the same branch again."
+                echo "::warning::${hint}"
+                echo "${hint}" >> "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
             exit 1
           fi
           # A failing suite fails the finish step, and the report above shows
