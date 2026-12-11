@@ -40,15 +40,20 @@ The built-in matching looks for keywords. It recognizes requests to:
   `rocm "install TheRock into /path/to/folder"`. Without a folder it asks for
   one and plans nothing;
 - install the driver, or on Windows report its state;
-- check for updates, or apply them when the request says `apply` or `upgrade`;
+- check for updates. A request is an update request only when it contains the
+  word update. Then `apply` or `upgrade` in the request makes the plan apply
+  the update instead of only checking. A request such as "upgrade rocm" that
+  does not contain the word update matches nothing and prints the no-action
+  plan;
 - uninstall;
 - check ComfyUI status or logs, start ComfyUI, or install it;
 - inspect or report the status of ROCm, the GPU, or this machine.
 
 Any request that mentions the driver is planned as a driver request, even one
 that only asks for its status. On Linux that plan ends with
-`rocm install driver --yes`, which installs the driver. To read the driver's
-state, run `rocm examine`.
+`rocm install driver --yes`, which installs the driver, or with
+`rocm install driver --dkms --yes` when the request also contains the word
+dkms. To read the driver's state, run `rocm examine`.
 
 ### What you get back
 
@@ -60,31 +65,48 @@ above ends with `Nothing was changed.`
 Every other request prints a request plan, including a request that only reads
 state. A request to check for updates, for example, prints a plan whose one step
 is `rocm update`, and does not run it. Printing a plan changes nothing. This is
-the plan for `rocm "serve qwen"`, shortened:
+the plan for `rocm "serve qwen"` on one machine:
 
 ```
 request plan
   request: serve qwen
   planner: hybrid-parser-v1
+  tool_schema: rocm-tools-v0
   intent: serve
   confidence: high
   approval: required before launch; plan rendering is read-only
+  parsed:
+    model: Qwen3-4B-Instruct-2507-GGUF
+    engine: lemonade
+    device_policy: gpu_required
+    mode: managed
+    model_alias: qwen
+    recipe_source: recipe_index
+    recipe_dtype: gguf
   plan:
     1. Inspect host/runtime state
        tool_call: rocm examine
        approval: not required
+       reason: read-only inspection
     2. Show local model engines
        tool_call: rocm engines list
        approval: not required
+       reason: read-only engine list
     3. Launch local endpoint
        tool_call: rocm serve Qwen3-4B-Instruct-2507-GGUF --engine lemonade --device gpu_required --managed
        approval: required
+       reason: starts or changes a local serving process
   next_tool_call: rocm serve Qwen3-4B-Instruct-2507-GGUF --engine lemonade --device gpu_required --managed
   next_tool_approval: required
+  note: Final execution must come from the structured tool call shown above.
+  note: GPU-preferred recipe policies are treated as GPU required; no CPU fallback is implied.
+  note: recommended local assistant path for low-VRAM ROCm machines
 ```
 
 The model and engine in the plan depend on your machine and on the model
-catalog. Every step is an ordinary `rocm` command with its own approval rules.
+catalog, and the `parsed:` fields and the `note:` lines depend on the request
+and the model too. Every step is an ordinary `rocm` command with its own
+approval rules.
 To act on the plan, run the `next_tool_call:` command yourself, or let `rocm` run
 it as described below.
 
@@ -111,7 +133,8 @@ rocm --yes "serve qwen"
   are not approved.
 
 The last step can change or remove things. For a driver request on Linux it is
-`rocm install driver --yes`, and for an uninstall request it is
+`rocm install driver --yes` (`rocm install driver --dkms --yes` when the request
+also contains the word dkms), and for an uninstall request it is
 `rocm uninstall --yes`. Read the plan before you add `--yes`.
 
 ### Provider-assisted plans
@@ -215,6 +238,9 @@ Only some of these have a subcommand named `status`: `comfyui`, `setup`, and
 `remote`. The others take the `list`, `logs`, `show`, or `report` form shown
 above.
 
+The check also lets `comfyui log` (singular) through, but the CLI has no such
+subcommand, so the call fails when the command runs.
+
 It also accepts `daemon` with any arguments. That is a gap, not a read-only
 command: `rocm daemon --status` only prints a snapshot, but `rocm daemon` alone
 starts the automation supervisor in the foreground, so do not rely on
@@ -301,12 +327,14 @@ summary.
 
 - `local`: `local amd-smi inspection only; no external reporting is implemented`
 - `off`: `disabled; no local polling or external reporting is implemented`
+- any other value: ``unknown mode treated as disabled; set `rocm config set-telemetry local|off` ``
 
 The stored value is read with surrounding whitespace removed, and an empty value
 counts as `local`. Hand edits of `config.json` such as `""`, `"   "`, or
 `"LOCAL"` therefore still leave telemetry on. `local` and `off` are matched
 without regard to case. Any other value, such as `"on"`, is treated as
-disabled, and `rocm config show` says so.
+disabled, and `rocm config show` prints the third line above for it.
+`rocm config set-telemetry` accepts only `local` or `off`.
 
 Nothing else reads the setting, apart from `rocm config` itself. `rocm examine`, `rocm dash` and its daemon
 (configured under `dashboard.daemon` in `config.json`), downloads, the update
