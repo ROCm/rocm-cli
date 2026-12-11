@@ -96,12 +96,12 @@ Feature: Update report
     And the report offers no update for the four-component runtime that is ahead of the catalog
 
   # `rocm update` is a check: it reads the installed runtimes and the index and
-  # changes nothing. To tell which wheels fit a wheel runtime it needs the
+  # installs no runtime. To tell which wheels fit a wheel runtime it needs the
   # interpreter's tag, and on a host with no usable Python it used to go and get
   # one: it downloaded a managed `uv`, had `uv` install Python and saved that
   # Python's path in the configuration, all before printing the report. The same
   # resolution runs for `rocm update --json` (the dashboard's check) and for the
-  # startup check that runs ahead of other commands, so a read-only look at the
+  # startup check that runs ahead of other commands, so a plain look at the
   # runtimes could prepare a Python. Now the check works the tag out from the
   # interpreter the install would prepare, says it would prepare one, and
   # prepares nothing.
@@ -119,7 +119,12 @@ Feature: Update report
   # release index is served from a loopback fixture, so no network is needed.
   # The canonical layout also needs no `uv`: on a ROCm 10 or newer runtime the
   # check still resolves versions with `uv pip compile` and can fetch the
-  # managed `uv`, though never a Python.
+  # managed `uv`, though never a Python. That ROCm 10 or newer behaviour is
+  # documented in `docs/manual-testing.md`, not asserted by a scenario. The code
+  # that allows it is `resolve_pip_runtime_with_timeout` in
+  # `apps/rocm/src/therock/resolve/wheel.rs`, which asks for `UvAccess::Acquire`,
+  # and `plan_version_resolution` in `apps/rocm/src/therock/resolve/uv_access.rs`,
+  # which turns that into fetching `uv` on the ROCm 10 or newer layout.
   @id:update-check-prepares-no-python @requires-os:linux
   Scenario: update-09 - Checking for updates on a host with no usable Python prepares no Python
     Given a canonical release pip index fixture
@@ -130,7 +135,7 @@ Feature: Update report
     And the update check prepared no Python, as it says
 
   # The sibling for `--dry-run`, which promises to show what `--apply` would do
-  # and change nothing. Its plan step resolved the same way and prepared the
+  # and install no runtime. Its plan step resolved the same way and prepared the
   # Python before the preview was printed; the apply itself still prepares what it
   # needs, which the unit tests keep apart from the check.
   #

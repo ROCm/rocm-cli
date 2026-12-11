@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
+use crate::backend_install::{NotRetried, resolve_install_api_key, run_lemonade_backend_install};
 use crate::install::{LemonadeInstallManifest, platform_binary_name};
 use crate::process::{
     LemonadeProcessEnvironment, apply_lemonade_process_environment_with_parent,
-    hide_child_console_window, lemonade_process_environment, run_lemonade_backend_install,
-    spawn_lemond, wait_for_lemonade_cli_status,
+    hide_child_console_window, lemonade_process_environment, spawn_lemond,
+    wait_for_lemonade_cli_status,
 };
 use crate::runtime_dir::ParentRuntimeEnvironment;
 use crate::state::{free_local_port, terminate_pid};
@@ -97,22 +98,47 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
 
 /// Ask Lemonade which llama.cpp backends it supports on this GPU, choose the best
 /// one (`LLAMACPP_BACKEND_PRIORITY`), install it if necessary, and return its name.
-/// Retry the backend install itself once, rather than the whole Lemonade runtime
+/// Retry the backend install itself once (but not a failure the install client marked
+/// [`NotRetried`], which a second request would make worse), rather than the whole
+/// Lemonade runtime
 /// preparation. The embeddable download already has bounded transport retries;
 /// repeating that outer operation would redo deterministic failures and may
-/// re-extract a healthy runtime. A backend subprocess can instead fail after a
-/// completed download when its connection to lemond is interrupted, and a second
-/// call can reuse the backend cache immediately without a delay.
+/// re-extract a healthy runtime. What the retry covers is an install that ended
+/// with a failure: an `error` event before `complete`, a refusal, a `lemond` that
+/// could not be reached, or one that closed the stream without saying the install
+/// finished. A second call can reuse the backend cache immediately without a delay.
 pub(crate) fn install_llamacpp_backend_with_retry(
     mut install: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     match install() {
         Ok(()) => Ok(()),
         Err(first_error) => {
+            // The install client says when a second request would be wrong: it
+            // could run beside the first, or be answered `complete` for an install
+            // that failed (`NotRetried` in `backend_install.rs` says where).
+            let not_retried = first_error
+                .downcast_ref::<NotRetried>()
+                .map(NotRetried::context);
+            if let Some(context) = not_retried {
+                return Err(first_error.context(context));
+            }
             eprintln!("Lemonade backend installation failed; retrying once: {first_error:#}");
             install().context(BACKEND_INSTALL_RETRY_FAILED)
         }
     }
+}
+
+/// Install the `backend` of the llama.cpp recipe through the `lemond` at `host:port`,
+/// with the one retry. The one composition of the retry and the install client: the
+/// serve-time install and the scripted install the e2e hook runs both go through it,
+/// so the scenarios exercise the retry the product uses.
+pub(crate) fn install_backend_with_retry(host: &str, port: u16, backend: &str) -> Result<()> {
+    // Before the first attempt, so a key that cannot be sent is refused once and not
+    // retried.
+    let api_key = resolve_install_api_key()?;
+    install_llamacpp_backend_with_retry(|| {
+        run_lemonade_backend_install(host, port, backend, api_key.as_deref())
+    })
 }
 
 pub(crate) fn ensure_best_llamacpp_backend(
@@ -162,9 +188,7 @@ pub(crate) fn ensure_best_llamacpp_backend_with_parent(
         eprintln!("Using installed Lemonade {LLAMACPP_RECIPE}:{backend} backend.");
     } else {
         eprintln!("Installing Lemonade {LLAMACPP_RECIPE}:{backend} backend...");
-        install_llamacpp_backend_with_retry(|| {
-            run_lemonade_backend_install(manifest, host, port, &backend, process_env, parent)
-        })?;
+        install_backend_with_retry(host, port, &backend)?;
     }
     Ok(backend)
 }
@@ -178,9 +202,9 @@ pub(crate) fn ensure_best_llamacpp_backend_with_parent(
 /// Lemonade will not run until it is reinstalled, e.g. after the pin in
 /// `backend_versions.json` moved) as `installable`, so it is reinstalled rather
 /// than reused or dropped. Lemonade 2026.44.1's own `Action` for such a row is
-/// `lemonade backends install <recipe>:<backend>`, the command rocm-cli runs,
-/// and its `BackendManager::install_backend` has no early return for an
-/// installed backend while online; for `llamacpp:rocm` it also removes and
+/// `lemonade backends install <recipe>:<backend>`, the request rocm-cli sends itself
+/// (see `backend_install.rs`), and its `BackendManager::install_backend` has no
+/// early return for an installed backend while online; for `llamacpp:rocm` it also removes and
 /// fetches TheRock again (`src/cpp/server/system_info.cpp` and
 /// `src/cpp/server/backend_manager.cpp` at that tag). The other state Lemonade defines, `action_required`
 /// (used by other recipes), leaves the row out.
@@ -474,6 +498,27 @@ mod tests {
             "{BACKEND_INSTALL_RETRY_FAILED}"
         );
         assert!(rendered.contains("retry `rocm serve`"), "{rendered}");
+    }
+
+    #[test]
+    fn a_failure_the_install_client_marked_not_retried_is_not_retried() {
+        for context in [
+            crate::backend_install::NOT_RETRIED_AFTER_COMPLETE,
+            crate::backend_install::NOT_RETRIED_STREAM_LOST,
+        ] {
+            let mut attempts = 0;
+
+            let error = install_llamacpp_backend_with_retry(|| {
+                attempts += 1;
+                Err(crate::backend_install::NotRetried::new("disk full", context).into())
+            })
+            .unwrap_err();
+            let rendered = format!("{error:#}");
+
+            assert_eq!(attempts, 1, "{rendered}");
+            assert!(rendered.contains("disk full"), "{rendered}");
+            assert!(rendered.contains(context), "{rendered}");
+        }
     }
 
     fn test_manifest(runtime_dir: PathBuf) -> LemonadeInstallManifest {

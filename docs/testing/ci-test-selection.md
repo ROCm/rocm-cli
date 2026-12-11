@@ -74,7 +74,10 @@ step never tests `e2e-cucumber`, so in the hook this entry only adds the two cli
 list), the e2e PowerShell fixture also selects `rocm-core` (its tests `include_str!` it), and the e2e
 Lemonade install steps and serving steps also select `rocm-engine-lemonade` (its
 `alignment_record` tests `include_str!` them to check that the record's file name and the reinstall
-command they hard-code still match the engine's). The table is `CROSS_CRATE_READS` in
+command they hard-code still match the engine's, and its `backend_install` tests check the names of
+the scripted-install seam against the same steps), `apps/rocm/src/serve_cmd.rs` also selects
+`rocm-engine-lemonade` (its `backend_install` test checks that the variable name the serve waiver
+spells still matches the engine's scripted-install seam). The table is `CROSS_CRATE_READS` in
 [cross_crate_reads.rs](../../xtask/src/cross_crate_reads.rs), and a unit test scans the workspace for
 `include_str!`, `include_bytes!`, manifest-relative reads and `repo_root().join("...")` calls in
 code (not in comments or string literals) that leave their crate and fails unless each one is
