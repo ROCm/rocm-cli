@@ -865,6 +865,13 @@ pub(super) fn simulate_oom_managed_launch(
 
 /// Probe `record`'s endpoint until it answers (`--wait`), for as long as the
 /// server stays alive. Each pass is one [`READINESS_WAIT`]-long readiness wait.
+///
+/// [`wait_for_service_http_ready_with_progress`] gets the same
+/// [`service_still_live`] check this function already uses between passes
+/// (ROCMAI-482), sampled on every poll rather than only every
+/// [`READINESS_WAIT`]: without it, an engine that died early in one pass was
+/// still polled over HTTP for the rest of that pass's 45s budget before
+/// [`wait_past_readiness_budget`]'s own check ever ran.
 pub(super) fn wait_for_record_ready(
     paths: &AppPaths,
     record: &ManagedServiceRecord,
@@ -884,6 +891,7 @@ pub(super) fn wait_for_record_ready(
             endpoint_api_key,
             READINESS_WAIT,
             on_tick,
+            &mut || service_still_live(paths, &record.service_id, service_pid_is_alive),
         )
     };
     wait_past_readiness_budget(
@@ -1954,6 +1962,48 @@ mod tests {
         let stopped = record_tracking_pid(&paths, std::process::id(), "stopped");
         assert!(!record_still_live(&stopped, service_pid_is_alive));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// ROCMAI-482: before `wait_for_service_http_ready_with_progress` learned
+    /// to check liveness itself, a record already dead when a pass started
+    /// was still polled over HTTP for that whole pass's `READINESS_WAIT`
+    /// budget (45s in production) before `wait_past_readiness_budget`'s own
+    /// check, below the probe, ever got a turn. Nothing listens on the port
+    /// below, so with the old behavior this test would have to sleep out
+    /// that whole budget to finish; with the fix, `service_still_live` turning
+    /// false ends the wait on the very first poll.
+    #[test]
+    fn wait_for_record_ready_ends_promptly_for_a_record_already_dead_on_disk() {
+        let (root, paths) = test_paths("wait-for-record-ready-dead-on-disk");
+        paths.ensure().expect("paths");
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("bind a throwaway port")
+            .local_addr()
+            .expect("local_addr")
+            .port();
+        // `std::process::id()` is a genuinely live pid, so only the settled
+        // `stopped` status (not a dead pid) is what makes this record read
+        // dead — the same term `record_still_live_ends_the_wait_for_a_dead_pid_with_a_live_status`
+        // pins above.
+        let mut record = record_tracking_pid(&paths, std::process::id(), "stopped");
+        record.port = port;
+        record.write().expect("write");
+
+        let started = std::time::Instant::now();
+        let readiness = wait_for_record_ready(&paths, &record, None, &mut |_| {});
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(root);
+
+        assert_ne!(
+            readiness,
+            EndpointReadiness::Serving,
+            "nothing is listening on the port"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a record already dead on disk must end the wait almost immediately, \
+             not poll out the 45s readiness budget (took {elapsed:?})"
+        );
     }
 
     #[test]

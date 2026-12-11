@@ -754,6 +754,15 @@ fn restart_internal_managed_service_inner(
         endpoint_api_key.as_deref(),
         restart_readiness_timeout(),
         &mut |_elapsed| stop_watch.sample(paths, &started.service_id),
+        // ROCMAI-482: the same `liveness` `record_restart_readiness` checks
+        // below, sampled on every poll instead of only once the whole
+        // timeout has elapsed, so an engine that dies mid-wait ends the poll
+        // as soon as the next tick notices rather than being polled over
+        // HTTP for the rest of `restart_readiness_timeout()`. Checking it
+        // again here does not consume anything `is_running`'s doc comment
+        // says is single-use: a second call after the child is reaped keeps
+        // reading dead, which is the type's own contract.
+        &mut || liveness.is_running(),
     );
     // A readiness wait that never reaches `Serving` is ambiguous (still
     // loading vs. already dead) without checking whether the restarted child
@@ -2755,6 +2764,66 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// ROCMAI-482: a restarted engine that survives the restart's own 200ms
+    /// early-exit window (the two tests above drive that window itself) but
+    /// then exits later, while `wait_for_service_http_ready_with_progress` is
+    /// polling its HTTP endpoint, used to be polled for the rest of
+    /// `restart_readiness_timeout()` — 45s in production — before
+    /// `record_restart_readiness`'s own liveness check ever ran.
+    /// `READINESS_TIMEOUT_OVERRIDE` shortens that budget so a regression (the
+    /// poll loop going back to ignoring the child's death) would make this
+    /// test visibly run out its timeout instead of returning promptly.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_restart_death_during_the_readiness_wait_is_noticed_before_the_timeout() -> Result<()> {
+        let (root, paths) = test_paths("restart-death-during-wait");
+        paths.ensure()?;
+        let service_id = "svc-restart-death-during-wait";
+        let record = stop_test_record(&paths, service_id);
+        record.write()?;
+
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(20))));
+        let spawn: &RestartSpawnOverride<'_> = &|_command| {
+            // Outlives the restart's own early-exit window, then exits on its
+            // own well inside the (shortened) readiness timeout above.
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 0.5; exit 9"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let started_at = std::time::Instant::now();
+        let result = restart_internal_managed_service_inner(
+            &paths,
+            service_id,
+            None,
+            |_| bare_termination(Vec::new(), true),
+            Some(spawn),
+        );
+        let elapsed = started_at.elapsed();
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(None));
+
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        let rendered = format!(
+            "{:#}",
+            result.expect_err("an engine that exits mid-wait must fail the restart")
+        );
+        assert!(
+            !rendered.contains("was stopped while it was restarting"),
+            "an unasked-for exit must not be reported as a deliberate stop: {rendered}"
+        );
+        assert_eq!(on_disk.status, "failed", "an unasked-for exit is a crash");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the restart must notice the dead engine well before the 20s readiness timeout, \
+             not poll it out (took {elapsed:?})"
+        );
         Ok(())
     }
 
