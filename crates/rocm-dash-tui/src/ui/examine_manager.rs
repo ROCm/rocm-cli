@@ -593,6 +593,13 @@ mod tests {
         assert!(out.contains("rocm examine"));
     }
 
+    #[test]
+    fn the_screen_runs_the_full_report() {
+        // The console streams the output, so the short report's pointer to the
+        // full one cannot be followed from it.
+        assert_eq!(EXAMINE_ARGS, &["examine", "--verbose"]);
+    }
+
     // ── The Doctor report: review first, send only on an approve ─────────────
 
     /// A report as `rocm diagnose --report --json` prints it.

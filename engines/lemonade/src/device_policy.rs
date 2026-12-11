@@ -51,7 +51,7 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
         bail!(
             "no usable AMD GPU detected; `rocm serve` requires a GPU under the default \
              GPU-required policy and does not fall back to CPU. Check the driver with \
-             `rocm examine`, confirm /dev/kfd is present, and ensure HIP_VISIBLE_DEVICES / \
+             `rocm examine --verbose`, confirm /dev/kfd is present, and ensure HIP_VISIBLE_DEVICES / \
              ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
@@ -239,7 +239,9 @@ mod tests {
         // usable GPUs, so serving is refused before any process is spawned.
         let error = resolve_gpu_indices_against(&[], Some(vec![]))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
 
     #[test]

@@ -317,7 +317,7 @@ pub fn age_summary(info: &WindowsDriverInfo) -> String {
 #[must_use]
 pub fn install_driver_summary(info: Option<&WindowsDriverInfo>) -> String {
     let Some(info) = info else {
-        return "Windows driver install is validate-only in rocm-cli; no driver is installed or changed. The AMD display driver version could not be read; run `rocm examine` to inspect it.".to_owned();
+        return "Windows driver install is validate-only in rocm-cli; no driver is installed or changed. The AMD display driver version could not be read; run `rocm examine --verbose` to inspect it.".to_owned();
     };
     let date = info
         .date
