@@ -12887,7 +12887,9 @@ permissions:
         /// `BASE_REF`: empty for a push or a dispatch.
         base_ref: &'a str,
         /// What the compare of the branch with its base answers for `behind_by`:
-        /// a number, or "error" for a failed call.
+        /// a number, or "error" for a failed call. Any answer that is empty or
+        /// not a plain non-negative integer ("null", "-1") is not read as a
+        /// distance, and the gate says nothing about the branch.
         behind: &'a str,
         /// `STARTED_FOR_SHA`: empty for a pull request, else the commit a push or
         /// dispatch run was started for; `tip` is what the branch's ref answers
@@ -13548,6 +13550,11 @@ esac
             "not its merge with release/1.2",
         ] {
             assert!(stacked.log.contains(said), "{said}: {}", stacked.log);
+            assert!(
+                stacked.summary.contains(said),
+                "{said}: {}",
+                stacked.summary
+            );
         }
         // Not behind: nothing is claimed about the branch.
         let level = run_gate_script(&Gate {
