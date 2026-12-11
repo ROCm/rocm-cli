@@ -275,11 +275,12 @@ pub struct PythonEnvironment {
     /// The examination's `framework_rocm_version`: `hip=<version>` for a ROCm
     /// build, `cuda=<version>` for a CUDA one, empty for a CPU-only build.
     pub torch_build: String,
-    /// Whether `torch_directml` is importable beside torch.
+    /// Whether `torch_directml` is importable beside torch. `false` when no
+    /// torch could be read, whatever the probe left in the examination.
     pub directml: bool,
     /// The HIP runtime library torch loaded, as its own process reported it.
     /// Empty when the probe found none loaded, which includes a platform where
-    /// it could not look.
+    /// it could not look, and when no torch could be read.
     pub hip_library: String,
 }
 
@@ -310,8 +311,12 @@ impl PythonEnvironment {
             } else {
                 String::new()
             },
-            directml: e.framework_directml,
-            hip_library: e.framework_hip_library.clone(),
+            directml: torch_found && e.framework_directml,
+            hip_library: if torch_found {
+                e.framework_hip_library.clone()
+            } else {
+                String::new()
+            },
         })
     }
 }

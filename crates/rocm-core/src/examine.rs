@@ -1135,6 +1135,83 @@ mod tests {
         assert!(cgroup_only.in_container);
         assert_eq!(cgroup_only.container_kind, "container");
     }
+
+    /// `rocm diagnose --python` on a host with an active managed runtime: the
+    /// torch is read from the project's interpreter, while the library search
+    /// still starts from the runtime's own directories. Each interpreter is
+    /// planted so that the other answering would show: the runtime's `python`
+    /// does not exist (so a torch read through it comes back empty) and the
+    /// project's interpreter names no library directory (so a library search
+    /// started from it finds no `active-runtime` copy).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_project_interpreter_answers_for_torch_and_the_runtime_for_the_library_search() {
+        use crate::fake_executable::write_fake_executable;
+
+        assert!(
+            crate::probe_exec::which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-examine-decoupled-{}",
+            crate::test_support::unique_suffix()
+        ));
+        let site = root.join("project-site");
+        let runtime_lib = root.join("runtime-lib");
+        std::fs::create_dir_all(site.join("torch")).unwrap();
+        std::fs::create_dir_all(&runtime_lib).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "__version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    \
+               @staticmethod\n    def is_available(): return True\n    \
+               @staticmethod\n    def device_count(): return 1\n    \
+               @staticmethod\n    def get_arch_list(): return ['gfx1100']\n",
+        )
+        .unwrap();
+        let comgr = runtime_lib.join("libamd_comgr.so.2");
+        std::fs::write(&comgr, b"fake").unwrap();
+        let project_python = site.join("python");
+        write_fake_executable(
+            &project_python,
+            format!(
+                "#!/bin/sh\nPYTHONPATH='{}' exec python3 \"$@\"\n",
+                site.display()
+            ),
+        )
+        .expect("plant the project interpreter");
+        let project = crate::FrameworkInterpreter {
+            python: project_python,
+            library_paths: Vec::new(),
+            origin: crate::InterpreterOrigin::PythonFlag,
+        };
+        let runtime = crate::FrameworkInterpreter {
+            python: root.join("runtime-python-that-does-not-exist"),
+            library_paths: vec![runtime_lib],
+            origin: crate::InterpreterOrigin::ManagedRuntime,
+        };
+
+        let e = Examination::probe_with_interpreters(
+            FrameworkProbe::Auto,
+            Some(&runtime),
+            Some(&project),
+        );
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(
+            e.framework_source, "python-flag",
+            "torch must come from the project's interpreter"
+        );
+        assert_eq!(e.framework_rocm_version, "hip=6.4.43482");
+        let selected = e
+            .comgr_selected
+            .as_ref()
+            .unwrap_or_else(|| panic!("the runtime's comgr is found: {:?}", e.comgr_paths));
+        assert_eq!(selected.source, "active-runtime");
+        assert_eq!(std::path::Path::new(&selected.path), comgr.as_path());
+    }
 }
 
 /// Property tests for the driver-side text readers above; a child module so it

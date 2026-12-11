@@ -358,6 +358,10 @@ fn has_windows_program_extension(path: &Path) -> bool {
 
 /// A file this process could start: on Unix, one with an execute bit set; on
 /// Windows, one named as a program.
+///
+/// Not the `PATH` lookup (`which` in `probe_exec.rs`, which tries each `PATHEXT`
+/// extension on a bare name): `--python` names a file, or a folder whose
+/// interpreter has a fixed name, so the question is whether that one file starts.
 fn is_runnable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;

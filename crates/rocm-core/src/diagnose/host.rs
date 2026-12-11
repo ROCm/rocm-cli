@@ -497,7 +497,9 @@ fn empty_mask_plan(empty: &str) -> Plan1 {
 ///
 /// Where the arch-list evidence came from a managed runtime's torch, which a
 /// bare `pip` resolving against the `PATH` interpreter would not touch, the
-/// note says so.
+/// note says so. The pointer to the general recipe goes with that case alone: for
+/// a torch read from `--python` this plan *is* the general recipe, `fix-1-arch`,
+/// which carries the same run-as-the-interpreter note (`project_env_notes`).
 fn pip_plan(e: &Examination, first: Vec<String>) -> Plan1 {
     let mut commands = first;
     commands.extend([

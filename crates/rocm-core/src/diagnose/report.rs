@@ -936,8 +936,7 @@ mod tests {
             None
         );
         let json: serde_json::Value =
-            serde_json::from_str(&render_report_json(&diagnose(&linux_base(), "")).unwrap())
-                .unwrap();
+            serde_json::from_str(&render_report_json(&diagnose(&e, "")).unwrap()).unwrap();
         assert_eq!(
             json["python_environment"],
             serde_json::Value::Null,
@@ -956,6 +955,10 @@ mod tests {
         e.framework = "llama-cpp".to_owned();
         e.framework_version = "b4000".to_owned();
         e.framework_rocm_version = "hip=6.4.43482".to_owned();
+        // The same for the two fields only the torch probe sets: they are
+        // torch facts, left empty where no torch was read.
+        e.framework_directml = true;
+        e.framework_hip_library = "/env/lib/libamdhip64.so.6".to_owned();
         let environment = crate::diagnose::PythonEnvironment::from_examination(
             &interpreter("/env/bin/python", crate::InterpreterOrigin::PythonFlag),
             &e,
@@ -964,5 +967,7 @@ mod tests {
         assert_eq!(environment.source, "python-flag");
         assert!(environment.torch_version.is_empty());
         assert!(environment.torch_build.is_empty());
+        assert!(!environment.directml);
+        assert!(environment.hip_library.is_empty());
     }
 }

@@ -50,6 +50,11 @@ pub(crate) const ARCH_SDK_VERIFY: &str = "rocm examine --json";
 /// recipe and the `Fix` `diagnose/host.rs`'s `check_1_arch_not_in_wheel` builds.
 pub(crate) const ARCH_SDK_INSTALL_NOTE: &str = "`rocm install sdk` installs into a new managed runtime, which becomes the active default. When another runtime already is, it asks first in a terminal, and outside one it needs --approve-replacing-active-default. It does not change a Python environment of your own, such as a venv, a conda environment or the torch on `PATH`, which keeps the build it has. `rocm examine --json` reads the managed runtime's torch: its framework_arch_list should name the GPU.";
 
+/// The caution on the recipes whose `pip` and `python` lines may change the wrong
+/// environment (fix-1 and fix-8), where the diagnosis read a torch that is not
+/// the one on `PATH`.
+const RUN_AS_INTERPRETER_NOTE: &str = "The commands here show a bare `pip` and `python`. Run each as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`) instead: a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.";
+
 /// The placeholder fix-9's lines carry for the discrete GPU's index, which only
 /// the user can name (`--device-index`).
 pub(crate) const DGPU_INDEX: &str = "<dGPU-index>";
@@ -265,6 +270,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         notes: &[
             "TheRock per-gfx wheels are the recommended fallback when the official pytorch index does not yet cover your gfx (and the only first-party option on Windows AMD).",
             ARCH_SDK_INSTALL_NOTE,
+            RUN_AS_INTERPRETER_NOTE,
             "HSA_OVERRIDE_GFX_VERSION is NOT the right fix here -- it papers over the mismatch and risks page faults at runtime.",
         ],
         doc_url: Some(
@@ -453,9 +459,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_relogin: false,
         verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
         verify_linux: None,
-        notes: &[
-            "The commands here show a bare `pip` and `python`. Run each as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`) instead: a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.",
-        ],
+        notes: &[RUN_AS_INTERPRETER_NOTE],
         doc_url: Some(
             "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",
         ),
@@ -2677,6 +2681,19 @@ mod tests {
         };
         assert!(note.contains("`<interpreter> -m pip ...`"), "{note}");
         assert!(note.contains("python_environment"), "{note}");
+    }
+
+    /// `fix-1-arch` is what `rocm fix fix-1-arch` prints for a diagnosis read
+    /// from `--python`, and its `pip` lines are as bare as fix-8's: it carries
+    /// the same interpreter note.
+    #[test]
+    fn the_fix_1_recipe_names_the_interpreter_its_pip_lines_run_as() {
+        let recipe = find_recipe("fix-1-arch").expect("the recipe is registered");
+        assert!(
+            recipe.notes.contains(&RUN_AS_INTERPRETER_NOTE),
+            "{:?}",
+            recipe.notes
+        );
     }
 
     #[test]

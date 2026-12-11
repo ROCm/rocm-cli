@@ -199,8 +199,10 @@ pub(crate) enum Command {
         /// a CPU-only, DirectML or CUDA torch beside an AMD GPU whose target
         /// ROCm builds for (and no NVIDIA GPU). Nothing in the environment is
         /// changed.
-        /// Not combinable with `--distro` or `--report`: a report records which
-        /// cause was established, not which environment it was read from.
+        /// Not combinable with `--distro`, which examines another machine, where
+        /// this host's Python environment does not apply, or with `--report`:
+        /// a report records which cause was established, not which environment
+        /// it was read from.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["distro", "report"])]
         python: Option<PathBuf>,
         /// Also answer whether a model would run on this machine, before
