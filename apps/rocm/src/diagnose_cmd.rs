@@ -36,6 +36,29 @@ use crate::cli_report::{JsonOrText, print_json_or_text};
 use crate::diagnose_model;
 use crate::model_fit::assess_model_on_this_host;
 
+/// The examination `rocm diagnose` reasons over for this machine.
+///
+/// A function of its own so every caller that quotes `rocm diagnose`'s ranking
+/// (the no-GPU refusals of `rocm install sdk`, `therock/no_gpu_cause.rs`) reads
+/// the same probe and so cannot rank differently from the command it names.
+///
+/// Same reasoning as `examine --json`: the catalog reasons over the torch the
+/// engines will load, which is the active runtime's.
+///
+/// Best-effort, unlike `examine`'s copy: this command already promises to answer
+/// on a degraded host, so a path-discovery failure must cost only the
+/// managed-runtime lookup, never the diagnosis.
+pub(crate) fn probe_this_host() -> rocm_core::Examination {
+    let interpreter = AppPaths::discover().ok().and_then(|paths| {
+        let config = RocmCliConfig::load(&paths).unwrap_or_default();
+        rocm_core::active_managed_framework_interpreter(&paths, &config)
+    });
+    rocm_core::Examination::probe_with_interpreter(
+        rocm_core::FrameworkProbe::Auto,
+        interpreter.as_ref(),
+    )
+}
+
 /// What `--symptom` and `--engine` asked for: the error text, exactly as the
 /// user gave it, and the engine they said it came from. One value because
 /// `--engine` cannot be given without `--symptom`.
@@ -86,20 +109,7 @@ pub(crate) fn diagnose(
         rocm_core::probe_wsl_distro_from_host(selected.as_deref())
             .map_err(|reason| anyhow::anyhow!("{reason}"))?
     } else {
-        // Same reasoning as `examine --json`: the catalog reasons over the torch
-        // the engines will load, which is the active runtime's.
-        //
-        // Best-effort, unlike `examine`'s copy: this command already promises to
-        // answer on a degraded host, so a path-discovery failure must cost only
-        // the managed-runtime lookup, never the diagnosis.
-        let interpreter = AppPaths::discover().ok().and_then(|paths| {
-            let config = RocmCliConfig::load(&paths).unwrap_or_default();
-            rocm_core::active_managed_framework_interpreter(&paths, &config)
-        });
-        rocm_core::Examination::probe_with_interpreter(
-            rocm_core::FrameworkProbe::Auto,
-            interpreter.as_ref(),
-        )
+        probe_this_host()
     };
     let inspected_remotely = examination
         .wsl

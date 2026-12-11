@@ -2114,3 +2114,185 @@ async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
          which backend serving would use here:\n{output}"
     );
 }
+
+/// Install the SDK with no `--family`, so the refusal has to come from host
+/// detection, and keep all three streams: the message goes to stderr.
+///
+/// `--dry-run` keeps the run to the resolution step. The refusal comes before
+/// the preview is built, so it is the same refusal a real install prints.
+#[when("the user installs the SDK without naming a package family")]
+async fn user_installs_sdk_without_family(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["install", "sdk", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the install is refused because no AMD GPU was detected")]
+async fn assert_install_refused_for_missing_gpu(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        world.cli_rc != Some(0),
+        "the install should have been refused:\n{output}"
+    );
+    assert!(
+        output.contains("no AMD GPU was detected on this host"),
+        "the refusal should say that no GPU was detected:\n{output}"
+    );
+}
+
+/// The order is the claim: cause, then the command that finds it, then the
+/// family list. A message that listed families first would still contain all
+/// three strings.
+#[then("the refusal names the likely cause and `rocm diagnose` before any package family")]
+async fn assert_refusal_orders_cause_before_families(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    let position = |needle: &str| {
+        output
+            .find(needle)
+            .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
+    };
+    let cause = position("Likely cause:");
+    let diagnose = position("`rocm diagnose`");
+    let families = position("Recognized families:");
+    assert!(
+        cause < diagnose && diagnose < families,
+        "the cause and `rocm diagnose` must come before the family list:\n{output}"
+    );
+}
+
+#[then("the refusal says no GPU target was detected and points at `rocm diagnose`")]
+async fn assert_target_refusal_points_at_diagnose(world: &mut E2eWorld) {
+    let err = world.cli_stderr.clone().unwrap_or_default();
+    assert!(
+        err.contains("no AMD GPU target was detected on this host"),
+        "the refusal should give the missing target as its reason:\n{err}"
+    );
+    assert!(
+        err.contains("Run `rocm diagnose` to see which check fails."),
+        "the refusal should point at `rocm diagnose`:\n{err}"
+    );
+}
+
+/// `rocm diagnose` is the command the refusal sends the user to, so it has to
+/// find what the refusal could only guess at.
+#[then("running `rocm diagnose` reports a ranked cause")]
+async fn assert_diagnose_reports_a_cause(world: &mut E2eWorld) {
+    let (stdout, stderr, _rc) = crate::run_rocm(world, &["diagnose"]);
+    assert!(
+        stdout.contains("#1 (fix-"),
+        "`rocm diagnose` named no cause on a host the install refused for having no GPU:\n\
+         {stdout}\n{stderr}"
+    );
+}
+
+// ── The finding `rocm diagnose` ranks first, quoted in a no-GPU refusal ────
+//
+// ROCMAI-1850. The host is simulated, an empty `ROCM_CLI_TEST_HOST_ROOT`, rather
+// than required, so the scenarios run on a runner with a GPU too: the empty root
+// has no KFD node and no `/dev/dxg`, which reads as a Linux host with no AMD GPU
+// that is not WSL2 whatever machine the suite is on.
+
+/// The simulated host's root, kept under the scenario's isolated root.
+fn no_gpu_host_root(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("no-gpu-host-root")
+}
+
+/// Hand the simulated host to the next `rocm` run: `run_rocm_with_scenario_env`
+/// consumes the scenario's environment, so every run asks for it again.
+fn push_no_gpu_host_root(world: &mut E2eWorld) {
+    let root = no_gpu_host_root(world).into_os_string();
+    world.command_env.push(("ROCM_CLI_TEST_HOST_ROOT", root));
+}
+
+#[given("a simulated Linux host that has no AMD GPU and is not WSL2")]
+async fn simulated_host_without_a_gpu(world: &mut E2eWorld) {
+    std::fs::create_dir_all(no_gpu_host_root(world)).expect("failed to create the host root");
+    push_no_gpu_host_root(world);
+}
+
+#[when("the user installs the SDK without naming a package family on that host")]
+async fn user_installs_sdk_without_family_on_the_simulated_host(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["install", "sdk", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The claim is that the quoted finding is the one `rocm diagnose` ranks first,
+/// so the expected line is built from `rocm diagnose --json` on the same host,
+/// never from a fixed id: the ranking is the catalog's to change. Its place is
+/// the other half of the claim, after the pointer to the command and before the
+/// family list. The prefix is `RANKED_FIRST_PREFIX` in
+/// `apps/rocm/src/therock/no_gpu_cause.rs`.
+#[then("the refusal quotes what `rocm diagnose` ranks first on that host")]
+async fn assert_refusal_quotes_the_top_finding(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    push_no_gpu_host_root(world);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "1"]);
+    assert_eq!(rc, 0, "`rocm diagnose --json` failed:\n{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("`rocm diagnose --json` is not JSON ({e}):\n{stdout}"));
+    // The probe reads the machine the runner is on, and the empty host root does
+    // not hide all of it: a lane's own host can leave `rocm diagnose` with only a
+    // weak finding. With no established finding the refusal must quote nothing
+    // (`render_top_cause` in `apps/rocm/src/therock/no_gpu_cause.rs`), so that
+    // host is held to the other half of the claim instead of failing the step.
+    if report["has_match"] != true {
+        assert!(
+            !output.contains("Ranked first by `rocm diagnose`"),
+            "`rocm diagnose` established no finding, so the refusal must quote none:\n{output}\n{stdout}"
+        );
+        return;
+    }
+    let top = &report["matched"][0];
+    let (id, title) = (
+        top["id"].as_str().expect("the top finding has an id"),
+        top["title"].as_str().expect("the top finding has a title"),
+    );
+    let mut expected = format!("Ranked first by `rocm diagnose`: {title} ({id})");
+    if let Some(evidence) = top["evidence"][0].as_str() {
+        use std::fmt::Write as _;
+        let _ = write!(expected, "\n  - {evidence}");
+    }
+    let position = |needle: &str| {
+        output
+            .find(needle)
+            .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
+    };
+    let pointer = position("Run `rocm diagnose` to see which check fails");
+    let quoted = position(&expected);
+    assert!(
+        pointer < quoted,
+        "the quoted finding must follow the pointer to `rocm diagnose`:\n{output}"
+    );
+    if let Some(families) = output.find("Recognized families") {
+        assert!(
+            quoted < families,
+            "the quoted finding must come before the family list:\n{output}"
+        );
+    }
+}
+
+/// A promise that something does not happen, which no happy-path test exercises:
+/// the refusal is the whole answer. A piped run is how a script or CI sees it, so
+/// this also shows the non-interactive path prints no prompt.
+#[then("the refusal asked no question and still failed")]
+async fn assert_refusal_asked_no_question(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        world.cli_rc.is_some_and(|rc| rc != 0),
+        "the install should have been refused:\n{output}"
+    );
+    assert!(
+        !output.contains("[y/N]") && !output.contains("[Y/n]"),
+        "the refusal should ask nothing:\n{output}"
+    );
+}
