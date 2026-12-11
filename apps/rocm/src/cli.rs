@@ -862,9 +862,11 @@ rocm logs --search error timeout")]
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
     ///
-    /// The review shows how much space each entry holds (not on a `--yes` run
-    /// without `--dry-run`, which is not measured), and says that removal is
-    /// permanent on every real run that removes something.
+    /// The review shows how much space each entry holds, except on a run without
+    /// `--dry-run` that passes `--yes` or has no terminal (which is refused
+    /// without `--yes`): nobody is deciding on the sizes there, so it is not
+    /// measured. It says that removal is permanent on every real run that
+    /// removes something.
     #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command

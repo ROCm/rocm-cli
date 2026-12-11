@@ -20,6 +20,15 @@ pub(crate) struct Measurement {
     pub complete: bool,
 }
 
+impl Measurement {
+    /// Nothing was read: `measure_path` reports a root it could not open at all
+    /// as an incomplete zero. A report must not word that as "0 bytes or more",
+    /// which claims a reading it never had.
+    pub(crate) const fn nothing_read(self) -> bool {
+        !self.complete && self.bytes == 0
+    }
+}
+
 /// Walk `path` and total the apparent size of every regular file below it.
 ///
 /// Symlinks *below* the root are counted as their own (tiny) size and never

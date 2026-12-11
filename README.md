@@ -2890,7 +2890,8 @@ several seconds, and longer the first time after a while; at a terminal a spinne
 on stderr shows while it does. A size followed by `or more` means part of the
 folder could not be read, and `size unknown` means none of it could. A folder
 inside another listed folder, such as the cache folder inside `~/.rocm`, says so
-instead of repeating a size that is already counted there. A folder that is a
+instead of repeating a size that is already counted there, and a folder listed twice
+under two spellings of the same location is counted once. A folder that is a
 link is shown as one: that entry unlinks it and does not follow it, so what it
 points to is removed only if it is, or lies inside, another folder in the listing (a
 cache link into the config folder, say), and then with that folder.

@@ -60,6 +60,7 @@
 //! `rocm storage`.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -259,6 +260,10 @@ pub(crate) enum EntrySize {
     /// its line names the outermost such folder. Only when no planned folder
     /// that holds it was read in full is it measured on its own.
     InsideAnother { kind: &'static str },
+    /// The entry is the same real folder as an entry listed before it, reached
+    /// under another spelling (`dir` and `dir/../dir`, or through a link), so it
+    /// is measured once, under the first.
+    SameFolder { kind: &'static str },
     /// The entry could not be looked at, for instance because it vanished.
     Unknown,
 }
@@ -274,11 +279,7 @@ impl PlanSizes {
     fn suffix(&self, path: &Path) -> String {
         match self.0.get(path) {
             None => String::new(),
-            // `measure_path` reports an entry it could not open at all as an
-            // incomplete zero; "0 bytes or more" would claim a reading it never had.
-            Some(EntrySize::Measured(size)) if !size.complete && size.bytes == 0 => {
-                " (size unknown)".to_owned()
-            }
+            Some(EntrySize::Measured(size)) if size.nothing_read() => " (size unknown)".to_owned(),
             Some(EntrySize::Measured(size)) if size.complete => {
                 format!(" ({})", format_bytes(size.bytes))
             }
@@ -293,6 +294,9 @@ impl PlanSizes {
             }
             Some(EntrySize::InsideAnother { kind }) => {
                 format!(" (inside the {kind} entry, already counted there)")
+            }
+            Some(EntrySize::SameFolder { kind }) => {
+                format!(" (the same folder as the {kind} entry, counted there)")
             }
             Some(EntrySize::Unknown) => " (size unknown)".to_owned(),
         }
@@ -335,9 +339,28 @@ pub(crate) fn measure_plan_sizes<G>(
                 EntrySize::Measured(measure(&entry.path))
             }
         };
+        // A folder listed twice under two spellings is one folder: only the
+        // first is measured, since `enclosing_entries` skips an equal location
+        // and would otherwise call both outermost and walk each in full.
+        let mut first_folder: HashMap<&Path, &UninstallPlanEntry> = HashMap::new();
+        let mut same_folder: HashMap<&Path, &'static str> = HashMap::new();
+        for entry in &plan.actions {
+            if let PlannedAs::Dir(real) = &entry.planned {
+                match first_folder.entry(real.as_path()) {
+                    Entry::Occupied(first) => {
+                        same_folder.insert(entry.path.as_path(), first.get().kind);
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(entry);
+                    }
+                }
+            }
+        }
+        let measured_here =
+            |entry: &&UninstallPlanEntry| !same_folder.contains_key(entry.path.as_path());
         // Outer folders first, so that whether one holds a folder inside it is
         // known from what was read, not assumed from where the folder is.
-        for entry in &plan.actions {
+        for entry in plan.actions.iter().filter(measured_here) {
             if enclosing_entries(plan, entry).next().is_none() {
                 sizes.insert(entry.path.clone(), measure_entry(entry));
             }
@@ -351,6 +374,7 @@ pub(crate) fn measure_plan_sizes<G>(
         let mut nested: Vec<&UninstallPlanEntry> = plan
             .actions
             .iter()
+            .filter(measured_here)
             .filter(|entry| enclosing_entries(plan, entry).next().is_some())
             .collect();
         nested.sort_by_key(|entry| real_depth(entry));
@@ -370,33 +394,46 @@ pub(crate) fn measure_plan_sizes<G>(
             };
             sizes.insert(entry.path.clone(), size);
         }
+        for entry in &plan.actions {
+            if let Some(kind) = same_folder.get(entry.path.as_path()) {
+                sizes.insert(entry.path.clone(), EntrySize::SameFolder { kind });
+            }
+        }
     }
     drop(running);
     PlanSizes(sizes)
 }
 
-/// How many components the folder `entry` really is at (`PlannedAs::Dir`); a
-/// folder that holds another is always shallower than it.
-fn real_depth(entry: &UninstallPlanEntry) -> usize {
+/// Where `entry` really is: the folder itself (`PlannedAs::Dir`), or a file
+/// under its own name in the folder that held it (`PlannedAs::File`). A link is
+/// never walked and an unchecked entry carries no location, so neither has one.
+fn real_location(entry: &UninstallPlanEntry) -> Option<PathBuf> {
     match &entry.planned {
-        PlannedAs::Dir(real) => real.components().count(),
-        _ => 0,
+        PlannedAs::Dir(real) => Some(real.clone()),
+        PlannedAs::File {
+            parent: Some(parent),
+        } => entry.path.file_name().map(|name| parent.join(name)),
+        PlannedAs::File { parent: None } | PlannedAs::Link { .. } | PlannedAs::Unchecked => None,
     }
 }
 
+/// How many components `entry` really is at; a folder that holds another entry
+/// is always shallower than it.
+fn real_depth(entry: &UninstallPlanEntry) -> usize {
+    real_location(entry).map_or(0, |real| real.components().count())
+}
+
 /// Every other planned folder that `entry` lies inside, judged on where each
-/// really is (`PlannedAs::Dir`), so a folder reached through a link is
-/// recognised as inside too.
+/// really is, so a folder reached through a link is recognised as inside too,
+/// and so is a file of the plan that sits in a planned folder. A folder at the
+/// very same place is not inside it: the caller tells those apart first.
 fn enclosing_entries<'a>(
     plan: &'a UninstallPlan,
     entry: &'a UninstallPlanEntry,
 ) -> impl Iterator<Item = &'a UninstallPlanEntry> {
-    let inner = match &entry.planned {
-        PlannedAs::Dir(inner) => Some(inner),
-        _ => None,
-    };
+    let inner = real_location(entry);
     plan.actions.iter().filter(move |other| {
-        matches!((&other.planned, inner), (PlannedAs::Dir(outer), Some(inner))
+        matches!((&other.planned, &inner), (PlannedAs::Dir(outer), Some(inner))
             if outer != inner && inner.starts_with(outer))
     })
 }
@@ -3730,6 +3767,100 @@ mod tests {
             "the inner folder's bytes are on no line:\n{text}"
         );
         assert!(!text.contains("already counted"), "{text}");
+    }
+
+    /// Two roots spelled differently that are one real folder (`dir` and
+    /// `other/../dir`, no link needed) are not "inside" each other by their
+    /// location, so both used to be walked in full and the same bytes shown
+    /// twice. The folder is measured once, under whichever is listed first, and
+    /// the other line says it is the same folder.
+    #[test]
+    fn a_folder_listed_under_two_spellings_is_measured_once() {
+        let root = scratch("two-spellings");
+        let real = root.join("shared");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        let alias = root.join("other").join("..").join("shared");
+        let plan = UninstallPlan {
+            actions: vec![
+                entry_as("config", &real, PlannedAs::Dir(real.clone())),
+                entry_as("data", &alias, PlannedAs::Dir(real.clone())),
+            ],
+            ..UninstallPlan::default()
+        };
+        let walks = std::cell::Cell::new(0_u32);
+        let sizes = measure_plan_sizes(
+            &plan,
+            |_| {
+                walks.set(walks.get() + 1);
+                Measurement {
+                    bytes: 512,
+                    complete: true,
+                }
+            },
+            || (),
+        );
+        let text = real_run(&UninstallPlan { sizes, ..plan });
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(walks.get(), 1, "the one folder was walked twice:\n{text}");
+        assert!(
+            text.contains(&format!("  - config: {} (512 bytes)\n", real.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "  - data: {} (the same folder as the config entry, counted there)\n",
+                alias.display()
+            )),
+            "{text}"
+        );
+        assert_eq!(text.matches("512 bytes").count(), 1, "{text}");
+    }
+
+    /// A file of the plan that sits in a planned folder is counted in that folder
+    /// and not again on its own line.
+    #[test]
+    fn a_file_in_a_measured_folder_is_not_counted_twice() {
+        let dir = scratch("file-in-folder");
+        let file = dir.join("completion.fish");
+        std::fs::write(&file, b"x").unwrap();
+        let plan = UninstallPlan {
+            actions: vec![
+                entry_as("config", &dir, PlannedAs::Dir(dir.clone())),
+                entry_as(
+                    "shell completions",
+                    &file,
+                    PlannedAs::File {
+                        parent: Some(dir.clone()),
+                    },
+                ),
+            ],
+            ..UninstallPlan::default()
+        };
+        let walks = std::cell::Cell::new(0_u32);
+        let sizes = measure_plan_sizes(
+            &plan,
+            |_| {
+                walks.set(walks.get() + 1);
+                Measurement {
+                    bytes: 512,
+                    complete: true,
+                }
+            },
+            || (),
+        );
+        let text = real_run(&UninstallPlan { sizes, ..plan });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(walks.get(), 1, "the file was measured again:\n{text}");
+        assert!(
+            text.contains(&format!(
+                "  - shell completions: {} (inside the config entry, already counted there)\n",
+                file.display()
+            )),
+            "{text}"
+        );
     }
 
     /// The same when the outer folder is gone by the time it is walked.

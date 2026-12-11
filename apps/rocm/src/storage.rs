@@ -27,7 +27,7 @@ use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
-use crate::disk_usage::measure_path;
+use crate::disk_usage::{Measurement, measure_path};
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
@@ -70,13 +70,28 @@ impl PathUsage {
         }
     }
 
+    /// `size_bytes` is `None` exactly when the path does not exist
+    /// (`PathUsage::measure`), so that is all a `None` can mean here.
     fn size_text(&self) -> String {
-        match self.size_bytes {
-            None if !self.exists => "not present".to_owned(),
-            None => "unknown size (unreadable)".to_owned(),
-            Some(bytes) if self.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        }
+        self.size_bytes.map_or_else(
+            || "not present".to_owned(),
+            |bytes| size_or_floor(bytes, self.size_complete, "unknown size (unreadable)"),
+        )
+    }
+}
+
+/// A size as a report words it: the total when it was read in full, a floor
+/// when part of the tree could not be, and `unread` when none of it could
+/// (`Measurement::nothing_read`), since "0 bytes or more" would claim a reading
+/// that never happened.
+fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
+    let measurement = Measurement { bytes, complete };
+    if measurement.nothing_read() {
+        unread.to_owned()
+    } else if complete {
+        format_bytes(bytes)
+    } else {
+        format!("{} or more (part unreadable)", format_bytes(bytes))
     }
 }
 
@@ -637,11 +652,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for runtime in &report.runtimes {
-        let size = match runtime.size_bytes {
-            None => "unknown size (folder missing or unreadable)".to_owned(),
-            Some(bytes) if runtime.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        };
+        let unread = "unknown size (folder missing or unreadable)";
+        let size = runtime.size_bytes.map_or_else(
+            || unread.to_owned(),
+            |bytes| size_or_floor(bytes, runtime.size_complete, unread),
+        );
         let _ = writeln!(
             output,
             "  - {} version={} {size}",
@@ -674,14 +689,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for usage in &report.engines {
-        let size = if usage.size_complete {
-            format_bytes(usage.size_bytes)
-        } else {
-            format!(
-                "{} or more (part unreadable)",
-                format_bytes(usage.size_bytes)
-            )
-        };
+        let size = size_or_floor(
+            usage.size_bytes,
+            usage.size_complete,
+            "unknown size (unreadable)",
+        );
         let location = usage.runtime_key.as_deref().map_or_else(
             || "data folder".to_owned(),
             |key| format!("inside ROCm install {key}"),
@@ -2309,6 +2321,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
+    }
+
+    /// A folder that exists but could not be opened at all is measured as an
+    /// incomplete zero (`measure_path`); the report words that as unknown, not
+    /// as "0 bytes or more", the same as the uninstall review does.
+    #[test]
+    fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
+        let usage = |exists, size_bytes, size_complete| PathUsage {
+            label: "cache".to_owned(),
+            path: PathBuf::from("cache"),
+            exists,
+            size_bytes,
+            size_complete,
+            note: None,
+        };
+
+        assert_eq!(
+            usage(true, Some(0), false).size_text(),
+            "unknown size (unreadable)"
+        );
+        assert_eq!(
+            usage(true, Some(2048), false).size_text(),
+            "2.0 KiB or more (part unreadable)"
+        );
+        assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        assert_eq!(usage(false, None, false).size_text(), "not present");
+        assert_eq!(
+            size_or_floor(0, false, "unknown size (unreadable)"),
+            "unknown size (unreadable)"
+        );
     }
 
     #[test]
