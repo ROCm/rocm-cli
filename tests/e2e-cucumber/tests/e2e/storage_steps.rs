@@ -17,14 +17,21 @@ use cucumber::{given, then, when};
 
 #[when("the user asks what ROCm CLI is keeping on disk")]
 async fn run_storage_report(world: &mut E2eWorld) {
-    let stdout = crate::run_rocm_ok(world, &["storage", "report"]);
+    let stdout = crate::run_storage_report(world);
     world.cli_output = Some(stdout);
 }
 
 #[when("the assistant asks what ROCm CLI is keeping on disk")]
 async fn run_assistant_storage_report(world: &mut E2eWorld) {
-    let (printed, said_by_the_call, rc) =
-        crate::run_assistant_rocm_command(world, &["storage", "report"], &[]);
+    // The report this call runs measures the same shared caches the CLI's own
+    // does, so it gets the scenario's own empty copies of them too.
+    let (uv, hf) = crate::storage_report_cache_dirs(world);
+    let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
+    let (printed, said_by_the_call, rc) = crate::run_assistant_rocm_command(
+        world,
+        &["storage", "report"],
+        &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
+    );
     assert_eq!(
         rc, 0,
         "the assistant's `storage report` call failed:\n{said_by_the_call}"
@@ -37,6 +44,47 @@ fn report(world: &E2eWorld) -> &str {
         .cli_output
         .as_deref()
         .expect("no CLI output captured - did the When step run?")
+}
+
+/// Size of the file planted in each shared cache.
+const CACHE_FILE_BYTES: usize = 4096;
+
+#[given("the caches shared with other tools hold a file each")]
+async fn shared_caches_hold_a_file_each(world: &mut E2eWorld) {
+    let (uv, hf) = crate::storage_report_cache_dirs(world);
+    for folder in [uv, hf.join("hub")] {
+        std::fs::create_dir_all(&folder).expect("failed to create a shared cache folder");
+        std::fs::write(folder.join("planted.bin"), vec![0_u8; CACHE_FILE_BYTES])
+            .expect("failed to plant a file in a shared cache");
+    }
+}
+
+#[then("the report measures the scenario's own copies of the caches shared with other tools")]
+async fn assert_shared_caches_are_the_scenarios_own(world: &mut E2eWorld) {
+    let stdout = report(world);
+    let (uv, hf) = crate::storage_report_cache_dirs(world);
+    // The report prints the path it walked beside each row, so a walk of the
+    // host's real caches (`~/.cache/uv`, `~/.cache/huggingface`) shows here.
+    for (label, folder) in [
+        ("- uv package cache:", uv),
+        ("- Hugging Face model cache:", hf.join("hub")),
+    ] {
+        let row = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with(label))
+            .unwrap_or_else(|| panic!("the report must have a `{label}` row:\n{stdout}"));
+        assert!(
+            row.contains(&format!("({})", folder.display())),
+            "the `{label}` row must measure {}, not a cache of the host's:\n{row}",
+            folder.display()
+        );
+        // The planted file is what was measured: a row that prints the path of
+        // a folder it never walked says `not present` or a size of zero.
+        assert!(
+            !row.contains("not present") && !row.contains(": 0 bytes"),
+            "the `{label}` row must have measured the {CACHE_FILE_BYTES} planted bytes:\n{row}"
+        );
+    }
 }
 
 #[then("the report names the folder holding local server records")]

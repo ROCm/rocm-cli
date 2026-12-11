@@ -143,15 +143,19 @@ retry() {
 }
 
 # What a cold Ubuntu build needs, as the WSL lane in e2e-selfhosted.yml
-# installs it; the ROCm dev images carry a compiler but not these. The update and
-# the install are retried together: a mirror mid-sync fails either for a few
-# minutes, and an install that fails on a pool that moved since the update needs
-# fresh lists.
+# installs it; the ROCm dev images carry a compiler but not these. A failed
+# install is retried together with the update that precedes it: a mirror
+# mid-sync fails an install for a few minutes, and an install that fails on a
+# pool that moved since the update needs fresh lists.
 # shellcheck disable=SC2329 # run by `retry`, which shellcheck cannot follow
 apt_get_update_and_install() {
-  apt-get update -qq &&
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      pkg-config build-essential libcap-dev >/dev/null
+  # A failed update is no failure: a pocket without a Release file
+  # (security.ubuntu.com, 2026-12-10) makes it exit 100 though the lists that
+  # did load carry these packages. The install decides, and `retry` runs both
+  # again when it fails.
+  apt-get update -qq || echo "apt-get update failed; trying the install" >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    pkg-config build-essential libcap-dev >/dev/null
 }
 if ! command -v pkg-config >/dev/null || [[ ! -e /usr/include/sys/capability.h ]]; then
   retry 4 60 apt_get_update_and_install
