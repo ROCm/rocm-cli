@@ -176,13 +176,23 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt
+        name: rustfmt
         # Only needs rustfmt (no compile), so it runs in the prek job. clippy and
         # the test build below need a full compile and stay `local-tools`.
-        entry: cargo fmt --all --check
+        #
+        # It checks the Rust files prek passes, not the whole workspace: the
+        # staged files at pre-commit, the pushed range at pre-push, every tracked
+        # file under `prek run --all-files`. `cargo fmt --all --check` formats every
+        # crate even for a one-line change and ran at both stages. rustfmt
+        # follows a file's `mod` declarations, so a staged `main.rs` or `lib.rs`
+        # checks its whole crate. rustfmt does not read Cargo.toml, so the
+        # edition is passed here; the
+        # `rustfmt_hook_checks_the_files_prek_passes_under_the_workspace_edition`
+        # test in xtask/src/workflow_contract.rs ties it to the workspace
+        # edition and requires every crate to inherit that edition.
+        entry: rustfmt --check --edition 2024
         language: system
         types: [rust]
-        pass_filenames: false
       # The three pre-push cargo steps run through `cargo xtask pre-push-check`,
       # which narrows each to the crates the push affects (the changed crates and
       # everything that depends on them, selected as CI's `cargo xtask affected`
@@ -309,7 +319,14 @@ repos:
         # remains the hard gate; clap forbids `--if-available` with `--check`.
         entry: cargo xtask tpn --if-available
         language: system
-        files: '^((.*/)?Cargo\.(toml|lock)|xtask/.*|about\.(toml|hbs)|THIRD_PARTY_NOTICES\.txt)$'
+        # Generating takes minutes of CPU, so this lists only what changes the
+        # notices: the dependency tree (any Cargo.toml, Cargo.lock), the
+        # cargo-about config and template, the generated file, and the wrapper
+        # that runs cargo-about (xtask/src/tpn.rs). The rest of xtask cannot
+        # change the output. The `third-party-notices` CI job is the full gate;
+        # the `tpn` filter in .github/actions/classify-changes/action.yml says
+        # when it runs.
+        files: '^((.*/)?Cargo\.(toml|lock)|xtask/src/tpn\.rs|about\.(toml|hbs)|THIRD_PARTY_NOTICES\.txt)$'
         pass_filenames: false
         verbose: true # shows why it skipped
         stages: [pre-commit]
