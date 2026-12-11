@@ -65,7 +65,11 @@ use crate::affected::{self, Graph, Selection};
 /// - the e2e Lemonade install steps and serving steps: `rocm-engine-lemonade`'s
 ///   `alignment_record` tests `include_str!` them to check that the record's
 ///   file name and the reinstall command the steps hard-code still match the
-///   engine's.
+///   engine's, and its `backend_install` tests do the same for the names of the
+///   scripted-install seam, the `NotRetried` texts and the progress label.
+/// - `apps/rocm/src/serve_cmd.rs`: `rocm-engine-lemonade`'s `backend_install` test
+///   `include_str!`s it to check that the variable name
+///   the serve waiver spells still matches the engine's scripted-install seam.
 /// - `apps/rocm/Cargo.toml`: xtask's `e2e-test-hooks` contract in
 ///   `workflow_contract` reads `rocm`'s `e2e-test-hooks` feature list, which
 ///   must turn the feature on in every other crate with code behind it.
@@ -84,6 +88,7 @@ pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
         "tests/e2e-cucumber/tests/e2e/serving_steps.rs",
         &["rocm-engine-lemonade"],
     ),
+    ("apps/rocm/src/serve_cmd.rs", &["rocm-engine-lemonade"]),
     ("apps/rocm/Cargo.toml", &["xtask"]),
 ];
 

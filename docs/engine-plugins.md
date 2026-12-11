@@ -120,10 +120,10 @@ first-party adapters do not hold it everywhere yet. Known cases where a child
 process they start can write to the adapter's stdout:
 
 - `aim` runs `docker pull` with inherited stdout when it starts a container.
-- `lemonade` runs its llama.cpp backend install with inherited stdout. When
-  it is given no log file, the Lemonade server it starts, the Lemonade CLI it
-  runs to pull or load a model, and a packaged `llama-server` it runs directly
-  on a GGUF file all inherit stdout too.
+- `lemonade`, when it is given no log file, lets the Lemonade server it starts,
+  the Lemonade CLI it runs to pull or load a model, and a packaged `llama-server`
+  it runs directly on a GGUF file inherit stdout. Its llama.cpp backend install
+  is an HTTP request to that server, and the progress it prints goes to stderr.
 - `vllm` leaves the server's stdout inherited when it is given no log file.
 
 These are known and not yet changed.
@@ -237,17 +237,19 @@ that the same install verified a moment earlier (under `downloads/` next to the
 runtime tree). If that copy is gone or no longer matches its digest, the restore
 is skipped, a warning says why, and the original install error is reported. The
 same applies when the pin file exists but cannot be read (it is left as it is,
-never treated as absent), when the pins already hold the packaged values, or when the
-restore fails for any other reason: there is no second attempt and the original
-install error is reported unchanged.
+never treated as absent), when the pins already hold the packaged values, when the
+install failed after Lemonade had said it was complete (a second request for the
+same backend can be answered as done from the runtime already in place), or when
+the restore fails for any other reason: there is no second attempt and the
+original install error is reported unchanged.
 
 The retry is a forced reinstall of the selected backend into the shared tree.
 Like alignment's own revert, it sets the existing ROCm backend directories aside
 first and puts them back if the retry fails. The ROCm backend entries are listed
 before the first attempt, and after a failed retry anything that was not in that
 list (a partial build the failed attempts left) is removed once the directories
-are back. Any install failure starts the restore, including a transient network
-or disk error, so when the second attempt fails too, its error is reported (the
+are back. Any install failure but one after Lemonade said it was complete starts
+the restore, including a transient network or disk error, so when the second attempt fails too, its error is reported (the
 first error is in the warning) and the previous `backend_versions.json` is put
 back.
 
@@ -322,7 +324,8 @@ carries a date suffix compares by what that file records (`10.1.0` for
 
 Since the check is Lemonade's, the engine does not duplicate it: the install
 notice says the SDK is offered and what happens when its version does not
-match, and Lemonade's own `[1/1]` or `[2/2]` progress shows which happened.
+match, and the `[1/1]` or `[2/2]` in the backend install's progress lines shows
+which happened.
 On Windows the SDK's `amdhip64_7.dll` and `amd_comgr_3.dll` are not copied next
 to Lemonade's server as Lemonade does for its own runtime, so the driver's
 copies in `System32` load; the other libraries come from the SDK.
@@ -351,7 +354,11 @@ checked against them, and a digest cannot be derived from the version. It also
 re-reads what the new Linux `lemond` needs from the host, the newest `GLIBC_*`
 and `OPENSSL_*` versions `objdump -T lemond` lists, into `LINUX_LEMOND_NEEDS`
 beside those digests; a unit test fails until that record names the new Linux
-archive. On Linux, `rocm engines install lemonade` refuses a host whose glibc
+archive. A bump also means re-reading the `POST /api/v1/install` request and the
+`progress`, `complete` and `error` events that
+[backend_install.rs](../engines/lemonade/src/backend_install.rs) sends and follows
+itself: nothing fails if a newer release changes them. On Linux,
+`rocm engines install lemonade` refuses a host whose glibc
 or OpenSSL is older than that before downloading anything, and the engine
 refuses to start that `lemond` on such a host
 ([host_libraries.rs](../engines/lemonade/src/host_libraries.rs)). For each

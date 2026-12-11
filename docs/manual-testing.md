@@ -715,9 +715,10 @@ the pin in `resources/backend_versions.json`), run
 
 - The install notice has a line `The active ROCm SDK (<version>) is offered to
   Lemonade as its ROCm runtime.`
-- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
-  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
-  `therock` or `therock-wheels` folder.
+- The backend install's progress lines (`Installing Lemonade llamacpp:rocm
+  backend: [1/1] ...`) show `[1/1]` with the llama.cpp archive only, no `[2/2]`
+  ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no `therock` or
+  `therock-wheels` folder.
 - On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
   the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
 - `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
@@ -725,8 +726,8 @@ the pin in `resources/backend_versions.json`), run
   `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
   Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
 - With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
-  pin that cannot be aligned), the notice says the same, but the backend install
-  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+  pin that cannot be aligned), the notice says the same, but the backend install's
+  progress lines show a `[2/2]` ROCm runtime file: Lemonade downloaded its own.
 - On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
   starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
   entries (the Environment tab of Process Explorer's properties for
@@ -767,8 +768,18 @@ Expected result:
 
 - The serve prints the install notice for the runtime's own
   `engines\lemonade` folder, and says the data folder's copy is not reused.
-- Lemonade's own backend download progress (`[1/2] ...`, `Total: ...`) appears
-  in the console instead of a silent wait.
+- The backend download's progress (`Installing Lemonade llamacpp:rocm backend:
+  [1/2] ...`, with how much of each file has arrived) appears on the serving
+  terminal instead of a silent wait, because this serve installs the engine and its
+  backend inside `rocm` itself, and while Lemonade reports nothing a `still running`
+  line follows at least every ten seconds. Time the longest gap between the first
+  `Installing Lemonade ...` line and the end of the install; it must stay under ten
+  seconds (the steps before that first line print nothing of their own). This is the
+  check for ROCMAI-788 on a real download.
+  A backend that is only missing when an already-installed engine starts serving is
+  installed inside the detached engine process instead, which writes the same lines
+  to the server's log (`rocm services logs <service-id> --follow`), not to the
+  terminal.
 - `rocm storage report` lists both copies under `Engine installs`, with the data
   folder's one `not used right now` (and reclaimable) and the runtime's one `in use`.
 - `rocm runtimes uninstall <runtime-key>` says Lemonade's install was inside the

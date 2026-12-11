@@ -76,6 +76,9 @@ pub struct E2eWorld {
     /// scenario. Kept on the World so it remains alive while the real `rocm`
     /// subprocess downloads.
     pub paced_download_server: Option<PacedDownloadServer>,
+    /// The stand-in Lemonade server the backend-install scenarios script. Held on
+    /// the World so it keeps answering while the real `rocm serve` runs.
+    pub fake_lemond: Option<e2e_cucumber::fake_lemond_install::FakeLemond>,
     /// The port a stand-in for a running ComfyUI answers on. Held on the World
     /// so the port keeps answering, as a started ComfyUI's does, for the rest
     /// of the scenario.
@@ -202,6 +205,10 @@ pub struct E2eWorld {
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
     pub command_env: Vec<(&'static str, std::ffi::OsString)>,
+    /// Variables the next `rocm` invocation is run without, though the runner has
+    /// them. Consumed by [`run_rocm_with_scenario_env`] like `command_env`, and
+    /// applied before it, so a scenario can remove a variable and then set it.
+    pub command_env_remove: Vec<&'static str>,
     /// The working directory for this scenario's next `rocm` invocation, for a
     /// scenario whose subject is what the CLI finds in the directory it is run
     /// from. Consumed by [`run_rocm_with_scenario_env`] like `command_env`; `None`
@@ -446,6 +453,7 @@ impl Default for E2eWorld {
             lemonade_protocol: None,
             artifact_server: None,
             paced_download_server: None,
+            fake_lemond: None,
             comfyui_port_listener: None,
             automatic_port_guard: None,
             hub_requests: None,
@@ -477,6 +485,7 @@ impl Default for E2eWorld {
             expect_xfail: false,
             listing_gpu_memory_kind: None,
             command_env: Vec::new(),
+            command_env_remove: Vec::new(),
             command_dir: None,
             route_statuses: Vec::new(),
             tui: None,
@@ -951,6 +960,7 @@ impl Drop for E2eWorld {
         self.lemonade_protocol.take();
         self.artifact_server.take();
         self.paced_download_server.take();
+        self.fake_lemond.take();
         // A scenario that ran `rocm serve --managed` left a DETACHED supervisor +
         // engine process (vLLM / llama-server) that outlives this harness — the
         // TempDir drop below removes the on-disk record but never kills those
@@ -1554,6 +1564,9 @@ fn scenario_command(world: &mut E2eWorld, args: &[&str]) -> (std::process::Comma
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     world.isolate_cmd(&mut cmd);
+    for key in std::mem::take(&mut world.command_env_remove) {
+        cmd.env_remove(key);
+    }
     for (key, value) in std::mem::take(&mut world.command_env) {
         cmd.env(key, value);
     }
