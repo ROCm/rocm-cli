@@ -29,6 +29,7 @@ pub mod lemonade_runtime_evidence;
 pub mod loopback_http;
 pub mod mock_server;
 pub mod model_id;
+pub mod model_listing;
 pub mod monotonic_clock;
 pub mod paced_download;
 pub mod palette_rows;
