@@ -67,8 +67,9 @@ an isolated data dir is self-contained and deleting it removes them. An ambient
 it (unlike the `uv` and Hugging Face caches, which its review names), so that
 directory is removed, without a warning, only if it happens to sit inside a folder
 being removed.
-Interpreters installed before this change stay where they were and keep serving
-the installs that use them; they are not migrated or cleaned up.
+Interpreters that an earlier version provisioned somewhere else stay where they
+were and keep serving the installs that use them; they are not migrated or
+cleaned up.
 
 ## 1. First-Time Setup
 
