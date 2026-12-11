@@ -1712,6 +1712,67 @@ mod subprocess_tests {
         );
     }
 
+    /// `stop_service` removes the container after the stop, and so does the
+    /// supervisor (`finish_after_exit`) once it sees the container exit, so
+    /// `docker rm -f` can be told the removal is already in progress. The fake
+    /// docker plays the other remover by refusing the first `rm`; no supervisor
+    /// code runs. The stop is still a stop: it must report success and leave the
+    /// service `stopped`, not fail and keep the record naming a container that
+    /// is going away (the serve-27 symptom, "Local server stop not confirmed").
+    fn assert_stop_survives_a_removal_already_in_progress(service_id: &str, force: bool) {
+        let state_path = crate::state::state_path(service_id);
+        crate::state::write_status(&state_path, "running").unwrap();
+        let response = stop_service(StopRequest {
+            service_id: service_id.to_owned(),
+            force,
+        })
+        .expect("a removal already in progress must not fail the stop");
+        assert!(response.stopped);
+        assert_eq!(response.graceful, !force);
+        assert_eq!(status_of(&state_path).as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn stop_service_survives_a_removal_already_in_progress() {
+        if in_subprocess() {
+            assert_stop_survives_a_removal_already_in_progress("svc-stop-race", false);
+            return;
+        }
+        let fixture = run_with_fake_docker(
+            "process::subprocess_tests::stop_service_survives_a_removal_already_in_progress",
+            &[("FAKE_DOCKER_RM_IN_PROGRESS_CALLS", "1")],
+        );
+        assert_eq!(
+            fixture.argv(),
+            vec![
+                "stop -t 10 rocm-aim-svc-stop-race",
+                "rm -f rocm-aim-svc-stop-race",
+                "rm -f rocm-aim-svc-stop-race"
+            ]
+        );
+    }
+
+    /// The path `rocm services stop` and `rocmd` take: both send `force: true`.
+    #[test]
+    fn a_forced_stop_survives_a_removal_already_in_progress() {
+        if in_subprocess() {
+            assert_stop_survives_a_removal_already_in_progress("svc-kill-race", true);
+            return;
+        }
+        let fixture = run_with_fake_docker(
+            "process::subprocess_tests::a_forced_stop_survives_a_removal_already_in_progress",
+            &[("FAKE_DOCKER_RM_IN_PROGRESS_CALLS", "1")],
+        );
+        assert_eq!(
+            fixture.argv(),
+            vec![
+                "kill rocm-aim-svc-kill-race",
+                "rm -f rocm-aim-svc-kill-race",
+                "rm -f rocm-aim-svc-kill-race"
+            ]
+        );
+    }
+
     #[test]
     fn stop_service_failure_restores_the_prior_status_and_keeps_the_container() {
         if in_subprocess() {
