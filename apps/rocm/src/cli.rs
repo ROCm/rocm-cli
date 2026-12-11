@@ -45,7 +45,7 @@ to check that your GPU and ROCm install are ready, then `rocm serve <model>` to 
     // narrative and is in scope.
     after_help = "EXAMPLES:\n  \
 rocm examine                      Check GPU, ROCm install, and engines\n  \
-rocm install sdk                  Install ROCm into a managed environment\n  \
+rocm install sdk                  Install ROCm wheels in a managed environment\n  \
 rocm engines list                 Show the local inference engines available\n  \
 rocm model                        List models this machine can run\n  \
 rocm serve qwen                   Start a local OpenAI-compatible server\n  \
