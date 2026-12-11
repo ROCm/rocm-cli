@@ -867,7 +867,7 @@ async fn assert_lemonade_record_cleared(world: &mut E2eWorld) {
     );
     // The CLI's own view agrees: the remaining copy is no longer called unused
     // (that needs a record pointing elsewhere), and the deleted one is not listed.
-    let report = crate::run_rocm_ok(world, &["storage", "report"]);
+    let report = crate::run_storage_report(world);
     let data_row = lemonade_row(&report, &data_folder_tree(world));
     assert!(
         data_row

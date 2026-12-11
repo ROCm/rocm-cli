@@ -3938,4 +3938,40 @@ mod stop_gate_tests {
         );
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn tree_scope_words_match_uninstall_help_and_readme() {
+        use clap::CommandFactory;
+
+        let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let help = crate::cli::Cli::command()
+            .find_subcommand("uninstall")
+            .expect("uninstall subcommand")
+            .clone()
+            .render_long_help()
+            .to_string();
+        let help_norm = normalize(&help);
+        let readme_norm = normalize(include_str!("../../../README.md"));
+
+        for phrase in [
+            crate::uninstall_gate::LINUX_TREE_SCOPE_WORDS,
+            crate::uninstall_gate::WINDOWS_RECORDED_PROCESS_SCOPE_WORDS,
+        ] {
+            assert!(
+                help_norm.contains(phrase),
+                "rocm uninstall --help must contain `{phrase}`"
+            );
+            assert!(
+                readme_norm.contains(phrase),
+                "README.md must contain `{phrase}`"
+            );
+        }
+        let runtime_words = crate::uninstall_gate::tree_scope_words();
+        assert!(
+            runtime_words.contains(crate::uninstall_gate::LINUX_TREE_SCOPE_WORDS)
+                || runtime_words
+                    .contains(crate::uninstall_gate::WINDOWS_RECORDED_PROCESS_SCOPE_WORDS),
+            "tree_scope_words() must use one of the shared scope phrases: {runtime_words}"
+        );
+    }
 }

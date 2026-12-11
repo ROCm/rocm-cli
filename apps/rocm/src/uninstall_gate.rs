@@ -252,6 +252,12 @@ pub(crate) struct ManagedServiceStopReport {
 /// termination, rather than only that some termination was requested.
 pub(crate) const HELPER_KILL_SCOPE: rocm_core::KillScope = rocm_core::KillScope::Tree;
 
+/// Shared phrases naming the helper kill scope on Linux vs. Windows; pinned to
+/// `rocm uninstall --help` and `README.md` by a unit test in `uninstall.rs`.
+pub(crate) const LINUX_TREE_SCOPE_WORDS: &str = "its whole process tree";
+#[cfg(test)]
+pub(crate) const WINDOWS_RECORDED_PROCESS_SCOPE_WORDS: &str = "only the recorded process";
+
 /// How much of a process tree the stop signals, in words, for the plan and the
 /// docs: only Linux enumerates descendants (`process_tree_pids` returns just the
 /// root on Windows), so the claim cannot be the same on both.
@@ -259,7 +265,7 @@ pub(crate) const fn tree_scope_words() -> &'static str {
     if rocm_core::runtime_is_windows() {
         "only the recorded process (descendants are not enumerated on Windows)"
     } else {
-        "its whole process tree"
+        LINUX_TREE_SCOPE_WORDS
     }
 }
 

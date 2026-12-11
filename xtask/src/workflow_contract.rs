@@ -15751,44 +15751,32 @@ esac
         assert!(log.contains("no pinned rustup-init for riscv64"), "{log}");
     }
 
+    /// A failed `apt-get update` (a mirror mid-sync, a pocket without a Release
+    /// file) is no failure: the lists that did load carry the packages, so the
+    /// install decides, and only a failed install is run again.
     #[cfg(unix)]
     #[test]
-    fn a_lane_rides_out_a_mirror_mid_sync() {
-        let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
-            apt_failures: 3,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 0, "{log}");
-        let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
-        assert_eq!(calls.matches("apt-get update").count(), 4, "{calls}");
-        assert!(calls.contains("install"), "{calls}");
-        // Spaced out: a mirror's sync takes minutes.
-        assert_eq!(log.matches("sleep 60\n").count(), 3, "{log}");
-
-        let LaneRun {
-            rc,
-            log,
-            out,
-            dir: _dir,
-        } = run_lane(&LaneCase {
-            apt_failures: 4,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 1, "{log}");
-        assert!(
-            log.contains("apt_get_update_and_install failed after 4 attempts"),
-            "{log}"
-        );
-        assert!(
-            !log.contains("cargo"),
-            "nothing is built after apt-get gave up:\n{log}"
-        );
-        assert!(!out.join("release").exists());
+    fn a_lane_goes_on_to_the_install_when_the_apt_update_fails() {
+        for apt_failures in [1, 4] {
+            let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
+                apt_failures,
+                ..LaneCase::default()
+            });
+            assert_eq!(rc, 0, "{log}");
+            let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
+            assert_eq!(calls.matches("apt-get update").count(), 1, "{calls}");
+            assert_eq!(calls.matches("apt-get install").count(), 1, "{calls}");
+            assert!(
+                log.contains("apt-get update failed; trying the install"),
+                "{log}"
+            );
+            assert_eq!(log.matches("sleep 60\n").count(), 0, "{log}");
+        }
     }
 
     /// `apt-get install` fails on a dropped connection or a pool that moved
-    /// since the update, as the update does on a mirror mid-sync. Each attempt
-    /// starts from fresh lists.
+    /// since the update, which is what a mirror mid-sync does to it. Only a
+    /// failed install is run again, and each attempt starts from fresh lists.
     #[cfg(unix)]
     #[test]
     fn a_lane_rides_out_an_apt_install_that_fails() {
