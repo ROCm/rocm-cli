@@ -1468,8 +1468,8 @@ Add `--restart-services` to move those servers onto the newly active runtime
 instead of leaving them behind; each one is put on the new runtime and then
 restarted. Moving a server also clears any `env_id` stored in its record; the
 engine writes its own back on the next launch. That restarts running servers,
-so it requires `--yes` and never prompts, the same as
-`rocm services restart <service-id> --yes`.
+so it requires `--yes` and never prompts, even at a terminal, unlike
+`rocm services restart <service-id>`, which asks there.
 
 After each restart the command waits up to 45 seconds for the server to answer
 an inference request, and the summary lists the outcomes separately:
@@ -2471,11 +2471,17 @@ Manage background servers started with `--managed`:
 ```
 rocm services list [--all] [--json]
 rocm services logs <service-id> [--follow]
-rocm services stop <service-id> --yes
-rocm services restart <service-id> --yes
+rocm services stop <service-id> [--yes]
+rocm services restart <service-id> [--yes]
 rocm services remove <service-id> --yes [--force]
 rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
+
+`stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
+naming the server and its model, and `--yes` skips the question. Answering no
+changes nothing and exits 0 with `nothing was stopped` or `nothing was
+restarted`. Outside a terminal without `--yes` they refuse with exit 1, change
+nothing, and end with the same command plus `--yes`.
 
 `stop` reports a server stopped only once every recorded process is confirmed
 gone. If it cannot confirm that, it prints `Local server stop not confirmed` on

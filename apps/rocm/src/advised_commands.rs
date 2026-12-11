@@ -1289,7 +1289,7 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "rocm services {action} {} --yes",
         "the verb is a format argument; every value it takes is checked against the \
          real hint by `service_action_retry_advice_parses_for_generated_ids` (the \
-         `run_approved_service_action` verbs) and `every_service_action_hint_verb_parses` \
+         `service_action_approved` verbs) and `every_service_action_hint_verb_parses` \
          (each literal verb a caller passes)",
     ),
     (
@@ -1771,7 +1771,7 @@ fn a_flag_that_requires_another_is_advised_only_with_it() {
 /// per-character map, so one representative per class covers it.
 #[test]
 fn service_action_retry_advice_parses_for_generated_ids() {
-    use super::{AppPaths, run_approved_service_action};
+    use super::{AppPaths, service_action_approved};
 
     // Never touched: the missing-`--yes` branch bails before any disk access.
     let unused = std::env::temp_dir().join("rocm-advised-commands-never-created");
@@ -1784,8 +1784,18 @@ fn service_action_retry_advice_parses_for_generated_ids() {
     let actions = [("stop_server", "stop"), ("restart_server", "restart")];
     for id in generated_service_ids() {
         for (tool, verb) in actions {
-            let error = run_approved_service_action(&paths, tool, &id, false)
-                .expect_err("an action without --yes is refused")
+            let refusal = |yes| {
+                service_action_approved(
+                    &paths,
+                    tool,
+                    &id,
+                    yes,
+                    || false,
+                    |_| panic!("no question without a terminal"),
+                )
+            };
+            let error = refusal(false)
+                .expect_err("an action without --yes outside a terminal is refused")
                 .to_string();
             let advised = rocm_core::recovery_hint::try_command(&error)
                 .unwrap_or_else(|| panic!("no `Try:` advice in: {error}"));
@@ -1798,6 +1808,10 @@ fn service_action_retry_advice_parses_for_generated_ids() {
             // It names the same action on the same service and carries the
             // `--yes` the refusal asked for, so following it clears the gate.
             assert_eq!(argv, ["rocm", "services", verb, id.as_str(), "--yes"]);
+            assert!(
+                refusal(true).expect("the advised --yes clears the refusal"),
+                "following the advice for {id:?} must approve without asking"
+            );
         }
     }
 }
@@ -1831,7 +1845,7 @@ fn generated_service_ids() -> Vec<String> {
 
 /// `service_hints::service_action_hint(action, id)` is excluded from the scan
 /// because its verb is a format argument. The verbs come from its callers:
-/// `run_approved_service_action` (checked through the real message above) and
+/// `service_action_approved` (checked through the real message above) and
 /// string literals at the other call sites, which this test finds in the
 /// source and checks one by one. A call with any other kind of argument fails
 /// here, so a new caller cannot slip past both checks.
