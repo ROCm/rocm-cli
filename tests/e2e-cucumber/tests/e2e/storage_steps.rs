@@ -7,10 +7,12 @@
 //!
 //! Black-box throughout: the report scenario plants a local server record the
 //! same way `rocm serve --managed` would, then reads the real binary's rendered
-//! report; the removal scenario plants a download and runs the real binary with
-//! no terminal. No GPU and no network, so these run on the mock lane every PR.
+//! report; the removal scenarios plant a download and run the real binary, with
+//! no terminal (refused) and under a pseudo-terminal where the prompt is reached
+//! and answered no. No GPU and no network, so these run on the mock lane every PR.
 
 use crate::E2eWorld;
+use crate::e2e::tui_driver::{TuiSession, default_timeout};
 use cucumber::{given, then, when};
 
 #[when("the user asks what ROCm CLI is keeping on disk")]
@@ -243,6 +245,52 @@ async fn download_still_there(world: &mut E2eWorld) {
         file.is_file(),
         "the refused removal deleted {}:\n{}",
         file.display(),
+        report(world)
+    );
+}
+
+/// Run `rocm storage remove-downloads` under a real terminal, wait for the
+/// confirmation prompt and answer no. The piped harness never reaches the
+/// prompt (no terminal, so the command is refused first).
+#[when(
+    "the user is asked to confirm removing the downloaded files on a real terminal and types no"
+)]
+async fn remove_downloads_declined(world: &mut E2eWorld) {
+    let cache = download_path(world)
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("download sits two folders below the cache")
+        .display()
+        .to_string();
+    let mut session = TuiSession::spawn_with_env(
+        world,
+        &["storage", "remove-downloads"],
+        &[("ROCM_CLI_CACHE_DIR", &cache)],
+    )
+    .unwrap_or_else(|e| panic!("failed to run storage remove-downloads at a terminal: {e}"));
+    session
+        .wait_for_screen("Proceed with uninstall? [y/N]:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the confirmation prompt never appeared: {e}"));
+    session
+        .send("no\r")
+        .unwrap_or_else(|e| panic!("failed to answer the prompt: {e}"));
+    let rc = session
+        .wait_for_exit_code(default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the CLI never exited after the answer: {e}"));
+    world.cli_output = Some(session.screen_text());
+    world.cli_rc = Some(rc);
+    world.tui = Some(session);
+}
+
+#[then("the user is told nothing was removed")]
+async fn told_nothing_removed(world: &mut E2eWorld) {
+    assert!(
+        report(world)
+            .lines()
+            .any(|line| line.trim_end() == "nothing was removed"),
+        "expected a `nothing was removed` line on its own:\n{}",
         report(world)
     );
 }

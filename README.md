@@ -1501,7 +1501,9 @@ to fail the same way again), then start a stopped server with
 
 `runtimes uninstall` prompts `[y/N]` (default: no) unless `--yes` is passed.
 Outside an interactive terminal it prints the plan and refuses with exit code 1,
-removing nothing, so `--yes` is required there. `--dry-run` prints the plan and
+removing nothing, so `--yes` is required there. Answering no removes nothing and
+exits with code 5, the status `rocm uninstall` and `rocm fix` use when a
+confirmation is declined. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
 `import` registers a runtime from a runtime manifest file, the JSON record
@@ -1533,7 +1535,9 @@ rocm storage remove-downloads [--dry-run] [--yes]
 Both removal commands list what they would remove, then ask `[y/N]` (default:
 no) unless `--yes` is passed. Outside an interactive terminal, when there is
 something to remove, they refuse with exit code 1 and remove nothing, so `--yes`
-is required there. `--dry-run` never asks.
+is required there. Answering no removes nothing and exits with code 5, the status
+`rocm uninstall` and `rocm fix` use when a confirmation is declined. `--dry-run`
+never asks.
 
 `remove-old-installs` keeps the two most recent installs for each channel,
 format, GPU family, and toolchain choice, and never touches the install in use,
@@ -2916,10 +2920,30 @@ download's progress:
 computer: its binaries, configuration, data, and caches. It lists what it will
 do and asks `[y/N]` (default: no) before doing it.
 
+Each folder in the list shows its size, the total size of the files below it (a
+file with several names counts once per name), so you can see what an entry such
+as `~/.rocm` contains before you answer. Measuring a large install can take
+several seconds, and longer the first time after a while; at a terminal a spinner
+on stderr shows while it does. A size followed by `or more` means part of the
+folder could not be read, and `size unknown` means none of it could. A folder
+inside another listed folder, such as the cache folder inside `~/.rocm`, says so
+instead of repeating a size that is already counted there, and a folder listed twice
+under two spellings of the same location is counted once. A folder that is a
+link is shown as one: that entry unlinks it and does not follow it, so what it
+points to is removed only if it is, or lies inside, another folder in the listing (a
+cache link into the config folder, say), and then with that folder.
+A run with `--yes`, or one outside a terminal without it (which is refused), is not
+measured, since nobody is deciding on the sizes; a `--dry-run` always is. On every run
+that will remove something, with or without the question, the review says that
+removal is permanent: nothing is moved to a trash and ROCm CLI keeps no copy. (A
+`--dry-run` removes nothing, so it does not say this.)
+
 Only `y` or `yes` proceeds. Enter, `n` and `no` cancel: it prints
-`uninstall cancelled`, removes nothing and exits with code 0. Any other answer
-cancels the same way, after a line saying that the answer was not understood
-and is treated as no.
+`uninstall cancelled`, removes nothing and exits with code 5, the status `rocm
+fix` also uses when a confirmation is declined, so a script can tell a decline
+from success (0) and from a failure (1). Any other answer cancels the same way,
+after a line saying that the answer was not understood and is treated as no. The
+refusal outside a terminal keeps exit code 1, as described below.
 
 Use `--dry-run` to only list, and `--yes` to skip the confirmation. There is no
 `--force`: passing it is refused, ending with a `Try:` line that repeats your
@@ -2984,7 +3008,9 @@ because the completions are only a convenience; delete it yourself then.
 
 On Linux, if a config, data, or cache folder is a link to somewhere else (for
 example a cache moved to a bigger disk), `rocm uninstall` removes the link and
-leaves the folder it points to alone, whether or not the setting ends in a `/`.
+does not follow it, whether or not the setting ends in a `/`, so the folder it
+points to is left alone unless it is, or lies inside, another folder being
+removed (a cache link into the config folder, say).
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming

@@ -32,6 +32,7 @@ mod diagnose_model;
 #[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
+mod disk_usage;
 mod driver_install;
 mod driver_plan;
 mod endpoint_keys;
@@ -229,8 +230,9 @@ fn reset_sigpipe() {
 #[allow(clippy::missing_const_for_fn)]
 fn reset_sigpipe() {}
 
-/// Marker error carrying `rocm fix`'s exit code back through `main()`'s
-/// ordinary return path, instead of calling `std::process::exit` mid-stack
+/// Marker error carrying a command's chosen exit code back through `main()`'s
+/// ordinary return path (`rocm fix`'s codes, and the declined status other
+/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
@@ -244,11 +246,20 @@ struct FixExitCode(i32);
 
 impl std::fmt::Display for FixExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fix exited with code {}", self.0)
+        write!(f, "exited with code {}", self.0)
     }
 }
 
 impl std::error::Error for FixExitCode {}
+
+/// What a command ends with when its `[y/N]` question was answered no: the
+/// shared declined status, with nothing more printed on stderr. The caller has
+/// already said what was not done (`uninstall cancelled`); a second line saying
+/// the same as an error would repeat it. Returned through `exit_code_for`, so
+/// it must stay in the error chain like any [`FixExitCode`].
+fn declined() -> anyhow::Error {
+    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+}
 
 /// Marker error carrying a clap usage/parse error's exit code back through
 /// `main()`'s ordinary return path, for the same reason [`FixExitCode`]

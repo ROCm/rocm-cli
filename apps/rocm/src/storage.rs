@@ -27,6 +27,7 @@ use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
+use crate::disk_usage::{Measurement, measure_path};
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
@@ -39,79 +40,6 @@ use crate::{StorageCommand, format_bytes, therock};
 /// natural floor rather than a tuned value — see the maintainer question in the
 /// pull request description.
 pub(crate) const DEFAULT_KEEP: usize = 2;
-
-// ---------------------------------------------------------------------------
-// Best-effort directory sizing
-// ---------------------------------------------------------------------------
-
-/// Result of walking one directory tree.
-///
-/// `complete` is false when any entry below the root could not be read. A
-/// partial or failed measurement is never an error: a user who is out of disk
-/// needs the rest of the report more than they need strictness (same tolerant
-/// posture as `prune_old_logs`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Measurement {
-    pub bytes: u64,
-    pub complete: bool,
-}
-
-/// Walk `path` and total the apparent size of every regular file below it.
-///
-/// Symlinks *below* the root are counted as their own (tiny) size and never
-/// followed, so a symlinked-in model folder is not attributed to the runtime
-/// that points at it. The root itself is resolved with `metadata` rather than
-/// `symlink_metadata`: relocating a cache to a bigger disk by symlinking it is
-/// normal, and measuring the link instead of its target reported a multi-gigabyte
-/// cache as a few bytes, marked complete. This also keeps sizing consistent with
-/// the `Path::exists` gates in [`PathUsage::measure`] and [`build_report`],
-/// which follow the link too.
-pub(crate) fn measure_path(path: &Path) -> Measurement {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Measurement {
-            bytes: 0,
-            complete: false,
-        };
-    };
-    if !metadata.is_dir() {
-        return Measurement {
-            bytes: metadata.len(),
-            complete: true,
-        };
-    }
-
-    let mut total = 0_u64;
-    let mut complete = true;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            complete = false;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let Ok(metadata) = entry
-                .metadata()
-                .or_else(|_| entry.path().symlink_metadata())
-            else {
-                complete = false;
-                continue;
-            };
-            if metadata.is_dir() && !metadata.is_symlink() {
-                stack.push(entry.path());
-            } else {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    Measurement {
-        bytes: total,
-        complete,
-    }
-}
 
 /// One measured location in the report.
 #[derive(Debug, Clone, Serialize)]
@@ -142,13 +70,28 @@ impl PathUsage {
         }
     }
 
+    /// `size_bytes` is `None` exactly when the path does not exist
+    /// (`PathUsage::measure`), so that is all a `None` can mean here.
     fn size_text(&self) -> String {
-        match self.size_bytes {
-            None if !self.exists => "not present".to_owned(),
-            None => "unknown size (unreadable)".to_owned(),
-            Some(bytes) if self.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        }
+        self.size_bytes.map_or_else(
+            || "not present".to_owned(),
+            |bytes| size_or_floor(bytes, self.size_complete, "unknown size (unreadable)"),
+        )
+    }
+}
+
+/// A size as a report words it: the total when it was read in full, a floor
+/// when part of the tree could not be, and `unread` when none of it could
+/// (`Measurement::nothing_read`), since "0 bytes or more" would claim a reading
+/// that never happened.
+fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
+    let measurement = Measurement { bytes, complete };
+    if measurement.nothing_read() {
+        unread.to_owned()
+    } else if complete {
+        format_bytes(bytes)
+    } else {
+        format!("{} or more (part unreadable)", format_bytes(bytes))
     }
 }
 
@@ -709,11 +652,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for runtime in &report.runtimes {
-        let size = match runtime.size_bytes {
-            None => "unknown size (folder missing or unreadable)".to_owned(),
-            Some(bytes) if runtime.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        };
+        let unread = "unknown size (folder missing or unreadable)";
+        let size = runtime.size_bytes.map_or_else(
+            || unread.to_owned(),
+            |bytes| size_or_floor(bytes, runtime.size_complete, unread),
+        );
         let _ = writeln!(
             output,
             "  - {} version={} {size}",
@@ -746,14 +689,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for usage in &report.engines {
-        let size = if usage.size_complete {
-            format_bytes(usage.size_bytes)
-        } else {
-            format!(
-                "{} or more (part unreadable)",
-                format_bytes(usage.size_bytes)
-            )
-        };
+        let size = size_or_floor(
+            usage.size_bytes,
+            usage.size_complete,
+            "unknown size (unreadable)",
+        );
         let location = usage.runtime_key.as_deref().map_or_else(
             || "data folder".to_owned(),
             |key| format!("inside ROCm install {key}"),
@@ -1117,6 +1057,24 @@ fn approved(action: &str, yes: bool) -> Result<bool> {
     confirm_uninstall()
 }
 
+/// [`approved`], ending a "no" with a line saying nothing was removed and the
+/// declined status, the status `rocm uninstall` and `rocm runtimes uninstall`
+/// end theirs with. The two `rocm storage` removal verbs go through here, so
+/// neither can end a decline differently from the other.
+fn confirm_removal(action: &str, yes: bool) -> Result<()> {
+    end_unless_approved(approved(action, yes)?)
+}
+
+/// What a removal verb does with the answer: carry on when it was yes, otherwise
+/// say nothing was removed and end with the declined status.
+fn end_unless_approved(approved: bool) -> Result<()> {
+    if approved {
+        return Ok(());
+    }
+    println!("nothing was removed");
+    Err(crate::declined())
+}
+
 /// What `rocm storage report` prints, for a caller that hands the output on
 /// instead of printing it: the assistant's in-process read-only commands.
 ///
@@ -1129,37 +1087,43 @@ pub(crate) fn report_output(paths: &AppPaths, json: bool) -> Result<String> {
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
-    let paths = AppPaths::discover()?;
+    storage_at(&AppPaths::discover()?, command, confirm_removal)
+}
+
+/// [`storage`] on `paths`, asking for confirmation through `confirm` (the action
+/// and whether `--yes` was given), so a test can answer without a terminal.
+fn storage_at(
+    paths: &AppPaths,
+    command: Option<StorageCommand>,
+    confirm: impl Fn(&str, bool) -> Result<()>,
+) -> Result<()> {
     // Deliberately not `unwrap_or_default()`. `load` already returns the
     // default for an absent file; an *unparseable* file returns an error, and
     // defaulting it away would silently drop the active, previous and default
     // runtime — every force-keep at once — on the one command here that
     // deletes. Failing loudly is the only safe reading of a corrupt config.
-    let mut config = RocmCliConfig::load(&paths)?;
+    let mut config = RocmCliConfig::load(paths)?;
 
     match command.unwrap_or(StorageCommand::Report { json: false }) {
         StorageCommand::Report { json } => {
-            let report = build_report(&paths, &config)?;
+            let report = build_report(paths, &config)?;
             print_json_or_text(json, &report)?;
         }
         StorageCommand::RemoveOldInstalls { keep, dry_run, yes } => {
-            let plan = build_prune_plan(&paths, &config, keep)?;
+            let plan = build_prune_plan(paths, &config, keep)?;
             print!("{}", render_prune_plan(&plan, keep, dry_run));
             if plan.remove.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing old ROCm installs", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing old ROCm installs", yes)?;
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
                 // terminal meanwhile. Re-check the holds against config as it
                 // is now, immediately before deleting. (The ownership guard is
                 // already re-checked inside `uninstall_runtime`.)
-                let manifests = therock::load_runtime_manifests(&paths)?;
-                let marker = read_active_runtime_marker(&paths);
+                let manifests = therock::load_runtime_manifests(paths)?;
+                let marker = read_active_runtime_marker(paths);
                 let inputs = RetentionInputs::from_config(&config, marker.as_ref());
                 let default_key = resolved_default_runtime_key(&manifests, &inputs);
                 if let Some(manifest) = manifests
@@ -1179,7 +1143,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
                 let result =
-                    crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)
+                    crate::runtimes_cmd::uninstall_runtime(paths, &mut config, &entry.runtime_key)
                         .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
@@ -1211,7 +1175,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                     );
                 }
                 crate::record_cli_audit_event(
-                    &paths,
+                    paths,
                     "runtime",
                     "storage_remove_old_installs",
                     "info",
@@ -1227,22 +1191,19 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
             println!("old ROCm installs removed");
         }
         StorageCommand::RemoveDownloads { dry_run, yes } => {
-            let plan = build_downloads_plan(&paths);
+            let plan = build_downloads_plan(paths);
             print!("{}", render_downloads_plan(&plan, dry_run));
             if plan.actions.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing downloaded files", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing downloaded files", yes)?;
             for entry in &plan.actions {
                 remove_path(&entry.path)
                     .with_context(|| format!("failed to remove {}", entry.path.display()))?;
             }
             println!("{} downloaded file(s) removed", plan.actions.len());
             crate::record_cli_audit_event(
-                &paths,
+                paths,
                 "runtime",
                 "storage_remove_downloads",
                 "info",
@@ -1847,6 +1808,69 @@ mod tests {
         Ok(())
     }
 
+    /// A "no" ends both removal verbs as declined, with nothing removed: each
+    /// verb must carry the confirmation's answer out as its own result, which a
+    /// call site that ignored it (and returned success) would not. The answer is
+    /// given by the injected `confirm`, built from the same function the
+    /// command's real confirmation ends with.
+    #[test]
+    fn a_declined_confirmation_ends_both_removal_verbs_as_declined() -> Result<()> {
+        let (root, paths) = test_paths("decline-removals");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        let newer = install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let download = paths.cache_dir.join("therock").join("sdk.tar.gz");
+        std::fs::create_dir_all(download.parent().expect("a download has a parent"))?;
+        std::fs::write(&download, b"tarball")?;
+        let decline = |_: &str, _: bool| end_unless_approved(false);
+        let declined = |result: Result<()>| {
+            let mut stderr = Vec::new();
+            let code = crate::exit_code_reporting_to(result, &mut stderr);
+            (code, stderr)
+        };
+
+        let (old_installs, old_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let (downloads, downloads_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveDownloads {
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let installs_left = newer.install_root.is_dir() && old.install_root.is_dir();
+        let download_left = download.is_file();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(old_installs, std::process::ExitCode::from(5));
+        assert_eq!(downloads, std::process::ExitCode::from(5));
+        assert!(
+            old_stderr.is_empty() && downloads_stderr.is_empty(),
+            "a decline prints no error"
+        );
+        assert!(installs_left, "a declined removal deleted an install");
+        assert!(download_left, "a declined removal deleted a download");
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_to_a_removal_question_is_carried_out_as_its_result() {
+        assert!(end_unless_approved(true).is_ok());
+        let error = end_unless_approved(false).expect_err("a no must end the command");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            crate::exit_code_reporting_to(Err(error), &mut stderr),
+            std::process::ExitCode::from(5)
+        );
+    }
+
     #[test]
     fn report_lists_install_sizes_and_labels_shared_caches() -> Result<()> {
         let (root, paths) = test_paths("report");
@@ -2299,15 +2323,33 @@ mod tests {
         Ok(())
     }
 
+    /// A folder that exists but could not be opened at all is measured as an
+    /// incomplete zero (`measure_path`); the report words that as unknown, not
+    /// as "0 bytes or more", the same as the uninstall review does.
     #[test]
-    fn measuring_a_missing_path_reports_an_incomplete_zero() {
-        let measurement = measure_path(Path::new("definitely-not-here-rocm-storage"));
+    fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
+        let usage = |exists, size_bytes, size_complete| PathUsage {
+            label: "cache".to_owned(),
+            path: PathBuf::from("cache"),
+            exists,
+            size_bytes,
+            size_complete,
+            note: None,
+        };
+
         assert_eq!(
-            measurement,
-            Measurement {
-                bytes: 0,
-                complete: false
-            }
+            usage(true, Some(0), false).size_text(),
+            "unknown size (unreadable)"
+        );
+        assert_eq!(
+            usage(true, Some(2048), false).size_text(),
+            "2.0 KiB or more (part unreadable)"
+        );
+        assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        assert_eq!(usage(false, None, false).size_text(), "not present");
+        assert_eq!(
+            size_or_floor(0, false, "unknown size (unreadable)"),
+            "unknown size (unreadable)"
         );
     }
 
@@ -2371,40 +2413,6 @@ mod tests {
         // The plan is what the removal loop iterates, so an empty plan is what
         // keeps the file on disk.
         assert!(outside.join("not-a-download.bin").is_file());
-
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
-    /// A symlinked cache used to measure as the length of the link itself —
-    /// about 17 bytes, reported as a complete measurement — which is exactly
-    /// backwards for the caches this feature exists to surface.
-    #[cfg(unix)]
-    #[test]
-    fn measuring_a_symlinked_directory_reports_the_target_size() -> Result<()> {
-        let (root, paths) = test_paths("measure-symlink-root");
-        let target = root.join("real-cache");
-        std::fs::create_dir_all(&target)?;
-        std::fs::write(target.join("payload.bin"), vec![0_u8; 4096])?;
-        std::fs::create_dir_all(&paths.cache_dir)?;
-        let link = paths.cache_dir.join("linked");
-        std::os::unix::fs::symlink(&target, &link)?;
-
-        let measurement = measure_path(&link);
-
-        assert!(
-            measurement.bytes >= 4096,
-            "a symlinked cache must measure its target, got {measurement:?}"
-        );
-        assert!(measurement.complete);
-
-        // Symlinks *below* the root are still counted as themselves and never
-        // followed, so a linked-in model folder is not attributed to the
-        // runtime pointing at it.
-        let runtime_root = root.join("runtime");
-        std::fs::create_dir_all(&runtime_root)?;
-        std::os::unix::fs::symlink(&target, runtime_root.join("models"))?;
-        assert!(measure_path(&runtime_root).bytes < 4096);
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())

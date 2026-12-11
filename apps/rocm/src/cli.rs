@@ -884,6 +884,12 @@ rocm logs --search error timeout")]
     /// warning). It also undoes the PATH change the installer made (its marked
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
+    ///
+    /// The review shows how much space each entry holds, except on a run without
+    /// `--dry-run` that passes `--yes` or has no terminal (which is refused
+    /// without `--yes`): nobody is deciding on the sizes there, so it is not
+    /// measured. It says that removal is permanent on every real run that
+    /// removes something.
     #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command
@@ -892,7 +898,8 @@ rocm logs --search error timeout")]
         /// with exit 1, removing nothing, and ends with a `Try:` line that is
         /// the same command with --yes added. Run it in the same environment:
         /// it repeats the flags, not variables such as HOME set before the
-        /// command.
+        /// command. Answering no removes nothing and exits with code 5, the
+        /// status `rocm fix` also uses when a confirmation is declined.
         #[arg(long)]
         yes: bool,
         /// Show what would be removed without deleting anything.
@@ -1214,8 +1221,14 @@ mod tests {
         // Each entry is read from the `--yes` argument's own help, not the whole
         // page, so a sibling flag cannot satisfy it.
         // The trailing comma keeps `exit 1` from matching `exit 10`. Everything
-        // refuses with 1 except `fix`, whose exit 5 is its own declined status.
-        const REFUSES: &[&str] = &["(default: no)", "refuses with exit 1,"];
+        // refuses with 1 except `fix`, whose exit 5 covers that refusal as well.
+        // A typed no ends with exit 5 for `fix` and for the commands whose help
+        // says so (uninstall-13 to -15, runtime-lifecycle-37, storage-02 prove it).
+        const REFUSES: &[&str] = &[
+            "(default: no)",
+            "refuses with exit 1,",
+            "Answering no removes nothing and exits with code 5,",
+        ];
         const NEVER_ASKS: &[&str] = &["never asks for confirmation"];
         const NEVER_PROMPTS: &[&str] = &["never prompts"];
         let cases: &[(&[&str], &[&str])] = &[
@@ -1224,6 +1237,7 @@ mod tests {
                 &[
                     "(default: no)",
                     "refuses with exit 1,",
+                    "Answering no removes nothing and exits with code 5,",
                     "ends with a `Try:` line",
                     "Run it in the same environment",
                 ],

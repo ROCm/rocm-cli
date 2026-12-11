@@ -39,6 +39,16 @@ fn link_target(world: &E2eWorld) -> PathBuf {
     root(world).join("relocated-cache")
 }
 
+/// A cache link inside the config folder, which the uninstall removes whole.
+fn nested_cache_link(world: &E2eWorld) -> PathBuf {
+    config_dir(world).join("rocm-cache")
+}
+
+/// What [`nested_cache_link`] points at: a folder inside the config folder.
+fn nested_link_target(world: &E2eWorld) -> PathBuf {
+    config_dir(world).join("relocated-cache")
+}
+
 /// The scenario's config folder (absent until a step or the CLI creates it).
 fn config_dir(world: &E2eWorld) -> PathBuf {
     config_dir_at(root(world))
@@ -206,6 +216,15 @@ async fn cache_is_live_link(world: &mut E2eWorld) {
     E2eWorld::link_directory(&target, &cache_link(world)).expect("failed to plant cache link");
 }
 
+#[given("the cache folder is a link to a folder inside the config folder")]
+async fn cache_is_link_into_config(world: &mut E2eWorld) {
+    let target = nested_link_target(world);
+    std::fs::create_dir_all(&target).expect("failed to create link target");
+    std::fs::write(target.join(USER_FILE), "user data").expect("failed to write user file");
+    E2eWorld::link_directory(&target, &nested_cache_link(world))
+        .expect("failed to plant cache link");
+}
+
 #[given("the cache folder is a link to a folder that no longer exists")]
 async fn cache_is_dangling_link(world: &mut E2eWorld) {
     let gone = root(world).join("gone");
@@ -226,6 +245,14 @@ async fn config_holds_user_files(world: &mut E2eWorld) {
     let config = config_dir(world);
     std::fs::create_dir_all(&config).expect("failed to create config folder");
     std::fs::write(config.join(USER_FILE), "user data").expect("failed to write user file");
+}
+
+#[given("the config folder holds a file of two mebibytes")]
+async fn config_holds_two_mebibytes(world: &mut E2eWorld) {
+    let config = config_dir(world);
+    std::fs::create_dir_all(&config).expect("failed to create config folder");
+    std::fs::write(config.join("weights.bin"), vec![0_u8; 2 * 1024 * 1024])
+        .expect("failed to write the large file");
 }
 
 #[given("the data folder holds the user's files")]
@@ -282,11 +309,32 @@ async fn uninstall_cache_trailing_slash(world: &mut E2eWorld) {
     run_uninstall(world, &["--yes", "--keep-config", "--keep-data"]);
 }
 
+#[when("the user previews an uninstall of only the cache")]
+async fn preview_uninstall_cache(world: &mut E2eWorld) {
+    let setting = cache_link(world);
+    set_env(world, "ROCM_CLI_CACHE_DIR", setting);
+    run_uninstall(world, &["--dry-run", "--keep-config", "--keep-data"]);
+}
+
 #[when("the user uninstalls only the cache")]
 async fn uninstall_cache(world: &mut E2eWorld) {
     let setting = cache_link(world);
     set_env(world, "ROCM_CLI_CACHE_DIR", setting);
     run_uninstall(world, &["--yes", "--keep-config", "--keep-data"]);
+}
+
+#[when("the user previews an uninstall of the config and the linked cache")]
+async fn preview_uninstall_config_and_linked_cache(world: &mut E2eWorld) {
+    let setting = nested_cache_link(world);
+    set_env(world, "ROCM_CLI_CACHE_DIR", setting);
+    run_uninstall(world, &["--dry-run", "--keep-data"]);
+}
+
+#[when("the user uninstalls the config and the linked cache")]
+async fn uninstall_config_and_linked_cache(world: &mut E2eWorld) {
+    let setting = nested_cache_link(world);
+    set_env(world, "ROCM_CLI_CACHE_DIR", setting);
+    run_uninstall(world, &["--yes", "--keep-data"]);
 }
 
 #[when("the user uninstalls the config and the cache")]
@@ -377,6 +425,14 @@ async fn uninstall_prompt_no(world: &mut E2eWorld) {
     answer_uninstall_prompt(world, "no\r").await;
 }
 
+/// Whether `line` lists `path` under `kind` as something to remove, with or
+/// without the size the review prints after the path. A refused root's line
+/// carries ` is <reason>` after the path instead, so it never matches.
+fn lists_for_removal(line: &str, kind: &str, path: &str) -> bool {
+    let entry = format!("  - {kind}: {path}");
+    line == entry || line.starts_with(&format!("{entry} ("))
+}
+
 /// The screen's lines with trailing padding removed.
 fn screen_lines(world: &E2eWorld) -> Vec<String> {
     output(world)
@@ -407,18 +463,115 @@ async fn not_told_answer_misunderstood(world: &mut E2eWorld) {
 
 #[then("the uninstall is reported as cancelled")]
 async fn uninstall_reported_cancelled(world: &mut E2eWorld) {
-    let rc = world.cli_rc.expect("no exit code captured");
-    assert_eq!(
-        rc,
-        0,
-        "declining is not a failure, got exit {rc}:\n{}",
-        output(world)
-    );
     assert!(
         screen_lines(world)
             .iter()
             .any(|l| l == "uninstall cancelled"),
         "expected an `uninstall cancelled` line on its own:\n{}",
+        output(world)
+    );
+}
+
+/// What a script sees when a person said no: not success (0), and not a
+/// failure (1) either. The number is the literal `rocm fix` publishes as
+/// `declined` and the README gives for these commands, asserted here rather
+/// than read from the constant production returns, which would follow the
+/// constant to whatever it became. The scenarios of the commands that end a no
+/// this way reuse this step.
+#[then("the command ends with the status for a declined confirmation, not the one for success")]
+async fn ends_with_the_declined_status(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no exit code captured");
+    assert_eq!(
+        rc,
+        5,
+        "declining must end with the declined status, got exit {rc}:\n{}",
+        output(world)
+    );
+}
+
+#[then("the review shows the config folder holds 2.0 MiB")]
+async fn review_shows_config_size(world: &mut E2eWorld) {
+    let line = format!("  - config: {} (2.0 MiB)", config_dir(world).display());
+    assert!(
+        screen_lines(world).contains(&line),
+        "expected a `{line}` line:\n{}",
+        output(world)
+    );
+}
+
+#[then("the review says removal cannot be undone before the question is asked")]
+async fn review_says_permanent_before_prompt(world: &mut E2eWorld) {
+    let lines = screen_lines(world);
+    let said = lines
+        .iter()
+        .position(|l| {
+            l == "Removal is permanent: nothing is moved to a trash, and rocm keeps no copy."
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "the review never said removal is permanent:\n{}",
+                output(world)
+            )
+        });
+    let asked = lines
+        .iter()
+        .position(|l| l.starts_with("Proceed with uninstall? [y/N]:"))
+        .unwrap_or_else(|| panic!("the question was never asked:\n{}", output(world)));
+    assert!(
+        said < asked,
+        "removal was said to be permanent only after the question:\n{}",
+        output(world)
+    );
+}
+
+#[then("the review shows the cache as a link that is unlinked and not followed")]
+async fn review_says_link_only(world: &mut E2eWorld) {
+    // Pins the wording only. That removal really unlinks without following is
+    // proved by `uninstall-01`, and that a target inside another listed folder
+    // goes with that folder by `uninstall-33`, which is why the wording
+    // promises neither that the target is kept nor that it is removed.
+    let line = format!(
+        "  - cache: {} (a link: this entry unlinks it and does not follow it)",
+        cache_link(world).display()
+    );
+    assert!(
+        screen_lines(world).contains(&line),
+        "expected a `{line}` line:\n{}",
+        output(world)
+    );
+}
+
+#[then("the review shows the linked cache as a link that is unlinked and not followed")]
+async fn review_says_nested_link_only(world: &mut E2eWorld) {
+    let line = format!(
+        "  - cache: {} (a link: this entry unlinks it and does not follow it)",
+        nested_cache_link(world).display()
+    );
+    assert!(
+        screen_lines(world).contains(&line),
+        "expected a `{line}` line:\n{}",
+        output(world)
+    );
+}
+
+#[then("the review does not say what the link points to is kept")]
+async fn review_does_not_promise_target(world: &mut E2eWorld) {
+    // The behavior this guards is `uninstall-33`: removing the config folder
+    // takes the target with it, so a review saying "kept" would be false.
+    assert!(
+        !output(world).contains("is kept"),
+        "the review promised the link's target survives:\n{}",
+        output(world)
+    );
+}
+
+#[then("the folder inside the config folder that the link pointed to is gone")]
+async fn nested_target_gone(world: &mut E2eWorld) {
+    let target = nested_link_target(world);
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "{} is inside the config folder, so removing it must take it too:\n{}",
+        target.display(),
         output(world)
     );
 }
@@ -439,12 +592,6 @@ async fn cancellation_on_its_own_line(world: &mut E2eWorld) {
     assert!(
         lines.iter().any(|l| l == "uninstall cancelled"),
         "expected an `uninstall cancelled` line on its own:\n{}",
-        output(world)
-    );
-    assert_eq!(
-        world.cli_rc,
-        Some(0),
-        "ending the input declines, it does not fail:\n{}",
         output(world)
     );
 }
@@ -723,9 +870,10 @@ async fn refused_because(world: &mut E2eWorld, folder: String, why: String) {
         stdout.lines().any(|line| line.starts_with(&refused_line)),
         "expected `{refused_line}` in the review:\n{stdout}"
     );
-    let removed_line = format!("  - data: {folder}");
     assert!(
-        !stdout.lines().any(|line| line == removed_line),
+        !stdout
+            .lines()
+            .any(|line| lists_for_removal(line, "data", &folder)),
         "the refused root must not be listed for removal:\n{stdout}"
     );
 }
@@ -987,10 +1135,12 @@ async fn preview_plans_data(world: &mut E2eWorld) {
         "the preview must succeed now:\n{stdout}\n{}",
         stderr(world)
     );
-    let line = format!("  - data: {}", unmarked_data(world).display());
+    let folder = unmarked_data(world).display().to_string();
     assert!(
-        stdout.lines().any(|l| l == line),
-        "expected `{line}` in the review:\n{stdout}"
+        stdout
+            .lines()
+            .any(|l| lists_for_removal(l, "data", &folder)),
+        "expected `  - data: {folder}` in the review:\n{stdout}"
     );
     assert!(!stdout.contains("Refused"), "{stdout}");
 }
@@ -1359,6 +1509,21 @@ async fn preview_lists_the_config(world: &mut E2eWorld) {
     assert!(
         text.contains(&format!("config: {config}")),
         "the preview must list the config folder ({config}):\n{text}"
+    );
+}
+
+#[then("the preview shows how much space the config folder holds")]
+async fn preview_shows_config_size(world: &mut E2eWorld) {
+    let text = preview_text(world);
+    // The `Given` plants one file of this many bytes and nothing else.
+    let line = format!(
+        "config: {} ({} bytes)",
+        config_dir(world).display(),
+        "user data".len()
+    );
+    assert!(
+        text.contains(&line),
+        "the preview must show what the config folder holds (`{line}`):\n{text}"
     );
 }
 
