@@ -4,7 +4,9 @@
 
 //! Shared test-only fixtures for `rocm-engine-lemonade`'s module test suites.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[path = "../../../crates/rocm-core/tests/common/proptest_cases.rs"]
 mod proptest_cases;
@@ -59,5 +61,27 @@ mod tests {
             CALLERS,
             "two calls with one tag must not share a directory"
         );
+    }
+}
+
+/// A writer a test can read back while a progress thread owns the other end.
+#[derive(Clone, Default)]
+pub(crate) struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuf {
+    /// Everything written so far.
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

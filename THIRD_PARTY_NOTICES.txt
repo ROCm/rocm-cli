@@ -1318,8 +1318,8 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - bollard 0.21.1 <https://github.com/fussybeaver/bollard>
-  - hyper-named-pipe 0.1.0 <https://github.com/fussybeaver/hyper-named-pipe>
+  - bollard 0.22.0 <https://github.com/fussybeaver/bollard>
+  - hyper-named-pipe 0.1.1 <https://github.com/fussybeaver/hyper-named-pipe>
 
                                  Apache License
                            Version 2.0, January 2004
@@ -8378,7 +8378,7 @@ The following component(s) are licensed under Apache License 2.0:
   - anyhow 1.0.105 <https://github.com/dtolnay/anyhow>
   - async-trait 0.1.92 <https://github.com/dtolnay/async-trait>
   - aws-lc-sys 0.46.0 <https://github.com/aws/aws-lc-rs>
-  - bollard-stubs 1.53.1-rc.29.3.1
+  - bollard-stubs 1.57.0-rc.29.10.0 <https://github.com/fussybeaver/bollard>
   - constant_time_eq 0.6.2 <https://codeberg.org/cesarb/constant_time_eq>
   - cucumber-codegen 0.23.0 <https://github.com/cucumber-rs/cucumber>
   - directories 6.0.0 <https://github.com/soc/directories-rs>
