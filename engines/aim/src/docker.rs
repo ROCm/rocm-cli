@@ -4,19 +4,21 @@
 
 //! Thin wrapper around the `docker` CLI binary. No `bollard`/Docker API
 //! dependency: shelling out mirrors the pattern `engines/lemonade/src/process.rs`
-//! already uses for its own CLI (`run_lemonade_pull_with_parent`/`run_lemonade_backend_install`).
+//! already uses for its own CLI (`run_lemonade_pull_with_parent`).
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const DOCKER_BIN: &str = "docker";
 
-/// Bound for the short-lived `docker` calls (`inspect`, `logs`, `rm`, `kill`),
-/// so a wedged daemon cannot hang the supervisor or a stop request.
+/// Bound for each short-lived `docker` call (`inspect`, `logs`, `rm`, `kill`),
+/// so a wedged daemon cannot hang the supervisor or a stop request. `remove`
+/// is the exception to one call per bound: it retries a refused removal for up
+/// to [`REMOVAL_IN_PROGRESS_WAIT`], each attempt having this timeout.
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn docker_output(command: Command, timeout: Duration, label: &str) -> Result<Output> {
@@ -289,22 +291,79 @@ fn is_nothing_to_stop(detail: &str) -> bool {
     detail.contains("no such container") || detail.contains("is not running")
 }
 
+/// How long `remove` keeps retrying while Docker says another removal of the
+/// same container is already running. The deadline is checked after a refused
+/// attempt and before the pause, so the next attempt can begin one
+/// [`REMOVAL_IN_PROGRESS_POLL`] after it, and each attempt has its own
+/// [`CLI_TIMEOUT`].
+const REMOVAL_IN_PROGRESS_WAIT: Duration = Duration::from_secs(30);
+
+/// Pause between two `docker rm` attempts while a removal is in progress.
+const REMOVAL_IN_PROGRESS_POLL: Duration = Duration::from_millis(250);
+
 /// Force-removes the container (stopping it first if needed) so its name and
 /// writable layer, including any downloaded weights, are released. A container
-/// that is already gone is not an error.
+/// that is already gone is not an error, and neither is one that something else
+/// is removing: after a deliberate stop, `stop_service` and the supervisor's
+/// `finish_after_exit` (both in `process.rs`) each remove the container, and
+/// whichever asks second is told the removal is "already in progress". Docker
+/// says nothing more than that, so the call asks again until the container is
+/// gone, and gives up when the removal is still in progress at
+/// [`REMOVAL_IN_PROGRESS_WAIT`], saying in the error how long it actually kept
+/// trying (an attempt in flight at the deadline runs to its end, so that can
+/// exceed the wait). Any other failure, a `docker rm` that times out included,
+/// is returned at once.
 pub(crate) fn remove(name: &str) -> Result<()> {
-    let mut command = Command::new(DOCKER_BIN);
-    command.arg("rm").arg("-f").arg(name);
-    let output = docker_output(command, CLI_TIMEOUT, "docker rm")
-        .with_context(|| format!("failed to run `docker rm` for container `{name}`"))?;
-    if !output.status.success() {
+    remove_waiting(
+        name,
+        REMOVAL_IN_PROGRESS_WAIT,
+        REMOVAL_IN_PROGRESS_POLL,
+        std::thread::sleep,
+    )
+}
+
+/// `remove` with its wait, its pause length and the pause itself injected, so a
+/// test sees every pause without timing one.
+fn remove_waiting(
+    name: &str,
+    wait: Duration,
+    poll: Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    let start = Instant::now();
+    let deadline = start + wait;
+    loop {
+        let mut command = Command::new(DOCKER_BIN);
+        command.arg("rm").arg("-f").arg(name);
+        let output = docker_output(command, CLI_TIMEOUT, "docker rm")
+            .with_context(|| format!("failed to run `docker rm` for container `{name}`"))?;
+        if output.status.success() {
+            return Ok(());
+        }
         let detail = rocm_core::command_failure_detail(&output);
         if is_no_such(&detail) {
             return Ok(());
         }
-        bail!("failed to remove container `{name}`: {detail}");
+        if !is_removal_in_progress(&detail) {
+            bail!("failed to remove container `{name}`: {detail}");
+        }
+        if Instant::now() >= deadline {
+            // The measured time, not `wait`: the deadline is only checked
+            // between attempts, and one attempt can run for `CLI_TIMEOUT`.
+            let waited = start.elapsed();
+            bail!(
+                "failed to remove container `{name}`: {detail} (still in progress after {waited:?})"
+            );
+        }
+        pause(poll);
     }
-    Ok(())
+}
+
+/// Docker's reply to `rm -f` on a container another `rm` is already removing:
+/// `removal of container <name> is already in progress`.
+fn is_removal_in_progress(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    detail.contains("removal of container") && detail.contains("already in progress")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,7 +494,8 @@ pub(crate) fn daemon_reachable() -> bool {
 mod tests {
     use super::{
         ContainerState, ReadOnlyMount, RunSpec, container_name, gpu_device_args, is_no_such,
-        is_nothing_to_stop, parse_container_state, parse_getent_gid, run_args, split_env,
+        is_nothing_to_stop, is_removal_in_progress, parse_container_state, parse_getent_gid,
+        run_args, split_env,
     };
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -681,6 +741,34 @@ mod tests {
         ));
         assert!(!is_nothing_to_stop("permission denied"));
     }
+
+    #[test]
+    fn is_removal_in_progress_matches_dockers_concurrent_removal_reply() {
+        assert!(is_removal_in_progress(
+            "Error response from daemon: removal of container rocm-aim-x is already in progress"
+        ));
+        assert!(is_removal_in_progress(
+            "ERROR RESPONSE FROM DAEMON: Removal Of Container x Is Already In Progress"
+        ));
+        assert!(!is_removal_in_progress("Error: No such container: x"));
+        assert!(!is_removal_in_progress(
+            "Error response from daemon: cannot remove container x: is running"
+        ));
+        assert!(!is_removal_in_progress("permission denied"));
+        // Each phrase alone is not enough: a different removal failure, or an
+        // unrelated operation that is in progress, is not a concurrent removal.
+        assert!(!is_removal_in_progress(
+            "Error response from daemon: removal of container x failed: device busy"
+        ));
+        assert!(!is_removal_in_progress(
+            "Error response from daemon: a pull is already in progress"
+        ));
+        // "already" is part of the phrase: a removal that is merely in
+        // progress, without Docker saying another remover holds it, is not it.
+        assert!(!is_removal_in_progress(
+            "Error response from daemon: removal of container x is in progress"
+        ));
+    }
 }
 
 /// Exercises the `Command`-invoking functions against a fake `docker` on
@@ -692,12 +780,15 @@ mod tests {
 #[cfg(test)]
 #[cfg(unix)]
 pub(crate) mod subprocess_tests {
-    use super::{ContainerState, RunSpec, container_state, pull, remove, run, stop};
+    use super::{
+        ContainerState, REMOVAL_IN_PROGRESS_POLL, RunSpec, container_state, pull, remove,
+        remove_waiting, run, stop,
+    };
     use rocm_core::fake_executable::write_fake_executable;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const SENTINEL: &str = "ROCM_AIM_DOCKER_SUBPROCESS_TEST";
 
@@ -731,6 +822,18 @@ case "$1" in
     exit "${FAKE_DOCKER_STOP_EXIT:-0}"
     ;;
   rm)
+    # The first FAKE_DOCKER_RM_IN_PROGRESS_CALLS calls hit a removal another
+    # `docker rm` is still carrying out; later ones find the container gone.
+    if [ -n "$FAKE_DOCKER_RM_IN_PROGRESS_CALLS" ]; then
+      echo x >> "$FAKE_DOCKER_DIR/rm.count"
+      n=$(wc -l < "$FAKE_DOCKER_DIR/rm.count" | tr -d ' ')
+      if [ "$n" -le "$FAKE_DOCKER_RM_IN_PROGRESS_CALLS" ]; then
+        echo "Error response from daemon: removal of container fake is already in progress" >&2
+      else
+        echo "Error response from daemon: No such container: fake" >&2
+      fi
+      exit 1
+    fi
     if [ -n "$FAKE_DOCKER_RM_NO_SUCH_CONTAINER" ]; then
       echo "Error response from daemon: No such container: fake" >&2
       exit 1
@@ -1026,6 +1129,72 @@ exit 0
             "docker::subprocess_tests::remove_surfaces_other_failures",
             &[("FAKE_DOCKER_RM_EXIT", "1")],
         );
+    }
+
+    #[test]
+    fn remove_waits_out_a_removal_that_is_already_in_progress() {
+        if in_subprocess() {
+            // Docker refuses twice with "already in progress", then reports the
+            // container gone: the other remover finished, so ours succeeds.
+            let started = Instant::now();
+            remove("fake-container").expect("a removal already underway is not a failure");
+            // Two refusals mean two pauses of the real poll length.
+            assert!(started.elapsed() >= 2 * REMOVAL_IN_PROGRESS_POLL);
+            return;
+        }
+        let fixture = run_with_fake_docker(
+            "docker::subprocess_tests::remove_waits_out_a_removal_that_is_already_in_progress",
+            &[("FAKE_DOCKER_RM_IN_PROGRESS_CALLS", "2")],
+        );
+        assert_eq!(
+            fixture.argv(),
+            vec![
+                "rm -f fake-container",
+                "rm -f fake-container",
+                "rm -f fake-container"
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_fails_when_a_removal_in_progress_never_finishes() {
+        if in_subprocess() {
+            let mut pauses = Vec::new();
+            // The wait is a real deadline, and the first refusal must land
+            // inside it for the loop to pause at all: a few seconds leave that
+            // true when the runner is starved enough to make one fake `docker`
+            // spawn take longer than a second.
+            let error = remove_waiting(
+                "fake-container",
+                Duration::from_secs(3),
+                Duration::from_millis(50),
+                |pause| {
+                    // A loop that ignores its deadline stops here, not in a hang.
+                    assert!(pauses.len() < 500, "the wait never ended");
+                    pauses.push(pause);
+                    std::thread::sleep(pause);
+                },
+            )
+            .expect_err("a removal that never ends must be reported");
+            let message = error.to_string();
+            assert!(message.contains("fake-container"), "{message}");
+            assert!(message.contains("already in progress"), "{message}");
+            // The stable prefix only: what follows is the measured time.
+            assert!(message.contains("still in progress after "), "{message}");
+            // It paused between attempts, and by the length it was given.
+            assert!(!pauses.is_empty());
+            assert!(
+                pauses
+                    .iter()
+                    .all(|pause| *pause == Duration::from_millis(50))
+            );
+            return;
+        }
+        let fixture = run_with_fake_docker(
+            "docker::subprocess_tests::remove_fails_when_a_removal_in_progress_never_finishes",
+            &[("FAKE_DOCKER_RM_IN_PROGRESS_CALLS", "100000")],
+        );
+        assert!(fixture.argv().len() > 1, "{:?}", fixture.argv());
     }
 
     #[test]

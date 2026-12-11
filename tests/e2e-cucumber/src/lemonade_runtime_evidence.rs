@@ -12,9 +12,35 @@
 //! the tree, so they are all taken at once and attached to the failure.
 //!
 //! Read-only apart from the `lemonade backends` listing, which is the same
-//! command the engine runs to choose a backend. It runs in the harness's own
-//! environment, not the engine's managed library environment, so a listing that
-//! fails here is evidence about that environment and not about the engine.
+//! command the engine runs to choose a backend, and the `lemonade status` run
+//! beside it (below). Both run in the harness's own environment, not the
+//! engine's managed library environment, so a listing that fails here is
+//! evidence about that environment and not about the engine.
+//!
+//! The `backends` listing is given no `--host` or `--port`, here and in the engine
+//! (`run_lemonade_backends_list` in `engines/lemonade`'s `llamacpp_backend.rs`),
+//! unlike the engine's `status` poll (`wait_for_lemonade_cli_status`) and
+//! `backends install`, which name the server it started. The Lemonade client
+//! then checks `127.0.0.1:13305` and, when nothing answers there, listens for up
+//! to 3 s for a loopback beacon from a `lemond` that broadcasts, and uses the
+//! first it hears (`discover_local_server_port` and its caller in
+//! `src/cpp/cli/main.cpp`, at the 2026.44.1 tag; discovery is skipped when
+//! `--host`, `--port` or `--no-discovery` is given, and the client also reads
+//! the first two from `LEMONADE_HOST` and `LEMONADE_PORT`). So the table can
+//! describe a server other than the tree being examined.
+//!
+//! In nightly run 48242072714 the evidence listing succeeded after the install
+//! had stopped the last server it started (that server's `install-lemond.log`,
+//! which each spawn starts afresh on Unix, ends in its shutdown), so a server other than
+//! that one answered it, while the tree held the backend the table called "not
+//! installed". That does not show that the engine's own listing met the same
+//! server. Two more sections show what is there to be met: the `lemonade status`
+//! run with no `--host` or `--port`, a separate client run whose first line,
+//! when a server answers, names that server's port (not necessarily the one
+//! `backends` met), and (on Linux, in this process's PID namespace) the
+//! processes named `lemond`, each with its state and, for one the engine
+//! started, the tree it was started on (its first argument; a `lemond` started
+//! another way may have none).
 //!
 //! Nightly run 45950344128 showed the listing calling `llamacpp:rocm`
 //! "installable ... not installed" on a tree whose
@@ -28,8 +54,9 @@
 //!
 //! Every listing and every group of files read here is bounded by a count (the
 //! constants below), the bound counts everything it examines, `Err` items
-//! included, and each one says in a row when it left something out. There is no
-//! wall-clock deadline: it runs once, over a local tree.
+//! included, and each one says in a row when it left something out. Apart from
+//! the time allowed each `lemonade` client run (`CLIENT_TIMEOUT`) there is no
+//! wall-clock deadline: it runs once, over a local tree and the process table.
 //!
 //! Never panics: it only runs while a scenario failure is being reported, and a
 //! second panic would replace that report.
@@ -44,10 +71,11 @@ use crate::serve_log::slugify;
 
 /// Most bytes of one file or one output stream kept in the evidence.
 const MAX_BYTES: u64 = 64 * 1024;
-/// Time allowed for the `lemonade backends` listing. A bound so a hung listing
-/// cannot stall the failure report; whether the listing touches the network is
-/// not established here.
-const BACKENDS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time allowed for each run of the `lemonade` client (`backends`, then
+/// `status`, one after the other). A bound so a hung run cannot stall the
+/// failure report. The client may also spend a few seconds listening for a
+/// server's beacon before it asks anything (see the module docs).
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Levels of `bin/llamacpp` the tree lists: the entries of `bin/llamacpp` are
 /// level 1, so a directory at level 4 is named and not opened. The engine looks
 /// for the server in a backend directory or one build directory below it
@@ -65,8 +93,9 @@ const MAX_TREE_FILES: usize = 300;
 const MAX_FILES_PER_DIRECTORY: usize = 40;
 /// Most entries examined in one directory, `Err` items included, before the rest
 /// are left unread. Every listing in this module (the tree's directories, the
-/// `rocm*` build directories under `bin/llamacpp` and the runtime directory the
-/// records are looked for in) is held to it by [`read_bounded`].
+/// `rocm*` build directories under `bin/llamacpp`, the runtime directory the
+/// records are looked for in and the process table) is held to it by
+/// [`read_bounded`].
 const MAX_ENTRIES_READ_PER_DIRECTORY: usize = 2000;
 /// Most always-listed names (see [`is_always_listed`]) one directory of the tree
 /// lists outside the file caps. A real build directory holds one server binary and
@@ -91,15 +120,25 @@ const MAX_RECORDS: usize = 20;
 /// here (as `lemonade_backend.rs` and `lemonade_diagnostics.rs` each repeat it)
 /// and nothing ties it to the engine's.
 const ALWAYS_LISTED_PREFIXES: [&str; 2] = ["llama-server", "version.txt"];
+/// Most `lemond` processes listed; the rest are counted. Read only where the
+/// process table is (see [`lemond_processes_in`]).
+#[cfg(any(target_os = "linux", test))]
+const MAX_LEMOND_PROCESSES: usize = 20;
 /// Where the evidence is archived, under the suite's results directory.
 const ARCHIVE_SUBDIR: &str = "lemonade-runtime-evidence";
 
-/// The evidence for the Lemonade runtime tree at `runtime_dir`: the
-/// `lemonade backends` listing, then the files and the directory tree that
-/// may explain what that listing says.
+/// The evidence for the Lemonade runtime tree at `runtime_dir`.
+///
+/// In order: the `lemonade backends` listing, the `lemonade status` run and the
+/// `lemond` processes there are to be reached, then the files and the directory
+/// tree that may explain what the listing says.
 pub async fn collect(runtime_dir: &Path) -> String {
     let mut report = format!("Lemonade runtime tree: {}\n\n", runtime_dir.display());
-    report.push_str(&lemonade_backends(runtime_dir, BACKENDS_TIMEOUT).await);
+    report.push_str(&lemonade_backends(runtime_dir, CLIENT_TIMEOUT).await);
+    report.push('\n');
+    report.push_str(&lemonade_status(runtime_dir, CLIENT_TIMEOUT).await);
+    report.push('\n');
+    report.push_str(&lemond_processes());
     report.push('\n');
     report.push_str(&files(runtime_dir));
     report
@@ -134,15 +173,48 @@ fn lemonade_binary(runtime_dir: &Path) -> std::path::PathBuf {
     })
 }
 
+/// What `lemonade backends` says when run with the engine's arguments (no
+/// `--host` or `--port`) but not its environment.
 async fn lemonade_backends(runtime_dir: &Path, timeout: Duration) -> String {
+    run_lemonade(
+        runtime_dir,
+        "backends",
+        "run in the harness environment, not the engine's managed one, and given no \
+         --host or --port: the client uses the default server or one it discovers",
+        timeout,
+    )
+    .await
+}
+
+/// What `lemonade status` says in the same environment and with the same lack of
+/// a target as [`lemonade_backends`]: when a server answers, its first line is
+/// `Server is running on port <n>`, the port of the server the client reached,
+/// and its table gives that server's version and loaded models; when none
+/// answers, the client's own message says so and the exit status is not 0.
+async fn lemonade_status(runtime_dir: &Path, timeout: Duration) -> String {
+    run_lemonade(
+        runtime_dir,
+        "status",
+        "same environment and no --host or --port: which server, if any, answers \
+         the client when this run starts",
+        timeout,
+    )
+    .await
+}
+
+/// `lemonade <subcommand>` from `runtime_dir`'s own client binary, with `how`
+/// said in the heading, its exit status and both output streams (each clamped).
+async fn run_lemonade(
+    runtime_dir: &Path,
+    subcommand: &str,
+    how: &str,
+    timeout: Duration,
+) -> String {
     let binary = lemonade_binary(runtime_dir);
-    let mut report = format!(
-        "== `{} backends` (run in the harness environment, not the engine's managed one) ==\n",
-        binary.display()
-    );
+    let mut report = format!("== `{} {subcommand}` ({how}) ==\n", binary.display());
     let mut command = tokio::process::Command::new(&binary);
     command
-        .arg("backends")
+        .arg(subcommand)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,6 +237,106 @@ async fn lemonade_backends(runtime_dir: &Path, timeout: Duration) -> String {
             }
         }
     }
+    report
+}
+
+/// The processes in this PID namespace named `lemond`, each with the tree it was
+/// started on (for one the engine started).
+///
+/// The install under test stops each server it starts and waits for it
+/// (`install_best_llamacpp_backend` and `best_llamacpp_backend_for_host` in
+/// `engines/lemonade`'s `llamacpp_backend.rs`; the stop's result is discarded,
+/// and `terminate_pid` in `engines/lemonade`'s `state.rs` can report it
+/// unconfirmed), so one listed here is normally some other server, which the
+/// listings above can describe.
+fn lemond_processes() -> String {
+    #[cfg(target_os = "linux")]
+    return lemond_processes_in(Path::new("/proc"));
+    #[cfg(not(target_os = "linux"))]
+    String::from(
+        "== lemond processes ==\n<not collected: only read from /proc, which this OS \
+         does not have>\n",
+    )
+}
+
+/// [`lemond_processes`] over the process table at `proc_root`, so a test can lay
+/// one out. Names each pid with its state (the `State:` line of its `status`),
+/// the executable it runs and its command line (whose first argument is the tree
+/// the engine starts it on), and says when the table could not be read, when an
+/// entry's `comm` could not be read (so that it could not be told apart from a
+/// `lemond`), or when a bound left some of it out. A process that has exited and
+/// not been reaped still has the name `lemond`, and shows as state `Z` with no
+/// executable and an empty command line: it answers nothing, so read the state
+/// before treating a row as a server.
+#[cfg(any(target_os = "linux", test))]
+fn lemond_processes_in(proc_root: &Path) -> String {
+    let mut report = format!("== lemond processes ({}) ==\n", proc_root.display());
+    let entries = match std::fs::read_dir(proc_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let _ = writeln!(report, "<cannot list: {error}>");
+            return report;
+        }
+    };
+    let read = read_bounded(entries, MAX_ENTRIES_READ_PER_DIRECTORY);
+    let mut found: Vec<(u64, std::path::PathBuf)> = Vec::new();
+    // Process entries whose name could not be read: a process that exited
+    // mid-scan, or one `/proc` hides with `hidepid=1`. Any of them might have
+    // been a `lemond`. (With `hidepid=2` the entry is not listed at all, so it
+    // is not counted either.)
+    let mut unreadable_names = 0_usize;
+    for entry in &read.items {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u64>() else {
+            continue;
+        };
+        match read_clamped(&entry.path().join("comm")) {
+            Ok(comm) if comm.trim() == "lemond" => found.push((pid, entry.path())),
+            Ok(_) => {}
+            Err(_) => unreadable_names += 1,
+        }
+    }
+    found.sort();
+    if found.is_empty() {
+        report.push_str("<none>\n");
+    }
+    let left_out = found.len().saturating_sub(MAX_LEMOND_PROCESSES);
+    for (pid, dir) in found.iter().take(MAX_LEMOND_PROCESSES) {
+        let state = read_clamped(&dir.join("status")).map_or_else(
+            |error| format!("<cannot read: {error}>"),
+            |text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("State:"))
+                    .map_or_else(
+                        || "<no State line>".to_owned(),
+                        |rest| rest.trim().to_owned(),
+                    )
+            },
+        );
+        let exe = std::fs::read_link(dir.join("exe")).map_or_else(
+            |error| format!("<cannot read: {error}>"),
+            |target| target.display().to_string(),
+        );
+        // Arguments are NUL-separated.
+        let cmdline = read_clamped(&dir.join("cmdline")).map_or_else(
+            |error| format!("<cannot read: {error}>"),
+            |text| text.trim_end_matches('\0').replace('\0', " "),
+        );
+        let _ = writeln!(
+            report,
+            "pid {pid}: state {state}; exe {exe}; command line: {cmdline}"
+        );
+    }
+    if left_out > 0 {
+        let _ = writeln!(report, "<{left_out} more lemond processes not listed>");
+    }
+    if unreadable_names > 0 {
+        let _ = writeln!(
+            report,
+            "<{unreadable_names} process entries whose name could not be read, so none \
+             of them is known not to be a lemond>"
+        );
+    }
+    report.push_str(&read.notes(proc_root));
     report
 }
 
@@ -592,6 +764,16 @@ fn clamp(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plants a stand-in `lemonade` client in `dir`, the way the repo's
+    /// testing guide asks for any fake executable (`docs/testing/rust-tests.md`,
+    /// "Tests that run a fake executable"): a plain write followed by a
+    /// permission change leaves a window in which another test's spawn makes the
+    /// first run fail with "Text file busy".
+    #[cfg(unix)]
+    fn stand_in_lemonade(dir: &Path, script: &str) {
+        rocm_core::fake_executable::write_fake_executable(&dir.join("lemonade"), script).unwrap();
+    }
 
     fn write(root: &Path, relative: &str, body: &str) {
         let path = root.join(relative);
@@ -1292,11 +1474,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_listing_that_outlives_its_timeout_is_killed_and_reported() {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
-        write(root.path(), "lemonade", "#!/bin/sh\nexec sleep 30\n");
-        let binary = root.path().join("lemonade");
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        stand_in_lemonade(root.path(), "#!/bin/sh\nexec sleep 30\n");
         let started = std::time::Instant::now();
         let report = lemonade_backends(root.path(), Duration::from_millis(200)).await;
         assert!(report.contains("did not finish within"), "{report}");
@@ -1330,6 +1509,7 @@ mod tests {
         write(root.path(), "install-lemond.log", "log body");
         let report = collect(root.path()).await;
         assert!(report.contains("backends` ("), "{report}");
+        assert!(report.contains("status` ("), "{report}");
         assert!(report.contains("<failed to run:"), "{report}");
         assert!(report.contains("log body"), "{report}");
     }
@@ -1337,19 +1517,315 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn the_backends_listing_is_captured_with_its_exit_status() {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
-        write(
+        stand_in_lemonade(
             root.path(),
-            "lemonade",
             "#!/bin/sh\necho \"args: $*\"\necho warn >&2\nexit 3\n",
         );
-        let binary = root.path().join("lemonade");
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let report = lemonade_backends(root.path(), BACKENDS_TIMEOUT).await;
+        let report = lemonade_backends(root.path(), CLIENT_TIMEOUT).await;
         assert!(report.contains("args: backends"), "{report}");
         assert!(report.contains("warn"), "{report}");
         assert!(report.contains("result: exit status: 3"), "{report}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_status_is_run_with_no_target_and_its_output_and_exit_status_kept() {
+        let root = tempfile::tempdir().unwrap();
+        stand_in_lemonade(
+            root.path(),
+            "#!/bin/sh\necho \"args: [$*]\"\necho \"Server is running on port 4242\"\n",
+        );
+        let report = lemonade_status(root.path(), CLIENT_TIMEOUT).await;
+        assert!(report.contains("lemonade status` ("), "{report}");
+        // Neither `--host` nor `--port`: the point is to see which server the
+        // client finds for itself, as the engine's listing does.
+        assert!(report.contains("args: [status]"), "{report}");
+        assert!(
+            report.contains("Server is running on port 4242"),
+            "{report}"
+        );
+        assert!(report.contains("result: exit status: 0"), "{report}");
+    }
+
+    /// What this pins is the order of the sections and what each client run is
+    /// given. That the process section reads the host's process table is
+    /// `the_host_process_table_lists_a_running_lemond`'s.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_collected_evidence_runs_backends_then_status_then_the_process_section_then_the_files()
+     {
+        let root = tempfile::tempdir().unwrap();
+        stand_in_lemonade(root.path(), "#!/bin/sh\necho \"args: [$*]\"\n");
+        let report = collect(root.path()).await;
+        let listing = report.find("args: [backends]").expect(&report);
+        let status = report.find("args: [status]").expect(&report);
+        let processes = report.find("== lemond processes (").expect(&report);
+        let files = report.find("install-lemond.log").expect(&report);
+        assert!(
+            listing < status && status < processes && processes < files,
+            "{report}"
+        );
+    }
+
+    /// The listing reads this host's own process table: a script named `lemond`
+    /// is a process the kernel names `lemond` (it names a script's process after
+    /// the script file), and the listing shows it with its state and command line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_process_table_lists_a_running_lemond() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("lemond");
+        // `read` is a builtin and waits on the pipe the test holds, so no other
+        // process is left behind when the test ends.
+        rocm_core::fake_executable::write_fake_executable(&script, "#!/bin/sh\nread _line\n")
+            .unwrap();
+        let mut child = std::process::Command::new(&script)
+            .arg("tree-argument-of-the-test")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let row = format!("\npid {}: state ", child.id());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            let report = lemond_processes();
+            if report.contains(&row) || std::time::Instant::now() > deadline {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert!(
+            report.starts_with("== lemond processes (/proc) =="),
+            "{report}"
+        );
+        assert!(report.contains(&row), "{report}");
+        // The argument is not part of the script's path, so it is in the command
+        // line only because the process was given it.
+        assert!(report.contains(" tree-argument-of-the-test"), "{report}");
+    }
+
+    /// A process table with the entries `lemond_processes_in` reads: `comm` and
+    /// `cmdline` per pid directory, as `/proc` lays them out.
+    fn proc_entry(root: &Path, pid: &str, comm: &str, cmdline: Option<&str>) {
+        write(root, &format!("{pid}/comm"), comm);
+        if let Some(cmdline) = cmdline {
+            write(root, &format!("{pid}/cmdline"), cmdline);
+        }
+    }
+
+    /// The `status` file of an entry laid out by [`proc_entry`]: only the line the
+    /// listing reads, in the shape the kernel writes it.
+    fn proc_state(root: &Path, pid: &str, state: &str) {
+        write(
+            root,
+            &format!("{pid}/status"),
+            &format!("Name:\tlemond\nState:\t{state}\nPid:\t{pid}\n"),
+        );
+    }
+
+    #[test]
+    fn only_lemond_processes_are_listed_with_the_tree_each_was_started_on() {
+        let proc = tempfile::tempdir().unwrap();
+        let first_cmdline = format!(
+            "{}\0",
+            [
+                "/opt/a/lemond",
+                "/opt/a/runtime",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "13305"
+            ]
+            .join("\0")
+        );
+        proc_entry(proc.path(), "4101", "lemond\n", Some(&first_cmdline));
+        proc_entry(
+            proc.path(),
+            "93",
+            "lemond\n",
+            Some("/opt/b/lemond\0/opt/b/runtime\0"),
+        );
+        proc_state(proc.path(), "4101", "S (sleeping)");
+        proc_state(proc.path(), "93", "R (running)");
+        proc_entry(proc.path(), "55", "bash\n", Some("bash\0-c\0lemond\0"));
+        // Names that only start like it: the client, and a helper.
+        proc_entry(proc.path(), "56", "lemonade\n", Some("lemonade\0status\0"));
+        proc_entry(
+            proc.path(),
+            "57",
+            "lemond-helper\n",
+            Some("lemond-helper\0"),
+        );
+        // Not a pid, and not a process: `/proc` has such entries.
+        write(proc.path(), "self/comm", "lemond\n");
+        let report = lemond_processes_in(proc.path());
+        assert!(
+            report.contains("pid 93: state R (running); exe <cannot read: ")
+                && report.contains("command line: /opt/b/lemond /opt/b/runtime"),
+            "{report}"
+        );
+        assert!(
+            report.contains("pid 4101: state S (sleeping); exe "),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "command line: /opt/a/lemond /opt/a/runtime --host 127.0.0.1 --port 13305"
+            ),
+            "{report}"
+        );
+        assert!(!report.contains("pid 55"), "{report}");
+        assert!(!report.contains("<none>"), "{report}");
+        // Two processes and nothing else: the `self` directory is not a pid, so it
+        // is not a row (a name that failed to parse as a pid would show as one).
+        assert_eq!(report.matches("\npid ").count(), 2, "{report}");
+        // In pid order, not directory order.
+        assert!(report.find("pid 93").unwrap() < report.find("pid 4101").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lemond_process_names_the_executable_it_runs() {
+        let proc = tempfile::tempdir().unwrap();
+        proc_entry(proc.path(), "7", "lemond\n", Some("lemond\0"));
+        std::os::unix::fs::symlink("/opt/c/lemond", proc.path().join("7").join("exe")).unwrap();
+        let report = lemond_processes_in(proc.path());
+        assert!(
+            report.contains("pid 7: state <cannot read: ")
+                && report.contains("; exe /opt/c/lemond;"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_process_table_with_no_lemond_says_none_and_an_unreadable_one_says_why() {
+        let proc = tempfile::tempdir().unwrap();
+        proc_entry(proc.path(), "12", "sshd\n", Some("sshd\0"));
+        assert!(
+            lemond_processes_in(proc.path()).contains("<none>"),
+            "a table with no lemond must say so"
+        );
+        let report = lemond_processes_in(&proc.path().join("missing"));
+        assert!(report.contains("<cannot list: "), "{report}");
+    }
+
+    #[test]
+    fn a_process_that_exited_and_was_not_reaped_shows_its_state() {
+        let proc = tempfile::tempdir().unwrap();
+        // What the kernel gives for a zombie: the name stays, the command line
+        // reads as empty and there is no executable link.
+        proc_entry(proc.path(), "4467", "lemond\n", Some(""));
+        proc_state(proc.path(), "4467", "Z (zombie)");
+        let report = lemond_processes_in(proc.path());
+        assert!(
+            report.contains("pid 4467: state Z (zombie); exe <cannot read: ")
+                && report.contains("; command line: \n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_status_file_with_no_state_line_is_said_so() {
+        let proc = tempfile::tempdir().unwrap();
+        proc_entry(proc.path(), "5", "lemond\n", Some("lemond\0"));
+        write(proc.path(), "5/status", "Name:\tlemond\n");
+        let report = lemond_processes_in(proc.path());
+        assert!(report.contains("pid 5: state <no State line>;"), "{report}");
+    }
+
+    #[test]
+    fn an_entry_whose_name_cannot_be_read_is_counted_not_dropped() {
+        let proc = tempfile::tempdir().unwrap();
+        // A process that exited mid-scan leaves a directory with no `comm`.
+        std::fs::create_dir_all(proc.path().join("88")).unwrap();
+        std::fs::create_dir_all(proc.path().join("89")).unwrap();
+        proc_entry(proc.path(), "90", "sshd\n", Some("sshd\0"));
+        let report = lemond_processes_in(proc.path());
+        assert!(report.contains("<none>"), "{report}");
+        assert!(
+            report.contains("<2 process entries whose name could not be read"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_process_without_a_readable_command_line_is_still_named() {
+        let proc = tempfile::tempdir().unwrap();
+        proc_entry(proc.path(), "31", "lemond\n", None);
+        let report = lemond_processes_in(proc.path());
+        assert!(report.contains("pid 31: "), "{report}");
+        assert!(report.contains("command line: <cannot read: "), "{report}");
+    }
+
+    #[test]
+    fn lemond_processes_past_the_cap_are_counted_not_listed() {
+        let proc = tempfile::tempdir().unwrap();
+        for pid in 1..=(MAX_LEMOND_PROCESSES + 3) {
+            proc_entry(proc.path(), &pid.to_string(), "lemond\n", Some("lemond\0"));
+        }
+        let report = lemond_processes_in(proc.path());
+        assert_eq!(
+            report.matches("\npid ").count(),
+            MAX_LEMOND_PROCESSES,
+            "{report}"
+        );
+        assert!(
+            report.contains("<3 more lemond processes not listed>"),
+            "{report}"
+        );
+        // The lowest pids are the ones kept.
+        assert!(report.contains("\npid 1: "), "{report}");
+        assert!(
+            report.contains(&format!("\npid {MAX_LEMOND_PROCESSES}: ")),
+            "{report}"
+        );
+        assert!(
+            !report.contains(&format!("\npid {}: ", MAX_LEMOND_PROCESSES + 1)),
+            "{report}"
+        );
+    }
+
+    /// Five pids made in an order that no directory listing order (creation,
+    /// reverse creation) already gives sorted, so only the sort can put them in
+    /// numeric order, which text order does not give (`12000` sorts before `4101`
+    /// as text).
+    #[test]
+    fn lemond_processes_are_listed_in_numeric_pid_order() {
+        let proc = tempfile::tempdir().unwrap();
+        for pid in ["4101", "93", "12000", "7", "250"] {
+            proc_entry(proc.path(), pid, "lemond\n", Some("lemond\0"));
+        }
+        let report = lemond_processes_in(proc.path());
+        let positions: Vec<usize> = ["7", "93", "250", "4101", "12000"]
+            .iter()
+            .map(|pid| report.find(&format!("\npid {pid}: ")).expect(&report))
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{report}"
+        );
+    }
+
+    /// The process table is held to the same bound as every other listing here:
+    /// past it, the report says so, so a `lemond` among the entries left unread is
+    /// not read as absent.
+    #[test]
+    fn a_process_table_with_more_entries_than_are_read_says_so() {
+        let proc = tempfile::tempdir().unwrap();
+        for index in 0..=MAX_ENTRIES_READ_PER_DIRECTORY {
+            std::fs::create_dir_all(proc.path().join(format!("{}", 100_000 + index))).unwrap();
+        }
+        let report = lemond_processes_in(proc.path());
+        assert!(
+            report.contains(&format!(
+                "<only the first {MAX_ENTRIES_READ_PER_DIRECTORY} entries were read>"
+            )),
+            "{report}"
+        );
     }
 
     #[test]

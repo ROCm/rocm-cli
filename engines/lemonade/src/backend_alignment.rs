@@ -302,7 +302,9 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 
 /// Install the backend `backend_versions.json` already pins. When that fails,
 /// put the pin file back to what the embeddable ships and install once more
-/// against it.
+/// against it, unless the install client reports that it failed after Lemonade said
+/// it was complete: a second request for the same backend can then be answered as
+/// done from the runtime already in place, so the failure is returned as it is.
 ///
 /// This is the recovery for a pin an earlier alignment kept and that can no
 /// longer be installed. It is deliberately a no-op when the file already holds
@@ -351,9 +353,10 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 ///   user can act on;
 /// - a failed retry reports the retry's error (the first error was already
 ///   printed in the warning), puts the backend directories back, and puts the
-///   previous pin file back. Any install failure starts a restore, including a
-///   transient network or disk error, so a pin that was fine must not stay
-///   discarded by a retry that failed for another reason.
+///   previous pin file back. Any install failure but the after-`complete` one
+///   starts a restore, including a transient network or disk error, so a pin
+///   that was fine must not stay discarded by a retry that failed for another
+///   reason.
 ///
 /// `warn` receives each message printed to the user, so the message and the
 /// resulting pin-file state are asserted together in the tests.
@@ -367,6 +370,20 @@ fn install_pinned_backend_or_restore_packaged_pins(
     let Err(install_error) = fallback_install(manifest, false) else {
         return Ok(None);
     };
+    // The install client says a second request for the same backend can be answered
+    // as done for an install that failed after `complete` (`NotRetried` in
+    // `backend_install.rs`). Whether restored pins would make it do the runtime step
+    // again is not established, so that failure is returned as it is. The other
+    // `NotRetried` case, an
+    // install that may still be running, cannot hold here: `fallback_install` runs
+    // each install in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`) force-stops and waits for before it returns.
+    if install_error
+        .downcast_ref::<crate::backend_install::NotRetried>()
+        .is_some_and(crate::backend_install::NotRetried::after_complete)
+    {
+        return Err(install_error);
+    }
     match restore_packaged_pins(manifest) {
         Ok(Some(backup)) => {
             // The root cause, not the whole chain: the chain carries the advice to
@@ -674,6 +691,14 @@ fn try_llamacpp_backend_alignment(
         "every alignment attempt must force a reinstall; see the doc comment above"
     );
     let aside_dirs = set_aside_rocm_llamacpp_backend_dirs(manifest);
+    // No `NotRetried` check here, unlike `install_pinned_backend_or_restore_packaged_pins`:
+    // every install runs in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`) force-stops and waits for before it returns, so a later
+    // attempt cannot overlap this one. A later request answered `complete` for an install
+    // that failed after it (`NotRetried` in `backend_install.rs`) is not guarded against
+    // here either; `llamacpp_backend_alignment_succeeded` only requires that the backend
+    // binary found resolves against the active ROCm SDK, which says nothing about
+    // whether Lemonade's own runtime step finished.
     let install_result = install_best_llamacpp_backend(manifest, force_reinstall);
     // `ensure_best_llamacpp_backend` records the backend it attempted into
     // `manifest.backend_name` before the fallible install step runs, so this is accurate
@@ -839,7 +864,34 @@ fn release_ships_asset(releases: &Value, tag: &str, asset: &str) -> Option<bool>
 /// have a matching-ROCm-version asset, which is the whole reason Tier 2 exists),
 /// and whether `pinned_tag` itself does.
 fn llamacpp_builds_for(rocm_version: &str, pinned_tag: Option<&str>) -> Result<LlamacppBuilds> {
-    llamacpp_builds_via(rocm_version, pinned_tag, fetch_github_json)
+    llamacpp_builds_unless_hooked(
+        rocm_version,
+        pinned_tag,
+        alignment_target_is_hooked(),
+        fetch_github_json,
+    )
+}
+
+/// [`llamacpp_builds_for`] with the GitHub fetch injected and the e2e target hook
+/// resolved by the caller, so a test reaches both without the network or the
+/// process environment.
+///
+/// When `hooked`, the lookup reports that it cannot vouch, which is what it does for
+/// a rate limit or an offline host: [`align_llamacpp_backend_to_version`] then
+/// attempts its tiers as it did before the lookup existed. A black-box scenario that
+/// names a ROCm version no build ships (`runtime-33`) needs that attempt to fail so
+/// the failure is recorded; an honest lookup shows that no build ships the version,
+/// so alignment is skipped with no attempt, no revert and no record.
+fn llamacpp_builds_unless_hooked(
+    rocm_version: &str,
+    pinned_tag: Option<&str>,
+    hooked: bool,
+    fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<LlamacppBuilds> {
+    if hooked {
+        anyhow::bail!("skipped, because the e2e test hook that names the alignment target is set");
+    }
+    llamacpp_builds_via(rocm_version, pinned_tag, fetch)
 }
 
 /// GET `url` from the GitHub API and parse the body as JSON; `None` for a 404.
@@ -978,9 +1030,23 @@ fn active_rocm_sdk_version_for_alignment(paths: &AppPaths) -> Result<Option<Stri
 }
 
 /// Test-only override of the ROCm version [`active_rocm_sdk_version_for_alignment`]
-/// reports.
+/// reports. Setting it also stops the release lookup from answering; see
+/// [`alignment_target_is_hooked`].
 #[cfg(feature = "e2e-test-hooks")]
 const ALIGNMENT_TARGET_TEST_ENV: &str = "ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION";
+
+/// Whether the e2e target override is set, which also stops the release lookup
+/// from vouching that no build ships the target; see [`llamacpp_builds_unless_hooked`].
+/// Always `false` in a build without `rocm/e2e-test-hooks`.
+#[cfg(feature = "e2e-test-hooks")]
+fn alignment_target_is_hooked() -> bool {
+    std::env::var_os(ALIGNMENT_TARGET_TEST_ENV).is_some()
+}
+
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn alignment_target_is_hooked() -> bool {
+    false
+}
 
 /// Whether `version` is a plain `major.minor.patch` string with no build/date suffix
 /// (e.g. `10.0.0`, not `7.14.0a20260601`).
@@ -1977,6 +2043,52 @@ mod tests {
         assert_eq!(content, "KEPT", "the message says put back, so it is");
     }
 
+    #[test]
+    fn a_failure_after_complete_is_not_repeated_by_the_pin_restore() {
+        let flow = restore_flow(
+            vec![Err(crate::backend_install::NotRetried::new(
+                "disk full",
+                crate::backend_install::NOT_RETRIED_AFTER_COMPLETE,
+            )
+            .into())],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_err());
+        assert_eq!(
+            flow.attempts,
+            [false],
+            "one install request, and no forced second one"
+        );
+        assert!(flow.warnings.is_empty(), "{:?}", flow.warnings);
+        assert_eq!(
+            flow.pin_file, "KEPT",
+            "the restore is skipped, so the pins stay as they were"
+        );
+        fs::remove_dir_all(&flow.dir).ok();
+    }
+
+    #[test]
+    fn a_lost_install_stream_is_followed_by_the_pin_restore_and_a_forced_install() {
+        // The install ran in a `lemond` that was stopped before the error got here,
+        // so the forced install cannot overlap it.
+        let flow = restore_flow(
+            vec![
+                Err(crate::backend_install::NotRetried::new(
+                    "stream lost",
+                    crate::backend_install::NOT_RETRIED_STREAM_LOST,
+                )
+                .into()),
+                Ok(()),
+            ],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_ok(), "{:?}", flow.result);
+        assert_eq!(flow.attempts, [false, true]);
+        fs::remove_dir_all(&flow.dir).ok();
+    }
+
     /// What `restore_flow` observed.
     struct RestoreFlow {
         result: Result<Option<String>>,
@@ -2926,6 +3038,100 @@ mod tests {
 
             assert_eq!(result.unwrap(), Some("10.2.0".to_owned()));
             assert_eq!(labels, ["its pinned llama.cpp build"]);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The GitHub answers for a ROCm version no build ships: the listing carries no
+    /// archive for it, and the pinned build's release lacks it too (404 by tag).
+    fn github_with_no_build_for_the_target(url: &str) -> Result<Option<Value>> {
+        if url.contains("/releases/tags/") {
+            Ok(None)
+        } else {
+            Ok(Some(llamacpp_releases_fixture()))
+        }
+    }
+
+    #[test]
+    fn the_e2e_target_hook_makes_the_lookup_decline_without_asking_github() {
+        let error = llamacpp_builds_unless_hooked("7.99.0", Some("b11580"), true, |url| {
+            panic!("the hooked lookup asked GitHub for {url}")
+        })
+        .err()
+        .expect("a hooked lookup must not vouch for anything");
+
+        assert!(
+            format!("{error:#}").contains("e2e test hook"),
+            "the warning alignment prints must name why the lookup was skipped: {error:#}"
+        );
+    }
+
+    #[test]
+    fn without_the_hook_the_lookup_still_reads_the_listing() {
+        let builds = llamacpp_builds_unless_hooked(
+            "7.99.0",
+            Some("b11580"),
+            false,
+            github_with_no_build_for_the_target,
+        )
+        .expect("an unhooked lookup reads the listing");
+
+        assert!(builds.newest_with_asset.is_err(), "no build ships 7.99.0");
+        assert_eq!(builds.pinned_build_ships_asset, Some(false));
+    }
+
+    #[test]
+    fn a_version_no_build_ships_fails_and_is_recorded_only_when_the_lookup_is_hooked() {
+        // runtime-33 names ROCm 7.99.0 and needs the alignment to fail so the next
+        // install has a failure to remember. Once the lookup could tell that no
+        // build ships a version (issue 1158), the unhooked path skips the alignment
+        // without an attempt, a revert or a record, and the scenario's first install
+        // no longer printed "could not align". The hook has to keep that lookup
+        // from vouching.
+        for (hooked, attempts, installs, recorded) in
+            [(false, 0, vec![false], false), (true, 1, vec![true], true)]
+        {
+            let dir = scratch_dir("align-hooked-target");
+            let path = dir.join("backend_versions.json");
+            write_backend_versions_fixture(&path, "10.1.0", "b11580");
+            let mut manifest = test_manifest(dir.to_path_buf());
+            let mut attempted = 0;
+            let mut fallback_installs = Vec::new();
+
+            let result = align_llamacpp_backend_to_version(
+                &mut manifest,
+                &path,
+                "7.99.0",
+                "10.1.0",
+                false,
+                |_manifest, _target, _force_reinstall, _label| {
+                    attempted += 1;
+                    false
+                },
+                |_manifest, force_reinstall| {
+                    fallback_installs.push(force_reinstall);
+                    Ok(())
+                },
+                |target, pinned| {
+                    llamacpp_builds_unless_hooked(
+                        target,
+                        pinned,
+                        hooked,
+                        github_with_no_build_for_the_target,
+                    )
+                },
+                || SystemTime::UNIX_EPOCH,
+                &mut |_| {},
+            );
+
+            assert_eq!(result.unwrap(), None, "hooked: {hooked}");
+            assert_eq!(attempted, attempts, "alignment attempts, hooked: {hooked}");
+            assert_eq!(fallback_installs, installs, "installs, hooked: {hooked}");
+            assert_eq!(
+                crate::alignment_record::alignment_failure_path(&dir).is_file(),
+                recorded,
+                "the failure record, hooked: {hooked}"
+            );
             fs::remove_dir_all(&dir).ok();
         }
     }

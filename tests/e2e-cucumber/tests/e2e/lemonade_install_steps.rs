@@ -14,12 +14,22 @@
 //! Also the steps of `runtime_setup.feature`'s runtime-33: a Lemonade backend
 //! that could not be aligned to the active ROCm version is not tried again by
 //! the next install. That one is not planted: it runs real installs on a GPU
-//! lane, and only the ROCm version the alignment targets comes from an
-//! `e2e-test-hooks` override.
+//! lane, and only the ROCm version the alignment targets, and the engine's
+//! release lookup that would otherwise skip it, come from an `e2e-test-hooks`
+//! override.
+//!
+//! And the steps of lemonade-installs-14 to -20, what `rocm serve` shows and does
+//! while Lemonade's backend installs, and the key its request carries (ROCMAI-788).
+//! A stand-in `lemond` (`e2e_cucumber::fake_lemond_install`) plays a scripted event
+//! stream, and the same build's hooks send the install to it, shorten the notice
+//! period and the wait for a silent server, and end the process just after the
+//! install finishes.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use cucumber::{given, then, when};
+use e2e_cucumber::fake_lemond_install::{FakeLemond, Step, complete, failure, progress};
 
 use crate::E2eWorld;
 
@@ -866,7 +876,7 @@ async fn assert_lemonade_record_cleared(world: &mut E2eWorld) {
     );
     // The CLI's own view agrees: the remaining copy is no longer called unused
     // (that needs a record pointing elsewhere), and the deleted one is not listed.
-    let report = crate::run_rocm_ok(world, &["storage", "report"]);
+    let report = crate::run_storage_report(world);
     let data_row = lemonade_row(&report, &data_folder_tree(world));
     assert!(
         data_row
@@ -884,7 +894,11 @@ async fn assert_lemonade_record_cleared(world: &mut E2eWorld) {
 /// tier fails the same way on every lane. It reaches the engine through the
 /// `rocm/e2e-test-hooks` override of the version the alignment targets, rather
 /// than a planted runtime record, because the runtime tree this scenario installs
-/// into is shared with every other scenario on the runner.
+/// into is shared with every other scenario on the runner. The same override
+/// stops the engine's release lookup (`llamacpp_builds_unless_hooked` in
+/// `backend_alignment.rs`) from reporting that no build ships the version: with
+/// that answer the alignment is skipped before any tier runs, and the Given's
+/// reinstall has no failure to leave behind.
 const UNPUBLISHED_ROCM_VERSION: &str = "7.99.0";
 
 /// The override applies to one command only (`run_rocm_with_scenario_env`
@@ -1078,4 +1092,427 @@ async fn assert_alignment_retry_advice(world: &mut E2eWorld) {
             "expected `{expected}` in the install output:\n{output}"
         );
     }
+}
+
+// ── Backend install progress (ROCMAI-788) ──────────────────────────
+
+/// The label every progress line of the scripted backend install starts with.
+const BACKEND_INSTALL_LABEL: &str = "Installing Lemonade llamacpp:rocm backend";
+/// What the scripted install prints once it has finished. The hook then waits two
+/// notice periods and ends serving, rather than fetching an engine onto the test
+/// host; the wait is what lets a notice that came too late be seen.
+const SCRIPTED_INSTALL_FINISHED: &str = "scripted Lemonade backend install finished";
+/// The silence the user is allowed, shortened for the harness (the real limit is
+/// held by a unit test in `rocm-core`).
+const HEARTBEAT_PERIOD_MS: &str = "1000";
+/// How long a silent Lemonade is waited on, shortened for the harness.
+const STALL_LIMIT_MS: &str = "2000";
+const MIB: u64 = 1024 * 1024;
+
+/// Point the backend install at a stand-in Lemonade that plays `attempts`, one
+/// per install request.
+///
+/// The two variables the install takes its key from are removed, so what the
+/// runner's own environment holds neither decides which key the request carries
+/// nor refuses it; a scenario that wants a key sets it after this (removals are
+/// applied before `command_env`).
+fn script_backend_install(world: &mut E2eWorld, attempts: Vec<Vec<Step>>) {
+    world
+        .command_env_remove
+        .extend(["ROCM_SERVE_API_KEY_FILE", "LEMONADE_API_KEY"]);
+    let fake = FakeLemond::start(attempts);
+    world.command_env.push((
+        "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
+        fake.base_url().into(),
+    ));
+    world.command_env.push((
+        "ROCM_E2E_LEMONADE_PROGRESS_PERIOD_MS",
+        HEARTBEAT_PERIOD_MS.into(),
+    ));
+    world.fake_lemond = Some(fake);
+}
+
+fn serve_stderr(world: &E2eWorld) -> &str {
+    world.cli_stderr.as_deref().unwrap_or("")
+}
+
+/// The progress lines of the backend install, in the order they were printed: the
+/// label and a colon, which neither the "still running" heartbeat nor the line that
+/// announces the install carries.
+fn install_progress_lines(world: &E2eWorld) -> Vec<&str> {
+    let prefix = format!("{BACKEND_INSTALL_LABEL}:");
+    serve_stderr(world)
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect()
+}
+
+/// The seconds in a trailing `(<n>s elapsed)` or `, <n>s elapsed`.
+fn elapsed_seconds(line: &str) -> Option<u64> {
+    let before = line
+        .strip_suffix(" elapsed)")
+        .or_else(|| line.strip_suffix(" elapsed"))?;
+    let digits = before
+        .rsplit(|c: char| !c.is_ascii_digit() && c != 's')
+        .next()?;
+    digits.strip_suffix('s')?.parse().ok()
+}
+
+#[given("Lemonade's backend install downloads two files and does not know the size of the second")]
+async fn lemonade_backend_downloads_two_files(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![
+            progress("llama.zip", 1, 2, MIB, 4 * MIB),
+            Step::Wait(Duration::from_millis(700)),
+            progress("llama.zip", 1, 2, 4 * MIB, 4 * MIB),
+            progress("rocm.zip", 2, 2, 2 * MIB, 0),
+            Step::Wait(Duration::from_millis(100)),
+            complete(),
+        ]],
+    );
+}
+
+#[then(
+    "the user sees the first file, which of the two it is, and how much of it has arrived with its percentage"
+)]
+async fn assert_first_file_progress(world: &mut E2eWorld) {
+    let lines = install_progress_lines(world);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("[1/2] llama.zip 1.0 MiB / 4.0 MiB (25%)")),
+        "expected the first file's progress with its percentage:\n{}",
+        serve_stderr(world)
+    );
+}
+
+#[then("the user sees the second file and how much of it has arrived, with no percentage")]
+async fn assert_second_file_progress_has_no_percentage(world: &mut E2eWorld) {
+    let lines = install_progress_lines(world);
+    let second = lines
+        .iter()
+        .find(|line| line.contains("[2/2] rocm.zip 2.0 MiB"))
+        .unwrap_or_else(|| {
+            panic!(
+                "expected the second file's progress:\n{}",
+                serve_stderr(world)
+            )
+        });
+    assert!(
+        !second.contains('%'),
+        "a file whose size is not known must not show a percentage: {second}"
+    );
+}
+
+#[given("Lemonade's backend install goes quiet for several seconds after its first progress")]
+async fn lemonade_backend_goes_quiet(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![
+            progress("llama.zip", 1, 2, MIB, 0),
+            Step::Wait(Duration::from_millis(4500)),
+            complete(),
+        ]],
+    );
+}
+
+#[then(
+    "the user is told again and again that the backend install is still running, and for how long"
+)]
+async fn assert_quiet_install_keeps_talking(world: &mut E2eWorld) {
+    let notices: Vec<&str> = serve_stderr(world)
+        .lines()
+        .filter(|line| line.starts_with(&format!("{BACKEND_INSTALL_LABEL} still running")))
+        .collect();
+    assert!(
+        notices.len() >= 2,
+        "an install quiet for several periods must be reported more than once:\n{}",
+        serve_stderr(world)
+    );
+    assert!(
+        notices.len() <= 6,
+        "notices must follow the quiet period, not run away:\n{}",
+        serve_stderr(world)
+    );
+    let elapsed: Vec<u64> = notices
+        .iter()
+        .map(|line| {
+            assert!(
+                line.contains("still running, 1.0 MiB so far ("),
+                "a notice names how much had arrived: {line}"
+            );
+            elapsed_seconds(line).unwrap_or_else(|| panic!("a notice says how long: {line}"))
+        })
+        .collect();
+    assert!(
+        elapsed.windows(2).all(|pair| pair[0] < pair[1]),
+        "each notice reports a longer time than the one before: {elapsed:?}"
+    );
+}
+
+/// Serving a model on Lemonade against the scripted install. Waited for off the
+/// executor the suite is polled on, because the install takes seconds by design.
+#[when("the user serves a model and Lemonade installs its backend")]
+async fn user_serves_while_lemonade_installs_its_backend(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &[
+            "serve",
+            "Qwen3-0.6B-GGUF",
+            "--engine",
+            "lemonade",
+            "--managed",
+        ],
+    )
+    .await;
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the backend install completes")]
+async fn assert_backend_install_completed(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    assert!(
+        stderr.contains(SCRIPTED_INSTALL_FINISHED),
+        "the scripted install never finished:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("failed again"),
+        "the install ended in its recovery advice instead of finishing:\n{stderr}"
+    );
+}
+
+#[then("no such notice comes after the install has finished")]
+async fn assert_no_notice_after_install_finished(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let finished = lines
+        .iter()
+        .position(|line| line.contains(SCRIPTED_INSTALL_FINISHED))
+        .unwrap_or_else(|| panic!("the scripted install never finished:\n{stderr}"));
+    assert!(
+        lines[finished..]
+            .iter()
+            .all(|line| !line.contains("still running")),
+        "a notice came after the install finished:\n{stderr}"
+    );
+}
+
+#[given("Lemonade's backend install fails once with a reason and then succeeds")]
+async fn lemonade_backend_fails_once(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![
+            vec![
+                progress("llama.zip", 1, 2, 100, 0),
+                Step::Wait(Duration::from_millis(1500)),
+                failure("disk full"),
+            ],
+            vec![progress("llama.zip", 1, 2, 100, 0), complete()],
+        ],
+    );
+}
+
+#[then("the user is told the reason Lemonade gave for the failure")]
+async fn assert_failure_reason_shown(world: &mut E2eWorld) {
+    assert!(
+        serve_stderr(world)
+            .lines()
+            .any(|line| line.contains("retrying once") && line.contains("disk full")),
+        "the retry announcement must carry Lemonade's reason:\n{}",
+        serve_stderr(world)
+    );
+}
+
+const fn stand_in_lemonade(world: &E2eWorld) -> &FakeLemond {
+    world
+        .fake_lemond
+        .as_ref()
+        .expect("the stand-in Lemonade was started")
+}
+
+#[then("Lemonade was asked to install the backend twice")]
+async fn assert_two_install_requests(world: &mut E2eWorld) {
+    let requests = stand_in_lemonade(world).requests();
+    assert_eq!(requests.len(), 2, "install requests: {requests:?}");
+    assert!(
+        requests.iter().all(|request| request["backend"] == "rocm"),
+        "install requests: {requests:?}"
+    );
+}
+
+#[then("the second attempt's progress starts from its own beginning")]
+async fn assert_retry_progress_starts_over(world: &mut E2eWorld) {
+    let firsts: Vec<&str> = install_progress_lines(world)
+        .into_iter()
+        .filter(|line| line.contains("[1/2] llama.zip 100 B"))
+        .collect();
+    assert_eq!(
+        firsts.len(),
+        2,
+        "each attempt reports its first file once:\n{}",
+        serve_stderr(world)
+    );
+    assert_eq!(
+        elapsed_seconds(firsts[1]),
+        Some(0),
+        "the second attempt must count its time from its own start: {}",
+        firsts[1]
+    );
+}
+
+#[given("Lemonade's backend install stops sending anything after it starts")]
+async fn lemonade_backend_stops_sending(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![progress("llama.zip", 1, 2, 100, 0), Step::Hold]],
+    );
+    world
+        .command_env
+        .push(("ROCM_E2E_LEMONADE_INSTALL_STALL_MS", STALL_LIMIT_MS.into()));
+}
+
+/// The text `NOT_RETRIED_STREAM_LOST` in `engines/lemonade/src/backend_install.rs`
+/// ends an install whose stream failed before it finished with; a test there ties it
+/// to this file.
+const NOT_RETRIED_STREAM_LOST_TEXT: &str = "Lemonade's install request failed before it finished, and a second request could overlap an install Lemonade is still running, so the request was not repeated";
+/// The text `NOT_RETRIED_AFTER_COMPLETE` in the same file ends an install that failed
+/// after Lemonade said it was complete with, tied to this file the same way.
+const NOT_RETRIED_AFTER_COMPLETE_TEXT: &str =
+    "the install failed after Lemonade said it was complete, so the request was not repeated";
+
+/// A stalled stream may leave Lemonade still running the install, so a second
+/// request, which could run beside it, is not sent: one request, and serving ends
+/// with what Lemonade did not send.
+#[then(
+    "serving stops with an error saying Lemonade sent nothing and does not ask it to install again"
+)]
+async fn assert_stalled_install_is_given_up_on(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    assert_ne!(world.cli_rc, Some(0), "serving must not succeed:\n{stderr}");
+    assert!(
+        stderr.contains("Lemonade sent nothing for 2s while installing")
+            && stderr.contains(NOT_RETRIED_STREAM_LOST_TEXT),
+        "expected the stalled install to be named, with the note that it was not repeated:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("retrying once"),
+        "a stalled install must not be retried:\n{stderr}"
+    );
+    let requests = stand_in_lemonade(world).requests();
+    assert_eq!(requests.len(), 1, "install requests: {requests:?}");
+}
+
+#[given("Lemonade's backend install says it completed and then reports a failure")]
+async fn lemonade_backend_fails_after_complete(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![
+            progress("llama.zip", 1, 2, 100, 0),
+            complete(),
+            failure("disk full"),
+        ]],
+    );
+}
+
+/// What the failure after `complete` ends serving with: Lemonade's reason and no
+/// second request, which would find the runtime in place and answer `complete`
+/// (`NotRetried` in `engines/lemonade/src/backend_install.rs`).
+#[then("serving stops with the reason Lemonade gave and does not ask it to install again")]
+async fn assert_failure_after_complete_is_final(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    assert!(
+        stderr.contains(NOT_RETRIED_AFTER_COMPLETE_TEXT) && stderr.contains("disk full"),
+        "expected Lemonade's reason with the note that the request was not repeated:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("retrying once"),
+        "a failure after `complete` must not be retried:\n{stderr}"
+    );
+    let requests = stand_in_lemonade(world).requests();
+    assert_eq!(requests.len(), 1, "install requests: {requests:?}");
+}
+
+#[then("the backend install does not complete")]
+async fn assert_backend_install_did_not_complete(world: &mut E2eWorld) {
+    // The scripted hook ends serving with an error whether or not the install
+    // worked (`install_response` in `engines/lemonade/src/lib.rs` ends with a `bail!`
+    // after it prints the marker), so the exit code says nothing; the marker, which
+    // it prints only after a successful install, does.
+    assert!(
+        !serve_stderr(world).contains(SCRIPTED_INSTALL_FINISHED),
+        "the install was reported finished although Lemonade failed it:\n{}",
+        serve_stderr(world)
+    );
+}
+
+#[given("Lemonade's backend install succeeds")]
+async fn lemonade_backend_install_succeeds(world: &mut E2eWorld) {
+    script_backend_install(
+        world,
+        vec![vec![progress("llama.zip", 1, 2, 100, 0), complete()]],
+    );
+}
+
+const ENVIRONMENT_API_KEY: &str = "key-from-the-environment";
+
+#[given("the user's environment holds a Lemonade API key")]
+async fn environment_holds_lemonade_api_key(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("LEMONADE_API_KEY", ENVIRONMENT_API_KEY.into()));
+}
+
+/// The stand-in enforces no key, so this is what shows the install client
+/// presents the variable its `lemond` would have required.
+#[then("Lemonade was asked to install the backend with that key")]
+async fn assert_install_presented_environment_key(world: &mut E2eWorld) {
+    let authorizations = stand_in_lemonade(world).authorizations();
+    assert_eq!(
+        authorizations,
+        vec![Some(format!("Bearer {ENVIRONMENT_API_KEY}"))],
+        "the install request must carry the key from the environment:\n{}",
+        serve_stderr(world)
+    );
+}
+
+/// A key with a character the HTTP client refuses to send, and that a user could
+/// have typed.
+const UNSENDABLE_API_KEY: &str = "pässword";
+
+#[given(
+    "the user's environment holds a Lemonade API key with a character an HTTP header cannot carry"
+)]
+async fn environment_holds_unsendable_lemonade_api_key(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("LEMONADE_API_KEY", UNSENDABLE_API_KEY.into()));
+}
+
+/// Refused once and without the key in what is printed: the retry would only
+/// repeat it, and the client's own error for it carries the header line.
+#[then("serving stops saying the Lemonade API key cannot be sent")]
+async fn assert_unsendable_key_is_refused(world: &mut E2eWorld) {
+    let stderr = serve_stderr(world);
+    assert!(
+        stderr.contains("LEMONADE_API_KEY holds a character that cannot be sent in an HTTP header")
+            && stderr.contains("use a key made only of visible ASCII characters"),
+        "expected the refusal to name the variable and what to do:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("retrying once"),
+        "a key that cannot be sent must not be retried:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(UNSENDABLE_API_KEY),
+        "the key must not be printed:\n{stderr}"
+    );
+}
+
+#[then("Lemonade was not asked to install the backend")]
+async fn assert_lemonade_was_not_asked_to_install(world: &mut E2eWorld) {
+    let requests = stand_in_lemonade(world).requests();
+    assert!(requests.is_empty(), "install requests: {requests:?}");
 }
