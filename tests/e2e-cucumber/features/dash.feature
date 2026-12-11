@@ -884,8 +884,8 @@ Feature: Interactive dashboard
   # regression was only ever visible as a picture. The recording reports 2%
   # overall and 1% per core, the idle host the demo generator never produces:
   # that generator oscillates around 28%, far above the rounding that caused
-  # the bug. Sixty entries two seconds apart outlast the scenario, the
-  # recording technique dash-39 introduced.
+  # the bug. Entries two seconds apart, enough to outlast the scenario's waits,
+  # make up the recording, a technique dash-39 introduced.
   #
   # Observe gives its CPU slot about four rows, too few for the separate
   # per-core box, so the dashboard keeps the box carrying history and folds the

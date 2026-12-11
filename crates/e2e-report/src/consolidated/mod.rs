@@ -2164,6 +2164,33 @@ mod tests {
     // helper, both local to this module.
 
     #[test]
+    fn command_coverage_counts_the_storage_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("report.json");
+        std::fs::write(&report, feature_json(&[(&[], &["passed"])])).expect("write report");
+        std::fs::write(
+            dir.path().join("commands.jsonl"),
+            concat!(
+                r#"{"scenario":"s0","subcommand":"rocm storage report","model":null,"engine":null,"rc":0}"#,
+                "\n",
+                r#"{"scenario":"s0","subcommand":"rocm storage remove-downloads","model":null,"engine":null,"rc":1}"#,
+                "\n",
+            ),
+        )
+        .expect("write commands");
+
+        let reports = vec![PlatformReport::load("e2e-gpu-report".to_string(), &report)];
+        let (covered, _, uncovered) = command_coverage_summary(&reports);
+        assert_eq!(covered, 2, "storage report + remove-downloads covered");
+        assert!(!uncovered.contains(&"rocm storage report"));
+        assert!(!uncovered.contains(&"rocm storage remove-downloads"));
+        assert!(
+            uncovered.contains(&"rocm storage remove-old-installs"),
+            "the third storage command ran nowhere, so it stays uncovered"
+        );
+    }
+
+    #[test]
     fn command_coverage_counts_against_known_surface() {
         // A report whose commands.jsonl exercised examine + serve (+ a serve
         // variant) → those count once against the known surface; total is the
