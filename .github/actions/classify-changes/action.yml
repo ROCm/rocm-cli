@@ -139,11 +139,13 @@ runs:
             # (`repo_root().join("...")`, `include_str!`) is missing from this
             # category, so it covers every entry such a read reaches. It does
             # not see a path held in a const or built at run time, nor a file
-            # only a command reads: not `.github/scripts/gpu-preflight.sh`,
-            # which a test reads through the `SHARED_PREFLIGHT` const, nor
+            # only a command reads: for example `.github/scripts/gpu-preflight.sh`,
+            # which a test reads through the `SHARED_PREFLIGHT` const,
             # `lychee.toml`, which the `cargo xtask lychee` command reads
-            # through `LYCHEE_CONFIG` rather than a test. For those two files
-            # `every_path_category_glob_is_pinned_by_a_sample` is what fails
+            # through `LYCHEE_CONFIG` rather than a test, and
+            # `duplicate-helpers.toml`, which `cargo xtask check-duplicate-helpers`
+            # and a test read through `BASELINE_FILE`. For a file read like
+            # that `every_path_category_glob_is_pinned_by_a_sample` is what fails
             # when the glob goes (the `.github/scripts/**` glob is also held by
             # the literal reads of `settle-e2e-lanes.sh`), and it checks that
             # the glob is here, not that anything reads the file.
