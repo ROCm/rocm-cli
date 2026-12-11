@@ -395,6 +395,30 @@ mod tests {
             0,
             "{own_hip:?}"
         );
+
+        // The same holds for the `python` on PATH: a PyTorch wheel there that
+        // carries its own `torch\lib` HIP needs no system SDK, and the same
+        // build loading the SDK's own library is still scored.
+        let path_own_hip = Examination {
+            framework_hip_library: "C:\\Python312\\Lib\\site-packages\\torch\\lib\\amdhip64_7.dll"
+                .to_owned(),
+            ..windows("path")
+        };
+        assert_eq!(
+            check_13_hip_sdk_missing(&path_own_hip, "").score,
+            0,
+            "{path_own_hip:?}"
+        );
+        let path_system_hip = Examination {
+            framework_hip_library: "C:\\Program Files\\AMD\\ROCm\\6.4\\bin\\amdhip64_6.dll"
+                .to_owned(),
+            ..windows("path")
+        };
+        assert_eq!(
+            check_13_hip_sdk_missing(&path_system_hip, "").score,
+            60,
+            "{path_system_hip:?}"
+        );
     }
 
     #[test]

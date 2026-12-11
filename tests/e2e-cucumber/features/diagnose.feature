@@ -1720,6 +1720,12 @@ Feature: Diagnosing failures and listing fixes
   # environment, such as a CPU-only torch beside the AMD GPU. A note names the
   # `--python` command that does. The environment's folder has a space in its
   # path, so the command must be quoted to paste.
+  # The forms for Windows (cmd.exe, PowerShell, and the variable-name fallback
+  # for a path holding `$`, a backtick, `%` or `"`) have unit tests on the
+  # quoting function but no scenario of their own: the stand-in interpreter is
+  # a shell script and `Scripts\python.exe` cannot be one, so a Windows lane has
+  # no environment to activate without a real Python, which these lanes do not
+  # carry.
   @id:diagnose-virtual-env-is-named-not-read @requires-os:linux
   Scenario: diagnose-112 - Diagnosing from an activated Python environment names the command that checks it
     Given a machine with an AMD GPU planted in its kernel topology
@@ -1810,3 +1816,36 @@ Feature: Diagnosing failures and listing fixes
     Given a user who has chosen a known fix
     When the user previews that fix without applying it
     Then the printed notes say to run its pip lines as the diagnosed environment's interpreter
+
+  # An environment the CLI itself manages is activated by `rocm engines shell`
+  # and by a ComfyUI launch, and is the managed runtime's business, so the
+  # note about `--python` is left out. Two places hold one: the CLI's data
+  # folder, and the engine environments' root, which the
+  # ROCM_CLI_ENGINE_ENVS_ROOT variable moves elsewhere. diagnose-112 is the
+  # control: the same environment, kept anywhere else, is named.
+  @id:diagnose-virtual-env-in-the-data-folder-gets-no-hint @requires-os:linux
+  Scenario: diagnose-122 - Diagnosing from an activated environment in the CLI's own data folder does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept in the CLI's own data folder
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  @id:diagnose-virtual-env-under-the-engine-environments-root-gets-no-hint @requires-os:linux
+  Scenario: diagnose-123 - Diagnosing from an activated environment under the engine environments' root does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept under the engine environments' root
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  # A CUDA torch beside an AMD GPU is the wheel mismatch of diagnose-119, unless
+  # an NVIDIA GPU is in the machine too: the torch may be meant for that card,
+  # so the cause is not raised. The machine of diagnose-119 with an NVIDIA GPU
+  # on its PCI bus added is the control.
+  @id:diagnose-python-flag-leaves-a-cuda-torch-beside-an-nvidia-gpu-alone @requires-os:linux
+  Scenario: diagnose-124 - A project environment's CUDA torch is not reported as a wheel mismatch on a machine that also has an NVIDIA GPU
+    Given a machine with an AMD GPU planted in its kernel topology and an NVIDIA GPU on its PCI bus
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported

@@ -7863,6 +7863,17 @@ fn project_python_env(world: &E2eWorld) -> std::path::PathBuf {
 
 #[given("a machine with an AMD GPU planted in its kernel topology")]
 async fn machine_with_a_planted_amd_gpu(world: &mut E2eWorld) {
+    plant_amd_gpu_in_kernel_topology(world, false);
+}
+
+#[given(
+    "a machine with an AMD GPU planted in its kernel topology and an NVIDIA GPU on its PCI bus"
+)]
+async fn machine_with_a_planted_amd_gpu_and_an_nvidia_card(world: &mut E2eWorld) {
+    plant_amd_gpu_in_kernel_topology(world, true);
+}
+
+fn plant_amd_gpu_in_kernel_topology(world: &mut E2eWorld, nvidia: bool) {
     let root = world
         .isolated_root
         .as_ref()
@@ -7882,12 +7893,21 @@ async fn machine_with_a_planted_amd_gpu(world: &mut E2eWorld) {
     world
         .command_env
         .push(("ROCM_CLI_TEST_HOST_ROOT", root.join("host-root").into()));
-    // An empty PCI bus ahead of any real one, so the runner's own cards stay
-    // out of the examination.
+    // A PCI bus ahead of any real one, so the runner's own cards stay out of the
+    // examination: empty, or with one NVIDIA card (the AMD one is read from the
+    // kernel topology above).
     let bin = root.join("project-env-gpu-bin");
     std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
-    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), "#!/bin/sh\nexit 0\n")
-        .expect("failed to write the fake lspci");
+    let nvidia_card = if nvidia {
+        "echo '0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)'\n"
+    } else {
+        "exit 0\n"
+    };
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("lspci"),
+        format!("#!/bin/sh\n{nvidia_card}"),
+    )
+    .expect("failed to write the fake lspci");
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
@@ -7902,6 +7922,34 @@ async fn project_env_with_a_cpu_only_torch(world: &mut E2eWorld) {
         world,
         r#"{"ok":true,"version":"2.9.0+cpu","hip":null,"cuda":null,"is_available":false,"device_count":0,"arch_list":[],"directml":false,"hip_library":null}"#,
     );
+}
+
+#[given(
+    "a project Python environment whose torch is a CPU-only build, kept in the CLI's own data folder"
+)]
+async fn project_env_in_the_data_folder(world: &mut E2eWorld) {
+    // Where the CLI keeps its own managed environments.
+    world.project_python_env = Some(world.app_paths().data_dir.join("venv"));
+    project_env_with_a_cpu_only_torch(world).await;
+}
+
+#[given(
+    "a project Python environment whose torch is a CPU-only build, kept under the engine environments' root"
+)]
+async fn project_env_under_the_engine_environments_root(world: &mut E2eWorld) {
+    // A root outside the data folder, so only the variable that names it makes
+    // the environment the CLI's.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("engine-envs");
+    world.project_python_env = Some(root.join("vllm").join("venv"));
+    world
+        .command_env
+        .push((rocm_core::ENGINE_ENVS_ROOT_ENV, root.into_os_string()));
+    project_env_with_a_cpu_only_torch(world).await;
 }
 
 #[given("a project Python environment whose torch is a CUDA build")]
@@ -8200,6 +8248,18 @@ async fn assert_wheel_cause_names_the_directml_torch(world: &mut E2eWorld) {
     assert_wheel_cause_names(
         world,
         "torch 2.4.1 is a CPU-only build with torch-directml beside it: it runs on DirectML, not ROCm",
+    );
+}
+
+#[then("the wheel mismatch cause is not reported")]
+async fn assert_no_wheel_cause(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "{output}\n{:?}", world.cli_stderr);
+    // The probe was read: the report opens with the environment's torch.
+    assert!(output.starts_with("Python environment:"), "{output}");
+    assert!(
+        cause_block(output, "fix-8-wheel-rocm").is_empty(),
+        "a CUDA torch beside an NVIDIA GPU was reported as a wheel mismatch:\n{output}"
     );
 }
 

@@ -897,7 +897,9 @@ closing line names the first cause listed.
   release than the system's, as it does for the `python` on `PATH` (not one
   that loads its own HIP from its Python packages), and also a CPU-only,
   DirectML or CUDA torch beside an AMD GPU whose detected target ROCm builds
-  for, when no NVIDIA GPU is present. That second case needs the GPU to be
+  for, when no NVIDIA GPU is present (and, with a device-visibility variable
+  set on a host with more than one AMD GPU target, when every one of them has a
+  build, since which GPU torch uses cannot be read). That second case needs the GPU to be
   detected, which a diagnosis run inside WSL2 does not do. Its notes say to run the
   reinstall with that environment's interpreter. Nothing in the environment is
   changed. It cannot be combined with `--distro`, which examines another

@@ -827,9 +827,22 @@ pub(super) fn check_8_wheel_rocm_mismatch(e: &Examination, symptom: &str) -> Dia
     // install. And with no NVIDIA GPU that a CUDA or CPU torch may be meant for.
     let project_env = InterpreterOrigin::from_framework_source(&e.framework_source)
         .is_some_and(InterpreterOrigin::is_project_environment);
-    let rocm_target_detected = amd_gfx_targets(e)
-        .iter()
-        .any(|gfx| normalize_therock_family(gfx).is_some());
+    //
+    // A device mask picks the GPU torch runs on, which cannot be read here (as
+    // for `Remedy1::MissingBehindMask`): behind one, with more than one target,
+    // every target must have a build, so the check holds whichever GPU the mask
+    // leaves visible; a mask set to nothing hides every GPU.
+    let mut targets = amd_gfx_targets(e);
+    targets.sort();
+    targets.dedup();
+    let has_rocm_build = |gfx: &String| normalize_therock_family(gfx).is_some();
+    let rocm_target_detected = if empty_device_mask(e).is_some() {
+        false
+    } else if device_mask_is_set(e) && targets.len() > 1 {
+        targets.iter().all(has_rocm_build)
+    } else {
+        targets.iter().any(has_rocm_build)
+    };
     let no_rocm_build = e.framework == "pytorch"
         && !fw_rocm.starts_with("hip=")
         && project_env
@@ -2397,6 +2410,50 @@ mod tests {
             check_8_wheel_rocm_mismatch(&project_env_host("hip=7.14.60850"), "").score,
             0
         );
+    }
+
+    /// A device mask picks the GPU torch runs on, and which one cannot be read
+    /// here: the CPU-only-torch cause is not raised when the mask may leave a GPU
+    /// that has no ROCm build, nor when it hides every GPU (the same care the
+    /// arch fix takes before it keys an install on a target).
+    #[test]
+    fn a_cpu_only_torch_behind_a_device_mask_needs_a_rocm_build_for_every_gpu() {
+        let amd = |gfx: &str| Gpu {
+            gfx_target: gfx.to_owned(),
+            is_amd: true,
+            ..Gpu::default()
+        };
+        let masked = |gpus: Vec<Gpu>, mask: &str| {
+            let mut host = Examination {
+                gpus,
+                ..project_env_host("")
+            };
+            host.env
+                .insert("HIP_VISIBLE_DEVICES".to_owned(), mask.to_owned());
+            host
+        };
+        let score = |host: &Examination| check_8_wheel_rocm_mismatch(host, "").score;
+        // The mask may leave the gfx90c, which has no ROCm torch to install.
+        assert_eq!(
+            score(&masked(vec![amd("gfx1100"), amd("gfx90c")], "1")),
+            0,
+            "one of two GPUs has no build"
+        );
+        // Whichever GPU is left, a ROCm build exists for it.
+        assert!(
+            score(&masked(vec![amd("gfx1100"), amd("gfx1201")], "1")) >= MIN_SCORE_FOR_MATCH,
+            "both GPUs have a build"
+        );
+        // A mask on one GPU names no other, and the same two GPUs unmasked still
+        // have the one with a build to move to.
+        assert!(score(&masked(vec![amd("gfx1100")], "0")) >= MIN_SCORE_FOR_MATCH);
+        let unmasked = Examination {
+            gpus: vec![amd("gfx1100"), amd("gfx90c")],
+            ..project_env_host("")
+        };
+        assert!(score(&unmasked) >= MIN_SCORE_FOR_MATCH);
+        // A mask set to nothing hides every GPU: none is left to use.
+        assert_eq!(score(&masked(vec![amd("gfx1100")], "")), 0);
     }
 
     /// A project environment's torch built against a system ROCm 6.4 install
