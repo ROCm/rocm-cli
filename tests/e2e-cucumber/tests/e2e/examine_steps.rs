@@ -4003,21 +4003,22 @@ async fn assert_wsl_refusal_advice(world: &mut E2eWorld) {
     "inspecting that machine reports the driver status as missing, which is what the refusal sends the user to check"
 )]
 async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
-    // The refusal says to run `rocm examine` and compare `driver_status` with the
-    // ready value. Run it on the same planted machine: it must exist, accept
-    // those arguments, and show the condition the refusal is about.
+    // The refusal says to run `rocm examine --verbose` and compare `driver_status`
+    // with the ready value. Run exactly that on the same planted machine: the
+    // command must exist, accept those arguments, and show the condition the
+    // refusal is about.
     push_planted_wsl_machine_env(world, "");
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
-    assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
-    let json = parsed_json(world);
+    assert_eq!(world.cli_rc, Some(0), "`rocm examine --verbose` failed");
+    let text = world.cli_output.as_deref().unwrap_or_default();
     assert_eq!(
-        inspection_str(&json, "/summary/driver/status"),
-        "wsl_rocdxg_missing",
-        "{json:#}"
+        field_value(text, "driver_status"),
+        Some("wsl_rocdxg_missing"),
+        "{text}"
     );
 }
 
@@ -5121,18 +5122,30 @@ async fn assert_full_report_extends_the_short_one(world: &mut E2eWorld) {
     }
 }
 
-/// The command the short report names for the full one, taken from the report
-/// rather than written here, so a rewording that breaks it fails this check.
-fn full_report_command(report: &str) -> Vec<String> {
+/// The command the short report's footer names after `label` (`Full report:`
+/// or `machine-readable:`), taken from the report rather than written here, so
+/// a rewording that breaks it fails this check.
+fn footer_command(report: &str, label: &str) -> Vec<String> {
     let line = report
         .lines()
         .find(|line| line.starts_with("Full report:"))
         .unwrap_or_else(|| panic!("the report says nowhere how to get the full one:\n{report}"));
-    let command = line
-        .split('`')
-        .nth(1)
-        .unwrap_or_else(|| panic!("the full report's command is not set off in backticks: {line}"));
+    let after = line
+        .split_once(label)
+        .unwrap_or_else(|| panic!("the report's footer does not say `{label}`: {line}"))
+        .1;
+    let command = after.split('`').nth(1).unwrap_or_else(|| {
+        panic!("the command after `{label}` is not set off in backticks: {line}")
+    });
     command.split_whitespace().map(str::to_owned).collect()
+}
+
+fn full_report_command(report: &str) -> Vec<String> {
+    footer_command(report, "Full report:")
+}
+
+fn machine_readable_command(report: &str) -> Vec<String> {
+    footer_command(report, "machine-readable:")
 }
 
 #[then("the report names how to get the full report and the machine-readable one")]
@@ -5165,6 +5178,28 @@ async fn assert_following_the_pointer_gives_the_full_report(world: &mut E2eWorld
         "`{}` did not print the full report:\n{stdout}",
         command.join(" ")
     );
+}
+
+#[then(
+    "asking for the machine-readable report the way the report says gives the machine-readable report"
+)]
+async fn assert_following_the_json_pointer_gives_json(world: &mut E2eWorld) {
+    let command = machine_readable_command(short_report(world));
+    assert_eq!(
+        command.first().map(String::as_str),
+        Some("rocm"),
+        "{command:?}"
+    );
+    let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert_eq!(rc, 0, "`{}` failed:\n{stdout}\n{stderr}", command.join(" "));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!(
+            "`{}` did not print JSON ({error}):\n{stdout}",
+            command.join(" ")
+        )
+    });
+    assert!(json.is_object(), "`{}` printed {json}", command.join(" "));
 }
 
 #[then("the command is refused and the refusal names both options")]

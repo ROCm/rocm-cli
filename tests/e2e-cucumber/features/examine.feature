@@ -1193,6 +1193,7 @@ Feature: GPU detection and system inspection
     When the user checks the machine
     Then the report names how to get the full report and the machine-readable one
     And asking for the full report the way the report says gives the full report
+    And asking for the machine-readable report the way the report says gives the machine-readable report
 
   @id:examine-refuses-the-full-and-machine-readable-reports-together
   Scenario: examine-79 - Asking for the full report and the machine-readable report together is refused
