@@ -519,7 +519,7 @@ exist in a shipped build.
 Some reads stay on the real machine even in a hook build:
 
 - ROCm install discovery itself. Which installs exist, and the paths and
-  versions `rocm examine` reports for them, always come from the real host: the
+  versions `rocm examine --verbose` reports for them, always come from the real host: the
   CLI prints those paths and can write them into a shell rc file. The one
   re-rooted read under them is the ROCDXG file check above, which looks for its
   two files under each discovered install's path inside the simulated root.

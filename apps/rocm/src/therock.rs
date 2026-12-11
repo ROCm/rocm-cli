@@ -356,7 +356,7 @@ fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String 
     format!(
         "cannot compose a canonical TheRock {} runtime: {reason}.\n\
          The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
-         A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine` shows what this host reports.",
+         A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine --verbose` shows what this host reports.",
         channel.as_str()
     )
 }
@@ -1294,7 +1294,7 @@ mod tests {
         );
         assert!(text.contains("no AMD GPU target was detected on this host"));
         assert!(!text.contains("--dry-run"), "{text}");
-        assert!(text.contains("`rocm examine`"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
         assert!(
             crate::cli::Cli::command()
                 .find_subcommand("examine")

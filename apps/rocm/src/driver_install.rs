@@ -272,7 +272,7 @@ fn render_driver_reconciliation(paths: &AppPaths, state: &DriverInstallState) ->
         {
             let _ = writeln!(
                 output,
-                "  action: reconciliation recorded missing passive checks; run `rocm examine` and inspect driver logs"
+                "  action: reconciliation recorded missing passive checks; run `rocm examine --verbose` and inspect driver logs"
             );
         } else {
             let _ = writeln!(
@@ -740,6 +740,57 @@ mod tests {
         assert_eq!(reconciliation.check_summary.total, 2);
         assert_eq!(reconciliation.check_summary.present, 1);
         assert_eq!(reconciliation.check_summary.missing, 1);
+        let _ = fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn driver_reconciliation_action_points_at_the_full_examine_report() -> Result<()> {
+        let (root, paths) = test_paths("driver-reconcile-action");
+        let driver = rocm_core::DriverSummary {
+            policy: "linux_official_amd_dkms_wrapper".to_owned(),
+            status: "amdgpu_available".to_owned(),
+            detail: None,
+            windows: None,
+        };
+        let check = |status: &str| DriverPassiveCheck {
+            name: "/dev/kfd".to_owned(),
+            status: status.to_owned(),
+            detail: "KFD device node".to_owned(),
+        };
+        for (status, expected) in [
+            ("missing", "reconciliation recorded missing passive checks"),
+            ("present", "reconciliation complete"),
+        ] {
+            let checks = vec![check(status)];
+            let state = DriverInstallState {
+                approved_at_unix_ms: 1,
+                executed_at_unix_ms: Some(2),
+                pre_driver: driver.clone(),
+                post_driver: None,
+                boot_id_at_execution: None,
+                reboot_required: false,
+                reboot_observed: true,
+                commands: Vec::new(),
+                reconciled_at_unix_ms: Some(3),
+                reconciliation: Some(DriverReconciliationState {
+                    at_unix_ms: 3,
+                    driver: driver.clone(),
+                    reboot_observed: true,
+                    check_summary: summarize_driver_passive_checks(&checks),
+                    checks,
+                }),
+            };
+
+            let rendered = render_driver_reconciliation(&paths, &state);
+
+            let action = rendered
+                .lines()
+                .find(|line| line.trim_start().starts_with("action:"))
+                .unwrap_or_else(|| panic!("no action line in {rendered}"));
+            assert!(action.contains(expected), "{action}");
+            assert!(action.contains("`rocm examine --verbose`"), "{action}");
+        }
         let _ = fs::remove_dir_all(root);
         Ok(())
     }

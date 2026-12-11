@@ -103,7 +103,12 @@ impl ExamineSummary {
         }
     }
 
-    /// The `rocm_support` line of the examine text.
+    /// The `rocm_support` line of the full examine text: the sentence with its key and newline.
+    fn rocm_support_line(&self) -> String {
+        format!("  rocm_support: {}\n", self.rocm_support_sentence())
+    }
+
+    /// The sentence behind the `rocm_support` line, without its key or newline.
     ///
     /// ROCMAI-550 asks `rocm examine` to "report the support level with one
     /// line of what the user can do", so every level gets a line — including
@@ -126,11 +131,6 @@ impl ExamineSummary {
     /// that support claims come from a single place. Every variant is spelled
     /// out so that adding one is a compile error here rather than a silently
     /// blank line.
-    fn rocm_support_line(&self) -> String {
-        format!("  rocm_support: {}\n", self.rocm_support_sentence())
-    }
-
-    /// The sentence behind the `rocm_support` line, without its key or newline.
     ///
     /// Public so the concise `rocm examine` report prints the same claim as the
     /// full one rather than a second wording of it: both are renderings of one
@@ -839,6 +839,10 @@ mod tests {
             "and it is owed the reason that advice does not apply: {support}"
         );
         assert!(
+            support.contains("see the Driver line above"),
+            "and told where the driver it already has is reported: {support}"
+        );
+        assert!(
             support.contains("run `vulkaninfo`"),
             "the one step that can still settle it must stay: {support}"
         );
@@ -931,6 +935,10 @@ mod tests {
         assert!(
             support.contains("repairing or updating it"),
             "and it is owed the step that can actually open a GPU path: {support}"
+        );
+        assert!(
+            support.contains("see the Driver line above"),
+            "and told where the driver it already has is reported: {support}"
         );
         assert!(
             support.contains("no Vulkan GPU driver was found"),

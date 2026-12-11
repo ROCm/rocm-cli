@@ -425,7 +425,7 @@ checks, which cannot be made anywhere else:
   command is a regression.
 
 On Windows, a hybrid laptop with both the Vega iGPU and a discrete card must
-still report the discrete card from `rocm examine`; the iGPU is listed first by
+still report the discrete card from `rocm examine --verbose`; the iGPU is listed first by
 WMI and must not hide it. With a HIP SDK installed, check the per-GPU targets
 rather than only the list: each card must carry its own `gfx_target`, and a
 discrete card reported as `gfx1035` with `is_apu: true` means the `hipInfo`

@@ -429,7 +429,7 @@ impl WslSummary {
     }
 }
 
-/// The `driver_status` `rocm examine` reports when the WSL GPU path is usable.
+/// The `driver_status` `rocm examine --verbose` reports when the WSL GPU path is usable.
 ///
 /// One constant for the producer ([`wsl_driver_summary`]) and for the advice that
 /// tells a refused `rocm serve` user which status to look for, so the two cannot
