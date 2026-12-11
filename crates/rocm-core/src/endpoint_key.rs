@@ -149,6 +149,62 @@ fn serve_command(host: &str, port: u16, requires_api_key: bool) -> String {
     command
 }
 
+/// The parenthetical that follows a relaunch command: supplying a key is
+/// optional, and the environment variable keeps it out of shell history.
+pub const RELAUNCH_KEY_CHOICE: &str = "(add `--api-key <key>`, or set ROCM_SERVE_API_KEY, to choose the key instead of generating one)";
+
+/// [`serve_command`] filled in for one concrete service (model and engine).
+///
+/// The template stays the single source of the flag set; this substitutes the
+/// model placeholder and appends `--engine`, so the advice runs as printed.
+#[must_use]
+pub fn relaunch_command_for(
+    model: &str,
+    engine: &str,
+    host: &str,
+    port: u16,
+    require_api_key: bool,
+) -> String {
+    relaunch_command_for_platform(model, engine, host, port, require_api_key, cfg!(windows))
+}
+
+fn relaunch_command_for_platform(
+    model: &str,
+    engine: &str,
+    host: &str,
+    port: u16,
+    require_api_key: bool,
+    windows: bool,
+) -> String {
+    let mut command = serve_command(host, port, require_api_key).replacen(
+        "<model>",
+        &shell_word_for(model, windows),
+        1,
+    );
+    if !engine.is_empty() {
+        command.push_str(" --engine ");
+        command.push_str(&shell_word_for(engine, windows));
+    }
+    command
+}
+
+fn shell_word_for(value: &str, windows: bool) -> String {
+    // Match `crate::quoting::posix_shell_quote`'s inert character set so
+    // PowerShell metacharacters such as `@` (splatting) or `,` are never left
+    // unquoted on either platform.
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '='));
+    if plain {
+        value.to_owned()
+    } else if windows {
+        crate::quoting::powershell_quote(value)
+    } else {
+        crate::posix_shell_quote(value)
+    }
+}
+
 /// Refuse to bring a managed service up when it needs an endpoint API key and
 /// has none, so a respawn cannot reopen a protected endpoint anonymously.
 ///
@@ -220,8 +276,7 @@ pub fn ensure_public_service_has_endpoint_key(
     };
     let would_open = start.would_open();
     let command = serve_command(host, port, requires_api_key);
-    let choose_key = "(add `--api-key <key>`, or set ROCM_SERVE_API_KEY, to choose the key \
-                      instead of generating one)";
+    let choose_key = RELAUNCH_KEY_CHOICE;
     if start.brings_back_a_service() {
         // Something outside this process may republish the port of a service that
         // asked for a key; that is a reason to refuse that only exists once the
@@ -810,6 +865,36 @@ mod tests {
             assert!(
                 !endpoint_api_key_has_forbidden_chars(good),
                 "should accept {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relaunch_command_quotes_hostile_model_values_for_posix_and_powershell() {
+        let hostile = "C:\\o'neil\\m; rm -rf /";
+        let posix = relaunch_command_for_platform(hostile, "vllm", "0.0.0.0", 8123, true, false);
+        assert_eq!(
+            posix,
+            "rocm serve 'C:\\o'\\''neil\\m; rm -rf /' --host 0.0.0.0 --port 8123 --allow-public-bind --require-api-key --engine vllm"
+        );
+        let ps = relaunch_command_for_platform(hostile, "vllm", "0.0.0.0", 8123, true, true);
+        assert_eq!(
+            ps,
+            "rocm serve 'C:\\o''neil\\m; rm -rf /' --host 0.0.0.0 --port 8123 --allow-public-bind --require-api-key --engine vllm"
+        );
+        // `@` (PowerShell splatting) and `,` must be quoted on both platforms.
+        for special in ["@splat", "a,b", "a+b"] {
+            let ps_special =
+                relaunch_command_for_platform(special, "vllm", "127.0.0.1", 8000, false, true);
+            assert!(
+                ps_special.contains(&format!("'{special}'")),
+                "expected {special:?} to be quoted on PowerShell: {ps_special}"
+            );
+            let posix_special =
+                relaunch_command_for_platform(special, "vllm", "127.0.0.1", 8000, false, false);
+            assert!(
+                posix_special.contains(&format!("'{special}'")),
+                "expected {special:?} to be quoted on POSIX: {posix_special}"
             );
         }
     }

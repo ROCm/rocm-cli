@@ -793,3 +793,117 @@ Feature: Release install lifecycle
     And the signed bundle is installed with a zero-padded COLUMNS and no way to measure
     Then every download progress frame stays within the terminal
     And the installed rocm binary is present
+
+  @id:lifecycle-linux-uninstall-stops-managed-server @lifecycle @requires-os:linux
+  Scenario: lifecycle-64 - Linux - uninstall stops the local server it manages
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And a local server this machine manages is running
+    When the user uninstalls from the installed binary
+    Then the removal is reported as complete
+    And the uninstall plan says the managed servers will be stopped before removal
+    And the uninstall result says one managed service was stopped
+    And the local server this machine manages is no longer running
+    And the installed rocm and rocmd binaries are gone
+    And the isolated config, data, and cache folders are gone
+
+  @id:lifecycle-windows-uninstall-stops-managed-server @lifecycle @requires-os:windows
+  Scenario: lifecycle-65 - Windows - uninstall stops the local server it manages
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated directories with state
+    And a local server this machine manages is running
+    When the user uninstalls from the installed binary
+    Then the removal is reported as complete
+    And the uninstall plan says the managed servers will be stopped before removal
+    And the uninstall result says one managed service was stopped
+    And the local server this machine manages is no longer running
+    And the non-running installed rocmd binary is gone
+    And the isolated config, data, and cache folders are gone
+
+  # EAI-8014: when a managed service record cannot be read, uninstall cannot tell
+  # whether a server is still running, so it must refuse rather than delete the
+  # tooling that would be needed to stop it.
+
+  @id:lifecycle-linux-uninstall-refuses-unreadable-record @lifecycle @requires-os:linux
+  Scenario: lifecycle-66 - Linux - uninstall refuses and keeps everything when a service record cannot be read
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And a managed service record that cannot be parsed
+    When the user uninstalls from the installed binary
+    Then the removal is refused with advice to repair or delete that record
+    And the installed rocm binary and manifest are still present
+    And the isolated XDG state is still present
+
+  # EAI-8014: the background helper restarts managed services on its own, so
+  # uninstall stops it first. Pinned alone, with no service record, so it is the
+  # helper stop being proven and not the service stop.
+
+  @id:lifecycle-linux-uninstall-stops-background-helper @lifecycle @requires-os:linux
+  Scenario: lifecycle-67 - Linux - uninstall stops the background helper
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And the background helper is running
+    When the user uninstalls from the installed binary
+    Then the removal is reported as complete
+    And the uninstall plan says the background helper will be stopped
+    And the uninstall result says the background helper was stopped
+    And the background helper is no longer running
+    And the isolated config, data, and cache folders are gone
+
+  # EAI-8014: a run that keeps the binaries and data (and so removes only
+  # config and cache) keeps `rocm services stop` and the service records, so it
+  # must not force-stop a server it leaves stoppable.
+
+  @id:lifecycle-linux-uninstall-keep-binaries-data-leaves-server @lifecycle @requires-os:linux
+  Scenario: lifecycle-68 - Linux - uninstall keeping binaries and data leaves the managed server running and stoppable
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And a local server this machine manages is running
+    When the user uninstalls keeping binaries and data
+    Then the removal is reported as complete
+    And the keep-binaries-and-data run says the server is left running
+    And the local server this machine manages is still running
+    And the managed service record is still present
+    And only the isolated config and cache folders are gone
+    And the installed rocm and rocmd binaries are still present
+
+  # EAI-8014: a live server whose record has no start time cannot be proven ours,
+  # so uninstall refuses and kills nothing instead of signalling an unverified pid.
+
+  @id:lifecycle-linux-uninstall-refuses-tickless-server @lifecycle @requires-os:linux
+  Scenario: lifecycle-69 - Linux - uninstall refuses a live server it cannot prove is ours
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And a local server this machine manages is running with no recorded start time
+    When the user uninstalls from the installed binary
+    Then the removal is refused because the server cannot be proven ours
+    And the installed rocm binary and manifest are still present
+    And the managed service record is still present
+    And the local server this machine manages is still running
+
+  # EAI-8014: an unreadable helper runtime state means the helper cannot be
+  # confirmed stopped, so uninstall refuses and keeps everything.
+
+  @id:lifecycle-linux-uninstall-refuses-unreadable-helper-state @lifecycle @requires-os:linux
+  Scenario: lifecycle-70 - Linux - uninstall refuses when the helper runtime state cannot be read
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the public key file
+    And the installed binary has isolated XDG directories with state
+    And the background helper runtime state cannot be parsed
+    When the user uninstalls from the installed binary
+    Then the removal is refused because the helper state cannot be read
+    And the installed rocm binary and manifest are still present
+    And the isolated XDG state is still present

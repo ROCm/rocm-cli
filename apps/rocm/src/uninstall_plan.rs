@@ -35,7 +35,8 @@
 //! and the entry-resolution helpers behind it). `uninstall.rs` calls into it
 //! for `PlanAudience`/`UninstallOptions`/`UninstallPlan`/`UninstallPlanEntry`/
 //! `PlannedAs`/`build_uninstall_plan`/`confirm_uninstall`/`entry_path`/
-//! `is_rocm_install_entry_name`/`remove_path`/`render_uninstall_plan`; `storage.rs` calls into it for
+//! `is_rocm_install_entry_name`/`plan_removes_recovery_tooling`/`remove_path`/
+//! `render_uninstall_plan`; `storage.rs` calls into it for
 //! `UninstallPlan`/`UninstallPlanEntry`/`confirm_uninstall`; `runtimes_cmd.rs`
 //! calls into it for `confirm_uninstall` (the same `[y/N]` prompt, reused for
 //! `rocm runtimes uninstall`); `chat/mcp_bridge.rs` calls into it for
@@ -62,7 +63,7 @@ use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, daemon_binary_path};
 
 use crate::managed_service_status::load_managed_services;
-use crate::{python_install, remote, uninstall};
+use crate::{python_install, remote, uninstall, uninstall_gate};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UninstallOptions {
@@ -559,27 +560,14 @@ pub(crate) fn build_uninstall_plan_with(
 
     plan.warnings.extend(shared_cache_notes(&plan.actions));
 
-    let managed_services = load_managed_services(paths).unwrap_or_default();
-    if !managed_services.is_empty() {
-        plan.warnings.push(format!(
-            "{} managed service record(s) exist under {}; background processes are not stopped automatically in this pass",
-            managed_services.len(),
-            paths.services_dir().display()
-        ));
-    }
-
-    // Only a helper that is running can be left behind. "Uninstall does not stop
-    // it" is said only where that is the whole story: with a watcher enabled the
-    // helper stays up; an idle one is already on its way out.
-    if let Some(note) = crate::background_helper::background_helper_note(paths)
-        && note.running
-    {
-        plan.warnings.push(if note.outlives {
-            format!("{}; uninstall does not stop it", note.text)
-        } else {
-            note.text
-        });
-    }
+    // The gate propagates this error while the plan does not, so a plan that
+    // silently read zero records would tell the operator "no managed services"
+    // about a run that is going to abort on exactly that failure. Keep the plan
+    // non-fatal (it is also the read-only dry-run path) but say what happened.
+    let (managed_services, services_read_error) = match load_managed_services(paths) {
+        Ok(records) => (records, None),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
 
     // Remote sessions are worse than local ones to drop silently. The model runs
     // on someone else's machine and its endpoint is published there, so removing
@@ -647,7 +635,122 @@ pub(crate) fn build_uninstall_plan_with(
     plan.actions
         .sort_by(|left, right| left.path.cmp(&right.path));
     plan.actions.dedup_by(|left, right| left.path == right.path);
+
+    if let Some(error) = &services_read_error {
+        // The refusal is real only where the stop pass runs, and that pass is
+        // skipped when the tooling is kept; promising it there would be wrong.
+        let consequence = if plan_removes_recovery_tooling(&plan, paths) {
+            "Uninstall will refuse to remove anything until they can be read"
+        } else {
+            "This run keeps the tooling, so it does not check them"
+        };
+        plan.warnings.push(format!(
+            "could not read the managed service records under {}: {error}. {consequence}",
+            paths.services_dir().display()
+        ));
+    }
+
+    // What the stop pass would refuse, decided by the very function it runs first
+    // (`uninstall_preflight`), so the lines below describe the run that will
+    // happen instead of a promise the gate then breaks. Only meaningful where the
+    // stop pass runs at all: a run that keeps the tooling does not check.
+    let removes_recovery_tooling = plan_removes_recovery_tooling(&plan, paths);
+    let mut preflight_refusal: Option<String> = None;
+    let mut preflight_warnings: Vec<String> = Vec::new();
+    if removes_recovery_tooling && services_read_error.is_none() {
+        match uninstall_gate::uninstall_preflight(paths) {
+            Ok(report) => {
+                preflight_refusal = uninstall_gate::preflight_refusal_line(&report);
+                preflight_warnings = report.warnings;
+            }
+            Err(error) => {
+                preflight_refusal = Some(format!(
+                    "uninstall will refuse to remove anything, and will stop nothing, until the \
+                     managed service records under {} can be checked: {error:#}",
+                    paths.services_dir().display()
+                ));
+            }
+        }
+    }
+    let refusal_line_present = preflight_refusal.is_some();
+    let run_refuses = refusal_line_present || services_read_error.is_some();
+    if let Some(line) = preflight_refusal {
+        plan.warnings.push(line);
+    }
+    // The fail-open disclosures the stop pass would make, shown while the
+    // operator can still decline rather than only after they have confirmed.
+    plan.warnings.append(&mut preflight_warnings);
+
+    if !managed_services.is_empty() {
+        // Two independent conditions decide whether a server actually gets
+        // stopped, and the warning must reflect BOTH or it describes work
+        // uninstall never does: the record has to need stopping, and the plan has
+        // to be removing the tooling that stops it (`uninstall()` skips the whole
+        // stop pass otherwise). A run that will refuse stops nothing at all.
+        let in_use = managed_services
+            .iter()
+            .filter(|record| uninstall_gate::record_needs_stopping(record))
+            .count();
+        let services_dir = paths.services_dir().display().to_string();
+        let total = managed_services.len();
+        plan.warnings.push(if in_use == 0 {
+            // "none is recorded as running", not "none has a running server":
+            // this counts statuses and recorded pids, and a record reads
+            // "stopped" the moment its supervisor is killed even if an engine
+            // grandchild kept the port. The stop pass probes for exactly that,
+            // so the plan must not promise it away — this line is the last
+            // thing read before confirming.
+            format!("{total} managed service record(s) exist under {services_dir}; none is recorded as running")
+        } else if !removes_recovery_tooling {
+            // Cache-only and other tooling-preserving runs: say what is true —
+            // the servers keep running, and they remain stoppable afterwards.
+            format!(
+                "{in_use} of {total} managed service record(s) under {services_dir} are in use (recorded as running, or with a recorded process still alive); this removal keeps `rocm services stop` and the service records, so those servers are left running"
+            )
+        } else if run_refuses {
+            format!(
+                "{in_use} of {total} managed service record(s) under {services_dir} are in use (recorded as running, or with a recorded process still alive); none of them will be stopped, because uninstall will refuse (see above)"
+            )
+        } else {
+            format!(
+                "{in_use} of {total} managed service record(s) under {services_dir} are in use (recorded as running, or with a recorded process still alive); those servers will be stopped before removal"
+            )
+        });
+    }
+
+    // The helper is reported whether or not any service record exists: a live
+    // `rocmd` with an empty services directory still gets force-stopped.
+    if let Some(note) = uninstall_gate::background_helper_plan_note(
+        paths,
+        removes_recovery_tooling,
+        run_refuses,
+        refusal_line_present,
+    ) {
+        plan.warnings.push(note);
+    }
+
     Ok(plan)
+}
+
+/// Whether this plan removes what an operator would need to stop a managed
+/// server afterwards — the `rocm`/`rocmd` binaries, or the service records under
+/// the data directory.
+///
+/// The stop-before-remove gate exists only for that case. A `--keep-binaries
+/// --keep-data` run removes only config and cache: the binaries and every
+/// service record survive, so `rocm services stop` still works and
+/// force-stopping live GPU servers (or hard-aborting a config/cache cleanup
+/// because one will not stop) would be pure collateral damage.
+pub(crate) fn plan_removes_recovery_tooling(plan: &UninstallPlan, paths: &AppPaths) -> bool {
+    let services_dir = paths.services_dir();
+    // The running executable is not an action on Windows (it is deleted as the
+    // command exits), but it is still the `rocm` that stops servers.
+    plan.self_delete.is_some()
+        || plan.actions.iter().any(|entry| {
+            entry.kind == "binary"
+                || entry.path.starts_with(&services_dir)
+                || services_dir.starts_with(&entry.path)
+        })
 }
 
 /// Plan removing the installed binaries beside the running one, which
@@ -3113,14 +3216,16 @@ mod tests {
         Ok(())
     }
 
-    fn set_helper_facts(paths: &AppPaths, watcher_enabled: bool, helper_running: bool) {
+    #[cfg(unix)]
+    fn set_helper_facts(paths: &AppPaths, watcher_enabled: bool, helper_running: bool, pid: u32) {
         let mut config = rocm_core::RocmCliConfig::default();
         config.watcher_config_mut("server-recover").enabled = watcher_enabled;
         config.save(paths).expect("save config");
         rocm_core::AutomationRuntimeState {
             running: helper_running,
             automations_enabled: true,
-            daemon_pid: std::process::id(),
+            daemon_pid: pid,
+            daemon_start_ticks: rocm_core::process_start_ticks(pid),
             started_at_unix_ms: 1,
             last_tick_unix_ms: 1,
             local_webhook_endpoint: None,
@@ -3130,66 +3235,74 @@ mod tests {
         .expect("write runtime state");
     }
 
-    /// ROCMAI-827: uninstall does not stop the automation helper, and the plan
-    /// says so only where it is true. The exact warning for each state: a helper
-    /// that stays up (a watcher is enabled) is named with the command that ends it
-    /// and "uninstall does not stop it"; one that is idle and about to exit says
-    /// only that, since uninstall leaving it is not the whole story; none running
-    /// is not mentioned.
+    /// Uninstall stops a live background helper when removing recovery tooling,
+    /// leaves it running when keeping binaries and data, and says nothing when
+    /// no helper is running.
+    #[cfg(unix)]
     #[test]
     fn plan_warns_about_a_helper_uninstall_leaves_running_only_when_there_is_one() {
         let (root, paths) = test_paths("uninstall-helper-warning");
         paths.ensure().expect("create app dirs");
-        let options = UninstallOptions {
+        let mut helper = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn stand-in helper");
+        let pid = helper.id();
+        let removes_data = UninstallOptions {
             keep_binaries: true,
+            ..UninstallOptions::default()
+        };
+        let keeps_tooling = UninstallOptions {
+            keep_binaries: true,
+            keep_data: true,
             ..UninstallOptions::default()
         };
         let helper_warnings = |plan: &UninstallPlan| -> Vec<String> {
             plan.warnings
                 .iter()
-                .filter(|w| w.contains("background automation helper"))
+                .filter(|w| w.contains("background helper"))
                 .cloned()
                 .collect()
         };
 
-        set_helper_facts(&paths, false, false);
+        set_helper_facts(&paths, false, false, pid);
         let none = helper_warnings(
-            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &options)
+            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &removes_data)
                 .expect("plan"),
         );
-        set_helper_facts(&paths, true, false);
+        set_helper_facts(&paths, true, false, pid);
         let enabled_dead = helper_warnings(
-            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &options)
+            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &removes_data)
                 .expect("plan"),
         );
-        set_helper_facts(&paths, false, true);
-        let idle = helper_warnings(
-            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &options)
+        set_helper_facts(&paths, true, true, pid);
+        let will_stop = helper_warnings(
+            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &removes_data)
                 .expect("plan"),
         );
-        set_helper_facts(&paths, true, true);
-        let outlives = helper_warnings(
-            &build_uninstall_plan(&paths, &rocm_core::AppPathSources::default(), &options)
-                .expect("plan"),
+        let left_running = helper_warnings(
+            &build_uninstall_plan(
+                &paths,
+                &rocm_core::AppPathSources::default(),
+                &keeps_tooling,
+            )
+            .expect("plan"),
         );
+        let _ = helper.kill();
+        let _ = helper.wait();
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(none.is_empty(), "{none:?}");
         assert!(
             enabled_dead.is_empty(),
-            "nothing is running to leave: {enabled_dead:?}"
+            "nothing is running: {enabled_dead:?}"
         );
-        assert_eq!(
-            idle,
-            [
-                "the background automation helper (`rocm daemon`) is still running; no automation is enabled, so it exits on its own within a few seconds"
-            ]
+        assert_eq!(will_stop.len(), 1, "{will_stop:?}");
+        assert!(
+            will_stop[0].contains("will be stopped before removal"),
+            "{will_stop:?}"
         );
-        assert_eq!(
-            outlives,
-            [
-                "the background automation helper (`rocm daemon`) keeps running while an automation is enabled (server-recover); to stop it, run `rocm automations disable server-recover`, after which it exits on its own within a few seconds; uninstall does not stop it"
-            ]
-        );
+        assert_eq!(left_running.len(), 1, "{left_running:?}");
+        assert!(left_running[0].contains("left running"), "{left_running:?}");
     }
 }

@@ -377,6 +377,7 @@ pub(crate) fn runtime_state(running: bool, daemon_pid: u32) -> AutomationRuntime
         running,
         automations_enabled: true,
         daemon_pid,
+        daemon_start_ticks: None,
         started_at_unix_ms: 1,
         last_tick_unix_ms: 1,
         local_webhook_endpoint: None,
@@ -497,4 +498,74 @@ pub(crate) fn record_lemonade_install(paths: &AppPaths, tree_root: &std::path::P
         }))?,
     )?;
     Ok(())
+}
+
+/// A [`std::process::Command`] for a coreutils binary, by absolute path.
+///
+/// Some tests narrow `PATH` for the whole process while they run, and a test that
+/// spawns a bare name such as `sleep` at that moment fails with `ENOENT`. The
+/// stand-in processes the uninstall tests spawn have no reason to depend on
+/// `PATH`, so they take the standard location instead of racing it.
+#[cfg(unix)]
+pub(crate) fn bare_command(name: &str) -> std::process::Command {
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = std::path::Path::new(dir).join(name);
+        if candidate.is_file() {
+            return std::process::Command::new(candidate);
+        }
+    }
+    std::process::Command::new(name)
+}
+
+#[cfg(unix)]
+pub(crate) fn assert_stopped_within_grace(child: &mut std::process::Child, message: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let exited = loop {
+        match child.try_wait().expect("poll the stand-in") {
+            Some(_) => break true,
+            None if std::time::Instant::now() >= deadline => break false,
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "{message}");
+}
+
+#[cfg(unix)]
+pub(crate) fn managed_record_for_pid(
+    paths: &AppPaths,
+    pid: u32,
+    start_ticks: Option<u64>,
+) -> rocm_core::ManagedServiceRecord {
+    managed_record_named(paths, "svc-managed-stop", pid, start_ticks)
+}
+
+#[cfg(unix)]
+pub(crate) fn managed_record_named(
+    paths: &AppPaths,
+    service_id: &str,
+    pid: u32,
+    start_ticks: Option<u64>,
+) -> rocm_core::ManagedServiceRecord {
+    let mut record = rocm_core::ManagedServiceRecord::new(
+        paths,
+        service_id,
+        "vllm",
+        "m",
+        "m",
+        "127.0.0.1",
+        0,
+        "managed",
+        pid,
+        None,
+        None,
+        None,
+    );
+    record.engine_pid = Some(pid);
+    record.supervisor_pid = pid;
+    record.supervisor_start_ticks = start_ticks;
+    record
 }

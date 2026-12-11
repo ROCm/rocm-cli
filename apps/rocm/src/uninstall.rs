@@ -11,7 +11,10 @@
 //! - undoing the PATH change the installer recorded making;
 //! - removing the fish completion script the Linux installer recorded writing,
 //!   when it is still the installer's own file;
-//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself.
+//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself;
+//! - stopping the servers this machine manages before any of that, and
+//!   refusing to remove anything when a stop cannot be confirmed (EAI-8014),
+//!   plus the report for a removal that stops partway.
 //!
 //! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
 //! and it refuses a plan with a protected root on its own.
@@ -27,10 +30,14 @@ use rocm_core::confirm::require_yes_or_interactive_with;
 use rocm_core::recovery_hint::{advise, with_try};
 use rocm_core::{AppPaths, interactive_terminal};
 
+use crate::uninstall_gate::{
+    ManagedServiceStopReport, stop_managed_services_before_uninstall, stopped_during_run_note,
+    uninstall_removal_gate,
+};
 use crate::uninstall_plan::{
     PlanAudience, PlannedAs, UninstallOptions, UninstallPlan, UninstallPlanEntry,
-    build_uninstall_plan, confirm_uninstall, entry_path, is_rocm_install_entry_name, remove_path,
-    render_uninstall_plan,
+    build_uninstall_plan, confirm_uninstall, entry_path, is_rocm_install_entry_name,
+    plan_removes_recovery_tooling, remove_path, render_uninstall_plan,
 };
 
 /// The file, next to the installed binaries, in which `install.sh` and
@@ -161,16 +168,40 @@ pub(crate) fn approval(
 
 pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
     let (paths, sources) = AppPaths::discover_with_sources()?;
-    let plan = build_uninstall_plan(&paths, &sources, &options)?;
+    uninstall_with_paths_and_sources(&paths, &sources, &options)
+}
+
+/// The whole `uninstall` command against a given [`AppPaths`].
+///
+/// Split from [`uninstall`] so a test can drive the real command — plan,
+/// confirm gate, stop pass, removal — against an isolated root, instead of
+/// exercising the pieces separately and taking the wiring between them on faith.
+#[cfg(all(test, unix))]
+pub(crate) fn uninstall_with_paths(paths: &AppPaths, options: &UninstallOptions) -> Result<()> {
+    uninstall_with_paths_and_sources(paths, &rocm_core::AppPathSources::default(), options)
+}
+
+fn uninstall_with_paths_and_sources(
+    paths: &AppPaths,
+    sources: &rocm_core::AppPathSources,
+    options: &UninstallOptions,
+) -> Result<()> {
+    let plan = build_uninstall_plan(paths, sources, options)?;
     print!(
         "{}",
         render_uninstall_plan(
             &plan,
-            &options,
+            options,
             PlanAudience::for_command(interactive_terminal())
         )
     );
-    run_uninstall_plan(&plan, &options, interactive_terminal, confirm_uninstall)
+    run_uninstall_plan_with_stop(
+        Some(paths),
+        &plan,
+        options,
+        interactive_terminal,
+        confirm_uninstall,
+    )
 }
 
 /// Everything after the review is printed: refuse, preview, confirm, remove.
@@ -178,7 +209,18 @@ pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
 /// How to tell whether the terminal is interactive and how to ask are passed
 /// in, so tests can prove the refusal comes before the prompt rather than only
 /// before the first removal.
+#[cfg(test)]
 pub(crate) fn run_uninstall_plan(
+    plan: &UninstallPlan,
+    options: &UninstallOptions,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    run_uninstall_plan_with_stop(None, plan, options, interactive, confirm)
+}
+
+fn run_uninstall_plan_with_stop(
+    paths: Option<&AppPaths>,
     plan: &UninstallPlan,
     options: &UninstallOptions,
     interactive: impl FnOnce() -> bool,
@@ -206,8 +248,226 @@ pub(crate) fn run_uninstall_plan(
         return Ok(());
     }
 
-    apply_uninstall_plan(plan)?;
+    if let Some(paths) = paths {
+        // Only an uninstall that takes away the means of stopping a server has to
+        // stop it first; a cache-only run leaves `rocm services stop` and every
+        // service record in place.
+        let removes_recovery_tooling = plan_removes_recovery_tooling(plan, paths);
+        // Serialize against an in-flight `rocm serve --managed` launch (even a
+        // first-ever launch on a host where `services_dir` does not exist yet):
+        // holding the managed-launch lock ensures any in-flight launch finishes
+        // publishing its manifest before our scan reads `services_dir`, and
+        // blocks new launches while we stop and remove. `ManagedLaunchLockGuard`
+        // cleans up `launch.lock` and any newly created empty directories on
+        // drop so a `--keep-data` or refused run leaves no stray files behind.
+        // On Windows, the guard's OS handle is released right before
+        // `execute_plan_with` removes `data_dir`/`services_dir` so open-handle
+        // sharing rules do not block directory removal.
+        let launch_lock = if removes_recovery_tooling {
+            Some(ManagedLaunchLockGuard::acquire(paths)?)
+        } else {
+            None
+        };
+        let services_dir = paths.services_dir();
+        stop_managed_services_then_remove_with_lock(
+            plan,
+            launch_lock,
+            Some(services_dir.as_path()),
+            || {
+                if removes_recovery_tooling {
+                    stop_managed_services_before_uninstall(paths)
+                } else {
+                    Ok(ManagedServiceStopReport::default())
+                }
+            },
+        )?;
+    } else {
+        apply_uninstall_plan(plan)?;
+    }
     println!("uninstall complete");
+    Ok(())
+}
+
+/// Stop the servers this machine manages, then remove the planned paths — in
+/// that order, and only if every stop was confirmed.
+///
+/// Uninstall used to report success while a publicly-bound, GPU-holding endpoint
+/// kept serving, then delete the tooling needed to stop it (EAI-8014). The stop
+/// runs first and the gate aborts on any unconfirmed stop, so the recovery
+/// tooling stays in place.
+///
+/// The stop pass is a parameter, not a direct call, so the ordering guarantee is
+/// testable rather than merely inspectable: a test can hand in a stop that fails
+/// — which no test can reliably provoke from a real process — and assert that
+/// not one planned path was removed. Deleting the stop from this function makes
+/// those tests fail.
+#[cfg(test)]
+fn stop_managed_services_then_remove(
+    plan: &UninstallPlan,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+) -> Result<()> {
+    stop_then_remove_with(plan, stop_managed_services, remove_path)
+}
+
+/// Holds the managed-launch lock across the uninstall scan, stop, and removal
+/// pass. When `uninstall` created `services_dir` (and/or `data_dir`) solely to
+/// acquire the lock on a host with no prior managed services, dropping the
+/// guard removes `launch.lock` and prunes the newly created empty directories
+/// so a `--keep-data` or refused run leaves no stray files behind.
+struct ManagedLaunchLockGuard {
+    lock: Option<rocm_core::FileLock>,
+    lock_path: PathBuf,
+    services_dir: PathBuf,
+    data_dir: PathBuf,
+    created_services_dir: bool,
+    created_data_dir: bool,
+}
+
+impl ManagedLaunchLockGuard {
+    fn acquire(paths: &AppPaths) -> Result<Self> {
+        let data_dir = paths.data_dir.clone();
+        let services_dir = paths.services_dir();
+        let created_data_dir = !data_dir.exists();
+        let created_services_dir = !services_dir.exists();
+        let lock_path = paths.managed_launch_lock_path();
+        let lock = rocm_core::FileLock::acquire(&lock_path)
+            .context("failed to acquire managed-launch lock before uninstall")?;
+        Ok(Self {
+            lock: Some(lock),
+            lock_path,
+            services_dir,
+            data_dir,
+            created_services_dir,
+            created_data_dir,
+        })
+    }
+
+    #[cfg(windows)]
+    fn release_handle(&mut self) {
+        drop(self.lock.take());
+    }
+}
+
+impl Drop for ManagedLaunchLockGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if self.created_services_dir {
+            let has_other_entries = fs::read_dir(&self.services_dir)
+                .ok()
+                .is_some_and(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .any(|entry| entry.path() != self.lock_path)
+                });
+            if !has_other_entries {
+                let _ = fs::remove_file(&self.lock_path);
+                let _ = fs::remove_dir(&self.services_dir);
+            }
+        }
+        if self.created_data_dir {
+            let _ = fs::remove_dir(&self.data_dir);
+        }
+    }
+}
+
+/// Whether removing `entry_path` or its resolved `target` overlaps
+/// `services_dir`, so an open `services/launch.lock` handle must be released
+/// immediately before removal on Windows (to avoid `ERROR_SHARING_VIOLATION`).
+#[cfg(any(windows, test))]
+fn should_release_launch_lock_before_removal(
+    entry_path: &Path,
+    target: &Path,
+    services_dir: &Path,
+) -> bool {
+    entry_path.starts_with(services_dir)
+        || services_dir.starts_with(entry_path)
+        || target.starts_with(services_dir)
+        || services_dir.starts_with(target)
+}
+
+fn stop_managed_services_then_remove_with_lock(
+    plan: &UninstallPlan,
+    launch_lock: Option<ManagedLaunchLockGuard>,
+    services_dir: Option<&Path>,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+) -> Result<()> {
+    stop_then_remove_writing_to_with_lock(
+        plan,
+        launch_lock,
+        services_dir,
+        stop_managed_services,
+        remove_path,
+        delete_running_executable,
+        &mut std::io::stderr(),
+    )
+}
+
+/// [`stop_managed_services_then_remove`] with the removal of one path supplied,
+/// so a test can make it fail partway, which a real filesystem does not do on
+/// demand.
+#[cfg(test)]
+fn stop_then_remove_with(
+    plan: &UninstallPlan,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+    remove: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    stop_then_remove_writing_to(plan, stop_managed_services, remove, &mut std::io::stderr())
+}
+
+/// [`stop_then_remove_with`] with the stream the stop pass's warnings go to, so
+/// a test can read what the operator would see on stderr and in which order
+/// relative to the abort.
+#[cfg(test)]
+fn stop_then_remove_writing_to(
+    plan: &UninstallPlan,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+    remove: impl Fn(&Path) -> Result<()>,
+    warnings_out: &mut impl std::io::Write,
+) -> Result<()> {
+    stop_then_remove_writing_to_with_lock(
+        plan,
+        None,
+        None,
+        stop_managed_services,
+        remove,
+        delete_running_executable,
+        warnings_out,
+    )
+}
+
+fn stop_then_remove_writing_to_with_lock(
+    plan: &UninstallPlan,
+    launch_lock: Option<ManagedLaunchLockGuard>,
+    services_dir: Option<&Path>,
+    stop_managed_services: impl FnOnce() -> Result<ManagedServiceStopReport>,
+    remove: impl Fn(&Path) -> Result<()>,
+    self_delete: impl Fn(&Path) -> Result<String>,
+    warnings_out: &mut impl std::io::Write,
+) -> Result<()> {
+    let stop_report = stop_managed_services()?;
+    // Every fail-open the stop pass took, on stderr rather than stdout: these
+    // are the places uninstall proceeded without proving the port was free, so
+    // they have to survive the operator piping its output somewhere. Printed
+    // before the gate, so they are on screen whether or not it aborts.
+    write_stop_warnings(warnings_out, &stop_report);
+    if let Some(line) = uninstall_removal_gate(&stop_report)? {
+        println!("{line}");
+    }
+
+    // PATH changes, the planned entries and the running executable go through
+    // `execute_plan_with`, which holds `launch_lock` across the removal (on
+    // Windows, dropping it only right before the single entry that removes
+    // `services_dir` so open-handle sharing rules do not block deletion) and
+    // says exactly what is and is not removed when a step fails partway.
+    execute_plan_with(
+        plan,
+        &stopped_during_run_note(&stop_report),
+        launch_lock,
+        services_dir,
+        &mut |line| println!("{line}"),
+        &remove,
+        &self_delete,
+    )?;
     Ok(())
 }
 
@@ -231,6 +491,82 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// A fish completion script that cannot be removed is reported as a warning
 /// and the rest goes on.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
+    execute_plan_with(
+        plan,
+        "",
+        None,
+        None,
+        report,
+        &remove_path,
+        &delete_running_executable,
+    )
+}
+
+/// [`execute_plan`] with the removal of one path and the final self-delete step
+/// supplied, so a test can make either fail partway, which a real filesystem
+/// does not do on demand.
+///
+/// The removal is not transactional: there is no rollback, so a failure partway
+/// can leave the binaries and service records gone while a server the gate judged
+/// stopped is not. The error therefore says what was removed, what failed (and
+/// may be partly removed, since a directory is deleted child by child), and what
+/// was not attempted, instead of a bare "failed to remove".
+enum RemovalStep<'a> {
+    Entry {
+        name: String,
+        entry: &'a UninstallPlanEntry,
+    },
+    PathRecord {
+        name: String,
+        path: &'a Path,
+    },
+}
+
+impl RemovalStep<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Entry { name, .. } | Self::PathRecord { name, .. } => name,
+        }
+    }
+}
+
+fn wrap_removal_failure(
+    error: anyhow::Error,
+    path: &Path,
+    name: &str,
+    removed: &[String],
+    remaining_steps: &[RemovalStep<'_>],
+    self_delete: Option<&PathBuf>,
+    stopped_note: &str,
+) -> anyhow::Error {
+    let untouched: Vec<String> = remaining_steps
+        .iter()
+        .map(|s| s.name().to_owned())
+        .chain(
+            self_delete
+                .iter()
+                .map(|exe| format!("binary {} (the running program)", exe.display())),
+        )
+        .collect();
+    error
+        .context(format!("failed to remove {}", path.display()))
+        .context(partial_removal_note(
+            removed,
+            name,
+            &untouched,
+            stopped_note,
+        ))
+}
+
+fn execute_plan_with(
+    plan: &UninstallPlan,
+    stopped_note: &str,
+    #[cfg_attr(not(windows), allow(unused_mut))] mut launch_lock: Option<ManagedLaunchLockGuard>,
+    #[cfg_attr(not(windows), allow(unused_variables))] services_dir: Option<&Path>,
+    report: &mut dyn FnMut(String),
+    remove: &dyn Fn(&Path) -> Result<()>,
+    self_delete: &dyn Fn(&Path) -> Result<String>,
+) -> Result<()> {
     if let Some(error) = plan.refusal_error() {
         bail!(error);
     }
@@ -238,70 +574,190 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
     // since the review stops the uninstall with the PATH change still in place,
     // and again right before its own removal below.
     for entry in &plan.actions {
-        recheck(entry)?;
+        if entry.kind != SHELL_COMPLETIONS_KIND {
+            recheck(entry)?;
+        }
     }
     for edit in &plan.path_edits {
         match apply_path_edit(edit) {
             Ok(line) => report(line),
-            Err(error) => bail!(
-                "could not undo the installer's PATH change ({}): {error:#}\n\
-                 Nothing else was removed, so you can fix this and run `rocm uninstall` again.",
-                edit.describe()
-            ),
+            Err(error) => {
+                let consequence = if stopped_note.is_empty() {
+                    "Nothing else was removed, so you can fix this and run `rocm uninstall` \
+                     again."
+                        .to_owned()
+                } else {
+                    format!(
+                        "No files were removed, so you can fix this and run `rocm uninstall` \
+                         again, but this run already stopped what it manages:{stopped_note}"
+                    )
+                };
+                bail!(
+                    "could not undo the installer's PATH change ({}): {error:#}\n{consequence}",
+                    edit.describe()
+                )
+            }
         }
     }
 
     let is_binary = |kind: &str| kind == "binary";
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
-    for entry in non_binaries.chain(binaries) {
-        // A fish completion script keeps its own, softer check: the review may
-        // have sat at a prompt, so it is looked at again, only the regular file
-        // that was planned is removed, and a failure is a warning, not a stop.
-        if entry.kind == SHELL_COMPLETIONS_KIND {
-            if is_not_a_regular_file(&entry.path) {
-                report(format!(
-                    "warning: left {} {} in place: it is no longer the regular file that was \
-                     reviewed",
-                    entry.kind,
-                    entry.path.display()
-                ));
-                continue;
-            }
-            match remove_path(&entry.path) {
-                Ok(()) => report(format!("removed {} {}", entry.kind, entry.path.display())),
-                // Completions are best effort when installed, so a script that
-                // cannot be removed does not stop the uninstall either.
-                Err(error) => report(format!(
-                    "warning: could not remove {} {}: {error:#}\n  \
-                     The uninstall went on without it; delete that file yourself so fish \
-                     stops completing rocm.",
-                    entry.kind,
-                    entry.path.display()
-                )),
-            }
-            continue;
-        }
-        let Some(target) = recheck(entry)? else {
-            // Already gone, as for a cache folder inside a data folder removed
-            // just before it: the review listed it and it is gone, so it is
-            // reported like every other entry rather than left unaccounted for.
-            report(format!("removed {} {}", entry.kind, entry.path.display()));
-            continue;
-        };
-        remove_path(&target)
-            .with_context(|| format!("failed to remove {}", entry.path.display()))?;
-        report(format!("removed {} {}", entry.kind, entry.path.display()));
-    }
+    // Every step in the order it runs, named as the operator will read it.
+    let mut steps: Vec<RemovalStep<'_>> = non_binaries
+        .chain(binaries)
+        .map(|entry| RemovalStep::Entry {
+            name: format!("{} {}", entry.kind, entry.path.display()),
+            entry,
+        })
+        .collect();
     if let Some(record) = &plan.path_record {
-        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
-        report(format!("removed install record {}", record.display()));
+        steps.push(RemovalStep::PathRecord {
+            name: format!("install record {}", record.display()),
+            path: record.as_path(),
+        });
+    }
+
+    let mut removed: Vec<String> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        match step {
+            RemovalStep::Entry { name, entry } if entry.kind == SHELL_COMPLETIONS_KIND => {
+                // A fish completion script keeps its own, softer check: the review may
+                // have sat at a prompt, so it is looked at again, only the regular file
+                // that was planned is removed, and a failure is a warning, not a stop.
+                if is_not_a_regular_file(&entry.path) {
+                    report(format!(
+                        "warning: left {name} in place: it is no longer the regular file that was \
+                         reviewed"
+                    ));
+                    continue;
+                }
+                match remove(&entry.path) {
+                    Ok(()) => {
+                        report(format!("removed {name}"));
+                        removed.push(name.clone());
+                    }
+                    // Completions are best effort when installed, so a script that
+                    // cannot be removed does not stop the uninstall either.
+                    Err(error) => report(format!(
+                        "warning: could not remove {name}: {error:#}\n  \
+                         The uninstall went on without it; delete that file yourself so fish \
+                         stops completing rocm."
+                    )),
+                }
+            }
+            RemovalStep::Entry { name, entry } => {
+                let Some(target) = recheck(entry)? else {
+                    // Already gone, as for a cache folder inside a data folder removed
+                    // just before it: the review listed it and it is gone, so it is
+                    // reported like every other entry rather than left unaccounted for.
+                    report(format!("removed {name}"));
+                    removed.push(name.clone());
+                    continue;
+                };
+                // On Windows, an open lock handle inside `services_dir` blocks
+                // removing `data_dir` with `ERROR_SHARING_VIOLATION`. Defer
+                // releasing `launch_lock` until immediately before the single
+                // entry that removes `services_dir`, so earlier steps (rechecks,
+                // PATH-edit undo, other entries) remain serialized under the lock.
+                #[cfg(windows)]
+                if let Some(dir) = services_dir
+                    && should_release_launch_lock_before_removal(&entry.path, &target, dir)
+                    && let Some(guard) = launch_lock.as_mut()
+                {
+                    guard.release_handle();
+                }
+                if let Err(error) = remove(&target) {
+                    return Err(wrap_removal_failure(
+                        error,
+                        &entry.path,
+                        name,
+                        &removed,
+                        &steps[index + 1..],
+                        plan.self_delete.as_ref(),
+                        stopped_note,
+                    ));
+                }
+                report(format!("removed {name}"));
+                removed.push(name.clone());
+            }
+            RemovalStep::PathRecord { name, path } => {
+                if let Err(error) = remove(path) {
+                    return Err(wrap_removal_failure(
+                        error,
+                        path,
+                        name,
+                        &removed,
+                        &steps[index + 1..],
+                        plan.self_delete.as_ref(),
+                        stopped_note,
+                    ));
+                }
+                report(format!("removed {name}"));
+                removed.push(name.clone());
+            }
+        }
     }
 
     if let Some(exe) = &plan.self_delete {
-        report(delete_running_executable(exe)?);
+        let label = format!("binary {} (the running program)", exe.display());
+        match self_delete(exe) {
+            Ok(line) => report(line),
+            Err(error) => {
+                return Err(error.context(partial_removal_note(
+                    &removed,
+                    &label,
+                    &[],
+                    stopped_note,
+                )));
+            }
+        }
     }
+    drop(launch_lock);
     Ok(())
+}
+
+/// One `warning:` line per fail-open the stop pass took, on `out`.
+fn write_stop_warnings(out: &mut impl std::io::Write, report: &ManagedServiceStopReport) {
+    for warning in &report.warnings {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+}
+
+/// What a removal that stopped partway has to tell its operator.
+///
+/// The entry that failed is reported apart from the untouched ones: removing a
+/// directory deletes its children one by one, so it can fail after deleting
+/// some of them, and "still present" would then overstate what is left.
+fn partial_removal_note(
+    removed: &[String],
+    failed: &str,
+    untouched: &[String],
+    stopped_note: &str,
+) -> String {
+    let removed_part = if removed.is_empty() {
+        "no entry was removed completely".to_owned()
+    } else {
+        format!("Already removed: {}", removed.join(", "))
+    };
+    let untouched_part = if untouched.is_empty() {
+        String::new()
+    } else {
+        format!(". Not attempted: {}", untouched.join(", "))
+    };
+    // What this run's stop pass already did, which a removal failure does not undo.
+    let stopped_part = if stopped_note.is_empty() {
+        String::new()
+    } else {
+        format!(".{stopped_note}")
+    };
+    format!(
+        "uninstall stopped partway. {removed_part}. Failed, and may be partly removed: \
+         {failed}{untouched_part}. What was already removed can include the `rocm`/`rocmd` \
+         binaries and the service records, so `rocm services stop` may no longer work; if a \
+         managed server may still be running, find and stop it by hand, then re-run \
+         uninstall (or delete what is left) once the cause is fixed{stopped_part}"
+    )
 }
 
 /// Check `entry` again against what the review saw, and return what to
@@ -676,7 +1132,7 @@ fn plan_completion_removals_with(
                     kind: SHELL_COMPLETIONS_KIND,
                     path,
                     // Re-checked by its own rule in `execute_plan`.
-                    planned: PlannedAs::Unchecked,
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 });
             }
             Ok(Some(owner)) => plan.skipped.push(format!(
@@ -1457,7 +1913,7 @@ mod tests {
                 crate::uninstall_plan::UninstallPlanEntry {
                     kind: SHELL_COMPLETIONS_KIND,
                     path: fish.clone(),
-                    planned: PlannedAs::Unchecked,
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 },
             );
             plan.refused.push(crate::uninstall_plan::RefusedRoot {
@@ -2336,7 +2792,7 @@ mod tests {
                 crate::uninstall_plan::UninstallPlanEntry {
                     kind: SHELL_COMPLETIONS_KIND,
                     path: stuck.clone(),
-                    planned: PlannedAs::Unchecked,
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
                 },
             );
 
@@ -2391,6 +2847,1131 @@ mod tests {
         assert!(
             installer.contains(&format!("FISH_COMPLETIONS_MARKER='{marker}'")),
             "install.sh no longer writes {marker:?} as its fish completions marker"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stop_gate_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use anyhow::bail;
+
+    use super::{
+        stop_managed_services_then_remove, stop_then_remove_with, stop_then_remove_writing_to,
+        write_stop_warnings,
+    };
+    use crate::uninstall_gate::{
+        FailedManagedServiceStop, ManagedServiceStopReport, StopFailureRemedy,
+    };
+    use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry};
+
+    /// A port nothing can ever be serving on.
+    ///
+    /// These tests need a record whose endpoint reads as dead, and the gate
+    /// really does probe it. Port 0 resolves — so the probe runs rather than
+    /// being skipped by a resolution failure — and the connect always fails,
+    /// on every platform. Binding an ephemeral port and dropping it would leave
+    /// a window in which something else on a busy runner grabs the port and
+    /// fails these tests through the gate's own probe.
+    ///
+    /// Both users are Linux-only, so the constant is too — `-D warnings` makes
+    /// dead code a build failure on the other platforms.
+    #[cfg(target_os = "linux")]
+    const UNSERVABLE_PORT: u16 = 0;
+
+    /// An isolated root and a plan whose one action removes a real file in it.
+    ///
+    /// The file is what makes these tests assertions about *removal* rather than
+    /// about return values: it exists before the call, and its presence
+    /// afterwards is the evidence that the abort happened before the removal
+    /// loop, not after it.
+    fn plan_removing_one_file(name: &str) -> (PathBuf, UninstallPlan) {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-{name}-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("failed to create the test root");
+        let doomed = root.join("rocm");
+        fs::write(&doomed, b"binary").expect("failed to seed the file the plan removes");
+        (
+            root,
+            UninstallPlan {
+                actions: vec![UninstallPlanEntry {
+                    kind: "binary",
+                    path: doomed,
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                }],
+                skipped: Vec::new(),
+                warnings: Vec::new(),
+                ..UninstallPlan::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_removal_failure_after_a_stop_says_what_the_stop_already_did() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-removefail-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create the test root");
+        let doomed = root.join("config.toml");
+        fs::write(&doomed, b"config").expect("seed config");
+        let plan = UninstallPlan {
+            actions: vec![UninstallPlanEntry {
+                kind: "config",
+                path: doomed.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            }],
+            ..UninstallPlan::default()
+        };
+        let stopped = || {
+            Ok(ManagedServiceStopReport {
+                stopped: vec!["svc-a".to_owned()],
+                relaunch: vec!["rocm serve model-a --port 8001".to_owned()],
+                ..ManagedServiceStopReport::default()
+            })
+        };
+
+        let error = stop_then_remove_with(&plan, stopped, |_| bail!("disk on fire"))
+            .expect_err("the removal fails the uninstall");
+        let message = format!("{error:#}");
+        assert!(message.contains("uninstall stopped partway"), "{message}");
+        assert!(
+            message.contains("svc-a")
+                && message.contains("stay stopped")
+                && message.contains("rocm serve model-a --port 8001"),
+            "the message names what the stop already did: {message}"
+        );
+        assert!(doomed.exists(), "the file the failed removal left is there");
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            |_| bail!("disk on fire"),
+        )
+        .expect_err("the removal still fails");
+        assert!(
+            !format!("{error:#}").contains("stay stopped"),
+            "with nothing stopped there is nothing to add"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_undo_failure_after_a_stop_says_what_the_stop_already_did() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-pathfail-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create the test root");
+        let config = root.join("config.toml");
+        fs::write(&config, b"config").expect("seed config");
+        // A directory where the profile should be makes the PATH undo fail.
+        let profile = root.join(".bashrc");
+        fs::create_dir(&profile).expect("seed an unreadable profile");
+        let plan = UninstallPlan {
+            actions: vec![UninstallPlanEntry {
+                kind: "config",
+                path: config.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            }],
+            path_edits: vec![super::PathEdit::ShellProfile {
+                profile,
+                path_exprs: Vec::new(),
+            }],
+            ..UninstallPlan::default()
+        };
+        let stopped = || {
+            Ok(ManagedServiceStopReport {
+                stopped: vec!["svc-a".to_owned()],
+                relaunch: vec!["rocm serve model-a --port 8001".to_owned()],
+                helper_stopped: true,
+                ..ManagedServiceStopReport::default()
+            })
+        };
+
+        let error = stop_then_remove_with(&plan, stopped, crate::uninstall_plan::remove_path)
+            .expect_err("the PATH undo fails the uninstall");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("could not undo the installer's PATH change"),
+            "{message}"
+        );
+        assert!(
+            message.contains("svc-a")
+                && message.contains("stay stopped")
+                && message.contains("rocm serve model-a --port 8001")
+                && message.contains("background helper (rocmd) was stopped"),
+            "the message names what the stop already did: {message}"
+        );
+        assert!(
+            !message.contains("Nothing else was removed"),
+            "it must not claim nothing happened: {message}"
+        );
+        assert!(config.exists(), "no file was removed, as the message says");
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            crate::uninstall_plan::remove_path,
+        )
+        .expect_err("the PATH undo still fails");
+        assert!(
+            format!("{error:#}").contains("Nothing else was removed"),
+            "with nothing stopped the plain wording stays"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_removal_that_fails_partway_says_what_is_gone_and_what_is_left() {
+        // The removal is not transactional, so a failure after the first entry
+        // leaves that entry gone and the next one behind (config, data and cache
+        // go before the binaries). The error has to say so, and the report must
+        // match what is actually on disk.
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-partial-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create the test root");
+        let binary = root.join("config.toml");
+        let data = root.join("data");
+        fs::write(&binary, b"binary").expect("seed binary");
+        fs::create_dir_all(&data).expect("seed data");
+        let plan = UninstallPlan {
+            actions: vec![
+                UninstallPlanEntry {
+                    kind: "config",
+                    path: binary.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                },
+                UninstallPlanEntry {
+                    kind: "data",
+                    path: data.clone(),
+                    planned: crate::uninstall_plan::PlannedAs::Unchecked,
+                },
+            ],
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            ..UninstallPlan::default()
+        };
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            |path| {
+                if path == data {
+                    bail!("directory not empty")
+                }
+                fs::remove_file(path)?;
+                Ok(())
+            },
+        )
+        .expect_err("a failing removal must fail the uninstall");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("Already removed: config {}", binary.display())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "Failed, and may be partly removed: data {}",
+                data.display()
+            )),
+            "{message}"
+        );
+        assert!(message.contains("directory not empty"), "{message}");
+        assert!(
+            message.contains("`rocm services stop` may no longer work"),
+            "{message}"
+        );
+        // The text above is only true if the disk agrees with it.
+        assert!(!binary.exists(), "the entry the note calls removed is gone");
+        assert!(
+            data.exists(),
+            "the data the note calls present is still there"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_removal_failing_in_the_middle_names_the_later_entries_as_not_attempted() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-three-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create the test root");
+        let first = root.join("config.toml");
+        let middle = root.join("data");
+        let last = root.join("cache");
+        fs::write(&first, b"config").expect("seed first");
+        fs::create_dir_all(&middle).expect("seed middle");
+        fs::create_dir_all(&last).expect("seed last");
+        let entry = |kind: &'static str, path: &PathBuf| UninstallPlanEntry {
+            kind,
+            path: path.clone(),
+            planned: crate::uninstall_plan::PlannedAs::Unchecked,
+        };
+        let plan = UninstallPlan {
+            actions: vec![
+                entry("config", &first),
+                entry("data", &middle),
+                entry("cache", &last),
+            ],
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            ..UninstallPlan::default()
+        };
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            |path| {
+                if path == middle {
+                    bail!("directory not empty")
+                }
+                if path.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
+                Ok(())
+            },
+        )
+        .expect_err("a failing removal must fail the uninstall");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!("Already removed: config {}", first.display())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("Not attempted: cache {}", last.display())),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Not attempted: data"),
+            "the failed entry is reported apart from the untouched ones: {message}"
+        );
+        assert!(!first.exists(), "removed, as the note says");
+        assert!(middle.exists(), "the failed entry is still there");
+        assert!(last.exists(), "the not-attempted entry is still on disk");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_removal_that_fails_first_reports_the_failed_entry_as_possibly_partial() {
+        let (root, plan) = plan_removing_one_file("fails-first");
+        let doomed = plan.actions[0].path.clone();
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            |_| bail!("permission denied"),
+        )
+        .expect_err("a failing removal must fail the uninstall");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no entry was removed completely"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "Failed, and may be partly removed: {} {}",
+                plan.actions[0].kind,
+                doomed.display()
+            )),
+            "{message}"
+        );
+        assert!(doomed.is_file(), "nothing was removed, as the note says");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_directory_removal_that_deletes_some_children_then_fails_is_reported_as_partial() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-partial-dir-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        fs::create_dir_all(&data).expect("seed data");
+        fs::write(data.join("a"), b"a").expect("seed a");
+        fs::write(data.join("b"), b"b").expect("seed b");
+        let plan = UninstallPlan {
+            actions: vec![UninstallPlanEntry {
+                kind: "data",
+                path: data.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            }],
+            skipped: Vec::new(),
+            warnings: Vec::new(),
+            ..UninstallPlan::default()
+        };
+
+        let error = stop_then_remove_with(
+            &plan,
+            || Ok(ManagedServiceStopReport::default()),
+            |path| {
+                // Like `remove_dir_all` failing midway: one child is gone, the
+                // directory is not.
+                fs::remove_file(path.join("a"))?;
+                bail!("directory not empty")
+            },
+        )
+        .expect_err("a failing removal must fail the uninstall");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&format!(
+                "Failed, and may be partly removed: data {}",
+                data.display()
+            )),
+            "{message}"
+        );
+        assert!(!data.join("a").exists() && data.join("b").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_fail_open_the_stop_pass_took_is_written_as_a_warning_line() {
+        let report = ManagedServiceStopReport {
+            warnings: vec!["first fail-open".to_owned(), "second fail-open".to_owned()],
+            ..ManagedServiceStopReport::default()
+        };
+        let mut out = Vec::new();
+        write_stop_warnings(&mut out, &report);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "warning: first fail-open\nwarning: second fail-open\n"
+        );
+    }
+
+    #[test]
+    fn the_stop_warnings_reach_the_operator_whether_or_not_the_run_aborts() {
+        // `write_stop_warnings` is tested on its own above; this pins the call
+        // site in the command, which a no-op there would otherwise leave green:
+        // the fail-opens are the only disclosure that uninstall proceeded without
+        // proving a port was free.
+        let (root, plan) = plan_removing_one_file("warnings-proceed");
+        let mut out = Vec::new();
+        stop_then_remove_writing_to(
+            &plan,
+            || {
+                Ok(ManagedServiceStopReport {
+                    warnings: vec!["could not check port 9".to_owned()],
+                    ..ManagedServiceStopReport::default()
+                })
+            },
+            |path| {
+                fs::remove_file(path)?;
+                Ok(())
+            },
+            &mut out,
+        )
+        .expect("a run with only fail-open warnings proceeds");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "warning: could not check port 9\n"
+        );
+        let _ = fs::remove_dir_all(root);
+
+        // And on the abort path: printed before the gate refuses, so they are on
+        // screen even though nothing was removed.
+        let (root, plan) = plan_removing_one_file("warnings-abort");
+        let doomed = plan.actions[0].path.clone();
+        let mut out = Vec::new();
+        let error = stop_then_remove_writing_to(
+            &plan,
+            || {
+                Ok(ManagedServiceStopReport {
+                    failed: vec![FailedManagedServiceStop {
+                        service_id: "svc-stuck".to_owned(),
+                        reason: "still \"ready\"".to_owned(),
+                        remedy: StopFailureRemedy::StopTheService,
+                    }],
+                    warnings: vec!["could not check port 9".to_owned()],
+                    ..ManagedServiceStopReport::default()
+                })
+            },
+            |_| panic!("an aborted run removes nothing"),
+            &mut out,
+        )
+        .expect_err("a failed stop aborts");
+        assert!(format!("{error:#}").contains("svc-stuck"));
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "warning: could not check port 9\n"
+        );
+        assert!(doomed.is_file(), "nothing was removed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_service_that_cannot_be_stopped_leaves_every_planned_path_in_place() {
+        // The EAI-8014 guarantee itself: while a managed server may still be
+        // serving, uninstall removes NOTHING — not the binaries, not the service
+        // records — so `rocm services stop` is still there to recover with.
+        let (root, plan) = plan_removing_one_file("stop-unconfirmed");
+        let doomed = plan.actions[0].path.clone();
+
+        let error = stop_managed_services_then_remove(&plan, || {
+            Ok(ManagedServiceStopReport {
+                stopped: Vec::new(),
+                failed: vec![FailedManagedServiceStop {
+                    service_id: "svc-stuck".to_owned(),
+                    reason: "still \"ready\" after the stop attempt".to_owned(),
+                    remedy: StopFailureRemedy::StopTheService,
+                }],
+                warnings: Vec::new(),
+                helper_stopped: false,
+                ..ManagedServiceStopReport::default()
+            })
+        })
+        .expect_err("an unconfirmed stop must abort uninstall");
+
+        let message = format!("{error:#}");
+        // Assert on text the GATE owns first. `svc-stuck` alone would be this
+        // test reading back its own input — the id is folded into the detail
+        // whatever the remedy is, so that assertion survives swapping the
+        // remedy to the daemon variant and would leave this branch of the
+        // remedy selection unexercised while reading as its coverage.
+        assert!(
+            message.contains("rocm services stop <id> --yes"),
+            "the abort must carry the service remedy, not a generic one: {message}"
+        );
+        assert!(
+            !message.contains("restarts managed services on its own"),
+            "a service is not the background helper, so its remedy must not be offered: {message}"
+        );
+        assert!(
+            message.contains("svc-stuck"),
+            "the abort still names which service: {message}"
+        );
+        assert!(
+            doomed.is_file(),
+            "the planned path must survive an aborted uninstall"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_background_helper_that_cannot_be_stopped_leaves_every_planned_path_in_place() {
+        // The daemon is the one failure class that is not a service: it restarts
+        // managed servers on its own, so removing the tooling while it is up
+        // recreates EAI-8014 from the other end. When it was signalled but not
+        // confirmed gone, that must abort the uninstall rather than quietly
+        // proceed.
+        let (root, plan) = plan_removing_one_file("daemon-unconfirmed");
+        let doomed = plan.actions[0].path.clone();
+
+        let error = stop_managed_services_then_remove(&plan, || {
+            Ok(ManagedServiceStopReport {
+                stopped: Vec::new(),
+                failed: vec![FailedManagedServiceStop {
+                    service_id: "rocmd (pid 4321)".to_owned(),
+                    reason: "the background helper was signalled but not confirmed gone".to_owned(),
+                    remedy: StopFailureRemedy::StopTheDaemon,
+                }],
+                warnings: Vec::new(),
+                helper_stopped: false,
+                ..ManagedServiceStopReport::default()
+            })
+        })
+        .expect_err("an unstopped background helper must abort uninstall");
+
+        let message = format!("{error:#}");
+        // Assert on text the GATE owns, not on the strings this test handed it.
+        // The service id and reason above are folded into the detail whatever
+        // the remedy is, so asserting they appear only proves the input reached
+        // the output — it passes with the remedy swapped to the service variant,
+        // which would leave this remedy branch unexercised while reading as its
+        // coverage. The daemon remedy's own sentence is what distinguishes it.
+        assert!(
+            message.contains("restarts managed services on its own"),
+            "the abort must carry the daemon remedy, not a generic one: {message}"
+        );
+        assert!(
+            !message.contains("rocm services stop <id> --yes"),
+            "the daemon is not a service, so the service remedy must not be offered: {message}"
+        );
+        assert!(
+            message.contains("rocmd (pid 4321)"),
+            "the abort still names which helper: {message}"
+        );
+        assert!(
+            doomed.is_file(),
+            "the planned path must survive an aborted uninstall"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_pass_that_cannot_run_leaves_every_planned_path_in_place() {
+        // Discovery failing (an unreadable services directory) is the same class
+        // of danger as a stop failing: uninstall would be removing the tooling
+        // while blind to what it manages.
+        let (root, plan) = plan_removing_one_file("stop-undiscoverable");
+        let doomed = plan.actions[0].path.clone();
+
+        let error = stop_managed_services_then_remove(&plan, || {
+            bail!("failed to read the services directory")
+        })
+        .expect_err("a stop pass that cannot run must abort uninstall");
+
+        // Unlike the two remedy tests above, there is no gate-owned text to
+        // assert on here: a discovery failure never reaches the gate, it is
+        // propagated by the `?` on the stop pass. So this substring is
+        // deliberately the test's own input, and it pins exactly one thing —
+        // that the cause is carried through rather than swallowed or replaced
+        // by a generic "uninstall aborted", which is the `.ok()` defect an
+        // earlier round found on this path. The survival assertion below is
+        // what pins the abort itself.
+        assert!(
+            error.to_string().contains("services directory"),
+            "the abort carries the discovery failure verbatim: {error:#}"
+        );
+        assert!(
+            doomed.is_file(),
+            "the planned path must survive an aborted uninstall"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // The bounded-exit assertion and its budget are shared with the crate root's
+    // test module rather than copied here. Two near-identical copies, carrying
+    // near-identical comments, is exactly what made it easy to believe both
+    // process-based tests were bounded when only one of them actually was.
+    #[cfg(target_os = "linux")]
+    use crate::test_support::assert_stopped_within_grace;
+
+    /// Gated to Linux because it spawns a real stand-in process and relies on the
+    /// zombie-state detection in `terminate_verified`, which is implemented only there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cache_only_uninstall_leaves_a_live_server_running() {
+        // The other direction of the recovery-tooling predicate, pinned through
+        // the command rather than on the predicate alone. `--keep-binaries
+        // --keep-data` leaves `rocm services stop` and every service record in
+        // place, so there is nothing to protect by force-stopping a live server
+        // — and doing it anyway would kill a user's running model for a run that
+        // only clears a cache.
+        //
+        // Unit tests already assert `plan_removes_recovery_tooling` is false for
+        // a cache-only plan, but nothing checked the wiring: forcing that
+        // predicate true left every other test green, because they all uninstall
+        // something that *does* remove the tooling.
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-cache-only-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().expect("create the app directories");
+        fs::write(paths.cache_dir.join("blob"), b"cached").expect("seed a cache file");
+
+        let mut server = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("failed to spawn the managed server");
+        let pid = server.id();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-cache-only",
+            "vllm",
+            "m",
+            "m",
+            "127.0.0.1",
+            UNSERVABLE_PORT,
+            "managed",
+            pid,
+            None,
+            None,
+            None,
+        );
+        record.engine_pid = Some(pid);
+        record.supervisor_start_ticks = rocm_core::process_start_ticks(pid);
+        record.status = "ready".to_owned();
+        record.write().expect("failed to write the service record");
+
+        super::uninstall_with_paths(
+            &paths,
+            &crate::UninstallOptions {
+                yes: true,
+                keep_binaries: true,
+                keep_data: true,
+                ..crate::UninstallOptions::default()
+            },
+        )
+        .expect("a cache-only uninstall must succeed");
+
+        assert!(
+            server.try_wait().expect("poll the server").is_none(),
+            "a cache-only uninstall must not stop a live managed server"
+        );
+        assert!(
+            record.manifest_path.is_file(),
+            "a cache-only uninstall keeps the service records"
+        );
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn removal_proceeds_once_every_managed_server_is_confirmed_stopped() {
+        let (root, plan) = plan_removing_one_file("stop-confirmed");
+        let doomed = plan.actions[0].path.clone();
+
+        stop_managed_services_then_remove(&plan, || {
+            Ok(ManagedServiceStopReport {
+                stopped: vec!["svc-stopped".to_owned()],
+                failed: Vec::new(),
+                warnings: Vec::new(),
+                helper_stopped: false,
+                ..ManagedServiceStopReport::default()
+            })
+        })
+        .expect("a confirmed stop must let uninstall proceed");
+
+        assert!(
+            !doomed.exists(),
+            "the planned path must be removed once nothing is left serving"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Gated to Linux: relies on a spawned stand-in and on
+    /// the zombie-state detection in `terminate_verified`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_managed_server_is_stopped_before_the_planned_paths_are_removed() {
+        // The whole ordering, driven through the real stop pass rather than an
+        // injected report: a live server dies first, and only then do the files
+        // go.
+        //
+        // The mutation this is sensitive to is the ordering inversion — running
+        // the removal loop before the stop pass. That only bites because the
+        // plan below also removes the *services directory*: remove-first deletes
+        // the record, so the stop pass then finds nothing to stop, the stand-in
+        // survives its deadline and the assertion fails. With the plan removing
+        // only an unrelated file (as it did originally) the record survived the
+        // inversion, the stop still ran, and this test passed under exactly the
+        // defect it claims to guard.
+        let (root, mut plan) = plan_removing_one_file("live-server");
+        let doomed = plan.actions[0].path.clone();
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        plan.actions
+            .push(crate::uninstall_plan::UninstallPlanEntry {
+                kind: "data",
+                path: paths.data_dir.join("services"),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            });
+        let child = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("failed to spawn the managed server");
+        let pid = child.id();
+        let free_port = UNSERVABLE_PORT;
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-live",
+            "vllm",
+            "m",
+            "m",
+            "127.0.0.1",
+            free_port,
+            "managed",
+            pid,
+            None,
+            None,
+            None,
+        );
+        record.engine_pid = Some(pid);
+        record.supervisor_start_ticks = rocm_core::process_start_ticks(pid);
+        record.status = "ready".to_owned();
+        record.write().expect("failed to write the service record");
+
+        stop_managed_services_then_remove(&plan, || {
+            crate::uninstall_gate::stop_managed_services_before_uninstall(&paths)
+        })
+        .expect("a server that stops must not block uninstall");
+
+        // The stand-in is our own child, so its exit is observable directly —
+        // and bounded, so this pins that uninstall killed it rather than that it
+        // outlived the test.
+        let mut child = child;
+        assert_stopped_within_grace(
+            &mut child,
+            "the managed server must be stopped by uninstall",
+        );
+        assert!(
+            !rocm_core::process_is_running(pid),
+            "the managed server must be stopped by uninstall"
+        );
+        assert!(
+            !doomed.exists(),
+            "the planned path must be removed once the server is stopped"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Gated to Linux for the same reason as the test above: a spawned stand-in
+    /// and zombie-state detection.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_uninstall_command_itself_stops_a_managed_server_before_removing_anything() {
+        // Drives the real command end to end — plan, confirm gate, stop pass,
+        // removal — rather than the pieces separately.
+        //
+        // Two distinct claims, and it is worth being exact about which is which,
+        // because an earlier version of this comment claimed both and only
+        // delivered one. ORDERING: inlining the old remove-first loop back into
+        // `uninstall_with_paths` fails here even though every narrower test
+        // still passes. STOPPING: the assertion below is bounded, so skipping
+        // the stop pass fails it instead of merely making the suite take as long
+        // as the stand-in lives.
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-cmd-test-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths
+            .ensure()
+            .expect("seed isolated dirs the plan will remove");
+        let marker = paths.data_dir.join("state.json");
+        fs::write(&marker, b"{}").expect("seed state the removal must delete");
+
+        let server = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn the managed server");
+        let pid = server.id();
+        let free_port = UNSERVABLE_PORT;
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-cmd-live",
+            "vllm",
+            "m",
+            "m",
+            "127.0.0.1",
+            free_port,
+            "managed",
+            pid,
+            None,
+            None,
+            None,
+        );
+        record.engine_pid = Some(pid);
+        record.supervisor_start_ticks = rocm_core::process_start_ticks(pid);
+        record.status = "ready".to_owned();
+        record.write().expect("write the service record");
+
+        // `--keep-binaries` keeps the test off the real executable-discovery
+        // path; removing the data dir still takes the service records away, so
+        // the stop pass is required to run.
+        super::uninstall_with_paths(
+            &paths,
+            &crate::UninstallOptions {
+                yes: true,
+                keep_binaries: true,
+                ..crate::UninstallOptions::default()
+            },
+        )
+        .expect("uninstall should succeed once the server is stopped");
+
+        let mut server = server;
+        assert_stopped_within_grace(
+            &mut server,
+            "`rocm uninstall` must stop the server it manages",
+        );
+        assert!(
+            !rocm_core::process_is_running(pid),
+            "`rocm uninstall` must stop the server it manages"
+        );
+        assert!(
+            !marker.exists(),
+            "`rocm uninstall` must remove the planned state once the server is stopped"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_self_delete_failure_after_a_stop_reports_partial_removal_and_stopped_services() {
+        let root = std::env::temp_dir().join(format!(
+            "rocm-cli-uninstall-test-selfdel-{}-{}",
+            std::process::id(),
+            rocm_core::unix_time_millis()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test root");
+        let config_file = root.join("config.toml");
+        fs::write(&config_file, b"config").expect("seed config");
+        let exe_path = root.join("rocm.exe");
+        fs::write(&exe_path, b"exe").expect("seed exe");
+
+        let plan = UninstallPlan {
+            actions: vec![UninstallPlanEntry {
+                kind: "config",
+                path: config_file.clone(),
+                planned: crate::uninstall_plan::PlannedAs::Unchecked,
+            }],
+            self_delete: Some(exe_path.clone()),
+            ..UninstallPlan::default()
+        };
+        let stop_report = ManagedServiceStopReport {
+            stopped: vec!["svc-public".to_owned()],
+            relaunch: vec![format!(
+                "svc-public: `{}`",
+                rocm_core::relaunch_command_for("amd/m", "vllm", "0.0.0.0", 8123, true)
+            )],
+            failed: Vec::new(),
+            warnings: Vec::new(),
+            helper_stopped: true,
+        };
+        let mut stderr_buf = Vec::new();
+        let error = super::stop_then_remove_writing_to_with_lock(
+            &plan,
+            None,
+            None,
+            || Ok(stop_report),
+            crate::uninstall_plan::remove_path,
+            |exe| anyhow::bail!("simulated self-delete failure for {}", exe.display()),
+            &mut stderr_buf,
+        )
+        .expect_err("self-delete failure must return an error");
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("uninstall stopped partway"),
+            "self-delete failure must carry the partial-removal framing: {rendered}"
+        );
+        assert!(
+            rendered.contains(&config_file.display().to_string()),
+            "must list what was already removed: {rendered}"
+        );
+        assert!(
+            rendered.contains(&exe_path.display().to_string()),
+            "must name the failing self-delete binary: {rendered}"
+        );
+        assert!(
+            rendered.contains("`rocm services stop` may no longer work"),
+            "must warn that recovery tooling may already be gone: {rendered}"
+        );
+        assert!(
+            rendered.contains("svc-public")
+                && rendered.contains("--allow-public-bind")
+                && rendered.contains("8123"),
+            "must include the stopped service relaunch advice: {rendered}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_waits_for_the_managed_launch_lock_before_scanning_and_removing() {
+        // A concurrent `rocm serve --managed` holds `managed_launch_lock_path`
+        // between creating `.endpoint-key` and writing `<id>.json`. Holding the
+        // lock across uninstall's scan/stop forces uninstall to wait until that
+        // in-flight launch finishes publishing its manifest (and stops the
+        // server it just launched) instead of deleting the tooling out from
+        // under an unrecorded server.
+        let (root, paths) = crate::tests::test_paths("uninstall-launch-lock");
+        paths.ensure().expect("create app dirs");
+        fs::create_dir_all(paths.services_dir()).expect("create services dir");
+        let lock_holder = rocm_core::FileLock::acquire(paths.managed_launch_lock_path())
+            .expect("acquire launch lock as concurrent launcher");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let uninstall_paths = paths.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let result = super::uninstall_with_paths(
+                &uninstall_paths,
+                &crate::UninstallOptions {
+                    yes: true,
+                    keep_binaries: true,
+                    ..crate::UninstallOptions::default()
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+
+        started_rx.recv().expect("uninstall thread started");
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "uninstall must block while the managed-launch lock is held"
+        );
+
+        // Publish a live service record before releasing the lock, simulating
+        // an in-flight `rocm serve --managed` completing its manifest write.
+        let mut server = crate::test_support::bare_command("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn stand-in server");
+        let pid = server.id();
+        let mut record = crate::test_support::managed_record_named(
+            &paths,
+            "svc-in-flight",
+            pid,
+            rocm_core::process_start_ticks(pid),
+        );
+        record.status = "ready".to_owned();
+        record
+            .write()
+            .expect("publish manifest before releasing lock");
+        drop(lock_holder);
+
+        let outcome = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("uninstall should finish once the launch lock is released");
+        handle.join().expect("uninstall thread should not panic");
+        outcome.expect("uninstall should stop the newly-published server and succeed");
+
+        assert_stopped_within_grace(
+            &mut server,
+            "uninstall must stop the server whose manifest was published while it waited on the launch lock",
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn should_release_launch_lock_before_removal_matches_overlapping_paths_only() {
+        use std::path::Path;
+
+        let data = Path::new("/tmp/rocm-test/data");
+        let services = Path::new("/tmp/rocm-test/data/services");
+        let lock = Path::new("/tmp/rocm-test/data/services/launch.lock");
+        let cache = Path::new("/tmp/rocm-test/cache");
+        let symlink = Path::new("/tmp/rocm-test/alias");
+
+        assert!(super::should_release_launch_lock_before_removal(
+            data, data, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            services, services, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            lock, lock, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            symlink, data, services
+        ));
+        assert!(super::should_release_launch_lock_before_removal(
+            symlink, lock, services
+        ));
+        assert!(!super::should_release_launch_lock_before_removal(
+            cache, cache, services
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uninstall_acquires_launch_lock_even_when_services_dir_does_not_exist_yet() {
+        let (root, paths) = crate::tests::test_paths("uninstall-lock-no-services-dir");
+        // Mark config/cache roots only; leave `data_dir` and `services_dir` absent
+        // so we prove uninstall still acquires the launch lock on a fresh host and
+        // leaves no stray `services/` directory behind on a `--keep-data` run.
+        rocm_core::create_marked_root(&paths.config_dir).expect("mark config");
+        let fake_bin = root.join("bin").join("rocm");
+        fs::create_dir_all(fake_bin.parent().expect("bin dir")).expect("create bin dir");
+        fs::write(&fake_bin, b"bin").expect("write fake bin");
+        assert!(!paths.services_dir().exists());
+
+        let mut plan = UninstallPlan::default();
+        plan.actions.push(UninstallPlanEntry {
+            kind: "binary",
+            path: fake_bin.clone(),
+            planned: super::PlannedAs::Unchecked,
+        });
+        let options = crate::UninstallOptions {
+            yes: true,
+            keep_data: true,
+            ..crate::UninstallOptions::default()
+        };
+
+        super::run_uninstall_plan_with_stop(Some(&paths), &plan, &options, || false, || Ok(true))
+            .expect("uninstall succeeds");
+        assert!(!fake_bin.exists(), "planned binary was removed");
+        assert!(
+            !paths.services_dir().exists(),
+            "fresh host must not be left with a stray services/ directory"
+        );
+        assert!(
+            !paths.data_dir.exists(),
+            "fresh host must not be left with a stray data/ directory"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tree_scope_words_match_uninstall_help_and_readme() {
+        use clap::CommandFactory;
+
+        let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let help = crate::cli::Cli::command()
+            .find_subcommand("uninstall")
+            .expect("uninstall subcommand")
+            .clone()
+            .render_long_help()
+            .to_string();
+        let help_norm = normalize(&help);
+        let readme_norm = normalize(include_str!("../../../README.md"));
+
+        for phrase in [
+            crate::uninstall_gate::LINUX_TREE_SCOPE_WORDS,
+            crate::uninstall_gate::WINDOWS_RECORDED_PROCESS_SCOPE_WORDS,
+        ] {
+            assert!(
+                help_norm.contains(phrase),
+                "rocm uninstall --help must contain `{phrase}`"
+            );
+            assert!(
+                readme_norm.contains(phrase),
+                "README.md must contain `{phrase}`"
+            );
+        }
+        let runtime_words = crate::uninstall_gate::tree_scope_words();
+        assert!(
+            runtime_words.contains(crate::uninstall_gate::LINUX_TREE_SCOPE_WORDS)
+                || runtime_words
+                    .contains(crate::uninstall_gate::WINDOWS_RECORDED_PROCESS_SCOPE_WORDS),
+            "tree_scope_words() must use one of the shared scope phrases: {runtime_words}"
         );
     }
 }

@@ -19,7 +19,8 @@
 //! `update_restarting_record`, `record_restarted_child`,
 //! `record_restart_readiness`).
 //!
-//! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
+//! `run_internal_sandbox_tool`, `restart_internal_managed_service`, and
+//! `stop_internal_managed_service_confirmed` (used by `uninstall_gate.rs`) are
 //! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
 //! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action` and
 //! `serve_cmd.rs`, which hands it to `service_launch.rs`'s
@@ -162,6 +163,17 @@ fn stop_internal_managed_service(paths: &AppPaths, service_id: &str) -> Result<s
     stop_internal_managed_service_with(paths, service_id, stop_recorded_processes)
 }
 
+/// [`stop_internal_managed_service`], also returning whether the stop is
+/// confirmed. Uninstall decides on this flag, not on the report's `status`: a
+/// record that already read `stopped` keeps that status through a stop that
+/// confirmed nothing.
+pub(crate) fn stop_internal_managed_service_confirmed(
+    paths: &AppPaths,
+    service_id: &str,
+) -> Result<(serde_json::Value, bool)> {
+    stop_internal_managed_service_confirmed_with(paths, service_id, stop_recorded_processes)
+}
+
 /// [`stop_internal_managed_service`], with the termination of the recorded
 /// processes supplied by the caller. Production passes
 /// [`stop_recorded_processes`]; a test passes a stand-in that observes
@@ -184,7 +196,7 @@ pub(crate) fn stop_internal_managed_service_with(
 /// them. The report's `status` cannot carry that on its own — a record that
 /// already read `stopped` keeps that status through a stop that confirmed
 /// nothing.
-fn stop_internal_managed_service_confirmed_with(
+pub(crate) fn stop_internal_managed_service_confirmed_with(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl FnOnce(&ManagedServiceRecord) -> Vec<rocm_core::RecordedPidStop>,

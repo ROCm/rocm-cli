@@ -858,6 +858,20 @@ rocm logs --search error timeout")]
     /// warning). It also undoes the PATH change the installer made (its marked
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
+    ///
+    /// Managed model servers that are still running are stopped first, and so
+    /// is the background helper (`rocmd`), which is force-stopped (on Linux its
+    /// whole process tree; on Windows only the recorded process, as
+    /// descendants are not enumerated there) because it would otherwise
+    /// restart them. If one cannot be stopped, nothing is removed, the command
+    /// exits non-zero, and it names what to repair or stop by hand. A server or
+    /// helper that was recorded by an older version, with no start time to
+    /// prove its pid, is refused rather than killed: stop it yourself and
+    /// re-run, as when the helper's runtime state cannot be read. If the stop
+    /// pass aborts after stopping some services (or the helper), those stay
+    /// stopped with their keys dropped; the error lists the commands that bring
+    /// them back. A run that keeps the binaries and data (`--keep-binaries
+    /// --keep-data`) leaves running servers alone.
     #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command

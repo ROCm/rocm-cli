@@ -2569,6 +2569,38 @@ Expected result:
   either case. The same prompt is shared by `rocm fix` and the SDK-overwrite
   prompt, so the same answers behave the same way there.
 
+### With a running managed server
+
+Start a managed server (`rocm serve <model>`), then run:
+
+```powershell
+rocm uninstall --yes
+```
+
+Expected result:
+
+- The plan warns the server will be stopped before removal. If the background
+  helper (`rocmd`) is running and the run proceeds, the plan says it will be stopped before removal (its whole process tree on Linux; only the recorded process on Windows, and the plan says so). On a run that will refuse, the plan says the helper is left running instead.
+- The server (and helper) are stopped, then the files are removed and the
+  command exits 0.
+
+The refusal paths each need a fresh install and a fresh managed server, because
+a successful `uninstall --yes` above removes the install. Reinstall, start a
+managed server again, then:
+
+- **Unreadable record.** Write `{` into `<data dir>/services/bad.json`, where
+  the data directory is the one `rocm examine` reports, and run
+  `rocm uninstall --yes`. It must exit non-zero, name that file's full path,
+  advise repairing or deleting it, and leave the install, config, and data
+  directories in place.
+- **No recorded start time.** Edit the server's record under the same
+  `services` folder and delete its `supervisor_start_ticks` field (a record
+  written by an older version looks like this). The plan must say the stop
+  will be refused, and `rocm uninstall --yes` must exit non-zero naming the
+  pid, leave the server running, and remove nothing.
+- **Keep binaries and data (removes only config and cache).** `rocm uninstall --yes --keep-binaries --keep-data` must leave
+  the server and the helper running and say so in the plan.
+
 ## 12. AIM (Docker) Engine Verification
 
 Linux/WSL2 only, and requires a reachable Docker daemon (`docker info` must
@@ -2687,7 +2719,8 @@ Expected result:
 - With a watcher enabled, `rocm services stop <service-id> --yes` leaves the
   helper running and says so: its `note:` line names the enabled watcher and
   the `rocm automations disable <watcher>` command that ends it. `rocm uninstall
-  --dry-run` carries the same warning, ending `uninstall does not stop it`.
+  --dry-run` warns that the helper will be stopped before removal (or left
+  running when both `--keep-binaries` and `--keep-data` are set).
 - Re-enabling a watcher right after disabling the last one (within the few
   seconds before the helper exits) still ends with a helper running: enable
   waits for an exiting helper to finish, then starts a new one.

@@ -20,7 +20,7 @@
 //! and `ensure_flag`, and the test-only ones under `#[cfg(test)]`).
 
 mod intent;
-mod mcp_bridge;
+pub(crate) mod mcp_bridge;
 mod summaries;
 mod turn;
 
