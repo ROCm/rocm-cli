@@ -402,7 +402,17 @@ on two counts, and both change how you edit it:
   only after a release publishes that contract. The
   skill is federated from `main`, and the installer that Phase 0 offers installs
   the release channel, so an earlier raise would make the published skill stop
-  on every released CLI.
+  on every released CLI. N moves only for a removal or a type change, so an added
+  flag, fix id or field never moves it and cannot tell the skill that the
+  installed CLI lacks it. Text a change adds or edits in `SKILL.md` or
+  `reference.md` that depends on such an addition names the release that first
+  has it, or says no release has it yet and is revised when one does, as the
+  `symptom_matched` note does ("absent before v0.3.0"): an agent on a released
+  CLI follows the text and meets an exit 2 or a missing field. An
+  addition is in a release when its pull request is in that tag's history, so
+  look for its number there (`git log <tag> --grep='(#<n>)'`) and not with
+  `git tag --contains`: releases are cut from `release/vX.Y.Z` by cherry-picking,
+  so the commit that merged to `main` is in no tag.
 
 Files in the folder carry no license header; [licenserc.toml](licenserc.toml)
 says why, and where the licence is stated instead.
