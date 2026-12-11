@@ -59,9 +59,9 @@ serving is Linux or WSL2 only (see [docs/vllm.md](docs/vllm.md)).
 The minimum supported Linux release, native or under WSL2, is Ubuntu 24.04. On
 other distributions the equivalent requirement is glibc 2.38 with
 `GLIBCXX_3.4.32`, and OpenSSL 3.0.0 or newer (`libssl.so.3`): that is what the
-Lemonade engine is linked against. Every stable Lemonade release from 11.5.1
-through 2026.44.1, the one ROCm CLI pins, needs those versions. Lemonade
-2026.45.3 needs glibc 2.43 and OpenSSL 3.2.0, which is why it is not pinned.
+Lemonade release ROCm CLI pins is linked against. A newer Lemonade release can
+need a newer glibc and OpenSSL than this, which is why ROCm CLI installs the
+pinned release and not the latest.
 Ubuntu 22.04 ships glibc 2.35 and cannot run the Lemonade engine; Ubuntu 24.04
 provides glibc 2.39, `GLIBCXX_3.4.33` and OpenSSL 3.0.13.
 
@@ -281,7 +281,7 @@ A binary that a Python package manager installed is left alone by
 ## Build from source
 
 Building requires [Rust](https://rustup.rs/); the pinned toolchain in
-`rust-toolchain.toml` (currently 1.96.0) installs automatically through `rustup`.
+`rust-toolchain.toml` installs automatically through `rustup`.
 
 ```bash
 git clone https://github.com/ROCm/rocm-cli
@@ -293,7 +293,7 @@ This produces the two binaries under `target/release/`:
 
 - `rocm`: the CLI and interactive interfaces
 - `rocmd`: the background daemon: it runs the watchers and the managed-service
-  supervisor, and serves the MCP tools (the dashboard's telemetry daemon runs
+  supervisor, and serves the [MCP tools](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#connect-an-mcp-client) (the dashboard's telemetry daemon runs
   inside `rocm dash` itself, not in `rocmd`)
 
 Run without installing:
@@ -1669,7 +1669,26 @@ version) deletes it before the backend is downloaded, so its space counts as fre
 for that download and the notice says so. The new Lemonade is extracted beside
 the old one and swapped in only once that succeeds, so a failed extraction leaves
 the existing install in place.
-On Windows the backend download's own progress appears in the console.
+While the backend installs, `rocm` prints progress on stderr as Lemonade reports
+it: which file of how many, how much of it has arrived, a percentage when Lemonade
+knows the file's size, and the rate and time left once they can be told. A file
+gets a line at most every five seconds, apart from its first and, when Lemonade
+knows the file's size, its last. When Lemonade reports nothing, `rocm` prints a
+line every eight seconds saying the install is still running and for how long, so
+the output is not quiet for more than about ten seconds. The Lemonade engine's own
+download is reported the same way, and its extraction, which reports no bytes,
+prints the `still running` line. These lines go to the stderr of the process that
+runs the step: `rocm` itself when it installs the engine and its backend (so
+redirecting stderr to a file keeps them), and the server's own log when only the
+backend is missing as an installed engine starts serving, because that runs inside
+the detached engine process; read that log with `rocm services logs <service-id>`.
+Some steps print nothing of their own and are not covered by this: waiting for the
+server to start, checking the downloaded engine archive's checksum, and restoring
+the packaged backend pins, which extracts the archive again. A backend install that
+has heard nothing from Lemonade for fifteen minutes is given up on, and `rocm` does
+not send the request a second time when Lemonade may still be running the first or
+has already said the install was complete; a failure Lemonade reports before that
+is retried once.
 
 `--yes` approves the system-package installs vLLM needs (OpenMPI, libatomic and
 libnuma), including a `sudo` password prompt. `engines install` never asks for
@@ -2690,6 +2709,8 @@ Chat with an AI provider from the terminal. In an interactive terminal,
 providers with `/provider <name>`. With `--prompt`, or with input piped to
 standard input, it sends one prompt and prints the reply.
 
+A request in plain words, such as `rocm "what is the comfyui status"`, is [answered or planned](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#plain-language-requests) without starting a chat.
+
 - `--provider` selects `local` (a model that `rocm serve` runs on this machine,
   the default), `openai`, or `anthropic`. A cloud provider needs setup
   first: run `rocm config enable-provider <provider>` and
@@ -2795,9 +2816,11 @@ The helper is not tied to a service: while a watcher is enabled it outlives
 ### Configuration
 
 Show or change ROCm CLI's saved settings: the default engine and runtime,
-which runtime each engine prefers, local GPU telemetry opt-in, and the
+which runtime each engine prefers, [the local GPU telemetry mode](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/agent-interfaces.md#telemetry), and the
 provider used for chat, automations, and ambiguous natural-language plans
-(including enabling providers and storing their API keys).
+(including enabling providers and storing their API keys). The settings you
+change with environment variables instead are listed, with their defaults, in
+[Environment variables](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/environment-variables.md).
 
 ```
 rocm config show
