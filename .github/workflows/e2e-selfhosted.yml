@@ -609,8 +609,12 @@ jobs:
           fact() {
             local value=""
             [ -n "$hw" ] && value=$(jq -r --arg k "$1" '.[$k] // empty' "$hw" 2>/dev/null | head -c 64) || true
+            if [ "$1" = worker ]; then
+              # An id is hex digits (1 to 8, as the consolidated report reads it),
+              # so it may start with a letter: not the rule for a version.
+              if [[ "$value" =~ ^[0-9A-Fa-f]{1,8}$ ]]; then echo "$value"; else echo "unknown"; fi
             # A version is numbers: no word of more than 3 letters in it.
-            if [[ "$value" =~ ^[0-9][0-9A-Za-z._+~:-]*$ ]] && ! [[ "$value" =~ [A-Za-z]{4} ]]; then echo "$value"; else echo "unknown"; fi
+            elif [[ "$value" =~ ^[0-9][0-9A-Za-z._+~:-]*$ ]] && ! [[ "$value" =~ [A-Za-z]{4} ]]; then echo "$value"; else echo "unknown"; fi
           }
           gfx=unknown
           if [ "$found" -eq 1 ] && [ -f "${results}/platform.json" ]; then

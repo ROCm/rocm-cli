@@ -3248,6 +3248,8 @@ jobs:
             ("strix", "gfx1151"),
             ("mi325x", "unknown"),
             ("mi325x", ""),
+            // A TheRock family name, not a target the probe writes.
+            ("mi350x", "gfx950-dcgpu"),
             ("unknown", "unknown"),
         ] {
             let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
@@ -14608,6 +14610,28 @@ esac
         assert_eq!(odd.code, 0, "{}", odd.log);
         assert!(!odd.summary.contains("echo bad"), "{}", odd.summary);
         assert!(odd.summary.contains("worker: `unknown`"), "{}", odd.summary);
+        // A worker id is hex digits, so one that starts with a letter is a real id,
+        // not `unknown`; a longer one, or a non-hex one, is not printed.
+        for (worker, printed) in [
+            ("a1b2c3d4", "a1b2c3d4"),
+            ("FFEEDDCC", "FFEEDDCC"),
+            ("1a2b3c4d5", "unknown"),
+            ("ghijklmn", "unknown"),
+        ] {
+            let record = format!(r#"{{"model":"mi300x","worker":"{worker}"}}"#);
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/queue-hardware.json", record.as_str()),
+                ],
+                ..Gate::default()
+            });
+            assert!(
+                run.summary.contains(&format!("worker: `{printed}`")),
+                "worker {worker} must read as {printed}: {}",
+                run.summary
+            );
+        }
         // Nor is a version that names the queue's own parts.
         let named = run_gate_script(&Gate {
             results: vec![

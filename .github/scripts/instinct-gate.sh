@@ -102,10 +102,11 @@ ran_without_report() {
 
 queue=$(classify "${QUEUE_RESULT-}" "${QUEUE_SKIPPED-}" "${QUEUE_ARTIFACT:?QUEUE_ARTIFACT is required}")
 
-# is_instinct <gfx target>: one of the Instinct (CDNA) targets.
+# is_instinct <gfx target>: one of the Instinct (CDNA) targets, as the lane's own
+# probe writes it (`gfx950`; `gfx950-dcgpu` is a TheRock family name, not a target).
 is_instinct() {
   case "$1" in
-    gfx908 | gfx90a | gfx940 | gfx941 | gfx942 | gfx950 | gfx950-dcgpu) return 0 ;;
+    gfx908 | gfx90a | gfx940 | gfx941 | gfx942 | gfx950) return 0 ;;
     *) return 1 ;;
   esac
 }

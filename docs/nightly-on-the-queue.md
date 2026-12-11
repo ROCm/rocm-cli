@@ -194,7 +194,7 @@ the constants the script is checked against):
   gate.
 - **The hardware.** The queue side also leaves `queue-hardware.json` beside the
   lane's `release` directory (`<model>/queue-hardware.json`): the GPU `model`, a
-  `worker` id (8 hex digits of a hash of the worker's name, which is not
+  `worker` id (up to 8 hex digits of a hash of the worker's name, which is not
   published), and `driver_version` and `rocm_version` from the worker's labels
   where it has them. The gate puts the model, the lane's gfx target (from the
   report's `platform.json`) and these at the top of the job summary, as

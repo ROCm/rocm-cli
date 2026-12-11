@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Sidecar schema and parsing: the `platform.json` manifest (host capability,
-//! component versions, per-scenario expectations) and the `commands.jsonl`
-//! record of `rocm` invocations, both read from beside a platform's
+//! component versions, per-scenario expectations), the `commands.jsonl` record
+//! of `rocm` invocations and the `queue-hardware.json` record of the worker that
+//! took a pull request's queue lane, all read from beside a platform's
 //! `report.json`.
 
 use std::path::Path;
@@ -159,12 +160,12 @@ pub(super) struct ManifestExpectation {
 }
 
 /// What the queue recorded of the worker that took a pull request's lane
-/// (`queue-hardware.json`, beside `report.json`): the GPU model, an 8-digit id of
-/// the worker (a hash of its name, which is not published) and the host driver
+/// (`queue-hardware.json`, beside `report.json`): the GPU model, an id of
+/// the worker (up to 8 hex digits of a hash of its name, which is not published) and the host driver
 /// and ROCm versions from its labels. Every field is optional and is kept only if
 /// it is a plain value, since the report prints them: the queue's files are not
 /// trusted to hold nothing else.
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize)]
 pub(super) struct QueueHardware {
     #[serde(default)]
     model: String,

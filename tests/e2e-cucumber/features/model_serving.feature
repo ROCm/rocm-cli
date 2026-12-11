@@ -1050,7 +1050,7 @@ Feature: Model serving
   # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
+  # (the Instinct queue lane does not run on `merge_group`), so under that tag it
   # skipped everywhere. To run it on a branch before merge, run
   # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
   # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
