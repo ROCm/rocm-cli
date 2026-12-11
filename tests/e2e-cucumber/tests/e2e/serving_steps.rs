@@ -53,10 +53,10 @@ const UNRELATED_LIVE_MODEL: &str = "e2e/unrelated-live-model";
 /// [`REUSE_REFUSAL_MODEL`] picked it, so this aliases that constant rather than
 /// repeating the literal.
 const LEMONADE_SERVE_TARGET: &str = REUSE_REFUSAL_MODEL;
-/// Model id for the fabricated-launch scenarios (`@id:serve-oom-launch-memory-guidance`
-/// and `@id:serve-smoke-failure-summary`), kept
-/// distinct from every other e2e serve model so their service records can never
-/// collide with another scenario's.
+/// Model id for the fabricated-launch scenarios: those that serve through a
+/// stand-in engine (one that exits, writes an OOM log, or answers from a mock
+/// server) rather than a real model. Kept distinct from every other e2e serve
+/// model so their service records can never collide with another scenario's.
 const OOM_LAUNCH_MODEL: &str = "e2e/oom-launch-model";
 /// How long to wait for a freshly served model's endpoint to become ready.
 ///
@@ -84,12 +84,18 @@ pub(crate) fn serve_timeout_for(world: &E2eWorld) -> u64 {
 }
 
 /// Wait for `<endpoint>/models` to return 200. When `expect_model` is given,
-/// wait until that model id actually appears in the listing — not merely any
-/// 200. This defends against a leaked serve from a prior scenario still
-/// answering on the shared port (11435): scenarios run in isolated data dirs, so
-/// scenario A's `rocm` has no record of scenario B's managed service and can't
-/// stop it; a plain 200 check would then proceed against the WRONG model. Wait
-/// for the expected model so the readiness signal reflects this scenario's serve.
+/// wait until that model appears in the listing as loaded (see
+/// [`e2e_cucumber::model_listing::listing_has_loaded_model`]) — not merely any
+/// 200, and not merely a name the listing mentions. This defends against a leaked
+/// serve from a prior scenario still answering on the shared port (11435):
+/// scenarios run in isolated data dirs, so scenario A's `rocm` has no record of
+/// scenario B's managed service and can't stop it; a plain 200 check would then
+/// proceed against the WRONG model. A Lemonade router also lists models it has
+/// registered but not loaded, so a name match alone can pass while the router
+/// still answers `model_not_loaded` for the model. Wait for the expected model
+/// to be loaded, which a router's `/v1/health` confirms (see
+/// [`e2e_cucumber::model_listing::health_confirms_loaded`]), so the readiness
+/// signal reflects this scenario's serve.
 pub(crate) async fn model_is_ready(
     models_url: &str,
     expect_model: Option<&str>,
@@ -120,7 +126,11 @@ async fn model_is_ready_with_key(
                 None => return true,
                 Some(model) => {
                     if let Ok(body) = resp.text().await
-                        && body.contains(model)
+                        && e2e_cucumber::model_listing::listing_has_loaded_model(&body, model)
+                        && e2e_cucumber::model_listing::health_confirms_loaded(
+                            &client, models_url, model, api_key,
+                        )
+                        .await
                     {
                         return true;
                     }
@@ -801,7 +811,12 @@ async fn arm_startup_exit_stand_in(world: &mut E2eWorld) {
 
 #[when("the user serves a model with that engine under a real terminal")]
 async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
-    let mut session = TuiSession::spawn(
+    // No backtrace under the error. CI sets `RUST_BACKTRACE`, and `rocm` prints
+    // `Error: {e:?}`, so the failure is followed by one row per stack frame on a
+    // 24-row screen: the failure's own first row scrolls off by however many
+    // frames the build happens to keep (a frame inlined away or not decides it),
+    // and the assertions below read that row. What they check is the message.
+    let mut session = TuiSession::spawn_with_env(
         world,
         &[
             "serve",
@@ -811,6 +826,7 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
             "--env-id",
             "e2e-startup-exit",
         ],
+        &[("RUST_BACKTRACE", "0")],
     )
     .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
     let code = session
@@ -2601,6 +2617,89 @@ async fn plant_live_managed_serve(world: &mut E2eWorld) {
     );
 }
 
+/// A live managed vLLM service that was started with the memory default, as
+/// `rocm serve` records it: the recipe a launch with nothing else chosen carries
+/// on an APU. Reuse compares that recorded recipe with the one the request
+/// produces, so this is the server a current build reuses and says so for.
+#[given(
+    "a live managed vLLM serve that was started with the APU memory default is already running"
+)]
+async fn plant_live_managed_serve_with_the_default(world: &mut E2eWorld) {
+    let recipe = rocm_engine_protocol::EngineRecipeHint {
+        contract_version: rocm_engine_protocol::ENGINE_RECIPE_CONTRACT_VERSION.to_owned(),
+        engine: "vllm".to_owned(),
+        required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+        ..rocm_engine_protocol::EngineRecipeHint::default()
+    };
+    let recipe: &'static str = Box::leak(
+        serde_json::to_string(&recipe)
+            .expect("the recipe encodes")
+            .into_boxed_str(),
+    );
+    let root = world.isolated_root.as_ref().expect("no isolated root");
+    let services = root.path().join("data").join("services");
+    write_service_record_with(
+        &services,
+        LIVE_REUSE_MODEL,
+        65_534,
+        ServiceRecordOptions {
+            status: "starting",
+            startup_phase: Some("initializing"),
+            supervisor_pid: std::process::id(),
+            engine_pid: Some(std::process::id()),
+            engine_recipe_json: Some(recipe),
+            ..ServiceRecordOptions::default()
+        },
+    );
+}
+
+#[when("the user attaches to that running serve with --verbose")]
+async fn attach_to_the_running_serve(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            LIVE_REUSE_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-reuse",
+            "--verbose",
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(
+    "the serve reports the model is already being served and notes the reservation it runs with"
+)]
+async fn assert_attached_reuse_notes_the_reservation(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "reusing a running server succeeds:\n{output}"
+    );
+    assert!(
+        output.contains("model already being served") && output.contains("service_id: e2e-mock"),
+        "the serve must report the running server it reused:\n{output}"
+    );
+    assert_eq!(
+        output.matches(SHARED_MEMORY_DEFAULT_NOTE_LINE).count(),
+        1,
+        "a server started with the default is reused and the output says so:\n{output}"
+    );
+    // The state the note describes: the reused server's own record, unchanged,
+    // holds that reservation.
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec!["0.3".to_owned()],
+        "the note names a reservation the reused server does not have"
+    );
+}
+
 /// Plant a live managed **Lemonade** service for a model the serve under test
 /// will not ask for.
 ///
@@ -2821,8 +2920,11 @@ async fn user_serves_live_model_requiring_a_key(world: &mut E2eWorld) {
 /// null against null: the bypass is granted, the run reaches
 /// `spawn_managed_engine_child`, and that caller's own recipe-mismatch refusal
 /// replaces the no-GPU one — which `the user is told no AMD GPU was detected`
-/// sees. Every other scenario plants a null recipe against a serve that
-/// requests none, so none of them can tell the two apart. `--env-id` satisfies
+/// sees. Every other scenario that plants its server with
+/// `plant_live_managed_serve` plants a null recipe against a serve that
+/// requests none, so none of them can tell the two apart (the one planted by
+/// `plant_live_managed_serve_with_the_default` carries a recipe, for the attach
+/// to a server that was started with the APU memory default). `--env-id` satisfies
 /// model resolution without installing a runtime, the same way serve-28 and
 /// serve-30 do; captured pipe output rather than a PTY, because the expected
 /// outcome is a refusal on stderr.
@@ -3753,9 +3855,20 @@ async fn assert_reused_running_service(world: &mut E2eWorld) {
     // Whitespace-insensitive: the heading is rendered onto an 80-column PTY
     // grid, so a soft wrap falling between "already" and "running" would break a
     // literal `contains`.
+    //
+    // The heading is asserted whole, and the refusal absent by name, because a
+    // bare "already running" is in both: the reuse heading
+    // (`serve_summary.rs`'s "Deployment summary (already running)") and the
+    // refusal `service_launch/spawn.rs` raises for a recipe mismatch ("... is
+    // already running for engine ... with different serve options").
+    let flattened = screen_without_whitespace(&screen);
     assert!(
-        screen_without_whitespace(&screen).contains("alreadyrunning"),
+        flattened.contains("Deploymentsummary(alreadyrunning)"),
         "expected the summary to reflect the reused live service:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("differentserveoptions"),
+        "a reused service must not be refused as running with different serve options:\n{screen}"
     );
 }
 
@@ -4309,6 +4422,262 @@ async fn open_summary_against_failing_engine(world: &mut E2eWorld) {
         .await
         .unwrap_or_else(|error| panic!("interactive serve summary failed: {error}"));
     world.tui = Some(session);
+}
+
+/// A managed vLLM launch that becomes ready against a mock engine that answers
+/// every request, so the summary is the healthy one and carries only the notes
+/// the launch itself produced. The `ready` mode of the hook the smoke-failure
+/// scenario arms; its consumer is `e2e_simulate_oom_launch` in
+/// `apps/rocm/src/service_launch/readiness.rs`, spelled out on both sides because
+/// the binary's crate cannot depend on this harness.
+#[given("a managed vLLM launch that becomes ready and whose engine answers")]
+async fn plant_ready_launch_with_answering_engine(world: &mut E2eWorld) {
+    world.mock = Some(MockServer::start(OOM_LAUNCH_MODEL).await);
+    world
+        .command_env
+        .push(("ROCM_E2E_SIMULATE_OOM_LAUNCH", "ready".into()));
+}
+
+/// Opens the interactive serve summary against the planted engine, with any
+/// `extra` flags the user typed after the model. The step without extra flags is
+/// the smoke-failure scenario's (`open_summary_against_failing_engine`), which
+/// serves the same model the same way and so works against either engine.
+async fn open_summary_against_answering_engine(world: &mut E2eWorld, extra: &[&str]) {
+    let port = world
+        .mock
+        .as_ref()
+        .expect("no mock engine was started")
+        .port()
+        .to_string();
+    let mut args = vec![
+        "serve",
+        OOM_LAUNCH_MODEL,
+        "--engine",
+        "vllm",
+        "--env-id",
+        "e2e-memory-reservation",
+        "--port",
+        &port,
+    ];
+    args.extend_from_slice(extra);
+    let mut session = TuiSession::spawn(world, &args)
+        .unwrap_or_else(|error| panic!("failed to open interactive serve summary: {error}"));
+    session
+        .wait_for_exit(interactive_summary_timeout())
+        .await
+        .unwrap_or_else(|error| panic!("interactive serve summary failed: {error}"));
+    world.tui = Some(session);
+}
+
+#[when(
+    "the user opens the interactive serve summary against that engine asking for a 0.8 memory reservation"
+)]
+async fn open_summary_asking_for_a_reservation(world: &mut E2eWorld) {
+    open_summary_against_answering_engine(world, &["--gpu-memory-utilization", "0.8"]).await;
+}
+
+/// The `note:` the default prints, as the plain and the attached outputs print it
+/// (`print_shared_memory_default_note`), whitespace as printed: these outputs are
+/// not wrapped by a terminal.
+const SHARED_MEMORY_DEFAULT_NOTE_LINE: &str = "note: this GPU shares system memory, where vLLM's default reservation (most of the device's memory) can crash the engine at startup; reserving 0.3 instead (--gpu-memory-utilization 0.3).";
+
+#[when("the user serves the model with piped output against that engine")]
+async fn serve_piped_against_answering_engine(world: &mut E2eWorld) {
+    let port = world
+        .mock
+        .as_ref()
+        .expect("no mock engine was started")
+        .port()
+        .to_string();
+    // Not a terminal on stdout, so no interactive summary: the plain output.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-memory-reservation",
+            "--port",
+            &port,
+        ],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[when("the user serves the model on vLLM attached and the scripted engine crashes after startup")]
+async fn serve_attached_on_vllm_with_scripted_engine(world: &mut E2eWorld) {
+    let port = scripted_engine_free_port();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &[
+            "serve",
+            OOM_LAUNCH_MODEL,
+            "--engine",
+            "vllm",
+            "--env-id",
+            "e2e-attached-reservation",
+            "--port",
+            &port,
+            "--verbose",
+        ],
+    );
+    world.scripted_service_id = parse_service_id_from_output(&stdout);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the serve output says vLLM was given a smaller memory reservation")]
+async fn assert_serve_output_names_the_default(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert_scripted_hook_was_reached(&output);
+    assert_eq!(
+        output.matches(SHARED_MEMORY_DEFAULT_NOTE_LINE).count(),
+        1,
+        "the serve output must carry the default's note once:\n{output}"
+    );
+    // The note and the state it describes, together: the reservation the note
+    // names is the one the recorded launch has.
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec!["0.3".to_owned()],
+        "the note names a reservation the launch was not given"
+    );
+}
+
+/// The `--gpu-memory-utilization` values among the launched service's recorded
+/// engine-recipe flags, in order. What the engine is started with, read from the
+/// record the launch wrote rather than from anything printed.
+fn recorded_memory_reservations(world: &E2eWorld) -> Vec<String> {
+    let record = launched_service_record(world);
+    let Some(recipe) = record["engine_recipe_json"].as_str() else {
+        return Vec::new();
+    };
+    let recipe: serde_json::Value =
+        serde_json::from_str(recipe).expect("the recorded engine recipe is JSON");
+    let flags: Vec<&str> = recipe["required_flags"]
+        .as_array()
+        .map(|flags| flags.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    flags
+        .windows(2)
+        .filter(|pair| pair[0] == "--gpu-memory-utilization")
+        .map(|pair| pair[1].to_owned())
+        .collect()
+}
+
+#[then("the deployment summary says vLLM was given a smaller memory reservation")]
+async fn assert_summary_names_the_default_reservation(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    // Whitespace-free, so a soft-wrapped row cannot split the phrase. The note is
+    // only this line, so a summary that merely contains the flag name elsewhere
+    // would not satisfy it.
+    let screen_text = screen_without_whitespace(&screen);
+    assert!(
+        screen_text.contains("thisGPUsharessystemmemory"),
+        "the summary must say the GPU shares system memory:\n{screen}"
+    );
+    assert!(
+        screen_text.contains("reserving0.3instead(--gpu-memory-utilization0.3)"),
+        "the summary must say which reservation was used:\n{screen}"
+    );
+    // A modal claim about the default, not a report of a crash: the launch this
+    // note is printed on has not failed.
+    assert!(
+        screen_text.contains("(mostofthedevice'smemory)cancrashtheengineatstartup")
+            && !screen_text.contains("hascrashed"),
+        "the note must say what the default can do, not that it crashed this launch:\n{screen}"
+    );
+}
+
+#[then(regex = r"^the launched vLLM server was started with a (\d\.\d) memory reservation$")]
+async fn assert_launch_was_given_reservation(world: &mut E2eWorld, fraction: String) {
+    assert_eq!(
+        recorded_memory_reservations(world),
+        vec![fraction],
+        "the engine must be started with exactly the one reservation the summary names"
+    );
+}
+
+#[then("the launched vLLM server was left on vLLM's own memory reservation")]
+async fn assert_launch_was_left_on_vllm_default(world: &mut E2eWorld) {
+    assert_eq!(
+        recorded_memory_reservations(world),
+        Vec::<String>::new(),
+        "no --gpu-memory-utilization may be passed when no default applies to this host"
+    );
+}
+
+#[then("the out-of-memory advice describes vLLM's own default reservation")]
+async fn assert_oom_advice_describes_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch on vLLM's own default is told what that default is:\n{screen}"
+    );
+    assert_eq!(
+        recorded_memory_reservations(world),
+        Vec::<String>::new(),
+        "this launch carried no reservation, which is what makes that advice true of it"
+    );
+}
+
+#[then("the out-of-memory advice does not repeat the reservation the summary announced")]
+async fn assert_oom_advice_does_not_repeat_the_announced_reservation(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    let flattened = screen_without_whitespace(&screen);
+    // The announcement is on the screen (the step before this one asserts it), and
+    // the post-failure hint that would say the same thing again is not.
+    assert!(
+        flattened.contains("ranoutofGPUmemory"),
+        "the summary must still say this attempt ran out of GPU memory:\n{screen}"
+    );
+    assert!(
+        !flattened.contains("rocm-clialreadylimitedvLLM"),
+        "the out-of-memory note repeated what the summary announced before the launch:\n{screen}"
+    );
+}
+
+#[then("the out-of-memory advice does not describe vLLM's own default reservation")]
+async fn assert_oom_advice_omits_the_vllm_default(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        !screen_without_whitespace(&screen).contains("vLLMreserves~90%"),
+        "a launch limited to a smaller reservation was told vLLM's default is ~90%:\n{screen}"
+    );
+}
+
+#[then("the deployment summary does not mention a default memory reservation")]
+async fn assert_summary_has_no_default_reservation_note(world: &mut E2eWorld) {
+    let screen = world
+        .tui
+        .as_ref()
+        .expect("no interactive serve summary")
+        .screen_text();
+    assert!(
+        !screen_without_whitespace(&screen).contains("sharessystemmemory"),
+        "no default-reservation note may appear when no default was applied:\n{screen}"
+    );
 }
 
 #[then("the deployment summary says the smoke test failed and does not call the service ready")]
@@ -4871,7 +5240,7 @@ fn selected_engine(output: &str) -> &str {
 }
 
 /// A distinctive substring of a model id that appears in the served endpoint's
-/// `/v1/models` response, for [`model_is_ready`]'s containment check. Strips the
+/// `/v1/models` response, for [`model_is_ready`]'s readiness check. Strips the
 /// `org/` prefix and the `-GGUF` catalog marker so a resolved catalog id
 /// (`Qwen3-4B-Instruct-2507-GGUF`) matches the concrete artifact the endpoint
 /// reports (`Qwen3-4B-Instruct-2507-Q4_K_M.gguf`) — both share the base
@@ -5619,7 +5988,9 @@ fn parse_service_id_from_output(output: &str) -> Option<String> {
 /// Guard against a binary built without `rocm/e2e-test-hooks`: without that
 /// feature `ROCM_E2E_SCRIPTED_ENGINE` does not exist, so serving falls through
 /// to the ordinary no-GPU pre-flight refusal instead of reaching the scripted
-/// engine — the same failure mode (and the same guard shape)
+/// engine. The scenarios armed by `ROCM_E2E_SIMULATE_OOM_LAUNCH` use the same
+/// check for the same refusal, with `rocm/e2e-oom-fault-injection` as the
+/// feature that hook needs — the same failure mode (and the same guard shape)
 /// `assert_lemonade_preparation_retry_is_bounded` already checks for.
 fn assert_scripted_hook_was_reached(output: &str) {
     assert!(

@@ -276,6 +276,23 @@ The check has two side effects:
 
 The probe and the upgrade each have a five-minute timeout.
 
+When the install discovered a `flash-attn` build (including the plain wheel
+that replaces a cross-line one), it then checks that the wheel loads. The
+check runs in the runtime's own interpreter, under the environment the server
+is launched with. It imports `flash_attn_2_cuda` and runs a small fp16
+`flash_attn_func` forward on a visible GPU. An import or forward that fails
+fails the install, and the message names the wheel file. The index serves
+`flash-attn` without a ROCm local version, so a rebuild of the same release
+replaces the wheel under the same name; this check is what notices one that no
+longer loads. The same check runs on a repeat `rocm engines install vllm`
+against a runtime on a discovery line that needs no install, so a wheel that
+failed once is not reported as installed on the next run. With no GPU visible, or a torch that does not import, the
+install keeps going with a warning that the wheel was not exercised. The
+check never runs the forward on the CPU. The install warnings also name the
+wheel file, the sha256 the index lists for that file (or why it is
+unavailable), and whether the version carries a ROCm tag. The check pins no
+hash and refuses no wheel.
+
 `flash-attn` and `amd-aiter` are the exception to the per-package series match
 above. The vLLM wheel declares the exact builds of both that it was built
 against, and the index keeps publishing newer ones it does not accept (for
@@ -422,9 +439,10 @@ vLLM claims a fixed fraction of each GPU's **total** video RAM (VRAM) for
 weights plus KV cache. The fraction is not based on the free VRAM, and it is not
 scaled to the model. On a large card, a small model therefore still reserves a large slice.
 
-ROCm CLI sets no `--gpu-memory-utilization` of its own, so vLLM's own default
-applies unless a value comes from somewhere else: either a model's catalog
-recipe or, taking precedence over it, the flag below:
+ROCm CLI sets no `--gpu-memory-utilization` of its own on a discrete GPU, so
+vLLM's own default applies unless a value comes from somewhere else: either a
+model's catalog recipe or, taking precedence over it, the flag below. The one
+exception is an APU whose GPU shares system memory, described next:
 
 ```bash
 rocm serve <model> --engine vllm --gpu-memory-utilization 0.3 --managed
@@ -437,8 +455,80 @@ serve output, for other engines. An out-of-range or unparsable value fails the
 command instead of falling back silently.
 
 Earlier releases pinned this to `0.80` to leave display or WSL headroom. That
-pin is gone, so an unchanged command now reserves vLLM's own (higher) default.
-Pass `--gpu-memory-utilization 0.8` to restore the previous reservation.
+pin is gone, so on a discrete GPU an unchanged command now reserves vLLM's own
+(higher) default; on an APU it reserves 0.3 (see below). Pass
+`--gpu-memory-utilization 0.8` to restore the previous reservation.
+
+### APUs whose GPU shares system memory
+
+On a unified-memory APU (Strix Halo, for example) vLLM's default is a share of
+the machine's memory, not of a card's own: on a 108 GiB device it sized a ~98 GiB
+KV cache for a 0.6B model, and on a Strix Halo under WSL2 that crashed the engine
+during startup in 3 of 4 runs at the default, with
+`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (see
+[#1132](https://github.com/ROCm/rocm-cli/issues/1132)). The same host served in both
+runs it was given `--gpu-memory-utilization 0.3`. That is one report, the one
+[GPU memory faults while the KV cache is filled](#gpu-memory-faults-while-the-kv-cache-is-filled)
+describes below: its "three of three later runs" are three of those four, the
+fourth being an earlier immediate retry that passed.
+
+So when the host's GPU is an APU part and you pass no `--gpu-memory-utilization`
+(and the model's recipe sets none), `rocm serve` starts vLLM with 0.3 and prints
+a `note:` saying it did. This is a workaround for that fault, not a tuned value:
+the fault is not proven to depend on the size, and 0.3 is the only fraction that
+was reported to work. Pass `--gpu-memory-utilization 0.8` (or any fraction in
+`(0, 1]`) to choose your own; an explicit value is never changed.
+
+The reservation covers the weights plus the KV cache, so 0.3 of the machine's
+memory is also a ceiling on the model: a model larger than that share (a 32B
+FP8 model on a 108 GiB pool, for example) fails to start under the default.
+Raise the value with `--gpu-memory-utilization` for such a model; the `note:`
+`rocm serve` prints about the default says so. The out-of-memory advice shown
+after a failed start follows what the launch ran with: for a launch that
+`rocm serve` limited to 0.3 it says so and suggests a value below 0.3, or freeing
+memory other applications hold, instead of describing vLLM's own ~90% default.
+
+A vLLM server for the same model that is already running with the recipe you
+ask for, for example one started before this default existed, is reused as it is:
+the default is not added to the request, so it cannot make `rocm serve` refuse
+the running server over "different serve options". Whether the default is added
+is settled from the matching server the launch finds while it holds the launch
+lock, in the same step that decides between reusing a server and spawning one
+(`apps/rocm/src/service_launch/launch_recipe.rs`), and not from an earlier look: a server that
+exits after `rocm serve` starts but before the lock is taken does not cost the
+new launch its default.
+
+It applies only when `rocm serve` can attribute the APU to the server's GPU. The
+host's one detected target names a part (the lowest-numbered GPU in the kernel's
+compute topology, read without any GPU visibility mask), not necessarily the GPU
+the server will use, so the default is not applied, and vLLM keeps its own, in
+either of these cases:
+
+- More than one GPU is usable (a discrete GPU beside the APU). "Usable" is
+  `rocm_core::usable_amd_gpu_indices`: the GPUs in the kernel's compute topology
+  after the visibility mask. Pinning the launch with `--gpu <index>` does not
+  change the count: on a host with an APU and a discrete card and no mask, that
+  launch keeps vLLM's default even when the index is the APU's, because nothing
+  here says which of the usable GPUs the detected target names.
+- `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever it leaves.
+  On an APU beside a discrete card, a mask keeping only the discrete card also
+  leaves one usable GPU while the target still names the APU, so one GPU after the
+  mask does not say which GPU it is, and applying the default would cap a discrete
+  card at the APU's share. Telling the two apart would mean re-applying the mask to
+  the topology in HIP order, which `rocm serve` does not do. The cost is that an
+  APU-only host that sets a mask keeps vLLM's default too; pass
+  `--gpu-memory-utilization` there to choose a value.
+
+When the usable set cannot be read at all and no mask is set, it counts as one GPU
+and the default is applied: `rocm serve` fails open there, because the APU target
+is then the only evidence it has. In practice that is a Linux host whose kernel
+compute topology and DRM devices are both unreadable. Native Windows, the other
+platform without the topology, does not reach this decision: `rocm serve` refuses
+vLLM there before the usable GPUs are read, and WSL2 reads them through its own
+probe.
+
+The default is also not added when the model's catalog recipe already sets
+`--gpu-memory-utilization`: the recipe's value is kept, as an explicit flag's is.
 
 ### Shared or busy GPUs
 
@@ -461,7 +551,17 @@ a tiny model. ROCm CLI helps in three ways:
 - **Out-of-memory (OOM) failures hint the workaround.** When a startup failure log shows an
   out-of-memory error, the failure message suggests retrying with a smaller
   reservation, such as `--gpu-memory-utilization 0.5`, or targeting a less busy
-  GPU with `--gpu <index>`. It also points to `rocm diagnose --symptom '<the
+  GPU with `--gpu <index>`. That wording is for a launch on vLLM's own default
+  reservation. A launch that carried a reservation is told the fraction it had
+  and to go below it. The summary `rocm serve` prints says that `rocm-cli`
+  applied the fraction when it did so itself on a GPU that shares system memory,
+  once, in the note announcing the default, which its out-of-memory note then
+  does not repeat;
+  the vLLM engine's own failure message reads only its argv and cannot tell a
+  default from a chosen value, so it states that the launch ran with the fraction
+  and not who chose it. `rocm diagnose`, which reads a
+  pasted error and not a launch, adds that on such a GPU `rocm serve` already
+  reserves 0.3. It also points to `rocm diagnose --symptom '<the
   error>'` for the full conditional remediation (busy GPU versus a model that
   does not fit). "Shows an out-of-memory error" means a line carrying an allocator-shaped
   signature: `HIP out of memory`, `CUDA out of memory`, `hipErrorOutOfMemory`,
@@ -697,8 +797,11 @@ intermittently crashed the engine right after `GPU KV cache size: ...`, with
 `GPU stall detected ... possible device memory fault`,
 `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` in the KV-cache zero fill and
 `torch.AcceleratorError: illegal memory access` in `create_kv_cache_views`.
-Three of three later runs failed at the default and two of two passed with
-`--gpu-memory-utilization 0.3`. The cause is not established; it is thought to be
+Three of three later runs failed at the default (an earlier immediate retry had
+passed, so 3 of 4 in all) and two of two passed with
+`--gpu-memory-utilization 0.3`. This is the report that [APUs whose GPU shares
+system memory](#apus-whose-gpu-shares-system-memory) turns into a default. The
+cause is not established; it is thought to be
 in the runtime's memory mapping or the torch/HIP build, not in rocm-cli.
 
 The `GPU stall detected`, `HSA_STATUS_ERROR_` and `illegal memory access` lines are
@@ -716,7 +819,9 @@ is looked for anywhere in the paste, not on the fault line itself, so a paste th
 mentions vLLM and also holds another program's fault gets the same verdict. The fix
 is print-only: `rocm fix fix-24-vllm-gpu-memory-fault` prints
 `rocm serve <model> --engine vllm --gpu-memory-utilization 0.3` and changes
-nothing. That is a workaround that asks for less memory. If the engine still
+nothing. That is a workaround that asks for less memory. On a GPU that shares
+system memory `rocm serve` already applies 0.3 when you chose no value, so there
+the plan also prints a command with a smaller fraction to try. If the engine still
 faults at a small value, the fault is below vLLM, so report it with the runtime
 version and the full log.
 

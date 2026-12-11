@@ -84,8 +84,8 @@ repository.
 | block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block-padding | 0.3.3 | MIT OR Apache-2.0 |
 | blocking | 1.6.2 | Apache-2.0 OR MIT |
-| bollard | 0.21.1 | Apache-2.0 |
-| bollard-stubs | 1.53.1-rc.29.3.1 | Apache-2.0 |
+| bollard | 0.22.0 | Apache-2.0 |
+| bollard-stubs | 1.57.0-rc.29.10.0 | Apache-2.0 |
 | bstr | 1.12.3 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 |
 | by_address | 1.2.1 | MIT OR Apache-2.0 |
@@ -95,15 +95,15 @@ repository.
 | bytes | 1.12.0 | MIT |
 | castaway | 0.2.4 | MIT |
 | cbc | 0.1.2 | MIT OR Apache-2.0 |
-| cc | 1.11.3 | MIT OR Apache-2.0 |
+| cc | 1.12.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.1.1 | MIT |
 | cfg_aliases | 0.2.1 | MIT |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | chrono | 0.4.45 | MIT OR Apache-2.0 |
 | cipher | 0.4.4 | MIT OR Apache-2.0 |
-| clap | 4.6.9 | MIT OR Apache-2.0 |
-| clap_builder | 4.6.7 | MIT OR Apache-2.0 |
+| clap | 4.6.10 | MIT OR Apache-2.0 |
+| clap_builder | 4.6.10 | MIT OR Apache-2.0 |
 | clap_complete | 4.6.12 | MIT OR Apache-2.0 |
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
@@ -185,7 +185,7 @@ repository.
 | fastrand | 2.4.1 | Apache-2.0 OR MIT |
 | filedescriptor | 0.8.3 | MIT |
 | filetime | 0.2.29 | MIT/Apache-2.0 |
-| find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
+| find-msvc-tools | 0.1.17 | MIT OR Apache-2.0 |
 | finl_unicode | 1.4.0 | (MIT OR Apache-2.0) AND Unicode-DFS-2016 |
 | fixedbitset | 0.4.2 | MIT/Apache-2.0 |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 |
@@ -231,7 +231,7 @@ repository.
 | humantime | 2.4.0 | MIT OR Apache-2.0 |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 |
 | hyper | 1.10.1 | MIT |
-| hyper-named-pipe | 0.1.0 | Apache-2.0 |
+| hyper-named-pipe | 0.1.1 | Apache-2.0 |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.20 | MIT |
 | hyperlocal | 0.9.1 | MIT |
@@ -478,7 +478,7 @@ repository.
 | synthez | 0.4.0 | BlueOak-1.0.0 |
 | synthez-codegen | 0.4.0 | BlueOak-1.0.0 |
 | synthez-core | 0.4.0 | BlueOak-1.0.0 |
-| sysinfo | 0.40.4 | MIT |
+| sysinfo | 0.40.5 | MIT |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 |
 | tar | 0.4.46 | MIT OR Apache-2.0 |
@@ -505,7 +505,7 @@ repository.
 | tokio-rustls | 0.26.4 | MIT OR Apache-2.0 |
 | tokio-tungstenite | 0.28.0 | MIT |
 | tokio-util | 0.7.20 | MIT |
-| toml | 1.2.2+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.25.12+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -635,7 +635,7 @@ repository.
 | zerotrie | 0.2.4 | Unicode-3.0 |
 | zerovec | 0.11.6 | Unicode-3.0 |
 | zerovec-derive | 0.11.3 | Unicode-3.0 |
-| zip | 9.8.2 | MIT |
+| zip | 9.9.0 | MIT |
 | zlib-rs | 0.6.7 | Zlib |
 | zmij | 1.0.21 | MIT |
 | zopfli | 0.8.3 | Apache-2.0 |

@@ -82,6 +82,16 @@ syn = { version = "3", default-features = false, features = ["full", "parsing", 
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "linux-tmpfs"] }
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
+# Dependencies keep only line tables in dev and test builds (`test` inherits
+# `dev`), which takes their full debug info out of `target/debug`: a panic
+# backtrace still names the file and line of a dependency frame, but a debugger
+# may not show locals, arguments or types in dependency code. `"*"` matches only
+# non-workspace packages, so the workspace's own crates keep full debug info.
+# Dependency build scripts and proc macros, and the crates only they use, get
+# line tables too, where Cargo's default for them is none.
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
 [workspace.lints.rust]
 # `deny` (not `forbid`) so the few functions doing platform FFI can opt back in
 # with a documented `#[allow(unsafe_code)]`; everything else is denied.

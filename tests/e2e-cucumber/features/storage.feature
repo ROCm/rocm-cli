@@ -20,3 +20,25 @@ Feature: Storage cleanup
     When the user removes the downloaded files without confirming
     Then the removal is refused and the user is told to confirm explicitly
     And the downloaded file is still there
+
+  # The assistant reads the same report through its `rocm_command` tool (here
+  # without a model, through the hidden `rocm mcp-call`). Both classifiers call
+  # `storage report` read-only, but the chat's in-process executor had no arm for
+  # it and refused it as unsupported.
+  @id:storage-assistant-reads-the-disk-report
+  Scenario: storage-02 - The assistant can read what ROCm CLI keeps on disk
+    When the assistant asks what ROCm CLI is keeping on disk
+    Then the report says which of its folders can be downloaded again
+
+  # `rocm storage report` also measures two caches it shares with other tools,
+  # uv's and Hugging Face's, and walks the real ones under the user's home unless
+  # told otherwise. They can hold gigabytes, and the harness runs a step on the
+  # one thread every concurrent scenario is polled on, so a report that walked
+  # them held every dashboard scenario beside it past its quit timeout. The
+  # report scenarios therefore give it caches of their own, and this plants a
+  # file in each and pins that the report measures those and no others.
+  @id:storage-report-measures-the-scenarios-own-shared-caches
+  Scenario: storage-03 - The disk report measures the scenario's own copies of the caches shared with other tools
+    Given the caches shared with other tools hold a file each
+    When the user asks what ROCm CLI is keeping on disk
+    Then the report measures the scenario's own copies of the caches shared with other tools

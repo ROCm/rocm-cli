@@ -34,7 +34,35 @@ use tokio::time::Instant;
 
 /// How many times the timeout a loop may run in wall-clock time, however much
 /// of it was stalled.
-pub const WALL_CLOCK_CAP_FACTOR: u32 = 4;
+///
+/// The stall is not rare or short. Every `rocm` a step runs synchronously holds
+/// the one thread the suite's up to 64 concurrent scenarios are polled on, so
+/// a dashboard scenario's quit wait is not polled again until the others have
+/// finished the commands they were in. The report of a green mock run on
+/// `main` has dashboard quit steps lasting 109 to 127 s, against a 30 s
+/// timeout, so a cap of four timeouts (120 s) left no margin: the same step
+/// went over it on about one `main` run in nine. Ten times leaves room for the
+/// suite to grow, and still ends a loop that is waiting on a dashboard that is
+/// not going to answer well inside the job's 15-minute timeout.
+pub const WALL_CLOCK_CAP_FACTOR: u32 = 10;
+
+/// How many recording entries `gap` apart keep a replay playing for longer than
+/// the wall-clock cap of a loop whose timeout is `timeout`, plus a minute.
+///
+/// A dashboard replaying a recording forgets its latest snapshot the moment the
+/// recording ends, so a scenario that reads the screen after that finds none.
+/// One wait can last as long as the cap, because it is not polled while the
+/// suite's other steps run (see [`WALL_CLOCK_CAP_FACTOR`]). A scenario with
+/// several waits can still outlast the recording, as it could the old two-minute
+/// one; this makes that far less likely and does not rule it out. The first
+/// entry plays at once, so the recording lasts one gap less than its entries
+/// span: the count has one more entry than there are gaps to cover.
+#[must_use]
+pub fn replay_entries_outlasting_cap(timeout: Duration, gap: Duration) -> u64 {
+    let cap = timeout.saturating_mul(WALL_CLOCK_CAP_FACTOR) + Duration::from_mins(1);
+    let gaps = cap.as_nanos().div_ceil(gap.as_nanos().max(1));
+    u64::try_from(gaps + 1).unwrap_or(u64::MAX)
+}
 
 /// How late a wait's timer may fire and still count as polling, not a stall.
 ///
@@ -323,7 +351,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn the_wall_clock_cap_ends_a_loop_that_keeps_stalling() {
         // Every wait stalls for 1 s against a 100 ms timeout, so each one moves
-        // the deadline past the time it took, and only the 400 ms cap ends it.
+        // the deadline past the time it took, and only the 1 s cap ends it.
         // The outer timeout fails the test, instead of hanging it, if the cap
         // never fires.
         let mut deadline = PolledDeadline::start(timing(100));
@@ -347,14 +375,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_budget_is_cut_to_the_wall_clock_cap_once_stalls_pass_it() {
-        // A 380 ms stall against a 100 ms timeout credits 325 ms, so the
-        // deadline is 425 ms, past the 400 ms cap. A wait that asks for 10 s
+        // A 980 ms stall against a 100 ms timeout credits 925 ms, so the
+        // deadline is 1025 ms, past the 1000 ms cap. A wait that asks for 10 s
         // must get only the 20 ms left before the cap, and end there; cut to
-        // the deadline alone, it would get 45 ms and end at 425 ms.
+        // the deadline alone, it would get 45 ms and end at 1025 ms.
         let mut deadline = PolledDeadline::start(timing(100));
         let started = Instant::now();
         let cap = Duration::from_millis(100) * WALL_CLOCK_CAP_FACTOR;
-        let stall = Duration::from_millis(380);
+        let stall = Duration::from_millis(980);
         deadline
             .run(ticking_wait(Duration::ZERO, stall, || false))
             .await;
@@ -382,6 +410,41 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stall_of_several_timeouts_does_not_end_a_loop_that_resumes() {
+        // The suite's synchronous steps hold its one polling thread for as long
+        // as they run, and on a loaded runner that has been more than the old
+        // cap of four timeouts. A 450 ms stall against a 100 ms timeout must
+        // leave the loop alive: the dashboard it is waiting on never stopped
+        // answering, the loop was simply not run.
+        let mut deadline = PolledDeadline::start(timing(100));
+        deadline
+            .run(ticking_wait(
+                Duration::ZERO,
+                Duration::from_millis(450),
+                || false,
+            ))
+            .await;
+        assert_eq!(deadline.expired(), None);
+        assert!(
+            deadline.budget(Duration::from_secs(10)) > Duration::ZERO,
+            "the loop must still get time to answer"
+        );
+    }
+
+    #[test]
+    fn a_replay_recording_outlasts_the_longest_wait() {
+        let timeout = Duration::from_secs(30);
+        let gap = Duration::from_secs(2);
+        let entries = super::replay_entries_outlasting_cap(timeout, gap);
+        // The first entry plays at once, so `entries` entries last one gap fewer.
+        let playing = gap * u32::try_from(entries - 1).expect("a handful of entries");
+        assert!(
+            playing >= timeout * WALL_CLOCK_CAP_FACTOR + Duration::from_mins(1),
+            "{entries} entries play for {playing:?}"
+        );
+    }
+
     #[test]
     fn the_report_names_only_time_the_step_went_unpolled() {
         let timeout = Duration::from_secs(30);
@@ -404,11 +467,11 @@ mod tests {
         assert_eq!(
             Expiry::WallClock {
                 timeout,
-                cap: Duration::from_mins(2),
+                cap: Duration::from_mins(5),
                 stalled: Duration::from_secs(100)
             }
             .to_string(),
-            "the 120s wall-clock cap (4x the 30s timeout); the harness left this step unpolled for 100s of it"
+            "the 300s wall-clock cap (10x the 30s timeout); the harness left this step unpolled for 100s of it"
         );
     }
 }

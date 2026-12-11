@@ -21,6 +21,7 @@
 //! It stays black-box: it drives the compiled binary and reads its terminal
 //! output, importing nothing from the product crates.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -33,6 +34,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 use e2e_cucumber::paced_download::is_intermediate_download_progress_frame;
 use e2e_cucumber::panic_capture::panic_message;
+use e2e_cucumber::pty_parent_env::apply_terminal_env;
 use e2e_cucumber::quit_and_wait::{ExitPoll, QuitError, quit_and_wait as retry_quit_and_wait};
 use e2e_cucumber::reader_failure::{ReaderFailure, ReaderFailureObservation};
 use e2e_cucumber::send_until::{RetryTiming, TerminalState, send_until as retry_send_until};
@@ -309,53 +311,35 @@ impl TuiSession {
             }
             cmd.cwd(dir);
         }
-        // Inherit the parent environment first, then overlay the isolation and
-        // deterministic-terminal vars — mirroring how the piped `run_rocm` path
-        // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries. One deliberate difference: this path drops the
-        // caller's `RUST_LOG`, which piped runs still inherit.
-        for (key, value) in std::env::vars_os() {
-            cmd.env(key, value);
-        }
-        // Steps read the client log and count the info-level lines `rocm`
-        // writes under its default filter, which a `RUST_LOG` in the shell
-        // running the suite would replace (e.g. `warn` drops every such line).
-        // Removed before the overlays below, so a scenario that sets its own
-        // filter still can.
-        cmd.env_remove("RUST_LOG");
-        for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
-            cmd.env(key, value);
-        }
-        // Behavioural fixtures attached by Given steps apply to PTY commands too,
-        // just as they do to the piped `run_rocm_with_scenario_env` path.
-        for (key, value) in &world.command_env {
-            cmd.env(key, value);
-        }
-        // Caller-supplied overrides win over the scenario's own isolation
-        // (e.g. a `Given` step's HOME/SHELL for state it planted itself), but
-        // deliberately stay *above* the provider-credential strip below, so no
-        // `extra_env` entry can reinstate a credential and select a cloud
-        // backend for a journey that is meant to be deterministic local chat.
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-        // Provider configuration changes product startup semantics: a host API
-        // key or endpoint suppresses local managed-service detection. These PTY
-        // journeys exercise deterministic local/mock chat, so do not let the
-        // developer's shell or CI credential environment select a cloud backend.
-        for key in [
-            "ROCMDASH_CHAT_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "ANTHROPIC_API_KEY",
-        ] {
-            cmd.env_remove(key);
-        }
-        // Deterministic terminal type; the PTY ioctl size above is authoritative
-        // for crossterm, with COLUMNS/LINES as a belt-and-braces fallback.
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLUMNS", COLS.to_string());
-        cmd.env("LINES", ROWS.to_string());
+        // The child's environment is `apply_terminal_env`'s: the order of its
+        // layers and what a PTY must not inherit are decided there, where a
+        // plain `#[test]` can cover them. The scenario layer is assembled here:
+        // the world's isolation, the PTY-only isolation, then the `Given`
+        // fixtures (which apply to PTY commands as they do to the piped
+        // `run_rocm_with_scenario_env` path). `extra_env` is the caller's own
+        // overrides, e.g. a `Given` step's HOME/SHELL for state it planted.
+        let scenario = world
+            .isolate_env()
+            .into_iter()
+            .chain(world.pty_env())
+            .map(|(key, value)| (OsString::from(key), value))
+            .chain(
+                world
+                    .command_env
+                    .iter()
+                    .map(|(key, value)| (OsString::from(key), value.clone())),
+            );
+        let step_overrides = extra_env
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        apply_terminal_env(
+            &mut cmd,
+            std::env::vars_os(),
+            scenario,
+            step_overrides,
+            ROWS,
+            COLS,
+        );
 
         let mut child = pair
             .slave

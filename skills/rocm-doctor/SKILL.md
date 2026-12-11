@@ -320,7 +320,7 @@ this check prevents.
      changes nothing.
 
    [reference.md](reference.md)'s table marks the entries that are not print-only.
-   The other 26 are **print-only** on every host (bootloader, kernel, reinstall,
+   The other 27 are **print-only** on every host (bootloader, kernel, reinstall,
    Windows driver, …): the CLI never performs those.
 
    To apply an `auto` fix, or a `needs-argument` fix with its argument, go in this
@@ -432,7 +432,10 @@ the error line no vLLM entry can match; step 2 judges what comes back.
   separate line: the match then fails, and a bare `torch.OutOfMemoryError` does not
   match either. Relay both cases the CLI returns: lowering the reservation helps
   only on a shared or busy GPU, and a model that does not fit needs a smaller or
-  quantized model.
+  quantized model. On a GPU that shares system memory (an APU such as Strix Halo)
+  `rocm serve` already applies 0.3 when no value was chosen, so there "lower" means
+  below 0.3, or freeing memory other applications hold, which is what the plan's
+  `<fraction below 0.3>` command asks for, not its 0.5.
 - **OSError or ImportError at engine start** (`fix-17-torch-dlpack`, Linux and
   WSL2). Pass the exact error line, for example one naming `libtorch_cuda.so`; no
   `vllm` mention is needed. Relay the confidence the CLI reports: a paste of only
@@ -464,9 +467,12 @@ the error line no vLLM entry can match; step 2 judges what comes back.
   engine was not named, ask for the log lines or the engine rather than concluding
   there is nothing to find. Relay the plan and
   say what it is: a smaller `--gpu-memory-utilization` is a workaround that
-  avoided the fault in the report this entry came from, not a repair, and a
-  failure that persists at a small value belongs to the GPU runtime or driver
-  stack, so ask for the runtime version and the full log before routing it.
+  avoided the fault in the report this entry came from, not a repair. On a GPU
+  that shares system memory `rocm serve` already applies 0.3 when no value was
+  chosen, so there "smaller" means below 0.3, which is what the plan's last
+  command asks for. A failure that persists at a small value belongs to the GPU
+  runtime or driver stack, so ask for the runtime version and the full log before
+  routing it.
 
 Native Windows gets no match from any of them, because the vLLM engine does not
 run there. Do not route that user to an issue tracker, whatever else matched; step

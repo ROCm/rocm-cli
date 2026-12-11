@@ -533,6 +533,11 @@ fn run_rocm_capture_for_paths(
     rocm_core::run_rocm_capture_with_env(args, &env, timeout)
 }
 
+/// Runs a read-only `rocm` command in-process and wraps the result as a capture.
+///
+/// `_timeout` is not applied: an in-process arm takes no deadline. That is why
+/// `remote targets` and `remote status`, which wait on `tailscale` and on ssh,
+/// have no arm (see the end of [`in_process_read_only_arm`]).
 fn run_rocm_command_for_paths(
     paths: &AppPaths,
     args: &[String],
@@ -547,6 +552,14 @@ fn run_rocm_command_for_paths(
             stdout,
             String::new(),
         )),
+        // A command with an arm that ran and failed reports its own error, with
+        // the command it ran; "not implemented" is for a command with no arm.
+        Err(error) if in_process_read_only_arm(args).is_some() => Err(error).with_context(|| {
+            format!(
+                "read-only assistant command failed: {}",
+                format_structured_tool_call("rocm", args)
+            )
+        }),
         Err(error) => Err(error).with_context(|| {
             format!(
                 "read-only assistant command is not implemented in-process: {}",
@@ -556,19 +569,48 @@ fn run_rocm_command_for_paths(
     }
 }
 
+/// A read-only `rocm` command the assistant may run in-process, chosen but not
+/// yet run: what [`in_process_read_only_arm`] returns for an argv it has an arm
+/// for.
+type InProcessRead<'a> = Box<dyn FnOnce(&AppPaths, &RocmCliConfig) -> Result<String> + 'a>;
+
+fn arm<'a>(
+    run: impl FnOnce(&AppPaths, &RocmCliConfig) -> Result<String> + 'a,
+) -> Option<InProcessRead<'a>> {
+    Some(Box::new(run))
+}
+
 pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -> Result<String> {
     let config = RocmCliConfig::load(paths).unwrap_or_default();
+    match in_process_read_only_arm(args) {
+        Some(run) => run(paths, &config),
+        None if args.is_empty() => bail!("rocm command requires at least one argument"),
+        None => bail!(
+            "unsupported in-process read-only rocm command: {}",
+            format_structured_tool_call("rocm", args)
+        ),
+    }
+}
+
+/// The arm that runs `args` in-process, or `None` for a command this executor
+/// has no arm for. Choosing an arm runs nothing, so a test can ask whether a
+/// command the classifiers call read-only has one.
+///
+/// A command the classifiers admit and nothing here runs is refused as
+/// unsupported only when the assistant tries to run it. The `tool_policy.rs`
+/// test `every_rocm_command_path_has_an_agreed_assistant_disposition` checks,
+/// for each command path and flags aside, how the classifiers and this executor
+/// line up: they agree except where a row of its table records the difference.
+pub(crate) fn in_process_read_only_arm(args: &[String]) -> Option<InProcessRead<'_>> {
     match args {
-        [] => bail!("rocm command requires at least one argument"),
-        [command] if command.eq_ignore_ascii_case("examine") => {
-            render_examine_text_with_paths(paths, &config)
-        }
+        [] => None,
+        [command] if command.eq_ignore_ascii_case("examine") => arm(render_examine_text_with_paths),
         [command]
             if command.eq_ignore_ascii_case("version")
                 || command == "--version"
                 || command == "-V" =>
         {
-            Ok(format!("rocm-cli {}\n", cli_version_string()))
+            arm(|_, _| Ok(format!("rocm-cli {}\n", cli_version_string())))
         }
         // `model` / `models` render what `rocm model` prints in a terminal —
         // the curated recommendation list. They used to render the
@@ -589,128 +631,130 @@ pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -
         [command]
             if command.eq_ignore_ascii_case("model") || command.eq_ignore_ascii_case("models") =>
         {
-            let facts = crate::model_fit::host_model_listing_facts();
-            Ok(render_model_registry_text_with_context_and_host(
-                Some(paths),
-                facts.gpu,
-                facts.host_ram_gib,
-            ))
+            arm(|paths, _| {
+                let facts = crate::model_fit::host_model_listing_facts();
+                Ok(render_model_registry_text_with_context_and_host(
+                    Some(paths),
+                    facts.gpu,
+                    facts.host_ram_gib,
+                ))
+            })
         }
         [command, flag]
             if (command.eq_ignore_ascii_case("model")
                 || command.eq_ignore_ascii_case("models"))
                 && flag.eq_ignore_ascii_case("--verbose") =>
         {
-            let facts = crate::model_fit::host_model_listing_facts();
-            Ok(render_model_registry_verbose_text_with_context_and_host(
-                Some(paths),
-                facts.gpu,
-                facts.host_ram_gib,
-            ))
+            arm(|paths, _| {
+                let facts = crate::model_fit::host_model_listing_facts();
+                Ok(render_model_registry_verbose_text_with_context_and_host(
+                    Some(paths),
+                    facts.gpu,
+                    facts.host_ram_gib,
+                ))
+            })
         }
         [command] if command.eq_ignore_ascii_case("daemon") => {
-            Ok(render_daemon_text(paths, &config))
+            arm(|paths, config| Ok(render_daemon_text(paths, config)))
         }
-        [command] if command.eq_ignore_ascii_case("logs") => Ok(render_logs_text(paths)),
-        [command, rest @ ..] if command.eq_ignore_ascii_case("logs") => {
+        [command] if command.eq_ignore_ascii_case("logs") => {
+            arm(|paths, _| Ok(render_logs_text(paths)))
+        }
+        [command, rest @ ..] if command.eq_ignore_ascii_case("logs") => arm(move |paths, _| {
             let query = parse_optional_query(rest)?;
             Ok(render_logs_browser_text(paths, query.as_deref()))
-        }
-        [command] if command.eq_ignore_ascii_case("runtimes") => {
-            render_runtimes_text(paths, &config)
-        }
+        }),
+        [command] if command.eq_ignore_ascii_case("runtimes") => arm(render_runtimes_text),
         [command, subcommand]
             if command.eq_ignore_ascii_case("runtimes")
                 && subcommand.eq_ignore_ascii_case("list") =>
         {
-            render_runtimes_text(paths, &config)
+            arm(render_runtimes_text)
         }
         [command, subcommand]
             if command.eq_ignore_ascii_case("engines")
                 && subcommand.eq_ignore_ascii_case("list") =>
         {
-            Ok(render_engine_inventory_text_with_paths(Some(paths)))
+            arm(|paths, _| Ok(render_engine_inventory_text_with_paths(Some(paths))))
         }
-        [command] if command.eq_ignore_ascii_case("services") => render_services_text(paths, false),
+        [command] if command.eq_ignore_ascii_case("services") => {
+            arm(|paths, _| render_services_text(paths, false))
+        }
         [command, subcommand]
             if command.eq_ignore_ascii_case("services")
                 && subcommand.eq_ignore_ascii_case("list") =>
         {
-            render_services_text(paths, false)
+            arm(|paths, _| render_services_text(paths, false))
         }
         [command, subcommand, flag]
             if command.eq_ignore_ascii_case("services")
                 && subcommand.eq_ignore_ascii_case("list")
                 && matches!(flag.as_str(), "-a" | "--all") =>
         {
-            render_services_text(paths, true)
+            arm(|paths, _| render_services_text(paths, true))
         }
         [command, subcommand, service_id]
             if command.eq_ignore_ascii_case("services")
                 && matches!(subcommand.to_ascii_lowercase().as_str(), "logs" | "log") =>
         {
-            render_service_logs_text(paths, service_id)
+            arm(move |paths, _| render_service_logs_text(paths, service_id))
         }
-        [command] if command.eq_ignore_ascii_case("automations") => {
-            render_automations_text(paths, &config)
-        }
+        [command] if command.eq_ignore_ascii_case("automations") => arm(render_automations_text),
         [command, subcommand]
             if command.eq_ignore_ascii_case("automations")
                 && subcommand.eq_ignore_ascii_case("list") =>
         {
-            render_automations_text(paths, &config)
+            arm(render_automations_text)
         }
         [command, subcommand]
             if command.eq_ignore_ascii_case("config")
                 && subcommand.eq_ignore_ascii_case("show") =>
         {
-            Ok(render_config_text(paths, &config))
+            arm(|paths, config| Ok(render_config_text(paths, config)))
         }
-        [command] if command.eq_ignore_ascii_case("comfyui") => {
-            comfyui::render_status(paths, &config)
-        }
+        [command] if command.eq_ignore_ascii_case("comfyui") => arm(comfyui::render_status),
         [command, subcommand]
             if command.eq_ignore_ascii_case("comfyui")
                 && subcommand.eq_ignore_ascii_case("status") =>
         {
-            comfyui::render_status(paths, &config)
+            arm(comfyui::render_status)
         }
         [command, subcommand, rest @ ..]
             if command.eq_ignore_ascii_case("comfyui")
                 && matches!(subcommand.to_ascii_lowercase().as_str(), "logs" | "log") =>
         {
-            comfyui::render_logs(
-                paths,
-                parse_optional_lines(rest).unwrap_or(DEFAULT_LOG_TAIL_LINES),
-            )
+            arm(move |paths, _| {
+                comfyui::render_logs(
+                    paths,
+                    parse_optional_lines(rest).unwrap_or(DEFAULT_LOG_TAIL_LINES),
+                )
+            })
         }
         [command, rest @ ..]
             if command.eq_ignore_ascii_case("update")
                 && !rest.iter().any(|arg| arg.eq_ignore_ascii_case("--apply")) =>
         {
-            render_update_text(paths)
+            arm(|paths, _| render_update_text(paths))
         }
         [command, subcommand, rest @ ..]
             if command.eq_ignore_ascii_case("install")
                 && subcommand.eq_ignore_ascii_case("sdk")
                 && rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dry-run")) =>
         {
-            render_install_sdk_dry_run_for_args(paths, rest)
+            arm(move |paths, _| render_install_sdk_dry_run_for_args(paths, rest))
         }
         [command, rest @ ..]
             if command.eq_ignore_ascii_case("uninstall")
                 && rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dry-run")) =>
         {
-            render_uninstall_dry_run(paths, rest)
+            arm(move |paths, _| render_uninstall_dry_run(paths, rest))
         }
-        [command] if command.eq_ignore_ascii_case("setup") => {
-            render_setup_status_text(paths, &config)
-        }
+        [command] if command.eq_ignore_ascii_case("setup") => arm(render_setup_status_text),
         [command, subcommand]
             if command.eq_ignore_ascii_case("setup")
                 && subcommand.eq_ignore_ascii_case("status") =>
         {
-            render_setup_status_text(paths, &config)
+            arm(render_setup_status_text)
         }
         // `install driver` is a read-only call where the command only reports
         // (`chat_install_driver_action`). It runs as a dry run that never
@@ -726,15 +770,41 @@ pub(crate) fn run_rocm_read_only_in_process(paths: &AppPaths, args: &[String]) -
                     arg.eq_ignore_ascii_case("--dkms") || arg.eq_ignore_ascii_case("--dry-run")
                 }) =>
         {
-            let dkms = rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dkms"));
-            crate::driver_install::install_driver(paths, dkms, false, true)
-                .map(|result| result.output)
-                .map_err(|error| error.source)
+            arm(move |paths, _| {
+                let dkms = rest.iter().any(|arg| arg.eq_ignore_ascii_case("--dkms"));
+                crate::driver_install::install_driver(paths, dkms, false, true)
+                    .map(|result| result.output)
+                    .map_err(|error| error.source)
+            })
         }
-        _ => bail!(
-            "unsupported in-process read-only rocm command: {}",
-            format_structured_tool_call("rocm", args)
-        ),
+        // `storage report` only measures folders; the two `remove-*` verbs
+        // delete, so they have no arm here and go through approval.
+        [command] if command.eq_ignore_ascii_case("storage") => {
+            arm(|paths, _| crate::storage::report_output(paths, false))
+        }
+        [command, subcommand]
+            if command.eq_ignore_ascii_case("storage")
+                && subcommand.eq_ignore_ascii_case("report") =>
+        {
+            arm(|paths, _| crate::storage::report_output(paths, false))
+        }
+        [command, subcommand, flag]
+            if command.eq_ignore_ascii_case("storage")
+                && subcommand.eq_ignore_ascii_case("report")
+                && flag.eq_ignore_ascii_case("--json") =>
+        {
+            arm(|paths, _| crate::storage::report_output(paths, true))
+        }
+        // `remote targets` and `remote status` have no arm. `targets` runs the
+        // `tailscale` CLI with no deadline (`tailnet::local_status`) and `status`
+        // opens an ssh session per recorded session with only a connect timeout
+        // (`SshTransport`), and an arm takes no deadline
+        // (`run_rocm_command_for_paths` does not apply its timeout), so a stalled
+        // peer would hold the whole turn. Both classifiers still call them
+        // read-only, so this executor refuses them as unsupported until their
+        // waits are bounded: the dash shows the model that error and `rocm chat`
+        // ends the turn with it. `tool_policy.rs` keeps them in its table as such.
+        _ => None,
     }
 }
 
@@ -1355,6 +1425,57 @@ mod tests {
         assert!(error.contains("read-only assistant command is not implemented in-process"));
         assert!(error.contains("rocm services status"));
         assert!(!paths.data_dir.join("logs").exists());
+    }
+
+    /// No `remote` command has an in-process arm. `targets` and `status` wait on
+    /// other machines and an arm takes no deadline, `doctor` needs approval, and
+    /// `serve`, `attach` and `stop` change another machine.
+    #[test]
+    fn no_remote_command_has_an_in_process_arm() {
+        for items in [
+            &["remote", "targets"][..],
+            &["remote", "targets", "--tag", "gpu"],
+            &["remote", "status"],
+            &["remote", "doctor", "a-machine"],
+            &["remote", "serve", "a-machine", "a-model"],
+            &["remote", "attach", "a-session"],
+            &["remote", "stop", "a-session"],
+            &["remote"],
+        ] {
+            let args: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            assert!(
+                in_process_read_only_arm(&args).is_none(),
+                "{items:?} must not run in-process"
+            );
+        }
+    }
+
+    /// A command with an arm that fails reports its own error and the command it
+    /// ran. The "not implemented in-process" wording is for a command with no arm.
+    #[test]
+    fn an_in_process_arm_that_fails_is_not_reported_as_unimplemented() {
+        let (_root, paths) = test_paths("arm-failure-is-its-own");
+        let args = vec![
+            "services".to_owned(),
+            "logs".to_owned(),
+            "no-such-id".to_owned(),
+        ];
+        assert!(in_process_read_only_arm(&args).is_some());
+
+        let error = format!(
+            "{:#}",
+            run_rocm_command_for_paths(&paths, &args, Duration::from_secs(1))
+                .expect_err("an unknown service id is an error")
+        );
+
+        assert!(
+            !error.contains("not implemented in-process"),
+            "a command that ran and failed was called unimplemented: {error}"
+        );
+        assert!(
+            error.contains("read-only assistant command failed: rocm services logs no-such-id"),
+            "the failure does not name the command that ran: {error}"
+        );
     }
 
     #[test]
