@@ -11,7 +11,10 @@
 //! - undoing the PATH change the installer recorded making;
 //! - removing the fish completion script the Linux installer recorded writing,
 //!   when it is still the installer's own file;
-//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself.
+//! - deleting the running `rocm.exe` on Windows, which cannot unlink itself;
+//! - saying what became of an entry cut off from its path by a link removed
+//!   earlier in the plan: left in place, removed after all, or not known
+//!   (`recorded_place`).
 //!
 //! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
 //! and it refuses a plan with a protected root on its own.
@@ -229,7 +232,11 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// config, data, and cache go, while `rocm` is still there to retry a failure
 /// with; then the binaries, and the record only once every change is undone.
 /// A fish completion script that cannot be removed is reported as a warning
-/// and the rest goes on.
+/// and the rest goes on. An entry cut off by a link removed earlier and still
+/// at its recorded place, or at one that cannot be read, is reported once the
+/// others have had their turn, because a later entry can remove the place it is
+/// at, and is reported even when a later removal fails. One whose place is
+/// already gone, or that has no recorded place, is reported at its own turn.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
     if let Some(error) = plan.refusal_error() {
         bail!(error);
@@ -251,6 +258,37 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
         }
     }
 
+    let mut cut_off: Vec<&UninstallPlanEntry> = Vec::new();
+    let removed = remove_entries(plan, report, &mut cut_off);
+    // Said whether or not a later removal failed, so a failure partway still
+    // leaves the user told what was left in place.
+    report_cut_off(&cut_off, report);
+    removed?;
+    // The install record and the running executable are not plan entries: they
+    // sit in the installer's folder, which the config, data and cache settings do
+    // not name, so no planned link cuts them off and they are not rechecked. A
+    // setting that put that folder inside a linked root would make these removals
+    // no-ops that still print `removed`; that case is not handled.
+    if let Some(record) = &plan.path_record {
+        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
+        report(format!("removed install record {}", record.display()));
+    }
+
+    if let Some(exe) = &plan.self_delete {
+        report(delete_running_executable(exe)?);
+    }
+    Ok(())
+}
+
+/// Remove every config, data and cache entry of `plan`, then the binaries,
+/// reporting each as it is done. An entry cut off from its spelled path by a link
+/// removed earlier goes into `cut_off` unreported, because a later entry can
+/// still remove the place it is at (`report_cut_off` says what became of it).
+fn remove_entries<'a>(
+    plan: &'a UninstallPlan,
+    report: &mut dyn FnMut(String),
+    cut_off: &mut Vec<&'a UninstallPlanEntry>,
+) -> Result<()> {
     let is_binary = |kind: &str| kind == "binary";
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
@@ -283,30 +321,113 @@ fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<
             continue;
         }
         let Some(target) = recheck(entry)? else {
-            // Already gone, as for a cache folder inside a data folder removed
-            // just before it: the review listed it and it is gone, so it is
-            // reported like every other entry rather than left unaccounted for.
-            report(format!("removed {} {}", entry.kind, entry.path.display()));
+            // The spelled path names nothing now. Where the entry is still on
+            // disk it was only cut off, by a link it was spelled through that an
+            // earlier entry unlinked, and "removed" would be false. Where it is
+            // gone, as for a cache folder inside a data folder removed just
+            // before it, the review listed it and it is gone, so it is reported
+            // like every other entry rather than left unaccounted for.
+            // Said only once every entry has had its turn, because a later entry
+            // can still remove the place it is at: a data folder set to the
+            // link's target does.
+            match recorded_place(entry) {
+                RecordedPlace::Present(_) | RecordedPlace::Unverified(..) => cut_off.push(entry),
+                RecordedPlace::Gone => {
+                    report(format!("removed {} {}", entry.kind, entry.path.display()));
+                }
+                // Nothing later can settle it: there is no place to look at.
+                RecordedPlace::NotRecorded => report(untold_line(entry)),
+            }
             continue;
         };
         remove_path(&target)
             .with_context(|| format!("failed to remove {}", entry.path.display()))?;
         report(format!("removed {} {}", entry.kind, entry.path.display()));
     }
-    if let Some(record) = &plan.path_record {
-        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
-        report(format!("removed install record {}", record.display()));
-    }
-
-    if let Some(exe) = &plan.self_delete {
-        report(delete_running_executable(exe)?);
-    }
     Ok(())
 }
 
+/// Say what became of each entry `remove_entries` found cut off, looking at the
+/// place the review recorded for it as it is now.
+fn report_cut_off(cut_off: &[&UninstallPlanEntry], report: &mut dyn FnMut(String)) {
+    for entry in cut_off {
+        match recorded_place(entry) {
+            RecordedPlace::Present(real) => report(format!(
+                "warning: left {} {} in place: it can no longer be reached by that path, \
+                 and is still at {}",
+                entry.kind,
+                entry.path.display(),
+                real.display()
+            )),
+            RecordedPlace::Unverified(real, error) => report(format!(
+                "warning: could not check whether {} {} was removed: {error} (it is recorded \
+                 at {})",
+                entry.kind,
+                entry.path.display(),
+                real.display()
+            )),
+            RecordedPlace::Gone => {
+                report(format!("removed {} {}", entry.kind, entry.path.display()));
+            }
+            RecordedPlace::NotRecorded => report(untold_line(entry)),
+        }
+    }
+}
+
+/// What is known of the place the review recorded for an entry whose spelled
+/// path no longer names anything.
+enum RecordedPlace {
+    /// The place is there: the entry was cut off from its spelling, not removed.
+    Present(PathBuf),
+    /// Looking the place up says nothing is there (not found, or a folder on the
+    /// way is not one).
+    Gone,
+    /// The review recorded no place, so there is nothing to look at: it is
+    /// neither confirmed present nor confirmed gone.
+    NotRecorded,
+    /// Looking the place up failed some other way, so it is neither confirmed
+    /// present nor confirmed gone.
+    Unverified(PathBuf, std::io::Error),
+}
+
+/// The line for an entry the run cannot tell the fate of because the review
+/// recorded no place for it.
+fn untold_line(entry: &UninstallPlanEntry) -> String {
+    format!(
+        "warning: could not tell whether {} {} was removed: the review recorded no place for it",
+        entry.kind,
+        entry.path.display()
+    )
+}
+
+/// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::real_location`
+/// recorded. Only a confirmed "not found" is `Gone`, the rule `existing_entry`
+/// in `uninstall_plan.rs` applies to a path it cannot look at. `execute_plan`
+/// reports from this value; for a place found present or unreadable only after
+/// every entry has had its turn, since a later entry can remove that place, and
+/// it then says removed.
+fn recorded_place(entry: &UninstallPlanEntry) -> RecordedPlace {
+    let Some(real) = crate::uninstall_plan::real_location(entry) else {
+        return RecordedPlace::NotRecorded;
+    };
+    match std::fs::symlink_metadata(&real) {
+        Ok(_) => RecordedPlace::Present(real),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            RecordedPlace::Gone
+        }
+        Err(error) => RecordedPlace::Unverified(real, error),
+    }
+}
+
 /// Check `entry` again against what the review saw, and return what to
-/// remove: `None` when it is already gone (for example inside a folder removed
-/// earlier in the plan).
+/// remove: `None` when its spelled path no longer names anything (for example
+/// inside a folder removed earlier in the plan, or behind a link unlinked
+/// earlier in it; `recorded_place` tells the two apart).
 ///
 /// Check, then act on what was checked. The review judged where a real
 /// directory resolved to when it was made; a parent swapped for a
@@ -327,7 +448,9 @@ fn recheck(entry: &UninstallPlanEntry) -> Result<Option<PathBuf>> {
                 now.display(),
                 planned.display()
             ),
-            // Already gone, e.g. inside a folder removed earlier in the plan.
+            // Names nothing now: gone, e.g. inside a folder removed earlier in the
+            // plan, or cut off by a link an earlier entry unlinked
+            // (`recorded_place` tells the two apart).
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| {
@@ -1432,6 +1555,329 @@ mod tests {
                 ]
             );
             assert!(!data.exists());
+            Ok(())
+        }
+
+        /// An entry that stopped resolving because a link it was spelled through
+        /// has just been unlinked is not gone: it is still where the review saw
+        /// it, so the report says it was left, not that it was removed. Hand-built
+        /// with the spelling the planner now leaves out of the plan
+        /// (`leave_entries_behind_planned_links`), so that it reaches the run
+        /// the way a spelling the planner misses, such as one with a `..`, does.
+        #[test]
+        #[cfg(unix)]
+        fn an_entry_behind_a_link_unlinked_earlier_is_reported_as_left() -> Result<()> {
+            let layout = layout()?;
+            let real = layout.home.join("bigdisk").join("rocm");
+            let cache_real = real.join("cache");
+            fs::create_dir_all(&cache_real)?;
+            fs::write(cache_real.join("blob"), "x")?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(&real, &link)?;
+            let spelled = link.join("cache");
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(rocm_core::canonicalize_for_compare(&spelled)?),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "warning: left cache {} in place: it can no longer be reached by that \
+                         path, and is still at {}",
+                        spelled.display(),
+                        rocm_core::canonicalize_for_compare(&cache_real)?.display()
+                    ),
+                ]
+            );
+            assert!(cache_real.join("blob").is_file(), "the cache was removed");
+            Ok(())
+        }
+
+        /// A removal that fails after an entry was cut off must not take that
+        /// entry's line with it: `execute_plan` promises a line for each step, so
+        /// a failure partway still leaves the user told what was left in place.
+        /// The later entry here is a folder that cannot be emptied, which is a hard
+        /// failure that is not "not found". Root ignores directory permissions, so
+        /// the removal would not fail there and the test returns early.
+        #[test]
+        #[cfg(unix)]
+        fn a_later_failing_removal_still_reports_an_entry_cut_off_before_it() -> Result<()> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let layout = layout()?;
+            let real = layout.home.join("bigdisk").join("rocm");
+            fs::create_dir_all(real.join("cache"))?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(&real, &link)?;
+            let spelled = link.join("cache");
+            let blocked = layout.home.join("zz-blocked");
+            fs::create_dir_all(&blocked)?;
+            fs::write(blocked.join("file"), "x")?;
+            if fs::metadata(&blocked)?.uid() == 0 {
+                return Ok(());
+            }
+            let cache_real = rocm_core::canonicalize_for_compare(&spelled)?;
+            let blocked_real = rocm_core::canonicalize_for_compare(&blocked)?;
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(cache_real.clone()),
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "data",
+                        path: blocked.clone(),
+                        planned: PlannedAs::Dir(blocked_real),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o555))?;
+
+            let (lines, result) = run(&plan);
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755))?;
+
+            assert!(
+                result.is_err(),
+                "the blocked removal should fail: {lines:?}"
+            );
+            assert!(
+                cache_real.exists(),
+                "the cut-off cache is reported left in place, so it must still be on disk"
+            );
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "warning: left cache {} in place: it can no longer be reached by that \
+                         path, and is still at {}",
+                        spelled.display(),
+                        cache_real.display()
+                    ),
+                ]
+            );
+            Ok(())
+        }
+
+        /// An entry the review recorded no place for, whose spelled path no longer
+        /// names anything, cannot be told from one that was removed: only a
+        /// confirmed "not found" selects `removed`, so the run says it could not
+        /// tell. A link with no recorded folder is such an entry, and needs no
+        /// symbolic link to build, so this runs on every platform.
+        #[test]
+        fn an_entry_with_no_recorded_place_is_not_reported_removed() -> Result<()> {
+            let layout = layout()?;
+            let gone = layout.home.join("not-there");
+            let plan = UninstallPlan {
+                actions: vec![crate::uninstall_plan::UninstallPlanEntry {
+                    kind: "cache",
+                    path: gone.clone(),
+                    planned: PlannedAs::Link { parent: None },
+                }],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "warning: could not tell whether cache {} was removed: the review recorded \
+                     no place for it",
+                    gone.display()
+                )]
+            );
+            Ok(())
+        }
+
+        /// A recorded location that cannot be read is neither confirmed present
+        /// nor confirmed gone, so the run says it could not check, never
+        /// `removed`: only a confirmed "not found" selects `removed`. The location
+        /// here sits behind a symbolic link that points at itself, so looking it
+        /// up fails with a loop error whoever runs the test.
+        #[test]
+        #[cfg(unix)]
+        fn an_entry_whose_recorded_location_cannot_be_read_is_not_reported_removed() -> Result<()> {
+            let layout = layout()?;
+            let looping = layout.home.join("loop");
+            std::os::unix::fs::symlink(&looping, &looping)?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(layout.home.join("elsewhere"), &link)?;
+            let spelled = link.join("cache");
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(looping.join("cache")),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0], format!("removed config {}", link.display()));
+            assert!(
+                lines[1].starts_with(&format!(
+                    "warning: could not check whether cache {} was removed: ",
+                    spelled.display()
+                )),
+                "{lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.starts_with("removed cache")),
+                "{lines:?}"
+            );
+            Ok(())
+        }
+
+        /// An entry cut off by a link unlinked earlier can still be removed by a
+        /// later entry that holds the place it is at, such as a data folder set to
+        /// the link's target. It is then reported removed, not left: what is said
+        /// is decided after every entry has had its turn (`execute_plan`), so the
+        /// last line matches what is on disk. Reached by a spelling the planner
+        /// misses, so the plan is built by hand.
+        #[test]
+        #[cfg(unix)]
+        fn an_entry_cut_off_and_then_removed_by_a_holder_is_reported_removed() -> Result<()> {
+            let layout = layout()?;
+            let real = layout.home.join("bigdisk").join("rocm");
+            fs::create_dir_all(real.join("cache"))?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(&real, &link)?;
+            let spelled = link.join("cache");
+            let real = rocm_core::canonicalize_for_compare(&real)?;
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Dir(real.join("cache")),
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "data",
+                        path: layout.home.join("bigdisk").join("rocm"),
+                        planned: PlannedAs::Dir(real.clone()),
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            // In this order: the cache's line comes last because it is decided
+            // after the data folder that holds it has been removed.
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "removed data {}",
+                        layout.home.join("bigdisk").join("rocm").display()
+                    ),
+                    format!("removed cache {}", spelled.display()),
+                ]
+            );
+            assert!(!real.exists(), "the holder was not removed");
+            Ok(())
+        }
+
+        /// The run reports an entry that is itself a link, behind a link unlinked
+        /// earlier, from where the review recorded the link's folder: that link is
+        /// still on disk, so it is left in place, not removed.
+        #[test]
+        #[cfg(unix)]
+        fn a_link_behind_a_link_unlinked_earlier_is_reported_as_left() -> Result<()> {
+            let layout = layout()?;
+            let real = layout.home.join("bigdisk").join("rocm");
+            fs::create_dir_all(&real)?;
+            let inner = real.join("cache-link");
+            std::os::unix::fs::symlink(layout.home.join("elsewhere"), &inner)?;
+            let link = layout.home.join(".rocm");
+            std::os::unix::fs::symlink(&real, &link)?;
+            let spelled = link.join("cache-link");
+            let plan = UninstallPlan {
+                actions: vec![
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "config",
+                        path: link.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&layout.home)?),
+                        },
+                    },
+                    crate::uninstall_plan::UninstallPlanEntry {
+                        kind: "cache",
+                        path: spelled.clone(),
+                        planned: PlannedAs::Link {
+                            parent: Some(rocm_core::canonicalize_for_compare(&real)?),
+                        },
+                    },
+                ],
+                ..UninstallPlan::default()
+            };
+
+            let (lines, result) = run(&plan);
+            result?;
+            assert_eq!(
+                lines,
+                vec![
+                    format!("removed config {}", link.display()),
+                    format!(
+                        "warning: left cache {} in place: it can no longer be reached by that \
+                         path, and is still at {}",
+                        spelled.display(),
+                        rocm_core::canonicalize_for_compare(&real)?
+                            .join("cache-link")
+                            .display()
+                    ),
+                ]
+            );
+            assert!(
+                fs::symlink_metadata(&inner).is_ok(),
+                "the inner link was removed"
+            );
             Ok(())
         }
 
