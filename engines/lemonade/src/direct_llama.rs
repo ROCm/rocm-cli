@@ -2360,6 +2360,61 @@ mod tests {
         assert!(!pulls[0].contains("qwen-smoke"), "{pulls:?}");
     }
 
+    /// The download path spawns its own `lemond` and waits for it, and the
+    /// wiring that ends that wait early is this call site's own
+    /// `&mut || child.state()`. The pull test above never exercises it -- its
+    /// `lemond` idles until it is killed -- and a test of the shared wait
+    /// function with a hand-fed closure cannot catch a mistake here (a closure
+    /// that always says `Running`, or one capturing the wrong child). So this
+    /// drives the real call site with a real `lemond` that dies at its first
+    /// instruction: the download fails at once with that exit code, rather than
+    /// idling out the 30-second timeout (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_download_readiness_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        use crate::test_http::fake_runtime;
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = fake_runtime::manifest(dir, 0, None);
+        // Over the idling `lemond` and the argv-recording `lemonade` the shared
+        // fixture plants: this one exits at once, and `status` never succeeds,
+        // so only the child's own exit can end the wait.
+        fake_runtime::write_executable(&dir.join("lemond"), "#!/bin/sh\nexit 7\n");
+        fake_runtime::write_executable(&dir.join("lemonade"), "#!/bin/sh\nexit 1\n");
+        let runtime = LemonadeRuntime { manifest };
+        let paths = AppPaths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+        };
+        // A checkpoint name nothing else can have cached, so the download the
+        // wait guards is actually attempted.
+        let request = serve_request("exited-lemond-owner/exited-lemond-repo:Q4_0");
+        let model = DirectLlamaModel::Checkpoint(
+            parse_hf_checkpoint("exited-lemond-owner/exited-lemond-repo:Q4_0").unwrap(),
+        );
+
+        let started = std::time::Instant::now();
+        let error = ensure_model_in(
+            &paths,
+            &request,
+            &runtime,
+            &LemonadeProcessEnvironment::default(),
+            None,
+            &model,
+            &ParentRuntimeEnvironment::rooted_at(dir),
+        )
+        .expect_err("a `lemond` that exited cannot download the model");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the download sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
     // Split (sharded) GGUF resolution has no Gherkin scenario: it needs a real
     // multi-shard checkpoint of several GiB, or a staged Lemonade runtime the
     // e2e harness cannot fabricate.

@@ -484,6 +484,19 @@ impl LemondChild {
             // handed on would hold this until that unrelated process ended. A
             // process already confirmed gone is not waited on either -- there is
             // nothing left to wait for, and its code went with its record.
+            //
+            // The window this leaves open, stated rather than implied: the
+            // check and the open are two syscalls, and `wait_for_process_exit`
+            // opens the bare PID without re-reading the start time. A server
+            // that exits between them, on a Windows that then hands its PID to
+            // something else, is waited on as that stranger and reports its exit
+            // code. It is not closed here because closing it needs a handle held
+            // from the spawn, which this arm exists precisely because it does not
+            // have (`spawn_hidden_console_with_log` returns a PID). The exposure
+            // is two back-to-back syscalls rather than the process's whole
+            // lifetime, which is what it was before, and it is confined to this
+            // one-shot `wait()`: `state()` above re-asks the identity every poll
+            // and so corrects itself.
             #[cfg(windows)]
             Self::Pid(identity) => match rocm_core::identity_state(identity) {
                 rocm_core::IdentityState::Matches | rocm_core::IdentityState::Indeterminate => {
@@ -497,6 +510,13 @@ impl LemondChild {
                     success: false,
                     description: match detached_server_state(gone) {
                         ServerProcess::Exited(status) => status,
+                        // Unreachable: `gone` here is `Gone` or `Recycled`
+                        // only -- the arm above takes `Matches` and
+                        // `Indeterminate` -- and `detached_server_state` maps
+                        // both of those to `Exited`. Exhaustiveness forces the
+                        // arm to exist; it is not a case that can occur, and
+                        // the fallback below is only so this stays total
+                        // without a panic in a stop path.
                         ServerProcess::Running => DETACHED_EXIT_UNREADABLE.to_owned(),
                     },
                 }),

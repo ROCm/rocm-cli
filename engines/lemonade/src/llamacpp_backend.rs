@@ -624,6 +624,80 @@ mod tests {
         );
     }
 
+    /// A manifest whose `lemond` exits at once with code 7, and whose
+    /// `lemonade` never answers `status` successfully -- so the only thing that
+    /// can end a readiness wait against it is the spawned child's own exit.
+    #[cfg(target_os = "linux")]
+    fn manifest_whose_lemond_exits_immediately(dir: &Path) -> LemonadeInstallManifest {
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemond"),
+            "#!/bin/sh\nexit 7\n",
+        );
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh\nexit 1\n",
+        );
+        LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: rocm_deps::LEMONADE_VERSION.to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade: dir.join("lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 0,
+        }
+    }
+
+    /// The install spawns its own `lemond` and waits for it, and the wiring that
+    /// ends that wait early is this call site's own `&mut || child.state()`.
+    /// A test of the shared wait function with a hand-fed closure cannot catch a
+    /// mistake here (a closure that always says `Running`, or one capturing the
+    /// wrong child), so this drives the real call site with a real `lemond` that
+    /// dies at its first instruction: the install fails at once, with that exit
+    /// code, rather than idling out the 30-second timeout (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_readiness_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("install-lemond-exits");
+        let mut manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = install_best_llamacpp_backend(&mut manifest, false)
+            .expect_err("a `lemond` that exited cannot install a backend");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the install sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
+    /// The same wiring at the alignment probe's own call site, which spawns a
+    /// second `lemond` of its own: a mistake here would be invisible to the
+    /// install's test above, since neither site shares the other's closure
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_backend_probe_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("host-backend-lemond-exits");
+        let manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = best_llamacpp_backend_for_host(&manifest)
+            .expect_err("a `lemond` that exited cannot say which backends the host supports");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the probe sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
     #[test]
     fn a_failure_the_install_client_marked_not_retried_is_not_retried() {
         for context in [
