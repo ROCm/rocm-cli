@@ -601,6 +601,37 @@ pub(super) fn amd_gfx_targets(e: &Examination) -> Vec<String> {
         .collect()
 }
 
+/// Whether the examined torch may resolve its HIP from the system install, so a
+/// comparison against the system's ROCm or HIP SDK means something.
+///
+/// Not for a managed runtime's torch, which loads HIP from a sibling
+/// `_rocm_sdk_core` package inside the runtime, nor for any torch whose loaded
+/// HIP library the probe found inside a Python environment's packages: a
+/// TheRock torch pip-installed into a project environment does the same, and a
+/// PyTorch ROCm wheel carries its own copy in its `torch/lib`. Where the probe
+/// found no library (a platform it cannot look on, or a torch that had not
+/// loaded one) the torch is still assumed to use the system's, as before the
+/// probe looked. Shared by `check_8_wheel_rocm_mismatch` and
+/// `check_13_hip_sdk_missing`, which ask the same question of the two systems'
+/// installs.
+pub(super) fn framework_loads_system_rocm(e: &Examination) -> bool {
+    e.framework_source != crate::InterpreterOrigin::ManagedRuntime.framework_source()
+        && !hip_library_is_in_python_packages(&e.framework_hip_library)
+}
+
+/// Whether a loaded HIP library path lies inside a Python environment's packages.
+///
+/// That is under `site-packages`, `dist-packages` or TheRock's
+/// `_rocm_sdk_core`, in either path style and any letter case. Public so the
+/// e2e oracle for `check_13_hip_sdk_missing` reads the same rule.
+#[must_use]
+pub fn hip_library_is_in_python_packages(library: &str) -> bool {
+    let library = library.replace('\\', "/").to_ascii_lowercase();
+    ["/site-packages/", "/dist-packages/", "/_rocm_sdk_core/"]
+        .iter()
+        .any(|segment| library.contains(segment))
+}
+
 /// The device-mask variables that count on `e`'s OS: every one of
 /// [`DEVICE_VISIBILITY_VARIABLES`](crate::DEVICE_VISIBILITY_VARIABLES) but
 /// `ROCR_VISIBLE_DEVICES` on native Windows, where HIP has no ROCr layer (see

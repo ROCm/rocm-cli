@@ -48,8 +48,10 @@ pub use engine::{
 pub use host::IGPU_BOTH_GPUS_VISIBLE_EVIDENCE;
 pub use linux::{AMDGPU_MISSING_EVIDENCE, dkms_driver_plan_is_supported};
 pub use report::{
-    SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, render_report_json, render_report_text, upstream_route,
+    ESCAPED_COMMAND_NOTE, SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, ascii_for_display, render_report_json,
+    render_report_text, upstream_route,
 };
+pub use scoring::hip_library_is_in_python_packages;
 
 /// At/above this score a diagnosis is treated as a real match.
 pub const MIN_SCORE_FOR_MATCH: i32 = 50;
@@ -244,6 +246,79 @@ pub struct DiagnoseReport {
     /// still deserialize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<SymptomProvenance>,
+    /// The Python environment the framework checks read, when the user pointed
+    /// the diagnosis at one (`rocm diagnose --python`).
+    ///
+    /// Attached by the caller, like `model`: only it knows which interpreter it
+    /// handed the probe. `null` otherwise, and serialized either way, as
+    /// `model` is: the rocm-doctor skill documents every top-level field it
+    /// tells an agent to read, and `rocm_doctor_skill.feature` (skill-04)
+    /// checks each documented field is present in `diagnose --json`.
+    #[serde(default)]
+    pub python_environment: Option<PythonEnvironment>,
+}
+
+/// What the diagnosis found in the Python environment it was pointed at: the
+/// interpreter, its torch build and the HIP runtime library that torch loaded.
+///
+/// Printed first, because the catalog's framework entries describe this
+/// environment rather than the managed runtime or the `python` on `PATH`, and
+/// a user whose app brings its own Python needs to see which one was read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PythonEnvironment {
+    pub interpreter: String,
+    /// Who named it: [`crate::InterpreterOrigin::framework_source`] of the
+    /// interpreter, `python-flag`.
+    pub source: String,
+    /// `torch.__version__`. Empty when torch could not be imported there.
+    pub torch_version: String,
+    /// The examination's `framework_rocm_version`: `hip=<version>` for a ROCm
+    /// build, `cuda=<version>` for a CUDA one, empty for a CPU-only build.
+    pub torch_build: String,
+    /// Whether `torch_directml` is importable beside torch. `false` when no
+    /// torch could be read, whatever the probe left in the examination.
+    pub directml: bool,
+    /// The HIP runtime library torch loaded, as its own process reported it.
+    /// Empty when the probe found none loaded, which includes a platform where
+    /// it could not look, and when no torch could be read.
+    pub hip_library: String,
+}
+
+impl PythonEnvironment {
+    /// What `e` found in the project environment `interpreter` names, or `None`
+    /// when `interpreter` is the managed runtime's. Keyed on the interpreter
+    /// handed to the probe, so an environment named with `--python` is
+    /// reported even when no torch could be read from it.
+    #[must_use]
+    pub fn from_examination(
+        interpreter: &crate::FrameworkInterpreter,
+        e: &Examination,
+    ) -> Option<Self> {
+        if !interpreter.origin.is_project_environment() {
+            return None;
+        }
+        let torch_found = e.framework == "pytorch";
+        Some(Self {
+            interpreter: interpreter.python.display().to_string(),
+            source: interpreter.origin.framework_source().to_owned(),
+            torch_version: if torch_found {
+                e.framework_version.clone()
+            } else {
+                String::new()
+            },
+            torch_build: if torch_found {
+                e.framework_rocm_version.clone()
+            } else {
+                String::new()
+            },
+            directml: torch_found && e.framework_directml,
+            hip_library: if torch_found {
+                e.framework_hip_library.clone()
+            } else {
+                String::new()
+            },
+        })
+    }
 }
 
 /// Whether any diagnosis cleared [`MIN_SCORE_FOR_MATCH`].
@@ -413,6 +488,7 @@ pub fn diagnose_with_engine(
         out_of_scope,
         model: None,
         provenance,
+        python_environment: None,
     }
 }
 

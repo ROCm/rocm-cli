@@ -227,10 +227,11 @@ fn remote_doctor(
     let transport = SshTransport::new(target, ssh_port)?;
     // Deliberately not `ensure_ready`: that provisions a missing CLI, and a
     // health check has no business installing software on a machine it was only
-    // asked to look at. The daemon's read-only allowlist
-    // (`ensure_rocm_command_is_read_only` in `apps/rocmd/src/mcp_argv.rs`) admits
-    // `remote doctor` without the approval flow, which is only true while this
-    // stays a pure read.
+    // asked to look at. It is not on the assistant's read-only lists
+    // (`chat_rocm_command_action_from_args` in `apps/rocm/src/tool_policy.rs`
+    // and `ensure_rocm_command_is_read_only` in `apps/rocmd/src/mcp_argv.rs`):
+    // it opens an ssh session to a machine named by whoever asked, so a model's
+    // request for it goes through approval.
     let remote_cli = bootstrap::locate_cli(&transport, target)?;
     let (_, report) = doctor::examine_remote(&transport, &remote_cli, symptom)?;
     print!("{}", doctor::render_report(target, &report, top));

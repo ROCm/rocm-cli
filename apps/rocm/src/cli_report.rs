@@ -100,22 +100,25 @@ pub(crate) trait JsonOrText: Serialize {
 /// The whole output is built before the first byte is written, so a value that
 /// fails to serialize leaves `writer` untouched instead of half a document.
 /// Text mode does not render the JSON and JSON mode does not render the text.
+fn render_json_or_text(json: bool, value: &impl JsonOrText) -> Result<String> {
+    if json {
+        let mut document = value
+            .render_json()
+            .context("failed to serialize the command output as JSON")?;
+        document.push('\n');
+        Ok(document)
+    } else {
+        Ok(value.render_text())
+    }
+}
+
 fn write_json_or_text(
     writer: &mut impl std::io::Write,
     json: bool,
     value: &impl JsonOrText,
 ) -> Result<()> {
-    let rendered = if json {
-        let mut document = value
-            .render_json()
-            .context("failed to serialize the command output as JSON")?;
-        document.push('\n');
-        document
-    } else {
-        value.render_text()
-    };
     writer
-        .write_all(rendered.as_bytes())
+        .write_all(render_json_or_text(json, value)?.as_bytes())
         .context("failed to write the command output")
 }
 
@@ -124,6 +127,13 @@ fn write_json_or_text(
 /// JSON a caller pipes stays clean.
 pub(crate) fn print_json_or_text(json: bool, value: &impl JsonOrText) -> Result<()> {
     write_json_or_text(&mut std::io::stdout().lock(), json, value)
+}
+
+/// What [`print_json_or_text`] would print, for a caller that hands the output
+/// on instead of printing it, such as the assistant's in-process read-only
+/// commands.
+pub(crate) fn json_or_text_string(json: bool, value: &impl JsonOrText) -> Result<String> {
+    render_json_or_text(json, value)
 }
 
 #[cfg(test)]
@@ -195,6 +205,28 @@ mod tests {
             count: 2,
         };
         assert_eq!(written(false, &sample), "gpu x2\n");
+    }
+
+    #[test]
+    fn the_string_form_is_what_would_be_printed_and_fails_the_same_way() {
+        let sample = Sample {
+            name: "gpu",
+            count: 2,
+        };
+        assert_eq!(
+            json_or_text_string(true, &sample).expect("JSON form"),
+            "{\n  \"name\": \"gpu\",\n  \"count\": 2\n}\n"
+        );
+        assert_eq!(
+            json_or_text_string(false, &sample).expect("text form"),
+            "gpu x2\n"
+        );
+        let error =
+            json_or_text_string(true, &Unserializable).expect_err("an unserializable value fails");
+        assert!(
+            format!("{error:#}").contains("deliberately unserializable"),
+            "{error:#}"
+        );
     }
 
     #[test]

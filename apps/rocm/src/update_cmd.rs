@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm update`'s own handler (`update`) and its rendering and activation
-//! logic: the read-only status report (`render_update_text`,
+//! logic: the status report (`render_update_text`,
 //! `append_update_surfaces`), the predicate deciding whether `update` should
 //! route into the mutating path instead of that report
 //! (`update_should_preview_or_apply`), applying a runtime update
@@ -18,7 +18,7 @@
 //! via `use crate::update_cmd::update;`; `update` in turn calls
 //! `update_should_preview_or_apply(apply, dry_run)`,
 //! `apply_runtime_update(...)`, and `render_update_text(&paths)`. `chat/mcp_bridge.rs`'s
-//! read-only `rocm update` handling also calls `render_update_text`,
+//! `rocm update` check handling also calls `render_update_text`,
 //! outside `dispatch()`.
 //!
 //! One item physically interleaved in this span in `main.rs` stayed there
@@ -245,7 +245,7 @@ fn append_update_surfaces(output: &mut String) {
 }
 
 /// Whether `rocm update` should route into the runtime update path
-/// (`apply_runtime_update`) instead of the read-only status report.
+/// (`apply_runtime_update`) instead of the status report.
 ///
 /// `--dry-run` alone must take this path too, since `apply_runtime_update`
 /// only mutates anything when `dry_run` is false — a plain status report
@@ -623,7 +623,7 @@ mod tests {
     fn update_should_preview_or_apply_includes_dry_run() {
         assert!(
             !update_should_preview_or_apply(false, false),
-            "plain `rocm update` should stay on the read-only status report"
+            "plain `rocm update` should stay on the status report"
         );
         assert!(
             update_should_preview_or_apply(false, true),

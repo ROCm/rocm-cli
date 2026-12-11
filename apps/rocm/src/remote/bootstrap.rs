@@ -111,9 +111,10 @@ pub(crate) fn probe(transport: &dyn Transport) -> Result<RemoteReadiness> {
 ///
 /// For read-only callers. `ensure_ready` provisions a missing CLI, which is
 /// right when the user asked to serve on the machine and wrong when they only
-/// asked a question about it: checking a machine's health must not change it,
-/// and the assistant path treats that check as read-only precisely because it
-/// is supposed to be.
+/// asked a question about it: checking a machine's health must not change it.
+/// (The assistant still asks for approval before running that check, because it
+/// opens an ssh session to a machine the model named: see
+/// `chat_rocm_command_action_from_args` in `apps/rocm/src/tool_policy.rs`.)
 pub(crate) fn locate_cli(transport: &dyn Transport, target: &str) -> Result<String> {
     let readiness = probe(transport)?;
     readiness.cli.ok_or_else(|| {

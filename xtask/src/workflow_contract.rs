@@ -12800,6 +12800,7 @@ permissions:
             "HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}",
             "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}",
             "PR_NUMBER: ${{ github.event.pull_request.number }}",
+            "BASE_REF: ${{ github.event.pull_request.base.ref }}",
         ] {
             assert!(
                 gate.contains(needed),
@@ -12883,6 +12884,13 @@ permissions:
         head_ref: &'a str,
         /// `PR_NUMBER`: empty for a push or a dispatch.
         pr_number: &'a str,
+        /// `BASE_REF`: empty for a push or a dispatch.
+        base_ref: &'a str,
+        /// What the compare of the branch with its base answers for `behind_by`:
+        /// a number, or "error" for a failed call. Any answer that is empty or
+        /// not a plain non-negative integer ("null", "-1") is not read as a
+        /// distance, and the gate says nothing about the branch.
+        behind: &'a str,
         /// `STARTED_FOR_SHA`: empty for a pull request, else the commit a push or
         /// dispatch run was started for; `tip` is what the branch's ref answers
         /// ("error" is a failed call).
@@ -12945,6 +12953,8 @@ permissions:
                 head: "present",
                 head_ref: "ci/some-branch",
                 pr_number: "42",
+                base_ref: "main",
+                behind: "0",
                 started_for: "",
                 tip: "",
                 dispatch_fail: 0,
@@ -13117,6 +13127,9 @@ api)
     *"/git/ref/heads/"*)
       if [ "$TIP" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
       echo "$TIP" ;;
+    *"/compare/"*)
+      if [ "$BEHIND" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
+      echo "$BEHIND" ;;
     *"?ref=main")
       case "$MAIN" in
         present) echo queue-pr-step.yml ;;
@@ -13252,6 +13265,8 @@ esac
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
             .env("PR_NUMBER", gate.pr_number)
+            .env("BASE_REF", gate.base_ref)
+            .env("BEHIND", gate.behind)
             .env("STARTED_FOR_SHA", gate.started_for)
             .env("TIP", gate.tip)
             .env("QUEUE_PR_GATE", gate.switch)
@@ -13473,6 +13488,175 @@ esac
         });
         assert_eq!(odd.code, 1, "{}", odd.log);
         assert_eq!(odd.calls_starting("workflow run"), 1, "{:?}", odd.calls);
+    }
+
+    /// A run with no MI325X release report is red whatever else is said; what
+    /// else is said depends on how far the branch is behind its base, because the
+    /// queue tests the branch without merging the base.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_says_how_far_behind_its_base_a_branch_with_no_report_is() {
+        if !jq_available() {
+            return;
+        }
+        let no_report = || vec![("w7900/release/results/report.json", "{}")];
+        let compare = "api repos/owner/repo/compare/main...ci/some-branch --jq .behind_by";
+        // Behind: red as before, and the hint names the distance, that the base is
+        // not merged in, and that a push (not a re-run) is what picks up a fix.
+        let behind = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            ..Gate::default()
+        });
+        assert_eq!(behind.code, 1, "{}", behind.log);
+        assert!(
+            behind.log.contains("left no MI325X release report"),
+            "{}",
+            behind.log
+        );
+        assert!(
+            behind.calls.contains(&compare.to_owned()),
+            "{:?}",
+            behind.calls
+        );
+        for said in [
+            "ci/some-branch is 3 commit(s) behind main",
+            "not its merge with main",
+            "bring the branch up to date with main (merge or rebase) and push",
+            "re-running this job tests the same branch again",
+        ] {
+            assert!(behind.log.contains(said), "{said}: {}", behind.log);
+            assert!(behind.summary.contains(said), "{said}: {}", behind.summary);
+        }
+        // A pull request stacked on another branch is compared with that branch,
+        // slashes and all, and the hint names it.
+        let stacked = run_gate_script(&Gate {
+            results: no_report(),
+            base_ref: "release/1.2",
+            behind: "5",
+            ..Gate::default()
+        });
+        assert_eq!(stacked.code, 1, "{}", stacked.log);
+        assert!(
+            stacked.calls.contains(
+                &"api repos/owner/repo/compare/release/1.2...ci/some-branch --jq .behind_by"
+                    .to_owned()
+            ),
+            "{:?}",
+            stacked.calls
+        );
+        for said in [
+            "ci/some-branch is 5 commit(s) behind release/1.2",
+            "not its merge with release/1.2",
+        ] {
+            assert!(stacked.log.contains(said), "{said}: {}", stacked.log);
+            assert!(
+                stacked.summary.contains(said),
+                "{said}: {}",
+                stacked.summary
+            );
+        }
+        // Not behind: nothing is claimed about the branch.
+        let level = run_gate_script(&Gate {
+            results: no_report(),
+            ..Gate::default()
+        });
+        assert_eq!(level.code, 1, "{}", level.log);
+        assert!(
+            level.calls.contains(&compare.to_owned()),
+            "{:?}",
+            level.calls
+        );
+        assert!(!level.log.contains("behind"), "{}", level.log);
+        assert!(!level.summary.contains("behind"), "{}", level.summary);
+        // A compare that fails, or answers with something that is not a number,
+        // says nothing and does not change the verdict.
+        for answer in ["error", "null", "-1", ""] {
+            let unread = run_gate_script(&Gate {
+                results: no_report(),
+                behind: answer,
+                ..Gate::default()
+            });
+            assert_eq!(unread.code, 1, "{answer}: {}", unread.log);
+            assert!(
+                unread.log.contains("left no MI325X release report"),
+                "{answer}: {}",
+                unread.log
+            );
+            assert!(!unread.log.contains("behind"), "{answer}: {}", unread.log);
+            assert!(
+                !unread.summary.contains("behind"),
+                "{answer}: {}",
+                unread.summary
+            );
+        }
+        // A push has no base to be behind: no compare is asked for.
+        let push = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            pr_number: "",
+            base_ref: "",
+            started_for: "1111111111111111111111111111111111111111",
+            tip: "1111111111111111111111111111111111111111",
+            ..Gate::default()
+        });
+        assert_eq!(push.code, 1, "{}", push.log);
+        assert!(
+            push.log.contains("left no MI325X release report"),
+            "{}",
+            push.log
+        );
+        assert!(
+            !push.calls.iter().any(|c| c.contains("/compare/")),
+            "{:?}",
+            push.calls
+        );
+        assert!(!push.log.contains("behind"), "{}", push.log);
+        // Either half missing is enough to leave the lookup out.
+        for (pr_number, base_ref) in [("", "main"), ("42", "")] {
+            let half = run_gate_script(&Gate {
+                results: no_report(),
+                behind: "3",
+                pr_number,
+                base_ref,
+                ..Gate::default()
+            });
+            assert_eq!(half.code, 1, "{pr_number:?}/{base_ref:?}: {}", half.log);
+            assert!(
+                half.log.contains("left no MI325X release report"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+            assert!(
+                !half.calls.iter().any(|c| c.contains("/compare/")),
+                "{pr_number:?}/{base_ref:?}: {:?}",
+                half.calls
+            );
+            assert!(
+                !half.log.contains("behind"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+        }
+        // A run that has its report is not a missing one: no compare is asked for,
+        // whatever the verdict, since its failures are what the report shows.
+        for conclusion in ["success", "failure"] {
+            let reported = run_gate_script(&Gate {
+                behind: "3",
+                conclusion,
+                ..Gate::default()
+            });
+            assert!(
+                !reported.calls.iter().any(|c| c.contains("/compare/")),
+                "{conclusion}: {:?}",
+                reported.calls
+            );
+            assert!(
+                !reported.log.contains("behind"),
+                "{conclusion}: {}",
+                reported.log
+            );
+        }
     }
 
     #[test]
@@ -15751,44 +15935,32 @@ esac
         assert!(log.contains("no pinned rustup-init for riscv64"), "{log}");
     }
 
+    /// A failed `apt-get update` (a mirror mid-sync, a pocket without a Release
+    /// file) is no failure: the lists that did load carry the packages, so the
+    /// install decides, and only a failed install is run again.
     #[cfg(unix)]
     #[test]
-    fn a_lane_rides_out_a_mirror_mid_sync() {
-        let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
-            apt_failures: 3,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 0, "{log}");
-        let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
-        assert_eq!(calls.matches("apt-get update").count(), 4, "{calls}");
-        assert!(calls.contains("install"), "{calls}");
-        // Spaced out: a mirror's sync takes minutes.
-        assert_eq!(log.matches("sleep 60\n").count(), 3, "{log}");
-
-        let LaneRun {
-            rc,
-            log,
-            out,
-            dir: _dir,
-        } = run_lane(&LaneCase {
-            apt_failures: 4,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 1, "{log}");
-        assert!(
-            log.contains("apt_get_update_and_install failed after 4 attempts"),
-            "{log}"
-        );
-        assert!(
-            !log.contains("cargo"),
-            "nothing is built after apt-get gave up:\n{log}"
-        );
-        assert!(!out.join("release").exists());
+    fn a_lane_goes_on_to_the_install_when_the_apt_update_fails() {
+        for apt_failures in [1, 4] {
+            let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
+                apt_failures,
+                ..LaneCase::default()
+            });
+            assert_eq!(rc, 0, "{log}");
+            let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
+            assert_eq!(calls.matches("apt-get update").count(), 1, "{calls}");
+            assert_eq!(calls.matches("apt-get install").count(), 1, "{calls}");
+            assert!(
+                log.contains("apt-get update failed; trying the install"),
+                "{log}"
+            );
+            assert_eq!(log.matches("sleep 60\n").count(), 0, "{log}");
+        }
     }
 
     /// `apt-get install` fails on a dropped connection or a pool that moved
-    /// since the update, as the update does on a mirror mid-sync. Each attempt
-    /// starts from fresh lists.
+    /// since the update, which is what a mirror mid-sync does to it. Only a
+    /// failed install is run again, and each attempt starts from fresh lists.
     #[cfg(unix)]
     #[test]
     fn a_lane_rides_out_an_apt_install_that_fails() {
