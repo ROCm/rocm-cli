@@ -27,6 +27,8 @@ mod dash;
 mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
+#[cfg(test)]
+mod skill_flag_mentions;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
 #[cfg(test)]
 #[cfg(unix)]
