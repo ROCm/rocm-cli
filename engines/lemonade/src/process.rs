@@ -16,14 +16,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::Duration;
 
+use crate::ServeHttpRequest;
 use crate::device_policy::device_policy_name;
 use crate::install::LemonadeInstallManifest;
 use crate::runtime_dir::{ParentRuntimeEnvironment, child_runtime_dir_var};
 use crate::sdk_root::SdkOfferStatus;
 use crate::state::{MAX_TAIL_READ, parse_http_endpoint, resolve_lemonade_model_ref};
-use crate::{LLAMACPP_RECIPE, ServeHttpRequest};
 
 const STARTUP_FAILURE_LOG_TAIL_LINES: usize = 80;
+
+/// The variable `lemond` reads its API key from, and Lemonade's own CLI presents.
+/// `lemonade_process_environment_vars` sets it and the backend install client
+/// reads it, so both name it through this.
+pub(crate) const LEMONADE_API_KEY_ENV: &str = "LEMONADE_API_KEY";
 
 /// Environment variables to set on a child: a name and a value.
 #[cfg(any(windows, test))]
@@ -240,7 +245,7 @@ const SDK_VARS: [&str; 2] = ["ROCM_PATH", "PATH"];
 /// for this change failed on that, and the same job without it, where `lemond`
 /// started with the parent's environment, loaded the model. The start therefore
 /// stays as it was for the SDK until that limit is understood; the start without
-/// a log, and the install, still apply the whole environment.
+/// a log still applies the whole environment.
 #[cfg(any(windows, test))]
 fn without_sdk_vars(vars: EnvironmentVars) -> EnvironmentVars {
     vars.into_iter()
@@ -536,40 +541,6 @@ pub(crate) fn hide_child_console_window(command: &mut ProcessCommand) {
 #[cfg(not(windows))]
 pub(crate) const fn hide_child_console_window(_command: &mut ProcessCommand) {}
 
-/// Which of this process's standard output streams are a console.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OutputConsoles {
-    pub(crate) stdout: bool,
-    pub(crate) stderr: bool,
-}
-
-impl OutputConsoles {
-    pub(crate) fn detect() -> Self {
-        use std::io::IsTerminal;
-        Self {
-            stdout: std::io::stdout().is_terminal(),
-            stderr: std::io::stderr().is_terminal(),
-        }
-    }
-
-    /// Whether a child that inherits both streams may be started without a
-    /// console window.
-    ///
-    /// `CREATE_NO_WINDOW` starts the child with no console at all, and a child
-    /// with no console writes nothing to a console handle it inherited: run
-    /// from a real Windows console, `cmd /c echo`, a Python child and
-    /// `lemonade.exe --version` all printed their output without the flag and
-    /// printed nothing with it. That is how `lemonade backends install`'s
-    /// progress for a multi-gigabyte download disappeared from an interactive
-    /// `rocm serve` while still showing up in a redirected log. When either
-    /// stream is a console this process has one, so the child shares it and no
-    /// window opens; when neither is (a pipe, a file, or no console at all) the
-    /// flag is still applied, so a console-less parent never flashes a window.
-    pub(crate) const fn child_may_hide_its_console(self) -> bool {
-        !(self.stdout || self.stderr)
-    }
-}
-
 fn child_process_path(path: &Path) -> String {
     if runtime_is_windows() {
         windows_child_path(path)
@@ -689,7 +660,7 @@ pub(crate) fn lemonade_process_environment_vars(
     // `status` probe) auto-present the same env var — so translating it once here
     // both secures the server and keeps our readiness checks authenticated.
     if let Some(api_key) = rocm_engine_protocol::resolve_endpoint_api_key() {
-        vars.push(("LEMONADE_API_KEY", OsString::from(api_key)));
+        vars.push((LEMONADE_API_KEY_ENV, OsString::from(api_key)));
     }
     Ok(vars)
 }
@@ -801,72 +772,6 @@ pub(crate) fn summarize_startup_log_tail(log_path: Option<&Path>, limit: usize) 
             log_path.display()
         ),
     }
-}
-
-/// Install a llama.cpp backend through the `lemonade` CLI. The parent runtime
-/// environment is supplied by the caller, so a test can confine what is read and
-/// created.
-pub(crate) fn run_lemonade_backend_install(
-    manifest: &LemonadeInstallManifest,
-    host: &str,
-    port: u16,
-    backend: &str,
-    process_env: &LemonadeProcessEnvironment,
-    parent: &ParentRuntimeEnvironment,
-) -> Result<()> {
-    let mut command = backend_install_command(
-        manifest,
-        host,
-        port,
-        backend,
-        process_env,
-        parent,
-        OutputConsoles::detect(),
-        hide_child_console_window,
-    )?;
-    let status = command
-        .status()
-        .with_context(|| format!("failed to run {}", manifest.lemonade.display()))?;
-    if !status.success() {
-        bail!("Lemonade backend install failed with status {status}");
-    }
-    Ok(())
-}
-
-/// The `lemonade backends install` command, ready to run.
-///
-/// It inherits stdout and stderr: the backend download's progress is the child's
-/// own output. `consoles` and `hide_window` are parameters so a test can assert
-/// whether the window is hidden for each console state; the one production
-/// caller passes the real streams and [`hide_child_console_window`].
-#[allow(clippy::too_many_arguments)]
-fn backend_install_command(
-    manifest: &LemonadeInstallManifest,
-    host: &str,
-    port: u16,
-    backend: &str,
-    process_env: &LemonadeProcessEnvironment,
-    parent: &ParentRuntimeEnvironment,
-    consoles: OutputConsoles,
-    hide_window: impl FnOnce(&mut ProcessCommand),
-) -> Result<ProcessCommand> {
-    let mut command = ProcessCommand::new(&manifest.lemonade);
-    command
-        .arg("--host")
-        .arg(host)
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("backends")
-        .arg("install")
-        .arg(format!("{LLAMACPP_RECIPE}:{backend}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    apply_lemonade_process_environment_with_parent(&mut command, process_env, parent)?;
-    if consoles.child_may_hide_its_console() {
-        hide_window(&mut command);
-    }
-    Ok(command)
 }
 
 fn lemonade_pull_args(host: &str, port: u16, checkpoint_ref: &str) -> Vec<String> {
@@ -1695,73 +1600,6 @@ mod tests {
         assert_eq!(env.rocm_root, Some(sdk));
         assert_eq!(env.sdk_offer, SdkOfferStatus::NotOffered);
         fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Build the real backend-install command for a console state and report
-    /// whether the window was hidden, along with the command itself. Whether the
-    /// progress then reaches a real Windows console is a manual check
-    /// (docs/manual-testing.md, the Windows Lemonade install in section 3).
-    fn backend_install_for(consoles: OutputConsoles) -> (ProcessCommand, bool) {
-        let mut hidden = false;
-        let root = crate::test_support::scratch_dir("backend-install-command");
-        // Confined to a scratch root where a confined parent exists (Linux), so
-        // building the command creates nothing in the real runtime directory.
-        #[cfg(target_os = "linux")]
-        let parent = ParentRuntimeEnvironment::rooted_at(&root);
-        #[cfg(not(target_os = "linux"))]
-        let parent = ParentRuntimeEnvironment::current();
-        let command = backend_install_command(
-            &test_manifest(),
-            "127.0.0.1",
-            8123,
-            "rocm",
-            &LemonadeProcessEnvironment::default(),
-            &parent,
-            consoles,
-            |_| hidden = true,
-        )
-        .expect("the command builds");
-        fs::remove_dir_all(&root).ok();
-        (command, hidden)
-    }
-
-    /// The backend install's progress is the child's own output. Hiding its
-    /// console while that output is a console discards it (see
-    /// `OutputConsoles::child_may_hide_its_console`), so the window is hidden
-    /// only when neither stream is one. The command is the real one: a dropped
-    /// call to the hide step, a hide step run unconditionally, or a console
-    /// check that ignores one of the streams each turn a case below red.
-    #[test]
-    fn the_backend_install_hides_its_window_only_when_no_output_is_a_console() {
-        for (stdout, stderr, expect_hidden) in [
-            (true, true, false),
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
-            let (command, hidden) = backend_install_for(OutputConsoles { stdout, stderr });
-            assert_eq!(
-                hidden, expect_hidden,
-                "stdout console={stdout}, stderr console={stderr}"
-            );
-            assert_eq!(command.get_program(), PathBuf::from("rt").join("lemonade"));
-            let args: Vec<_> = command
-                .get_args()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            assert_eq!(
-                args,
-                [
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    "8123",
-                    "backends",
-                    "install",
-                    "llamacpp:rocm"
-                ]
-            );
-        }
     }
 
     #[cfg(target_os = "linux")]

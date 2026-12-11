@@ -112,10 +112,13 @@ use crate::{
 ///
 /// Not "exactly when the bail fires", and the difference is only in test-hook
 /// builds: the bail is also waived by `gpu_bail_waived_by_test_hook` in
-/// `serve()` — the scripted Lemonade backend failure or free-space override,
-/// the simulated OOM launch, the stand-in engine that exits during startup,
-/// and the scripted engine startup death — each
-/// compiled in only with a test feature and armed by an environment variable.
+/// `serve()`: the scripted Lemonade backend failure, backend install against a
+/// stand-in server, or free-space override; the scripted stand-in engine
+/// (`ROCM_E2E_SCRIPTED_ENGINE`), which dies or is stopped after its startup window;
+/// the simulated OOM launch; the stand-in engine that exits during startup; and the
+/// managed engine made to die during startup
+/// (`scripted_managed_engine_startup_failure`). Each is compiled in only with a
+/// test feature and armed by an environment variable.
 /// Under any of them the gate can open while the bail cannot fire. That is
 /// deliberate — the hook stands in for the GPU the lane does not have, so the
 /// reuse path it exercises must still behave as it would on a real GPU-less
@@ -571,15 +574,20 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // (probe returns `None`). The E2E-only
     // backend-failure scenario bypasses this host precondition so the black-box
     // test reaches Lemonade's backend boundary without real GPU hardware, and the
-    // E2E-only launch fault injection (either mode) and the startup-exit
-    // stand-in engine likewise stand in for the GPU they do not have.
+    // E2E-only launch fault injection (either mode), the startup-exit
+    // stand-in engine and the switch that makes the managed engine die during
+    // startup (`scripted_managed_engine_startup_failure`) likewise stand in for
+    // the GPU they do not have.
     //
     // The scripted free-space override opens the same waiver: it exists to refuse a
     // Lemonade install on a drive that cannot hold it, which `rocm serve` only
-    // reaches past this bail.
-    let scripted_backend_failure = cfg!(feature = "e2e-test-hooks")
+    // reaches past this bail. So does the scripted backend install against a
+    // stand-in `lemond` (`lemonade-installs-14` to `-20`), which stands in for the
+    // GPU the lane does not have so serve reaches the backend install.
+    let scripted_backend_install = cfg!(feature = "e2e-test-hooks")
         && [
             "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE",
+            "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
             "ROCM_E2E_LEMONADE_FREE_SPACE_BYTES",
             // The backend test run against a planted `llama-server`: it refuses
             // the install for a backend that will not run, which `rocm serve`
@@ -601,7 +609,7 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
     // `gpu_refusal_waived_for_reuse` below cannot disagree about which ones do.
     let scripted_engine_death =
         cfg!(feature = "e2e-test-hooks") && std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE").is_some();
-    let gpu_bail_waived_by_test_hook = scripted_backend_failure
+    let gpu_bail_waived_by_test_hook = scripted_backend_install
         || scripted_engine_death
         || e2e_simulate_oom_launch()
         || crate::service_launch::e2e_simulate_startup_exit()

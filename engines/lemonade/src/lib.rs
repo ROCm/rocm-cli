@@ -41,6 +41,7 @@ mod archive_extract;
 #[path = "../../../crates/rocm-core/src/archive_props.rs"]
 mod archive_props;
 mod backend_alignment;
+mod backend_install;
 mod backend_probe;
 mod context_size;
 mod device_policy;
@@ -91,6 +92,19 @@ const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTAL
 /// `tests/e2e-cucumber/features/model_serving.feature`.
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_TEST_RUN_BINARY_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY";
+/// The base URL of a stand-in `lemond` the backend install is sent to instead
+/// of the real one, so a scenario can script the event stream it answers with.
+/// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
+/// the progress period in `backend_install.rs`) are repeated as literals in the e2e
+/// steps, which cannot import them, and this one also in `serve_cmd.rs`; a test in
+/// `backend_install.rs` fails when one drifts. Declared in every build so that test
+/// can read it; only the hook build uses it.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
+const BACKEND_INSTALL_ENDPOINT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT";
+/// What a scripted install prints when it has finished, and ends the process with;
+/// `lemonade_install_steps.rs` looks for it.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
+const SCRIPTED_BACKEND_INSTALL_FINISHED: &str = "scripted Lemonade backend install finished";
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
 /// How long a stop waits for the server to actually exit after each signal
 /// before reporting a timeout (or, under `force`, escalating to `SIGKILL`).
@@ -461,6 +475,23 @@ fn install_response(request: InstallRequest) -> Result<InstallResponse> {
             std::path::Path::new(&binary),
             &[],
         )?;
+    }
+    // The same seam for a backend install that succeeds: the scenario's stand-in
+    // `lemond` answers the real install call, which is reached the way the
+    // production caller reaches it (a host and a port, the endpoint key from the
+    // environment), and the install ends there rather than going on to download an
+    // engine onto the test host. The process outlives the install by two progress
+    // periods before it ends, so a progress thread the install left running would
+    // write a line a scenario can see.
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(endpoint) = std::env::var_os(BACKEND_INSTALL_ENDPOINT_TEST_ENV) {
+        let endpoint = endpoint.to_string_lossy().into_owned();
+        let (host, port) = rocm_core::parse_http_endpoint(&endpoint)
+            .with_context(|| format!("unsupported scripted Lemonade endpoint `{endpoint}`"))?;
+        crate::llamacpp_backend::install_backend_with_retry(&host, port, ROCM_BACKEND_NAME)?;
+        eprintln!("{SCRIPTED_BACKEND_INSTALL_FINISHED}");
+        std::thread::sleep(crate::backend_install::scripted_wait_after_install());
+        anyhow::bail!("{SCRIPTED_BACKEND_INSTALL_FINISHED}");
     }
     let env_root = request
         .env_root
