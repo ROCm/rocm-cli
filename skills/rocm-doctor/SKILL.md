@@ -5,7 +5,8 @@ description: >-
   Linux, Windows, or WSL2, then applies a low-risk fix with consent or hands back
   the exact next step. Also routes Lemonade, LM Studio, and Ollama problems
   upstream. Use when ROCm or HIP "isn't working",
-  torch.cuda.is_available() is False, rocminfo / hipInfo can't see the GPU,
+  torch.cuda.is_available() is False (also with no GPU vendor named: it checks
+  the machine first), rocminfo / hipInfo can't see the GPU,
   hipErrorNoBinaryForGpu, HSA_STATUS_ERROR_INVALID_ISA, "invalid device function",
   "no kernel image is available", cannot open or permission denied on /dev/kfd,
   "ROCk module is NOT loaded", a missing libamdhip64.so / amdhip64_6.dll /
@@ -50,8 +51,9 @@ https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installry
 do not invent other URLs.
 
 If the user names no GPU vendor, treat ROCm / HIP wording as AMD and continue to
-the Workflow, whose step 1 checks what the machine has. If the user then says it is
-NVIDIA, Intel or Apple, decline as above.
+the Workflow, whose step 1 checks what the machine has. A prompt with no ROCm or
+HIP wording either, such as a bare torch GPU error, continues there too. If the
+user then says it is NVIDIA, Intel or Apple, decline as above.
 
 **WSL2 is in scope** and does not stop this gate. It is a platform family of its
 own, with its own catalog entries, and the CLI scopes entries itself, so a
