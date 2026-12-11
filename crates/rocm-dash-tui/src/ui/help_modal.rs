@@ -212,7 +212,7 @@ pub fn draw_global_help(f: &mut Frame, area: Rect, theme: &Theme) {
                 (":", "command palette"),
                 ("? ", "this help"),
                 ("t", "theme picker"),
-                ("m", "mouse capture"),
+                ("m", "mouse capture (off = select/copy)"),
             ],
         ),
     ];
@@ -498,12 +498,15 @@ mod tests {
                 "CHAT / GLOBAL",
                 "main menu",
                 "cancels a running",
-                // "mouse capture" wraps across two rendered rows at 80x20
-                // (same as "Ctrl-C"'s description above), so — like
-                // "cancels a running" — the needle stays within one row
-                // rather than spanning the wrap point `flat`'s row-by-row
-                // join cannot bridge.
+                // "mouse capture (off = select/copy)" wraps across two
+                // rendered rows at 80x20 (same as "Ctrl-C"'s description
+                // above), so — like "cancels a running" — each needle stays
+                // within one row rather than spanning the wrap point
+                // `flat`'s row-by-row join cannot bridge. The second needle
+                // pins the part that says what releasing capture is *for*,
+                // which is the whole reason the key exists.
                 "mouse",
+                "select/copy",
             ] {
                 assert!(
                     flat.contains(needle),

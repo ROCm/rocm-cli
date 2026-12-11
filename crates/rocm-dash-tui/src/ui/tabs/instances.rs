@@ -451,11 +451,11 @@ pub(in crate::ui) mod tests {
     }
 
     pub(in crate::ui) fn mk_state(instances: HashMap<String, Instance>, sel: usize) -> AppState {
-        // Built on `AppState::new` (ROCMAI-405 review): a hand-written
-        // full-field literal breaks every time a field is added, which this
-        // change's own two-line patch here was a symptom of. Every other
-        // test helper in this crate builds on `new` and overrides what it
-        // needs; only the three fields below differ from its defaults.
+        // Built on `AppState::new`, like every other test helper in this
+        // crate, overriding only the three fields these tests care about. A
+        // hand-written full-field literal has to be edited whenever
+        // `AppState` gains a field, which couples unrelated changes to this
+        // file for no coverage in return.
         let mut state = AppState::new("test".into(), "default-dark".into());
         state.instances = instances;
         state.active_tab = crate::app::ActiveTab::Observe;

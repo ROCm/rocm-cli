@@ -206,11 +206,8 @@ fn ctrl_c_should_exit(state: &AppState, k: KeyEvent) -> bool {
 /// the frame must not land after the restore and undo it. See the ordering note
 /// on [`restore_terminal`].
 ///
-/// The gate is the latch read **plus** [`lock_terminal_writer`], and needs both.
-/// The lock is taken first and held across the whole frame, so the restore can
-/// neither splice its bytes into the middle of this frame nor be overtaken by its
-/// tail; the latch is then read *under* that lock, so a restore that got there
-/// first suppresses this frame entirely instead of merely preceding it.
+/// The gate itself is [`with_terminal_unless_shutting_down`], which carries the
+/// ordering argument; this function is the frame that runs under it.
 ///
 /// Extracted from the event loop's body — and parameterised over the backend and
 /// the latch — purely so the gate is *testable*: a test can drive a
@@ -226,16 +223,39 @@ fn draw_frame_unless_shutting_down<B: ratatui::backend::Backend>(
     focus: Option<Focus>,
     latch: &AtomicBool,
 ) -> Result<(), <B as ratatui::backend::Backend>::Error> {
+    with_terminal_unless_shutting_down(latch, || {
+        if should_skip_daemon(focus) {
+            terminal.draw(|f| ui::draw_focused(f, state)).map(|_| ())
+        } else {
+            terminal.draw(|f| ui::draw(f, state)).map(|_| ())
+        }
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// Run `write` with exclusive ownership of the process's one stdout, unless a
+/// shutdown has already been claimed on `latch` — in which case `write` never
+/// runs and `None` comes back.
+///
+/// The gate is the latch read **plus** [`lock_terminal_writer`], and needs
+/// both. The lock is taken first and held across the whole of `write`, so a
+/// concurrent restore can neither splice its bytes into the middle of it nor
+/// be overtaken by its tail; the latch is then read *under* that lock, so a
+/// restore that got there first suppresses `write` entirely instead of merely
+/// preceding it.
+///
+/// Shared by both tick-loop writers — [`draw_frame_unless_shutting_down`] and
+/// [`apply_mouse_capture_dispatch`] — so the two cannot drift apart and the
+/// argument above is stated once.
+fn with_terminal_unless_shutting_down<T>(
+    latch: &AtomicBool,
+    write: impl FnOnce() -> T,
+) -> Option<T> {
     let _writer = lock_terminal_writer();
     if shutdown_claimed_on(latch) {
-        return Ok(());
+        return None;
     }
-    if should_skip_daemon(focus) {
-        terminal.draw(|f| ui::draw_focused(f, state))?;
-    } else {
-        terminal.draw(|f| ui::draw(f, state))?;
-    }
-    Ok(())
+    Some(write())
 }
 
 async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Result<()> {
@@ -840,13 +860,11 @@ const fn drain_mouse_capture_dispatch(state: &mut AppState) -> Option<bool> {
 /// `state.mouse_capture_enabled` if the write fails so the footer's claim
 /// cannot outlive a write that never reached the terminal.
 ///
-/// Takes the same `lock_terminal_writer` + `shutdown_claimed_on` gate as
-/// [`draw_frame_unless_shutting_down`], for the identical reason: that
-/// function's own doc measured a frame landing *after* a teardown already
-/// dropped the lock (`restore_terminal` releases it before the signal
-/// watcher reaches `process::exit`), so a write parked on the same mutex can
-/// wake in that window too and emit `EnableMouseCapture` after the
-/// teardown's `DisableMouseCapture` — leaving the real terminal reporting
+/// Runs under the shared [`with_terminal_unless_shutting_down`] gate, for the
+/// identical reason a frame does: `restore_terminal` releases the lock before
+/// the signal watcher reaches `process::exit`, so a write parked on that mutex
+/// can wake in the window after a teardown and emit `EnableMouseCapture` after
+/// the teardown's `DisableMouseCapture` — leaving the real terminal reporting
 /// mouse events after `rocm dash` has already exited.
 ///
 /// Parameterised over the writer and the latch, for the same reason
@@ -866,11 +884,12 @@ fn apply_mouse_capture_dispatch<W: io::Write>(
     let Some(enabled) = drain_mouse_capture_dispatch(state) else {
         return;
     };
-    let _writer = lock_terminal_writer();
-    if shutdown_claimed_on(latch) {
+    let Some(written) =
+        with_terminal_unless_shutting_down(latch, || write_mouse_capture_sequence(out, enabled))
+    else {
         return;
-    }
-    if let Err(e) = write_mouse_capture_sequence(out, enabled) {
+    };
+    if let Err(e) = written {
         tracing::warn!(error = %e, "failed to write mouse-capture escape sequence");
         state.mouse_capture_enabled = !enabled;
     }
@@ -1006,10 +1025,9 @@ mod tests {
 
     // Unix-only for the same reason as the direction test above, and more
     // sharply: on Windows crossterm bypasses `out` entirely, so `FailingWriter`
-    // is never called and the write's success is decided by whether the CI
-    // runner has a real console to set a mode on. This test passed on Windows
-    // only because that console call happened to fail — it was green for a
-    // reason unrelated to the revert path it names.
+    // is never called and whether the write fails is decided by whether the
+    // host has a real console to set a mode on — which is a fact about the
+    // runner, not about the revert path this test names.
     #[cfg(unix)]
     #[test]
     fn apply_mouse_capture_dispatch_reverts_state_when_the_write_fails() {

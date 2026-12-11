@@ -58,6 +58,10 @@ pub(super) fn draw_footer(
     let modal_open = state.modal != Modal::None;
     let chat_typing = state.active_tab == ActiveTab::Chat && state.chat_focused;
     let hotkeys_owned_elsewhere = !state.global_hotkeys_reachable();
+    // Per-tab navigation hints (`j/k`, `Enter`). Collected separately from the
+    // Esc chip they are pushed alongside, so the mouse-capture chip can be
+    // spliced in between: see the ordering note where it is pushed.
+    let mut nav: Vec<Seg> = Vec::new();
     let mut segs: Vec<Seg> = vec![
         // A real Tab keypress reaches `SwitchTab` only in that same idle
         // state: every modal arm (including `Options`, which remaps Tab to
@@ -159,16 +163,54 @@ pub(super) fn draw_footer(
             state.active_tab,
             ActiveTab::Observe | ActiveTab::Rocm | ActiveTab::Serving
         ) {
-            segs.push(Seg::Key("j/k", Some(KeyAction::Move(1))));
-            segs.push(Seg::Sep(" select  "));
-            segs.push(Seg::Key("Enter", Some(enter_action)));
-            segs.push(Seg::Sep(if is_action_tab {
+            nav.push(Seg::Key("j/k", Some(KeyAction::Move(1))));
+            nav.push(Seg::Sep(" select  "));
+            nav.push(Seg::Key("Enter", Some(enter_action)));
+            nav.push(Seg::Sep(if is_action_tab {
                 " open  "
             } else {
                 " detail  "
             }));
         }
     }
+    // ROCMAI-405: release/restore terminal mouse capture. Placed immediately
+    // after the Esc chip and *ahead* of every per-tab chip — the navigation
+    // hints, Observe's eight guided-action letters, `t`/`?` and the replay
+    // keys — because this chip is the only thing in the whole TUI that says
+    // whether the mouse is live. When it is released, nothing else explains
+    // why clicks and drags stopped working, and the key that restores them is
+    // on this chip; a navigation or theme hint the user can rediscover from
+    // `?` or the Esc menu is worth less than that. Position is what decides
+    // this, because the row drops what overflows: anything placed after the
+    // per-tab chips is absent on the tabs that have the most of them, which
+    // are also the tabs showing the logs and output this toggle exists to let
+    // a user copy. `the_mouse_capture_state_is_fully_visible_on_every_tab_at_the_minimum_supported_width`
+    // pins the result.
+    //
+    // `q`/quit is budgeted out of the row entirely (see `tail` below), so
+    // moving this chip forward cannot cost the one chip a user must never be
+    // left without.
+    //
+    // The label reflects `state.mouse_capture_enabled` unconditionally — it
+    // is a claim about the terminal's real state, not about whether a click
+    // can reach the action right now, so it must stay accurate even while an
+    // overlay, approval or focused chat input owns the keyboard (e.g.
+    // opening `?` help right after releasing capture must not read back
+    // "mouse" as if it were still on). Clickability still gates on
+    // `hotkeys_owned_elsewhere` like every other global chip; once capture is
+    // actually released, the chip is moot rather than misleading either way,
+    // since no mouse event reaches the app at all and only the `m` key can
+    // turn it back on.
+    segs.push(Seg::Key(
+        "m",
+        (!hotkeys_owned_elsewhere).then_some(KeyAction::ToggleMouseCapture),
+    ));
+    segs.push(Seg::Sep(if state.mouse_capture_enabled {
+        " mouse  "
+    } else {
+        " mouse off  "
+    }));
+    segs.append(&mut nav);
     // Guided-action letter hotkeys — Observe only (telemetry quick-jumps). On
     // ROCm/Serving the Actions list is the single path, so no letter chips.
     //
@@ -241,54 +283,46 @@ pub(super) fn draw_footer(
     // go non-clickable there too even though it keeps the "quit" label.
     // `modal_open` doesn't affect `q` either way: every modal arm already
     // maps a real `q` to `Quit` (see `handle_key`).
+    // `?`/help before `t`/theme: when the row cannot hold both, the key that
+    // documents every other key is the one to keep.
     if hotkeys_owned_elsewhere {
-        segs.push(Seg::Key("t", None));
-        segs.push(Seg::Sep(" theme  "));
         segs.push(Seg::Key("?", None));
         segs.push(Seg::Sep(" help  "));
-    } else {
-        segs.push(Seg::Key("t", Some(KeyAction::OpenThemePicker)));
+        segs.push(Seg::Key("t", None));
         segs.push(Seg::Sep(" theme  "));
+    } else {
         segs.push(Seg::Key("?", Some(KeyAction::ToggleHelp)));
         segs.push(Seg::Sep(" help  "));
+        segs.push(Seg::Key("t", Some(KeyAction::OpenThemePicker)));
+        segs.push(Seg::Sep(" theme  "));
     }
+    // `q` is drawn last but budgeted FIRST: its width is withheld from the row
+    // the chips above compete for, so the one chip a user must never be left
+    // without cannot be the one an overflow drops. Before this it was merely
+    // *late* in the list, which is not the same thing — on Rocm/Serving it
+    // disappeared below 93 columns.
+    let mut tail: Vec<Seg> = Vec::new();
     if overlay_or_approval {
-        segs.push(Seg::Key("q", None));
+        tail.push(Seg::Key("q", None));
         // Trailing double space matches every other chip boundary in this
-        // function (e.g. " help  ", " theme  ") — `q`/quit used to be last
-        // and needed none; ROCMAI-405's `m` chip now always follows it.
-        segs.push(Seg::Sep(" close  "));
+        // function (e.g. " help  ", " theme  ").
+        tail.push(Seg::Sep(" close  "));
     } else {
-        segs.push(Seg::Key("q", (!chat_typing).then_some(KeyAction::Quit)));
-        segs.push(Seg::Sep(" quit  "));
+        tail.push(Seg::Key("q", (!chat_typing).then_some(KeyAction::Quit)));
+        tail.push(Seg::Sep(" quit  "));
     }
-    // ROCMAI-405: release/restore terminal mouse capture. Pushed LAST, after
-    // `q`/quit — every segment before this one was already part of the
-    // footer's existing budget on every tab, so this chip can only ever cost
-    // *itself* to the layout loop's silent overflow drop, never bump an
-    // existing chip (most importantly `q`) out of a row it used to fit in.
-    // The label reflects `state.mouse_capture_enabled` unconditionally — it
-    // is a claim about the terminal's real state, not about whether a click
-    // can reach the action right now, so it must stay accurate even while an
-    // overlay, approval or focused chat input owns the keyboard (e.g.
-    // opening `?` help right after releasing capture must not read back
-    // "mouse" as if it were still on). Clickability still gates on
-    // `hotkeys_owned_elsewhere` like every other global chip; once capture is
-    // actually released, the chip is moot rather than misleading either way,
-    // since no mouse event reaches the app at all and only the `m` key can
-    // turn it back on.
-    segs.push(Seg::Key(
-        "m",
-        (!hotkeys_owned_elsewhere).then_some(KeyAction::ToggleMouseCapture),
-    ));
-    segs.push(Seg::Sep(if state.mouse_capture_enabled {
-        " mouse  "
-    } else {
-        " mouse off  "
-    }));
 
     // Lay out left-to-right, rendering each segment in its own cell span so the
     // recorded chip geometry matches the painted columns exactly.
+    //
+    // A keycap and the label that explains it are ONE group, painted whole or
+    // not at all. A part-painted label is not merely untidy: it can state the
+    // opposite of the truth. `m` + ` mouse off  ` clipped to `m  mouse` is the
+    // *on* label, so a released-capture session would read as captured
+    // (ROCMAI-405). Groups are tried in order and the first that does not fit
+    // ends the row, so a later narrow group never jumps ahead of an earlier
+    // wide one. A chip is recorded for hit-testing only once it is painted
+    // whole, so `resolve_mouse` is never handed a target off the right edge.
     let mut cx = area.x;
     let row = area.y;
     let max_x = area.x.saturating_add(area.width);
@@ -298,47 +332,71 @@ pub(super) fn draw_footer(
     // themes. Clickable caps add UNDERLINE as a non-color affordance so
     // interactivity does not rely on hue alone.
     let cap_bg = panel::blend(theme.bg, theme.fg, 0.12);
-    for seg in &segs {
-        if cx >= max_x {
-            break;
+    let body_limit = max_x.saturating_sub(group_width(&tail)).max(area.x);
+    let body_groups = segs.len().div_ceil(2);
+    let mut body_overflowed = false;
+    for (index, group) in segs.chunks(2).chain(tail.chunks(2)).enumerate() {
+        let is_tail = index >= body_groups;
+        if body_overflowed && !is_tail {
+            continue;
         }
-        let (text, key, action): (&str, bool, Option<KeyAction>) = match seg {
-            Seg::Key(cap, act) => (cap, true, *act),
-            Seg::Sep(sep) => (sep, false, None),
-        };
-        let body = if key {
-            format!(" {text} ")
-        } else {
-            text.to_string()
-        };
-        let width = body.chars().count() as u16;
-        let draw_w = width.min(max_x - cx);
-        let style = match (key, action.is_some()) {
-            // Clickable keycap: accent + bold + underline (color-independent cue).
-            (true, true) => Style::default()
-                .bg(cap_bg)
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            // Display-only keycap (e.g. 1–4): same surface, muted, no underline.
-            (true, false) => Style::default().bg(cap_bg).fg(theme.muted),
-            // Separator / label.
-            _ => Style::default().fg(theme.muted),
-        };
-        f.render_widget(
-            Paragraph::new(Span::styled(body, style)),
-            Rect::new(cx, row, draw_w, 1),
-        );
-        if let Some(act) = action {
-            chips.push(FooterChip {
-                x0: cx,
-                x1: cx + width,
-                y: row,
-                action: act,
-            });
+        let limit = if is_tail { max_x } else { body_limit };
+        if cx.saturating_add(group_width(group)) > limit {
+            if is_tail {
+                break;
+            }
+            body_overflowed = true;
+            continue;
         }
-        cx = cx.saturating_add(width);
+        for seg in group {
+            let (text, key, action): (&str, bool, Option<KeyAction>) = match seg {
+                Seg::Key(cap, act) => (cap, true, *act),
+                Seg::Sep(sep) => (sep, false, None),
+            };
+            let body = if key {
+                format!(" {text} ")
+            } else {
+                text.to_string()
+            };
+            let width = body.chars().count() as u16;
+            let style = match (key, action.is_some()) {
+                // Clickable keycap: accent + bold + underline (color-independent cue).
+                (true, true) => Style::default()
+                    .bg(cap_bg)
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                // Display-only keycap (e.g. 1–4): same surface, muted, no underline.
+                (true, false) => Style::default().bg(cap_bg).fg(theme.muted),
+                // Separator / label.
+                _ => Style::default().fg(theme.muted),
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(body, style)),
+                Rect::new(cx, row, width, 1),
+            );
+            if let Some(act) = action {
+                chips.push(FooterChip {
+                    x0: cx,
+                    x1: cx + width,
+                    y: row,
+                    action: act,
+                });
+            }
+            cx = cx.saturating_add(width);
+        }
     }
     chips
+}
+
+/// Painted width, in cells, of a run of segments — a keycap costs its label
+/// plus the one-cell pad on each side that [`draw_footer`] renders it with.
+fn group_width(segs: &[Seg]) -> u16 {
+    segs.iter()
+        .map(|seg| match seg {
+            Seg::Key(cap, _) => cap.chars().count() as u16 + 2,
+            Seg::Sep(sep) => sep.chars().count() as u16,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -371,77 +429,171 @@ mod tests {
             .expect("a fallback Esc chip stepping the pane back out must always be present");
     }
 
-    /// The rendered row of the footer for `state`, as one string.
-    fn footer_row(state: &AppState) -> String {
+    /// The rendered footer row for `state` at `width`, as one string.
+    fn footer_row_wide(state: &AppState, width: u16) -> String {
         use crate::ui::theme::Theme;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let theme = Theme::from_name("default-dark");
-        let backend = TestBackend::new(90, 1);
+        let backend = TestBackend::new(width, 1);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| {
             draw_footer(f, f.area(), state, &theme);
         })
         .unwrap();
-        (0..90)
+        (0..width)
             .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
             .collect()
     }
 
-    /// ROCMAI-405 regression: the mouse-capture chip must never push the
-    /// trailing `q`/quit chip out of a row it used to fit in — the layout
-    /// loop drops trailing segments silently once a row overflows (`if cx >=
-    /// max_x { break; }`), with no truncation marker, unlike `help_title`'s.
-    /// An earlier version of this chip was inserted *before* `q`/quit, so any
-    /// text it added shifted the width `quit` needed by that much — verified
-    /// to regress Home/Chat at 80/90 cols (their own long-standing minimum)
-    /// and Rocm/Serving in the 93–107 column band that `main` itself already
-    /// shows `quit` in. The chip is now pushed last, after `q`/quit, so it
-    /// can only ever cost *itself* to the overflow drop, never an existing
-    /// chip. Each tab is checked at its own `main`-measured minimum width
-    /// (below which `quit` is absent on `main` regardless of this change, so
-    /// asserting there would test something this change isn't responsible
-    /// for), in both capture states.
+    /// The rendered row of the footer for `state`, as one string.
+    fn footer_row(state: &AppState) -> String {
+        footer_row_wide(state, 90)
+    }
+
+    /// The narrowest terminal `rocm dash` is laid out for: the e2e dashboard
+    /// lane pins an 80x24 PTY, and `help_modal`'s own
+    /// `help_modal_shows_every_hint_at_the_minimum_supported_geometry` sizes
+    /// the help card against the body rect of exactly that. The footer owes
+    /// the same width the same guarantees.
+    const MIN_SUPPORTED_COLS: u16 = 80;
+
+    const EVERY_TAB: [ActiveTab; 5] = [
+        ActiveTab::Home,
+        ActiveTab::Chat,
+        ActiveTab::Observe,
+        ActiveTab::Rocm,
+        ActiveTab::Serving,
+    ];
+
+    /// The rendered footer row for `tab` at `width`, in the given capture state.
+    fn footer_row_at(tab: ActiveTab, width: u16, mouse_capture_enabled: bool) -> String {
+        let mut state = AppState::new("t".into(), "default-dark".into());
+        state.active_tab = tab;
+        state.mouse_capture_enabled = mouse_capture_enabled;
+        footer_row_wide(&state, width)
+    }
+
+    /// Invariant: at the narrowest supported terminal, every tab shows the
+    /// mouse-capture state in full, in both states.
     ///
-    /// Observe is excluded entirely: it needs 200+ columns for its own chips
-    /// regardless of mouse state (pre-existing, unrelated to this change).
+    /// The footer is the only always-visible place in the TUI that says
+    /// whether the mouse is live, so a tab where this chip does not fit is a
+    /// tab where a released-capture session has nothing explaining why
+    /// clicking stopped working. The chip therefore sits ahead of the per-tab
+    /// navigation, guided-action, `?`/`t` and replay chips, all of which name
+    /// keys a user can rediscover from the `?` card or the Esc menu.
     #[test]
-    fn quit_chip_survives_every_mouse_capture_state_at_each_tabs_minimum_width() {
+    fn the_mouse_capture_state_is_fully_visible_on_every_tab_at_the_minimum_supported_width() {
+        for tab in EVERY_TAB {
+            let on = footer_row_at(tab, MIN_SUPPORTED_COLS, true);
+            assert!(
+                on.contains(" mouse  "),
+                "tab={tab:?} must show the mouse chip at {MIN_SUPPORTED_COLS} cols: {on:?}"
+            );
+            assert!(
+                !on.contains("mouse off"),
+                "tab={tab:?} must not claim capture is off while it is on: {on:?}"
+            );
+
+            let off = footer_row_at(tab, MIN_SUPPORTED_COLS, false);
+            assert!(
+                off.contains(" mouse off  "),
+                "tab={tab:?} must show the whole released label at \
+                 {MIN_SUPPORTED_COLS} cols: {off:?}"
+            );
+        }
+    }
+
+    /// Invariant: the released label is never painted in part. A keycap and
+    /// the label explaining it are laid out as one group, drawn whole or not
+    /// at all, so there is no width at which `mouse off` degrades into
+    /// `mouse` — which is the *on* label, and so would state the exact
+    /// opposite of the truth.
+    ///
+    /// Swept over every width from unusably narrow to very wide, so a layout
+    /// change that reintroduces clipping anywhere fails here rather than only
+    /// at whichever width someone happened to pick.
+    #[test]
+    fn a_released_capture_label_is_dropped_whole_rather_than_clipped_into_the_on_label() {
+        for tab in EVERY_TAB {
+            for width in 20u16..=220 {
+                let row = footer_row_at(tab, width, false);
+                assert!(
+                    !row.contains("mouse") || row.contains("mouse off"),
+                    "tab={tab:?} at {width} cols painted a clipped mouse label, which \
+                     reads as capture still on: {row:?}"
+                );
+            }
+        }
+    }
+
+    /// Invariant: no chip is recorded for hit-testing outside the row it was
+    /// drawn in. `resolve_mouse` resolves a click against these rectangles, so
+    /// a chip whose columns run past the right edge is a target the user can
+    /// never reach — and, worse, one whose visible neighbour's columns it may
+    /// overlap. Recording follows painting: a chip is recorded only once the
+    /// whole group fits.
+    #[test]
+    fn no_footer_chip_is_recorded_outside_the_row_it_was_drawn_in() {
         use crate::ui::theme::Theme;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
         let theme = Theme::from_name("default-dark");
-        // (tab, narrowest width at which `main` itself already shows `quit`)
-        let cases = [
-            (ActiveTab::Home, 80u16),
-            (ActiveTab::Chat, 80u16),
-            (ActiveTab::Rocm, 93u16),
-            (ActiveTab::Serving, 93u16),
-        ];
-        for (tab, width) in cases {
+        for tab in EVERY_TAB {
+            for width in 20u16..=220 {
+                for mouse_capture_enabled in [true, false] {
+                    let mut state = AppState::new("t".into(), "default-dark".into());
+                    state.active_tab = tab;
+                    state.mouse_capture_enabled = mouse_capture_enabled;
+                    let mut term = Terminal::new(TestBackend::new(width, 1)).unwrap();
+                    let mut chips = Vec::new();
+                    term.draw(|f| chips = draw_footer(f, f.area(), &state, &theme))
+                        .unwrap();
+                    for chip in &chips {
+                        assert!(
+                            chip.x1 <= width,
+                            "tab={tab:?} at {width} cols recorded {:?} spanning \
+                             {}..{}, past the right edge",
+                            chip.action,
+                            chip.x0,
+                            chip.x1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invariant: `q` is never the chip an overflowing row drops. Its width is
+    /// withheld from the budget the chips before it compete for, so nothing
+    /// placed ahead of it — the mouse-capture chip included — can displace it.
+    /// Checked on every tab at the minimum supported width, in both capture
+    /// states, and against the `close`-labelled variant an open overlay gives it.
+    #[test]
+    fn the_quit_chip_survives_on_every_tab_at_the_minimum_supported_width() {
+        use crate::ui::services_manager::ServicesManagerState;
+
+        for tab in EVERY_TAB {
             for mouse_capture_enabled in [true, false] {
+                let row = footer_row_at(tab, MIN_SUPPORTED_COLS, mouse_capture_enabled);
+                assert!(
+                    row.contains("quit"),
+                    "quit text missing at {MIN_SUPPORTED_COLS} cols, tab={tab:?}, \
+                     mouse_capture_enabled={mouse_capture_enabled}: {row:?}"
+                );
+
                 let mut state = AppState::new("t".into(), "default-dark".into());
                 state.active_tab = tab;
                 state.mouse_capture_enabled = mouse_capture_enabled;
-                let backend = TestBackend::new(width, 1);
-                let mut term = Terminal::new(backend).unwrap();
-                let mut chips = Vec::new();
-                term.draw(|f| chips = draw_footer(f, f.area(), &state, &theme))
-                    .unwrap();
-                let row: String = (0..width)
-                    .map(|x| term.backend().buffer().cell((x, 0)).unwrap().symbol())
-                    .collect();
+                state.services = Some(ServicesManagerState::default());
+                let overlay_row = footer_row_wide(&state, MIN_SUPPORTED_COLS);
                 assert!(
-                    chips.iter().any(|c| c.action == KeyAction::Quit),
-                    "quit chip missing from footer at width {width}, tab={tab:?}, \
-                     mouse_capture_enabled={mouse_capture_enabled}: {row:?}"
-                );
-                assert!(
-                    row.contains("quit"),
-                    "quit text missing from footer row at width {width}, tab={tab:?}, \
-                     mouse_capture_enabled={mouse_capture_enabled}: {row:?}"
+                    overlay_row.contains("close"),
+                    "the q chip must survive with an overlay open too, tab={tab:?}, \
+                     mouse_capture_enabled={mouse_capture_enabled}: {overlay_row:?}"
                 );
             }
         }
@@ -975,7 +1127,11 @@ mod tests {
 
         let mut idle_state = AppState::new("t".into(), "default-dark".into());
         idle_state.active_tab = ActiveTab::Observe;
-        let backend = TestBackend::new(160, 1);
+        // Wide enough for all eight guided-action chips to be painted *whole*.
+        // A chip is only recorded for hit-testing once it fits: a chip whose
+        // columns run past the right edge cannot be clicked, so recording one
+        // there would hand `resolve_mouse` a target the user can never hit.
+        let backend = TestBackend::new(210, 1);
         let mut term = Terminal::new(backend).unwrap();
         let mut chips = Vec::new();
         term.draw(|f| chips = draw_footer(f, f.area(), &idle_state, &theme))
