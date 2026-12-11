@@ -19,6 +19,8 @@ subtrees:
         title: ComfyUI
       - file: agent-interfaces
         title: Plain-language requests, MCP, and telemetry
+      - file: environment-variables
+        title: Environment variables
       - file: engines/vllm
         title: vLLM adapter
   - caption: About

@@ -432,6 +432,15 @@ fallback paired an architecture line with the wrong GPU. On that machine
 `rocm diagnose` must **not** report `info-20-gpu-no-rocm-support` at all — the
 discrete card does have ROCm support, so the whole-machine claim is false.
 
+On a Windows desktop with a supported RDNA2 iGPU and a discrete card (a Ryzen
+7000 or 9000 CPU, which Windows lists as `AMD Radeon(TM) Graphics` with
+`DEV_164E` or `DEV_13C0`, beside a Radeon card the tables recognize, such as
+an RX 9070 XT), run `rocm examine --json`. Whichever adapter Windows lists
+first, the summary's `detected_gfx_target` and the GPU name and version in
+`driver.detail` must be the discrete card's, while `gpus[]` lists the iGPU as
+`gfx1036` with `is_apu: true`. With `HIP_VISIBLE_DEVICES` and
+`ROCR_VISIBLE_DEVICES` unset, `rocm diagnose` must report `fix-9-igpu-dgpu`.
+
 On Linux, check that each GPU keeps its own identity when the ROCm runtime
 cannot see all of them. On a host with two or more AMD GPUs and ROCm installed,
 hide one card from the runtime and inspect:
@@ -1086,6 +1095,9 @@ Expected result:
 - `rocm storage report` lists these records under `local server records` with
   the folder that holds them; no `rocm storage` command deletes them, and the
   row's note points at `rocm services prune` to reclaim the space.
+- The assistant reads the same report without approval: `rocm mcp-call
+  rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
+  `structuredContent.stdout` (scenario `storage-02`).
 - Stop and restart require explicit approval:
 
 ```powershell
@@ -1574,6 +1586,23 @@ Expected result:
   return at once rather than hang.
 - Run as root with `sudo -E rocm remote status`, the records are refused as
   owned by another user, with advice to run `rocm remote` as that user.
+
+The assistant's `rocm_command` tool has to be approved before it runs `rocm
+remote doctor`, which opens an ssh session to a machine the model named. Without
+a model, the hidden `mcp-call` entry point makes the same call:
+
+```bash
+rocm mcp-call rocm_command --arguments-json '{"args":["remote","doctor","<machine>"]}'
+```
+
+Expected result: the call exits non-zero, saying it must be rerun with
+`--allow-mutation` only after explicit user approval (scenario `remote-23`); in
+the chat it is an approval card instead. No ssh session is opened to
+`<machine>`: `pgrep -a ssh` shows none while the call runs. `rocm remote
+targets` and `rocm remote status` are not run by the chat or dashboard
+assistant yet and are refused there as unsupported. `rocmd`'s `rocm_command`
+tool is a separate surface with no such executor, and it still runs both as
+read-only calls.
 
 ### 4a. Dashboard Doctor Report
 
@@ -2824,7 +2853,9 @@ HSA_OVERRIDE_GFX_VERSION=11.0.0 rocm diagnose --json
   `source:` line.
 
 The e2e scenarios `diagnose-62`, `diagnose-63` and `diagnose-64` run these three
-checks on every lane.
+checks on every lane. On a desktop with an AMD APU beside a discrete AMD GPU
+whose torch covers only the discrete one, `fix-9-igpu-dgpu` is credited with
+the paste instead of `fix-1-arch` (see 15b).
 
 ### 15a. A GPU the container cannot reach ranks first
 
@@ -2846,6 +2877,39 @@ docker run --rm -v "$(command -v rocm)":/usr/local/bin/rocm:ro ubuntu:24.04 rocm
 The e2e scenario `diagnose-90` runs the ranking on a planted host on every
 Linux lane, with a pasted out-of-memory error as the higher-scoring finding,
 because a planted host cannot shrink `/dev/shm`.
+
+### 15b. The architecture cause on an APU plus discrete GPU desktop
+
+On Linux with an AMD APU beside an AMD discrete GPU (a Ryzen 7000 desktop with a
+Radeon RX 7000 card, say), no managed runtime active for these three commands
+(`rocm examine --json` shows `framework_source` as `path`), and a PyTorch ROCm wheel on `PATH` whose
+`torch.cuda.get_arch_list()` names the discrete GPU's target and not the
+integrated one's, with no `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` or
+`CUDA_VISIBLE_DEVICES` in the environment:
+
+```bash
+rocm diagnose --json
+rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+HIP_VISIBLE_DEVICES=0 rocm diagnose --symptom 'HSA_STATUS_ERROR_INVALID_ISA' --json
+```
+
+- In the first two, `fix-1-arch` is not in `matched` and `fix-9-igpu-dgpu` is:
+  the integrated GPU is the one `fix-9-igpu-dgpu` advises hiding, so a wheel
+  without it is not a fault, and an ISA error on this host is that GPU's.
+- In the third, with a device mask set, `fix-1-arch` names the integrated
+  GPU's target as missing from the arch list. Which GPU the mask leaves visible
+  is not read, so its commands are comments only.
+
+On a simulated desktop on every Linux lane, `diagnose-101` runs the first,
+`diagnose-105` runs the second with a rocBLAS paste, `diagnose-102` runs the
+third with `HIP_VISIBLE_DEVICES=1` and nothing pasted, and `diagnose-103`
+checks that `CUDA_VISIBLE_DEVICES` counts as a mask. `diagnose-104` checks the
+remedy for a managed runtime's torch, and the fix-1 unit tests in
+[host.rs](../crates/rocm-core/src/diagnose/host.rs) cover its other routes on
+fixtures. What a fixture cannot show is the install on real hardware: where
+`fix-1-arch` advises `rocm install sdk --family <target>` as the line to run
+(the torch it judged is a managed runtime's), run it, then check that `rocm
+examine --json`'s `framework_arch_list` names the target.
 
 ## 16. Dashboard Chat With A Small-Context Local Model
 
@@ -3356,3 +3420,55 @@ when you quit the chat with `/quit` and the terminal returns to it.
 Inside the chat, `/provider <name>` switches the provider. Repeat with
 `rocm chat` (no flag): no note. Repeat with `rocm chat --provider anthropic
 --prompt "Hello"` or with input piped in: no note, and the flag is honored.
+
+## 25. A Machine With An AMD GPU And An NVIDIA GPU
+
+The automated scenarios (`diagnose-106` to `diagnose-110`) simulate this machine
+with a stand-in `lspci` on Linux. Repeat the checks below on a real machine with
+one card of each vendor, on Linux and on Windows, the platform no scenario
+covers; the entry does not run on WSL2, and on Linux it needs `lspci`
+(pciutils). Start from a shell with none of `CUDA_VISIBLE_DEVICES`,
+`HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` set, since a CUDA setup often
+exports the first from a shell profile.
+
+```bash
+rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 HIP_VISIBLE_DEVICES=1 rocm diagnose --json
+CUDA_VISIBLE_DEVICES=1 HIP_VISIBLE_DEVICES=0 rocm diagnose --json
+CUDA_VISIBLE_DEVICES= rocm diagnose --json '--symptom=RuntimeError: No HIP GPUs are available'
+CUDA_VISIBLE_DEVICES=1 rocm diagnose --json "--symptom=ValueError: Inconsistent GPU visibility env vars: HIP_VISIBLE_DEVICES='0' vs CUDA_VISIBLE_DEVICES='1'."
+```
+
+On Windows, set each variable in PowerShell (`$env:CUDA_VISIBLE_DEVICES = '1'`)
+before the same command, and remove both with
+`Remove-Item Env:CUDA_VISIBLE_DEVICES, Env:HIP_VISIBLE_DEVICES -ErrorAction SilentlyContinue`
+before the next one. PowerShell cannot hold an empty variable (assigning `''`
+removes it), so skip the empty-list check there.
+
+Expected result:
+
+- With no variable set, and with the same list in both, `matched` does not list
+  `fix-26-mixed-vendor-gpus`.
+- With `CUDA_VISIBLE_DEVICES=1` alone, it is listed below `min_score_for_match`
+  with evidence containing `CUDA_VISIBLE_DEVICES=1 is set and
+  HIP_VISIBLE_DEVICES is unset`.
+- With `HIP_VISIBLE_DEVICES=0` beside it, it is listed on Linux with evidence
+  containing `are both set and differ`, and not listed on Windows.
+- With the pasted no-device error under an empty list, and with the pasted vLLM
+  refusal on Linux, it clears `min_score_for_match`, `has_match` is true, and
+  its evidence ends with `the pasted error is the failure this setting
+  produces`. On Windows the pasted vLLM refusal leaves it below
+  `min_score_for_match`: vLLM does not run there.
+
+On a machine that also has an AMD APU, `fix-9-igpu-dgpu` says `runtime sees BOTH
+GPUs` with no variable set, and not with any of them set; on Windows,
+`ROCR_VISIBLE_DEVICES` does not count, since Windows HIP has no ROCr layer.
+
+Then check the claim the entry rests on with `hipInfo`, which lists the devices
+HIP sees and reads no device variable of its own: on Windows
+`& "$env:HIP_PATH\bin\hipInfo.exe"`, on Linux `hipInfo` where the ROCm install
+has it. On a machine with one AMD GPU and `HIP_VISIBLE_DEVICES` unset, it lists
+no device with `CUDA_VISIBLE_DEVICES=1`, and the AMD GPU with the variable
+unset. Any other result means HIP no longer reads `CUDA_VISIBLE_DEVICES` the
+way the entry says it does.

@@ -348,6 +348,29 @@ mod tests {
     }
 
     #[test]
+    fn windows_gpu_probe_records_an_nvidia_card_beside_an_amd_one() {
+        // `fix-26-mixed-vendor-gpus` reads both: the NVIDIA card through
+        // `has_nvidia_gpu`, the AMD one as an AMD entry in `gpus`.
+        let out = "NVIDIA GeForce RTX 3090\t32.0.15.6094\tPCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1\\4&2283f625&0&0019\n\
+                   AMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019";
+        let mut e = Examination::default();
+        parse_gpus_windows_output(out, &mut e);
+        assert!(e.has_nvidia_gpu, "{:?}", e.gpus);
+        assert_eq!(
+            e.gpus.iter().filter(|g| g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+        assert_eq!(
+            e.gpus.iter().filter(|g| !g.is_amd).count(),
+            1,
+            "{:?}",
+            e.gpus
+        );
+    }
+
+    #[test]
     fn windows_gpu_probe_does_not_misclassify_a_rembrandt_apu_as_discrete() {
         // Regression: the PNP-id path resolves gfx1035 for a Rembrandt/
         // Barcelo-R laptop (PNP id 164d), but `gfx_is_apu_family` used to have
@@ -427,6 +450,36 @@ mod tests {
             "both gate fix-9-igpu-dgpu: has_apu={}, has_discrete_amd={}",
             e.has_apu,
             e.has_discrete_amd
+        );
+    }
+
+    /// A Ryzen 9000 desktop with an RX 9070 XT, the host shape in which HIP
+    /// crashes on enumeration while the iGPU is enabled. Windows names the
+    /// Granite Ridge iGPU only "AMD Radeon(TM) Graphics", which no name rule
+    /// recognizes, so without its device id in the PCI table it came out as a
+    /// discrete GPU with no target: `has_apu` stayed false and
+    /// `fix-9-igpu-dgpu`, the one finding that tells this user to hide the
+    /// iGPU, never fired.
+    #[test]
+    fn a_granite_ridge_desktop_with_an_rx_9070_xt_raises_the_igpu_dgpu_finding() {
+        let out = "AMD Radeon(TM) Graphics\t32.0.21045.16010\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\\4&2b6ef5ee&0&0041\n\
+                   AMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0\\4&1a2b3c4d&0&0008";
+        let mut e = Examination {
+            os_family: "windows".to_owned(),
+            ..Examination::default()
+        };
+        parse_gpus_windows_output(out, &mut e);
+        assert_eq!(e.gpus.len(), 2, "{:?}", e.gpus);
+        assert_eq!(e.gpus[0].gfx_target, "gfx1036", "{:?}", e.gpus[0]);
+        assert_eq!(e.gpus[0].is_apu, Some(true), "{:?}", e.gpus[0]);
+        assert_eq!(e.gpus[1].gfx_target, "gfx1201", "{:?}", e.gpus[1]);
+        assert_eq!(e.gpus[1].is_apu, Some(false), "{:?}", e.gpus[1]);
+        summarise_gpu_categories(&mut e);
+        let report = crate::run_diagnose(&e, "");
+        assert!(
+            report.matched.iter().any(|d| d.id == "fix-9-igpu-dgpu"),
+            "{:?}",
+            report.matched.iter().map(|d| &d.id).collect::<Vec<_>>()
         );
     }
 

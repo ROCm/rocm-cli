@@ -12,13 +12,18 @@ use crate::e2e::tui_driver::{TuiSession, default_timeout};
 // typed again here, so the real binary's output is held to the one string the
 // renderer prints from.
 use rocm_core::diagnose::SYMPTOM_DID_NOT_CONTRIBUTE_NOTE;
+// fix-9's "sees both GPUs" line, read from the constant the check builds it
+// from, so diagnose-107 and diagnose-110 cannot pass on a reworded message.
+use rocm_core::diagnose::IGPU_BOTH_GPUS_VISIBLE_EVIDENCE;
 use rocm_core::gguf_fit::{DEDICATED_VRAM_OPENING, SHARED_POOL_OPENING};
 
 /// A symptom string that scores a catalog match on both Linux and Windows. It
 /// keys off `check_1_arch_not_in_wheel` (a `LINUX_AND_WINDOWS` checker), which
-/// scores 50 on the `HSA_STATUS_ERROR_INVALID_ISA` keyword regardless of host
-/// state — the covered-arch penalty only applies when a framework arch list is
-/// present, so with none installed the match always renders. (The earlier
+/// scores 50 on the `HSA_STATUS_ERROR_INVALID_ISA` keyword on most hosts — the
+/// covered-arch penalty only applies when a framework arch list is present, so
+/// with none installed the match always renders. (On an APU beside a discrete
+/// GPU whose torch covers only the discrete one, the integrated-GPU cause takes
+/// the paste instead; that is still a match.) (The earlier
 /// "/dev/kfd" symptom keyed only off the Linux-only render-group checker and so
 /// produced no match on Windows.) The specific fix-id is environment-dependent,
 /// so scenarios assert the shape of a match, not the id.
@@ -176,6 +181,7 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
     "fix-24-vllm-gpu-memory-fault",
+    "fix-26-mixed-vendor-gpus",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -1400,8 +1406,8 @@ async fn assert_no_vllm_oom_reported(world: &mut E2eWorld) {
 }
 
 /// Asserts that diagnose exited 0 and that `fix_id` is not among the causes it
-/// matched. `what` names the other failure the scenario feeds in, which must not
-/// be attributed to vLLM. The counterpart of [`assert_established_cause`].
+/// matched. `what` names the state the scenario feeds in, which must not be
+/// reported as that cause. The counterpart of [`assert_established_cause`].
 fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
     assert_eq!(
         world.cli_rc,
@@ -1417,7 +1423,7 @@ fn assert_no_cause_reported(world: &E2eWorld, fix_id: &str, what: &str) {
         !matched
             .iter()
             .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(fix_id)),
-        "{what} must not be attributed to vLLM ({fix_id}):\n{output}"
+        "{what} must not be reported as {fix_id}:\n{output}"
     );
 }
 
@@ -5599,13 +5605,416 @@ async fn report_names_the_rocm_version_leading_version(world: &mut E2eWorld) {
     );
 }
 
-// ── Which causes the pasted error contributed to (diagnose-62/-63/-64) ─────
+// ── The architecture remedy names the GPU's own target (diagnose-100) ──
+
+#[given(
+    "a simulated Linux machine whose only GPU is a Strix Halo, with no PyTorch the CLI can import"
+)]
+async fn simulated_machine_with_a_strix_halo(world: &mut E2eWorld) {
+    // A KFD node as diagnose-58 plants one, with gfx_target_version 110501
+    // (gfx1151), and no os-release.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let host = root.join("host-root");
+    let node = host.join("sys/class/kfd/kfd/topology/nodes/1");
+    std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
+    std::fs::write(
+        node.join("properties"),
+        "cpu_cores_count 0\nsimd_count 80\ngfx_target_version 110501\n",
+    )
+    .expect("failed to write planted KFD node properties");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+    // An empty PCI bus, so a runner's real card cannot join the planted one;
+    // a Python with no torch, so a runner's own torch cannot decide whether
+    // the planted target counts as missing; and llama.cpp binaries that answer
+    // nothing, so a runner's own llama.cpp is not taken for the framework.
+    let bin = root.join("strix-halo-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
+    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), "#!/bin/sh\nexit 0\n")
+        .expect("failed to write the fake lspci");
+    for silent in ["python", "python3", "llama-cli", "llama-server", "main"] {
+        rocm_core::fake_executable::write_fake_executable(&bin.join(silent), "#!/bin/sh\nexit 1\n")
+            .unwrap_or_else(|e| panic!("failed to write the fake {silent}: {e}"));
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+}
+
+#[given(
+    "a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it"
+)]
+async fn simulated_strix_halo_with_a_managed_runtime(world: &mut E2eWorld) {
+    simulated_machine_with_a_strix_halo(world).await;
+    // A runtime record as `rocm install sdk` writes one, whose interpreter is a
+    // stand-in answering the torch probe with an arch list without gfx1151.
+    // `rocm diagnose` reads the active managed runtime's torch first, so this
+    // one is the torch judged.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let install_root = root.join("managed-runtime");
+    let python = install_root.join("bin").join("python");
+    std::fs::create_dir_all(install_root.join("bin")).expect("failed to create the runtime dir");
+    let probe = r#"{"ok":true,"version":"2.9.0","hip":"7.1","cuda":null,"arch_list":["gfx1100"],"is_available":true}"#;
+    rocm_core::fake_executable::write_fake_executable(
+        &python,
+        format!("#!/bin/sh\nprintf '%s\\n' '{probe}'\n"),
+    )
+    .expect("failed to write the runtime's python");
+    let key = "therock-e2e-diagnose-runtime";
+    let manifest = serde_json::json!({
+        "runtime_key": key,
+        "runtime_id": key,
+        "channel": "release",
+        "format": "wheel",
+        "family": "gfx110X-all",
+        "therock_family": "gfx110X-all",
+        "family_source": "e2e",
+        "version": "7.14.0",
+        "install_root": install_root,
+        "selected_artifact_url": "https://example.invalid/e2e.whl",
+        "installed_at_unix_ms": 1u64,
+        "python_executable": python,
+        // The runtime lookup takes only a TheRock record whose `rocm_sdk`
+        // imported (`managed_therock_environment_records`).
+        "rocm_sdk": {
+            "import_ok": true,
+            "root_path": install_root.join("rocm_sdk"),
+            "bin_path": install_root.join("bin"),
+            "resolved_libraries": [],
+        },
+    });
+    let registry = root.join("data").join("runtimes").join("registry");
+    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
+    std::fs::write(
+        registry.join(format!("{key}.json")),
+        serde_json::to_string_pretty(&manifest).expect("a manifest serializes"),
+    )
+    .expect("failed to write the runtime record");
+    // A registered runtime makes the CLI check for its update at start-up,
+    // which would reach the network and print its progress ahead of the JSON.
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
+}
+
+#[then("the architecture cause tells the user to install the SDK for that GPU's own target")]
+async fn assert_arch_remedy_installs_for_the_planted_target(world: &mut E2eWorld) {
+    let fix = arch_cause_fix(world);
+    assert_eq!(
+        fix_run_lines(&fix),
+        ["rocm install sdk --family gfx1151"],
+        "the remedy must install for the planted GPU's own target and nothing else:\n{fix:#}"
+    );
+    assert_eq!(
+        fix["verify"], "rocm examine --json",
+        "the verify line must read the managed runtime the install makes:\n{fix:#}"
+    );
+}
+
+#[then("the advised SDK install command accepts the flag it is advised with")]
+async fn assert_run_sdk_install_command_exists(world: &mut E2eWorld) {
+    let fix = arch_cause_fix(world);
+    let line = fix_run_lines(&fix)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no command to check:\n{fix:#}"));
+    let mut args: Vec<&str> = line.split_whitespace().skip(1).collect();
+    args.push("--help");
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert_eq!(rc, 0, "`{line} --help` must parse:\n{stdout}\n{stderr}");
+}
+
+#[when("the user diagnoses that machine with an error saying the GPU code does not match the GPU")]
+async fn user_diagnoses_planted_machine_with_isa_error(world: &mut E2eWorld) {
+    // A runner's own device mask would decide the remedy, so none is passed.
+    let unset: Vec<&str> = DEVICE_MASKS.to_vec();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
+        world,
+        &[
+            "diagnose",
+            "--top",
+            "50",
+            "--json",
+            "--symptom",
+            KNOWN_SYMPTOM,
+        ],
+        &unset,
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The architecture cause's fix in the JSON report of the last run.
+fn arch_cause_fix(world: &E2eWorld) -> serde_json::Value {
+    let stdout = world.cli_output.as_deref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "diagnose failed:\n{stdout}");
+    let report: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("diagnose --json is not JSON ({e}):\n{stdout}"));
+    report["matched"]
+        .as_array()
+        .and_then(|m| m.iter().find(|d| d["id"] == PASTE_FIX_ID))
+        .unwrap_or_else(|| panic!("{PASTE_FIX_ID} was not listed:\n{report:#}"))["fix"]
+        .clone()
+}
+
+/// The command lines of `fix`, comment lines dropped.
+fn fix_run_lines(fix: &serde_json::Value) -> Vec<String> {
+    fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix has no commands array:\n{fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|c| !c.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `rocm install sdk` lines `fix` names, as comments, with the comment
+/// markers taken off.
+fn named_sdk_installs(fix: &serde_json::Value) -> Vec<String> {
+    fix["commands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the fix has no commands array:\n{fix:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|c| c.strip_prefix('#'))
+        .map(str::trim)
+        .filter(|c| c.starts_with("rocm install sdk "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[then(
+    "the architecture cause names the SDK install for that GPU's own target beside a reinstall of torch"
+)]
+async fn assert_arch_remedy_names_the_planted_target(world: &mut E2eWorld) {
+    let fix = arch_cause_fix(world);
+    assert_eq!(
+        named_sdk_installs(&fix),
+        ["rocm install sdk --family gfx1151"],
+        "the remedy must name the install for the planted GPU's own target and no other:\n{fix:#}"
+    );
+    assert_eq!(
+        fix_run_lines(&fix).first().map(String::as_str),
+        Some("pip uninstall -y torch torchvision torchaudio"),
+        "the reinstall of the torch that failed leads:\n{fix:#}"
+    );
+}
+
+#[then("the named SDK install command accepts the flag it is named with")]
+async fn assert_advised_sdk_install_command_exists(world: &mut E2eWorld) {
+    // The named line itself, with `--help` added: clap parses every flag and
+    // value before it answers `--help`, so an unknown flag fails here with a
+    // usage error instead of passing on help text that merely mentions it.
+    let fix = arch_cause_fix(world);
+    let line = named_sdk_installs(&fix)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no command to check:\n{fix:#}"));
+    let mut args: Vec<&str> = line.split_whitespace().skip(1).collect();
+    args.push("--help");
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert_eq!(rc, 0, "`{line} --help` must parse:\n{stdout}\n{stderr}");
+}
+
+// ── The architecture cause on an APU plus discrete GPU desktop (diagnose-101 to -105) ──
+
+/// The device masks the HIP runtime reads, as `rocm diagnose` lists them. A
+/// GPU runner may carry one, which would decide the answer these scenarios
+/// assert, so each run sets or clears every one.
+const DEVICE_MASKS: [&str; 3] = rocm_core::DEVICE_VISIBILITY_VARIABLES;
+
+#[given(
+    "a simulated desktop with an integrated and a discrete AMD GPU whose PyTorch covers only the discrete one"
+)]
+async fn simulated_apu_and_dgpu_desktop_with_torch_for_the_dgpu(world: &mut E2eWorld) {
+    // The kernel topology lists a gfx1103 at 0000:0c:00.0 and a gfx1100 at
+    // 0000:03:00.0, and the `rocminfo` stand-in reports the first as an APU
+    // (`Memory Properties: APU`) and the second as discrete, which is how the
+    // integrated/discrete verdict reaches each. The `python` stand-in answers
+    // the torch probe with an arch list naming gfx1100 alone.
+    crate::e2e::examine_steps::plant_native_gpus_and_runtime(
+        world,
+        &[],
+        &[(0x0c00, 110_003), (0x0300, 110_000)],
+        "",
+        &[
+            ("gfx1103", "AMD Radeon 780M", Some(0x0c00), "APU"),
+            ("gfx1100", "AMD Radeon RX 7900 XTX", Some(0x0300), ""),
+        ],
+    );
+    let probe = r#"{"ok":true,"version":"2.9.0","hip":"7.1","cuda":null,"arch_list":["gfx1100"],"is_available":true}"#;
+    let python = format!("#!/bin/sh\nprintf '%s\\n' '{probe}'\n");
+    crate::e2e::examine_steps::put_fake_executables_on_path(
+        world,
+        &[("python", &python), ("python3", &python)],
+    );
+}
+
+/// Run `rocm diagnose --json` with no paste, with `mask` set when given and
+/// every other device mask cleared.
+fn diagnose_planted_desktop(world: &mut E2eWorld, mask: Option<(&'static str, &str)>) {
+    if let Some((name, value)) = mask {
+        world.command_env.push((name, value.into()));
+    }
+    let unset: Vec<&str> = DEVICE_MASKS
+        .into_iter()
+        .filter(|name| mask.is_none_or(|(set, _)| set != *name))
+        .collect();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
+        world,
+        &["diagnose", "--top", "50", "--json"],
+        &unset,
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[when("the user diagnoses that desktop with no GPU hidden from the runtime")]
+async fn user_diagnoses_desktop_without_a_mask(world: &mut E2eWorld) {
+    diagnose_planted_desktop(world, None);
+}
+
+#[when("the user diagnoses that desktop with a device mask set")]
+async fn user_diagnoses_desktop_with_a_mask(world: &mut E2eWorld) {
+    diagnose_planted_desktop(world, Some(("HIP_VISIBLE_DEVICES", "1")));
+}
+
+#[when("the user diagnoses that desktop with rocBLAS's error for the integrated GPU pasted")]
+async fn user_diagnoses_desktop_with_a_rocblas_paste(world: &mut E2eWorld) {
+    // rocBLAS's own shape: the failure names the integrated GPU's target, and
+    // the list of files it has names the discrete GPU's.
+    let paste = "rocBLAS error: Cannot read /opt/rocm/lib/rocblas/library/TensileLibrary.dat: \
+                 Illegal seek for GPU arch : gfx1103\n\
+                 List of available TensileLibrary Files :\n\
+                 \"/opt/rocm/lib/rocblas/library/TensileLibrary_lazy_gfx1100.dat\"";
+    let unset: Vec<&str> = DEVICE_MASKS.to_vec();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_unsetting(
+        world,
+        &["diagnose", "--top", "50", "--json", "--symptom", paste],
+        &unset,
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the paste is credited to the integrated-GPU cause, not the architecture cause")]
+async fn assert_paste_goes_to_the_igpu_cause(world: &mut E2eWorld) {
+    let matched = matched_causes(world);
+    let ids: Vec<&str> = matched.iter().filter_map(|d| d["id"].as_str()).collect();
+    assert!(
+        !ids.contains(&PASTE_FIX_ID),
+        "{PASTE_FIX_ID} took the integrated GPU's error: {ids:?}"
+    );
+    let cause = matched
+        .iter()
+        .find(|d| d["id"] == "fix-9-igpu-dgpu")
+        .unwrap_or_else(|| panic!("fix-9-igpu-dgpu was not matched: {matched:#?}"));
+    assert_eq!(
+        cause["symptom_matched"], true,
+        "the paste must be credited to the integrated-GPU cause: {cause:#}"
+    );
+}
+
+#[when("the user diagnoses that desktop with the GPU picked through CUDA_VISIBLE_DEVICES")]
+async fn user_diagnoses_desktop_with_a_cuda_mask(world: &mut E2eWorld) {
+    diagnose_planted_desktop(world, Some(("CUDA_VISIBLE_DEVICES", "1")));
+}
+
+#[then("the integrated-GPU cause does not claim the runtime sees both GPUs")]
+async fn assert_igpu_cause_does_not_claim_both_gpus(world: &mut E2eWorld) {
+    let matched = matched_causes(world);
+    let cause = matched
+        .iter()
+        .find(|d| d["id"] == "fix-9-igpu-dgpu")
+        .unwrap_or_else(|| panic!("fix-9-igpu-dgpu was not matched: {matched:#?}"));
+    // The claim itself is absent, and so is its weight: 40 is the pairing
+    // alone, 65 the pairing plus the claim.
+    let evidence = cause["evidence"].to_string();
+    assert!(
+        !evidence.contains("sees BOTH GPUs") && cause["score"] == 40,
+        "the HIP runtime honours CUDA_VISIBLE_DEVICES, so the integrated GPU may already be hidden: {cause:#}"
+    );
+}
+
+/// The `matched` causes of the last JSON report.
+fn matched_causes(world: &E2eWorld) -> Vec<serde_json::Value> {
+    let stdout = world.cli_output.as_deref().expect("no diagnose output");
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "diagnose failed:\n{stdout}\n{}",
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("diagnose --json is not JSON ({e}):\n{stdout}"));
+    report["matched"].as_array().cloned().unwrap_or_default()
+}
+
+#[then("the architecture cause is not reported, and the integrated-GPU cause is")]
+async fn assert_arch_cause_steps_back_for_the_igpu(world: &mut E2eWorld) {
+    let matched = matched_causes(world);
+    let ids: Vec<&str> = matched.iter().filter_map(|d| d["id"].as_str()).collect();
+    assert!(
+        !ids.contains(&PASTE_FIX_ID),
+        "{PASTE_FIX_ID} fired although torch covers the discrete GPU: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"fix-9-igpu-dgpu"),
+        "the integrated-GPU cause should be reported: {ids:?}"
+    );
+}
+
+#[then("the architecture cause names the integrated GPU's target and gives no command to run")]
+async fn assert_masked_arch_cause_is_comment_only(world: &mut E2eWorld) {
+    let matched = matched_causes(world);
+    let cause = matched
+        .iter()
+        .find(|d| d["id"] == PASTE_FIX_ID)
+        .unwrap_or_else(|| panic!("{PASTE_FIX_ID} was not matched: {matched:#?}"));
+    let evidence = cause["evidence"].to_string();
+    assert!(
+        evidence.contains(r#"GPU gfx target(s) [\"gfx1103\"] not in"#),
+        "the evidence must name the integrated target: {cause:#}"
+    );
+    let fix = &cause["fix"];
+    assert_eq!(
+        fix_run_lines(fix),
+        Vec::<String>::new(),
+        "with a mask set, which GPU torch runs on is not known, so nothing is to be run: {fix:#}"
+    );
+}
+
+// ── Which causes the pasted error contributed to (diagnose-62/-63/-64, -98/-99) ─
 
 /// The entry an unneeded GPU override in the environment raises. It reads the
 /// environment and a page-fault paste, never an ISA error.
 const ENV_MISCONFIG_FIX_ID: &str = "fix-2-unset-override";
 
-/// The entry [`KNOWN_SYMPTOM`] scores. No host state scores it on its own.
+/// The entry [`KNOWN_SYMPTOM`] scores. Host state alone raises it only where
+/// the examined torch lacks one of the GPUs it judges; where torch covers it,
+/// `check_1_arch_not_in_wheel` subtracts 30, which every paste these scenarios
+/// use outweighs, so the paste is credited with it on every lane but one kind:
+/// an APU beside a discrete AMD GPU, no device mask, and a torch covering only
+/// the discrete GPU, where the cause steps back for `fix-9-igpu-dgpu` (the unit
+/// test `an_isa_error_beside_a_set_aside_igpu_ranks_fix_9_not_fix_1`). No CI
+/// lane is known to be one.
 const PASTE_FIX_ID: &str = "fix-1-arch";
 
 #[given("a machine with a known misconfiguration in its environment")]
@@ -5620,6 +6029,20 @@ async fn machine_with_env_misconfiguration(world: &mut E2eWorld) {
 #[given("a pasted error that describes a different failure")]
 async fn pasted_error_for_a_different_failure(world: &mut E2eWorld) {
     world.model_name = Some(KNOWN_SYMPTOM.to_owned());
+}
+
+#[given("a pasted error saying the GPU's kernel file is invalid")]
+async fn pasted_invalid_kernel_file_error(world: &mut E2eWorld) {
+    world.model_name = Some("RuntimeError: HIP error: invalid kernel file".to_owned());
+}
+
+#[given("a pasted error saying the math library has no kernel file for the GPU")]
+async fn pasted_missing_tensile_library_error(world: &mut E2eWorld) {
+    world.model_name = Some(
+        "rocBLAS error: Cannot read /opt/rocm/lib/rocblas/library/TensileLibrary.dat: \
+         No such file or directory for GPU arch : gfx1036"
+            .to_owned(),
+    );
 }
 
 /// Run `rocm diagnose` with `paste` as the symptom, or with no `--symptom` at
@@ -6910,5 +7333,379 @@ async fn assert_named_groups_exist(world: &mut E2eWorld) {
         unknown.is_empty(),
         "the remedy tells the user to join {unknown:?}, which the planted group database \
          ({known:?}) does not hold:\n  {command}"
+    );
+}
+
+// ── An AMD GPU beside an NVIDIA one (diagnose-106 to diagnose-110) ─────
+
+/// The catalog entry for a CUDA device list reaching ROCm programs on a
+/// machine with an AMD and an NVIDIA GPU.
+const MIXED_VENDOR_FIX_ID: &str = "fix-26-mixed-vendor-gpus";
+
+/// The CUDA device list these scenarios set.
+const MIXED_VENDOR_CUDA_LIST: &str = "1";
+
+/// The GPU-visibility variables the simulated machine's `rocm` runs start
+/// without, so the runner's own values cannot leak in. Each scenario then sets
+/// the ones it is about.
+const GPU_VISIBILITY_VARIABLES: [&str; 3] = [
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+];
+
+/// Plants the simulated machine and sets `vars` for its `rocm` runs.
+///
+/// An `lspci` that lists an NVIDIA card and a discrete AMD card, and with
+/// `apu` an AMD APU too, goes ahead of any real one on PATH, and an empty host
+/// root stands in for `/sys`, so no KFD node of the runner's is read and a WSL2
+/// runner is examined as Linux. `rocminfo` is not replaced, so a runner with an
+/// AMD GPU can add it, which changes nothing these scenarios read.
+fn plant_mixed_vendor_machine(world: &mut E2eWorld, apu: bool, vars: &[(&'static str, &str)]) {
+    let root = simulated_host_root(world);
+    std::fs::create_dir_all(&root).expect("failed to create the planted host root");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", root.clone().into()));
+    let bin = root.with_file_name("mixed-vendor-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the fake PATH dir");
+    let apu_line = if apu {
+        "echo '0000:c5:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Phoenix1 [Radeon 780M] [1002:15bf] (rev c1)'\n"
+    } else {
+        ""
+    };
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("lspci"),
+        format!(
+            "#!/bin/sh\n\
+             echo '0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA102 [GeForce RTX 3090] [10de:2204] (rev a1)'\n\
+             echo '0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT] [1002:7550] (rev c0)'\n\
+             {apu_line}"
+        ),
+    )
+    .expect("failed to write the fake lspci");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH entries cannot hold a separator");
+    world.command_env.push(("PATH", path));
+    for (name, value) in vars {
+        world.command_env.push((*name, (*value).into()));
+    }
+}
+
+#[given("a machine with an AMD GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one")]
+async fn mixed_vendor_machine_with_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(
+        world,
+        false,
+        &[("CUDA_VISIBLE_DEVICES", MIXED_VENDOR_CUDA_LIST)],
+    );
+}
+
+#[given(
+    "a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with a CUDA device list set and no HIP one"
+)]
+async fn mixed_vendor_machine_with_apu_and_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(
+        world,
+        true,
+        &[("CUDA_VISIBLE_DEVICES", MIXED_VENDOR_CUDA_LIST)],
+    );
+}
+
+#[given(
+    "a machine with an AMD GPU and an NVIDIA GPU, with CUDA_VISIBLE_DEVICES set empty and no HIP one"
+)]
+async fn mixed_vendor_machine_with_empty_cuda_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(world, false, &[("CUDA_VISIBLE_DEVICES", "")]);
+}
+
+#[given(
+    "a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty"
+)]
+async fn mixed_vendor_machine_with_apu_and_empty_hip_list(world: &mut E2eWorld) {
+    plant_mixed_vendor_machine(world, true, &[("HIP_VISIBLE_DEVICES", "")]);
+}
+
+#[when("the user asks the CLI to diagnose that simulated machine, in machine-readable form")]
+async fn user_diagnoses_mixed_vendor_machine_json(world: &mut E2eWorld) {
+    diagnose_mixed_vendor_machine(world, None).await;
+}
+
+#[when(
+    expr = "the user pastes {string} into a diagnosis of that simulated machine, in machine-readable form"
+)]
+async fn user_pastes_into_mixed_vendor_diagnosis(world: &mut E2eWorld, symptom: String) {
+    diagnose_mixed_vendor_machine(world, Some(&symptom)).await;
+    // Kept, as `user_diagnoses_json`'s symptom is, for a later text run.
+    world.model_name = Some(symptom);
+}
+
+/// Diagnoses the planted machine, with `symptom` when given, and keeps the
+/// inspection for the premise checks.
+async fn diagnose_mixed_vendor_machine(world: &mut E2eWorld, symptom: Option<&str>) {
+    let mut args = vec!["diagnose", "--json", "--top", "20"];
+    let flag = symptom.map(|text| format!("--symptom={text}"));
+    if let Some(flag) = &flag {
+        args.push(flag);
+    }
+    let (stdout, stderr, rc) = run_on_the_planted_machine(world, &args, &[]).await;
+    let (examined, _, _) = run_on_the_planted_machine(world, &["examine", "--json"], &[]).await;
+    world.cli_output = Some(stdout);
+    world.cli_outputs = Some(vec![examined]);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Runs `rocm` on the planted machine, without the variables named in `drop`.
+///
+/// Not `run_rocm_with_scenario_env`, which can set a variable but not remove
+/// one: the run starts without every GPU-visibility variable and then gets the
+/// planted ones. The planted environment is read, not drained, so a later step
+/// can run on the same machine.
+///
+/// Waited for on a blocking thread, as `run_rocm_with_scenario_env_off_executor`
+/// is: `rocm diagnose` and `rocm examine` probe the host for seconds each, and a
+/// synchronous wait on the one executor the suite is polled on starves the
+/// dashboard scenarios running beside these, whose steps then time out unpolled.
+async fn run_on_the_planted_machine(
+    world: &mut E2eWorld,
+    args: &[&str],
+    drop: &[&str],
+) -> (String, String, i32) {
+    let binary = crate::rocm_binary();
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.args(args);
+    world.isolate_cmd(&mut cmd);
+    for name in GPU_VISIBILITY_VARIABLES {
+        cmd.env_remove(name);
+    }
+    for (name, value) in &world.command_env {
+        if !drop.contains(name) {
+            cmd.env(name, value);
+        }
+    }
+    let output = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .unwrap_or_else(|e| panic!("the thread running {binary} failed: {e}"))
+        .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
+    crate::scenario_command_result(world, args, &output)
+}
+
+/// The inspection taken beside the diagnosis, as JSON.
+fn mixed_vendor_inspection(world: &E2eWorld) -> (serde_json::Value, String) {
+    let examined = world
+        .cli_outputs
+        .as_ref()
+        .and_then(|outputs| outputs.first())
+        .expect("the When step keeps the inspection")
+        .clone();
+    let e = serde_json::from_str(&examined)
+        .unwrap_or_else(|err| panic!("`rocm examine --json` is not JSON ({err}):\n{examined}"));
+    (e, examined)
+}
+
+/// Asserts that the inspection taken beside the diagnosis saw the planted
+/// machine: an NVIDIA GPU, an AMD GPU, and `cuda` as the CUDA device list.
+/// Without it, a scenario expecting no entry would also pass on a machine the
+/// stand-in `lspci` never reached.
+fn assert_examined_as_mixed_vendor(world: &E2eWorld, cuda: &str) {
+    assert_examined_cards(world);
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert_eq!(
+        e.pointer("/env/CUDA_VISIBLE_DEVICES")
+            .and_then(serde_json::Value::as_str),
+        Some(cuda),
+        "the inspection must read the CUDA device list the scenario set:\n{examined}"
+    );
+}
+
+/// Asserts that the inspection saw the stand-in `lspci`'s NVIDIA and AMD cards.
+fn assert_examined_cards(world: &E2eWorld) {
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert_eq!(
+        e.get("has_nvidia_gpu"),
+        Some(&serde_json::Value::Bool(true)),
+        "the stand-in lspci's NVIDIA card was not seen:\n{examined}"
+    );
+    assert!(
+        e.get("gpus")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|gpus| gpus
+                .iter()
+                .any(|g| g.get("is_amd") == Some(&serde_json::Value::Bool(true)))),
+        "the stand-in lspci's AMD card was not seen:\n{examined}"
+    );
+}
+
+#[then("the CLI lists the CUDA device list reaching HIP as advice, not as a cause")]
+async fn assert_mixed_vendor_advice_listed(world: &mut E2eWorld) {
+    assert_examined_as_mixed_vendor(world, MIXED_VENDOR_CUDA_LIST);
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "diagnose should exit 0 (it is a query)"
+    );
+    let (report, output) = parsed_diagnosis(world);
+    let threshold = report
+        .get("min_score_for_match")
+        .and_then(serde_json::Value::as_i64)
+        .expect("diagnose JSON must publish its match threshold");
+    let entry = find_matched(&report, MIXED_VENDOR_FIX_ID, &output);
+    let score = entry
+        .get("score")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("the entry must carry a score:\n{output}"));
+    // Advice: with no error pasted, it says what HIP reads and never claims to
+    // have found the cause, so it stays below the threshold the report
+    // publishes.
+    assert!(
+        0 < score && score < threshold,
+        "{MIXED_VENDOR_FIX_ID} is advice and must score below {threshold}, got {score}:\n{output}"
+    );
+    let evidence = entry
+        .get("evidence")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    // The value the scenario set, named back: the user has to see which
+    // variable and which list the CLI read, or the advice cannot be checked.
+    assert!(
+        evidence.contains(&format!("CUDA_VISIBLE_DEVICES={MIXED_VENDOR_CUDA_LIST}")),
+        "the evidence must name the CUDA list that reaches HIP:\n{output}"
+    );
+}
+
+#[then(expr = "the CLI reports the CUDA device list {string} as the established cause")]
+async fn assert_mixed_vendor_cause_established(world: &mut E2eWorld, cuda: String) {
+    assert_examined_as_mixed_vendor(world, &cuda);
+    assert_established_cause(
+        world,
+        MIXED_VENDOR_FIX_ID,
+        "CUDA device list confirmed by the pasted error",
+    );
+    let (report, output) = parsed_diagnosis(world);
+    assert_eq!(
+        report.get("has_match"),
+        Some(&serde_json::Value::Bool(true)),
+        "a confirmed cause sets has_match:\n{output}"
+    );
+    let evidence = find_matched(&report, MIXED_VENDOR_FIX_ID, &output)
+        .get("evidence")
+        .map(ToString::to_string)
+        .expect("the cause must carry its evidence");
+    // The list the scenario planted, named back, or the empty one described.
+    let named = if cuda.is_empty() {
+        "CUDA_VISIBLE_DEVICES is set but empty".to_owned()
+    } else {
+        format!("CUDA_VISIBLE_DEVICES={cuda}")
+    };
+    assert!(
+        evidence.contains(&named),
+        "the cause's evidence must say `{named}`:\n{output}"
+    );
+}
+
+#[then("the text report names its fix as the next step")]
+async fn assert_mixed_vendor_text_names_the_fix(world: &mut E2eWorld) {
+    let symptom = world
+        .model_name
+        .clone()
+        .expect("the When step keeps the pasted symptom");
+    let flag = format!("--symptom={symptom}");
+    let (text, stderr, rc) =
+        run_on_the_planted_machine(world, &["diagnose", "--top", "20", &flag], &[]).await;
+    assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
+    assert!(
+        text.contains(&format!("Next step: run `rocm fix {MIXED_VENDOR_FIX_ID}`")),
+        "a confirmed cause at high confidence must be the next step:\n{text}"
+    );
+}
+
+#[then("once CUDA_VISIBLE_DEVICES is unset the entry is no longer listed")]
+async fn assert_mixed_vendor_gone_once_unset(world: &mut E2eWorld) {
+    // What the plan's last note promises, on the same planted machine.
+    let (stdout, stderr, rc) = run_on_the_planted_machine(
+        world,
+        &["diagnose", "--json", "--top", "20"],
+        &["CUDA_VISIBLE_DEVICES"],
+    )
+    .await;
+    assert_eq!(rc, 0, "diagnose should exit 0 (it is a query):\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("`rocm diagnose --json` is not JSON ({err}):\n{stdout}"));
+    let listed = report
+        .get("matched")
+        .and_then(serde_json::Value::as_array)
+        .expect("the report carries a `matched` array")
+        .iter()
+        .any(|d| d.get("id").and_then(serde_json::Value::as_str) == Some(MIXED_VENDOR_FIX_ID));
+    assert!(
+        !listed,
+        "with CUDA_VISIBLE_DEVICES unset, {MIXED_VENDOR_FIX_ID} must not be listed:\n{stdout}"
+    );
+}
+
+#[then("the fix named for it prints a plan that takes the list away from ROCm programs")]
+async fn assert_mixed_vendor_fix_unsets_the_list(world: &mut E2eWorld) {
+    let (report, output) = parsed_diagnosis(world);
+    let fix_id = find_matched(&report, MIXED_VENDOR_FIX_ID, &output)
+        .pointer("/fix/fix_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the listed entry must name a fix id:\n{output}"))
+        .to_owned();
+    // Against the same simulated host: on a WSL2 runner an unrooted `rocm fix`
+    // reads the host as WSL2, where this entry does not apply (diagnose-40 says
+    // the same of its own entry), so `assert_fix_is_printable_here` cannot be
+    // used as it stands.
+    let (fix_output, fix_stderr, rc) =
+        run_on_the_planted_machine(world, &["fix", &fix_id], &[]).await;
+    assert_eq!(
+        rc,
+        0,
+        "{}",
+        e2e_cucumber::cli_failure_report(&["fix", &fix_id], rc, &fix_output, &fix_stderr)
+    );
+    assert!(
+        fix_output.to_lowercase().contains("print-only"),
+        "{fix_id} only prints its plan, and must say so:\n{fix_output}"
+    );
+    let commands = printed_commands(&fix_output);
+    for line in [
+        "unset CUDA_VISIBLE_DEVICES",
+        "Remove-Item Env:CUDA_VISIBLE_DEVICES",
+    ] {
+        assert!(
+            commands.contains(&line),
+            "`rocm fix {fix_id}` must print `{line}` under `Commands:`:\n{fix_output}"
+        );
+    }
+}
+
+#[then("the integrated-GPU entry does not say the runtime sees both AMD GPUs")]
+async fn assert_igpu_entry_counts_the_cuda_list(world: &mut E2eWorld) {
+    assert_examined_cards(world);
+    let (e, examined) = mixed_vendor_inspection(world);
+    assert!(
+        GPU_VISIBILITY_VARIABLES
+            .iter()
+            .any(|name| e.pointer(&format!("/env/{name}")).is_some()),
+        "the inspection must read the visibility variable the scenario set:\n{examined}"
+    );
+    assert_eq!(
+        e.get("has_apu"),
+        Some(&serde_json::Value::Bool(true)),
+        "the stand-in lspci's APU was not seen:\n{examined}"
+    );
+    let (report, output) = parsed_diagnosis(world);
+    let evidence = find_matched(&report, "fix-9-igpu-dgpu", &output)
+        .get("evidence")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    // A visibility variable HIP reads, even an empty one, narrows what it
+    // sees, so it does not see both AMD GPUs.
+    assert!(
+        !evidence.contains(IGPU_BOTH_GPUS_VISIBLE_EVIDENCE),
+        "with a visibility variable set, fix-9 must not say the runtime sees both GPUs:\n{output}"
     );
 }

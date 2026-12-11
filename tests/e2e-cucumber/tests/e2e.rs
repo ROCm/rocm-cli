@@ -1255,6 +1255,47 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     stdout
 }
 
+/// The two folders `rocm storage report` measures that other tools share: the
+/// scenario's own empty `uv` cache and Hugging Face home.
+///
+/// Without them the report walks the host's real `~/.cache/uv` and
+/// `~/.cache/huggingface`, which hold gigabytes on a runner or a workstation.
+/// The walk runs inside a step, and a step blocks the one thread every
+/// concurrent scenario is polled on, so a slow walk stalled every dashboard
+/// scenario beside it for minutes (see [`e2e_cucumber::polled_deadline`]). The
+/// shared-cache lanes point both at one persistent directory (see
+/// [`E2eWorld::isolate_env`]); this overrides that too, because the report
+/// scenarios assert on the report's own rows and none of them wants a model
+/// cache in it.
+pub fn storage_report_cache_dirs(world: &E2eWorld) -> (PathBuf, PathBuf) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path();
+    (root.join("uv-cache"), root.join("hf-home"))
+}
+
+/// Run `rocm storage report` against this scenario's own copies of the caches
+/// it shares with other tools ([`storage_report_cache_dirs`]), and panic with
+/// the diagnostic bundle if it exits non-zero.
+pub fn run_storage_report(world: &E2eWorld) -> String {
+    let (uv, hf) = storage_report_cache_dirs(world);
+    let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
+    let args = ["storage", "report"];
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &args,
+        &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
+    );
+    assert!(
+        rc == 0,
+        "{}",
+        cli_failure_report(&args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
 /// [`run_rocm_ok`] that lets an SDK preview fail only with `dry_run_refusal:`.
 ///
 /// For a scenario about what an earlier-layout plan resolved, not about the GPU
@@ -1370,6 +1411,38 @@ pub fn run_rocm_with_env_and_unset(
     )
 }
 
+/// Runs `command` as the assistant's `rocm_command` tool does.
+///
+/// It goes through the hidden `rocm mcp-call` the chat and the dashboard use,
+/// and returns what the command printed, then what `mcp-call` wrote to stderr,
+/// then its exit code.
+///
+/// The printed text is the tool result's `structuredContent.stdout`. It is empty
+/// when the call failed or its result is not JSON, so a scenario that expects
+/// output fails on that rather than on a parse error here, and the stderr says
+/// why.
+pub fn run_assistant_rocm_command(
+    world: &E2eWorld,
+    command: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    let arguments = serde_json::json!({ "args": command }).to_string();
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        envs,
+    );
+    let printed = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|result| {
+            result["structuredContent"]["stdout"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    (printed, stderr, rc)
+}
+
 /// Like [`run_rocm`], but without `ROCM_CLI_DATA_DIR`, so the CLI has to work
 /// out its data folder from its own settings file as it does for a user who
 /// never set it.
@@ -1411,7 +1484,31 @@ pub fn run_rocm_without_data_dir_override(
 /// Run `rocm` with the behavioral fixture established by a Given step, then
 /// consume it so it cannot leak into a later action in the same scenario.
 pub fn run_rocm_with_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
+    run_rocm_with_scenario_env_unsetting(world, args, &[])
+}
+
+/// [`run_rocm_with_scenario_env`] with each of `unset` removed from the
+/// child's environment.
+///
+/// For a scenario whose answer a variable the runner may carry would change
+/// (a device mask on a GPU runner, say). A variable the scenario sets itself
+/// must not be in `unset`: removing runs last, so it would drop the
+/// scenario's own value.
+pub fn run_rocm_with_scenario_env_unsetting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    unset: &[&str],
+) -> (String, String, i32) {
+    for (key, _) in &world.command_env {
+        assert!(
+            !unset.contains(key),
+            "{key} is both set by the scenario and in `unset`"
+        );
+    }
     let (mut cmd, binary) = scenario_command(world, args);
+    for key in unset {
+        cmd.env_remove(key);
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));

@@ -51,16 +51,18 @@ A request in plain words, such as `rocm "what is the comfyui status"`, is [answe
 ```
 
 <!-- The paragraph below is a deliberate copy of the opening paragraph of the
-     README "Configuration" section, with the telemetry link retargeted to this
+     README "Configuration" section, with its two links retargeted to this
      site. The includes around it are anchored on its first words and on the end
      of its last line; edit it and the README together. -->
 Show or change ROCm CLI's saved settings: the default engine and runtime,
 which runtime each engine prefers, [the local GPU telemetry mode](agent-interfaces.md#telemetry), and the
 provider used for chat, automations, and ambiguous natural-language plans
-(including enabling providers and storing their API keys).
+(including enabling providers and storing their API keys). The settings you
+change with environment variables instead are listed, with their defaults, in
+[Environment variables](environment-variables.md).
 
 ```{include} ../../README.md
-:start-after: "(including enabling providers and storing their API keys)."
+:start-after: "blob/main/docs/rocm-docs/environment-variables.md)."
 :end-before: "## Contributing"
 ```
 
