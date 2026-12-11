@@ -657,8 +657,13 @@ as it does for a version the lookup shows no build ships; it prints a `Warning:
 could not look up a llama.cpp build` line first. Expected result:
 
 - The first install prints `Warning: could not align Lemonade's ROCm backend to
-  7.99.0; reverting to the default pinned version.`, exits 0, and leaves
-  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree.
+  7.99.0; falling back to the backend pinned for ROCm <pinned version>.`, naming the
+  version Lemonade ships pinned, exits 0, and leaves
+  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree. Before it, the
+  one alignment attempt (the lookup that would name a newer llama.cpp build to try
+  is not answering, so there is no second) prints `Warning: could not install ...
+  for ROCm 7.99.0: <reason>`, which names the reason and gives no command to run,
+  because the install carries on by itself.
 - The second install prints no alignment warning and does not download or
   reinstall the backend (`Using installed Lemonade llamacpp:rocm backend.`). It
   prints `Lemonade's ROCm backend could not be aligned to ROCm 7.99.0 less than
@@ -3493,3 +3498,71 @@ has it. On a machine with one AMD GPU and `HIP_VISIBLE_DEVICES` unset, it lists
 no device with `CUDA_VISIBLE_DEVICES=1`, and the AMD GPU with the variable
 unset. Any other result means HIP no longer reads `CUDA_VISIBLE_DEVICES` the
 way the entry says it does.
+
+## 26. Diagnosing A Project's Own Python Environment
+
+The automated scenarios `diagnose-111`, `diagnose-116`, `diagnose-119`
+and `diagnose-120` answer the torch probe with a stand-in
+interpreter, and `diagnose-112` to `diagnose-115` and `diagnose-117` are hints
+and refusals that read no project torch, so a real
+torch is checked here, on a machine with an AMD GPU ROCm supports and no
+NVIDIA GPU. Make two environments outside any managed runtime.
+
+Linux:
+
+```bash
+python3 -m venv cpu-env
+cpu-env/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 -m venv rocm-env
+rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm<X.Y>
+```
+
+With `<X.Y>` the ROCm release `rocm examine` reports, or a different one to
+test a mismatch. ROCm 10 has no released PyTorch index yet: use
+`--pre` and `whl/nightly/rocm10.0` for it.
+
+Windows (PowerShell), with the ROCm wheel from TheRock's Windows index for
+your HIP SDK release in place of the second install line:
+
+```powershell
+py -m venv cpu-env
+cpu-env\Scripts\python.exe -m pip install torch torch-directml
+py -m venv rocm-env
+rocm-env\Scripts\python.exe -m pip install torch --index-url <TheRock Windows index>
+```
+
+Run `rocm diagnose --python cpu-env --top 30`, then
+`rocm diagnose --python rocm-env --top 30`, then activate `cpu-env`
+(`source cpu-env/bin/activate`, or `cpu-env\Scripts\Activate.ps1`) and run
+`rocm diagnose --top 30` with no flag.
+
+Expected result:
+
+- Each `--python` report opens with `Python environment:` and the
+  interpreter it read (`from --python`), then the torch version and its build.
+- For `cpu-env`, the build is `a CPU-only build` (on Windows, `a CPU-only
+  build, with torch-directml beside it`), `HIP runtime library loaded` is
+  `none found`, and `fix-8-wheel-rocm` is listed with `torch <version> is a
+  CPU-only build` and a note to run `pip` as that environment's interpreter.
+- For `rocm-env`, the build is `a ROCm build (HIP <version>)` and
+  `HIP runtime library loaded` names the `libamdhip64.so` (`amdhip64_*.dll` on
+  Windows) torch loaded, inside `rocm-env`'s packages. `fix-8-wheel-rocm` is
+  not listed for it whatever the system's release: a torch that loads its own
+  HIP from its Python packages is not compared with the system's.
+- The activated run prints no `Python environment:` line and reads the
+  managed runtime's torch, or the `python` on `PATH` with no runtime. A note
+  on stderr names `rocm diagnose --python <cpu-env>`, the path quoted for the
+  shell; pasting that command reads `cpu-env`.
+- Inside `rocm engines shell <engine>`, `rocm diagnose` prints no
+  `Python environment:` line: that environment is the CLI's own.
+- `rocm diagnose --python no-such-dir` prints `--python: no Python interpreter
+  at ...` and exits non-zero. With `VIRTUAL_ENV` set to a folder that holds no
+  interpreter, `rocm diagnose` prints no note.
+- On Windows, make a third environment as `cpu-env` was made, inside a folder
+  whose name has an accented letter (an `e` with an acute accent), and repeat
+  the `--python` run and the activated run with it from a console on the OEM
+  code page (`chcp 437`). Every line is plain ASCII: the letter prints as
+  `\u{e9}`, and in place of the path the note gives two
+  commands, one with `$env:VIRTUAL_ENV` for PowerShell and one with
+  `"%VIRTUAL_ENV%\."` for `cmd.exe`. Pasting the one for your shell reads that
+  environment.

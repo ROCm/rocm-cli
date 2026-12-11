@@ -4,7 +4,7 @@
 
 //! The TheRock managed-runtime-environment surface.
 //!
-//! `ManagedRuntimeEnvironment`/`FrameworkInterpreter`, `active_managed_therock_*`,
+//! `ManagedRuntimeEnvironment`/`FrameworkInterpreter` (and its `InterpreterOrigin`), `active_managed_therock_*`,
 //! `prepend_runtime_paths`, and the registry-manifest probing behind them,
 //! including the managed-SDK probe candidates (`managed_therock_sdk_probe_candidates`,
 //! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps.
@@ -112,6 +112,52 @@ pub fn active_managed_therock_channel(
 pub struct FrameworkInterpreter {
     pub python: PathBuf,
     pub library_paths: Vec<PathBuf>,
+    pub origin: InterpreterOrigin,
+}
+
+/// Who chose a [`FrameworkInterpreter`], which the examination records as its
+/// `framework_source`.
+///
+/// It decides more than a label. A managed runtime's torch loads ROCm from the
+/// runtime, so `check_8_wheel_rocm_mismatch` in `diagnose/host.rs` does not
+/// compare it with the system's; a project environment the user named is
+/// compared like the `PATH` interpreter. And the `pip` lines a diagnosis
+/// prints change whatever `pip` is on `PATH`, so a fix for a torch read from a
+/// project environment says which interpreter to run them with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpreterOrigin {
+    /// The active managed runtime's interpreter.
+    ManagedRuntime,
+    /// The interpreter `rocm diagnose --python` named.
+    PythonFlag,
+}
+
+impl InterpreterOrigin {
+    /// The `framework_source` an examination records for a torch this
+    /// interpreter answered for.
+    #[must_use]
+    pub const fn framework_source(self) -> &'static str {
+        match self {
+            Self::ManagedRuntime => "managed-runtime",
+            Self::PythonFlag => "python-flag",
+        }
+    }
+
+    /// The origin an examination's `framework_source` names, or `None` for one
+    /// no interpreter was handed over for (`"path"`, `""`).
+    #[must_use]
+    pub fn from_framework_source(source: &str) -> Option<Self> {
+        [Self::ManagedRuntime, Self::PythonFlag]
+            .into_iter()
+            .find(|origin| origin.framework_source() == source)
+    }
+
+    /// Whether this is a project environment the user named rather than the
+    /// managed runtime.
+    #[must_use]
+    pub const fn is_project_environment(self) -> bool {
+        matches!(self, Self::PythonFlag)
+    }
 }
 
 /// The active managed runtime's Python interpreter, when there is one.
@@ -138,6 +184,7 @@ pub fn active_managed_framework_interpreter(
     Some(FrameworkInterpreter {
         python,
         library_paths: managed_therock_environment_from_record(&record).library_entries,
+        origin: InterpreterOrigin::ManagedRuntime,
     })
 }
 

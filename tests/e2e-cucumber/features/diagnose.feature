@@ -1694,3 +1694,171 @@ Feature: Diagnosing failures and listing fixes
     Given a machine with an AMD APU, an AMD discrete GPU and an NVIDIA GPU, with HIP_VISIBLE_DEVICES set empty
     When the user asks the CLI to diagnose that simulated machine, in machine-readable form
     Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
+
+  # ROCMAI-915: an app that brings its own Python (ComfyUI, for one) can run a
+  # CPU-only torch while the GPU sits idle, and `rocm diagnose` read only the
+  # managed runtime's interpreter or the `python` on PATH. `--python` points
+  # the framework checks at the app's environment. The environment's
+  # interpreter is a stand-in that answers the torch probe as a CPU-only wheel
+  # does, and the GPU is planted in the kernel topology, so no lane needs a
+  # torch or a GPU. Linux only: the stand-in is a shell script. The planted
+  # root has no `/dev/dxg`, so a WSL2 lane examines the planted machine too.
+  @id:diagnose-python-flag-reads-a-project-envs-cpu-only-torch @requires-os:linux
+  Scenario: diagnose-111 - Diagnosing a project's own Python environment reports its CPU-only torch and which interpreter was read
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user diagnoses this machine for that Python environment
+    Then the report opens with that environment's interpreter, named by --python, and its CPU-only torch
+    And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named
+    And the CLI does not suggest diagnosing the activated environment with --python
+
+  # The same environment, activated rather than named: `rocm diagnose` with no
+  # flag does not read it as a project environment. With no managed runtime its
+  # interpreter is first on PATH, so its torch is read as the PATH one: no
+  # report header for it, and none of the checks kept for a project
+  # environment, such as a CPU-only torch beside the AMD GPU. A note names the
+  # `--python` command that does. The environment's folder has a space in its
+  # path, so the command must be quoted to paste.
+  # The forms for Windows (cmd.exe, PowerShell, and the variable-name fallback
+  # for a path holding `$`, a backtick, `%` or `"`) have unit tests on the
+  # quoting function but no scenario of their own: the stand-in interpreter is
+  # a shell script and `Scripts\python.exe` cannot be one, so a Windows lane has
+  # no environment to activate without a real Python, which these lanes do not
+  # carry.
+  @id:diagnose-virtual-env-is-named-not-read @requires-os:linux
+  Scenario: diagnose-112 - Diagnosing from an activated Python environment names the command that checks it
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the report does not describe the activated environment as a project environment
+    And the CLI names the command that diagnoses the activated environment, ready to paste
+
+  # A path that holds no interpreter is refused rather than replaced by another
+  # one: the user asked about that environment by name.
+  @id:diagnose-python-flag-refuses-a-path-with-no-interpreter
+  Scenario: diagnose-113 - Naming a Python environment that holds no interpreter is refused
+    When the user diagnoses this machine for a Python environment that does not exist
+    Then the CLI refuses, naming the path where it found no Python interpreter
+
+  # `--python` reads an environment on this machine, so it is refused beside
+  # `--distro`, which examines another machine, and beside `--report`, whose
+  # payload describes the host and never one project. Both are usage errors
+  # refused before the path is looked at, so the environment need not exist and
+  # every lane runs them.
+  @id:diagnose-python-flag-is-refused-with-distro
+  Scenario: diagnose-114 - Naming a Python environment while examining another machine is refused
+    When the user names a Python environment together with --distro
+    Then the CLI refuses it as a usage error naming --python and --distro, before the path is looked at
+
+  @id:diagnose-python-flag-is-refused-with-report
+  Scenario: diagnose-115 - Naming a Python environment for a shared report is refused
+    When the user names a Python environment together with --report
+    Then the CLI refuses it as a usage error naming --python and --report, before the path is looked at
+
+  # What `rocm diagnose` prints stays ASCII (ROCMAI-543), or a Windows console
+  # on the OEM code page shows mojibake, and an environment's path is the
+  # user's: an accented user or project name puts one outside ASCII. The report
+  # escapes the letter; the hint names the `VIRTUAL_ENV` variable, since an
+  # escaped path would not paste back. Linux only, as diagnose-111 and
+  # diagnose-112 are.
+  @id:diagnose-python-flag-reports-a-non-ascii-path-in-ascii @requires-os:linux
+  Scenario: diagnose-116 - Diagnosing a Python environment in a folder with a non-ASCII name prints only ASCII
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the report names that environment's interpreter with the non-ASCII letter escaped, and prints only ASCII
+
+  @id:diagnose-virtual-env-with-a-non-ascii-path-is-named-through-the-variable @requires-os:linux
+  Scenario: diagnose-117 - An activated environment in a folder with a non-ASCII name is named through VIRTUAL_ENV
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI names the command that diagnoses the activated environment through VIRTUAL_ENV, and prints only ASCII
+
+  # A fix command naming that kind of folder cannot be both ASCII and runnable:
+  # pasted, the escaped name adds a folder that does not exist. fix-6 builds its
+  # `export PATH` line from the ROCm install, so the install is planted in such
+  # a folder; the line is printed escaped and commented out, and `--json` from
+  # the same command holds it as built.
+  @id:diagnose-a-fix-command-naming-a-non-ascii-folder-is-commented-out @requires-os:linux
+  Scenario: diagnose-118 - A fix command that names a folder with a non-ASCII name is printed commented out, and --json holds it
+    Given a simulated Linux machine with ROCm missing from PATH
+    And the ROCm install it names is in a folder with a non-ASCII name
+    When the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON
+    Then the PATH cause prints its commands naming that folder escaped and commented out, and prints only ASCII
+    And the JSON from the same diagnosis holds those commands with the folder's real name
+
+  # The other two builds with no ROCm in them: a CUDA wheel, and a CPU-only one
+  # that runs on DirectML. Each is a different cause text for the same fix.
+  @id:diagnose-python-flag-reads-a-project-envs-cuda-torch @requires-os:linux
+  Scenario: diagnose-119 - Diagnosing a project's own Python environment reports its CUDA torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the CUDA torch and says to reinstall with the interpreter --python named
+
+  @id:diagnose-python-flag-reads-a-project-envs-directml-torch @requires-os:linux
+  Scenario: diagnose-120 - Diagnosing a project's own Python environment reports its DirectML torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build with torch-directml beside it
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the DirectML torch and says to reinstall with the interpreter --python named
+
+  # The recipe `rocm fix fix-1-arch` prints is what a diagnosis of a torch read
+  # from `--python` points at, and its `pip` lines are bare: they change
+  # whichever environment is on PATH. Its notes say to run them as the
+  # interpreter of the environment the diagnosis read.
+  @id:diagnose-arch-fix-notes-name-the-interpreter-for-pip
+  Scenario: diagnose-121 - The arch fix's notes tell the user to run its pip lines as the interpreter of the environment that was diagnosed
+    Given a user who has chosen a known fix
+    When the user previews that fix without applying it
+    Then the printed notes say to run its pip lines as the diagnosed environment's interpreter
+
+  # An environment the CLI itself manages is activated by `rocm engines shell`
+  # and by a ComfyUI launch, and is the managed runtime's business, so the
+  # note about `--python` is left out. Two places hold one: the CLI's data
+  # folder, and the engine environments' root, which the
+  # ROCM_CLI_ENGINE_ENVS_ROOT variable moves elsewhere. diagnose-112 is the
+  # control: the same environment, kept anywhere else, is named.
+  @id:diagnose-virtual-env-in-the-data-folder-gets-no-hint @requires-os:linux
+  Scenario: diagnose-122 - Diagnosing from an activated environment in the CLI's own data folder does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept in the CLI's own data folder
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  @id:diagnose-virtual-env-under-the-engine-environments-root-gets-no-hint @requires-os:linux
+  Scenario: diagnose-123 - Diagnosing from an activated environment under the engine environments' root does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept under the engine environments' root
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  # A CUDA torch beside an AMD GPU is the wheel mismatch of diagnose-119, unless
+  # an NVIDIA GPU is in the machine too: the torch may be meant for that card,
+  # so the cause is not raised. The machine of diagnose-119 with an NVIDIA GPU
+  # on its PCI bus added is the control.
+  @id:diagnose-python-flag-leaves-a-cuda-torch-beside-an-nvidia-gpu-alone @requires-os:linux
+  Scenario: diagnose-124 - A project environment's CUDA torch is not reported as a wheel mismatch on a machine that also has an NVIDIA GPU
+    Given a machine with an AMD GPU planted in its kernel topology and an NVIDIA GPU on its PCI bus
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported
+
+  # A device-visibility variable picks the GPU torch runs on, which `rocm
+  # diagnose` cannot read. With a second AMD GPU that ROCm has no build for, the
+  # CPU-only torch of diagnose-111 may be running on that one, so no ROCm
+  # reinstall is named for it. diagnose-111 is the control: the same machine
+  # and torch without the second GPU.
+  @id:diagnose-python-flag-names-no-reinstall-behind-a-device-list-that-may-pick-an-unbuilt-gpu @requires-os:linux
+  Scenario: diagnose-125 - A project environment's CPU-only torch is not reported as a wheel mismatch when a device list may leave a GPU ROCm has no build for
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a second AMD GPU that ROCm has no build for planted beside it, with the HIP device list set to pick one
+    And a project Python environment whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported

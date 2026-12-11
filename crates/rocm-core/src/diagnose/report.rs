@@ -8,7 +8,7 @@
 //! has to say "I don't recognise this" sends the user to the same tracker for the
 //! same target. [`render_report_text`] renders a [`DiagnoseReport`] for people.
 
-use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, Route};
+use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, PythonEnvironment, Route};
 use crate::examine::Examination;
 
 /// Upstream tracker for a routing target.
@@ -133,6 +133,91 @@ fn escape_non_ascii(json: &str) -> String {
     out
 }
 
+/// `text` spelled in printable ASCII, for a line `rocm diagnose` prints for
+/// people that may hold a path or version read from the host.
+///
+/// Every non-ASCII or control character becomes its Rust escape (`\u{e9}`,
+/// `\n`), so the text report and the CLI's stderr keep the ASCII-only rule
+/// (ROCMAI-543), and a line break in a path cannot start a line of its own.
+/// Printable ASCII, backslashes and quotes included, is kept as it is, so a
+/// Windows path reads as itself. Applied where text is printed, never to a
+/// value the report holds: `--json` keeps the real value and escapes it on the
+/// wire ([`render_report_json`]), so it still decodes to the path.
+#[must_use]
+pub fn ascii_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() && !c.is_ascii_control() {
+            out.push(c);
+        } else {
+            out.extend(c.escape_default());
+        }
+    }
+    out
+}
+
+/// Whether a fix's command can be printed as it is: plain ASCII with no
+/// control character but the line break that continues a command after a
+/// `\` (`pip install ... \` on one line, its index on the next).
+fn command_prints_as_is(command: &str) -> bool {
+    let mut previous = None;
+    command.chars().all(|c| {
+        let printable =
+            c.is_ascii() && (!c.is_ascii_control() || (c == '\n' && previous == Some('\\')));
+        previous = Some(c);
+        printable
+    })
+}
+
+/// Said once under a fix's commands when one of them is printed escaped and
+/// commented out. Public so the e2e steps match it rather than a copy.
+pub const ESCAPED_COMMAND_NOTE: &str = "# ^ a command above is commented out: it holds text \
+     outside plain printable ASCII, escaped here, so it is not runnable as printed. The same \
+     `rocm diagnose` command with `--json` holds it exactly, once the JSON is decoded.";
+
+/// The lines that open a report about a Python environment the user named:
+/// which interpreter was read, its torch build, and the HIP library it loaded.
+/// Every field the probe read is passed through [`ascii_for_display`].
+fn python_environment_lines(environment: &PythonEnvironment) -> String {
+    use std::fmt::Write as _;
+    let named_by = match crate::InterpreterOrigin::from_framework_source(&environment.source) {
+        Some(crate::InterpreterOrigin::PythonFlag) => "--python".to_owned(),
+        _ => ascii_for_display(&environment.source),
+    };
+    let mut out = format!(
+        "Python environment: {} (from {named_by})\n",
+        ascii_for_display(&environment.interpreter)
+    );
+    if environment.torch_version.is_empty() {
+        out.push_str("  torch: not read (it did not import, or the interpreter did not answer)\n");
+        return out;
+    }
+    let build = if let Some(hip) = environment.torch_build.strip_prefix("hip=") {
+        format!("a ROCm build (HIP {})", ascii_for_display(hip))
+    } else if let Some(cuda) = environment.torch_build.strip_prefix("cuda=") {
+        format!(
+            "a CUDA build (CUDA {}), not a ROCm build",
+            ascii_for_display(cuda)
+        )
+    } else if environment.directml {
+        "a CPU-only build, with torch-directml beside it".to_owned()
+    } else {
+        "a CPU-only build".to_owned()
+    };
+    let _ = writeln!(
+        out,
+        "  torch: {} -- {build}",
+        ascii_for_display(&environment.torch_version)
+    );
+    let library = if environment.hip_library.is_empty() {
+        "none found".to_owned()
+    } else {
+        ascii_for_display(&environment.hip_library)
+    };
+    let _ = writeln!(out, "  HIP runtime library loaded: {library}");
+    out
+}
+
 /// The line the text report opens with when `--engine` named an engine.
 ///
 /// Computed from `read_here`, which `diagnose_with_engine` takes from the
@@ -162,13 +247,17 @@ fn named_engine_line(report: &DiagnoseReport) -> Option<String> {
 pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    if let Some(environment) = &report.python_environment {
+        out.push_str(&python_environment_lines(environment));
+        out.push('\n');
+    }
     if let Some(line) = named_engine_line(report) {
         out.push_str(&line);
         out.push_str("\n\n");
     }
     if let Some(reason) = &report.out_of_scope {
         out.push_str("rocm diagnose: out of scope for this platform.\n\n");
-        out.push_str(reason);
+        out.push_str(&ascii_for_display(reason));
         out.push('\n');
         return out;
     }
@@ -213,8 +302,15 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
             d.title
         );
         let _ = writeln!(out, "   id: {}", d.id);
+        // A finding's lines may cite a path or version the probe read: fix-8
+        // names the HIP library torch loaded, fix-6 builds its commands from
+        // ROCM_PATH. Each is escaped as printed. A command that would need it
+        // is printed escaped but commented out, since an escaped path pasted
+        // into a shell names a folder that does not exist. The test is on the
+        // finished string, so a host value that itself holds a backslash and
+        // a line break passes as a continued command.
         for ev in &d.evidence {
-            let _ = writeln!(out, "   - {ev}");
+            let _ = writeln!(out, "   - {}", ascii_for_display(ev));
         }
         // Said only once the symptom contributed to something in this report:
         // a finding about the host can outrank the one the symptom added to,
@@ -230,9 +326,21 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
             let _ = writeln!(out, "   {SYMPTOM_DID_NOT_CONTRIBUTE_NOTE}");
         }
         if let Some(fix) = &d.fix {
-            let _ = writeln!(out, "   plan: {}", fix.summary);
+            let _ = writeln!(out, "   plan: {}", ascii_for_display(&fix.summary));
+            let mut commented_out = false;
             for c in &fix.commands {
-                let _ = writeln!(out, "     $ {c}");
+                if command_prints_as_is(c) {
+                    let _ = writeln!(out, "     $ {c}");
+                } else if c.trim_start().starts_with('#') {
+                    // Already a comment: nothing in it runs.
+                    let _ = writeln!(out, "     $ {}", ascii_for_display(c));
+                } else {
+                    let _ = writeln!(out, "     $ # {}", ascii_for_display(c));
+                    commented_out = true;
+                }
+            }
+            if commented_out {
+                let _ = writeln!(out, "     $ {ESCAPED_COMMAND_NOTE}");
             }
             let flags = crate::fix::format_flags(
                 fix.needs_sudo,
@@ -243,10 +351,19 @@ pub fn render_report_text(report: &DiagnoseReport, top: usize) -> String {
             );
             let _ = writeln!(out, "   flags: {}", flags.join(", "));
             for n in &fix.notes {
-                let _ = writeln!(out, "   note: {n}");
+                let _ = writeln!(out, "   note: {}", ascii_for_display(n));
             }
             if !fix.verify.is_empty() {
-                let _ = writeln!(out, "   verify after fix: {}", fix.verify);
+                if command_prints_as_is(&fix.verify) {
+                    let _ = writeln!(out, "   verify after fix: {}", fix.verify);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "   verify after fix (escaped, not runnable as printed; the same \
+                         command with `--json` holds it exactly): {}",
+                        ascii_for_display(&fix.verify)
+                    );
+                }
             }
         }
         // Every finding carries the command that acts on it. Previously only the
@@ -353,6 +470,7 @@ mod tests {
             out_of_scope: None,
             model: None,
             provenance: None,
+            python_environment: None,
         };
         let out = render_report_text(&report, 5);
         assert!(
@@ -585,6 +703,7 @@ mod tests {
             out_of_scope: None,
             model: None,
             provenance: None,
+            python_environment: None,
         };
         let out = render_report_text(&report, 1);
         assert!(
@@ -593,6 +712,26 @@ mod tests {
         );
         assert!(!out.contains("(fix-from-the-paste)"), "{out}");
         assert!(out.contains("Showing 1 of 2"), "{out}");
+    }
+
+    /// The out-of-scope reason can come from a remote peer's `examine --json`,
+    /// so it is printed in ASCII like every other line (ROCMAI-543).
+    #[test]
+    fn an_out_of_scope_reason_is_printed_in_ascii() {
+        let report = DiagnoseReport {
+            matched: Vec::new(),
+            has_match: false,
+            min_score_for_match: MIN_SCORE_FOR_MATCH,
+            high_confidence_threshold: HIGH_CONFIDENCE,
+            route_when_no_match: upstream_route("rocm-core"),
+            out_of_scope: Some("no support for jos\u{e9}'s platform".to_owned()),
+            model: None,
+            provenance: None,
+            python_environment: None,
+        };
+        let out = render_report_text(&report, 5);
+        assert!(out.is_ascii(), "{out}");
+        assert!(out.contains("jos"), "{out}");
     }
 
     #[test]
@@ -611,5 +750,226 @@ mod tests {
         let e = linux_base();
         let report = diagnose(&e, "");
         assert_eq!(report.route_when_no_match.target, "rocm-core");
+    }
+
+    /// A diagnosis pointed at a project environment opens with what it read
+    /// there, so a user whose app brings its own Python sees which torch the
+    /// framework entries describe and which HIP library that torch loaded.
+    #[test]
+    fn a_report_on_a_named_environment_opens_with_its_torch_and_hip_library() {
+        let mut e = linux_base();
+        e.framework = "pytorch".to_owned();
+        e.framework_version = "2.7.1+rocm6.4".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
+        e.framework_source = "python-flag".to_owned();
+        e.framework_hip_library = "/opt/rocm-6.4.0/lib/libamdhip64.so.6".to_owned();
+        let mut report = diagnose(&e, "");
+        report.python_environment = crate::diagnose::PythonEnvironment::from_examination(
+            &interpreter(
+                "/srv/comfy/venv/bin/python",
+                crate::InterpreterOrigin::PythonFlag,
+            ),
+            &e,
+        );
+        let out = render_report_text(&report, 5);
+        assert!(
+            out.starts_with(
+                "Python environment: /srv/comfy/venv/bin/python (from --python)\n  \
+                 torch: 2.7.1+rocm6.4 -- a ROCm build (HIP 6.4.43482)\n  \
+                 HIP runtime library loaded: /opt/rocm-6.4.0/lib/libamdhip64.so.6\n\n"
+            ),
+            "{out}"
+        );
+        let json = render_report_json(&report).unwrap();
+        assert!(json.contains("\"python_environment\""), "{json}");
+        assert!(json.contains("libamdhip64.so.6"), "{json}");
+    }
+
+    #[test]
+    fn the_environment_lines_say_what_kind_of_torch_it_is() {
+        let lines = |torch_version: &str, torch_build: &str, directml: bool| {
+            python_environment_lines(&PythonEnvironment {
+                interpreter: "/env/bin/python".to_owned(),
+                source: "python-flag".to_owned(),
+                torch_version: torch_version.to_owned(),
+                torch_build: torch_build.to_owned(),
+                directml,
+                hip_library: String::new(),
+            })
+        };
+        assert_eq!(
+            lines("2.9.0+cpu", "", false),
+            "Python environment: /env/bin/python (from --python)\n  \
+             torch: 2.9.0+cpu -- a CPU-only build\n  HIP runtime library loaded: none found\n"
+        );
+        assert!(
+            lines("2.4.1", "", true).contains("a CPU-only build, with torch-directml beside it")
+        );
+        assert!(lines("2.5.0+cu121", "cuda=12.1", false).contains("a CUDA build (CUDA 12.1)"));
+        assert_eq!(
+            lines("", "", false),
+            "Python environment: /env/bin/python (from --python)\n  \
+             torch: not read (it did not import, or the interpreter did not answer)\n"
+        );
+    }
+
+    /// The paths in the header come from the host, so an accented folder or a
+    /// line break in one is escaped: the text report stays ASCII (ROCMAI-543),
+    /// and a path cannot add a line that reads as the report's own.
+    #[test]
+    fn the_environment_lines_escape_what_the_probe_read() {
+        let out = python_environment_lines(&PythonEnvironment {
+            interpreter: "/home/jos\u{e9}/venv/bin/python".to_owned(),
+            source: "python-flag".to_owned(),
+            torch_version: "2.7.1+rocm6.4".to_owned(),
+            torch_build: "hip=6.4\u{2014}x".to_owned(),
+            directml: false,
+            hip_library: "/home/jos\u{e9}/lib\n  torch: 9.9/libamdhip64.so.6".to_owned(),
+        });
+        assert_eq!(
+            out,
+            "Python environment: /home/jos\\u{e9}/venv/bin/python (from --python)\n  \
+             torch: 2.7.1+rocm6.4 -- a ROCm build (HIP 6.4\\u{2014}x)\n  \
+             HIP runtime library loaded: /home/jos\\u{e9}/lib\\n  torch: 9.9/libamdhip64.so.6\n"
+        );
+        assert_eq!(
+            ascii_for_display("C:\\Users\\me \"x\"\t\u{1f525}"),
+            "C:\\Users\\me \"x\"\\t\\u{1f525}"
+        );
+    }
+
+    /// A fix's command can span lines on purpose; escaping what the probe
+    /// read into a finding must not flatten it. A command naming a path
+    /// outside ASCII (fix-6's `export PATH`, built from ROCM_PATH) cannot be
+    /// both ASCII and runnable, so it is printed escaped and commented out: a
+    /// shell given the escape would add a folder that does not exist.
+    #[test]
+    fn a_fix_command_keeps_its_line_break_and_a_finding_escapes_its_path() {
+        let mut report = diagnose(&linux_base(), "");
+        report.matched = vec![Diagnosis {
+            id: "fix-8-wheel-rocm".to_owned(),
+            score: 80,
+            evidence: vec!["torch loads the HIP runtime library /home/jos\u{e9}/lib\nx".to_owned()],
+            fix: Some(Fix {
+                commands: vec![
+                    "pip install torch \\\n  --index-url https://example.invalid".to_owned(),
+                    "export PATH=\"/home/jos\u{e9}/rocm/bin:$PATH\"".to_owned(),
+                    "echo 'x' >> /home/jos\u{e9}/.bashrc".to_owned(),
+                    "# ROCm sits in /home/jos\u{e9}/rocm".to_owned(),
+                ],
+                verify: "ls /home/jos\u{e9}/rocm".to_owned(),
+                summary: "Add /home/jos\u{e9}/rocm/bin to PATH".to_owned(),
+                notes: vec!["ROCm sits in /home/jos\u{e9}/rocm".to_owned()],
+                ..Fix::default()
+            }),
+            ..Diagnosis::default()
+        }];
+        let out = render_report_text(&report, 5);
+        assert!(out.is_ascii(), "{out}");
+        assert!(
+            out.contains("   - torch loads the HIP runtime library /home/jos\\u{e9}/lib\\nx\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("     $ pip install torch \\\n  --index-url https://example.invalid\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "     $ # export PATH=\"/home/jos\\u{{e9}}/rocm/bin:$PATH\"\n     \
+                 $ # echo 'x' >> /home/jos\\u{{e9}}/.bashrc\n     \
+                 $ # ROCm sits in /home/jos\\u{{e9}}/rocm\n     $ {ESCAPED_COMMAND_NOTE}\n"
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains("   verify after fix (escaped, not runnable as printed; ")
+                && out.contains("): ls /home/jos\\u{e9}/rocm\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("   plan: Add /home/jos\\u{e9}/rocm/bin to PATH\n")
+                && out.contains("   note: ROCm sits in /home/jos\\u{e9}/rocm\n"),
+            "{out}"
+        );
+        // `--json`, which the note points at, decodes to the commands as built.
+        let json: serde_json::Value =
+            serde_json::from_str(&render_report_json(&report).unwrap()).unwrap();
+        let fix = &json["matched"][0]["fix"];
+        assert_eq!(
+            fix["commands"][1].as_str(),
+            Some("export PATH=\"/home/jos\u{e9}/rocm/bin:$PATH\"")
+        );
+        assert_eq!(fix["verify"].as_str(), Some("ls /home/jos\u{e9}/rocm"));
+        // A line break that does not continue a command after `\` is a host
+        // value's, and would start a line of its own.
+        assert!(command_prints_as_is("a \\\n  b"));
+        assert!(!command_prints_as_is("export PATH=\"/opt/a\nb/bin:$PATH\""));
+        assert!(!command_prints_as_is("ls /opt/a\rb"));
+        // No line runs the escaped path.
+        assert!(
+            !out.lines().any(
+                |line| line.contains("jos\\u{e9}") && line.trim_start().starts_with("$ export")
+            ),
+            "{out}"
+        );
+    }
+
+    fn interpreter(python: &str, origin: crate::InterpreterOrigin) -> crate::FrameworkInterpreter {
+        crate::FrameworkInterpreter {
+            python: python.into(),
+            library_paths: Vec::new(),
+            origin,
+        }
+    }
+
+    /// Only a torch read from a project environment is described this way: a
+    /// report on the managed runtime or the `PATH` interpreter carries none,
+    /// and its JSON says so with `null`.
+    #[test]
+    fn no_environment_is_described_for_the_managed_runtime() {
+        let mut e = linux_base();
+        e.framework_source = "managed-runtime".to_owned();
+        let runtime = interpreter("/rt/bin/python", crate::InterpreterOrigin::ManagedRuntime);
+        assert_eq!(
+            crate::diagnose::PythonEnvironment::from_examination(&runtime, &e),
+            None
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render_report_json(&diagnose(&e, "")).unwrap()).unwrap();
+        assert_eq!(
+            json["python_environment"],
+            serde_json::Value::Null,
+            "{json}"
+        );
+    }
+
+    /// A named environment with no torch to read is still reported, as itself.
+    #[test]
+    fn a_named_environment_without_torch_is_still_described() {
+        // The version and build are set on purpose: the probe sets them with
+        // the framework name, so only the "is it pytorch" gate in
+        // `from_examination` keeps another framework's values out of the
+        // environment's torch fields.
+        let mut e = linux_base();
+        e.framework = "llama-cpp".to_owned();
+        e.framework_version = "b4000".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
+        // The same for the two fields only the torch probe sets, and only once
+        // it has found torch: the examination below is built by hand to hold
+        // them without a torch, which the probe never produces, so this pins
+        // that `from_examination` does not rely on that.
+        e.framework_directml = true;
+        e.framework_hip_library = "/env/lib/libamdhip64.so.6".to_owned();
+        let environment = crate::diagnose::PythonEnvironment::from_examination(
+            &interpreter("/env/bin/python", crate::InterpreterOrigin::PythonFlag),
+            &e,
+        )
+        .expect("a project environment");
+        assert_eq!(environment.source, "python-flag");
+        assert!(environment.torch_version.is_empty());
+        assert!(environment.torch_build.is_empty());
+        assert!(!environment.directml);
+        assert!(environment.hip_library.is_empty());
     }
 }

@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The framework probes: PyTorch (through the active runtime or `PATH`) and
-//! llama.cpp.
+//! The framework probes: PyTorch (through the active runtime, a project
+//! environment the user named, or `PATH`) and llama.cpp.
 
 use super::{Examination, FrameworkProbe};
 use crate::probe_exec::{run, run_with_env, which};
-use crate::{FrameworkInterpreter, RUNTIME_LIBRARY_PATH_ENV};
+use crate::{FrameworkInterpreter, InterpreterOrigin, RUNTIME_LIBRARY_PATH_ENV};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,11 +21,52 @@ const PYTORCH_PROBE: &str = concat!(
     "  out['version']=torch.__version__\n",
     "  out['hip']=getattr(torch.version,'hip',None)\n",
     "  out['cuda']=getattr(torch.version,'cuda',None)\n",
-    "  out['is_available']=bool(torch.cuda.is_available())\n",
+    // A torch that raises here has still said what it is, and may have
+    // loaded the HIP library it would use: the error is kept beside what is
+    // read below, not in place of it.
+    "  try: out['is_available']=bool(torch.cuda.is_available())\n",
+    "  except Exception as ex: out['error']=type(ex).__name__+': '+str(ex)\n",
     "  try: out['device_count']=int(torch.cuda.device_count())\n",
     "  except Exception: out['device_count']=0\n",
     "  try: out['arch_list']=list(torch.cuda.get_arch_list())\n",
     "  except Exception: out['arch_list']=[]\n",
+    "  try:\n",
+    "    import importlib.util\n",
+    "    out['directml']=importlib.util.find_spec('torch_directml') is not None\n",
+    "  except Exception: out['directml']=False\n",
+    // Read last, after `is_available()` has initialised the HIP runtime: the
+    // library torch loaded, from this process's own memory map on Linux and
+    // its module list on Windows.
+    "  hl=None\n",
+    "  try:\n",
+    "    with open('/proc/self/maps') as f:\n",
+    "      for line in f:\n",
+    "        p=line.split(None,5)\n",
+    "        if len(p)==6 and 'libamdhip64' in p[5]:\n",
+    // A library replaced on disk after it was mapped carries the kernel's
+    // own " (deleted)" after its path.
+    "          hl=p[5].strip()\n",
+    "          if hl.endswith(' (deleted)'): hl=hl[:-10]\n",
+    "          break\n",
+    "  except Exception: pass\n",
+    "  if hl is None and sys.platform=='win32':\n",
+    "    try:\n",
+    "      import ctypes,os\n",
+    "      from ctypes import wintypes as w\n",
+    // By absolute path, as every DLL this CLI loads.
+    "      sd=os.path.join(os.environ.get('SystemRoot','C:/Windows'),'System32')\n",
+    "      k=ctypes.WinDLL(os.path.join(sd,'kernel32.dll')); ps=ctypes.WinDLL(os.path.join(sd,'psapi.dll'))\n",
+    "      k.GetCurrentProcess.restype=w.HANDLE\n",
+    "      ps.EnumProcessModules.argtypes=[w.HANDLE,ctypes.POINTER(w.HMODULE),w.DWORD,ctypes.POINTER(w.DWORD)]\n",
+    "      k.GetModuleFileNameW.argtypes=[w.HMODULE,w.LPWSTR,w.DWORD]\n",
+    "      mods=(w.HMODULE*4096)(); n=w.DWORD()\n",
+    "      if ps.EnumProcessModules(k.GetCurrentProcess(),mods,ctypes.sizeof(mods),ctypes.byref(n)):\n",
+    "        buf=ctypes.create_unicode_buffer(32768)\n",
+    "        for m in mods[:min(4096,n.value//ctypes.sizeof(w.HMODULE))]:\n",
+    "          if k.GetModuleFileNameW(m,buf,32768) and 'amdhip64' in buf.value.lower():\n",
+    "            hl=buf.value; break\n",
+    "    except Exception: pass\n",
+    "  out['hip_library']=hl\n",
     "except Exception as ex:\n",
     "  out['error']=type(ex).__name__+': '+str(ex)\n",
     "sys.stdout.write(json.dumps(out))\n",
@@ -45,7 +86,12 @@ pub(super) fn probe_framework(
             // no longer decides whether torch is worth asking about.
             if interpreter.is_some() || which("python") || which("python3") {
                 probe_pytorch(e, interpreter);
-                if e.framework == "pytorch" {
+                // An environment named with `--python` is the answer, torch or
+                // not: a llama.cpp on PATH would replace it with a framework
+                // from somewhere else.
+                if e.framework == "pytorch"
+                    || interpreter.is_some_and(|i| i.origin == InterpreterOrigin::PythonFlag)
+                {
                     return;
                 }
             }
@@ -56,9 +102,33 @@ pub(super) fn probe_framework(
 
 fn probe_pytorch(e: &mut Examination, interpreter: Option<&FrameworkInterpreter>) {
     match interpreter {
-        Some(interpreter) => probe_pytorch_in_runtime(e, interpreter),
+        Some(interpreter) if interpreter.origin == InterpreterOrigin::ManagedRuntime => {
+            probe_pytorch_in_runtime(e, interpreter);
+        }
+        Some(interpreter) => probe_pytorch_in_project_env(e, interpreter),
         None => probe_pytorch_on_path(e),
     }
+}
+
+/// Probe the torch of a Python environment the user named with `rocm diagnose
+/// --python`.
+///
+/// Like the runtime probe, it never falls back to the `PATH` interpreter: the
+/// user asked about this environment, and an answer about another one would be
+/// reported under its name. Its loader path is left as the user's own, since a
+/// project environment is started by the user's shell, not by this CLI.
+fn probe_pytorch_in_project_env(e: &mut Examination, interpreter: &FrameworkInterpreter) {
+    e.framework_source = interpreter.origin.framework_source().to_owned();
+    e.framework_notes.push(format!(
+        "Probed torch with the interpreter of --python: {}",
+        interpreter.python.display()
+    ));
+    let (rc, out, err) = run(
+        &interpreter.python.display().to_string(),
+        &["-c", PYTORCH_PROBE],
+        Duration::from_secs(20),
+    );
+    record_pytorch_probe(e, rc, &out, &err);
 }
 
 /// Probe the torch the engines will actually load.
@@ -69,7 +139,7 @@ fn probe_pytorch(e: &mut Examination, interpreter: Option<&FrameworkInterpreter>
 /// describe another — and a broken active runtime *is* the host's real answer,
 /// because that is the torch `rocm serve` will run.
 fn probe_pytorch_in_runtime(e: &mut Examination, interpreter: &FrameworkInterpreter) {
-    e.framework_source = "managed-runtime".to_owned();
+    e.framework_source = interpreter.origin.framework_source().to_owned();
     e.framework_notes.push(format!(
         "Probed torch with the active managed runtime's interpreter: {}",
         interpreter.python.display()
@@ -194,6 +264,12 @@ fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
                 "The active managed runtime's interpreter returned nothing for the torch probe."
                     .to_owned()
             }
+            // The user named this interpreter, so "activate the venv" would
+            // send them to a different one.
+            _ if e.framework_source != "path" => {
+                "The named interpreter returned nothing for the torch probe; check that it is a Python interpreter."
+                    .to_owned()
+            }
             _ => "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv."
                 .to_owned(),
         });
@@ -209,7 +285,18 @@ fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
             .push(format!("torch probe returned non-JSON: {snippet}"));
         return;
     };
-    if data.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+    // `ok` is set as soon as `import torch` returns, so an `error` beside it
+    // with no version is a `torch` that imported and could not say what it is,
+    // such as a leftover folder with no package in it: not a torch to describe.
+    // One that gave its version and then failed further on (a raising
+    // `is_available()`) is still described.
+    let no_version = data
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty);
+    if data.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
+        || (no_version && data.get("error").is_some_and(|err| !err.is_null()))
+    {
         let err = data
             .get("error")
             .and_then(serde_json::Value::as_str)
@@ -224,8 +311,18 @@ fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    if let Some(err) = data.get("error").and_then(serde_json::Value::as_str) {
+        // The first line, as long as the other notes carrying interpreter
+        // output: a HIP error goes on with advice over several more.
+        let snippet: String = err.lines().next().unwrap_or("").chars().take(200).collect();
+        e.framework_notes.push(format!(
+            "torch {} imported, then failed: {snippet}",
+            e.framework_version
+        ));
+    }
     let hip = data.get("hip").and_then(serde_json::Value::as_str);
     let cuda = data.get("cuda").and_then(serde_json::Value::as_str);
+    e.framework_directml = data.get("directml").and_then(serde_json::Value::as_bool) == Some(true);
     if let Some(hip) = hip.filter(|h| !h.is_empty()) {
         e.framework_rocm_version = format!("hip={hip}");
     } else if let Some(cuda) = cuda.filter(|c| !c.is_empty()) {
@@ -234,6 +331,26 @@ fn record_pytorch_probe(e: &mut Examination, rc: i32, out: &str, err: &str) {
             "This torch wheel is a CUDA build, not a ROCm build. Reinstall from the ROCm wheel index."
                 .to_owned(),
         );
+    } else {
+        // Neither runtime: a CPU-only wheel (`+cpu`, or the default PyPI wheel
+        // on Windows), which is also what a DirectML setup runs torch as.
+        // The fact only: whether it is a problem depends on the host, which
+        // `check_8_wheel_rocm_mismatch` weighs.
+        e.framework_notes.push(if e.framework_directml {
+            "This torch is a CPU-only build (no HIP or CUDA), with torch-directml beside it."
+                .to_owned()
+        } else {
+            "This torch is a CPU-only build (no HIP or CUDA).".to_owned()
+        });
+    }
+    if let Some(library) = data
+        .get("hip_library")
+        .and_then(serde_json::Value::as_str)
+        .filter(|l| !l.is_empty())
+    {
+        e.framework_hip_library = library.to_owned();
+        e.framework_notes
+            .push(format!("torch loaded the HIP runtime library {library}"));
     }
     if let Some(arch) = data.get("arch_list").and_then(serde_json::Value::as_array) {
         e.framework_arch_list = arch
@@ -409,6 +526,7 @@ mod tests {
         let interpreter = FrameworkInterpreter {
             python,
             library_paths: vec![libs],
+            origin: InterpreterOrigin::ManagedRuntime,
         };
         (root, interpreter)
     }
@@ -461,6 +579,7 @@ mod tests {
         let interpreter = FrameworkInterpreter {
             python,
             library_paths: vec![sdk_lib.clone()],
+            origin: InterpreterOrigin::ManagedRuntime,
         };
 
         let mut without = Examination::default();
@@ -612,6 +731,7 @@ mod tests {
         let interpreter = FrameworkInterpreter {
             python,
             library_paths: vec![libs],
+            origin: InterpreterOrigin::ManagedRuntime,
         };
         (root, recorded, interpreter)
     }
@@ -673,6 +793,454 @@ mod tests {
         assert!(
             runtime_at < inherited_at,
             "the runtime's ROCm must win over the host's, so its entries lead: {seen:?}"
+        );
+    }
+
+    /// A stand-in for a project environment's interpreter that runs the real
+    /// `python3` with `site` (a directory of fake modules) on its import path.
+    #[cfg(target_os = "linux")]
+    fn project_interpreter_running_python3_with(site: &std::path::Path) -> FrameworkInterpreter {
+        use crate::fake_executable::write_fake_executable;
+
+        let python = site.join("python");
+        write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\nPYTHONPATH='{}' exec python3 \"$@\"\n",
+                site.display()
+            ),
+        )
+        .expect("plant the wrapper interpreter");
+        FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin: InterpreterOrigin::PythonFlag,
+        }
+    }
+
+    /// The probe script itself, run by a real Python against a fake `torch`
+    /// that loads a shared library named `libamdhip64.so.6` and has
+    /// `torch_directml` beside it: what the probe reads from the process is
+    /// what was loaded, by path.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_reports_the_hip_library_torch_loaded_and_directml_beside_it() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir().join(format!(
+            "rocm-core-examine-project-env-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(site.join("torch")).unwrap();
+        std::fs::create_dir_all(site.join("torch_directml")).unwrap();
+        std::fs::write(site.join("torch_directml").join("__init__.py"), "").unwrap();
+        // Any real shared object will do as the library to load: this test
+        // process's own C library, under the HIP runtime's name.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let libc = maps
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(5))
+            .find(|path| path.contains("/libc.so") || path.contains("/libc-"))
+            .expect("this test process maps a C library");
+        let hip = site.join("libamdhip64.so.6");
+        std::fs::copy(libc, &hip).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            format!(
+                "import ctypes\n\
+                 ctypes.CDLL('{}')\n\
+                 __version__ = '2.7.1+rocm6.4'\n\
+                 class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+                 class cuda:\n    \
+                   @staticmethod\n    def is_available(): return True\n    \
+                   @staticmethod\n    def device_count(): return 1\n    \
+                   @staticmethod\n    def get_arch_list(): return ['gfx1100']\n",
+                hip.display()
+            ),
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::Auto, Some(&interpreter));
+        std::fs::remove_dir_all(&site).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(e.framework_source, "python-flag");
+        assert_eq!(e.framework_rocm_version, "hip=6.4.43482");
+        assert_eq!(e.framework_hip_library, hip.display().to_string());
+        assert!(e.framework_directml);
+        assert!(
+            e.framework_notes
+                .iter()
+                .any(|note| note.contains("interpreter of --python")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// The probe's Windows branch, run by a real Python on a lane that is not
+    /// Windows: the fake `torch` claims `sys.platform == 'win32'` and swaps
+    /// `ctypes.WinDLL` for a stand-in whose process module list holds the HIP
+    /// runtime's DLL. This reads the branch's logic (the module walk, the name
+    /// match, the result), not the Win32 calls themselves, which only a Windows
+    /// lane with a real torch exercises.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_reads_the_hip_library_from_the_windows_module_list() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir().join(format!(
+            "rocm-core-examine-win-modules-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(site.join("torch")).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            r"import sys, ctypes
+from ctypes import wintypes
+sys.platform = 'win32'
+__version__ = '2.7.1+rocm7.1'
+class version:
+    hip = '7.1.0'
+    cuda = None
+class cuda:
+    @staticmethod
+    def is_available(): return True
+    @staticmethod
+    def device_count(): return 1
+    @staticmethod
+    def get_arch_list(): return ['gfx1151']
+
+NAMES = {
+    1: 'C:\\Windows\\System32\\kernel32.dll',
+    2: 'C:\\Program Files\\AMD\\ROCm\\7.1\\bin\\amdhip64_7.dll',
+}
+
+class Fn:
+    def __init__(self, f):
+        self.f = f
+        self.argtypes = None
+        self.restype = None
+    def __call__(self, *a):
+        return self.f(*a)
+
+def enum_modules(handle, mods, size, ref):
+    mods[0] = 1
+    mods[1] = 2
+    ref._obj.value = 2 * ctypes.sizeof(wintypes.HMODULE)
+    return 1
+
+def module_name(module, buf, size):
+    buf.value = NAMES[module]
+    return len(buf.value)
+
+class Dll:
+    def __init__(self, path):
+        self.GetCurrentProcess = Fn(lambda: 1)
+        self.GetModuleFileNameW = Fn(module_name)
+        self.EnumProcessModules = Fn(enum_modules)
+
+ctypes.WinDLL = Dll
+",
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::Auto, Some(&interpreter));
+        std::fs::remove_dir_all(&site).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(
+            e.framework_hip_library,
+            "C:\\Program Files\\AMD\\ROCm\\7.1\\bin\\amdhip64_7.dll"
+        );
+    }
+
+    /// A CPU-only torch has neither a HIP nor a CUDA version, and says so
+    /// rather than leaving the build blank.
+    #[test]
+    #[cfg(unix)]
+    fn a_cpu_only_torch_in_a_named_environment_is_recorded_as_cpu_only() {
+        use crate::fake_executable::write_fake_executable;
+
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-examine-cpu-torch-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let python = root.join("python");
+        write_fake_executable(
+            &python,
+            "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"version\":\"2.9.0+cpu\",\"hip\":null,\"cuda\":null,\"is_available\":false,\"device_count\":0,\"arch_list\":[],\"directml\":false,\"hip_library\":null}'\n",
+        )
+        .unwrap();
+        let interpreter = FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin: InterpreterOrigin::PythonFlag,
+        };
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "pytorch");
+        assert_eq!(e.framework_source, "python-flag");
+        assert_eq!(e.framework_rocm_version, "");
+        assert_eq!(e.framework_hip_library, "");
+        assert!(!e.framework_directml);
+        assert!(
+            e.framework_notes
+                .iter()
+                .any(|note| note == "This torch is a CPU-only build (no HIP or CUDA)."),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// The user named this interpreter, so an empty answer is reported as its
+    /// own, never as "activate your venv" -- and no other interpreter is asked.
+    #[test]
+    #[cfg(unix)]
+    fn a_named_interpreter_that_answers_nothing_is_reported_as_itself() {
+        use crate::fake_executable::write_fake_executable;
+
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-examine-silent-python-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let python = root.join("python");
+        write_fake_executable(&python, "#!/bin/sh\nexit 1\n").unwrap();
+        let interpreter = FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin: InterpreterOrigin::PythonFlag,
+        };
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "unknown");
+        assert_eq!(e.framework_source, "python-flag");
+        assert!(
+            e.framework_notes
+                .iter()
+                .any(|note| note.starts_with("The named interpreter returned nothing")),
+            "{:?}",
+            e.framework_notes
+        );
+        assert!(
+            !e.framework_notes
+                .iter()
+                .any(|note| note.contains("activate it")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// A stand-in interpreter that prints `reply` for the torch probe.
+    #[cfg(unix)]
+    fn plant_replying_interpreter(
+        label: &str,
+        reply: &str,
+        origin: InterpreterOrigin,
+    ) -> (std::path::PathBuf, FrameworkInterpreter) {
+        use crate::fake_executable::write_fake_executable;
+
+        let root = std::env::temp_dir().join(format!(
+            "rocm-core-examine-{label}-{}",
+            crate::test_support::unique_suffix()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let python = root.join("python");
+        write_fake_executable(&python, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+        let interpreter = FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin,
+        };
+        (root, interpreter)
+    }
+
+    /// `ok` is set as soon as `import torch` returns, so a `torch` that imports
+    /// and then cannot answer (a leftover folder with no package in it) comes
+    /// back with `ok` and an `error`: that is no torch to describe, least of
+    /// all as a CPU-only build.
+    #[test]
+    #[cfg(unix)]
+    fn a_torch_that_imports_and_then_fails_is_not_described() {
+        let (root, interpreter) = plant_replying_interpreter(
+            "torch-namespace",
+            r#"{"ok":true,"error":"AttributeError: module 'torch' has no attribute '__version__'"}"#,
+            InterpreterOrigin::PythonFlag,
+        );
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "unknown");
+        assert!(
+            e.framework_notes
+                .iter()
+                .any(|note| note.starts_with("torch import failed: AttributeError")),
+            "{:?}",
+            e.framework_notes
+        );
+        assert!(
+            !e.framework_notes
+                .iter()
+                .any(|note| note.contains("CPU-only")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// A named environment is the answer, torch or not: the llama.cpp probe,
+    /// which leaves either a framework or a note of its own, does not run.
+    #[test]
+    #[cfg(unix)]
+    fn a_named_environment_without_torch_is_not_replaced_by_llama_cpp() {
+        let (root, interpreter) = plant_replying_interpreter(
+            "named-no-torch",
+            r#"{"ok":false,"error":"ModuleNotFoundError: No module named 'torch'"}"#,
+            InterpreterOrigin::PythonFlag,
+        );
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::Auto, Some(&interpreter));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "unknown");
+        assert_eq!(e.framework_source, "python-flag");
+        assert!(
+            !e.framework_notes
+                .iter()
+                .any(|note| note.contains("llama.cpp")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// A torch that gave its version and then failed further on, such as a
+    /// raising `is_available()`, is still described: only one that could not
+    /// say what it is goes unread.
+    #[test]
+    #[cfg(unix)]
+    fn a_torch_that_answers_its_version_and_then_fails_is_still_described() {
+        let (root, interpreter) = plant_replying_interpreter(
+            "torch-raising",
+            r#"{"ok":true,"version":"2.7.1+rocm6.4","hip":"6.4.43482","cuda":null,"error":"RuntimeError: HIP error: invalid device ordinal"}"#,
+            InterpreterOrigin::PythonFlag,
+        );
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(e.framework, "pytorch");
+        assert_eq!(e.framework_rocm_version, "hip=6.4.43482");
+        assert!(
+            e.framework_notes.iter().any(|note| note
+                == "torch 2.7.1+rocm6.4 imported, then failed: RuntimeError: HIP error: invalid device ordinal"),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    /// A HIP library replaced on disk after torch mapped it shows in the
+    /// memory map as `<path> (deleted)`: the report names the path alone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_names_a_deleted_hip_library_by_its_path_alone() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir()
+            .join(format!(
+                "rocm-core-examine-deleted-lib-{}",
+                crate::test_support::unique_suffix()
+            ))
+            .join("site-packages");
+        std::fs::create_dir_all(site.join("torch").join("lib")).unwrap();
+        let hip = site.join("torch").join("lib").join("libamdhip64.so");
+        std::fs::write(&hip, [0_u8; 4096]).unwrap();
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "import mmap, os\n\
+             __version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    held = []\n    @staticmethod\n    def is_available():\n        \
+             path = os.path.join(os.path.dirname(__file__), 'lib', 'libamdhip64.so')\n        \
+             f = open(path, 'rb')\n        \
+             cuda.held.append(mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ))\n        \
+             os.unlink(path)\n        \
+             return True\n",
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(site.parent().unwrap()).ok();
+
+        assert_eq!(e.framework_hip_library, hip.display().to_string());
+    }
+
+    /// The probe script itself, run by a real Python against a stand-in
+    /// `torch` whose `is_available()` maps a `libamdhip64` from inside its own
+    /// package and then raises: the HIP library is still read, so check 8 sees
+    /// a torch that brings its own HIP rather than one assumed to load the
+    /// system's, and the error is kept.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_probe_reads_the_hip_library_of_a_torch_whose_is_available_raises() {
+        assert!(
+            which("python3"),
+            "this test runs the probe script with the real python3"
+        );
+        let site = std::env::temp_dir()
+            .join(format!(
+                "rocm-core-examine-raising-torch-{}",
+                crate::test_support::unique_suffix()
+            ))
+            .join("site-packages");
+        std::fs::create_dir_all(site.join("torch").join("lib")).unwrap();
+        let hip = site.join("torch").join("lib").join("libamdhip64.so");
+        std::fs::write(&hip, [0_u8; 4096]).unwrap();
+        // Maps the library the way loading it would, then fails as a HIP
+        // runtime that cannot reach the GPU does.
+        std::fs::write(
+            site.join("torch").join("__init__.py"),
+            "import mmap, os\n\
+             __version__ = '2.7.1+rocm6.4'\n\
+             class version:\n    hip = '6.4.43482'\n    cuda = None\n\
+             class cuda:\n    held = []\n    @staticmethod\n    def is_available():\n        \
+             f = open(os.path.join(os.path.dirname(__file__), 'lib', 'libamdhip64.so'), 'rb')\n        \
+             cuda.held.append(mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ))\n        \
+             raise RuntimeError('HIP error: invalid device ordinal')\n",
+        )
+        .unwrap();
+        let interpreter = project_interpreter_running_python3_with(&site);
+
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+        std::fs::remove_dir_all(site.parent().unwrap()).ok();
+
+        assert_eq!(e.framework, "pytorch", "{:?}", e.framework_notes);
+        assert_eq!(e.framework_hip_library, hip.display().to_string());
+        assert!(crate::hip_library_is_in_python_packages(
+            &e.framework_hip_library
+        ));
+        assert!(
+            e.framework_notes.iter().any(|note| note
+                .ends_with("then failed: RuntimeError: HIP error: invalid device ordinal")),
+            "{:?}",
+            e.framework_notes
         );
     }
 }
