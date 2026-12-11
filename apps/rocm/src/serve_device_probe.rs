@@ -75,18 +75,46 @@ pub(crate) fn serve_device_after_launch(
 /// path that gate keeps clear: it reads the manifest and the engine's state file and
 /// nothing else. It does not go through `services_text::load_managed_service`, whose
 /// liveness refresh makes a models request (and an inference probe when none is
-/// latched) and can rewrite the record's status. An adopted version is written back,
-/// as the other loads do, because the dashboard daemon reads the manifest alone.
+/// latched) and can rewrite the record's status. A changed version is written back
+/// because the dashboard daemon reads the manifest alone, but only that field, onto a
+/// fresh read of the manifest ([`persist_backend_rocm_version`]): the refreshed record
+/// also carries the status and PIDs the state file reports, and the state file of an
+/// engine that never writes `ready` (vLLM, AIM) says `running` where the CLI has
+/// already promoted the record to `ready`, so persisting it whole would demote a
+/// verified service.
 pub(crate) fn serve_backend_rocm_version(
     paths: &rocm_core::AppPaths,
     service_id: &str,
 ) -> Option<String> {
     let (mut record, _) =
         crate::services_text::read_managed_service_manifest(paths, service_id).ok()?;
-    if record.refresh_from_engine_state().unwrap_or(false) {
-        let _ = record.write();
+    let recorded = record.backend_rocm_version.clone();
+    if record.refresh_from_engine_state().unwrap_or(false)
+        && record.backend_rocm_version != recorded
+    {
+        persist_backend_rocm_version(paths, service_id, record.backend_rocm_version.clone());
     }
     record.backend_rocm_version
+}
+
+/// Writes `version` into the service's manifest and nothing else, onto the manifest as
+/// it is now rather than as it was when the caller read it, so a status or PID a
+/// `rocm services stop` or restart wrote since is kept. A failed read or write leaves
+/// the manifest as it was: the next load adopts the version again.
+fn persist_backend_rocm_version(
+    paths: &rocm_core::AppPaths,
+    service_id: &str,
+    version: Option<String>,
+) {
+    let Ok((mut current, _)) =
+        crate::services_text::read_managed_service_manifest(paths, service_id)
+    else {
+        return;
+    };
+    if current.backend_rocm_version != version {
+        current.backend_rocm_version = version;
+        let _ = current.write();
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +194,105 @@ mod tests {
                 .as_deref(),
             Some("7.13.0"),
             "what the row adopted is on disk for the dashboard, which reads the manifest"
+        );
+    }
+
+    /// Adopting the version writes the version and nothing the state file also says:
+    /// an engine whose state file reports `running` (vLLM and AIM never write
+    /// `ready`; the CLI promotes the record) must not demote a verified record, and
+    /// the PID its state file names must not replace the recorded one.
+    #[test]
+    fn adopting_the_version_leaves_a_ready_record_ready() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm-status");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-running-state",
+            "lemonade",
+            "qwen",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            11464,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.engine_state_path = root.join("svc-running-state-state.json");
+        std::fs::write(
+            &record.engine_state_path,
+            serde_json::json!({
+                "status": "running",
+                "server_pid": 4_000_000_u32,
+                rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        record.write().unwrap();
+
+        assert_eq!(
+            serve_backend_rocm_version(&paths, "svc-running-state").as_deref(),
+            Some("7.13.0")
+        );
+
+        let (on_disk, _) =
+            crate::services_text::read_managed_service_manifest(&paths, "svc-running-state")
+                .unwrap();
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(
+            on_disk.status, "ready",
+            "the state file's `running` must not replace the status the CLI recorded"
+        );
+        assert_eq!(
+            on_disk.engine_pid, None,
+            "the state file's PID must not be written by the version's adoption"
+        );
+    }
+
+    /// The version is written onto the manifest as it is when written, not as it was
+    /// when read: a stop that landed in between keeps its status.
+    #[test]
+    fn persisting_the_version_keeps_what_a_stop_wrote_since_the_read() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm-stopped");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-stopped",
+            "lemonade",
+            "qwen",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            11465,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "stopped".to_owned();
+        record.write().unwrap();
+
+        persist_backend_rocm_version(&paths, "svc-stopped", Some("7.13.0".to_owned()));
+
+        let (on_disk, _) =
+            crate::services_text::read_managed_service_manifest(&paths, "svc-stopped").unwrap();
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(
+            on_disk.status, "stopped",
+            "a record stopped since it was read must stay stopped"
         );
     }
 
