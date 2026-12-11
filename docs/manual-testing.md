@@ -1114,12 +1114,22 @@ Expected result:
 - The assistant reads the same report without approval: `rocm mcp-call
   rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
   `structuredContent.stdout` (scenario `storage-02`).
-- Stop and restart require explicit approval:
+- Stop and restart require explicit approval: `--yes` approves in advance, and
+  at a terminal without it they ask `[y/N]` (default: no), naming the server:
 
 ```powershell
 rocm services stop <service-id> --yes
 rocm services restart <service-id> --yes
 ```
+
+  At a terminal, run `rocm services stop <service-id>` with no flag and check
+  that it asks `Stop local server ... [y/N]:`. Pressing Enter or `n` must print
+  `nothing was stopped`, exit 0, and leave `rocm services list` showing the
+  server; `y` stops it. Repeat for `rocm services restart <service-id>` (Enter
+  or `n` prints `nothing was restarted`). With the output piped (into `cat`, or
+  `more` on Windows), each must refuse with
+  `requires --yes outside an interactive terminal`, a `Try:` line naming the
+  command with `--yes`, and exit 1, leaving the server running.
 
 `stop` prints `Local server stopped` only once every recorded process is
 confirmed gone; otherwise it prints `Local server stop not confirmed` on stderr,
