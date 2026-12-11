@@ -586,8 +586,13 @@ jobs:
               found=$((found + 1))
             fi
           done
-          model="${results#step-results/}"
-          model="${model%%/*}"
+          # Which lane owns the run is known only with one report: with none or
+          # several there is no model to name from the results.
+          model=""
+          if [ "$found" -eq 1 ]; then
+            model="${results#step-results/}"
+            model="${model%%/*}"
+          fi
           # What the queue recorded of the worker that took the lane, kept beside
           # the lane's results as `queue-hardware.json`: from the one lane
           # directory that has it, so a run with no report still says where it
@@ -605,6 +610,17 @@ jobs:
           if [ "$found" -ne 1 ] && [ -n "$hw" ]; then
             model="${hw#step-results/}"
             model="${model%%/*}"
+          fi
+          # The record is this lane's only from the directory of the model it names
+          # (the lane's own results are the pull request's code's, and another
+          # model's record is not this run's): any other is not read at all, so
+          # neither the summary nor the report carries its text.
+          if [ -n "$hw" ] && [ -n "$model" ]; then
+            hw_model=$(jq -r '.model // empty' "$hw" 2>/dev/null | head -c 32) || hw_model=""
+            if [ "$(dirname "$hw")" != "step-results/${model}" ] || [ "$hw_model" != "$model" ]; then
+              echo "::notice::queue-hardware.json not taken: ${hw} is not the record of the ${model} lane (it names '${hw_model:-nothing}')"
+              hw=""
+            fi
           fi
           fact() {
             local value=""
@@ -651,13 +667,9 @@ jobs:
             # The grid reads the record from beside the report, to name the GPU,
             # and only the queue's own record may be there: the lane's results are
             # written by the pull request's code, so one of that name in them is
-            # removed, and the queue's is copied in only where it is beside them
-            # and names the model of that directory.
+            # removed, and the queue's, checked above, is copied in.
             rm -f report/queue-hardware.json
-            if [ -n "$hw" ] && [ "$(dirname "$hw")" = "step-results/${model}" ] &&
-              [ "$(jq -r '.model // empty' "$hw" 2>/dev/null | head -c 32)" = "$model" ]; then
-              cp "$hw" report/
-            fi
+            [ -z "$hw" ] || cp "$hw" report/
           else
             echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
             echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"

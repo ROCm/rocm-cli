@@ -417,9 +417,24 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_model_of_the_longest_length_the_gate_takes_is_taken_here() {
+        // 20 characters is the gate's limit; 21 is refused (below).
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"m1234567890123456789"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("(queue)"), "{md}");
+    }
+
+    #[test]
     fn a_queue_model_that_the_gate_would_not_take_is_not_taken_here() {
         // The gate's rule for a model name: no hyphen first or last, 20 at most.
-        for model in ["-mi350x", "mi350x-", "m123456789012345678901"] {
+        for model in ["-mi350x", "mi350x-", "m12345678901234567890"] {
             let report = feature_json(&[(&[], &["passed"])]);
             let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
             std::fs::write(

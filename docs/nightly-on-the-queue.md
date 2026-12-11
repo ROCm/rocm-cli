@@ -191,7 +191,9 @@ the constants the script is checked against):
   `queue-pr-run-results`, and its whole `results` directory is the job's report.
   The gate takes the one directory that has a release report, and says in the job
   summary which model it was. A run with none, or with more than one, fails the
-  gate.
+  gate, and so does one whose single release report sits in a directory that is
+  not a plain model name (lowercase letters, digits and inner hyphens, 20 at
+  most): nothing is copied then, and the summary names no model.
 - **The hardware.** The queue side also leaves `queue-hardware.json` beside the
   lane's `release` directory (`<model>/queue-hardware.json`): the GPU `model`, a
   `worker` id (up to 8 hex digits of a hash of the worker's name, which is not
@@ -205,11 +207,17 @@ the constants the script is checked against):
   worker's id and host versions under it. Only the queue lane's gate strips a
   forged record: one of that name in the lane's own results, which the pull
   request's code writes, is removed before the report is uploaded, and the queue's
-  is copied only where it sits in the directory of the model it names. The
+  is copied only where it sits in the directory of the model it names (the
+  gate says `queue-hardware.json not taken` in its log otherwise, and the summary
+  does not print its text). The
   consolidated report itself reads a `queue-hardware.json` beside any lane's
   report, and another lane's results are written by the pull request's code too,
-  so a pull request could relabel that lane's row there: the label is display
-  only, and no gate reads it. A value that is
+  so a pull request could relabel that lane's row there. The label sets the row's
+  platform and OS, so it also moves the row in the summary matrix and its column
+  in the Command Coverage table. No pass/fail gate reads it, except that release
+  readiness reads the `(queue, advisory)` marker of the platform cell, which a
+  record replaces: a forged record on an advisory lane drops the marker and
+  counts that lane's failures as blocking (fail-safe). A value that is
   not a plain model name, id or version is not printed (the gate shows `unknown`).
   The job is named `E2E tests (Instinct, queue)`, not for one model, since any
   Instinct GPU may take the lane. It was `E2E tests (MI325X, queue)`; that name was

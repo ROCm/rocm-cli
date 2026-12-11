@@ -13616,6 +13616,12 @@ esac
         assert_eq!(two.code, 1, "{}", two.log);
         assert!(two.report.is_empty());
         assert!(two.log.contains("2 found"), "{}", two.log);
+        // With no single owner the run names no GPU, not the last directory's.
+        assert!(
+            two.summary.starts_with("## E2E on unknown (unknown)\n"),
+            "{}",
+            two.summary
+        );
         // A start that left no request id is red, and nothing is followed.
         let lost = run_gate_script(&Gate {
             start: vec![],
@@ -14561,7 +14567,8 @@ esac
             "a_b",
             "mi300x-",
             "-mi300x",
-            "m123456789012345678901",
+            // 21 characters: one over the limit.
+            "m12345678901234567890",
         ] {
             let report = format!("{dir}/release/results/report.json");
             let run = run_gate_script(&Gate {
@@ -14582,6 +14589,13 @@ esac
             );
             assert!(!run.output.contains(dir), "{dir}: {}", run.output);
         }
+        // The limit is 20 characters: 20 is a plain name, 21 is not (above).
+        let at_limit = run_gate_script(&Gate {
+            results: vec![("m1234567890123456789/release/results/report.json", "{}")],
+            ..Gate::default()
+        });
+        assert_eq!(at_limit.code, 0, "{}", at_limit.log);
+        assert_eq!(at_limit.report, ["report.json"], "{}", at_limit.log);
         // The target is read from where the lane's probe writes it, and falls
         // back to the runtime's.
         for (platform, printed) in [
@@ -14710,6 +14724,17 @@ esac
         });
         assert_eq!(other_dir.code, 0, "{}", other_dir.log);
         assert_eq!(other_dir.report, ["report.json"], "{}", other_dir.log);
+        // It says so, and its text is not in the summary either.
+        assert!(
+            other_dir.log.contains("queue-hardware.json not taken"),
+            "{}",
+            other_dir.log
+        );
+        assert!(
+            !other_dir.summary.contains("1a2b3c4d") && !other_dir.summary.contains("6.14.14"),
+            "{}",
+            other_dir.summary
+        );
         // ...even when what it says is the report's model: it is the directory
         // that says whose record it is, so only that check stops this one.
         let other_dir_same_model = run_gate_script(&Gate {
