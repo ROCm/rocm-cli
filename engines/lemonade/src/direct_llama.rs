@@ -2632,8 +2632,9 @@ mod tests {
         })
     }
 
-    /// The entry for the default small model as the pinned 2026.44.1 release
-    /// ships it: the same checkpoint as in 11.5.1, now also labelled `chat`.
+    /// The entry for the default small model as the pinned 2026.47.1 release
+    /// ships it (unchanged since 2026.44.1): the same checkpoint as in 11.5.1,
+    /// now also labelled `chat`.
     #[test]
     fn the_pinned_release_catalog_entry_for_the_small_model_routes_direct() {
         let dir = scratch_dir("pinned-release-catalog");
