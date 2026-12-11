@@ -7873,6 +7873,28 @@ async fn machine_with_a_planted_amd_gpu_and_an_nvidia_card(world: &mut E2eWorld)
     plant_amd_gpu_in_kernel_topology(world, true);
 }
 
+#[given(
+    "a second AMD GPU that ROCm has no build for planted beside it, with the HIP device list set to pick one"
+)]
+async fn a_second_amd_gpu_with_no_rocm_build_behind_a_device_list(world: &mut E2eWorld) {
+    // gfx90c (`gfx_target_version` 90012), which has no ROCm torch to install,
+    // beside the gfx1100 of the machine planted before this step.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let node = root.join("host-root/sys/class/kfd/kfd/topology/nodes/2");
+    std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
+    std::fs::write(
+        node.join("properties"),
+        "cpu_cores_count 0\nsimd_count 56\ngfx_target_version 90012\n",
+    )
+    .expect("failed to write planted KFD node properties");
+    world.command_env.push(("HIP_VISIBLE_DEVICES", "1".into()));
+}
+
 fn plant_amd_gpu_in_kernel_topology(world: &mut E2eWorld, nvidia: bool) {
     let root = world
         .isolated_root
@@ -8198,6 +8220,11 @@ async fn assert_report_ignores_the_activated_env(world: &mut E2eWorld) {
 #[then("the CLI does not suggest diagnosing the activated environment with --python")]
 async fn assert_no_activated_env_hint(world: &mut E2eWorld) {
     let stderr = world.cli_stderr.as_ref().expect("no diagnose stderr");
+    // The diagnosis ran to its report, so the missing note is not a run that
+    // stopped before it would have printed one.
+    let stdout = world.cli_output.as_ref().expect("no diagnose output");
+    assert_eq!(world.cli_rc, Some(0), "{stdout}\n{stderr}");
+    assert!(!stdout.trim().is_empty(), "no report on stdout:\n{stderr}");
     assert!(!stderr.contains("rocm diagnose --python"), "{stderr}");
 }
 
@@ -8256,10 +8283,13 @@ async fn assert_no_wheel_cause(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no diagnose output");
     assert_eq!(world.cli_rc, Some(0), "{output}\n{:?}", world.cli_stderr);
     // The probe was read: the report opens with the environment's torch.
-    assert!(output.starts_with("Python environment:"), "{output}");
+    assert!(
+        output.starts_with("Python environment:") && output.contains("  torch: 2.9.0+"),
+        "{output}"
+    );
     assert!(
         cause_block(output, "fix-8-wheel-rocm").is_empty(),
-        "a CUDA torch beside an NVIDIA GPU was reported as a wheel mismatch:\n{output}"
+        "a torch with no ROCm build was reported as a wheel mismatch:\n{output}"
     );
 }
 

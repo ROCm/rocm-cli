@@ -1849,3 +1849,16 @@ Feature: Diagnosing failures and listing fixes
     And a project Python environment whose torch is a CUDA build
     When the user diagnoses this machine for that Python environment
     Then the wheel mismatch cause is not reported
+
+  # A device-visibility variable picks the GPU torch runs on, which `rocm
+  # diagnose` cannot read. With a second AMD GPU that ROCm has no build for, the
+  # CPU-only torch of diagnose-111 may be running on that one, so no ROCm
+  # reinstall is named for it. diagnose-111 is the control: the same machine
+  # and torch without the second GPU.
+  @id:diagnose-python-flag-names-no-reinstall-behind-a-device-list-that-may-pick-an-unbuilt-gpu @requires-os:linux
+  Scenario: diagnose-125 - A project environment's CPU-only torch is not reported as a wheel mismatch when a device list may leave a GPU ROCm has no build for
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a second AMD GPU that ROCm has no build for planted beside it, with the HIP device list set to pick one
+    And a project Python environment whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported
