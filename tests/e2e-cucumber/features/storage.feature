@@ -52,7 +52,7 @@ Feature: Storage cleanup
   # report scenarios therefore give it caches of their own, and this plants a
   # file in each and pins that the report measures those and no others.
   @id:storage-report-measures-the-scenarios-own-shared-caches
-  Scenario: storage-03 - The disk report measures the scenario's own copies of the caches shared with other tools
+  Scenario: storage-04 - The disk report measures the scenario's own copies of the caches shared with other tools
     Given the caches shared with other tools hold a file each
     When the user asks what ROCm CLI is keeping on disk
     Then the report measures the scenario's own copies of the caches shared with other tools
