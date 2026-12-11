@@ -12,8 +12,8 @@
 
 use super::{
     CellOutcome, Grid, LEGEND_ENTRIES, MOCK_GATES_PR, OTHER_LANES_NON_BLOCKING,
-    PLATFORM_ATTENTION_HEADING, PlatformReports, SCENARIO_ATTENTION_HEADING, ScenarioReference,
-    platform_cell,
+    PLATFORM_ATTENTION_HEADING, PlatformReports, QueueHardware, SCENARIO_ATTENTION_HEADING,
+    ScenarioReference, platform_cell,
 };
 use crate::command_coverage::command_coverage_markdown;
 
@@ -66,6 +66,11 @@ pub fn consolidated_summary_markdown(bundle: &PlatformReports) -> String {
         let plat_cell = match r.versions.provenance() {
             p if p.is_empty() => plat_cell,
             p => format!("{plat_cell}<br><sub>{p}</sub>"),
+        };
+        // The worker a pull request's queue lane ran on, for a reader debugging it.
+        let plat_cell = match r.hardware.as_ref().map(QueueHardware::line) {
+            Some(h) if !h.is_empty() => format!("{plat_cell}<br><sub>{h}</sub>"),
+            _ => plat_cell,
         };
         let os_cell = match r.versions.os.as_deref() {
             Some(v) if v != r.desc.os => format!("{}<br><sub>{}</sub>", r.desc.os, v),
@@ -364,6 +369,125 @@ mod tests {
         let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
         assert!(md.contains("| Mock | Linux | 2 | 2 | 0 | 0 | n/a | PASS |"));
         assert!(md.contains("| MI300X | Linux | 1 | 0 | 1 | 0 | 1 | PASS |"));
+    }
+
+    #[test]
+    fn a_pull_request_queue_lane_is_named_for_the_gpu_that_took_it() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let platform =
+            r#"{"platform_slug":"mi300x","versions":{"channel":"release","gfx_target":"gfx950"}}"#;
+        let (dir, path) = write_platform(&report, platform);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi350x","worker":"1a2b3c4d","driver_version":"6.14.14","rocm_version":"7.1.0"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let bundle = load_platform_reports(&inputs);
+        let md = consolidated_summary_markdown(&bundle);
+        assert!(
+            md.contains("MI350X (queue) (release)"),
+            "the GPU that took the lane, not the artifact's MI300X:\n{md}"
+        );
+        assert!(!md.contains("MI300X"), "{md}");
+        assert!(
+            md.contains("queue worker 1a2b3c4d · host driver 6.14.14 · host ROCm 7.1.0"),
+            "{md}"
+        );
+        assert!(md.contains("GFX gfx950"), "{md}");
+    }
+
+    #[test]
+    fn a_queue_record_that_is_not_plain_values_is_not_printed() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"<b>x</b>","worker":"zz","driver_version":"6 | x","rocm_version":"7.1.0"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        // The model is not a lane name, so the artifact's own label stands.
+        assert!(md.contains("| MI300X<br>"), "{md}");
+        assert!(!md.contains("<b>"), "{md}");
+        assert!(!md.contains("queue worker"), "{md}");
+        assert!(!md.contains("host driver"), "{md}");
+        assert!(md.contains("host ROCm 7.1.0"), "{md}");
+    }
+
+    #[test]
+    fn a_queue_model_of_the_longest_length_the_gate_takes_is_taken_here() {
+        // 20 characters is the gate's limit; 21 is refused (below).
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"m1234567890123456789"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("(queue)"), "{md}");
+    }
+
+    #[test]
+    fn a_queue_model_that_the_gate_would_not_take_is_not_taken_here() {
+        // The gate's rule for a model name: no hyphen first or last, 20 at most.
+        for model in ["-mi350x", "mi350x-", "m12345678901234567890"] {
+            let report = feature_json(&[(&[], &["passed"])]);
+            let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+            std::fs::write(
+                dir.path().join("queue-hardware.json"),
+                format!(r#"{{"model":"{model}"}}"#),
+            )
+            .expect("write hardware");
+            let inputs = vec![("e2e-gpu-report".to_string(), path)];
+            let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+            assert!(md.contains("| MI300X |"), "{model}: {md}");
+            assert!(!md.contains("(queue)"), "{model}: {md}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_names_the_queues_own_parts_is_not_printed() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi300x","driver_version":"6.14.14-nodename","rocm_version":"7.1.0-private"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(!md.contains("nodename") && !md.contains("private"), "{md}");
+    }
+
+    #[test]
+    fn the_queue_record_names_the_gpu_whatever_artifact_name_the_report_has() {
+        // A lane downloaded without its artifact directory is named from the slug
+        // it probed, and an MI355X probes as `mi350p`: the record still wins.
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi350p"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi355x"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-mi350p-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("MI355X (queue)"), "{md}");
+        assert!(!md.contains("MI350P"), "{md}");
+    }
+
+    #[test]
+    fn without_a_queue_record_a_report_keeps_the_label_of_its_artifact() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (_dir, path) = write_platform(&report, r#"{"platform_slug":"mi350p"}"#);
+        let inputs = vec![("e2e-gpu-mi350p-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("| MI350P |"), "{md}");
+        assert!(!md.contains("(queue)"), "{md}");
     }
 
     #[test]

@@ -15,8 +15,8 @@ use maud::{Markup, html};
 
 use super::{
     CellOutcome, Grid, LEGEND_ENTRIES, MOCK_GATES_PR, OTHER_LANES_NON_BLOCKING,
-    PLATFORM_ATTENTION_HEADING, PlatformReport, PlatformReports, SCENARIO_ATTENTION_HEADING,
-    platform_cell,
+    PLATFORM_ATTENTION_HEADING, PlatformReport, PlatformReports, QueueHardware,
+    SCENARIO_ATTENTION_HEADING, platform_cell,
 };
 use crate::components::{feature_group, now_utc, page_shell, stats_bar};
 
@@ -241,7 +241,14 @@ fn matrix_table(reports: &[PlatformReport]) -> Markup {
             @for r in reports {
                 @let (total, pass, fail, skip, xf) = r.display_counts();
                 tr {
-                    td { (platform_cell(r)) }
+                    td {
+                        (platform_cell(r))
+                        // The worker a pull request's queue lane ran on, as in the
+                        // Markdown report's Platform cell.
+                        @if let Some(h) = r.hardware.as_ref().map(QueueHardware::line).filter(|h| !h.is_empty()) {
+                            br; small { (h) }
+                        }
+                    }
                     td { (r.desc.os) }
                     td.num { (total) }
                     td.num { (pass) }
@@ -422,6 +429,30 @@ mod tests {
         assert!(
             html.contains(&format!("<h3>{SCENARIO_ATTENTION_HEADING}</h3>")),
             "scenario attention heading missing from output:\n{html}"
+        );
+    }
+
+    #[test]
+    fn the_html_matrix_shows_the_worker_a_queue_lane_ran_on() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi350x","worker":"a1b2c3d4","driver_version":"6.14.14","rocm_version":"7.1.0"}"#,
+        )
+        .expect("write hardware");
+        let out = tempfile::NamedTempFile::new().expect("temp");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        generate_consolidated(
+            &load_platform_reports(&inputs),
+            out.path(),
+            &RunMeta::default(),
+        )
+        .expect("generate");
+        let html = std::fs::read_to_string(out.path()).expect("read");
+        assert!(
+            html.contains("queue worker a1b2c3d4 · host driver 6.14.14 · host ROCm 7.1.0"),
+            "the HTML report must carry the hardware line, as the Markdown one does"
         );
     }
 

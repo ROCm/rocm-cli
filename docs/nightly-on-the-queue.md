@@ -59,11 +59,13 @@ otherwise the job fails at once.
 
 ## Pull requests
 
-A pull request from this repository also runs its gfx942 check on the queue, on
-an MI325X; it is the pull request's only gfx942 check, since the self-hosted
-MI300X runners are retired. The same gate runs for a push to `main` or to a
-`release/**` branch and for a manual dispatch from a branch (`platform` `all` or
-`gfx942-queue`), which would otherwise have no gfx942 lane.
+A pull request from this repository also runs its Instinct GPU check on the queue,
+on whichever Instinct GPU takes the lane (an MI325X, MI300X, MI350X, ...: the
+queue claims by GPU family, not by model); it is the pull request's only Instinct
+GPU check, since the self-hosted MI300X runners are retired. The same gate runs
+for a push to `main` or to a `release/**` branch and for a manual dispatch from a
+branch (`platform` `all` or `instinct-queue`), which would otherwise have no
+Instinct lane; the queue pins those runs to the MI325X.
 The gate job `e2e-gpu-queue` in
 [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) runs on a
 GitHub-hosted runner, holds no queue credential and needs only `actions: write`.
@@ -83,9 +85,10 @@ does the waiting itself:
 
 Each step holds the queue's runner only for its call, so the runners do not
 limit how many pull request runs go at once; the queue side does. The gate
-publishes the release-channel report of the MI325X lane as `e2e-gpu-report`.
-The consolidated report labels that cell MI300X, since an MI325X lane probes as
-`mi300x`. Every step uploads what it left as the artifact
+publishes the release-channel report of the queue lane as `e2e-gpu-report`.
+The consolidated report names that cell for the GPU the queue recorded as having
+taken the lane (see *The hardware* below); without a record it falls back to
+MI300X, since an MI325X lane probes as `mi300x`. Every step uploads what it left as the artifact
 `queue-pr-run-results` from `queue-pr-step.yml`, and the finish step's is the
 run's files, as `queue-run-results` is `queue-run.yml`'s.
 [`queue-pr-run.yml`](../.github/workflows/queue-pr-run.yml), which waits for
@@ -94,18 +97,19 @@ the whole run on the queue's runner and uploads
 the gate moved to the steps (a `release/**` branch), whose own copy of the gate
 still dispatches it.
 
-A pull request's run is a preset of the queue side: one GPU model (MI325X, which
-has the same gfx942 target as the MI300X), the
+A pull request's run is a preset of the queue side: one lane claimed by GPU
+family (any Instinct worker may take it, and the run records which model did),
+the
 `release` channel alone and no `@nightly` scenarios, a lane that waits at most 100
 minutes to be started and runs at most 75, and a limited number of such runs
 at once (the queue side sets the limit). The queue side has no nightly window
 (see *Merge order* below), so a pull request's run goes at any hour, the
 nightly's included: the nightly's MI325X lane takes one GPU, and a pull
 request's runs have a limit of their own on the queue side. The queue side does not
-take a run when too many are going, or when it has no healthy MI325X worker: the
+take a run when too many are going, or when it has no healthy Instinct worker: the
 gate job then fails with the reason the queue gave, which is capacity, not a
-failing test (the consolidated report's gfx942 check,
-[`gfx942-gate.sh`](../.github/scripts/gfx942-gate.sh), counts a run the queue
+failing test (the consolidated report's Instinct GPU check,
+[`instinct-gate.sh`](../.github/scripts/instinct-gate.sh), counts a run the queue
 refused as a lane that ran and failed). No refusal is a skip: a lane the queue
 did not take is never a silent green. A superseded push to a pull request cancels the gate job, and
 with it the step that job had going. The run it started is not cancelled from
@@ -136,7 +140,7 @@ is not grouped.
 A pull request from a fork gets no queue run, since
 its token cannot dispatch, and neither does one from Dependabot, whose token is
 read-only whatever the workflow asks for (its gate is skipped) and the queue only checks out branches of this
-repository; neither has any other gfx942 lane. `e2e-selfhosted.yml` is the only workflow that may name
+repository; neither has any other Instinct lane. `e2e-selfhosted.yml` is the only workflow that may name
 `queue-pr-step.yml`, and on `main` no workflow dispatches `queue-pr-run.yml`; the
 runner is set up to run them only as they are on `main`, never the pull
 request's own copy of any workflow.
@@ -144,14 +148,14 @@ request's own copy of any workflow.
 **Merge order.** The queue side (the runner's allow-list and the pull request
 run kind) goes live before the gate does anything. The gate is switched by the
 repository variable `QUEUE_PR_GATE`: until it is `true` the gate ends green with
-a note in its summary, as a skip, not a pass of the gfx942 check, so on a pull
-request that check stays red while no other lane covers gfx942. Set it once the queue
+a note in its summary, as a skip, not a pass of the Instinct GPU check, so on a pull
+request that check stays red while no other lane covers an Instinct GPU. Set it once the queue
 side is deployed.
 
 The gate taking a pull request's run at night has the same order and no switch:
 it needs the queue side to have dropped its nightly window, which the queue side
 did before the gate stopped reading a nightly refusal as a skip. A queue side that still refused a
-pull request's run at night would fail the gate with that reason, and the gfx942
+pull request's run at night would fail the gate with that reason, and the Instinct GPU
 check with it. Neither the gate nor the consolidated report it feeds is a
 required check.
 
@@ -185,10 +189,55 @@ the constants the script is checked against):
 - **A refusal.** A run the queue did not take leaves `refused.txt` in the start
   step's `queue-pr-run-results`, whose first line is the reason. Any reason
   fails the gate, and the gate shows it.
-- **The report.** The MI325X lane's release-channel report is
-  `mi325x/release/results/report.json` in the finish step's
-  `queue-pr-run-results`, and its whole
-  `results` directory is the job's report. A run with none fails the gate.
+- **The report.** The pull request's lane is claimed by GPU family, not by one
+  model, so its directory is named for the model that took it: the lane's
+  release-channel report is `<model>/release/results/report.json` (for example
+  `mi325x/release/results/report.json`) in the finish step's
+  `queue-pr-run-results`, and its whole `results` directory is the job's report.
+  The gate takes the one directory that has a release report, and says in the job
+  summary which model it was. A run with none, or with more than one, fails the
+  gate, and so does one whose single release report sits in a directory that is
+  not a plain model name (lowercase letters, digits and inner hyphens, 20 at
+  most): nothing is copied then, and the summary names no model.
+- **The hardware.** The queue side also leaves `queue-hardware.json` beside the
+  lane's `release` directory (`<model>/queue-hardware.json`): the GPU `model`, a
+  `worker` id (up to 8 hex digits of a hash of the worker's name, which is not
+  published), and `driver_version` and `rocm_version` from the worker's labels
+  where it has them. The gate puts the model, the lane's gfx target (from the
+  report's `platform.json`) and these at the top of the job summary, as
+  `## E2E on <model> (<gfx target>)` and a line under it, also for a run that left
+  no report, and copies the record beside the report it uploads. The consolidated
+  report then names the lane for that GPU (`MI350X (queue)`, not the artifact's
+  `MI300X`, and whatever the platform the lane probed was named) and adds the
+  worker's id and host versions under it. Only the queue lane's gate strips a
+  forged record: one of that name in the lane's own results, which the pull
+  request's code writes, is removed before the report is uploaded, and the queue's
+  is copied only where it sits in the directory of the model it names (the
+  gate says `queue-hardware.json not taken` in its log otherwise, and the summary
+  does not print its text). The
+  consolidated report itself reads a `queue-hardware.json` beside any lane's
+  report, and another lane's results are written by the pull request's code too,
+  so a pull request could relabel that lane's row there. The label sets the row's
+  platform and OS, so it also moves the row in the summary matrix and its column
+  in the Command Coverage table. No pass/fail gate reads it, except that release
+  readiness reads the `(queue, advisory)` marker of the platform cell, which a
+  record replaces: a forged record on an advisory lane drops the marker and
+  counts that lane's failures as blocking (fail-safe). A value that is
+  not a plain model name, id or version is not printed (the gate shows `unknown`).
+  The job is named `E2E tests (Instinct, queue)`, not for one model, since any
+  Instinct GPU may take the lane. It was `E2E tests (MI325X, queue)`; that name was
+  never a required status check of `main` (branch protection requires
+  `E2E tests` and `E2E consolidated report`, other jobs), so the rename blocks no
+  merge. The model and gfx target are in the summary and the consolidated report,
+  and `instinct-gate.sh` says them in its message.
+  The gate passes a pull request on a green report from any Instinct GPU. The model
+  is the queue's word (the name of the lane's directory in its results) and has to
+  be an Instinct model the gate knows (`instinct_target` in `instinct-gate.sh`:
+  mi100, mi210, mi250, mi250x, mi300a, mi300x, mi325x, mi350p, mi350x, mi355x). The
+  gfx target is the lane's own report's (`platform.json`, which the pull request's
+  code writes), so it is only a cross-check: it has to be the target that model has
+  (gfx908, gfx90a, gfx942 or gfx950), and a report that names another, or none,
+  fails. A new Instinct model is added to that table by hand.
 
 `queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
 still pending when another one of the group was dispatched, and the gate would

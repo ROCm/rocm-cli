@@ -311,7 +311,7 @@ mod tests {
             names
         };
         let nightly = lanes("nightly.yml");
-        // The gfx942 queue lane's `e2e-gpu-report` is not a job of nightly.yml:
+        // The Instinct queue lane's `e2e-gpu-report` is not a job of nightly.yml:
         // its nightly counterpart is the shared GPU queue's own nightly, whose
         // `mi300x` lane the nightly report imports (`e2e-queue-mi300x-*`, see
         // `e2e_queue_import` and the workflow contract test

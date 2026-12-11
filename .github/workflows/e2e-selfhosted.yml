@@ -9,13 +9,13 @@ name: E2E self-hosted
 # THIS workflow's supersession, never the required checks in ci.yml. Only
 # pull_request runs are superseded (see `concurrency:` below).
 #
-# Per-PR scope: a pull request runs one Linux GPU target, gfx942, as one check
-# (`e2e-gpu-queue`, on an MI325X of the shared GPU queue; vLLM is the effective
+# Per-PR scope: a pull request runs one Linux GPU target, an Instinct GPU, as one check
+# (`e2e-gpu-queue`, on whichever Instinct GPU of the shared GPU queue takes it; vLLM is the effective
 # engine there, and no other target here runs it) and one Windows GPU pool (the
 # Strix Halo pool: `e2e-gpu-strix-windows` and `e2e-wsl`). The queue lane also
 # runs on a push to `main` or `release/**` and on a manual dispatch (a branch
 # of this repository), where it tests the branch tip the run was started for;
-# a fork's or Dependabot's pull request gets no gfx942 lane, since neither
+# a fork's or Dependabot's pull request gets no Instinct lane, since neither
 # token can dispatch it (docs/nightly-on-the-queue.md). The Strix
 # Ubuntu lane keeps its push / dispatch triggers; it does not start on
 # pull_request or merge_group. There is no W7900 lane here: W7900 is covered only
@@ -64,7 +64,7 @@ on:
         type: choice
         default: all
         # Each value also selectable on its own; `all` covers every lane below.
-        options: [all, gfx942-queue, strix-ubuntu, strix-windows, strix-wsl]
+        options: [all, instinct-queue, strix-ubuntu, strix-windows, strix-wsl]
       name_filter:
         description: "Scenario-name regex (cucumber --name); empty = full suite"
         type: string
@@ -187,16 +187,21 @@ jobs:
     steps:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
-  # The queue lane of a pull request: an MI325X (gfx942) on the shared GPU queue
-  # (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
+  # The queue lane of a pull request: an Instinct GPU on the shared GPU queue,
+  # whichever model takes the claim (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
   # dispatch of queue-pr-step.yml on main: a start with the PR's branch, then a
   # status look every 5 min until the run is ready, then a finish, which
   # publishes the run. The job does the waiting; each step holds the queue's
   # runner only for its call, so the runners do not limit how many pull request
   # runs go at once. It publishes the run's release-channel report as
-  # `e2e-gpu-report`. The consolidated grid labels that artifact "MI300X" (an
-  # MI325X lane probes as `mi300x`), so the cell reads MI300X though the queue
-  # ran it on an MI325X. The queue run is the pull request's only gfx942 check.
+  # `e2e-gpu-report`, from the directory of the model that took the lane, and
+  # puts that model, its gfx target and what the queue recorded of the worker (an
+  # id, the host driver and ROCm) at the top of the job summary. The consolidated
+  # report names the cell for that model from the queue's record uploaded beside
+  # the report (`MI350X (queue)`); without a record it falls back to the label of
+  # the artifact, "MI300X". The queue run is the pull request's only Instinct GPU
+  # check (`.github/scripts/instinct-gate.sh`): any Instinct GPU's green report
+  # meets it.
   # This job runs on a GitHub-hosted runner and holds no queue credential:
   # dispatching needs `actions: write`, nothing more.
   #
@@ -204,7 +209,7 @@ jobs:
   # branch and its token cannot dispatch, a Dependabot token is read-only, and the
   # queue only checks out branches of this repository. Besides a same-repository
   # pull request, the lane runs on a push (`main`, `release/**`) and on a manual
-  # dispatch from a branch (`platform` all or gfx942-queue; `name_filter` and
+  # dispatch from a branch (`platform` all or instinct-queue; `name_filter` and
   # `include_nightly` do not reach the queue). Not on merge_group: the queue does
   # not wait for this check, and the lane would hold a merge-queue run for hours.
   # A push or dispatch run tests the branch as it is when the queue run starts,
@@ -217,7 +222,7 @@ jobs:
   # other reason it gives) fails this job, with the queue's reason, rather than
   # passing: a missing report is never green.
   e2e-gpu-queue:
-    name: E2E tests (MI325X, queue)
+    name: E2E tests (Instinct, queue)
     runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API and copies files
     # Followed by its steps, a run takes at most 308 min from the start step to
     # the finish step's files, where its finish is done within one bound
@@ -242,10 +247,14 @@ jobs:
       queue: max
     # Set when this job skipped itself on purpose (the lane is switched off, this
     # branch adds queue-pr-step.yml, or the branch moved on): a skip, not a
-    # failure. On a pull request the gfx942 check in `e2e-report` still fails
+    # failure. On a pull request the Instinct GPU check in `e2e-report` still fails
     # then: a skipped lane is never a pass. A refusal by the queue is never a skip.
+    # `model` and `gfx` are the GPU model that took the lane and the gfx target
+    # its report names, for the gate in `e2e-report`; `unknown` when not known.
     outputs:
       skipped: ${{ steps.queue.outputs.skipped }}
+      model: ${{ steps.queue.outputs.model }}
+      gfx: ${{ steps.queue.outputs.gfx }}
     # No `always()`: a job that keeps its condition true through a cancellation
     # is not cancelled, and a superseded push must stop this job from polling.
     if: >-
@@ -260,7 +269,7 @@ jobs:
           && github.ref_type == 'branch')
         || (github.event_name == 'workflow_dispatch'
           && github.ref_type == 'branch'
-          && (inputs.platform == 'all' || inputs.platform == 'gfx942-queue'))
+          && (inputs.platform == 'all' || inputs.platform == 'instinct-queue'))
       )
     env:
       GH_TOKEN: ${{ github.token }}
@@ -287,9 +296,10 @@ jobs:
           # side (the runner's allow-list and the pull request run kind, and what
           # the steps need of it: docs/nightly-on-the-queue.md, "Merge order") is
           # deployed. A switched-off lane is a skipped one, and a skipped lane is
-          # never a pass, so while it is off every pull request's gfx942 check
-          # (`gfx942-gate.sh`) is red: the switch records that the queue side is
-          # not yet ready, not that gfx942 is covered some other way.
+          # never a pass, so while it is off every pull request's Instinct GPU
+          # check (`instinct-gate.sh`) is red: the switch records that the queue
+          # side is not yet ready, not that an Instinct GPU is covered some other
+          # way.
           if [ "${QUEUE_PR_GATE:-}" != true ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             echo "::notice::the queue lane is switched off: the repository variable QUEUE_PR_GATE is not true"
@@ -461,7 +471,7 @@ jobs:
             step -f step=start -f "branch=${HEAD_REF}"
           fi
           echo "queue start: $(url "$step_run") (${step_conclusion})"
-          echo "### gfx942 on the queue" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Instinct GPU on the queue" >> "$GITHUB_STEP_SUMMARY"
           echo "Start: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
           # Every refusal fails the job, whatever its reason: a lane the queue did
           # not take is never a silent green.
@@ -565,15 +575,107 @@ jobs:
           echo "Finish: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
 
           # What the run published: the lanes' files, one directory per lane,
-          # each with a directory per channel. Only the MI325X lane's release
-          # channel is the report of this job.
+          # each with a directory per channel. The run's one lane is claimed by
+          # GPU family, not by one model, so its directory is named for the
+          # model that took it (`mi325x`, `mi300x`, ...): the one directory
+          # with a release report. Only that lane's release channel is the
+          # report of this job.
           mkdir -p report
-          results=step-results/mi325x/release/results
-          if [ -f "${results}/report.json" ]; then
+          results=""
+          found=0
+          for dir in step-results/*/release/results; do
+            if [ -f "${dir}/report.json" ]; then
+              results="$dir"
+              found=$((found + 1))
+            fi
+          done
+          # Which lane owns the run is known only with one report: with none or
+          # several there is no model to name from the results.
+          model=""
+          if [ "$found" -eq 1 ]; then
+            model="${results#step-results/}"
+            model="${model%%/*}"
+          fi
+          # What the queue recorded of the worker that took the lane, kept beside
+          # the lane's results as `queue-hardware.json`: from the one lane
+          # directory that has it, so a run with no report still says where it
+          # ran. Everything it holds is the queue side's text and is printed, so
+          # each value is checked before use and an odd one reads as unknown.
+          hw=""
+          hw_count=0
+          for file in step-results/*/queue-hardware.json; do
+            if [ -f "$file" ]; then
+              hw="$file"
+              hw_count=$((hw_count + 1))
+            fi
+          done
+          [ "$hw_count" -eq 1 ] || hw=""
+          if [ "$found" -ne 1 ] && [ -n "$hw" ]; then
+            model="${hw#step-results/}"
+            model="${model%%/*}"
+          fi
+          # The record is this lane's only from the directory of the model it names
+          # (the lane's own results are the pull request's code's, and another
+          # model's record is not this run's): any other is not read at all, so
+          # neither the summary nor the report carries its text.
+          if [ -n "$hw" ] && [ -n "$model" ]; then
+            hw_model=$(jq -r '.model // empty' "$hw" 2>/dev/null | head -c 32) || hw_model=""
+            if [ "$(dirname "$hw")" != "step-results/${model}" ] || [ "$hw_model" != "$model" ]; then
+              echo "::notice::queue-hardware.json not taken: ${hw} is not the record of the ${model} lane (it names '${hw_model:-nothing}')"
+              hw=""
+            fi
+          fi
+          fact() {
+            local value=""
+            [ -n "$hw" ] && value=$(jq -r --arg k "$1" '.[$k] // empty' "$hw" 2>/dev/null | head -c 64) || true
+            if [ "$1" = worker ]; then
+              # An id is hex digits (1 to 8, as the consolidated report reads it),
+              # so it may start with a letter: not the rule for a version.
+              if [[ "$value" =~ ^[0-9A-Fa-f]{1,8}$ ]]; then echo "$value"; else echo "unknown"; fi
+            # A version is numbers: no word of more than 3 letters in it.
+            elif [[ "$value" =~ ^[0-9][0-9A-Za-z._+~:-]*$ ]] && ! [[ "$value" =~ [A-Za-z]{4} ]]; then echo "$value"; else echo "unknown"; fi
+          }
+          # The lane's own report's word, written by the code under test: for the
+          # summary and as a cross-check of the model, never what decides the gate
+          # alone (`instinct-gate.sh` checks it against the queue's model).
+          gfx=unknown
+          if [ "$found" -eq 1 ] && [ -f "${results}/platform.json" ]; then
+            value=$(jq -r '.capability.gfx_target // .versions.gfx_target // empty' "${results}/platform.json" 2>/dev/null | head -c 32) || true
+            [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && gfx="$value"
+          fi
+          model_label=unknown
+          [[ "$model" =~ ^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$ ]] && model_label="$model"
+          # The hardware, at the top of the job's summary: what a reader debugging
+          # a red run needs first. The summary file is appended to by the steps
+          # above, so it is rewritten with this in front.
+          {
+            echo "## E2E on ${model_label} (${gfx})"
+            echo "GPU model: \`${model_label}\` · gfx target: \`${gfx}\` · worker: \`$(fact worker)\` · host driver: \`$(fact driver_version)\` · host ROCm: \`$(fact rocm_version)\`"
+            echo
+            cat "$GITHUB_STEP_SUMMARY"
+          } > "${RUNNER_TEMP}/queue-summary-top"
+          cat "${RUNNER_TEMP}/queue-summary-top" > "$GITHUB_STEP_SUMMARY"
+          rm -f "${RUNNER_TEMP}/queue-summary-top"
+          echo "queue lane ran on a ${model_label} worker (gfx target ${gfx})"
+          # For the gate in `e2e-report`, which names them in its message.
+          echo "model=${model_label}" >> "$GITHUB_OUTPUT"
+          echo "gfx=${gfx}" >> "$GITHUB_OUTPUT"
+          # The model must be a plain model name for the results to be this job's.
+          if [ "$found" -eq 1 ] && [ "$model_label" = unknown ]; then
+            echo "::error::the queue run left one release report, but its lane directory is not named for a plain model name, so the results are not taken: see its finish step, $(url "$step_run")"
+            echo "A release report was found, but its lane directory is not a plain model name: not taken." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [ "$found" -eq 1 ]; then
             cp -R "${results}/." report/
+            # The grid reads the record from beside the report, to name the GPU,
+            # and only the queue's own record may be there: the lane's results are
+            # written by the pull request's code, so one of that name in them is
+            # removed, and the queue's, checked above, is copied in.
+            rm -f report/queue-hardware.json
+            [ -z "$hw" ] || cp "$hw" report/
           else
-            echo "::error::the queue run left no MI325X release report (it ${conclusion}); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
-            echo "No MI325X release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
+            echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
             # The queue tests the branch as it is, not its merge with the base
             # (docs/nightly-on-the-queue.md, "Pull requests"), so a fix that
             # reached the base after the branch was cut is not in this run, and a
@@ -587,7 +689,7 @@ jobs:
             case "$behind" in
               "" | 0 | *[!0-9]*) ;;
               *)
-                hint="${HEAD_REF} is ${behind} commit(s) behind ${BASE_REF}, and the queue tests the branch as it is, not its merge with ${BASE_REF}: a fix that reached ${BASE_REF} since the branch was cut is not in this run. If the lane's log (mi325x/lane.log in the finish step's queue-pr-run-results) shows a failure ${BASE_REF} has since fixed, bring the branch up to date with ${BASE_REF} (merge or rebase) and push; re-running this job tests the same branch again."
+                hint="${HEAD_REF} is ${behind} commit(s) behind ${BASE_REF}, and the queue tests the branch as it is, not its merge with ${BASE_REF}: a fix that reached ${BASE_REF} since the branch was cut is not in this run. If the lane's log (lane.log in the lane's directory of the finish step's queue-pr-run-results, named for the model that took it) shows a failure ${BASE_REF} has since fixed, bring the branch up to date with ${BASE_REF} (merge or rebase) and push; re-running this job tests the same branch again."
                 echo "::warning::${hint}"
                 echo "${hint}" >> "$GITHUB_STEP_SUMMARY"
                 ;;
@@ -668,7 +770,7 @@ jobs:
     # (see the file header), so a broken build here can't block a merge;
     # ci.yml's required build-and-test / mock e2e remain the authoritative build
     # gate.
-    # Not on pull_request: a PR gets one Linux GPU target (gfx942, the only
+    # Not on pull_request: a PR gets one Linux GPU target (an Instinct GPU, the only
     # per-PR target where vLLM runs, as `e2e-gpu-queue`) and one Windows
     # pool (Strix Halo). Not on
     # merge_group either: over 7 days 35% of its merge-queue jobs (98 of 281) were
@@ -1904,7 +2006,7 @@ jobs:
       # no row and no FAIL. On a `continue-on-error` lane nothing else is red
       # either. So check it here: every lane that ran (any `needs` result but
       # `skipped`) must have uploaded its report
-      # artifact. The gfx942 lane (the queue's MI325X) is not in this list: the
+      # artifact. The Instinct lane (the queue's GPU) is not in this list: the
       # step after this one decides it. This reads the run's
       # artifact list rather than e2e-artifacts/, because download-artifact
       # flattens a single match into the root and loses its name. The list also
@@ -1953,34 +2055,38 @@ jobs:
           done <<<"$LANE_REPORTS"
           exit "$missing"
 
-      # The gfx942 lane is not in LANE_REPORTS above: on a pull request gfx942 is
-      # met by the queue lane (`e2e-gpu-queue`) alone.
-      # .github/scripts/gfx942-gate.sh holds the rule: gfx942 counts as passed
-      # only when the lane passed WITH an exported report; a lane that was
+      # The Instinct lane is not in LANE_REPORTS above: on a pull request an
+      # Instinct GPU is met by the queue lane (`e2e-gpu-queue`) alone, on
+      # whichever Instinct GPU took it (the queue claims by GPU family).
+      # .github/scripts/instinct-gate.sh holds the rule: the lane counts as passed
+      # only when it passed WITH an exported report on a GPU model the queue says is
+      # an Instinct one, whose report names that model's gfx target; a lane that was
       # cancelled or skipped is absent, and a skipped lane is never a pass, so
       # the check fails until the lane has run. Required only of a pull request
       # the queue lane takes (same repository, not dependabot, `serve` true),
       # the pull request conditions of `e2e-gpu-queue`'s own `if`; of a push or a
       # dispatch the lane runs too, but its skip (the branch moved on) is not a
       # failure, and a lane that ran without a report is the only one. A fork's
-      # pull request has no gfx942 lane at all.
-      - name: Check the gfx942 requirement (queue lane)
+      # pull request has no Instinct lane at all.
+      - name: Check the Instinct GPU requirement (queue lane)
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
-          GFX942_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+          INSTINCT_REQUIRED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
           QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}
           QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}
           QUEUE_ARTIFACT: e2e-gpu-report
+          QUEUE_MODEL: ${{ needs.e2e-gpu-queue.outputs.model }}
+          QUEUE_GFX: ${{ needs.e2e-gpu-queue.outputs.gfx }}
         run: |
           ARTIFACTS=$(gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
             --jq '.artifacts[].name') || {
-            echo "::error::could not list this run's artifacts, so the gfx942 lane was not checked"
+            echo "::error::could not list this run's artifacts, so the Instinct lane was not checked"
             exit 1
           }
           export ARTIFACTS
-          bash .github/scripts/gfx942-gate.sh
+          bash .github/scripts/instinct-gate.sh
 
       - name: Upload consolidated report
         if: always()
