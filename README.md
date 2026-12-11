@@ -1120,7 +1120,7 @@ ROCm CLI prepares itself) must name a Python the install accepts.
 If you see Python 3.14 without asking for it, the install resolved to ROCm 10
 or newer. That happens with `--version 10.x.y`, and also with no `--version` at
 all, because the newest build of both channels is ROCm 10 or newer. The install
-prints which Python it chose, and `--dry-run` shows it without changing anything.
+prints which Python it chose, and `--dry-run` shows it without installing it.
 
 #### ROCm 10 and newer
 

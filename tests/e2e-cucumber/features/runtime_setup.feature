@@ -645,6 +645,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview requests the gfx1200 device extras
     And the preview resolved the versions with the uv that was present
+    And the preview installed no runtime
 
   # A preview is a promise that nothing on the machine changes, and runtime-23 held
   # the Python half of it. The other half is `uv`: a preview of a ROCm 10 or newer

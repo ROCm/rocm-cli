@@ -9,10 +9,16 @@ use std::path::{Path, PathBuf};
 ///
 /// A folder that does not exist holds none. Any other failure to read one is a
 /// panic, because a folder that could not be read has not been shown to be
-/// empty. A symlink is reported as a file whether or not it points at a folder
-/// and is not followed, so a link can neither hide what lies behind it nor send
-/// the walk round a loop. A folder with nothing but empty subfolders holds no
-/// file.
+/// empty. That includes a path that exists but cannot be listed: on Windows
+/// `read_dir` can report a regular file as `NotFound`, so a `NotFound` counts as
+/// absence only once `symlink_metadata` agrees the path is not there. A symlink
+/// is reported as a file whether or not it points at a folder and is not
+/// followed, so a link can neither hide what lies behind it nor send the walk
+/// round a loop. A folder with nothing but empty subfolders holds no file.
+///
+/// This lists paths only. `tree_files` in `tests/e2e/lemonade_install_steps.rs`
+/// is a different walk: it reads each file's bytes, follows links, and expects
+/// the tree to be there.
 #[must_use]
 pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -23,7 +29,16 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
 fn collect_files(dir: &Path, found: &mut Vec<PathBuf>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match dir.symlink_metadata() {
+                Err(absent) if absent.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(_) => panic!(
+                    "cannot read {}: {error}, though the path exists",
+                    dir.display()
+                ),
+                Err(other) => panic!("cannot read {}: {other}", dir.display()),
+            }
+        }
         Err(error) => panic!("cannot read {}: {error}", dir.display()),
     };
     for entry in entries {
@@ -78,6 +93,20 @@ mod tests {
         let not_a_folder = tmp.path().join("registry");
         std::fs::write(&not_a_folder, "{}").unwrap();
         let _ = files_under(&not_a_folder);
+    }
+
+    /// `read_dir` reports a link to nothing as `NotFound` although the path
+    /// exists, which is the answer Windows gives for a regular file too, so this
+    /// reaches the check that tells a missing folder from one that cannot be
+    /// listed on a host where the file case fails earlier with another kind.
+    #[cfg(unix)]
+    #[test]
+    #[should_panic(expected = "though the path exists")]
+    fn a_path_that_exists_but_reads_as_not_found_is_not_a_missing_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dangling = tmp.path().join("registry");
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &dangling).unwrap();
+        let _ = files_under(&dangling);
     }
 
     #[cfg(unix)]
