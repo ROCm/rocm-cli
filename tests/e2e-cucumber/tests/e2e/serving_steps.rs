@@ -93,7 +93,9 @@ pub(crate) fn serve_timeout_for(world: &E2eWorld) -> u64 {
 /// proceed against the WRONG model. A Lemonade router also lists models it has
 /// registered but not loaded, so a name match alone can pass while the router
 /// still answers `model_not_loaded` for the model. Wait for the expected model
-/// to be loaded so the readiness signal reflects this scenario's serve.
+/// to be loaded, which a router's `/v1/health` confirms (see
+/// [`e2e_cucumber::model_listing::health_confirms_loaded`]), so the readiness
+/// signal reflects this scenario's serve.
 pub(crate) async fn model_is_ready(
     models_url: &str,
     expect_model: Option<&str>,
@@ -125,6 +127,10 @@ async fn model_is_ready_with_key(
                 Some(model) => {
                     if let Ok(body) = resp.text().await
                         && e2e_cucumber::model_listing::listing_has_loaded_model(&body, model)
+                        && e2e_cucumber::model_listing::health_confirms_loaded(
+                            &client, models_url, model, api_key,
+                        )
+                        .await
                     {
                         return true;
                     }
@@ -4875,7 +4881,7 @@ fn selected_engine(output: &str) -> &str {
 }
 
 /// A distinctive substring of a model id that appears in the served endpoint's
-/// `/v1/models` response, for [`model_is_ready`]'s containment check. Strips the
+/// `/v1/models` response, for [`model_is_ready`]'s readiness check. Strips the
 /// `org/` prefix and the `-GGUF` catalog marker so a resolved catalog id
 /// (`Qwen3-4B-Instruct-2507-GGUF`) matches the concrete artifact the endpoint
 /// reports (`Qwen3-4B-Instruct-2507-Q4_K_M.gguf`) — both share the base
