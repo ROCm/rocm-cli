@@ -309,8 +309,10 @@ const REMOVAL_IN_PROGRESS_POLL: Duration = Duration::from_millis(250);
 /// whichever asks second is told the removal is "already in progress". Docker
 /// says nothing more than that, so the call asks again until the container is
 /// gone, and gives up when the removal is still in progress at
-/// [`REMOVAL_IN_PROGRESS_WAIT`]. Any other failure, a `docker rm` that times out
-/// included, is returned at once.
+/// [`REMOVAL_IN_PROGRESS_WAIT`], saying in the error how long it actually kept
+/// trying (an attempt in flight at the deadline runs to its end, so that can
+/// exceed the wait). Any other failure, a `docker rm` that times out included,
+/// is returned at once.
 pub(crate) fn remove(name: &str) -> Result<()> {
     remove_waiting(
         name,
@@ -328,7 +330,8 @@ fn remove_waiting(
     poll: Duration,
     mut pause: impl FnMut(Duration),
 ) -> Result<()> {
-    let deadline = Instant::now() + wait;
+    let start = Instant::now();
+    let deadline = start + wait;
     loop {
         let mut command = Command::new(DOCKER_BIN);
         command.arg("rm").arg("-f").arg(name);
@@ -345,8 +348,11 @@ fn remove_waiting(
             bail!("failed to remove container `{name}`: {detail}");
         }
         if Instant::now() >= deadline {
+            // The measured time, not `wait`: the deadline is only checked
+            // between attempts, and one attempt can run for `CLI_TIMEOUT`.
+            let waited = start.elapsed();
             bail!(
-                "failed to remove container `{name}`: {detail} (still in progress after {wait:?})"
+                "failed to remove container `{name}`: {detail} (still in progress after {waited:?})"
             );
         }
         pause(poll);
@@ -756,6 +762,11 @@ mod tests {
         ));
         assert!(!is_removal_in_progress(
             "Error response from daemon: a pull is already in progress"
+        ));
+        // "already" is part of the phrase: a removal that is merely in
+        // progress, without Docker saying another remover holds it, is not it.
+        assert!(!is_removal_in_progress(
+            "Error response from daemon: removal of container x is in progress"
         ));
     }
 }
@@ -1168,7 +1179,8 @@ exit 0
             let message = error.to_string();
             assert!(message.contains("fake-container"), "{message}");
             assert!(message.contains("already in progress"), "{message}");
-            assert!(message.contains("still in progress after"), "{message}");
+            // The stable prefix only: what follows is the measured time.
+            assert!(message.contains("still in progress after "), "{message}");
             // It paused between attempts, and by the length it was given.
             assert!(!pauses.is_empty());
             assert!(
