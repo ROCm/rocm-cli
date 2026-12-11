@@ -417,6 +417,24 @@ mod tests {
     }
 
     #[test]
+    fn a_queue_model_that_the_gate_would_not_take_is_not_taken_here() {
+        // The gate's rule for a model name: no hyphen first or last, 20 at most.
+        for model in ["-mi350x", "mi350x-", "m123456789012345678901"] {
+            let report = feature_json(&[(&[], &["passed"])]);
+            let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+            std::fs::write(
+                dir.path().join("queue-hardware.json"),
+                format!(r#"{{"model":"{model}"}}"#),
+            )
+            .expect("write hardware");
+            let inputs = vec![("e2e-gpu-report".to_string(), path)];
+            let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+            assert!(md.contains("| MI300X |"), "{model}: {md}");
+            assert!(!md.contains("(queue)"), "{model}: {md}");
+        }
+    }
+
+    #[test]
     fn a_version_that_names_the_queues_own_parts_is_not_printed() {
         let report = feature_json(&[(&[], &["passed"])]);
         let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);

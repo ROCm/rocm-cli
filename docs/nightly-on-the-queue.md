@@ -202,9 +202,14 @@ the constants the script is checked against):
   no report, and copies the record beside the report it uploads. The consolidated
   report then names the lane for that GPU (`MI350X (queue)`, not the artifact's
   `MI300X`, and whatever the platform the lane probed was named) and adds the
-  worker's id and host versions under it. Only the queue's record counts: one of
-  that name in the lane's own results, which the pull request's code writes, is
-  removed before the report is uploaded. A value that is
+  worker's id and host versions under it. Only the queue lane's gate strips a
+  forged record: one of that name in the lane's own results, which the pull
+  request's code writes, is removed before the report is uploaded, and the queue's
+  is copied only where it sits in the directory of the model it names. The
+  consolidated report itself reads a `queue-hardware.json` beside any lane's
+  report, and another lane's results are written by the pull request's code too,
+  so a pull request could relabel that lane's row there: the label is display
+  only, and no gate reads it. A value that is
   not a plain model name, id or version is not printed (the gate shows `unknown`).
   The job is named `E2E tests (Instinct, queue)`, not for one model, since any
   Instinct GPU may take the lane. It was `E2E tests (MI325X, queue)`; that name was

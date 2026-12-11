@@ -135,7 +135,10 @@ if [[ "${required}" = true ]]; then
   if [[ "${queue}" = passed ]]; then
     if [[ -z "${expected}" ]]; then
       verdict=1
-      reason="the queue lane passed with a report, but the queue does not show its GPU model to be an Instinct one: ${gpu}"
+      reason="the queue lane passed with a report, but the queue does not show its GPU model to be an Instinct one (a new Instinct model is added to instinct_target in this script): ${gpu}"
+    elif [[ "${gfx}" = unknown ]]; then
+      verdict=1
+      reason="the queue lane passed with a report, but the report names no gfx target (or an unreadable one), so it cannot be checked against the ${expected} that a ${model} has: ${gpu}"
     elif [[ "${gfx}" != "${expected}" ]]; then
       verdict=1
       reason="the queue lane passed with a report, but its report's gfx target is not the ${expected} that a ${model} has: ${gpu}"

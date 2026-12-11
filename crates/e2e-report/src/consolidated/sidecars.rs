@@ -188,12 +188,14 @@ fn plain(value: &str, max: usize, allowed: impl Fn(char) -> bool) -> String {
 
 impl QueueHardware {
     /// The GPU model, as a lane name (`mi350x`): lowercase letters, digits and
-    /// hyphens; `None` when absent or anything else.
+    /// hyphens, not starting or ending with a hyphen (the rule the gate's shell
+    /// copies apply: `^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$`); `None` when absent
+    /// or anything else.
     pub(super) fn model(&self) -> Option<String> {
         let model = plain(&self.model, 20, |c| {
             c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
         });
-        (!model.is_empty()).then_some(model)
+        (!model.is_empty() && !model.starts_with('-') && !model.ends_with('-')).then_some(model)
     }
 
     /// "queue worker 1a2b3c4d · host driver 6.14.14 · host ROCm 7.1.0" for

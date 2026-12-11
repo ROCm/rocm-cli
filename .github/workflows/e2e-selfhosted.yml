@@ -621,7 +621,7 @@ jobs:
           # alone (`instinct-gate.sh` checks it against the queue's model).
           gfx=unknown
           if [ "$found" -eq 1 ] && [ -f "${results}/platform.json" ]; then
-            value=$(jq -r '.versions.gfx_target // empty' "${results}/platform.json" 2>/dev/null | head -c 32) || true
+            value=$(jq -r '.capability.gfx_target // .versions.gfx_target // empty' "${results}/platform.json" 2>/dev/null | head -c 32) || true
             [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && gfx="$value"
           fi
           model_label=unknown
@@ -642,14 +642,22 @@ jobs:
           echo "model=${model_label}" >> "$GITHUB_OUTPUT"
           echo "gfx=${gfx}" >> "$GITHUB_OUTPUT"
           # The model must be a plain model name for the results to be this job's.
-          if [ "$found" -eq 1 ] && [ "$model_label" != unknown ]; then
+          if [ "$found" -eq 1 ] && [ "$model_label" = unknown ]; then
+            echo "::error::the queue run left one release report, but its lane directory is not named for a plain model name, so the results are not taken: see its finish step, $(url "$step_run")"
+            echo "A release report was found, but its lane directory is not a plain model name: not taken." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          elif [ "$found" -eq 1 ]; then
             cp -R "${results}/." report/
             # The grid reads the record from beside the report, to name the GPU,
             # and only the queue's own record may be there: the lane's results are
             # written by the pull request's code, so one of that name in them is
-            # removed, and the queue's is copied in only where it is beside them.
+            # removed, and the queue's is copied in only where it is beside them
+            # and names the model of that directory.
             rm -f report/queue-hardware.json
-            [ -n "$hw" ] && [ "$(dirname "$hw")" = "step-results/${model}" ] && cp "$hw" report/ || true
+            if [ -n "$hw" ] && [ "$(dirname "$hw")" = "step-results/${model}" ] &&
+              [ "$(jq -r '.model // empty' "$hw" 2>/dev/null | head -c 32)" = "$model" ]; then
+              cp "$hw" report/
+            fi
           else
             echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
             echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"

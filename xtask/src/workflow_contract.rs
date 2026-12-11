@@ -3223,6 +3223,7 @@ jobs:
             ("mi355x", "gfx950"),
             ("mi350p", "gfx950"),
             ("mi250x", "gfx90a"),
+            ("mi250", "gfx90a"),
             ("mi210", "gfx90a"),
             ("mi300a", "gfx942"),
             ("mi100", "gfx908"),
@@ -3272,6 +3273,12 @@ jobs:
                 "{model} ({gfx}): a refusal is an error and a red summary:\n{log}\n{summary}"
             );
         }
+        // A report with no readable target says so, rather than naming a target
+        // it does not have; an unknown model says where to add it.
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi325x", "unknown");
+        assert!(log.contains("names no gfx target"), "{log}");
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi999x", "gfx942");
+        assert!(log.contains("instinct_target"), "{log}");
         // A lane that ran and failed names the GPU it failed on.
         let (code, log, summary) = run_instinct_gate_on(true, "failure", &[Q], "mi355x", "gfx950");
         assert_eq!(code, 1, "{log}");
@@ -13608,6 +13615,7 @@ esac
         });
         assert_eq!(two.code, 1, "{}", two.log);
         assert!(two.report.is_empty());
+        assert!(two.log.contains("2 found"), "{}", two.log);
         // A start that left no request id is red, and nothing is followed.
         let lost = run_gate_script(&Gate {
             start: vec![],
@@ -14538,6 +14546,85 @@ esac
         assert!(unclaimed.report.is_empty());
     }
 
+    /// The lane's directory name and the gfx target are the lane's own text, so
+    /// they are checked before they are printed, output or used for a path.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_does_not_take_a_directory_or_target_that_is_not_plain() {
+        if !jq_available() {
+            return;
+        }
+        // A directory that is not a plain model name is not taken, though it has
+        // a release report: nothing is copied, and the output says `unknown`.
+        for dir in [
+            "MI300X",
+            "a_b",
+            "mi300x-",
+            "-mi300x",
+            "m123456789012345678901",
+        ] {
+            let report = format!("{dir}/release/results/report.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 1, "{dir}: {}", run.log);
+            assert!(run.report.is_empty(), "{dir}: {:?}", run.report);
+            assert!(
+                run.log.contains("not named for a plain model name"),
+                "{dir}: {}",
+                run.log
+            );
+            assert!(
+                run.output.contains("model=unknown"),
+                "{dir}: {}",
+                run.output
+            );
+            assert!(!run.output.contains(dir), "{dir}: {}", run.output);
+        }
+        // The target is read from where the lane's probe writes it, and falls
+        // back to the runtime's.
+        for (platform, printed) in [
+            (r#"{"capability":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (r#"{"versions":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (
+                r#"{"capability":{"gfx_target":"gfx950"},"versions":{"gfx_target":"gfx942"}}"#,
+                "gfx950",
+            ),
+            (
+                r#"{"capability":{},"versions":{"channel":"release"}}"#,
+                "unknown",
+            ),
+            // Present but not plain: not printed, not output.
+            (
+                r#"{"capability":{"gfx_target":"gfx942; echo bad"}}"#,
+                "unknown",
+            ),
+            (r#"{"capability":{"gfx_target":"-gfx942"}}"#, "unknown"),
+        ] {
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/release/results/platform.json", platform),
+                ],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{platform}: {}", run.log);
+            assert!(
+                run.summary
+                    .starts_with(&format!("## E2E on mi300x ({printed})\n")),
+                "{platform}: {}",
+                run.summary
+            );
+            assert!(
+                run.output.contains(&format!("gfx={printed}\n")),
+                "{platform}: {}",
+                run.output
+            );
+            assert!(!run.summary.contains("echo bad"), "{}", run.summary);
+        }
+    }
+
     /// What a reader debugging a pull request needs first is where it ran: the
     /// GPU model, the gfx target the lane probed, and what the queue recorded of
     /// the worker, at the top of the job summary, with the record carried into the
@@ -14609,6 +14696,44 @@ esac
             "{}",
             forged.summary
         );
+        // The queue's record goes with the report only from the directory of the
+        // model that took the lane: one of another model's directory (here the
+        // report is the mi325x one) is not attached, and a record beside the
+        // report that names another model is not either. Both sit at the depth
+        // the discovery glob reads, so they reach the checks, not the glob.
+        let other_dir = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(other_dir.code, 0, "{}", other_dir.log);
+        assert_eq!(other_dir.report, ["report.json"], "{}", other_dir.log);
+        // ...even when what it says is the report's model: it is the directory
+        // that says whose record it is, so only that check stops this one.
+        let other_dir_same_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi325x"}"#),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(
+            other_dir_same_model.report,
+            ["report.json"],
+            "{}",
+            other_dir_same_model.log
+        );
+        let other_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi355x"}"#),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(other_model.code, 0, "{}", other_model.log);
+        assert_eq!(other_model.report, ["report.json"], "{}", other_model.log);
         // A value that is not a plain one is not printed.
         let odd = run_gate_script(&Gate {
             results: vec![
