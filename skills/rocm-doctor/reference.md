@@ -16,12 +16,16 @@ belong to one field.
 
 ## CLI commands
 
-### `rocm examine [--json]`
+### `rocm examine [--verbose | --json]`
 
-Inspect the host: GPU + gfx target, driver, ROCm install, render/video groups,
-`/dev/kfd` + render devices, kernel modules, framework introspection, recent
-amdgpu kernel-log evidence. `--json` emits the **Examination** document for
-tooling; the groups and the framework are in it only.
+Inspect the host. Plain `rocm examine` prints a short result: whether a GPU and a
+ROCm install were found, the driver state, and whether ROCm supports the GPU.
+`--verbose` prints the full text report instead. `--json` emits the
+**Examination** document, which is what this skill reads: it carries the GPU +
+gfx target, driver, ROCm install, render/video groups, `/dev/kfd` + render
+devices, kernel modules, framework introspection and recent amdgpu kernel-log
+evidence, and the groups and the framework are in it only. `--verbose` and
+`--json` cannot be combined.
 
 - It reports the host and does not judge it, so a finding such as no GPU still
   exits 0. The verdict is the `status` field: `ok` · `no-amd-gpu` · `wsl` · `unsupported-os` · `degraded`.
@@ -220,7 +224,7 @@ when it fires: the CLI's score and the entry's `evidence` decide, so read
 | `fix-19-shm-too-small` | linux/wsl | `/dev/shm` too small for a serving workload, which needs gigabytes; fires wherever `/dev/shm` is under 1 GiB, and a container defaults to 64 MB | `/dev/shm` reported small; a data-loader worker killed by a bus error | print-only |
 | `info-20-gpu-no-rocm-support` | linux/windows | Every AMD GPU on the host is a part ROCm has never shipped a runtime build for (gfx90c, the Vega iGPU in Renoir / Lucienne / Cezanne / Barcelo, is one). Vulkan-based engines still work | every detected AMD GPU identifies as an unsupported target | diagnose-only |
 | `fix-21-msvc-redist-outdated` | windows | MSVC runtime present but older than 14.40, so programs built with a recent toolset (such as the llama.cpp server that Lemonade installs) crash | `msvc_redist_version` below 14.40 in `rocm examine --json`; an access violation (`0xC0000005`, `-1073741819`) in `msvcp140.dll` | print-only |
-| `fix-22-display-driver-old` | windows | The AMD display driver is dated before the first HIP SDK for Windows (27 July 2023). Advice only: AMD publishes no minimum driver version for the HIP SDK or the Lemonade Vulkan backend, so the minimum is not established and the entry never claims the driver is broken. The date is only a floor and cannot judge newer GPUs such as gfx120X, gfx1150 and gfx1151, which may need newer drivers | `rocm examine` shows `driver_age: older than the first HIP SDK for Windows` | print-only |
+| `fix-22-display-driver-old` | windows | The AMD display driver is dated before the first HIP SDK for Windows (27 July 2023). Advice only: AMD publishes no minimum driver version for the HIP SDK or the Lemonade Vulkan backend, so the minimum is not established and the entry never claims the driver is broken. The date is only a floor and cannot judge newer GPUs such as gfx120X, gfx1150 and gfx1151, which may need newer drivers | `rocm examine --verbose` shows `driver_age: older than the first HIP SDK for Windows` | print-only |
 | `fix-23-vllm-extension-load` | linux/wsl | One of vLLM's compiled extensions (`vllm/_*.abi3.so`) failed to load, for example because it was built against a newer glibc than the host has, so an op it registers is missing and the engine fails at startup | `AttributeError: '_OpNamespace' '_C' object has no attribute '...'` — enough on its own, but only when the pasted text also identifies vLLM (the word `vllm`, the `EngineCore` process prefix, or a vLLM extension name such as `_rocm_C`/`_moe_C`/`_C_cache_ops`/`_C_stable_libtorch`), since every PyTorch-ecosystem library with a `_C` extension raises the identical line; `Failed to import from vllm._...`; `GLIBC_2.NN' not found` naming a vllm `.abi3.so` | print-only |
 | `fix-24-vllm-gpu-memory-fault` | linux/wsl | vLLM faulted on the GPU while filling its KV cache, as reported for the large default reservation on a unified-memory APU under WSL2. A smaller `--gpu-memory-utilization` is offered as a workaround, which on that APU means below the 0.3 `rocm serve` already applies when no value was chosen; the fault itself lies below vLLM, in the GPU runtime, driver stack or torch build | `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` — enough on its own, but only when the pasted text also identifies vLLM (the word `vllm`, the `EngineCore` process prefix, or `create_kv_cache_views`), since any ROCm program prints it when it faults, or when `rocm diagnose --engine vllm` names the engine, which stands in for that text on this entry as it does on `fix-16-vllm-oom`; `possible device memory fault` and `illegal memory access` are weaker and count together | print-only |
 | `fix-25-apu-unified-memory` | linux | An integrated GPU's share of system memory is capped below what the host meant to give it, by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) or by the BIOS carve-out. The two kernel parameters are in different units, so a `pages_limit` below `gttsize x 256` caps the aperture however large `gttsize` reads | the two parameters on `/proc/cmdline` disagree, or only one is set, or neither is on a machine with an integrated GPU; `amdgpu: SVM mapping failed, exceeds resident system memory limit` in the recent kernel log — the driver's other SVM line, `already allocated by SVM`, is read too but weighted lower, because an address collision with an existing SVM range is a different fault from a refused reservation, so it corroborates and cannot reach a verdict alone. Two qualifications the evidence states rather than hides: a kernel log that could not be read at all (both `journalctl -k` and `dmesg` refused, as under `kernel.dmesg_restrict=1`) is reported as unread, not as clean, so absence there is not evidence; and on a host carrying a discrete AMD GPU as well as the integrated one the evidence says the complaint may have come from the discrete card, because the two parameters are host-wide and the log is matched by text | print-only |
