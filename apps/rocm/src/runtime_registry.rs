@@ -34,6 +34,7 @@ use rocm_core::{
     normalize_runtime_path_text_for_host, normalize_runtime_path_text_for_storage,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -603,8 +604,22 @@ pub(crate) fn load_runtime_manifests_reporting_unparsed(
     Ok((manifests, unparsed))
 }
 
+/// The sort key that puts an installed runtime in the registry's one
+/// newest-install-first order: [`rocm_core::newest_install_first_key`] over the
+/// manifest's install time and runtime key. A manifest carries no path, so full
+/// ties keep the order they were read in.
+pub(crate) fn newest_install_first_key(
+    manifest: &InstalledRuntimeManifest,
+) -> (Reverse<u128>, Option<&str>, Option<&Path>) {
+    rocm_core::newest_install_first_key(
+        Some(manifest.installed_at_unix_ms),
+        Some(manifest.runtime_key.as_str()),
+        None,
+    )
+}
+
 /// Order installed runtimes newest install first, breaking ties on the runtime
-/// key.
+/// key, by [`newest_install_first_key`].
 ///
 /// The tiebreak is what makes this a function of the registry contents rather
 /// than of the order `read_dir` happened to return them in. Two runtimes can
@@ -613,13 +628,10 @@ pub(crate) fn load_runtime_manifests_reporting_unparsed(
 /// and `select_startup_update_manifest` falls back to the first entry when no
 /// active runtime key is configured, so without it the filesystem decided which
 /// runtime the startup update check looked at. `select_runtimes_to_remove`
-/// already applies the same rule to its retention groups.
+/// orders its retention groups by the same key.
 pub(crate) fn sort_manifests_newest_install_first(manifests: &mut [InstalledRuntimeManifest]) {
     manifests.sort_by(|left, right| {
-        right
-            .installed_at_unix_ms
-            .cmp(&left.installed_at_unix_ms)
-            .then_with(|| left.runtime_key.cmp(&right.runtime_key))
+        newest_install_first_key(left).cmp(&newest_install_first_key(right))
     });
 }
 

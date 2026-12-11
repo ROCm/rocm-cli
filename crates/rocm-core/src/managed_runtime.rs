@@ -19,6 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -203,33 +204,47 @@ fn select_active_managed_therock_record(
     records.into_iter().next().map(|(_, record)| record)
 }
 
-/// Order registry records newest install first, breaking ties on the runtime
-/// key and then on the record's path.
+/// The sort key of the one newest-install-first order every registry reader uses.
 ///
-/// Without a tiebreak the order of records that share an
+/// Sort ascending by this key and the newest install comes first, ties broken
+/// on the runtime key (ascending) and then on the manifest's path.
+///
+/// Without a tiebreak the order of manifests that share an
 /// `installed_at_unix_ms` is whatever `read_dir` returned, so "the most recently
 /// installed runtime" would be chosen by the filesystem. Ties are ordinary: a
 /// `--devel` install and its plain sibling land in the same millisecond, and a
-/// record written before the field existed reads as `0`. `rocm`'s own registry
-/// load breaks the same tie on the runtime key, ascending, so this uses the
-/// same tiebreak among the records this crate considers. The two sides do not
-/// consider the same records, though: these fallbacks only see records
-/// [`managed_therock_environment_records`] accepts (a TheRock runtime whose
-/// `rocm_sdk` probe imported), while the CLI's startup update check takes the
-/// first of every parsed manifest. So the rule is shared, not the pick: with
-/// no active key, a tarball runtime installed after a wheel one is what the
-/// CLI reports on, while this falls back to the wheel. Shared by all three
-/// registry fallbacks: the active-runtime fallback, the `amd-smi` binary
-/// resolver, and the SDK probe candidate list.
+/// manifest written before the field existed reads as `0` (`None`). A missing
+/// runtime key or path sorts before a present one. A reader whose manifests
+/// carry no path passes `None`, which leaves full ties in the order it read them.
+///
+/// The order is shared, not the pick: each reader sorts the manifests it
+/// considers, and the readers do not all consider the same ones. The `rocm` CLI
+/// sorts every parsed manifest, while the fallbacks in this module only see
+/// records [`managed_therock_environment_records`] accepts.
+pub fn newest_install_first_key<'a>(
+    installed_at_unix_ms: Option<u128>,
+    runtime_key: Option<&'a str>,
+    path: Option<&'a Path>,
+) -> (Reverse<u128>, Option<&'a str>, Option<&'a Path>) {
+    (
+        Reverse(installed_at_unix_ms.unwrap_or(0)),
+        runtime_key,
+        path,
+    )
+}
+
+/// Order registry records newest install first by [`newest_install_first_key`].
+/// Shared by all three registry fallbacks: the active-runtime fallback, the
+/// `amd-smi` binary resolver, and the SDK probe candidate list.
 pub(crate) fn sort_records_newest_install_first(records: &mut [(PathBuf, TheRockFamilyManifest)]) {
-    records.sort_by(|(left_path, left), (right_path, right)| {
-        right
-            .installed_at_unix_ms
-            .unwrap_or(0)
-            .cmp(&left.installed_at_unix_ms.unwrap_or(0))
-            .then_with(|| left.runtime_key.cmp(&right.runtime_key))
-            .then_with(|| left_path.cmp(right_path))
-    });
+    fn key((path, record): &(PathBuf, TheRockFamilyManifest)) -> impl Ord + '_ {
+        newest_install_first_key(
+            record.installed_at_unix_ms,
+            record.runtime_key.as_deref(),
+            Some(path.as_path()),
+        )
+    }
+    records.sort_by(|left, right| key(left).cmp(&key(right)));
 }
 
 pub fn prepend_runtime_paths(
@@ -884,58 +899,56 @@ mod tests {
         Ok(())
     }
 
+    /// The one rule every registry reader sorts by, pinned once here; the CLI,
+    /// the vLLM engine and this crate's three fallbacks each keep a test that
+    /// they feed it the right fields.
     #[test]
-    fn registry_records_tie_on_install_time_is_broken_on_the_runtime_key() {
-        // The file name mirrors the key's letters (`aaa` -> `zzz.json`), so
-        // path order is the reverse of key order: a sort that fell through to
-        // the path tiebreak without consulting the key would fail here.
-        let record = |key: &str, installed_at: u128| {
-            let mirrored: String = key
-                .bytes()
-                .map(|byte| char::from(b'a' + b'z' - byte))
-                .collect();
-            (
-                PathBuf::from(format!("{mirrored}.json")),
-                serde_json::from_value::<TheRockFamilyManifest>(serde_json::json!({
-                    "runtime_key": key,
-                    "installed_at_unix_ms": installed_at,
-                }))
-                .expect("record"),
-            )
+    fn newest_install_first_key_orders_time_then_key_then_path() {
+        type Row = (Option<u128>, Option<&'static str>, Option<&'static str>);
+        // Listed in the order the key must produce. File names mirror the key
+        // letters where two rows tie on time, so path order is the reverse of
+        // key order: a sort that skipped the key for the path would fail.
+        let expected: [(&'static str, Row); 8] = [
+            // A later install outranks a higher key.
+            ("newest", (Some(3_000), Some("zzz"), Some("a.json"))),
+            ("tie-low-key", (Some(2_000), Some("aaa"), Some("z.json"))),
+            ("tie-high-key", (Some(2_000), Some("bbb"), Some("y.json"))),
+            // A missing key sorts before a present one, then the path decides.
+            ("keyless-a", (Some(1_000), None, Some("a.json"))),
+            ("keyless-b", (Some(1_000), None, Some("b.json"))),
+            ("keyed", (Some(1_000), Some("aaa"), Some("a.json"))),
+            // No install time reads as 0: it ties with an explicit 0, so the
+            // key decides, and sorts below any real install time.
+            ("untimed", (None, Some("aaa"), Some("a.json"))),
+            ("zero", (Some(0), Some("bbb"), Some("a.json"))),
+        ];
+        let sorted = |mut rows: Vec<(&'static str, Row)>| {
+            rows.sort_by(|(_, left), (_, right)| {
+                let key = |(time, key, path): &Row| {
+                    newest_install_first_key(*time, *key, path.map(Path::new))
+                };
+                key(left).cmp(&key(right))
+            });
+            rows.into_iter().map(|(label, _)| label).collect::<Vec<_>>()
         };
-        let keys = |records: &[(PathBuf, TheRockFamilyManifest)]| {
-            records
-                .iter()
-                .map(|(_, record)| record.runtime_key.clone().unwrap_or_default())
-                .collect::<Vec<_>>()
-        };
+        let labels: Vec<&'static str> = expected.iter().map(|(label, _)| *label).collect();
 
-        // Same millisecond, both read orders: the smaller key comes first, as
-        // in `rocm`'s registry load, so the fallback cannot depend on `read_dir`.
-        for mut records in [
-            vec![
-                record("bbb", 2_000),
-                record("aaa", 2_000),
-                record("old", 1_000),
-            ],
-            vec![
-                record("aaa", 2_000),
-                record("bbb", 2_000),
-                record("old", 1_000),
-            ],
-        ] {
-            sort_records_newest_install_first(&mut records);
-            assert_eq!(keys(&records), ["aaa", "bbb", "old"]);
-        }
+        // Whatever order `read_dir` returned them in.
+        assert_eq!(sorted(expected.to_vec()), labels);
+        assert_eq!(
+            sorted(expected.iter().rev().copied().collect::<Vec<_>>()),
+            labels
+        );
 
-        // The install time still decides first.
-        let mut records = vec![record("aaa", 1_000), record("zzz", 2_000)];
-        sort_records_newest_install_first(&mut records);
-        assert_eq!(keys(&records), ["zzz", "aaa"]);
+        // A reader whose manifests carry no path leaves a full tie equal.
+        assert_eq!(
+            newest_install_first_key(Some(5), Some("k"), None),
+            newest_install_first_key(Some(5), Some("k"), None)
+        );
     }
 
     #[test]
-    fn registry_records_without_a_key_or_a_time_still_sort_deterministically() {
+    fn registry_records_sort_feeds_time_key_and_path_to_the_shared_key() {
         let record = |path: &str, fields: serde_json::Value| {
             (
                 PathBuf::from(path),
@@ -948,65 +961,41 @@ mod tests {
                 .map(|(path, _)| path.display().to_string())
                 .collect::<Vec<_>>()
         };
-
-        // Two keyless records in the same millisecond differ only in their
-        // path, so the path is the last tiebreak and decides in both input
-        // orders.
+        // The file names mirror the key letters, so the path decides only when
+        // the time and key tie: `keyless` records differ in nothing else.
         for mut records in [
             vec![
+                record("b.json", serde_json::json!({ "installed_at_unix_ms": 2 })),
+                record("a.json", serde_json::json!({ "installed_at_unix_ms": 2 })),
                 record(
-                    "b.json",
-                    serde_json::json!({ "installed_at_unix_ms": 2_000 }),
+                    "y.json",
+                    serde_json::json!({ "runtime_key": "bbb", "installed_at_unix_ms": 3 }),
                 ),
                 record(
-                    "a.json",
-                    serde_json::json!({ "installed_at_unix_ms": 2_000 }),
+                    "z.json",
+                    serde_json::json!({ "runtime_key": "aaa", "installed_at_unix_ms": 3 }),
                 ),
+                record("old.json", serde_json::json!({ "runtime_key": "aaa" })),
             ],
             vec![
+                record("old.json", serde_json::json!({ "runtime_key": "aaa" })),
                 record(
-                    "a.json",
-                    serde_json::json!({ "installed_at_unix_ms": 2_000 }),
+                    "z.json",
+                    serde_json::json!({ "runtime_key": "aaa", "installed_at_unix_ms": 3 }),
                 ),
                 record(
-                    "b.json",
-                    serde_json::json!({ "installed_at_unix_ms": 2_000 }),
+                    "y.json",
+                    serde_json::json!({ "runtime_key": "bbb", "installed_at_unix_ms": 3 }),
                 ),
+                record("a.json", serde_json::json!({ "installed_at_unix_ms": 2 })),
+                record("b.json", serde_json::json!({ "installed_at_unix_ms": 2 })),
             ],
         ] {
             sort_records_newest_install_first(&mut records);
-            assert_eq!(paths(&records), ["a.json", "b.json"]);
-        }
-
-        // A record written before `installed_at_unix_ms` existed reads as
-        // installed at 0: it ties with an explicit 0 (so the key decides) and
-        // sorts below any real install time.
-        for mut records in [
-            vec![
-                record("untimed.json", serde_json::json!({ "runtime_key": "aaa" })),
-                record(
-                    "zero.json",
-                    serde_json::json!({ "runtime_key": "bbb", "installed_at_unix_ms": 0 }),
-                ),
-                record(
-                    "timed.json",
-                    serde_json::json!({ "runtime_key": "zzz", "installed_at_unix_ms": 1 }),
-                ),
-            ],
-            vec![
-                record(
-                    "timed.json",
-                    serde_json::json!({ "runtime_key": "zzz", "installed_at_unix_ms": 1 }),
-                ),
-                record(
-                    "zero.json",
-                    serde_json::json!({ "runtime_key": "bbb", "installed_at_unix_ms": 0 }),
-                ),
-                record("untimed.json", serde_json::json!({ "runtime_key": "aaa" })),
-            ],
-        ] {
-            sort_records_newest_install_first(&mut records);
-            assert_eq!(paths(&records), ["timed.json", "untimed.json", "zero.json"]);
+            assert_eq!(
+                paths(&records),
+                ["z.json", "y.json", "a.json", "b.json", "old.json"]
+            );
         }
     }
 
