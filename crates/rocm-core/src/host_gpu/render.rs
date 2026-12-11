@@ -95,7 +95,7 @@ impl ExamineSummary {
     /// change and a fresh install cannot.
     fn no_gpu_backend_next_step(&self) -> &'static str {
         if self.install_advice_is_contradicted_by_the_driver() {
-            "the AMD display driver is installed (see `driver_status`) but is exposing no Vulkan \
+            "the AMD display driver is installed (see the Driver line above) but is exposing no Vulkan \
              GPU device here, so repairing or updating it is the step that could open one"
         } else {
             "install one (Mesa RADV on Linux, the AMD display driver on Windows) to run models on \
@@ -103,7 +103,12 @@ impl ExamineSummary {
         }
     }
 
-    /// The `rocm_support` line of the examine text.
+    /// The `rocm_support` line of the full examine text: the sentence with its key and newline.
+    fn rocm_support_line(&self) -> String {
+        format!("  rocm_support: {}\n", self.rocm_support_sentence())
+    }
+
+    /// The sentence behind the `rocm_support` line, without its key or newline.
     ///
     /// ROCMAI-550 asks `rocm examine` to "report the support level with one
     /// line of what the user can do", so every level gets a line — including
@@ -126,7 +131,12 @@ impl ExamineSummary {
     /// that support claims come from a single place. Every variant is spelled
     /// out so that adding one is a compile error here rather than a silently
     /// blank line.
-    fn rocm_support_line(&self) -> String {
+    ///
+    /// Public so the concise `rocm examine` report prints the same claim as the
+    /// full one rather than a second wording of it: both are renderings of one
+    /// judgement, and a copy could disagree with `lemonade_engine_note`.
+    #[must_use]
+    pub fn rocm_support_sentence(&self) -> String {
         let detected = self.detected_gfx_target.as_deref();
         let vulkan = self.vulkan_status();
         match gpu_support_level(detected, self.compatible_therock_family.as_deref(), vulkan) {
@@ -142,8 +152,8 @@ impl ExamineSummary {
             // three still point at the same command, because all three are
             // hosts worth trying.
             GpuSupportLevel::VulkanOnly => format!(
-                "  rocm_support: GPU detected ({}) but not supported by ROCm; {} - serve on it \
-                 with `rocm serve <model> --engine lemonade`\n",
+                "GPU detected ({}) but not supported by ROCm; {} - serve on it \
+                 with `rocm serve <model> --engine lemonade`",
                 detected.unwrap_or_default(),
                 match vulkan {
                     VulkanStatus::Available => self.vulkan.as_ref().map_or_else(
@@ -191,7 +201,7 @@ impl ExamineSummary {
             // `amdgpu` kernel module, which says nothing about whether a
             // userspace ICD is installed.
             GpuSupportLevel::VulkanUnconfirmed => format!(
-                "  rocm_support: GPU detected ({}) but not supported by ROCm; {} - {}\n",
+                "GPU detected ({}) but not supported by ROCm; {} - {}",
                 detected.unwrap_or_default(),
                 crate::gfx_target::VULKAN_UNCONFIRMED_CLAIM,
                 self.vulkan_unconfirmed_next_step(),
@@ -213,8 +223,8 @@ impl ExamineSummary {
             // did find no Vulkan GPU device — only what the host can do about
             // it differs.
             GpuSupportLevel::NoGpuBackend => format!(
-                "  rocm_support: GPU detected ({}) but not supported by ROCm, and no Vulkan GPU \
-                 driver was found - {}\n",
+                "GPU detected ({}) but not supported by ROCm, and no Vulkan GPU \
+                 driver was found - {}",
                 detected.unwrap_or_default(),
                 self.no_gpu_backend_next_step(),
             ),
@@ -246,24 +256,24 @@ impl ExamineSummary {
                 let compatible = self.compatible_therock_family.as_deref();
                 match self.detected_therock_family.as_deref() {
                     Some(installed) if Some(installed) == compatible => format!(
-                        "  rocm_support: GPU detected ({}) with full ROCm/HIP support, and the \
+                        "GPU detected ({}) with full ROCm/HIP support, and the \
                          managed ROCm SDK for {installed} is already installed - serve on it with \
-                         `rocm serve <model>`\n",
+                         `rocm serve <model>`",
                         detected.unwrap_or("<unknown>")
                     ),
                     // An install is present but for another family, so
                     // `rocm install sdk` still has something to do and is still
                     // advice that can clear the condition it is printed for.
                     Some(installed) => format!(
-                        "  rocm_support: GPU detected ({}) with full ROCm/HIP support, but the \
+                        "GPU detected ({}) with full ROCm/HIP support, but the \
                          managed ROCm SDK installed here is for {installed}, not {} - install the \
-                         one this GPU needs with `rocm install sdk`\n",
+                         one this GPU needs with `rocm install sdk`",
                         detected.unwrap_or("<unknown>"),
                         compatible.unwrap_or("<unknown>")
                     ),
                     None => format!(
-                        "  rocm_support: GPU detected ({}) with full ROCm/HIP support; \
-                         install the SDK for it with `rocm install sdk`\n",
+                        "GPU detected ({}) with full ROCm/HIP support; \
+                         install the SDK for it with `rocm install sdk`",
                         detected.unwrap_or("<unknown>")
                     ),
                 }
@@ -310,13 +320,13 @@ impl ExamineSummary {
             // answer this host needs and nothing here can predict.
             GpuSupportLevel::Unknown => match detected {
                 Some(gfx) => format!(
-                    "  rocm_support: unknown - {gfx} is not in this build's \
+                    "unknown - {gfx} is not in this build's \
                      catalog; serve with `rocm serve <model>`, then read the \
                      `device:` row of `rocm services list` for the backend it \
-                     used\n"
+                     used"
                 ),
-                None => "  rocm_support: unknown - no AMD GPU was detected; run \
-                         `rocm diagnose` to find out why none is visible\n"
+                None => "unknown - no AMD GPU was detected; run \
+                         `rocm diagnose` to find out why none is visible"
                     .to_owned(),
             },
         }
@@ -829,6 +839,10 @@ mod tests {
             "and it is owed the reason that advice does not apply: {support}"
         );
         assert!(
+            support.contains("see the Driver line above"),
+            "and told where the driver it already has is reported: {support}"
+        );
+        assert!(
             support.contains("run `vulkaninfo`"),
             "the one step that can still settle it must stay: {support}"
         );
@@ -921,6 +935,10 @@ mod tests {
         assert!(
             support.contains("repairing or updating it"),
             "and it is owed the step that can actually open a GPU path: {support}"
+        );
+        assert!(
+            support.contains("see the Driver line above"),
+            "and told where the driver it already has is reported: {support}"
         );
         assert!(
             support.contains("no Vulkan GPU driver was found"),
@@ -1400,5 +1418,46 @@ mod tests {
             "there is still an install left to do, so the advice must name the \
              command that does it: {line}"
         );
+    }
+
+    /// The concise `rocm examine` report prints the sentence on its own, so it
+    /// must be exactly what the keyed line carries: a second wording of the
+    /// support claim is the thing `lemonade_engine_note` could then contradict.
+    #[test]
+    fn the_support_sentence_is_the_text_of_the_support_line_at_every_level() {
+        let hosts = [
+            ("no gpu", examine_summary_with_gpu(None, None)),
+            (
+                "unrecognized target",
+                examine_summary_with_gpu(Some("gfx9999"), None),
+            ),
+            (
+                "no backend",
+                gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Absent, "none")),
+            ),
+            (
+                "vulkan available",
+                gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Available, "radv")),
+            ),
+            (
+                "rocm hip",
+                examine_summary_with_gpu(
+                    Some("gfx1100"),
+                    normalize_therock_family("gfx1100").as_deref(),
+                ),
+            ),
+        ];
+        for (name, host) in hosts {
+            let sentence = host.rocm_support_sentence();
+            assert!(
+                !sentence.is_empty() && !sentence.starts_with(' ') && !sentence.ends_with('\n'),
+                "{name}: the sentence carries no key, indent or newline: {sentence:?}"
+            );
+            assert!(
+                host.render_text()
+                    .contains(&format!("  rocm_support: {sentence}\n")),
+                "{name}: the keyed line must be the sentence and nothing else"
+            );
+        }
     }
 }

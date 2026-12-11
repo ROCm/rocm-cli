@@ -892,7 +892,7 @@ pub const VULKAN_UNCONFIRMED_NEXT_STEP: &str = "run `vulkaninfo` yourself to see
 /// the `amdgpu` kernel module, which says nothing about whether a userspace
 /// Vulkan ICD such as Mesa RADV is installed, so suppressing the install advice
 /// there would withhold the one step that can help.
-pub const VULKAN_UNCONFIRMED_NEXT_STEP_WITH_DISPLAY_DRIVER: &str = "the AMD display driver is installed (see `driver_status`), so there is nothing to install \
+pub const VULKAN_UNCONFIRMED_NEXT_STEP_WITH_DISPLAY_DRIVER: &str = "the AMD display driver is installed (see the Driver line above), so there is nothing to install \
      here - run `vulkaninfo` yourself to see whether it reports a device";
 
 /// Classify a GPU target's support level.

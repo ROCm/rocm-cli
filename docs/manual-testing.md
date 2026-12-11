@@ -21,10 +21,10 @@ cargo build --workspace --release
 ```
 
 This writes `target/release/rocm.exe` on Windows and `target/release/rocm` on
-Linux/WSL. Run the binary directly on each platform. On WSL/Linux the examine
-output must report `os: linux` and `wsl: true`.
+Linux/WSL. Run the binary directly on each platform. On WSL/Linux the output
+of `rocm examine --verbose` must report `os: linux` and `wsl: true`.
 
-On WSL with a managed wheel runtime, also check `rocm examine`: it prints no
+On WSL with a managed wheel runtime, also check `rocm examine --verbose`: it prints no
 `wsl_runtime_librocdxg` line for a runtime installed by this build (the install
 linked `librocdxg.so` beside the runtime's `libhsa-runtime64`), and for an older
 runtime the line's `ln -sfn` command, once run, makes it disappear. Then run
@@ -116,20 +116,21 @@ Quiet UI rule:
 After setup, check the machine state:
 
 ```powershell
-rocm examine
+rocm examine --verbose
 rocm runtimes list
 ```
 
 Expected result:
 
-- `rocm examine` shows a managed runtime.
+- `rocm examine --verbose` shows a managed runtime, and plain `rocm examine`
+  says `1 ROCm install saved` in a report that fits one screen.
 - `rocm runtimes list` shows the runtime key for the installed TheRock venv,
   and under it a `provenance:` line naming the `channel`, the package `source`,
   the `source_layout_generation` and the exact `device_target` the install
   printed. A fact recorded nowhere, or recorded blank, reads `unrecorded`;
   none is guessed (the target is never the family).
-- `rocm examine` reports the same four facts for the active runtime as its
-  `active_runtime_channel`, `active_runtime_source`,
+- `rocm examine --verbose` reports the same four facts for the active runtime
+  as its `active_runtime_channel`, `active_runtime_source`,
   `active_runtime_source_layout_generation` and `active_runtime_device_target`
   lines.
 - The active runtime is ready, or the output gives one clear next command.
@@ -148,8 +149,8 @@ Expected result:
   a banner, progress or hint line, reached stdout.
 - The runtime the text form marks `*` has `"active": true`, and it is the only
   one; the runtime marked `-`, if any, has `"rollback_target": true`.
-- The runtime marked active is the one `rocm examine` reports: its
-  `install_root` is the `active_runtime_root` that `rocm examine` prints.
+- The runtime marked active is the one `rocm examine --verbose` reports: its
+  `install_root` is the `active_runtime_root` that it prints.
 - Each runtime's `provenance` object names the same `channel`, `source`,
   `source_layout_generation` and `device_target` as its `provenance:` line in
   the text, with `null` where the text shows `unrecorded`.
@@ -176,7 +177,7 @@ This tests the command-line install path without using the TUI:
 rocm install sdk --channel release --format wheel --prefix .\.rocm-work\data\envs\default
 rocm runtimes list
 rocm runtimes activate <runtime_key>
-rocm examine
+rocm examine --verbose
 ```
 
 Replace `<runtime_key>` with the exact key printed by `rocm runtimes list`. Keys
@@ -308,7 +309,7 @@ Expected result:
   `rocm_sdk.find_libraries`; `rocm-sdk path --root` is expected after the
   pinned `rocm[libraries,device-…]` install succeeds. The compiler toolchain is
   not required for validation to pass; `--devel` adds `devel` to those extras.
-- `rocm examine` reports the active runtime as ready.
+- `rocm examine --verbose` reports the active runtime as ready.
 - `rocm runtimes activate <runtime_key>` ends its report with a count of the
   running local servers left on the previous runtime. Nothing is serving yet at
   this point, so it must read `services_on_previous_runtime: 0`. A fixed note
@@ -365,7 +366,7 @@ Expected result:
 On a Ryzen 4000 or 5000 machine whose Vega iGPU is the only GPU, four further
 checks, which cannot be made anywhere else:
 
-- `rocm examine` shows `detected_gfx_target: gfx90c` with an empty
+- `rocm examine --verbose` shows `detected_gfx_target: gfx90c` with an empty
   `compatible_therock_family`, plus a `rocm_support` line saying the GPU is
   detected but not supported by ROCm. A `<unknown>` target, or a missing
   `rocm_support` line, means detection regressed. That line is printed on
@@ -424,7 +425,7 @@ checks, which cannot be made anywhere else:
   command is a regression.
 
 On Windows, a hybrid laptop with both the Vega iGPU and a discrete card must
-still report the discrete card from `rocm examine`; the iGPU is listed first by
+still report the discrete card from `rocm examine --verbose`; the iGPU is listed first by
 WMI and must not hide it. With a HIP SDK installed, check the per-GPU targets
 rather than only the list: each card must carry its own `gfx_target`, and a
 discrete card reported as `gfx1035` with `is_apu: true` means the `hipInfo`
@@ -886,7 +887,7 @@ On a Windows machine with an AMD GPU, check what the CLI says about the display
 driver:
 
 ```powershell
-rocm examine
+rocm examine --verbose
 rocm diagnose
 rocm install driver
 Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,DriverDate
@@ -894,7 +895,7 @@ Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion,DriverD
 
 Expected result:
 
-- `rocm examine` prints `driver_version` and `driver_date`. Both match the
+- `rocm examine --verbose` prints `driver_version` and `driver_date`. Both match the
   `DriverVersion` and `DriverDate` that the last command prints.
 - With a driver dated before 27 July 2023 (`FIRST_HIP_SDK_FOR_WINDOWS` in
   [windows_driver.rs](../crates/rocm-core/src/windows_driver.rs)), `driver_age` says it is older than the
@@ -1665,7 +1666,7 @@ Expected result:
 
 On an 80x24 terminal, repeat the steps up to the dialog: the card shows the
 outcome (report ready or refusal) without scrolling. From the bare `rocm`
-launcher's Diagnose & fix entry, `rocm examine` starts at once and `p` is
+launcher's Diagnose & fix entry, `rocm examine --verbose` starts at once and `p` is
 ignored until it finishes.
 
 From the CLI, `ROCM_NO_BROWSER=1 rocm diagnose --report --send` prints the

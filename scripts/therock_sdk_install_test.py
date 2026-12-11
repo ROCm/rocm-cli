@@ -12,7 +12,8 @@ TheRock SDK venv with `python -m rocm_sdk` commands.
 It downloads TheRock wheels and can take a while, so it is not part of the
 default smoke suite.
 
-It runs `rocm examine`, then checks the plan `rocm install sdk` prints: the
+It runs `rocm examine --verbose` and checks it prints the `default_engine:` host
+line, which only the full report has, then checks the plan `rocm install sdk` prints: the
 wheel format, a `pip_cache_dir`, a `rocm[libraries,device-...]` spec (with
 `--devel`, `rocm[libraries,devel,...]`; without it, no toolchain), pinned
 `torch`, `torchvision` and `torchaudio`, and never `device-all`. A dry run also
@@ -532,9 +533,12 @@ def main() -> int:
     env = isolated_env(test_root, bootstrap_python, args.family)
 
     examine = run(
-        "rocm examine before SDK install", [str(rocm), "examine"], env=env, timeout=120
+        "rocm examine before SDK install",
+        [str(rocm), "examine", "--verbose"],
+        env=env,
+        timeout=120,
     )
-    assert_contains(examine, "rocm examine", "examine")
+    assert_contains(examine, "default_engine:", "examine")
 
     install_argv = [
         str(rocm),

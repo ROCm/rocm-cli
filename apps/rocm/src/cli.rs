@@ -44,7 +44,7 @@ to check that your GPU and ROCm install are ready, then `rocm serve <model>` to 
     // preview elsewhere contradicts itself. `engines list` keeps the six-step
     // narrative and is in scope.
     after_help = "EXAMPLES:\n  \
-rocm examine                      Check GPU, ROCm install, and engines\n  \
+rocm examine                      Check GPU and ROCm install\n  \
 rocm install sdk                  Install ROCm wheels into a managed environment\n  \
 rocm engines list                 Show the local inference engines available\n  \
 rocm model                        List models this machine can run\n  \
@@ -67,9 +67,16 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Check this computer's GPU, ROCm install, engines, and setup folders.
     ///
-    /// A `rocm_support` line is printed on every host, at one of five
-    /// levels: ROCm/HIP-supported, Vulkan-only, Vulkan-unconfirmed, no GPU
-    /// backend, or unknown. The three middle levels are decided by probing for
+    /// By default it prints a short result that fits one screen: whether a GPU
+    /// and a ROCm install were found, the driver state (with what is missing
+    /// when the driver is not ready), and whether ROCm can use the GPU. Use
+    /// --verbose for the full report (every host detail, the runtime state and
+    /// the engine inventory) or --json for the machine-readable one.
+    ///
+    /// The ROCm support sentence (the `rocm_support` line of the full report)
+    /// is printed on every host, at one of five levels: ROCm/HIP-supported,
+    /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
+    /// middle levels are decided by probing for
     /// a Vulkan driver rather than by the gfx table: a GPU that is recognized
     /// but has no ROCm build at all (`gfx90c`, the Vega iGPU in Renoir,
     /// Lucienne, Cezanne and Barcelo APUs) runs through Lemonade's Vulkan
@@ -83,6 +90,12 @@ pub(crate) enum Command {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
         json: bool,
+        /// Print the full report instead of the short result.
+        ///
+        /// Every host detail, the runtime state and the engine inventory. Cannot
+        /// be combined with --json, which is always the full report.
+        #[arg(long, conflicts_with = "json")]
+        verbose: bool,
         /// Which machine-learning framework to inspect (affects --json only).
         ///
         /// The probe imports the framework to read its ROCm build and the GPU
@@ -1106,6 +1119,41 @@ mod tests {
         assert!(
             flat.contains("quitting leaves external servers running"),
             "{help}"
+        );
+    }
+
+    /// `--verbose` selects the full report and `--json` is always the full
+    /// report, so asking for both is refused rather than one flag being
+    /// ignored; each alone, and neither, parse.
+    #[test]
+    fn examine_verbose_and_json_are_alternatives() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+
+        for (args, expected_verbose, expected_json) in [
+            (&[][..], false, false),
+            (&["--verbose"][..], true, false),
+            (&["--json"][..], false, true),
+        ] {
+            let cli = parse(args).expect("a single choice parses");
+            let Some(Command::Examine { verbose, json, .. }) = cli.command else {
+                panic!("expected the examine command for {args:?}");
+            };
+            assert_eq!(
+                (verbose, json),
+                (expected_verbose, expected_json),
+                "{args:?}"
+            );
+        }
+
+        let error = parse(&["--verbose", "--json"]).expect_err("both is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("--verbose") && message.contains("--json"),
+            "the refusal names both flags: {message}"
         );
     }
 

@@ -29,7 +29,7 @@ Feature: GPU detection and system inspection
   @id:examine-detects-gpu-and-driver @requires-gpu
   Scenario: examine-04 - System inspection detects the GPU and driver
     Given a machine with an AMD GPU
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports which GPU is installed
     And the inspection names the GPU target that the kernel reports
     And the inspection reports that the driver is available
@@ -43,7 +43,7 @@ Feature: GPU detection and system inspection
   # from `examine`, so this is a cross-check and not a tautology.
   @id:examine-reports-host-default-engine
   Scenario: examine-05 - System inspection names the engine this machine serves on
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection names the engine this host serves on by default
 
   # No GPU needed: the install is planted by the harness (`plant_unmanaged_rocm`,
@@ -54,7 +54,7 @@ Feature: GPU detection and system inspection
   @id:examine-distinguishes-unmanaged-rocm
   Scenario: examine-06 - System inspection distinguishes CLI-managed from pre-existing ROCm
     Given a machine with a ROCm install that was not set up by the CLI
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports the install as pre-existing
     And the inspection names that install's version
     And the inspection does not claim nothing is installed
@@ -70,7 +70,7 @@ Feature: GPU detection and system inspection
   # weaker of the two.
   @id:examine-machine-readable-report
   Scenario: examine-07 - What the inspection tells a tool matches what it tells a person
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the machine-readable form states everything the readable one does
 
   # The harness parses the human text rather than this form because of a defect
@@ -86,7 +86,7 @@ Feature: GPU detection and system inspection
   # there, so this runs on WSL2 hosts too and is no longer an expected failure.
   @id:examine-both-forms-agree-on-gpu
   Scenario: examine-08 - Both forms of the inspection agree about the GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then both reports agree on whether this machine has an AMD GPU
     And both reports agree on whether this platform is in scope
 
@@ -95,7 +95,7 @@ Feature: GPU detection and system inspection
   # This is the mock lane's to prove — it is the one lane with nothing to find.
   @id:examine-reports-without-failing
   Scenario: examine-09 - Inspecting a machine reports what it finds without failing
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection completes successfully
     And it states a verdict for this machine
 
@@ -121,7 +121,7 @@ Feature: GPU detection and system inspection
   @id:examine-detects-wsl @requires-wsl
   Scenario: examine-11 - System inspection recognizes a WSL host
     Given the CLI is running in WSL
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports Linux as the operating system
     And the inspection reports that the host is WSL
 
@@ -156,7 +156,7 @@ Feature: GPU detection and system inspection
   # list`, leaving this second renderer's legend unexercised end-to-end.
   @id:examine-shows-default-engine-legend
   Scenario: examine-14 - Inspecting the system explains the default-engine marker
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection explains the default-engine marker
     And the host's default engine is marked in the inspection's engine inventory
 
@@ -179,7 +179,7 @@ Feature: GPU detection and system inspection
   @id:examine-framework-names-the-interpreter-that-answered @requires-gpu
   Scenario: examine-15 - The framework report describes the runtime the engines will use
     Given a managed runtime is active
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the framework report names the runtime's interpreter
   # EAI-8950. The text form repairs a lost registry entry from the install tree
   # before rendering (`recover_setup_runtime_registration`), so it names the
@@ -200,7 +200,7 @@ Feature: GPU detection and system inspection
   @id:examine-json-names-the-setup-runtime-folder
   Scenario: examine-16 - The scripting form names the setup runtime folder unaided
     Given setup names a runtime folder the registry has forgotten
-    When the user inspects the system for scripting before reading
+    When the user inspects the system for scripting before reading in full detail
     Then the machine-readable form names the setup runtime folder
     And it does not pass that folder off as the active runtime's
 
@@ -227,7 +227,7 @@ Feature: GPU detection and system inspection
   @id:examine-lists-every-gpu-with-its-address-and-target @requires-gpu
   Scenario: examine-17 - The machine-readable report lists every GPU the kernel sees
     Given a machine with an AMD GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then it lists one AMD GPU per kernel GPU node, each with its PCI address and gfx target
 
   # HIP compiles device code at run time through a library a machine can hold
@@ -450,7 +450,7 @@ Feature: GPU detection and system inspection
   @id:examine-windows-driver-version-date-and-age @requires-os:windows @requires-gpu
   Scenario: examine-29 - On Windows the inspection reports the display driver and judges its age by its date
     Given a machine with an AMD GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the inspection reports the display driver's version and date as the machine-readable form does
     And the inspection calls the driver old only when its date is before 27 July 2023
 
@@ -792,7 +792,7 @@ Feature: GPU detection and system inspection
   @id:examine-reports-where-the-active-runtime-came-from
   Scenario: examine-54 - Examining the system says where the active runtime came from
     Given the active runtime is a nightly runtime installed for one exact GPU
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the runtime state names the channel, package source, source layout and exact GPU target that runtime was installed from
   # ROCMAI-40. The ROCm runtime can be told to show only some of a machine's
   # GPUs (a visibility mask, for example to hide an integrated GPU), and the
@@ -906,7 +906,7 @@ Feature: GPU detection and system inspection
   # fails here.
   @id:examine-reports-this-hosts-rocm-support-level
   Scenario: examine-60 - System inspection says whether this machine's GPU is supported by ROCm
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection states this host's ROCm support level
     And the support level agrees with the GPU the inspection detected
     And the support level leaves a command that fits this host
@@ -924,7 +924,7 @@ Feature: GPU detection and system inspection
   @id:examine-names-the-vulkan-driver-an-unsupported-gpu-can-use @requires-os:linux
   Scenario: examine-61 - A GPU the official stack rejects is told which way it can still run models
     Given a machine whose GPU has no official support but has a working Vulkan driver
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection reports that models can still run through Vulkan
     And the inspection names the Vulkan driver it found
@@ -939,7 +939,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-promise-vulkan-without-a-driver @requires-os:linux
   Scenario: examine-62 - A machine with no way to run models is not told it has one
     Given a machine whose GPU has no official support and no Vulkan driver
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not claim models can run through Vulkan
     And the inspection says no Vulkan driver was found
@@ -951,7 +951,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-count-a-software-renderer-as-a-gpu-path @requires-os:linux
   Scenario: examine-63 - A software renderer does not count as a way to run on the GPU
     Given a machine whose GPU has no official support and only a software renderer
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection does not claim models can run through Vulkan
     And the inspection says the only renderer it found runs on the CPU
 
@@ -970,7 +970,7 @@ Feature: GPU detection and system inspection
   @id:examine-cannot-confirm-vulkan-without-vulkaninfo @requires-os:linux
   Scenario: examine-64 - A machine that cannot be checked for Vulkan is not told either way
     Given a machine whose GPU has no official support and no way to check Vulkan
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not claim models can run through Vulkan
     And the inspection says it could not confirm whether a Vulkan driver is there
@@ -990,7 +990,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-deny-an-installed-vulkan-driver-a-software-renderer-masks @requires-os:linux
   Scenario: examine-65 - An installed GPU driver masked by a software renderer is not reported as missing
     Given a machine whose GPU has no official support and a Vulkan driver masked by a software renderer
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection names the installed Vulkan driver it could not confirm
@@ -1025,7 +1025,7 @@ Feature: GPU detection and system inspection
   @id:examine-names-a-non-amd-enumeration-as-such @requires-os:linux
   Scenario: examine-66 - A machine whose only Vulkan device is not an AMD GPU is told exactly that
     Given a machine whose GPU has no official support and a Vulkan driver that enumerates only non-AMD hardware
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection says none of the enumerated devices is an AMD GPU
@@ -1036,7 +1036,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-send-an-answered-host-after-vulkaninfo @requires-os:linux
   Scenario: examine-67 - A machine whose Vulkan driver enumerates nothing is not sent to install vulkaninfo
     Given a machine whose GPU has no official support and a Vulkan driver that enumerates nothing
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection says vulkaninfo ran and listed no device
@@ -1048,7 +1048,7 @@ Feature: GPU detection and system inspection
   @id:examine-asks-an-unanswered-host-to-install-vulkaninfo @requires-os:linux
   Scenario: examine-68 - A machine with a Vulkan driver but no vulkaninfo is asked to install it
     Given a machine whose GPU has no official support and a Vulkan driver but no way to enumerate
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection asks for vulkaninfo to confirm
@@ -1142,3 +1142,60 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the inspection reports the Mendocino GPU as integrated and makes no claim about the RX 9070 XT
     And the inspection reports the machine as having an integrated AMD GPU and no discrete one
+
+  # ROCMAI-774. `rocm examine` used to print every host detail on every run, so
+  # the answer scrolled off the screen. The default is now a short result, and
+  # the details are behind `--verbose`. The scenarios above that assert on a
+  # detail say "in full detail"; these say "checks", which is the default form.
+  #
+  # The hosts are simulated, so these run on every Linux lane, GPU or not: a
+  # KFD node names the GPU, a stand-in `lspci` lists nothing, and the planted
+  # root carries (or lacks) the `amdgpu` module. A ready machine is the case the
+  # ticket measures; the other two are the ones a bare summary would have
+  # silenced.
+  @id:examine-short-report-for-a-ready-machine @requires-os:linux
+  Scenario: examine-74 - A machine that is ready gets its answer on one screen
+    Given a machine with a supported AMD GPU and a working driver
+    When the user checks the machine
+    Then the report fits on one screen
+    And the report says the GPU has full ROCm support
+    And the report lists no per-field details
+
+  # The driver line says the driver is not ready; what is missing used to be a
+  # line among sixty. The comparison is with the full report's own reading, so
+  # the short one cannot make up a reason.
+  @id:examine-short-report-says-what-the-driver-lacks @requires-os:linux
+  Scenario: examine-75 - A machine whose driver is not ready is told what is missing
+    Given a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When the user checks the machine and then asks for the full report
+    Then the report says the driver is not ready
+    And the report says what is missing from the driver, as the full report does
+    And the report fits on one screen
+
+  # The `rocm_support` verdict is the one fact in the details a short report
+  # must not lose: the header calls a gfx90c "detected", and only the verdict
+  # says ROCm cannot use it.
+  @id:examine-short-report-keeps-the-support-verdict @requires-os:linux
+  Scenario: examine-76 - A GPU that ROCm cannot use is still called out without the full report
+    Given a machine whose GPU has no official support but has a working Vulkan driver
+    When the user checks the machine and then asks for the full report
+    Then the report says the GPU is not supported by ROCm, as the full report does
+    And the report fits on one screen
+
+  @id:examine-full-report-extends-the-short-one @requires-os:linux
+  Scenario: examine-77 - The full report is the short result followed by every detail
+    Given a machine with a supported AMD GPU and a working driver
+    When the user checks the machine and then asks for the full report
+    Then the full report opens with the lines the short report opens with and goes on to the details
+
+  @id:examine-short-report-says-how-to-get-more
+  Scenario: examine-78 - The short report says how to get the full report
+    When the user checks the machine
+    Then the report names how to get the full report and the machine-readable one
+    And asking for the full report the way the report says gives the full report
+    And asking for the machine-readable report the way the report says gives the machine-readable report
+
+  @id:examine-refuses-the-full-and-machine-readable-reports-together
+  Scenario: examine-79 - Asking for the full report and the machine-readable report together is refused
+    When the user asks for the full report and the machine-readable report together
+    Then the command is refused and the refusal names both options

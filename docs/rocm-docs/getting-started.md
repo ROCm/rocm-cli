@@ -20,7 +20,7 @@ a model served on your GPU.
 Before you start, you need:
 
 - **A supported AMD GPU with its driver in place.** `rocm examine` (step 2)
-  tells you whether ROCm CLI can see the GPU, and its `rocm_support` line says
+  tells you whether ROCm CLI can see the GPU, and its ROCm support line says
   whether ROCm supports it. AMD publishes the hardware and operating systems it
   supports in its
   [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).

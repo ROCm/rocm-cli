@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Examine and engine-inventory rendering: the `rocm examine` report (both
-//! its JSON-adjacent text path and its plain-language human report) and the
-//! `rocm engines`/`examine` engine-inventory listing.
+//! its JSON-adjacent text path and its plain-language human report, in a short
+//! default form and the full `--verbose` one) and the `rocm engines`/`examine`
+//! engine-inventory listing.
 //!
 //! Relocated from `main.rs` with no behavior change (see
 //! `docs/architecture.md`). The `rocm model` catalog renderer used to live
@@ -14,6 +15,7 @@
 //! This module owns: the launch-summary/examine text surfaces
 //! (`render_launch_summary`, `render_examine_text`,
 //! `render_examine_text_with_paths`, `examine_human_report`,
+//! `examine_concise_report`, `render_examine_concise`, `examine_summary_lines`,
 //! `render_examine_plain_header`, `plain_status_label`) and the
 //! engine-inventory listing shared by `rocm engines` and `rocm examine`
 //! (`write_default_engine_legend`, the `DEFAULT_ENGINE_MARKER` constant,
@@ -26,7 +28,11 @@
 //! engine-inventory renderers so the two copies cannot drift apart.
 //!
 //! Callers: `examine_cmd.rs`'s `examine()`, which the `Command::Examine` arm
-//! calls, imports and calls `examine_human_report`; `main.rs`'s own
+//! calls, imports and calls `examine_concise_report` by default and
+//! `examine_human_report` for `--verbose`. The full report is the one
+//! `render_examine_text*` return: the assistant and the bridge read its keys
+//! (`chat/summaries.rs` scrapes `driver_detail`, `detected_gfx_target` and
+//! others), so they do not get the short form. `main.rs`'s own
 //! `launch_default` calls `render_launch_summary`, re-imported there.
 //! `render_examine_text`, `render_examine_text_with_paths` and
 //! `render_engine_inventory_text_with_paths` are `pub(crate)`, read from
@@ -121,7 +127,19 @@ pub(crate) fn render_examine_text_with_paths(
     Ok(examine_human_report(paths, config)?.0)
 }
 
-/// Build the human examine report and return it alongside the `ExamineSummary`
+/// The short report, with the `ExamineSummary` it was built from. Runs the same
+/// registry recovery and the same probe as [`examine_human_report`]: only what
+/// is printed differs.
+pub(crate) fn examine_concise_report(
+    paths: &AppPaths,
+    config: &RocmCliConfig,
+) -> Result<(String, ExamineSummary)> {
+    recover_setup_runtime_registration(paths, config)?;
+    let summary = ExamineSummary::gather()?;
+    Ok((render_examine_concise(&summary), summary))
+}
+
+/// Build the full human examine report and return it alongside the `ExamineSummary`
 /// it was built from, so callers can derive scope/exit-code without re-probing.
 pub(crate) fn examine_human_report(
     paths: &AppPaths,
@@ -146,7 +164,9 @@ pub(crate) fn examine_human_report(
     Ok((output, summary))
 }
 
-fn render_examine_plain_header(summary: &ExamineSummary) -> String {
+/// The three result lines both reports open with: whether a GPU was found, what
+/// ROCm installs exist, and the driver state. Indented as the report prints them.
+fn examine_summary_lines(summary: &ExamineSummary) -> [String; 3] {
     let gpu = if summary.detected_gfx_target.is_some() {
         "AMD GPU detected"
     } else {
@@ -174,10 +194,52 @@ fn render_examine_plain_header(summary: &ExamineSummary) -> String {
         (None, Some(existing)) => format!("No ROCm installs saved yet; {existing}"),
         (None, None) => "No ROCm installs saved yet".to_owned(),
     };
+    [
+        format!("  {gpu}"),
+        format!("  {runtime}"),
+        format!("  Driver: {}", plain_status_label(&summary.driver.status)),
+    ]
+}
+
+/// What the full report opens with: the result lines, then the `Details`
+/// heading the key:value dump follows.
+fn render_examine_plain_header(summary: &ExamineSummary) -> String {
     format!(
-        "ROCm setup check\n  {gpu}\n  {runtime}\n  Driver: {}\n\nDetails\n",
-        plain_status_label(&summary.driver.status)
+        "ROCm setup check\n{}\n\nDetails\n",
+        examine_summary_lines(summary).join("\n")
     )
+}
+
+/// The short report `rocm examine` prints by default: the result lines, what is
+/// missing when the driver is not ready, and whether ROCm can use the GPU, then
+/// where the rest is.
+///
+/// The support sentence is [`ExamineSummary::rocm_support_sentence`], the one
+/// the full report prints on its `rocm_support` line, so the two reports cannot
+/// make different claims. The driver detail is printed only while the driver is
+/// not ready: for a ready one it is a fact about where the driver lives, not
+/// something to act on. The footer names the two forms that carry everything
+/// else, and `examine_cmd.rs`'s `examine()` appends the WSL note after it.
+fn render_examine_concise(summary: &ExamineSummary) -> String {
+    let mut output = String::from("ROCm setup check\n");
+    for line in examine_summary_lines(summary) {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    if !summary.driver.is_ready()
+        && let Some(detail) = summary.driver.detail.as_deref()
+    {
+        let _ = writeln!(output, "    {detail}");
+    }
+    let _ = writeln!(
+        output,
+        "  ROCm support: {}",
+        summary.rocm_support_sentence()
+    );
+    output.push_str(
+        "\nFull report: `rocm examine --verbose` (machine-readable: `rocm examine --json`)\n",
+    );
+    output
 }
 
 fn plain_status_label(status: &str) -> String {
@@ -978,6 +1040,211 @@ mod tests {
             data_dir: PathBuf::from("data"),
             cache_dir: PathBuf::from("cache"),
         }
+    }
+
+    /// A summary for the concise report: a GPU target (or none), the managed
+    /// SDK family installed, and the driver state, everything else inert.
+    fn concise_summary(
+        gfx_target: Option<&str>,
+        installed_family: Option<&str>,
+        driver_status: &str,
+        driver_detail: Option<&str>,
+    ) -> ExamineSummary {
+        let mut summary = summary_with_legacy(
+            usize::from(installed_family.is_some()),
+            "not_detected",
+            None,
+        );
+        summary.detected_gfx_target = gfx_target.map(str::to_owned);
+        summary.compatible_therock_family =
+            gfx_target.and_then(rocm_core::normalize_therock_family);
+        summary.detected_therock_family = installed_family.map(str::to_owned);
+        summary.driver.status = driver_status.to_owned();
+        summary.driver.detail = driver_detail.map(str::to_owned);
+        summary
+    }
+
+    fn with_vulkan(mut summary: ExamineSummary, status: rocm_core::VulkanStatus) -> ExamineSummary {
+        summary.vulkan = Some(rocm_core::VulkanSupport {
+            status,
+            ..rocm_core::VulkanSupport::default()
+        });
+        summary
+    }
+
+    /// The short report is about ten rows. This bound sits well inside any
+    /// terminal and is crossed as soon as the details block comes back.
+    const ONE_SCREEN_ROWS: usize = 12;
+
+    fn assert_short_report(output: &str) {
+        assert!(
+            output.lines().count() <= ONE_SCREEN_ROWS,
+            "the short report must fit one screen:\n{output}"
+        );
+        for full_only in ["Details", "runtime_state:", "engine_inventory:", "os: "] {
+            assert!(
+                !output.contains(full_only),
+                "`{full_only}` belongs to the full report:\n{output}"
+            );
+        }
+        assert!(
+            output.contains("rocm examine --verbose") && output.contains("rocm examine --json"),
+            "the short report names where the rest is:\n{output}"
+        );
+    }
+
+    /// The ready host the ticket measures: a supported GPU, a ready driver and a
+    /// managed SDK for it. Its driver detail is a fact about where the driver is,
+    /// so it must not be printed.
+    #[test]
+    fn the_short_report_for_a_ready_host_is_its_result_and_nothing_else() {
+        let summary = concise_summary(
+            Some("gfx1100"),
+            rocm_core::normalize_therock_family("gfx1100").as_deref(),
+            "amdgpu_available",
+            Some("/dev/kfd is present"),
+        );
+        let output = render_examine_concise(&summary);
+
+        assert_short_report(&output);
+        assert!(output.starts_with("ROCm setup check\n  AMD GPU detected\n  1 ROCm install saved\n  Driver: amdgpu available\n"), "{output}");
+        assert!(
+            output.contains("  ROCm support: GPU detected (gfx1100) with full ROCm/HIP support, and the managed ROCm SDK for"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("/dev/kfd is present"),
+            "a ready driver's detail is not an issue:\n{output}"
+        );
+    }
+
+    #[test]
+    fn the_short_report_for_a_supported_gpu_without_an_sdk_names_the_install() {
+        let summary = concise_summary(Some("gfx1100"), None, "amdgpu_available", None);
+        let output = render_examine_concise(&summary);
+
+        assert_short_report(&output);
+        assert!(
+            output.contains("  No ROCm installs saved yet\n"),
+            "{output}"
+        );
+        assert!(output.contains("`rocm install sdk`"), "{output}");
+    }
+
+    /// The verdict a bare summary would hide: a GPU the header calls "detected"
+    /// that ROCm cannot use. One row per Vulkan outcome, because each has its
+    /// own sentence.
+    #[test]
+    fn the_short_report_keeps_the_verdict_for_a_gpu_rocm_cannot_use() {
+        for status in [
+            rocm_core::VulkanStatus::Available,
+            rocm_core::VulkanStatus::Inconclusive,
+            rocm_core::VulkanStatus::Absent,
+        ] {
+            let summary = with_vulkan(
+                concise_summary(Some("gfx90c"), None, "amdgpu_available", None),
+                status,
+            );
+            let output = render_examine_concise(&summary);
+
+            assert_short_report(&output);
+            assert!(
+                output.contains("but not supported by ROCm"),
+                "{status:?}:\n{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_short_report_for_a_machine_with_no_gpu_says_how_to_find_out_why() {
+        let summary = concise_summary(None, None, "not_detected", None);
+        let output = render_examine_concise(&summary);
+
+        assert_short_report(&output);
+        assert!(output.contains("  AMD GPU not detected yet\n"), "{output}");
+        assert!(output.contains("run `rocm diagnose`"), "{output}");
+    }
+
+    /// A driver that is not ready is reported with what is missing, directly
+    /// under the `Driver:` line it explains. A host whose driver is ready, or
+    /// whose status carries no detail, gets no extra row.
+    #[test]
+    fn the_short_report_prints_the_driver_detail_only_while_the_driver_is_not_ready() {
+        let detail = "missing /dev/dxg, librocdxg.so";
+        let not_ready = render_examine_concise(&concise_summary(
+            None,
+            None,
+            "wsl_gpu_plumbing_missing",
+            Some(detail),
+        ));
+        assert_short_report(&not_ready);
+        assert!(
+            not_ready.contains(&format!(
+                "  Driver: wsl gpu plumbing missing\n    {detail}\n"
+            )),
+            "the detail sits under the driver line:\n{not_ready}"
+        );
+
+        for ready_status in [
+            "wsl_rocdxg_ready",
+            "amd_display_driver_detected",
+            "amdgpu_available",
+        ] {
+            let output =
+                render_examine_concise(&concise_summary(None, None, ready_status, Some(detail)));
+            assert!(
+                !output.contains(detail),
+                "{ready_status} is ready, so its detail is not printed:\n{output}"
+            );
+        }
+
+        let no_detail = render_examine_concise(&concise_summary(None, None, "not_detected", None));
+        assert_eq!(
+            no_detail.lines().count(),
+            7,
+            "no detail, no row:\n{no_detail}"
+        );
+    }
+
+    /// The short and the full report make one claim about whether ROCm can use
+    /// the GPU: the short one prints the sentence the full one prints on its
+    /// `rocm_support` line, for every support level.
+    #[test]
+    fn the_short_and_full_reports_make_the_same_support_claim() {
+        let hosts = [
+            concise_summary(None, None, "not_detected", None),
+            concise_summary(Some("gfx9999"), None, "amdgpu_available", None),
+            with_vulkan(
+                concise_summary(Some("gfx90c"), None, "amdgpu_available", None),
+                rocm_core::VulkanStatus::Absent,
+            ),
+            concise_summary(Some("gfx1100"), None, "amdgpu_available", None),
+        ];
+        for host in hosts {
+            let sentence = host.rocm_support_sentence();
+            assert!(
+                render_examine_concise(&host).contains(&format!("  ROCm support: {sentence}\n")),
+                "short report: {sentence}"
+            );
+            assert!(
+                host.render_text()
+                    .contains(&format!("  rocm_support: {sentence}\n")),
+                "full report: {sentence}"
+            );
+        }
+    }
+
+    /// The full report opens with the same three result lines the short one
+    /// does, so a reader who adds `--verbose` sees the same start.
+    #[test]
+    fn the_full_report_opens_with_the_lines_the_short_one_opens_with() {
+        let summary = concise_summary(Some("gfx1100"), None, "amdgpu_available", None);
+        let short = render_examine_concise(&summary);
+        let full = render_examine_plain_header(&summary);
+
+        let opening: String = short.lines().take(4).collect::<Vec<_>>().join("\n");
+        assert!(full.starts_with(&opening), "{full}");
+        assert!(full.ends_with("\n\nDetails\n"), "{full}");
     }
 
     #[test]

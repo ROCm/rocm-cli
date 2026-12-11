@@ -507,21 +507,21 @@ pub(crate) fn no_usable_gpu_refusal(device_policy: &DevicePolicy) -> String {
 /// WSL reaches the GPU through `/dev/dxg` and ROCDXG, and has no `/dev/kfd`, so
 /// telling a WSL user to confirm that device is present names something that can
 /// never clear the condition. There the advice points at the status `rocm
-/// examine` reports for the path the probe actually asked about
+/// examine --verbose` reports for the path the probe actually asked about
 /// ([`rocm_core::WSL_ROCDXG_READY`]), and at `rocm diagnose`, which names what is
 /// missing.
 fn no_usable_gpu_refusal_text(policy: &str, on_wsl: bool) -> String {
     let remedy = if on_wsl {
         format!(
             "WSL reaches the GPU through /dev/dxg and ROCDXG rather than /dev/kfd: run \
-             `rocm examine` and check that `driver_status` is `{ready}` (`rocm diagnose` \
+             `rocm examine --verbose` and check that `driver_status` is `{ready}` (`rocm diagnose` \
              names what is missing; a ROCDXG library the loader reaches only through \
              LD_LIBRARY_PATH needs that variable exported in this shell, see docs/wsl.md), and ensure HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES \
              are not masking every device.",
             ready = rocm_core::WSL_ROCDXG_READY
         )
     } else {
-        "Check the driver with `rocm examine`, confirm /dev/kfd is present, and ensure \
+        "Check the driver with `rocm examine --verbose`, confirm /dev/kfd is present, and ensure \
          HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
             .to_owned()
     };
@@ -579,19 +579,20 @@ mod tests {
     fn the_no_gpu_refusal_sends_a_bare_metal_user_to_dev_kfd() {
         let text = super::no_usable_gpu_refusal_text("gpu_required", false);
         assert!(text.contains("confirm /dev/kfd is present"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
         assert!(!text.contains("ROCDXG"), "{text}");
     }
 
     #[test]
     fn the_no_gpu_refusal_does_not_send_a_wsl_user_to_dev_kfd() {
         // WSL has no /dev/kfd, so advice to confirm it can never clear the
-        // condition. The text names the status `examine` reports for the path
-        // the probe asked about, taken from the constant the producer uses, so
-        // the two cannot drift. That the status really is the one a refused
-        // host shows is asserted end to end by serve-42.
+        // condition. The text names the status `examine --verbose` reports for
+        // the path the probe asked about, taken from the constant the producer
+        // uses, so the two cannot drift. That the status really is the one a
+        // refused host shows is asserted end to end by serve-42.
         let text = super::no_usable_gpu_refusal_text("gpu_required", true);
         assert!(!text.contains("/dev/kfd is present"), "{text}");
-        assert!(text.contains("rocm examine"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
         assert!(text.contains("rocm diagnose"), "{text}");
         // The advice is true only because `rocdxg_ready` counts a library on
         // LD_LIBRARY_PATH; `a_rocdxg_only_on_the_loader_path_is_ready` in

@@ -319,7 +319,7 @@ a model served on your GPU.
 Before you start, you need:
 
 - **A supported AMD GPU with its driver in place.** `rocm examine` (step 2)
-  tells you whether ROCm CLI can see the GPU, and its `rocm_support` line says
+  tells you whether ROCm CLI can see the GPU, and its ROCm support line says
   whether ROCm supports it. AMD publishes the hardware and
   operating systems it supports in its
   [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
@@ -356,11 +356,12 @@ Follow these steps:
 2. Check the GPU, the ROCm runtime, and the serving engine:
 
    ```
-   rocm examine
+   rocm examine --verbose
    ```
 
-   Two lines in the output decide the next steps. For example, on a Radeon or
-   Ryzen AI GPU:
+   Plain `rocm examine` prints a short result that fits one screen; `--verbose`
+   prints the full report. Two lines in the full report decide the next steps.
+   For example, on a Radeon or Ryzen AI GPU:
 
    ```
      active_runtime_status: ready
@@ -408,7 +409,7 @@ Follow these steps:
    ```
 
    This downloads TheRock ROCm wheels and a matching PyTorch stack into a
-   managed environment. Run `rocm examine` again and confirm that
+   managed environment. Run `rocm examine --verbose` again and confirm that
    `active_runtime_status` reports `ready`.
 
 4. Serve a model in the form your engine accepts:
@@ -469,8 +470,8 @@ Third-party license notices are in
 
 ROCm CLI keeps its settings, runtimes, engines, logs, and caches under `~/.rocm`
 (`%USERPROFILE%\.rocm` on Windows). The config and data folders are both
-`~/.rocm`, and the cache folder is `~/.rocm/cache`. `rocm examine` prints the
-three folders as `config_dir`, `data_dir`, and `cache_dir`, and
+`~/.rocm`, and the cache folder is `~/.rocm/cache`. `rocm examine --verbose`
+prints the three folders as `config_dir`, `data_dir`, and `cache_dir`, and
 `ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR`, and `ROCM_CLI_CACHE_DIR` move them.
 `rocm uninstall` lists what it will remove and asks first.
 
@@ -619,12 +620,13 @@ Before serving a model, check whether a managed ROCm runtime is already
 configured:
 
 ```
-rocm examine
+rocm examine --verbose
 ```
 
 When `active_runtime_status` reports `ready`, you can serve a model now. A
-machine can also have an existing ROCm install that `rocm examine` reports as
-`legacy_rocm_status: detected_unmanaged`, alongside the managed runtime. To
+machine can also have an existing ROCm install that `rocm examine --verbose`
+reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
+runtime. To
 install a runtime, or to get a different version or configuration, run:
 
 ```
@@ -642,14 +644,14 @@ installable by pinning them: `--version 7.14.1` installs the ROCm 7.14.1 release
 and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. If ROCm CLI can't tell which exact GPU
 architecture this computer has, or you want a different one, also add `--family` with the
-raw `gfx` code from `rocm examine`. For example: `--family gfx1200`.
+raw `gfx` code from `rocm examine --verbose`. For example: `--family gfx1200`.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
 `librocdxg.so.1`, so the runtime loads its own copy instead of an older host
 `librocdxg` (it also replaces a dangling `librocdxg.so`). For a runtime
-installed earlier, `rocm examine` prints a `wsl_runtime_librocdxg` line with the
-command that does the same (see
+installed earlier, `rocm examine --verbose` prints a `wsl_runtime_librocdxg`
+line with the command that does the same (see
 [WSL](https://github.com/ROCm/rocm-cli/blob/main/docs/wsl.md)).
 
 Running `rocm install sdk` when a managed runtime is already the active default
@@ -681,7 +683,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
-| `rocm examine` | Check GPU, ROCm install, engines, and managed folders |
+| `rocm examine` | Check GPU, ROCm install, and managed folders |
 | `rocm diagnose` | Match this machine against known ROCm, PyTorch, and llama.cpp failure modes |
 | `rocm diagnose --model <model>` | Say whether a model will run here, before downloading it; for a GGUF, estimate the largest context that fits |
 | `rocm diagnose --report` | Show what this machine would contribute to a problem report, and send nothing |
@@ -714,14 +716,22 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--json] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json] [--framework auto|pytorch|llama-cpp|skip]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
 folders. Run this command first to see whether a system is ready and what
-`rocm install sdk` and `rocm serve` will see. `--json` emits a
-machine-readable report for diagnosis tooling instead of the human-readable
-summary. To check the same machine against the catalog of known failure modes,
+`rocm install sdk` and `rocm serve` will see.
+
+By default it prints a short result that fits one screen: whether a GPU and a
+ROCm install were found, the driver state (with what is missing when the driver
+is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
+report instead: every host detail, the runtime state and the engine inventory.
+`--json` emits the machine-readable report for diagnosis tooling. `--verbose`
+and `--json` cannot be combined, since the JSON report is always the full one.
+The keys this README names, such as `active_runtime_status` and
+`effective_default_engine`, are in the full report. To check the same machine
+against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
 [Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
 framework the `--json` report probes
@@ -734,7 +744,7 @@ for its ROCm build and compiled GPU architectures:
 
 `--framework` only affects the JSON report, not the human-readable one.
 
-On Windows, the human-readable summary also shows the AMD display driver's
+On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`
 compares the driver date with the release of the first HIP SDK for Windows
 (27 July 2023).
@@ -1072,8 +1082,9 @@ Renoir, Lucienne, Cezanne, and Barcelo APUs (the Radeon Vega graphics in Ryzen
 For these, `install sdk` stops and says no ROCm SDK build exists for that GPU,
 instead of listing package families to try. It does the same when you name such
 a target yourself with `--family gfx90c`: the request is refused, and no other
-family is substituted for it. `rocm examine` reports the same conclusion on a
-`rocm_support` line (see [Examine](#examine)).
+family is substituted for it. `rocm examine` reports the same conclusion on its
+ROCm support line, which the full report (`--verbose`) keys as `rocm_support`
+(see [Examine](#examine)).
 
 These GPUs can still work with the Vulkan backend, which needs no ROCm SDK —
 but whether they *do* depends on a Vulkan driver being installed, so `rocm
@@ -1082,14 +1093,14 @@ manifests (the Khronos `Drivers` registry key on Windows) and, where available,
 enumerates devices with `vulkaninfo`. A software rasteriser such as lavapipe or
 swiftshader does not count as a GPU driver.
 
-`rocm examine` prints that `rocm_support` line on **every** host, not only this
+`rocm examine` prints that ROCm support line on **every** host, not only this
 case, at one of five levels:
 
 | Level | Meaning |
 | --- | --- |
 | ROCm/HIP-supported | A TheRock package family covers this GPU. |
-| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The `rocm_support` line says which of the two it is, and only names a driver when one was actually found. |
-| Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line names which. |
+| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The ROCm support line says which of the two it is, and only names a driver when one was actually found. |
+| Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line of `rocm examine --verbose` names which. |
 | no GPU backend | No ROCm build, **and** the probe looked and found no Vulkan GPU driver. This takes `vulkaninfo`'s own answer: the ICD listing is not exhaustive on either platform, so it never denies a driver by itself. |
 | unknown | No GPU detected, or a target this build's catalog does not recognize. |
 
@@ -1159,7 +1170,7 @@ To tell the two apart:
 
 - `rocm runtimes list` marks each runtime `toolchain=included` or
   `toolchain=excluded`.
-- `rocm examine` reports the active runtime's toolchain as
+- `rocm examine --verbose` reports the active runtime's toolchain as
   `active_runtime_toolchain`.
 - `rocm storage remove-old-installs` counts the two kinds separately, so
   neither evicts the other.
@@ -1259,7 +1270,7 @@ preview`, and a real install fetches `uv` and resolves them.
 A family label such as `--family gfx120X-all` is rejected for those versions
 instead of being resolved to a guess, because the ROCm 10 packages publish one
 payload per exact arch and there is no bucket payload to fall back to. Run
-`rocm examine` to see the arch this machine reports. If ROCm CLI detects a GPU
+`rocm examine --verbose` to see the arch this machine reports. If ROCm CLI detects a GPU
 family but not the exact arch, the error names the command to re-run. If it
 detects no GPU, pass the raw `gfx` code yourself. The earlier ROCm 7 releases
 still publish family payloads, so `--family gfx120X-all --version 7.14.1`
@@ -1411,7 +1422,7 @@ as `unrecorded`. For the layout and target, the value is the same recorded field
 `rocm update` uses; the listing trims it and also prints a blank one as
 `unrecorded`.
 
-`rocm examine` reports the same four facts for the active runtime as
+`rocm examine --verbose` reports the same four facts for the active runtime as
 `active_runtime_channel`, `active_runtime_source`,
 `active_runtime_source_layout_generation` and `active_runtime_device_target`.
 

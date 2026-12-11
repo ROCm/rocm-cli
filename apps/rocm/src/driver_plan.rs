@@ -2848,8 +2848,9 @@ VERSION_ID="41"
         assert!(rendered.contains("post_install_checks:"));
         assert!(!rendered.contains("post_reboot"));
         // No driver facts in this fixture: the text says so and points at the
-        // commands that exist. Both commands take no flags.
-        assert!(rendered.contains("could not be read; run `rocm examine`"));
+        // commands that exist. `--verbose` is the flag that prints the driver
+        // version this plan could not read.
+        assert!(rendered.contains("could not be read; run `rocm examine --verbose`"));
         assert!(rendered.contains("rocm diagnose"));
         assert!(plan.commands.is_empty());
     }

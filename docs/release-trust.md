@@ -491,7 +491,7 @@ under `/sys/class/drm`, the amdgpu PCI driver directory
 `/proc/modules`, `/proc/1/cgroup`, the
 container markers `/.dockerenv` and `/run/.containerenv`, the `/etc/os-release`
 (falling back to `/usr/lib/os-release` when absent, per `os-release(5)`) behind
-the distro fields and name `rocm examine` reports, the modprobe
+the distro fields and name `rocm examine --verbose` reports, the modprobe
 configuration directories `/etc/modprobe.d`, `/usr/lib/modprobe.d` and
 `/run/modprobe.d`, the WSL plumbing under `/usr/lib/wsl` (the `lib` directory and
 `lib/libdxcore.so`), and the WSL ROCDXG capability check, which looks for
@@ -519,7 +519,7 @@ exist in a shipped build.
 Some reads stay on the real machine even in a hook build:
 
 - ROCm install discovery itself. Which installs exist, and the paths and
-  versions `rocm examine` reports for them, always come from the real host: the
+  versions `rocm examine --verbose` reports for them, always come from the real host: the
   CLI prints those paths and can write them into a shell rc file. The one
   re-rooted read under them is the ROCDXG file check above, which looks for its
   two files under each discovered install's path inside the simulated root.

@@ -44,7 +44,7 @@ shared by `rocm` and `rocmd`; the version rule is in
 **Every envelope names its protocol.** Requests and responses carry
 `protocol_version`, the `MAJOR.MINOR.PATCH` version of the engine protocol the
 side that wrote it speaks (`ENGINE_PROTOCOL_VERSION`, `0.1.0` today; `rocm
-examine` prints it as `protocol:`). `0.1.0` is the baseline: the release that
+examine --verbose` prints it as `protocol:`). `0.1.0` is the baseline: the release that
 introduced the field speaks the same format as the messages written before it.
 So an envelope without the field is read as `0.1.0`, and an adapter or a daemon
 from an earlier release keeps working with this one.
