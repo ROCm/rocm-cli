@@ -694,6 +694,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             top,
             json,
             distro,
+            python,
             model,
             context_size,
             kv_cache_type,
@@ -709,7 +710,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 text,
                 engine: engine.map(Into::into),
             });
-            diagnose(symptom, top, json, distro, model, report, send)
+            diagnose(symptom, top, json, distro, python, model, report, send)
         }
         // Keep this error chained rather than discarding it into a fresh
         // `anyhow!(...)` (e.g. via a `.map_err` that restringifies it) -- see
