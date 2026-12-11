@@ -463,8 +463,10 @@ fn install_pinned_backend_or_restore_packaged_pins(
 /// ([`crate::alignment_record`]), stamped with `now`, so the next install does not
 /// repeat it; a verified alignment removes any such record. `warn` receives the
 /// fallback announcement (made once the pin is back on the pinned version, so the
-/// install it describes is for that version) and the warning printed when a record
-/// write fails, so a test asserts them with the file state.
+/// install it describes is for that version), the warning printed when a record
+/// write fails, and the warning printed when clearing the record of an earlier
+/// failed alignment fails ([`forget_alignment_failure`]), so a test asserts them
+/// with the file state.
 #[allow(clippy::too_many_arguments)]
 fn align_llamacpp_backend_to_version(
     manifest: &mut LemonadeInstallManifest,

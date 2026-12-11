@@ -98,14 +98,17 @@ pub(crate) const BACKEND_INSTALL_RETRY_FAILED: &str = concat!(
 
 /// A failed backend install as the user reads it where the CLI goes on by itself:
 /// every layer of the error except the advice to reinstall and retry, which is right
-/// only where nothing follows (see [`BACKEND_INSTALL_RETRY_FAILED`]). The rest of
-/// the chain stays, because its outer layers say what was being done and the inner
-/// ones why it failed.
+/// only where nothing follows (see [`BACKEND_INSTALL_RETRY_FAILED`]). Only the
+/// outermost layer is dropped, and only when it is that advice, which is where
+/// [`install_llamacpp_backend_with_retry`] puts it: a layer of the same text further
+/// in would be a cause, and stays. The rest of the chain stays, because its outer
+/// layers say what was being done and the inner ones why it failed.
 pub(crate) fn without_retry_advice(error: &anyhow::Error) -> String {
     error
         .chain()
-        .map(ToString::to_string)
-        .filter(|layer| layer != BACKEND_INSTALL_RETRY_FAILED)
+        .enumerate()
+        .filter(|(depth, layer)| *depth != 0 || layer.to_string() != BACKEND_INSTALL_RETRY_FAILED)
+        .map(|(_, layer)| layer.to_string())
         .collect::<Vec<_>>()
         .join(": ")
 }
@@ -512,6 +515,22 @@ mod tests {
             "{BACKEND_INSTALL_RETRY_FAILED}"
         );
         assert!(rendered.contains("retry `rocm serve`"), "{rendered}");
+    }
+
+    #[test]
+    fn without_retry_advice_drops_only_the_outermost_advice_layer() {
+        let from_the_retry =
+            install_llamacpp_backend_with_retry(|| bail!("disk full")).unwrap_err();
+        assert_eq!(without_retry_advice(&from_the_retry), "disk full");
+
+        // The same text as a cause is not the advice put on by the retry, so it stays.
+        let as_a_cause = anyhow::anyhow!("disk full")
+            .context(BACKEND_INSTALL_RETRY_FAILED)
+            .context("could not install the backend");
+        assert_eq!(
+            without_retry_advice(&as_a_cause),
+            format!("could not install the backend: {BACKEND_INSTALL_RETRY_FAILED}: disk full")
+        );
     }
 
     #[test]
