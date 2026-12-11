@@ -243,6 +243,10 @@ Keep docs and behavior claims in sync while editing:
 - when a command's flags, defaults, arguments, or observable behavior
   change, update its --help/doc comment and README.md in the same change —
   do not leave user-facing docs for a follow-up
+- README.md and the pages under `docs/rocm-docs/` are written for someone
+  installing and trying ROCm CLI: words a user would use, no source symbol
+  names (function or type names), and no changelog wording (what changed or
+  was fixed in a version), which belongs in the release notes
 - a fact about CI or the hooks stays in the file that runs it (§8)
 - cite a specific repo file in markdown as a link relative to the citing
   file — `[fix.rs](../crates/rocm-core/src/fix.rs)` from `docs/` — not as a
@@ -474,6 +478,7 @@ If a vendored upstream tree is introduced in the future, apply the following rul
 - when reviewing a revision that answers review feedback, diff it whole against the revision you last reviewed, the same way the author does (**Review-fix commits** below), not only the lines your finding named: a remediation is written in a narrow window, gets the least scrutiny, and is where new defects arrive
 - when reviewing, treat a comment or doc line in the diff that states how the code behaves as a claim to check against that code (§3), not as context; one that is the reason for a decision (§3 says which) is checked before you approve, including that it names where the code makes it true
 - when reviewing, ask for the search and what became of each site when a PR fixes, guards or hardens one place (§3)
+- when reviewing a change to README.md or a page under `docs/rocm-docs/`, check what it adds against the audience §5 states for them
 - when reviewing, before marking an objection blocking because it rests on a timing, ordering, concurrency or "this cannot happen" argument, name the mechanism it assumes and where that is defined (file and symbol); an objection whose mechanism you cannot locate is posted as a question, not a blocking finding
 - when reviewing, read the commit messages as well as the diff: each lands in public history on `main`, in the squash commit's body or, under rebase-merge, as a commit of its own (§5)
 
