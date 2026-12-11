@@ -495,7 +495,7 @@ rocm update --json")]
         /// Use the updated ROCm install as the default after installing it.
         #[arg(long)]
         activate: bool,
-        /// Show what would happen without installing a runtime.
+        /// Show what would happen without installing a runtime; on a ROCm 10 or newer wheel runtime it can still download `uv`.
         #[arg(long)]
         dry_run: bool,
         /// Accepted for consistency with other mutating commands; applying never prompts.
