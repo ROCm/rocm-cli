@@ -5,6 +5,9 @@
 
 # Drive install.sh with a locally signed bundle and a stub `rocm`.
 #
+# It also checks the closing next-step hint: a new terminal is asked for only
+# when the running shell does not already find rocm.
+#
 # The case that matters: a bash (or zsh) login shell on a machine where fish
 # is installed must get the fish PATH block, fish completions, and an uninstall
 # record for both. A bash login shell with no fish install must not grow a fish
@@ -581,8 +584,124 @@ else
   echo "skip: read-only fish config case needs a non-root user"
 fi
 
+# The closing hint asks for a new terminal only when the running shell does not
+# already find rocm. NEW_TERMINAL is the advice, NO_RESTART the line that
+# replaces it. A hint that claims rocm is already on the PATH is held to that
+# claim: `command -v rocm`, on a PATH that holds the install folder, finds the
+# binary the installer wrote. The hint is chosen from what `rocm` resolves to on
+# the PATH the installer started with, so a different `rocm` found first counts
+# as not found (the cases after the opt-out one below).
+NEW_TERMINAL="Open a new terminal, then run: rocm examine"
+NO_RESTART="No restart needed: rocm is already on your PATH."
+
+# assert_no_restart_needed <log> <home> <what>
+assert_no_restart_needed() {
+  assert_log_contains "$1" "${NO_RESTART}" "${3}: the installer did not say no restart is needed"
+  assert_log_contains "$1" "Run: rocm examine" "${3}: the installer did not point at rocm examine"
+  assert_log_lacks "$1" "${NEW_TERMINAL}" "${3}: the installer asked for a new terminal that is not needed"
+  found="$(PATH="$2/.local/bin:${BASE_PATH}" command -v rocm || true)"
+  assert_eq "${3}: rocm by name" "${found}" "$2/.local/bin/rocm"
+}
+
+# The reporter's case: the profile already holds the entry and this terminal
+# already finds rocm.
+pn_home="${WORK}/homes/path-already-has-dir-configured"
+mkdir -p "${pn_home}"
+# shellcheck disable=SC2016
+printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"' > "${pn_home}/.bashrc"
+install_case "${WORK}/path-has-dir-configured.log" "${pn_home}" /bin/bash "${pn_home}/.local/bin:${BASE_PATH}" 1
+assert_log_contains "${WORK}/path-has-dir-configured.log" "shell profile already configured:" "the already configured profile was not reported"
+assert_no_restart_needed "${WORK}/path-has-dir-configured.log" "${pn_home}" "profile already configured and rocm already on PATH"
+
+# The profile is updated this run, but the running shell already has the folder.
+pu_home="${WORK}/homes/path-already-has-dir-updated"
+install_case "${WORK}/path-has-dir-updated.log" "${pu_home}" /bin/bash "${pu_home}/.local/bin:${BASE_PATH}" 1
+assert_log_contains "${WORK}/path-has-dir-updated.log" "shell profile updated:" "the profile update was not reported"
+assert_no_restart_needed "${WORK}/path-has-dir-updated.log" "${pu_home}" "profile updated and rocm already on PATH"
+
+# rocm is not on the running shell's PATH: a new terminal is the right advice,
+# whether this run wrote the profile (bash-fish.log) or the profile already held
+# the entry (bash-own-line.log, the user's own PATH line).
+for log in bash-fish.log bash-own-line.log; do
+  assert_log_contains "${WORK}/${log}" "${NEW_TERMINAL}" "${log}: the installer did not ask for a new terminal when rocm was not on PATH"
+  assert_log_lacks "${WORK}/${log}" "${NO_RESTART}" "${log}: the installer claimed rocm was on PATH when it was not"
+done
+# A new terminal is where the entry takes effect: a login shell reading the
+# profile this run wrote finds rocm.
+new_terminal_home="${WORK}/homes/bash-fish"
+new_terminal_bash="$(command -v bash || true)"
+if [ -n "${new_terminal_bash}" ]; then
+  # shellcheck disable=SC2016
+  new_terminal_path="$(HOME="${new_terminal_home}" PATH="${BASE_PATH}" "${new_terminal_bash}" -c '. "${HOME}/.bashrc" && printf %s "${PATH}"')"
+  new_terminal_found="$(PATH="${new_terminal_path}" command -v rocm || true)"
+  assert_eq "rocm found by a shell that reads the profile" "${new_terminal_found}" "${new_terminal_home}/.local/bin/rocm"
+else
+  echo "skip: reading the written profile needs bash"
+fi
+
+# A profile that could not be saved: a new terminal would not find rocm either,
+# so the hint and the get-started examples name the binary by path instead.
+assert_log_lacks "${WORK}/profile-blocked.log" "${NEW_TERMINAL}" "a profile that could not be saved still got the new terminal advice"
+assert_log_contains "${WORK}/profile-blocked.log" "Run: ${bl_home}/.local/bin/rocm examine" "a profile that could not be saved did not get the full path hint"
+assert_log_contains "${WORK}/profile-blocked.log" "  ${bl_home}/.local/bin/rocm install sdk" "a profile that could not be saved did not get full path examples"
+
+# The same profile, but this terminal already finds rocm: rocm works here, so no
+# restart is needed and the examples use the bare name; the "not saved" note
+# above them is what tells the user new terminals will not.
+bp_home="${WORK}/homes/profile-blocked-on-path"
+mkdir -p "${bp_home}"
+printf '%s\n' 'a file where a folder is needed' > "${bp_home}/blocker"
+install_case "${WORK}/profile-blocked-on-path.log" "${bp_home}" /bin/bash "${bp_home}/.local/bin:${BASE_PATH}" 1 "ROCM_CLI_SHELL_PROFILE=${bp_home}/blocker/profile"
+assert_log_contains "${WORK}/profile-blocked-on-path.log" "is not saved in your shell profile" "a profile that could not be saved was not reported"
+assert_no_restart_needed "${WORK}/profile-blocked-on-path.log" "${bp_home}" "profile not saved but rocm already on PATH"
+assert_log_contains "${WORK}/profile-blocked-on-path.log" "  rocm install sdk" "rocm already on PATH did not get bare name examples"
+
+# Get-started examples follow the same choice in the cases above.
+assert_log_contains "${WORK}/path-has-dir-configured.log" "  rocm install sdk" "rocm already on PATH did not get bare name examples"
+assert_log_contains "${WORK}/bash-own-line.log" "  rocm install sdk" "a configured profile did not get bare name examples"
+
+# Profile updating turned off keeps the full path hint, even where the
+# folder is already on PATH.
+po_home="${WORK}/homes/path-has-dir-opt-out"
+install_case "${WORK}/path-has-dir-opt-out.log" "${po_home}" /bin/bash "${po_home}/.local/bin:${BASE_PATH}" 0
+assert_log_contains "${WORK}/path-has-dir-opt-out.log" "Run: ${po_home}/.local/bin/rocm examine" "profile updating off did not get the full path hint"
+assert_log_lacks "${WORK}/path-has-dir-opt-out.log" "${NEW_TERMINAL}" "profile updating off asked for a new terminal"
+assert_log_lacks "${WORK}/path-has-dir-opt-out.log" "${NO_RESTART}" "profile updating off claimed no restart was needed"
+
+# A different `rocm` earlier on PATH, or the install folder spelled with a
+# trailing slash: the hint follows which binary `rocm` runs, not how the folder
+# is written. A new terminal fixes the first case, because the profile entry puts
+# the install folder first.
+other_bin="${WORK}/other-bin"
+mkdir -p "${other_bin}"
+printf '#!/bin/sh\necho another rocm\n' > "${other_bin}/rocm"
+chmod +x "${other_bin}/rocm"
+
+sh_home="${WORK}/homes/other-rocm-first"
+install_case "${WORK}/other-rocm-first.log" "${sh_home}" /bin/bash "${other_bin}:${sh_home}/.local/bin:${BASE_PATH}" 1
+assert_log_contains "${WORK}/other-rocm-first.log" "${NEW_TERMINAL}" "another rocm found first did not get the new terminal advice"
+assert_log_lacks "${WORK}/other-rocm-first.log" "${NO_RESTART}" "another rocm found first was reported as the installed one"
+
+so_home="${WORK}/homes/other-rocm-no-dir"
+install_case "${WORK}/other-rocm-no-dir.log" "${so_home}" /bin/bash "${other_bin}:${BASE_PATH}" 1
+assert_log_contains "${WORK}/other-rocm-no-dir.log" "${NEW_TERMINAL}" "another rocm with the folder off PATH did not get the new terminal advice"
+assert_log_lacks "${WORK}/other-rocm-no-dir.log" "${NO_RESTART}" "another rocm with the folder off PATH was reported as the installed one"
+
+# The same install folder reached as an earlier run left it, spelled with a
+# trailing slash: the shell finds the installed rocm, so no restart is needed.
+ts_home="${WORK}/homes/path-trailing-slash"
+mkdir -p "${ts_home}/.local/bin"
+printf '#!/bin/sh\necho previous rocm\n' > "${ts_home}/.local/bin/rocm"
+chmod +x "${ts_home}/.local/bin/rocm"
+install_case "${WORK}/path-trailing-slash.log" "${ts_home}" /bin/bash "${ts_home}/.local/bin/:${BASE_PATH}" 1
+assert_no_restart_needed "${WORK}/path-trailing-slash.log" "${ts_home}" "install folder on PATH with a trailing slash"
+
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "the closing hint asks for a new terminal only when rocm is not already on the PATH"
+fi
+
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} failed" >&2
   exit 1
 fi
-echo "all install.sh fish checks passed"
+echo "all install.sh checks passed"
