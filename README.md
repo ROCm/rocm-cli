@@ -644,7 +644,7 @@ installable by pinning them: `--version 7.14.1` installs the ROCm 7.14.1 release
 and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. If ROCm CLI can't tell which exact GPU
 architecture this computer has, or you want a different one, also add `--family` with the
-raw `gfx` code from `rocm examine`. For example: `--family gfx1200`.
+raw `gfx` code from `rocm examine --verbose`. For example: `--family gfx1200`.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
@@ -683,7 +683,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
-| `rocm examine` | Check GPU, ROCm install, engines, and managed folders |
+| `rocm examine` | Check GPU, ROCm install, and managed folders |
 | `rocm diagnose` | Match this machine against known ROCm, PyTorch, and llama.cpp failure modes |
 | `rocm diagnose --model <model>` | Say whether a model will run here, before downloading it; for a GGUF, estimate the largest context that fits |
 | `rocm diagnose --report` | Show what this machine would contribute to a problem report, and send nothing |
@@ -1099,7 +1099,7 @@ case, at one of five levels:
 | Level | Meaning |
 | --- | --- |
 | ROCm/HIP-supported | A TheRock package family covers this GPU. |
-| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The `rocm_support` line says which of the two it is, and only names a driver when one was actually found. |
+| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The ROCm support line says which of the two it is, and only names a driver when one was actually found. |
 | Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line of `rocm examine --verbose` names which. |
 | no GPU backend | No ROCm build, **and** the probe looked and found no Vulkan GPU driver. This takes `vulkaninfo`'s own answer: the ICD listing is not exhaustive on either platform, so it never denies a driver by itself. |
 | unknown | No GPU detected, or a target this build's catalog does not recognize. |
@@ -1270,7 +1270,7 @@ preview`, and a real install fetches `uv` and resolves them.
 A family label such as `--family gfx120X-all` is rejected for those versions
 instead of being resolved to a guess, because the ROCm 10 packages publish one
 payload per exact arch and there is no bucket payload to fall back to. Run
-`rocm examine` to see the arch this machine reports. If ROCm CLI detects a GPU
+`rocm examine --verbose` to see the arch this machine reports. If ROCm CLI detects a GPU
 family but not the exact arch, the error names the command to re-run. If it
 detects no GPU, pass the raw `gfx` code yourself. The earlier ROCm 7 releases
 still publish family payloads, so `--family gfx120X-all --version 7.14.1`
