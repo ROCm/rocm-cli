@@ -1120,6 +1120,32 @@ fn read_backend_versions_therock_version(path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The ROCm version the ROCm llama.cpp backend of `manifest`'s runtime was fetched
+/// for: the `therock.version` pin named in its `backend_versions.json`, when
+/// `backend` is in the ROCm family (`rocm`, or a build channel such as `rocm-stable`
+/// or `rocm-nightly`, which the direct route passes as the directory it found the
+/// server in; [`crate::device_policy::reported_backend`] folds them the same way for
+/// the `device:` row). `None` for any other backend, which has no such version, and
+/// when the pin cannot be read.
+///
+/// What the engine publishes when it reports the server ready (ROCMAI-790), so
+/// `rocm serve` can say which ROCm version inference runs on, which is Lemonade's own
+/// pinned version and not the active runtime's after a fallback. It is the version
+/// the pin named when the server became ready, not a measurement of the backend on
+/// disk. `align_llamacpp_backend_to_version` writes the pin before it installs and
+/// puts it back before a fallback install, so the pin names the installed backend
+/// once an install has finished; where that restore fails, the pin keeps the target
+/// that failed verification (the comment at that restore says so) and this names it.
+pub(crate) fn backend_rocm_version(
+    manifest: &LemonadeInstallManifest,
+    backend: &str,
+) -> Option<String> {
+    if crate::device_policy::reported_backend(backend) != ROCM_BACKEND_NAME {
+        return None;
+    }
+    read_backend_versions_therock_version(&manifest.runtime_dir.join(BACKEND_VERSIONS_RESOURCE))
+}
+
 /// Overwrite `resources/backend_versions.json`'s `therock.version` in place,
 /// preserving every other key. Lemonade's own comment in that file invites exactly
 /// this: "You can modify these values to pin specific versions without rebuilding the
@@ -2378,6 +2404,62 @@ mod tests {
         assert!(!llamacpp.join("rocm-stable.pre-alignment").exists());
         assert_eq!(flow.pin_file, "KEPT");
         fs::remove_dir_all(&flow.dir).ok();
+    }
+
+    fn runtime_pinning(version: &str, backend: &str) -> (TestRoot, LemonadeInstallManifest) {
+        let dir = scratch_dir("backend-rocm-version");
+        fs::create_dir_all(dir.join("resources")).unwrap();
+        fs::write(
+            dir.join("resources/backend_versions.json"),
+            format!(r#"{{"therock":{{"version":"{version}"}}}}"#),
+        )
+        .unwrap();
+        let mut manifest = test_manifest(dir.to_path_buf());
+        manifest.backend_name = backend.to_owned();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn the_backend_rocm_version_is_the_pin_in_effect_for_the_rocm_backend() {
+        // After a fallback the pin is Lemonade's own, not the active runtime's, which
+        // is the case `rocm serve` has to name.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        assert_eq!(
+            backend_rocm_version(&manifest, ROCM_BACKEND_NAME).as_deref(),
+            Some("7.13.0")
+        );
+    }
+
+    #[test]
+    fn the_rocm_build_channels_have_the_rocm_version_too() {
+        // The direct route passes the name of the directory it found the server in,
+        // which is a build channel in practice, so `rocm` alone would leave the
+        // default Linux route without a version.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        for channel in ["rocm-stable", "rocm-nightly"] {
+            assert_eq!(
+                backend_rocm_version(&manifest, channel).as_deref(),
+                Some("7.13.0"),
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backend_that_is_not_the_rocm_one_has_no_rocm_version() {
+        // The backend that serves decides, not the one the install recorded: Lemonade
+        // can serve on Vulkan from a runtime whose manifest names ROCm.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        assert_eq!(backend_rocm_version(&manifest, "vulkan"), None);
+    }
+
+    #[test]
+    fn an_unreadable_pin_file_reports_no_version_rather_than_a_guess() {
+        let (dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        fs::write(dir.join("resources/backend_versions.json"), "not json").unwrap();
+        assert_eq!(backend_rocm_version(&manifest, ROCM_BACKEND_NAME), None);
+        fs::remove_file(dir.join("resources/backend_versions.json")).unwrap();
+        assert_eq!(backend_rocm_version(&manifest, ROCM_BACKEND_NAME), None);
     }
 
     /// The error an install gives after its one retry also failed, as the real

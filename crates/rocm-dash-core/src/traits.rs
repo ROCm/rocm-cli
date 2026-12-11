@@ -68,6 +68,11 @@ pub struct DiscoveredService {
     /// quantization was passed (the closest signal vLLM exposes). `dtype`
     /// retains the `--dtype`-only value independently.
     pub quantization: Option<String>,
+    /// The ROCm version pinned for the instance's GPU backend, from the
+    /// managed-service record, when the engine reported one. Shown beside the
+    /// instance so a backend that fell back to another ROCm version than the
+    /// active runtime's is not read as the runtime.
+    pub backend_rocm_version: Option<String>,
     pub launch_args: Vec<String>,
     pub env_vars: std::collections::BTreeMap<String, String>,
     pub pid: u32,
@@ -148,6 +153,7 @@ pub fn merge_instance(
         gpu_ids: svc.gpu_ids.clone(),
         partition_info: None,
         quantization: svc.quantization.clone(),
+        backend_rocm_version: svc.backend_rocm_version.clone(),
         tensor_parallel_size: svc.tensor_parallel_size,
         port: svc.port,
         vram_used_mb,
@@ -204,6 +210,23 @@ mod tests {
         };
         let inst = merge_instance(&svc, &InstanceSample::default(), 0, 0);
         assert_eq!(inst.quantization.as_deref(), Some("fp8"));
+    }
+
+    #[test]
+    fn merge_instance_propagates_the_backend_rocm_version() {
+        let svc = DiscoveredService {
+            backend_rocm_version: Some("7.13.0".into()),
+            ..Default::default()
+        };
+        let inst = merge_instance(&svc, &InstanceSample::default(), 0, 0);
+        assert_eq!(inst.backend_rocm_version.as_deref(), Some("7.13.0"));
+        let none = merge_instance(
+            &DiscoveredService::default(),
+            &InstanceSample::default(),
+            0,
+            0,
+        );
+        assert_eq!(none.backend_rocm_version, None);
     }
 
     #[test]

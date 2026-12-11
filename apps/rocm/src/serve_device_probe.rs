@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! When `rocm serve`'s summary is allowed to spend a device probe.
+//! What `rocm serve`'s summary reads from the engine, and when it may spend a probe.
 //!
-//! One decision, lifted out of `serve_cmd.rs` so that file stays inside the
-//! module-size limit. It is a pure predicate over what the launch report says
-//! happened, which is also what makes the cost — not just the rendered row —
-//! assertable without a running engine.
+//! The device row is one decision, lifted out of `serve_cmd.rs` so that file stays
+//! inside the module-size limit. It is a pure predicate over what the launch report
+//! says happened, which is also what makes the cost — not just the rendered row —
+//! assertable without a running engine. The `backend ROCm` row beside it reads the
+//! service's record and spends no probe.
 
 /// Whether the deployment summary may spend a device probe, given what the
 /// launch report says happened.
@@ -60,9 +61,283 @@ pub(crate) fn serve_device_after_launch(
     })
 }
 
+/// The `backend ROCm` row for a service this command launched or reused (ROCMAI-790):
+/// the ROCm version of its engine's GPU backend, as its record holds it.
+///
+/// Read from the record, which adopts the engine's own report from its state file
+/// (`rocm_core::BACKEND_ROCM_VERSION_STATE_KEY`) each time the service is loaded,
+/// and not from a model resolution made for this invocation. A resolution reads what
+/// the engine would use now, so on a reused service it could name a backend that
+/// service never started on after a reinstall; the record names the one it did, the
+/// same value `rocm services list` and the dashboard read.
+///
+/// Spends no probe, so it is not gated like the `device:` row and is safe on the reuse
+/// path that gate keeps clear: it reads the manifest and the engine's state file and
+/// nothing else. It does not go through `services_text::load_managed_service`, whose
+/// liveness refresh makes a models request (and an inference probe when none is
+/// latched) and can rewrite the record's status. A changed version is written back
+/// because the dashboard daemon reads the manifest alone, but only that field, onto a
+/// fresh read of the manifest ([`persist_backend_rocm_version`]): the refreshed record
+/// also carries the status and PIDs the state file reports, and the state file of an
+/// engine that never writes `ready` (vLLM, AIM) says `running` where the CLI has
+/// already promoted the record to `ready`, so persisting it whole would demote a
+/// verified service.
+pub(crate) fn serve_backend_rocm_version(
+    paths: &rocm_core::AppPaths,
+    service_id: &str,
+) -> Option<String> {
+    let (mut record, _) =
+        crate::services_text::read_managed_service_manifest(paths, service_id).ok()?;
+    let recorded = record.backend_rocm_version.clone();
+    if record.refresh_from_engine_state().unwrap_or(false)
+        && record.backend_rocm_version != recorded
+    {
+        persist_backend_rocm_version(paths, service_id, record.backend_rocm_version.clone());
+    }
+    record.backend_rocm_version
+}
+
+/// Writes `version` into the service's manifest and nothing else, onto the manifest as
+/// it is now rather than as it was when the caller read it, so a status or PID a
+/// `rocm services stop` or restart wrote since is kept. A failed read or write leaves
+/// the manifest as it was: the next load adopts the version again.
+fn persist_backend_rocm_version(
+    paths: &rocm_core::AppPaths,
+    service_id: &str,
+    version: Option<String>,
+) {
+    let Ok((mut current, _)) =
+        crate::services_text::read_managed_service_manifest(paths, service_id)
+    else {
+        return;
+    };
+    if current.backend_rocm_version != version {
+        current.backend_rocm_version = version;
+        let _ = current.write();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A service's summary row follows its record: the version its engine published,
+    /// kept for a service that is reused (a state file that says nothing leaves the
+    /// record's), and none for a service that never had one.
+    #[test]
+    fn the_backend_rocm_row_follows_the_record_of_the_service_it_describes() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let plant =
+            |service_id: &str, port: u16, state: serde_json::Value, recorded: Option<&str>| {
+                let mut record = rocm_core::ManagedServiceRecord::new(
+                    &paths,
+                    service_id,
+                    "lemonade",
+                    "qwen",
+                    "Qwen3-0.6B-GGUF",
+                    "127.0.0.1",
+                    port,
+                    "managed",
+                    std::process::id(),
+                    None,
+                    None,
+                    Some("gpu_required".to_owned()),
+                );
+                record.status = "ready".to_owned();
+                record.engine_state_path = root.join(format!("{service_id}-state.json"));
+                std::fs::write(&record.engine_state_path, state.to_string()).unwrap();
+                record.backend_rocm_version = recorded.map(str::to_owned);
+                record.write().unwrap();
+            };
+        plant(
+            "svc-published",
+            11461,
+            serde_json::json!({ "status": "ready", rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0" }),
+            None,
+        );
+        plant(
+            "svc-reused",
+            11462,
+            serde_json::json!({ "status": "ready" }),
+            Some("7.13.0"),
+        );
+        plant(
+            "svc-plain",
+            11463,
+            serde_json::json!({ "status": "ready" }),
+            None,
+        );
+
+        assert_eq!(
+            serve_backend_rocm_version(&paths, "svc-published").as_deref(),
+            Some("7.13.0"),
+            "what the engine published reaches the row"
+        );
+        assert_eq!(
+            serve_backend_rocm_version(&paths, "svc-reused").as_deref(),
+            Some("7.13.0"),
+            "a reused service keeps the version it started on"
+        );
+        assert_eq!(serve_backend_rocm_version(&paths, "svc-plain"), None);
+        assert_eq!(serve_backend_rocm_version(&paths, "svc-unknown"), None);
+        assert_eq!(
+            crate::services_text::read_managed_service_manifest(&paths, "svc-published")
+                .unwrap()
+                .0
+                .backend_rocm_version
+                .as_deref(),
+            Some("7.13.0"),
+            "what the row adopted is on disk for the dashboard, which reads the manifest"
+        );
+    }
+
+    /// Adopting the version writes the version and nothing the state file also says:
+    /// an engine whose state file reports `running` (vLLM and AIM never write
+    /// `ready`; the CLI promotes the record) must not demote a verified record, and
+    /// the PID its state file names must not replace the recorded one.
+    #[test]
+    fn adopting_the_version_leaves_a_ready_record_ready() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm-status");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-running-state",
+            "lemonade",
+            "qwen",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            11464,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.engine_state_path = root.join("svc-running-state-state.json");
+        std::fs::write(
+            &record.engine_state_path,
+            serde_json::json!({
+                "status": "running",
+                "server_pid": 4_000_000_u32,
+                rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        record.write().unwrap();
+
+        assert_eq!(
+            serve_backend_rocm_version(&paths, "svc-running-state").as_deref(),
+            Some("7.13.0")
+        );
+
+        let (on_disk, _) =
+            crate::services_text::read_managed_service_manifest(&paths, "svc-running-state")
+                .unwrap();
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(
+            on_disk.status, "ready",
+            "the state file's `running` must not replace the status the CLI recorded"
+        );
+        assert_eq!(
+            on_disk.engine_pid, None,
+            "the state file's PID must not be written by the version's adoption"
+        );
+    }
+
+    /// The version is written onto the manifest as it is when written, not as it was
+    /// when read: a stop that landed in between keeps its status.
+    #[test]
+    fn persisting_the_version_keeps_what_a_stop_wrote_since_the_read() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm-stopped");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-stopped",
+            "lemonade",
+            "qwen",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            11465,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "stopped".to_owned();
+        record.write().unwrap();
+
+        persist_backend_rocm_version(&paths, "svc-stopped", Some("7.13.0".to_owned()));
+
+        let (on_disk, _) =
+            crate::services_text::read_managed_service_manifest(&paths, "svc-stopped").unwrap();
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(
+            on_disk.status, "stopped",
+            "a record stopped since it was read must stay stopped"
+        );
+    }
+
+    /// The row is read on the reuse path too, so it must cost no request to the
+    /// service: a record whose endpoint is a listening socket sees no connection.
+    #[test]
+    fn the_backend_rocm_row_makes_no_request_to_the_service() {
+        let root = crate::test_support::TestRoot::new("rocm-cli-serve-backend-rocm-no-probe");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        paths.ensure().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-listening",
+            "lemonade",
+            "qwen",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.backend_rocm_version = Some("7.13.0".to_owned());
+        record.write().unwrap();
+
+        assert_eq!(
+            serve_backend_rocm_version(&paths, "svc-listening").as_deref(),
+            Some("7.13.0")
+        );
+
+        listener.set_nonblocking(true).unwrap();
+        let connection = listener.accept();
+        assert!(
+            matches!(&connection, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "reading the row must not connect to the service: {connection:?}"
+        );
+    }
 
     /// Regression coverage for the device probe's gate (ROCMAI-550 review).
     ///

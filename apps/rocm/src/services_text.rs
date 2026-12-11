@@ -475,7 +475,8 @@ fn render_services_text_with_devices(
     // Queried live from each engine's `Healthcheck` RPC, not persisted on the
     // record: a persisted value would go stale across a restart or backend
     // realignment, and the whole point is that this matches what the server
-    // actually reports right now. Only asked of engines ready to answer, the
+    // actually reports right now. (The `backend ROCm:` line below is the other
+    // kind: a value the engine publishes once when it is ready, kept on the record.) Only asked of engines ready to answer, the
     // same gate `rocm serve`'s summary uses, and capped in aggregate by
     // `fetch_service_devices` so a long list (or one unresponsive server)
     // cannot turn what used to be a local-only render into a long wait.
@@ -495,6 +496,15 @@ fn render_services_text_with_devices(
         let _ = writeln!(output, "  engine: {}", record.engine);
         if let Some(device) = devices.get(&record.service_id) {
             let _ = writeln!(output, "  device: {device}");
+        }
+        // Read from the record, unlike the device above: the engine publishes the
+        // ROCm version of its backend once, when it reports the server ready, and the
+        // record adopts it, so the line names what this server started on (a later
+        // install does not change a server already running, and a restart publishes
+        // its own). It is the same value `rocm serve` prints in its summary and the
+        // dashboard shows.
+        if let Some(version) = &record.backend_rocm_version {
+            let _ = writeln!(output, "  backend ROCm: {version}");
         }
         let _ = writeln!(output, "  model: {}", record.model_ref);
         let _ = writeln!(output, "  endpoint: {}", record.endpoint_url);
@@ -1842,6 +1852,131 @@ pub(crate) mod tests {
         assert!(all.contains("- svc-failed"));
         assert!(all.contains("  restart: rocm services restart svc-failed --yes"));
         assert!(!rendered.contains("running servers"));
+        Ok(())
+    }
+
+    /// The version reaches the dashboard through the manifest file alone, so loading
+    /// a ready service whose engine has published one writes it back to disk, and the
+    /// copy a reader of the manifest sees names it. Without this the summary and the
+    /// list would show the version (they refresh in memory) and the dashboard never.
+    #[test]
+    fn loading_a_service_persists_the_backend_rocm_version_its_engine_published() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, paths) = test_paths("services-load-persists-backend-rocm");
+        paths.ensure()?;
+        // A serving endpoint and an already-verified record, so the liveness half of
+        // the load has nothing to change and a write can only come from the adoption.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request)?;
+            let body = r#"{"data":[{"id":"Qwen/Qwen3.5"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+            Ok(())
+        });
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-persist",
+            "lemonade",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.inference_verified_at_unix_ms = Some(1);
+        record.write()?;
+        if let Some(parent) = record.engine_state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            &record.engine_state_path,
+            serde_json::to_vec(&serde_json::json!({
+                "status": "ready",
+                rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            }))?,
+        )?;
+        assert_eq!(
+            read_managed_service_manifest(&paths, "svc-persist")?
+                .0
+                .backend_rocm_version,
+            None,
+            "premise: the manifest names no version before the service is loaded"
+        );
+
+        let loaded = load_managed_service(&paths, "svc-persist")?;
+        server
+            .join()
+            .expect("fake models server should not panic")?;
+        let on_disk = read_managed_service_manifest(&paths, "svc-persist")?.0;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(loaded.status, "ready", "premise: the service stayed ready");
+        assert_eq!(loaded.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        Ok(())
+    }
+
+    /// A backend that fell back to another ROCm version is named in the list, with the
+    /// service that runs on it and no other.
+    #[test]
+    fn render_services_text_shows_the_backend_rocm_version_a_launch_recorded() -> Result<()> {
+        let (root, paths) = test_paths("services-list-backend-rocm");
+        paths.ensure()?;
+        let current_pid = std::process::id();
+        for (service_id, port, version) in [
+            ("svc-fell-back", 11441_u16, Some("7.13.0")),
+            ("svc-plain", 11442_u16, None),
+        ] {
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "lemonade",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                current_pid,
+                Some("therock-release".to_owned()),
+                None,
+                Some("gpu_required".to_owned()),
+            );
+            record.backend_rocm_version = version.map(str::to_owned);
+            record.write()?;
+        }
+
+        let rendered = render_services_text_with_devices(&paths, false, |_| HashMap::new())?;
+        let _ = fs::remove_dir_all(root);
+
+        let fell_back = rendered
+            .split("\n- ")
+            .find(|block| block.starts_with("svc-fell-back"))
+            .expect("the service that fell back is listed");
+        assert!(
+            fell_back.contains("  engine: lemonade\n  backend ROCm: 7.13.0\n  model: "),
+            "the backend version belongs with the engine, above the model:\n{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("  backend ROCm: ").count(),
+            1,
+            "only the service that recorded a version gets a row:\n{rendered}"
+        );
         Ok(())
     }
 

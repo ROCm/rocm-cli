@@ -1547,3 +1547,28 @@ Feature: Model serving
     When the user opens the interactive serve summary against that engine
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  # ROCMAI-790: Lemonade can fall back to a backend built for another ROCm version
+  # than the active runtime's (ROCMAI-789 made that fallback a stated outcome), and
+  # nothing on screen said which version inference then ran on. The engine publishes
+  # the version of the backend it started when it reports the server ready, the
+  # service's record adopts it, and the services list shows it. The record is
+  # planted, as in serve-22, so this runs on every lane; what is not covered here is
+  # the engine writing it, which `the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another`
+  # (engines/lemonade/src/router_serve.rs) and `the_backend_rocm_version_follows_what_the_engine_publishes`
+  # (crates/rocm-core/src/service_record.rs) cover, and `rocm serve`'s own summary
+  # row, which is printed on an interactive terminal only.
+  @id:serve-services-list-names-the-backend-rocm-version
+  Scenario: serve-88 - The services list names the ROCm version a server's backend was built for
+    Given a served model whose backend was built for ROCm 7.13.0
+    When the user lists running services
+    Then the list names ROCm 7.13.0 as the version of that server's backend
+
+  # The other half of serve-88: an engine with no ROCm-version-pinned backend, or a
+  # server that is not ready yet, has nothing to name, and the list says nothing
+  # rather than printing a placeholder a user could mistake for a version.
+  @id:serve-services-list-omits-an-unknown-backend-rocm-version
+  Scenario: serve-89 - The services list names no ROCm version for a server that has not reported one
+    Given a served model that has not reported a backend ROCm version
+    When the user lists running services
+    Then the list names no ROCm version for that server's backend

@@ -2237,6 +2237,7 @@ pub(crate) mod tests {
                 service_id: "svc-ready".to_owned(),
                 status: "ready".to_owned(),
                 device: None,
+                backend_rocm_version: None,
                 already_running: false,
                 metrics,
                 smoke_failure,

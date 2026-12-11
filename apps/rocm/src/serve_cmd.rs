@@ -1089,6 +1089,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
                 service_id: report.service_id.clone(),
                 status: report.status.clone(),
                 device,
+                backend_rocm_version: crate::serve_device_probe::serve_backend_rocm_version(
+                    &paths,
+                    &report.service_id,
+                ),
                 already_running: report.already_running,
                 metrics,
                 smoke_failure,

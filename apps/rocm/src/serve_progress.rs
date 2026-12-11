@@ -1440,6 +1440,7 @@ mod tests {
             // ROCMAI-550: a starting server has not said which backend it is
             // on yet, which is exactly the case the row is omitted for.
             device: None,
+            backend_rocm_version: None,
             status: "starting".to_owned(),
             already_running: false,
             metrics: crate::serve_summary::SmokeMetrics::default(),

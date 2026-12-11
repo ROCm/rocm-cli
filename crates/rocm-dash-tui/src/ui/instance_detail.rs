@@ -342,6 +342,26 @@ fn summary_lines(
         |m| m.observed_at.format("%H:%M:%S UTC").to_string(),
     );
 
+    // On the line with the other runtime facts, and only when the engine reported
+    // one. The summary block is as tall as its wrapped lines (`summary_h` in
+    // `draw_instance_detail`), so at a narrow width this line takes a second row
+    // rather than being clipped.
+    let mut runtime_line = vec![
+        Span::styled("partition: ", muted),
+        Span::styled(partition.to_string(), fg),
+        Span::raw("  "),
+        Span::styled("quantization: ", muted),
+        Span::styled(quant.to_string(), fg),
+        Span::raw("  "),
+        Span::styled("vram: ", muted),
+        Span::styled(format::mib_pair(inst.vram_used_mb, inst.vram_total_mb), fg),
+    ];
+    if let Some(version) = inst.backend_rocm_version.as_deref() {
+        runtime_line.push(Span::raw("  "));
+        runtime_line.push(Span::styled("backend ROCm: ", muted));
+        runtime_line.push(Span::styled(version.to_owned(), fg));
+    }
+
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -386,16 +406,7 @@ fn summary_lines(
                 fg,
             ),
         ]),
-        Line::from(vec![
-            Span::styled("partition: ", muted),
-            Span::styled(partition.to_string(), fg),
-            Span::raw("  "),
-            Span::styled("quantization: ", muted),
-            Span::styled(quant.to_string(), fg),
-            Span::raw("  "),
-            Span::styled("vram: ", muted),
-            Span::styled(format::mib_pair(inst.vram_used_mb, inst.vram_total_mb), fg),
-        ]),
+        Line::from(runtime_line),
         // 4th line: gen_tps freshness and deterministic age (snapshot-time, never wall-clock).
         Line::from(vec![
             Span::styled("gen freshness: ", muted),
@@ -659,6 +670,37 @@ mod tests {
         assert!(
             detail.contains(&vram),
             "detail modal must render the used / total MiB VRAM string; got:\n{detail}"
+        );
+    }
+
+    #[test]
+    fn render_names_the_backend_rocm_version_only_when_the_engine_reported_one() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let drawn = |version: Option<&str>| {
+            let mut inst = mk_inst("lemonade");
+            inst.backend_rocm_version = version.map(str::to_owned);
+            let mut m = HashMap::new();
+            m.insert(inst.container_id.clone(), inst);
+            let state = mk_state(m, 0);
+            let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+            term.draw(|f| {
+                draw_detail(f, f.area(), &state, &state.theme);
+            })
+            .unwrap();
+            buffer_text(&term)
+        };
+
+        let with = drawn(Some("7.13.0"));
+        assert!(
+            with.contains("backend ROCm: 7.13.0"),
+            "the detail modal must name the backend's ROCm version; got:\n{with}"
+        );
+        let without = drawn(None);
+        assert!(
+            !without.contains("backend ROCm"),
+            "no version reported, no label; got:\n{without}"
         );
     }
 
@@ -1073,6 +1115,9 @@ mod tests {
             inst.model_name = "gpt-oss-20b-mxfp4-instruct".into();
             inst.gpu_ids = vec!["0".into(), "1".into()];
             inst.partition_info = Some("SPX/NPS1".into());
+            // A long version, so the summary wraps at the narrow widths and the
+            // freshness line is still checked where the summary is tallest.
+            inst.backend_rocm_version = Some("10.1.0a20260822".into());
             let state = state_with_snap(inst);
             for width in 80..=200u16 {
                 let mut term = Terminal::new(TestBackend::new(width, 48)).unwrap();

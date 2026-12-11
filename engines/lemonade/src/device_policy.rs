@@ -149,7 +149,7 @@ pub(crate) const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
 /// the two would disagree on. Only the report folds: the state keeps the directory,
 /// which the e2e step `assert_simple_model_served_directly` reads to check the
 /// served directory belongs to the selected backend.
-fn reported_backend(backend: &str) -> &str {
+pub(crate) fn reported_backend(backend: &str) -> &str {
     let trimmed = backend.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == ROCM_BACKEND_NAME || lower.starts_with("rocm-") {
