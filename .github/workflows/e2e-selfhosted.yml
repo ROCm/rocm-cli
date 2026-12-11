@@ -616,6 +616,9 @@ jobs:
             # A version is numbers: no word of more than 3 letters in it.
             elif [[ "$value" =~ ^[0-9][0-9A-Za-z._+~:-]*$ ]] && ! [[ "$value" =~ [A-Za-z]{4} ]]; then echo "$value"; else echo "unknown"; fi
           }
+          # The lane's own report's word, written by the code under test: for the
+          # summary and as a cross-check of the model, never what decides the gate
+          # alone (`instinct-gate.sh` checks it against the queue's model).
           gfx=unknown
           if [ "$found" -eq 1 ] && [ -f "${results}/platform.json" ]; then
             value=$(jq -r '.versions.gfx_target // empty' "${results}/platform.json" 2>/dev/null | head -c 32) || true
@@ -2015,7 +2018,8 @@ jobs:
       # Instinct GPU is met by the queue lane (`e2e-gpu-queue`) alone, on
       # whichever Instinct GPU took it (the queue claims by GPU family).
       # .github/scripts/instinct-gate.sh holds the rule: the lane counts as passed
-      # only when it passed WITH an exported report on an Instinct gfx target; a lane that was
+      # only when it passed WITH an exported report on a GPU model the queue says is
+      # an Instinct one, whose report names that model's gfx target; a lane that was
       # cancelled or skipped is absent, and a skipped lane is never a pass, so
       # the check fails until the lane has run. Required only of a pull request
       # the queue lane takes (same repository, not dependabot, `serve` true),

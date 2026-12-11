@@ -3223,6 +3223,8 @@ jobs:
             ("mi355x", "gfx950"),
             ("mi350p", "gfx950"),
             ("mi250x", "gfx90a"),
+            ("mi210", "gfx90a"),
+            ("mi300a", "gfx942"),
             ("mi100", "gfx908"),
         ] {
             let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
@@ -3250,6 +3252,16 @@ jobs:
             ("mi325x", ""),
             // A TheRock family name, not a target the probe writes.
             ("mi350x", "gfx950-dcgpu"),
+            // The gfx target is the lane's own report's, which the pull request's
+            // code writes: it decides nothing alone. A model the queue does not
+            // carry as an Instinct one fails whatever its report says...
+            ("w7900", "gfx942"),
+            ("strix", "gfx950"),
+            // ...and a report that names another Instinct target than the one the
+            // queue's model has disagrees with the queue.
+            ("mi325x", "gfx950"),
+            ("mi350x", "gfx942"),
+            ("mi325x", "gfx1100"),
             ("unknown", "unknown"),
         ] {
             let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
@@ -3271,10 +3283,11 @@ jobs:
         // Not required (a push, a dispatch): the gate does not judge the target.
         let (code, log, _) = run_instinct_gate_on(false, "success", &[Q], "w7900", "gfx1100");
         assert_eq!(code, 0, "{log}");
-        // Odd text from the queue side is read as unknown, never printed as is.
+        // Odd text from the queue side is read as unknown, never printed as is,
+        // and a model that is unknown is not an Instinct one.
         let (code, log, summary) =
             run_instinct_gate_on(true, "success", &[Q], "MI325X`; echo hi", "gfx942");
-        assert_eq!(code, 0, "{log}");
+        assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("GPU model: `unknown`") && !summary.contains("echo hi"),
             "{summary}"

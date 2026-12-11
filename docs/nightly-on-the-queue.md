@@ -212,9 +212,14 @@ the constants the script is checked against):
   `E2E tests` and `E2E consolidated report`, other jobs), so the rename blocks no
   merge. The model and gfx target are in the summary and the consolidated report,
   and `instinct-gate.sh` says them in its message.
-  The gate passes a pull request on a green report from any Instinct gfx target
-  (gfx908, gfx90a, gfx940, gfx941, gfx942, gfx950) and fails a green report from
-  any other, or whose target the report did not say.
+  The gate passes a pull request on a green report from any Instinct GPU. The model
+  is the queue's word (the name of the lane's directory in its results) and has to
+  be an Instinct model the gate knows (`instinct_target` in `instinct-gate.sh`:
+  mi100, mi210, mi250, mi250x, mi300a, mi300x, mi325x, mi350p, mi350x, mi355x). The
+  gfx target is the lane's own report's (`platform.json`, which the pull request's
+  code writes), so it is only a cross-check: it has to be the target that model has
+  (gfx908, gfx90a, gfx942 or gfx950), and a report that names another, or none,
+  fails. A new Instinct model is added to that table by hand.
 
 `queue-pr-step.yml` has no concurrency group: GitHub would cancel a step
 still pending when another one of the group was dispatched, and the gate would
