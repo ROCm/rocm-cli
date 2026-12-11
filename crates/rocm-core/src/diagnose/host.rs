@@ -499,7 +499,8 @@ fn empty_mask_plan(empty: &str) -> Plan1 {
 /// bare `pip` resolving against the `PATH` interpreter would not touch, the
 /// note says so. The pointer to the general recipe goes with that case alone: for
 /// a torch read from `--python` this plan *is* the general recipe, `fix-1-arch`,
-/// which carries the same run-as-the-interpreter note (`project_env_notes`).
+/// whose notes carry the same caution (`RUN_AS_INTERPRETER_NOTE` in
+/// `fix/catalog.rs`, beside this plan's `project_env_notes`).
 fn pip_plan(e: &Examination, first: Vec<String>) -> Plan1 {
     let mut commands = first;
     commands.extend([

@@ -900,8 +900,10 @@ closing line names the first cause listed.
   for, when no NVIDIA GPU is present. That second case needs the GPU to be
   detected, which a diagnosis run inside WSL2 does not do. Its notes say to run the
   reinstall with that environment's interpreter. Nothing in the environment is
-  changed. It cannot be combined with `--distro` or `--report`: a report records
-  which cause was established, not which environment it was read from.
+  changed. It cannot be combined with `--distro`, which examines another
+  machine, where this host's Python environment does not apply, or with
+  `--report`: a report records which cause was established, not which
+  environment it was read from.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of
   this machine (nothing needs to be installed inside the distribution; name
   it only when more than one is installed). Inspecting remotely this way

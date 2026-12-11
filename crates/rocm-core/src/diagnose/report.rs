@@ -955,8 +955,10 @@ mod tests {
         e.framework = "llama-cpp".to_owned();
         e.framework_version = "b4000".to_owned();
         e.framework_rocm_version = "hip=6.4.43482".to_owned();
-        // The same for the two fields only the torch probe sets: they are
-        // torch facts, left empty where no torch was read.
+        // The same for the two fields only the torch probe sets, and only once
+        // it has found torch: the examination below is built by hand to hold
+        // them without a torch, which the probe never produces, so this pins
+        // that `from_examination` does not rely on that.
         e.framework_directml = true;
         e.framework_hip_library = "/env/lib/libamdhip64.so.6".to_owned();
         let environment = crate::diagnose::PythonEnvironment::from_examination(

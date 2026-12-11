@@ -675,6 +675,28 @@ async fn assert_notes_name_the_runtime_only_case(world: &mut E2eWorld) {
     );
 }
 
+#[then("the printed notes say to run its pip lines as the diagnosed environment's interpreter")]
+async fn assert_notes_name_the_interpreter_for_pip(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no fix preview output");
+    // The advice is about the printed `pip` lines: a bare `pip` changes the
+    // environment on PATH, so the note has to name the `-m pip` form and
+    // where the interpreter comes from, `python_environment` in `--json`.
+    assert!(
+        output
+            .lines()
+            .any(|line| line.strip_prefix("Note:").is_some_and(|note| {
+                note.contains("`<interpreter> -m pip ...`") && note.contains("python_environment")
+            })),
+        "no note says which interpreter to run the pip lines as:\n{output}"
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.trim_start().starts_with("$ pip ")),
+        "the preview prints no pip line for the note to be about:\n{output}"
+    );
+}
+
 #[then(
     "the printed verify line checks the user belongs to the group that owns the GPU compute device, and shows that group"
 )]

@@ -1800,3 +1800,13 @@ Feature: Diagnosing failures and listing fixes
     And a project Python environment whose torch is a CPU-only build with torch-directml beside it
     When the user diagnoses this machine for that Python environment
     Then the wheel mismatch cause names the DirectML torch and says to reinstall with the interpreter --python named
+
+  # The recipe `rocm fix fix-1-arch` prints is what a diagnosis of a torch read
+  # from `--python` points at, and its `pip` lines are bare: they change
+  # whichever environment is on PATH. Its notes say to run them as the
+  # interpreter of the environment the diagnosis read.
+  @id:diagnose-arch-fix-notes-name-the-interpreter-for-pip
+  Scenario: diagnose-121 - The arch fix's notes tell the user to run its pip lines as the interpreter of the environment that was diagnosed
+    Given a user who has chosen a known fix
+    When the user previews that fix without applying it
+    Then the printed notes say to run its pip lines as the diagnosed environment's interpreter
