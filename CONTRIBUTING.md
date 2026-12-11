@@ -46,7 +46,7 @@ prek install                # fast checks on every commit
 prek install -t pre-push    # heavier checks on push (clippy + tests of the crates the push affects)
 ```
 
-`prek` runs the same checks locally that CI enforces: `cargo fmt`, `clippy`, `cargo test`, `ruff` (Python), `shellcheck` (shell), PowerShell syntax, license headers (`hawkeye`), markdown links (`lychee`), the module map (`cargo xtask check-architecture-doc`), the e2e scenario naming guard (the `feature-naming` hook, which runs the `feature_naming.rs` test; its comment in `.pre-commit-config.yaml` says when it fires), and the generated files (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`, and the published Doctor catalog, `doctor-catalog.json`). Its `clippy` and `cargo test` build with the `e2e-test-hooks` feature off, so CI's feature-on clippy step and the feature-on test steps run only in CI, or by hand with the commands in `docs/testing/ci-test-selection.md`.
+`prek` runs the same checks locally that CI enforces: `rustfmt` (on the Rust files you commit or push, plus the modules each declares), `clippy`, `cargo test`, `ruff` (Python), `shellcheck` (shell), PowerShell syntax, license headers (`hawkeye`), markdown links (`lychee`), the module map (`cargo xtask check-architecture-doc`), the e2e scenario naming guard (the `feature-naming` hook, which runs the `feature_naming.rs` test; its comment in `.pre-commit-config.yaml` says when it fires), and the generated files (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`, and the published Doctor catalog, `doctor-catalog.json`). Its `clippy` and `cargo test` build with the `e2e-test-hooks` feature off, so CI's feature-on clippy step and the feature-on test steps run only in CI, or by hand with the commands in `docs/testing/ci-test-selection.md`.
 
 `prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes. Every hook that can skip must be `verbose`, so the reason it skipped prints under its `Passed` line. `prek run --all-files` runs every commit-stage hook over the whole tree, not the pre-push hooks, and some of them rewrite files, so start from a clean working tree and read the diff it leaves.
 
@@ -88,7 +88,7 @@ cargo xtask pre-push-check test --dry-run --base origin/main
 
 The manifest hooks only run when you change the dependency graph. They *rewrite* the generated file instead of only reporting that it is stale. When that happens, the commit stops so you can re-stage the refreshed file.
 
-The `THIRD_PARTY_NOTICES.txt` hook needs `cargo-about` at the pinned version. Without it, or at another version, the hook skips, and `cargo xtask tpn --check` run directly fails instead. CI's `third-party-notices` job is the gate. To install it:
+The `THIRD_PARTY_NOTICES.txt` hook needs `cargo-about` at the pinned version. Without it, or at another version, the hook skips, and `cargo xtask tpn --check` run directly fails instead. CI's `third-party-notices` job is the gate. Generating takes minutes of CPU, so the hook runs only when a `Cargo.toml`, `Cargo.lock`, the cargo-about config or template, the notices file or `xtask/src/tpn.rs` changes; the CI job also runs on any other change under `xtask/`. To install it:
 
 ```bash
 cargo install cargo-about@0.9.1 --locked --features cli   # pinned to match the CI third-party-notices job
