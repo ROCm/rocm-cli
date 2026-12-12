@@ -1,0 +1,278 @@
+# Groups of duplicated helper functions that exist today, checked by
+# `cargo xtask check-duplicate-helpers` (see xtask/src/duplicate_helpers.rs).
+#
+# A group that is not listed here fails the check, and so does a listed group
+# that no longer exists or has changed: remove the entry when its copies are
+# merged into one definition, and edit it in place when the group moved, lost a
+# copy or was renamed. An entry without a reason is refused. Adding an entry is a
+# reviewed edit. Most entries below are debt waiting to be merged, and one that
+# cannot be merged says why in its reason; a new entry should be a copy that has
+# to stay, with a comment saying why and a test holding it equal to its original,
+# as AGENTS.md section 6 sets out. The
+# crates a shared helper may live in are the ones with a declared edge in
+# xtask/src/crate_edges.rs.
+#
+# Two groups of one kind, name and set of files (same-named functions in two
+# inline modules or under two `cfg`s) are two entries that look alike.
+#
+# kind = "clone": free functions in different files with identical signature and
+# body. kind = "shadow": a function with the name of a `pub` function in
+# crates/rocm-core or crates/rocm-engine-protocol and a different body.
+
+[[group]]
+kind = "clone"
+name = "child_path_string, runtime_path_for_child_process"
+locations = [
+  "apps/rocm/src/comfyui.rs",
+  "crates/rocm-core/src/runtime.rs",
+]
+reason = "rocm-core's runtime_path_for_child_process has the same body and is public through runtime_path_for_child; apps/rocm has a declared dependency on rocm-core and still uses its own copy in comfyui.rs."
+
+[[group]]
+kind = "clone"
+name = "current_unix_millis, unix_time_millis"
+locations = [
+  "crates/rocm-core/src/lib.rs",
+  "engines/lemonade/src/lib.rs",
+  "engines/vllm/src/state.rs",
+]
+reason = "rocm-core exports unix_time_millis; the lemonade and vllm engine crates have a declared dependency on rocm-core and each keep a private copy as current_unix_millis. The aim engine crate's current_unix_millis in state.rs is not token-identical and is not listed."
+
+[[group]]
+kind = "clone"
+name = "device_policy_name"
+locations = [
+  "apps/rocm/src/main.rs",
+  "engines/lemonade/src/device_policy.rs",
+]
+reason = "Both crates depend on rocm-engine-protocol, which defines DevicePolicy; the name mapping has no shared definition yet."
+
+[[group]]
+kind = "clone"
+name = "effective_uid, effective_user_id"
+locations = [
+  "crates/rocm-dash-daemon/src/server.rs",
+  "engines/lemonade/src/runtime_dir.rs",
+]
+reason = "Two unix-only geteuid wrappers. rocm-dash-daemon depends on rocm-core only as a dev-dependency, and xtask/src/crate_edges.rs declares no normal edge between them, so a shared home needs a reviewed edge or a crate both already depend on."
+
+[[group]]
+kind = "clone"
+name = "endpoint_is_reachable, loopback_tcp_port_is_reachable"
+locations = [
+  "apps/rocm/src/chat/mcp_bridge.rs",
+  "apps/rocm/src/comfyui/process.rs",
+]
+reason = "Both files are in apps/rocm, which has no module for TCP reachability yet; one of the two can take the definition."
+
+[[group]]
+kind = "clone"
+name = "fallback_tool_for_automation_action, proposal_tool_for_action"
+locations = [
+  "apps/rocm/src/automations.rs",
+  "apps/rocmd/src/watchers/policy.rs",
+]
+reason = "apps/rocm has a declared dependency on rocmd, and both crates on rocm-core, so one definition can serve both; the action-to-tool mapping is still written twice."
+
+[[group]]
+kind = "clone"
+name = "is_safe_component, is_safe_hf_component"
+locations = [
+  "crates/rocm-core/src/gguf_source.rs",
+  "engines/lemonade/src/direct_llama.rs",
+]
+reason = "The doc comment of is_safe_component in gguf_source.rs says it applies the charset of the lemonade engine's is_safe_hf_component. The lemonade crate has a declared dependency on rocm-core, so it could call one definition there."
+
+[[group]]
+kind = "clone"
+name = "parse_engine_recipe_json"
+locations = [
+  "engines/lemonade/src/state.rs",
+  "engines/vllm/src/process.rs",
+]
+reason = "The lemonade and vllm engine crates depend on rocm-engine-protocol and rocm-core (xtask/src/crate_edges.rs); the recipe-hint parser is still copied between them. The aim engine crate's parse_engine_recipe_json in process.rs is not token-identical and is not listed."
+
+[[group]]
+kind = "clone"
+name = "parse_gpu_indices_arg"
+locations = [
+  "engines/aim/src/process.rs",
+  "engines/lemonade/src/device_policy.rs",
+  "engines/vllm/src/process.rs",
+]
+reason = "Every engine crate depends on rocm-engine-protocol, whose launch_gpu_indices the copies call; the wrapper is still copied into each."
+
+[[group]]
+kind = "clone"
+name = "parse_gpu_selection_arg"
+locations = [
+  "engines/aim/src/process.rs",
+  "engines/lemonade/src/device_policy.rs",
+  "engines/vllm/src/process.rs",
+]
+reason = "Every engine crate depends on rocm-engine-protocol; the --gpu value parser is still copied into each."
+
+[[group]]
+kind = "clone"
+name = "parse_http_endpoint"
+locations = [
+  "apps/rocm/src/providers/local_http.rs",
+  "crates/rocm-core/src/net.rs",
+]
+reason = "rocm-core exports parse_http_endpoint; apps/rocm has a declared dependency on rocm-core and keeps an identical copy in providers/local_http.rs."
+
+[[group]]
+kind = "clone"
+name = "posix_shell_quote, quote_display_arg"
+locations = [
+  "crates/rocm-core/src/quoting.rs",
+  "crates/rocm-dash-tui/src/ui/exec.rs",
+]
+reason = "Deliberate copy: rocm-dash-tui may not depend on rocm-core (xtask/src/crate_edges.rs). quote_display_arg's doc comment names the two tests in apps/rocm/src/shell_quote.rs that hold the two to the same output."
+
+[[group]]
+kind = "clone"
+name = "push_existing_path, push_existing_runtime_path"
+locations = [
+  "crates/rocm-core/src/managed_runtime.rs",
+  "engines/lemonade/src/direct_llama.rs",
+]
+reason = "The lemonade crate has a declared dependency on rocm-core, which holds the other copy, and still keeps its own in direct_llama.rs."
+
+[[group]]
+kind = "clone"
+name = "put"
+locations = [
+  "crates/rocm-dash-tui/src/ui/menu.rs",
+  "crates/rocm-dash-tui/src/ui/tabs/mod.rs",
+]
+reason = "Both files are in rocm-dash-tui; its ui/widgets.rs holds shared widget helpers and does not define this one."
+
+[[group]]
+kind = "clone"
+name = "query_inference_probe_endpoint"
+locations = [
+  "engines/aim/src/state.rs",
+  "engines/vllm/src/state.rs",
+]
+reason = "The aim and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the probe is still copied between them."
+
+[[group]]
+kind = "clone"
+name = "query_loaded_model_endpoint"
+locations = [
+  "engines/aim/src/state.rs",
+  "engines/vllm/src/state.rs",
+]
+reason = "The aim and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the query is still copied between them. The lemonade engine crate's query_loaded_model_endpoint in process.rs takes a backend argument, is not token-identical and is not listed."
+
+[[group]]
+kind = "clone"
+name = "read_line"
+locations = [
+  "crates/rocm-dash-daemon/src/transport.rs",
+  "crates/rocm-dash-tui/src/transport.rs",
+]
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
+
+[[group]]
+kind = "clone"
+name = "read_request"
+locations = [
+  "engines/lemonade/src/lib.rs",
+  "engines/vllm/src/lib.rs",
+]
+reason = "The lemonade and vllm engine crates have declared dependencies on rocm-core and rocm-engine-protocol; the reader of the engine request from stdin is still copied between them. The aim engine crate's read_request in lib.rs does the same job with different variable names and error text, so it is not token-identical and is not listed."
+
+[[group]]
+kind = "clone"
+name = "read_service_state"
+locations = [
+  "engines/aim/src/state.rs",
+  "engines/lemonade/src/state.rs",
+  "engines/vllm/src/state.rs",
+]
+reason = "Every engine crate has declared dependencies on rocm-core and rocm-engine-protocol; the state reader is still copied into each."
+
+[[group]]
+kind = "clone"
+name = "sanitize_component, slugify"
+locations = [
+  "apps/rocm/src/therock.rs",
+  "crates/rocm-core/src/lib.rs",
+]
+reason = "rocm-core exports sanitize_component with the same body; apps/rocm has a declared dependency on rocm-core and keeps its own slugify in therock.rs."
+
+[[group]]
+kind = "clone"
+name = "trunc"
+locations = [
+  "crates/rocm-dash-tui/src/ui/automations_manager.rs",
+  "crates/rocm-dash-tui/src/ui/model_picker.rs",
+  "crates/rocm-dash-tui/src/ui/runtime_manager.rs",
+  "crates/rocm-dash-tui/src/ui/services_manager.rs",
+]
+reason = "Private copies in four manager files of rocm-dash-tui, whose ui/widgets.rs holds shared widget helpers. These end a cut string with an ellipsis and widgets.rs's trunc does not, so merging them changes what the managers show."
+
+[[group]]
+kind = "clone"
+name = "trunc, trunc_str"
+locations = [
+  "crates/rocm-dash-tui/src/ui/tabs/bench.rs",
+  "crates/rocm-dash-tui/src/ui/widgets.rs",
+]
+reason = "ui/widgets.rs already exports trunc with the same body, and tabs/bench.rs keeps its own copy as trunc_str; both are in rocm-dash-tui."
+
+[[group]]
+kind = "clone"
+name = "write_line"
+locations = [
+  "crates/rocm-dash-daemon/src/transport.rs",
+  "crates/rocm-dash-tui/src/transport.rs",
+]
+reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neither may take it from rocm-core: crates/rocm-dash-tui must not depend on it and rocm-dash-daemon has no normal edge to it (xtask/src/crate_edges.rs; the daemon lists rocm-core as a dev-dependency only). The one crate both depend on, rocm-dash-core, has no tokio dependency (crates/rocm-dash-core/Cargo.toml), and these functions use tokio. The module doc of crates/rocm-dash-tui/src/transport.rs names a shared crate as the later refactor."
+
+[[group]]
+kind = "shadow"
+name = "format_bytes"
+locations = [
+  "apps/rocm/src/model_catalog_text.rs",
+  "crates/rocm-core/src/disk_space.rs",
+]
+reason = "The two print different text: rocm-core's writes B and goes up to TiB, the CLI's writes bytes and stops at GiB, and the CLI's is used for the storage report and the automations history. Merging them changes output."
+
+[[group]]
+kind = "shadow"
+name = "parse"
+locations = [
+  "crates/rocm-core/src/os_release.rs",
+  "crates/rocm-dash-collectors/src/vllm_prom.rs",
+]
+reason = "Unrelated functions with a generic name: rocm-core's parses an os-release file and returns a map, the collectors' parses vLLM Prometheus text into an InstanceSample."
+
+[[group]]
+kind = "shadow"
+name = "parse_http_endpoint"
+locations = [
+  "crates/rocm-core/src/net.rs",
+  "engines/lemonade/src/state.rs",
+]
+reason = "The lemonade copy differs from rocm-core's only in lacking the check that returns None for an empty authority; the lemonade crate has a declared dependency on rocm-core."
+
+[[group]]
+kind = "shadow"
+name = "process_is_running"
+locations = [
+  "apps/rocm/src/comfyui/process.rs",
+  "crates/rocm-core/src/process.rs",
+]
+reason = "Separate implementations of one job: the ComfyUI version decides by platform and goes through windows_process_is_running and unix_process_is_running, rocm-core's probes the process directly. They are not interchangeable until their results are compared."
+
+[[group]]
+kind = "shadow"
+name = "terminate_process_tree"
+locations = [
+  "apps/rocm/src/comfyui/process.rs",
+  "crates/rocm-core/src/process.rs",
+]
+reason = "Separate implementations of one job that differ per platform in opposite directions. On Windows the ComfyUI version runs taskkill /T /F on the whole tree, while rocm-core's terminate_process terminates one process; on Linux rocm-core signals every process it collects with collect_process_tree, while the ComfyUI version runs kill on the root only. They are not interchangeable until their behavior is compared."
