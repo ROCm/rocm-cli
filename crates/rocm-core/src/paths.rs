@@ -402,9 +402,11 @@ impl AppPaths {
 
     /// Where engine virtualenvs live, honouring `ROCM_CLI_ENGINE_ENVS_ROOT`.
     ///
-    /// Read-side of a write-only contract at present: `apps/rocm` exports this
-    /// key into the children it spawns, and this is the only code that reads it
-    /// back, so no in-tree production path reaches here today. That predates
+    /// Mostly the read-side of a write-only contract: `apps/rocm` exports this
+    /// key into the children it spawns, and an engine process honours it.
+    /// `rocm diagnose` reads it too, to tell an activated engine environment
+    /// from a project's (`ManagedEnvironments` in apps/rocm's
+    /// `diagnose_cmd.rs`). The contract predates
     /// the seam below and is deliberate — the key exists for an engine process
     /// to honour. Being `pub` says nothing either way: `unreachable_pub` is
     /// switched off workspace-wide (see the root `Cargo.toml`), so nothing warns

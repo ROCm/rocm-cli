@@ -183,6 +183,8 @@ case "$*" in
       exit 1
     fi ;;
   *find_spec*) echo '{{"present": true, "version": "0.29.1"}}' ;;
+  # The flash-attn check an install on a ROCm 10.x line also runs: this runtime holds none.
+  *flash_attn_2_cuda*) echo 'ROCM_CLI_FLASH_ATTN_SMOKE {{"stage": "not_installed"}}' ;;
 esac
 exit 0
 "#

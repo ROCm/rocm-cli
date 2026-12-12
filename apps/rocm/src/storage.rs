@@ -23,15 +23,17 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
+use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, require_yes_or_interactive_with};
 use serde::Serialize;
 
-use crate::cli_report::{JsonOrText, print_json_or_text};
+use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
-use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, confirm_uninstall, remove_path};
+use crate::uninstall_plan::{
+    UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
+};
 use crate::{StorageCommand, format_bytes, therock};
 
 /// Recent installs kept per retention bucket by default (see
@@ -1111,10 +1113,33 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    if require_yes_or_interactive(yes, action)? {
+    approved_with(action, yes, interactive_terminal, confirm_proceeding_with)
+}
+
+/// [`approved`] with the terminal probe and the way to ask passed in, so a test
+/// can take either side of the probe and either answer. `confirm` is given
+/// `action`, which is what the question names.
+fn approved_with(
+    action: &str,
+    yes: bool,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    if require_yes_or_interactive_with(yes, action, interactive)? {
         return Ok(true);
     }
-    confirm_uninstall()
+    confirm(action)
+}
+
+/// What `rocm storage report` prints, for a caller that hands the output on
+/// instead of printing it: the assistant's in-process read-only commands.
+///
+/// The config is loaded as strictly as [`storage`] loads it, so an unparseable
+/// one is an error here too rather than a report with its runtimes unmarked.
+pub(crate) fn report_output(paths: &AppPaths, json: bool) -> Result<String> {
+    let config = RocmCliConfig::load(paths)?;
+    let report = build_report(paths, &config)?;
+    json_or_text_string(json, &report)
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
@@ -1251,7 +1276,6 @@ mod properties;
 mod tests {
     use super::*;
     use crate::test_support::{PROCESS_ENV_TEST_LOCK, TestRoot};
-    use rocm_core::interactive_terminal;
 
     /// [`super::build_report`] with the two caches it shares with other tools
     /// pinned to empty directories, through `UV_CACHE_DIR` and `HF_HOME`.
@@ -1263,6 +1287,13 @@ mod tests {
     /// `PROCESS_ENV_TEST_LOCK`, the lock the crate's other tests that set
     /// these variables would take.
     fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<StorageReport> {
+        with_empty_shared_caches(|| super::build_report(paths, config))?
+    }
+
+    /// Runs `body` with the two shared caches pinned to empty directories, under
+    /// `PROCESS_ENV_TEST_LOCK`: the variables are process-wide, so a test that
+    /// measures them must not run beside one that sets them.
+    fn with_empty_shared_caches<T>(body: impl FnOnce() -> T) -> Result<T> {
         let caches = TestRoot::new("storage-shared-caches");
         let _lock = PROCESS_ENV_TEST_LOCK
             .lock()
@@ -1271,7 +1302,79 @@ mod tests {
             ("UV_CACHE_DIR", caches.join("uv")),
             ("HF_HOME", caches.join("huggingface")),
         ])?;
-        super::build_report(paths, config)
+        Ok(body())
+    }
+
+    /// `rocm storage report` for the assistant: the text the CLI prints, and the
+    /// JSON when `--json` is given. It used to be refused as "unsupported
+    /// in-process" although both classifiers call it read-only.
+    #[test]
+    fn assistant_storage_report_runs_in_process_as_text_and_json() -> Result<()> {
+        let (_root, paths) = test_paths("assistant-storage-report");
+        let run = |items: &[&str]| {
+            let args: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            crate::chat::run_rocm_read_only_in_process(&paths, &args)
+        };
+
+        with_empty_shared_caches(|| {
+            let text = run(&["storage", "report"]).expect("storage report runs in-process");
+            assert!(
+                text.contains("disk space used by ROCm CLI")
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err(),
+                "not the text form of the storage report:\n{text}"
+            );
+            assert_eq!(
+                run(&["storage"]).expect("bare storage is the report"),
+                text,
+                "`rocm storage` is `rocm storage report`"
+            );
+
+            let json = run(&["storage", "report", "--json"]).expect("the JSON form runs");
+            let document: serde_json::Value =
+                serde_json::from_str(&json).unwrap_or_else(|error| panic!("{error}:\n{json}"));
+            assert!(
+                document["rocm_cli"].is_array() && json.ends_with('\n'),
+                "not the JSON `rocm storage report --json` prints:\n{json}"
+            );
+
+            // The verbs that delete have no arm, and neither does a flag the
+            // report does not have: nothing is guessed at.
+            for items in [
+                &["storage", "remove-downloads"][..],
+                &["storage", "remove-old-installs"],
+                &["storage", "report", "--keep", "2"],
+            ] {
+                let error = run(items).expect_err("not a read-only storage command");
+                assert!(
+                    error.to_string().contains("unsupported in-process"),
+                    "{items:?}: {error:#}"
+                );
+            }
+        })
+    }
+
+    /// The report the assistant gets, through the executor it runs commands with,
+    /// is built from the settings as strictly as the command builds it: a settings
+    /// file that does not parse is an error naming the repair, not a report with
+    /// the runtimes unmarked.
+    #[test]
+    fn the_assistants_storage_report_refuses_an_unparseable_config_like_the_command() -> Result<()>
+    {
+        let (_root, paths) = test_paths("assistant-storage-corrupt-config");
+        let config_path = paths.config_path();
+        std::fs::create_dir_all(config_path.parent().expect("settings file has a folder"))?;
+        std::fs::write(&config_path, "{ this is not json")?;
+
+        let args = vec!["storage".to_owned(), "report".to_owned()];
+        let error =
+            with_empty_shared_caches(|| crate::chat::run_rocm_read_only_in_process(&paths, &args))?
+                .expect_err("a corrupt config must be an error");
+
+        assert!(
+            format!("{error:#}").contains("Repair that file"),
+            "not the settings error `rocm storage` gives: {error:#}"
+        );
+        Ok(())
     }
 
     /// Variables set to directories it creates, and restored on drop.
@@ -2638,11 +2741,50 @@ mod tests {
     /// deletion, so it is worth a test of its own.
     #[test]
     fn removal_requires_yes_when_there_is_no_terminal_to_prompt() {
-        assert!(approved("removing old ROCm installs", true).is_ok_and(|approved| approved));
-        if !interactive_terminal() {
-            let error = approved("removing old ROCm installs", false)
-                .expect_err("must refuse without --yes outside a terminal");
-            assert!(error.to_string().contains("requires --yes"));
+        let asked = |_: &str| -> Result<bool> { panic!("nobody is there to ask") };
+        assert!(
+            approved_with("removing old ROCm installs", true, || false, asked)
+                .is_ok_and(|approved| approved)
+        );
+        let error = approved_with("removing old ROCm installs", false, || false, asked)
+            .expect_err("must refuse without --yes outside a terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("requires --yes outside an interactive terminal"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_asks_naming_what_is_removed_and_the_answer_decides() {
+        for (action, answer) in [
+            ("removing old ROCm installs", true),
+            ("removing downloaded files", false),
+        ] {
+            let mut asked_about = None;
+            let approved = approved_with(
+                action,
+                false,
+                || true,
+                |named| {
+                    asked_about = Some(named.to_owned());
+                    Ok(answer)
+                },
+            )
+            .unwrap();
+            assert_eq!(approved, answer);
+            assert_eq!(asked_about.as_deref(), Some(action));
         }
+        // `--yes` approves without probing for a terminal or asking.
+        assert!(
+            approved_with(
+                "removing downloaded files",
+                true,
+                || panic!("--yes must not probe for a terminal"),
+                |_| panic!("--yes must not ask"),
+            )
+            .unwrap()
+        );
     }
 }

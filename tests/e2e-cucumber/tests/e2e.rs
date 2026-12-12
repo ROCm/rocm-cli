@@ -76,6 +76,9 @@ pub struct E2eWorld {
     /// scenario. Kept on the World so it remains alive while the real `rocm`
     /// subprocess downloads.
     pub paced_download_server: Option<PacedDownloadServer>,
+    /// The stand-in Lemonade server the backend-install scenarios script. Held on
+    /// the World so it keeps answering while the real `rocm serve` runs.
+    pub fake_lemond: Option<e2e_cucumber::fake_lemond_install::FakeLemond>,
     /// The port a stand-in for a running ComfyUI answers on. Held on the World
     /// so the port keeps answering, as a started ComfyUI's does, for the rest
     /// of the scenario.
@@ -134,6 +137,10 @@ pub struct E2eWorld {
     /// its stderr by the first step that follows that advice, so later steps
     /// can follow it again after other commands have replaced `cli_stderr`.
     pub suggested_data_dir: Option<String>,
+    /// The folder of the project Python environment a diagnose scenario
+    /// planted, when it is not the default one (`project_python_env` in the
+    /// diagnose steps).
+    pub project_python_env: Option<PathBuf>,
     /// The file a refusal told the user to rename and the name to give it,
     /// read from its stderr by the step that checks the refusal, for the step
     /// that follows that advice after other commands have replaced `cli_stderr`.
@@ -202,6 +209,10 @@ pub struct E2eWorld {
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
     pub command_env: Vec<(&'static str, std::ffi::OsString)>,
+    /// Variables the next `rocm` invocation is run without, though the runner has
+    /// them. Consumed by [`run_rocm_with_scenario_env`] like `command_env`, and
+    /// applied before it, so a scenario can remove a variable and then set it.
+    pub command_env_remove: Vec<&'static str>,
     /// The working directory for this scenario's next `rocm` invocation, for a
     /// scenario whose subject is what the CLI finds in the directory it is run
     /// from. Consumed by [`run_rocm_with_scenario_env`] like `command_env`; `None`
@@ -446,6 +457,7 @@ impl Default for E2eWorld {
             lemonade_protocol: None,
             artifact_server: None,
             paced_download_server: None,
+            fake_lemond: None,
             comfyui_port_listener: None,
             automatic_port_guard: None,
             hub_requests: None,
@@ -464,6 +476,7 @@ impl Default for E2eWorld {
             serve_runs: None,
             cli_elapsed: None,
             suggested_data_dir: None,
+            project_python_env: None,
             suggested_settings_rename: None,
             concurrent_settings_findings: None,
             remote_env: Vec::new(),
@@ -477,6 +490,7 @@ impl Default for E2eWorld {
             expect_xfail: false,
             listing_gpu_memory_kind: None,
             command_env: Vec::new(),
+            command_env_remove: Vec::new(),
             command_dir: None,
             route_statuses: Vec::new(),
             tui: None,
@@ -634,6 +648,9 @@ impl E2eWorld {
     }
 
     pub fn isolate_cmd(&self, cmd: &mut std::process::Command) {
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         for (key, value) in self.isolate_env() {
             cmd.env(key, value);
         }
@@ -951,6 +968,7 @@ impl Drop for E2eWorld {
         self.lemonade_protocol.take();
         self.artifact_server.take();
         self.paced_download_server.take();
+        self.fake_lemond.take();
         // A scenario that ran `rocm serve --managed` left a DETACHED supervisor +
         // engine process (vLLM / llama-server) that outlives this harness — the
         // TempDir drop below removes the on-disk record but never kills those
@@ -1030,6 +1048,9 @@ fn stop_managed_services(
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
         // subset of it: the cache directory in particular is not always
         // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
@@ -1197,6 +1218,9 @@ pub fn run_rocm_bounded_in(
     let err_path = dir.path().join("stderr");
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(args);
+    for key in AMBIENT_ENV_TO_CLEAR {
+        cmd.env_remove(key);
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -1251,6 +1275,47 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
         rc == 0,
         "{}",
         cli_failure_report(args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
+/// The two folders `rocm storage report` measures that other tools share: the
+/// scenario's own empty `uv` cache and Hugging Face home.
+///
+/// Without them the report walks the host's real `~/.cache/uv` and
+/// `~/.cache/huggingface`, which hold gigabytes on a runner or a workstation.
+/// The walk runs inside a step, and a step blocks the one thread every
+/// concurrent scenario is polled on, so a slow walk stalled every dashboard
+/// scenario beside it for minutes (see [`e2e_cucumber::polled_deadline`]). The
+/// shared-cache lanes point both at one persistent directory (see
+/// [`E2eWorld::isolate_env`]); this overrides that too, because the report
+/// scenarios assert on the report's own rows and none of them wants a model
+/// cache in it.
+pub fn storage_report_cache_dirs(world: &E2eWorld) -> (PathBuf, PathBuf) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path();
+    (root.join("uv-cache"), root.join("hf-home"))
+}
+
+/// Run `rocm storage report` against this scenario's own copies of the caches
+/// it shares with other tools ([`storage_report_cache_dirs`]), and panic with
+/// the diagnostic bundle if it exits non-zero.
+pub fn run_storage_report(world: &E2eWorld) -> String {
+    let (uv, hf) = storage_report_cache_dirs(world);
+    let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
+    let args = ["storage", "report"];
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &args,
+        &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
+    );
+    assert!(
+        rc == 0,
+        "{}",
+        cli_failure_report(&args, rc, &stdout, &stderr)
     );
     stdout
 }
@@ -1336,6 +1401,19 @@ pub fn run_rocm_with_env(
     run_rocm_with_env_and_unset(world, args, envs, &[])
 }
 
+/// Shell variables cleared from every command a scenario runs, and from the
+/// shell a PTY session inherits.
+///
+/// An activated Python environment (`VIRTUAL_ENV`) makes `rocm diagnose` print a
+/// hint on stderr, and the other two change which Python the CLI uses and where
+/// it looks for its own environments. A scenario that wants one sets it through
+/// `command_env`.
+pub const AMBIENT_ENV_TO_CLEAR: [&str; 3] = [
+    "VIRTUAL_ENV",
+    "ROCM_CLI_PYTHON",
+    rocm_core::ENGINE_ENVS_ROOT_ENV,
+];
+
 /// Like [`run_rocm_with_env`], but first removes each of `unset` from the env.
 ///
 /// For a scenario about what the CLI resolves when one of the
@@ -1368,6 +1446,38 @@ pub fn run_rocm_with_env_and_unset(
         String::from_utf8_lossy(&output.stderr).to_string(),
         rc,
     )
+}
+
+/// Runs `command` as the assistant's `rocm_command` tool does.
+///
+/// It goes through the hidden `rocm mcp-call` the chat and the dashboard use,
+/// and returns what the command printed, then what `mcp-call` wrote to stderr,
+/// then its exit code.
+///
+/// The printed text is the tool result's `structuredContent.stdout`. It is empty
+/// when the call failed or its result is not JSON, so a scenario that expects
+/// output fails on that rather than on a parse error here, and the stderr says
+/// why.
+pub fn run_assistant_rocm_command(
+    world: &E2eWorld,
+    command: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    let arguments = serde_json::json!({ "args": command }).to_string();
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        envs,
+    );
+    let printed = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|result| {
+            result["structuredContent"]["stdout"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    (printed, stderr, rc)
 }
 
 /// Like [`run_rocm`], but without `ROCM_CLI_DATA_DIR`, so the CLI has to work
@@ -1481,6 +1591,9 @@ fn scenario_command(world: &mut E2eWorld, args: &[&str]) -> (std::process::Comma
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     world.isolate_cmd(&mut cmd);
+    for key in std::mem::take(&mut world.command_env_remove) {
+        cmd.env_remove(key);
+    }
     for (key, value) in std::mem::take(&mut world.command_env) {
         cmd.env(key, value);
     }

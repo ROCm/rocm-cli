@@ -39,6 +39,11 @@ about the machine running the command and not the one `--distro` names.
 adds the `model` object below.
 
 `--top N` limits the text report to N matches; the JSON is not limited by it.
+`--python PATH` (an interpreter, or the environment folder holding one) points
+the framework checks at a Python environment an app brings with it rather than
+the managed runtime's or the one on `PATH`. An activated environment
+(`VIRTUAL_ENV`) is never read that way: a note on stderr names the `--python`
+command for it. `--python` cannot be combined with `--distro` or `--report`.
 `--distro [NAME]` diagnoses a WSL distribution from the Windows host: its result
 describes the distribution, and its fixes are not run from the host
 ([SKILL.md](SKILL.md), step 3). It examines the distribution's WSL facts only:
@@ -65,6 +70,13 @@ that were ignored.
 - `out_of_scope` — set when the host's platform family has no catalog entries at all,
   and then `matched` is empty. Linux, Windows and WSL2 each have entries, so it does
   not fire on them.
+- `python_environment` — JSON null unless the framework checks read a project
+  environment (`--python`): `{ interpreter, source, torch_version,
+  torch_build, directml, hip_library }`. `torch_build` is `hip=<version>`,
+  `cuda=<version>`, or empty for a CPU-only torch, and `torch_version` and
+  `torch_build` are both empty when no torch could be read there; `hip_library`
+  is the HIP runtime library that torch loaded, empty when none was found. Run any `pip`
+  step a fix prints as that `interpreter`.
 - `route_when_no_match` — `{ target, url }`, the upstream tracker for when
   `has_match` is false. [Framework routing](#framework-routing) lists what it returns.
 - `model` — set only when `--model <ref>` was passed; otherwise not set. Answers
@@ -194,12 +206,12 @@ when it fires: the CLI's score and the entry's `evidence` decide, so read
 | `fix-5-amdgpu-load` | linux | `amdgpu` module not loaded (or blacklisted) | "ROCk module is NOT loaded", blacklist entry, Secure Boot | print-only |
 | `fix-6-path` | linux/windows/wsl | ROCm/HIP binaries not on PATH after install | `rocminfo: command not found`, `hipInfo` missing from PATH | auto |
 | `fix-7-stale-repos` | linux | Stale/conflicting APT/DNF/zypper repos from prior installer runs | apt 404 `repo.radeon.com`, unmet deps, ≥2 ROCm repo files | print-only |
-| `fix-8-wheel-rocm` | linux/windows/wsl | Framework wheel built for a different ROCm X.Y release than the system | `libamdhip64.so.X` / `amdhip64_X.dll` load failure | print-only |
+| `fix-8-wheel-rocm` | linux/windows/wsl | Framework wheel not built for the system's ROCm X.Y release | `libamdhip64.so.X` / `amdhip64_X.dll` load failure; with `--python`, a CPU-only, DirectML or CUDA torch beside an AMD GPU | print-only |
 | `fix-9-igpu-dgpu` | linux/windows | iGPU enumerated alongside dGPU, destabilising the runtime | APU + discrete AMD present, no `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` (Linux only) or `CUDA_VISIBLE_DEVICES` set, crash/segfault, an ISA error where torch covers only the discrete GPU | needs-arg |
 | `fix-10-container` | linux | Container can't see `/dev/kfd` or `/dev/dri/renderD*` | running in docker/podman, kfd/render devices missing | print-only |
 | `fix-11-iommu` | linux | Multi-GPU hang with IOMMU enabled | ≥2 AMD GPUs, `iommu=` not `pt`, hang/deadlock/timeout | print-only |
 | `fix-12-installer` | linux | Repo-native package-manager install left a broken DKMS / repo state | dpkg half-configured, DKMS build failure, dpkg/apt error | print-only |
-| `fix-13-hip-sdk-missing` | windows | HIP SDK not installed | no HIP SDK under Program Files (or `hipInfo.exe` missing from its `bin`) while something on the host calls into HIP; `amdhip64` not found, `HIP_PATH` not set. A Vulkan-backed engine (the Lemonade default) or a managed-runtime wheel needs no system SDK, so its absence is not evidence there | print-only |
+| `fix-13-hip-sdk-missing` | windows | HIP SDK not installed | no HIP SDK under Program Files (or `hipInfo.exe` missing from its `bin`) while something on the host calls into HIP; `amdhip64` not found, `HIP_PATH` not set. A Vulkan-backed engine (the Lemonade default), a managed-runtime wheel, or a torch from `--python` that loads a HIP library of its own needs no system SDK, so its absence is not evidence there | print-only |
 | `fix-14-adrenalin-too-old` | windows | Adrenalin / kernel-mode driver too old for the HIP SDK | `hipInfo` can't enumerate, "driver too old", HSA "no agents found" | print-only |
 | `fix-15-msvc-redist` | windows | MSVC runtime missing (programs that link it, such as the HIP SDK DLLs and the llama.cpp server, can't load) | `vcruntime140.dll` / `vcruntime140_1.dll` missing | print-only |
 | `fix-16-vllm-oom` | linux/wsl | vLLM ran out of GPU memory at startup. Its own default reserves ~90% of the GPU's TOTAL VRAM for its KV cache, and on a GPU that shares system memory (an APU) `rocm serve` already reserves 0.3 when no value was chosen, so there the reservation to lower is that 0.3 | vLLM engine start fails with an out-of-memory error; the GPU is shared/busy, or the model does not fit | print-only |

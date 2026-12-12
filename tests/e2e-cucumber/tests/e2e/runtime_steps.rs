@@ -966,8 +966,9 @@ fn active_runtime_version(world: &E2eWorld) -> String {
 /// warnings) while still printing no "Aligned ..." line, so absence of that
 /// line alone cannot distinguish a
 /// failed-restore from an honestly untouched pin -- hence also checking for
-/// the revert path's own "could not align ... reverting" warning, which does
-/// fire whenever a restore was attempted. `--reinstall` (the When's own
+/// the revert path's own warnings: "could not align ... falling back" after a
+/// restore that worked, and "could not restore ..." after one that failed, so
+/// between them one fires whenever a restore was attempted. `--reinstall` (the When's own
 /// mechanism) always re-extracts the packaged embeddable first, and the
 /// disabled gate returns before any write to `backend_versions.json` at all
 /// (see `prepare_llamacpp_backend_for_active_rocm_impl`'s early return, the
@@ -985,6 +986,10 @@ async fn assert_packaged_pin_survives(world: &mut E2eWorld) {
     assert!(
         !stderr.contains("could not align Lemonade's ROCm backend to"),
         "an alignment attempt ran (and failed) instead of never starting:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("could not restore Lemonade's default pinned backend version"),
+        "a revert ran (and failed to restore the pin) instead of no alignment starting:\n{stderr}"
     );
 
     let pinned_version = installed_therock_pin(output);

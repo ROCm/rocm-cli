@@ -1696,6 +1696,174 @@ Feature: Diagnosing failures and listing fixes
     When the user asks the CLI to diagnose that simulated machine, in machine-readable form
     Then the integrated-GPU entry does not say the runtime sees both AMD GPUs
 
+  # ROCMAI-915: an app that brings its own Python (ComfyUI, for one) can run a
+  # CPU-only torch while the GPU sits idle, and `rocm diagnose` read only the
+  # managed runtime's interpreter or the `python` on PATH. `--python` points
+  # the framework checks at the app's environment. The environment's
+  # interpreter is a stand-in that answers the torch probe as a CPU-only wheel
+  # does, and the GPU is planted in the kernel topology, so no lane needs a
+  # torch or a GPU. Linux only: the stand-in is a shell script. The planted
+  # root has no `/dev/dxg`, so a WSL2 lane examines the planted machine too.
+  @id:diagnose-python-flag-reads-a-project-envs-cpu-only-torch @requires-os:linux
+  Scenario: diagnose-111 - Diagnosing a project's own Python environment reports its CPU-only torch and which interpreter was read
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user diagnoses this machine for that Python environment
+    Then the report opens with that environment's interpreter, named by --python, and its CPU-only torch
+    And the wheel mismatch cause names the CPU-only torch and says to reinstall with the interpreter --python named
+    And the CLI does not suggest diagnosing the activated environment with --python
+
+  # The same environment, activated rather than named: `rocm diagnose` with no
+  # flag does not read it as a project environment. With no managed runtime its
+  # interpreter is first on PATH, so its torch is read as the PATH one: no
+  # report header for it, and none of the checks kept for a project
+  # environment, such as a CPU-only torch beside the AMD GPU. A note names the
+  # `--python` command that does. The environment's folder has a space in its
+  # path, so the command must be quoted to paste.
+  # The forms for Windows (cmd.exe, PowerShell, and the variable-name fallback
+  # for a path holding `$`, a backtick, `%` or `"`) have unit tests on the
+  # quoting function but no scenario of their own: the stand-in interpreter is
+  # a shell script and `Scripts\python.exe` cannot be one, so a Windows lane has
+  # no environment to activate without a real Python, which these lanes do not
+  # carry.
+  @id:diagnose-virtual-env-is-named-not-read @requires-os:linux
+  Scenario: diagnose-112 - Diagnosing from an activated Python environment names the command that checks it
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the report does not describe the activated environment as a project environment
+    And the CLI names the command that diagnoses the activated environment, ready to paste
+
+  # A path that holds no interpreter is refused rather than replaced by another
+  # one: the user asked about that environment by name.
+  @id:diagnose-python-flag-refuses-a-path-with-no-interpreter
+  Scenario: diagnose-113 - Naming a Python environment that holds no interpreter is refused
+    When the user diagnoses this machine for a Python environment that does not exist
+    Then the CLI refuses, naming the path where it found no Python interpreter
+
+  # `--python` reads an environment on this machine, so it is refused beside
+  # `--distro`, which examines another machine, and beside `--report`, whose
+  # payload describes the host and never one project. Both are usage errors
+  # refused before the path is looked at, so the environment need not exist and
+  # every lane runs them.
+  @id:diagnose-python-flag-is-refused-with-distro
+  Scenario: diagnose-114 - Naming a Python environment while examining another machine is refused
+    When the user names a Python environment together with --distro
+    Then the CLI refuses it as a usage error naming --python and --distro, before the path is looked at
+
+  @id:diagnose-python-flag-is-refused-with-report
+  Scenario: diagnose-115 - Naming a Python environment for a shared report is refused
+    When the user names a Python environment together with --report
+    Then the CLI refuses it as a usage error naming --python and --report, before the path is looked at
+
+  # What `rocm diagnose` prints stays ASCII (ROCMAI-543), or a Windows console
+  # on the OEM code page shows mojibake, and an environment's path is the
+  # user's: an accented user or project name puts one outside ASCII. The report
+  # escapes the letter; the hint names the `VIRTUAL_ENV` variable, since an
+  # escaped path would not paste back. Linux only, as diagnose-111 and
+  # diagnose-112 are.
+  @id:diagnose-python-flag-reports-a-non-ascii-path-in-ascii @requires-os:linux
+  Scenario: diagnose-116 - Diagnosing a Python environment in a folder with a non-ASCII name prints only ASCII
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the report names that environment's interpreter with the non-ASCII letter escaped, and prints only ASCII
+
+  @id:diagnose-virtual-env-with-a-non-ascii-path-is-named-through-the-variable @requires-os:linux
+  Scenario: diagnose-117 - An activated environment in a folder with a non-ASCII name is named through VIRTUAL_ENV
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment in a folder with a non-ASCII name, whose torch is a CPU-only build
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI names the command that diagnoses the activated environment through VIRTUAL_ENV, and prints only ASCII
+
+  # A fix command naming that kind of folder cannot be both ASCII and runnable:
+  # pasted, the escaped name adds a folder that does not exist. fix-6 builds its
+  # `export PATH` line from the ROCm install, so the install is planted in such
+  # a folder; the line is printed escaped and commented out, and `--json` from
+  # the same command holds it as built.
+  @id:diagnose-a-fix-command-naming-a-non-ascii-folder-is-commented-out @requires-os:linux
+  Scenario: diagnose-118 - A fix command that names a folder with a non-ASCII name is printed commented out, and --json holds it
+    Given a simulated Linux machine with ROCm missing from PATH
+    And the ROCm install it names is in a folder with a non-ASCII name
+    When the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON
+    Then the PATH cause prints its commands naming that folder escaped and commented out, and prints only ASCII
+    And the JSON from the same diagnosis holds those commands with the folder's real name
+
+  # The other two builds with no ROCm in them: a CUDA wheel, and a CPU-only one
+  # that runs on DirectML. Each is a different cause text for the same fix.
+  @id:diagnose-python-flag-reads-a-project-envs-cuda-torch @requires-os:linux
+  Scenario: diagnose-119 - Diagnosing a project's own Python environment reports its CUDA torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the CUDA torch and says to reinstall with the interpreter --python named
+
+  @id:diagnose-python-flag-reads-a-project-envs-directml-torch @requires-os:linux
+  Scenario: diagnose-120 - Diagnosing a project's own Python environment reports its DirectML torch
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build with torch-directml beside it
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause names the DirectML torch and says to reinstall with the interpreter --python named
+
+  # The recipe `rocm fix fix-1-arch` prints is what a diagnosis of a torch read
+  # from `--python` points at, and its `pip` lines are bare: they change
+  # whichever environment is on PATH. Its notes say to run them as the
+  # interpreter of the environment the diagnosis read.
+  @id:diagnose-arch-fix-notes-name-the-interpreter-for-pip
+  Scenario: diagnose-121 - The arch fix's notes tell the user to run its pip lines as the interpreter of the environment that was diagnosed
+    Given a user who has chosen a known fix
+    When the user previews that fix without applying it
+    Then the printed notes say to run its pip lines as the diagnosed environment's interpreter
+
+  # An environment the CLI itself manages is activated by `rocm engines shell`
+  # and by a ComfyUI launch, and is the managed runtime's business, so the
+  # note about `--python` is left out. Two places hold one: the CLI's data
+  # folder, and the engine environments' root, which the
+  # ROCM_CLI_ENGINE_ENVS_ROOT variable moves elsewhere. diagnose-112 is the
+  # control: the same environment, kept anywhere else, is named.
+  @id:diagnose-virtual-env-in-the-data-folder-gets-no-hint @requires-os:linux
+  Scenario: diagnose-122 - Diagnosing from an activated environment in the CLI's own data folder does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept in the CLI's own data folder
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  @id:diagnose-virtual-env-under-the-engine-environments-root-gets-no-hint @requires-os:linux
+  Scenario: diagnose-123 - Diagnosing from an activated environment under the engine environments' root does not suggest --python
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a project Python environment whose torch is a CPU-only build, kept under the engine environments' root
+    And the user has activated that Python environment
+    When the user asks the CLI to diagnose that machine's state
+    Then the CLI does not suggest diagnosing the activated environment with --python
+
+  # A CUDA torch beside an AMD GPU is the wheel mismatch of diagnose-119, unless
+  # an NVIDIA GPU is in the machine too: the torch may be meant for that card,
+  # so the cause is not raised. The machine of diagnose-119 with an NVIDIA GPU
+  # on its PCI bus added is the control.
+  @id:diagnose-python-flag-leaves-a-cuda-torch-beside-an-nvidia-gpu-alone @requires-os:linux
+  Scenario: diagnose-124 - A project environment's CUDA torch is not reported as a wheel mismatch on a machine that also has an NVIDIA GPU
+    Given a machine with an AMD GPU planted in its kernel topology and an NVIDIA GPU on its PCI bus
+    And a project Python environment whose torch is a CUDA build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported
+
+  # A device-visibility variable picks the GPU torch runs on, which `rocm
+  # diagnose` cannot read. With a second AMD GPU that ROCm has no build for, the
+  # CPU-only torch of diagnose-111 may be running on that one, so no ROCm
+  # reinstall is named for it. diagnose-111 is the control: the same machine
+  # and torch without the second GPU.
+  @id:diagnose-python-flag-names-no-reinstall-behind-a-device-list-that-may-pick-an-unbuilt-gpu @requires-os:linux
+  Scenario: diagnose-125 - A project environment's CPU-only torch is not reported as a wheel mismatch when a device list may leave a GPU ROCm has no build for
+    Given a machine with an AMD GPU planted in its kernel topology
+    And a second AMD GPU that ROCm has no build for planted beside it, with the HIP device list set to pick one
+    And a project Python environment whose torch is a CPU-only build
+    When the user diagnoses this machine for that Python environment
+    Then the wheel mismatch cause is not reported
+
   # ROCMAI-912. An integrated GPU has no VRAM of its own: what it may allocate
   # is capped by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) and
   # by the BIOS carve-out. The two kernel parameters are in different units, so
@@ -1721,12 +1889,12 @@ Feature: Diagnosing failures and listing fixes
   # (`a_consistent_but_small_pair_scores_nothing_and_the_entry_says_so` in
   # `crates/rocm-core/src/diagnose/linux.rs`): it is a negative on a host shape
   # no fixture here plants, since these hosts carry either 128 GiB or, in
-  # diagnose-114, no parameters at all.
+  # diagnose-129, no parameters at all.
   #
   # Run this cluster alone with
   # `cargo xtask e2e -- -n 'diagnose-(9[89]|10[0128]) '`.
   @id:diagnose-apu-page-limit-caps-the-aperture @requires-os:linux
-  Scenario: diagnose-111 - An integrated GPU whose page limit undercuts its aperture is told which one decides
+  Scenario: diagnose-126 - An integrated GPU whose page limit undercuts its aperture is told which one decides
     Given an integrated-GPU machine whose GTT aperture and TTM page limit disagree with each other
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI names the page limit as the ceiling that really applies
@@ -1734,12 +1902,12 @@ Feature: Diagnosing failures and listing fixes
     And the BIOS carve-out is given as advice rather than as a command to run
     And the report does not blame a discrete card the machine does not have
 
-  # The other direction, and the reason diagnose-111 means anything: the same
+  # The other direction, and the reason diagnose-126 means anything: the same
   # planted machine with a page limit that covers its aperture, and the same
   # clean kernel log, is correctly configured. An entry that fired on the mere
-  # presence of the parameters would pass diagnose-111 and fail here.
+  # presence of the parameters would pass diagnose-126 and fail here.
   @id:diagnose-apu-agreeing-limits-are-not-a-fault @requires-os:linux
-  Scenario: diagnose-112 - An integrated GPU whose two limits agree is not told to change them
+  Scenario: diagnose-127 - An integrated GPU whose two limits agree is not told to change them
     Given an integrated-GPU machine whose GTT aperture and TTM page limit agree
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then no unified-memory cause is reported for that machine
@@ -1755,7 +1923,7 @@ Feature: Diagnosing failures and listing fixes
   # failure from an earlier run is not there to find. The report must say the
   # recent log was read rather than that the machine never failed.
   @id:diagnose-apu-svm-mapping-failure-is-detected @requires-os:linux
-  Scenario: diagnose-113 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
+  Scenario: diagnose-128 - An SVM mapping failure in the kernel log is reported, and its absence is not over-claimed
     Given an integrated-GPU machine whose kernel log reports an SVM mapping failure
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI reports the kernel's own SVM mapping failure as the cause
@@ -1773,7 +1941,7 @@ Feature: Diagnosing failures and listing fixes
   # is refused by arithmetic and would pass even if the floor did not exist.
   # Neither kernel parameter is set, which is the state such a machine ships in.
   @id:diagnose-apu-too-small-for-an-aperture @requires-os:linux
-  Scenario: diagnose-114 - An integrated GPU with too little RAM is told so instead of being given a figure
+  Scenario: diagnose-129 - An integrated GPU with too little RAM is told so instead of being given a figure
     Given an integrated-GPU machine with too little RAM to be given an aperture
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI declines to name an aperture and says the machine is too small
@@ -1785,10 +1953,10 @@ Feature: Diagnosing failures and listing fixes
   # attribute it to the APU -- the finding is still worth making, and the
   # alternative of suppressing it on every mixed machine loses a real diagnosis.
   #
-  # The parameters disagree exactly as in diagnose-111, so the only difference
+  # The parameters disagree exactly as in diagnose-126, so the only difference
   # between the two scenarios is the second card and the sentence it buys.
   @id:diagnose-apu-discrete-card-ambiguity-is-disclosed @requires-os:linux
-  Scenario: diagnose-115 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
+  Scenario: diagnose-130 - A discrete card beside the integrated one is disclosed as a possible owner of the fault
     Given an integrated-GPU machine that also carries a discrete AMD card
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the CLI names the page limit as the ceiling that really applies
@@ -1814,7 +1982,7 @@ Feature: Diagnosing failures and listing fixes
   # Run the repository cluster alone with
   # `cargo xtask e2e -- -n 'diagnose-(56|10[3-7]) '`.
   @id:diagnose-a-bare-repository-answers-for-every-quantization
-  Scenario: diagnose-116 - A repository named without a quantization is answered for every quantization it publishes
+  Scenario: diagnose-131 - A repository named without a quantization is answered for every quantization it publishes
     Given a Hugging Face repository publishing three quantizations and a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then every quantization is answered in its own right, smallest first, and the projector is not among them
@@ -1839,7 +2007,7 @@ Feature: Diagnosing failures and listing fixes
   # the hub's own refusal from the clock. Said here so that comparing the three
   # reasons against this file does not read as two of them being forgotten.
   @id:diagnose-a-repository-past-the-probe-cap-says-which-were-not-read
-  Scenario: diagnose-117 - A repository with more quantizations than one command reads stops asking and says which it did not read
+  Scenario: diagnose-132 - A repository with more quantizations than one command reads stops asking and says which it did not read
     Given a Hugging Face repository publishing fifteen quantizations
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the quantizations past the cap are reported as not estimated, with the reason
@@ -1852,20 +2020,20 @@ Feature: Diagnosing failures and listing fixes
   # list alone settles it, as diagnose-52 relies on for a projector named
   # exactly.
   @id:diagnose-a-repository-of-only-projectors-has-nothing-to-size
-  Scenario: diagnose-118 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
+  Scenario: diagnose-133 - A repository whose only GGUF files are multimodal projectors is told it holds no language model
     Given a Hugging Face repository that holds only a multimodal projector
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no language model, and no header was read
 
   # The two sentences a person reads off a repository answer, and the only ones
   # of it a machine never sees: the heading above the table and the plan under
-  # it. diagnose-116 to diagnose-118 ask in `--json`, where no heading is
+  # it. diagnose-131 to diagnose-133 ask in `--json`, where no heading is
   # rendered, and they plant no GPU -- so on a hosted runner nothing is
   # measured, every row reads "not compared", and both sentences take their
   # other branch. Neither was reached by any scenario before this one.
   #
   # So this plants a discrete card with memory of its own, and asks the
-  # fifteen-quantization repository of diagnose-117 in the form a person reads.
+  # fifteen-quantization repository of diagnose-132 in the form a person reads.
   # Both halves of the fixture are load-bearing. The card is what makes the
   # rows comparisons rather than bare requirements, so the heading exists at
   # all; and the cap leaves three of the fifteen unread, which is what makes
@@ -1879,7 +2047,7 @@ Feature: Diagnosing failures and listing fixes
   # card is planted through re-roots Linux paths only. It is otherwise ungated
   # and runs on the blocking mock lane.
   @id:diagnose-a-repository-answer-counts-and-plans-from-what-it-compared @requires-os:linux
-  Scenario: diagnose-119 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
+  Scenario: diagnose-134 - A repository answer on a machine with measurable memory counts and plans from what it actually compared
     Given a Hugging Face repository publishing fifteen quantizations
     And a machine whose only GPU is a discrete card with memory of its own
     When the user asks the CLI whether that repository would run, and reads the report
@@ -1888,7 +2056,7 @@ Feature: Diagnosing failures and listing fixes
 
   # The other kind of nothing, and the likeliest one to meet a real user: an
   # ordinary repository that publishes no GGUF at all, named with
-  # `--model owner/repo` by someone who assumed it held one. diagnose-118 is
+  # `--model owner/repo` by someone who assumed it held one. diagnose-133 is
   # its sibling and covers the projectors-only half of the same branch; this is
   # the half that says "no GGUF file" instead, and the two send a reader
   # somewhere different -- "convert or find a GGUF build" against "this one has
@@ -1896,13 +2064,13 @@ Feature: Diagnosing failures and listing fixes
   #
   # It reads no header either, for the same reason: the file list settles it.
   @id:diagnose-a-repository-with-no-gguf-file-has-nothing-to-size
-  Scenario: diagnose-120 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
+  Scenario: diagnose-135 - A repository that publishes no GGUF file at all is told so, rather than told it holds only projectors
     Given a Hugging Face repository that publishes no GGUF file at all
     When the user asks the CLI whether that repository would run, in machine-readable form
     Then the CLI says the repository holds no GGUF file, and no header was read
 
   # The third of the three answers the kernel-log read can give, and the only
-  # one with no scenario until now: not "a failure was found" (diagnose-113's
+  # one with no scenario until now: not "a failure was found" (diagnose-128's
   # first half) and not "the window was read and held none" (its second), but
   # "there was no window". The code keeps the three apart deliberately --
   # `svm_evidence`'s own comment says so -- because the claim being corrected
@@ -1916,18 +2084,18 @@ Feature: Diagnosing failures and listing fixes
   # separates "could not be read" from "read, and empty" -- a fake exiting 0
   # with no output would plant the clean case and prove nothing.
   #
-  # The parameters disagree exactly as in diagnose-111, so the entry still has a
+  # The parameters disagree exactly as in diagnose-126, so the entry still has a
   # finding to carry; an unreadable log scores nothing and must neither create
   # a verdict nor destroy one. Numbered after the repository cluster rather
-  # than beside diagnose-111..115 because the indexes are declaration-ordered.
+  # than beside diagnose-126..115 because the indexes are declaration-ordered.
   @id:diagnose-apu-unreadable-kernel-log-is-not-reported-as-clean @requires-os:linux
-  Scenario: diagnose-121 - A kernel log that could not be read is reported as unread rather than as clean
+  Scenario: diagnose-136 - A kernel log that could not be read is reported as unread rather than as clean
     Given an integrated-GPU machine whose kernel log cannot be read at all
     When the user asks the CLI to diagnose that machine's memory limits, in machine-readable form
     Then the report says the kernel log could not be read, rather than that it was clean
 
   # The repository answer on the host it was built for, which no scenario asked
-  # before this one. diagnose-119 plants a discrete card, and the ones before it
+  # before this one. diagnose-134 plants a discrete card, and the ones before it
   # plant no GPU at all -- so every repository scenario so far has read the
   # dedicated-VRAM wording or no memory sentence at all, and the shared-pool
   # branch of the same sentence was never rendered end to end.
@@ -1944,10 +2112,10 @@ Feature: Diagnosing failures and listing fixes
   # a looser check without ever rendering the branch. The aperture is planted
   # readable for that reason, as diagnose-81 plants it.
   #
-  # @requires-os:linux for the reason diagnose-119 is: the seam the GPU is
+  # @requires-os:linux for the reason diagnose-134 is: the seam the GPU is
   # planted through re-roots Linux paths only.
   @id:diagnose-a-repository-answer-on-an-apu-discloses-the-shared-pool @requires-os:linux
-  Scenario: diagnose-122 - A repository answer on an integrated GPU says the pool it compared against is shared with the operating system
+  Scenario: diagnose-137 - A repository answer on an integrated GPU says the pool it compared against is shared with the operating system
     Given a Hugging Face repository publishing three quantizations and a multimodal projector
     And a machine whose only GPU is integrated and shares system memory
     When the user asks the CLI whether that repository would run, and reads the report

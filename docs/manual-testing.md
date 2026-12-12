@@ -67,8 +67,9 @@ an isolated data dir is self-contained and deleting it removes them. An ambient
 it (unlike the `uv` and Hugging Face caches, which its review names), so that
 directory is removed, without a warning, only if it happens to sit inside a folder
 being removed.
-Interpreters installed before this change stay where they were and keep serving
-the installs that use them; they are not migrated or cleaned up.
+Interpreters that an earlier version provisioned somewhere else stay where they
+were and keep serving the installs that use them; they are not migrated or
+cleaned up.
 
 ## 1. First-Time Setup
 
@@ -657,8 +658,13 @@ as it does for a version the lookup shows no build ships; it prints a `Warning:
 could not look up a llama.cpp build` line first. Expected result:
 
 - The first install prints `Warning: could not align Lemonade's ROCm backend to
-  7.99.0; reverting to the default pinned version.`, exits 0, and leaves
-  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree.
+  7.99.0; falling back to the backend pinned for ROCm <pinned version>.`, naming the
+  version Lemonade ships pinned, exits 0, and leaves
+  `.rocm-cli-alignment-failed.json` in the Lemonade runtime tree. Before it, the
+  one alignment attempt (the lookup that would name a newer llama.cpp build to try
+  is not answering, so there is no second) prints `Warning: could not install ...
+  for ROCm 7.99.0: <reason>`, which names the reason and gives no command to run,
+  because the install carries on by itself.
 - The second install prints no alignment warning and does not download or
   reinstall the backend (`Using installed Lemonade llamacpp:rocm backend.`). It
   prints `Lemonade's ROCm backend could not be aligned to ROCm 7.99.0 less than
@@ -715,9 +721,10 @@ the pin in `resources/backend_versions.json`), run
 
 - The install notice has a line `The active ROCm SDK (<version>) is offered to
   Lemonade as its ROCm runtime.`
-- Lemonade's backend install shows `[1/1]` with the llama.cpp archive only, no
-  `[2/2]` ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no
-  `therock` or `therock-wheels` folder.
+- The backend install's progress lines (`Installing Lemonade llamacpp:rocm
+  backend: [1/1] ...`) show `[1/1]` with the llama.cpp archive only, no `[2/2]`
+  ROCm runtime step, and `<runtime>/bin` holds `llamacpp` and no `therock` or
+  `therock-wheels` folder.
 - On Linux, `<data>/engines/lemonade/sdk-root/<name>/lib/libamdhip64.so` links to
   the SDK's `libamdhip64.so.<N>`, and `.info/version` holds the SDK's version.
 - `rocm serve Qwen3-0.6B-GGUF --engine lemonade --managed` is ready on
@@ -725,8 +732,8 @@ the pin in `resources/backend_versions.json`), run
   `libamdhip64`, `libhipblas` and `librocblas` from the SDK, not from the
   Lemonade tree. `Qwen3.5-0.8B-GGUF` serves through the router route the same way.
 - With an SDK of another `major.minor` version (for example 10.2.0 against a 10.1
-  pin that cannot be aligned), the notice says the same, but the backend install
-  shows a `[2/2] ROCm runtime` step: Lemonade downloaded its own.
+  pin that cannot be aligned), the notice says the same, but the backend install's
+  progress lines show a `[2/2]` ROCm runtime file: Lemonade downloaded its own.
 - On Windows, the same install shows `[1/1]`. The `lemond` that `rocm serve`
   starts afterwards is deliberately not given `ROCM_PATH` or the SDK's `PATH`
   entries (the Environment tab of Process Explorer's properties for
@@ -767,8 +774,18 @@ Expected result:
 
 - The serve prints the install notice for the runtime's own
   `engines\lemonade` folder, and says the data folder's copy is not reused.
-- Lemonade's own backend download progress (`[1/2] ...`, `Total: ...`) appears
-  in the console instead of a silent wait.
+- The backend download's progress (`Installing Lemonade llamacpp:rocm backend:
+  [1/2] ...`, with how much of each file has arrived) appears on the serving
+  terminal instead of a silent wait, because this serve installs the engine and its
+  backend inside `rocm` itself, and while Lemonade reports nothing a `still running`
+  line follows at least every ten seconds. Time the longest gap between the first
+  `Installing Lemonade ...` line and the end of the install; it must stay under ten
+  seconds (the steps before that first line print nothing of their own). This is the
+  check for ROCMAI-788 on a real download.
+  A backend that is only missing when an already-installed engine starts serving is
+  installed inside the detached engine process instead, which writes the same lines
+  to the server's log (`rocm services logs <service-id> --follow`), not to the
+  terminal.
 - `rocm storage report` lists both copies under `Engine installs`, with the data
   folder's one `not used right now` (and reclaimable) and the runtime's one `in use`.
 - `rocm runtimes uninstall <runtime-key>` says Lemonade's install was inside the
@@ -1095,12 +1112,25 @@ Expected result:
 - `rocm storage report` lists these records under `local server records` with
   the folder that holds them; no `rocm storage` command deletes them, and the
   row's note points at `rocm services prune` to reclaim the space.
-- Stop and restart require explicit approval:
+- The assistant reads the same report without approval: `rocm mcp-call
+  rocm_command --arguments-json '{"args":["storage","report"]}'` prints it in
+  `structuredContent.stdout` (scenario `storage-02`).
+- Stop and restart require explicit approval: `--yes` approves in advance, and
+  at a terminal without it they ask `[y/N]` (default: no), naming the server:
 
 ```powershell
 rocm services stop <service-id> --yes
 rocm services restart <service-id> --yes
 ```
+
+  At a terminal, run `rocm services stop <service-id>` with no flag and check
+  that it asks `Stop local server ... [y/N]:`. Pressing Enter or `n` must print
+  `nothing was stopped`, exit 0, and leave `rocm services list` showing the
+  server; `y` stops it. Repeat for `rocm services restart <service-id>` (Enter
+  or `n` prints `nothing was restarted`). With the output piped (into `cat`, or
+  `more` on Windows), each must refuse with
+  `requires --yes outside an interactive terminal`, a `Try:` line naming the
+  command with `--yes`, and exit 1, leaving the server running.
 
 `stop` prints `Local server stopped` only once every recorded process is
 confirmed gone; otherwise it prints `Local server stop not confirmed` on stderr,
@@ -1583,6 +1613,23 @@ Expected result:
   return at once rather than hang.
 - Run as root with `sudo -E rocm remote status`, the records are refused as
   owned by another user, with advice to run `rocm remote` as that user.
+
+The assistant's `rocm_command` tool has to be approved before it runs `rocm
+remote doctor`, which opens an ssh session to a machine the model named. Without
+a model, the hidden `mcp-call` entry point makes the same call:
+
+```bash
+rocm mcp-call rocm_command --arguments-json '{"args":["remote","doctor","<machine>"]}'
+```
+
+Expected result: the call exits non-zero, saying it must be rerun with
+`--allow-mutation` only after explicit user approval (scenario `remote-23`); in
+the chat it is an approval card instead. No ssh session is opened to
+`<machine>`: `pgrep -a ssh` shows none while the call runs. `rocm remote
+targets` and `rocm remote status` are not run by the chat or dashboard
+assistant yet and are refused there as unsupported. `rocmd`'s `rocm_command`
+tool is a separate surface with no such executor, and it still runs both as
+read-only calls.
 
 ### 4a. Dashboard Doctor Report
 
@@ -3476,11 +3523,79 @@ no device with `CUDA_VISIBLE_DEVICES=1`, and the AMD GPU with the variable
 unset. Any other result means HIP no longer reads `CUDA_VISIBLE_DEVICES` the
 way the entry says it does.
 
-## 26. An APU's Unified Memory Limits (Linux)
+## 26. Diagnosing A Project's Own Python Environment
+
+The automated scenarios `diagnose-111`, `diagnose-116`, `diagnose-119`
+and `diagnose-120` answer the torch probe with a stand-in
+interpreter, and `diagnose-112` to `diagnose-115` and `diagnose-117` are hints
+and refusals that read no project torch, so a real
+torch is checked here, on a machine with an AMD GPU ROCm supports and no
+NVIDIA GPU. Make two environments outside any managed runtime.
+
+Linux:
+
+```bash
+python3 -m venv cpu-env
+cpu-env/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 -m venv rocm-env
+rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm<X.Y>
+```
+
+With `<X.Y>` the ROCm release `rocm examine` reports, or a different one to
+test a mismatch. ROCm 10 has no released PyTorch index yet: use
+`--pre` and `whl/nightly/rocm10.0` for it.
+
+Windows (PowerShell), with the ROCm wheel from TheRock's Windows index for
+your HIP SDK release in place of the second install line:
+
+```powershell
+py -m venv cpu-env
+cpu-env\Scripts\python.exe -m pip install torch torch-directml
+py -m venv rocm-env
+rocm-env\Scripts\python.exe -m pip install torch --index-url <TheRock Windows index>
+```
+
+Run `rocm diagnose --python cpu-env --top 30`, then
+`rocm diagnose --python rocm-env --top 30`, then activate `cpu-env`
+(`source cpu-env/bin/activate`, or `cpu-env\Scripts\Activate.ps1`) and run
+`rocm diagnose --top 30` with no flag.
+
+Expected result:
+
+- Each `--python` report opens with `Python environment:` and the
+  interpreter it read (`from --python`), then the torch version and its build.
+- For `cpu-env`, the build is `a CPU-only build` (on Windows, `a CPU-only
+  build, with torch-directml beside it`), `HIP runtime library loaded` is
+  `none found`, and `fix-8-wheel-rocm` is listed with `torch <version> is a
+  CPU-only build` and a note to run `pip` as that environment's interpreter.
+- For `rocm-env`, the build is `a ROCm build (HIP <version>)` and
+  `HIP runtime library loaded` names the `libamdhip64.so` (`amdhip64_*.dll` on
+  Windows) torch loaded, inside `rocm-env`'s packages. `fix-8-wheel-rocm` is
+  not listed for it whatever the system's release: a torch that loads its own
+  HIP from its Python packages is not compared with the system's.
+- The activated run prints no `Python environment:` line and reads the
+  managed runtime's torch, or the `python` on `PATH` with no runtime. A note
+  on stderr names `rocm diagnose --python <cpu-env>`, the path quoted for the
+  shell; pasting that command reads `cpu-env`.
+- Inside `rocm engines shell <engine>`, `rocm diagnose` prints no
+  `Python environment:` line: that environment is the CLI's own.
+- `rocm diagnose --python no-such-dir` prints `--python: no Python interpreter
+  at ...` and exits non-zero. With `VIRTUAL_ENV` set to a folder that holds no
+  interpreter, `rocm diagnose` prints no note.
+- On Windows, make a third environment as `cpu-env` was made, inside a folder
+  whose name has an accented letter (an `e` with an acute accent), and repeat
+  the `--python` run and the activated run with it from a console on the OEM
+  code page (`chcp 437`). Every line is plain ASCII: the letter prints as
+  `\u{e9}`, and in place of the path the note gives two
+  commands, one with `$env:VIRTUAL_ENV` for PowerShell and one with
+  `"%VIRTUAL_ENV%\."` for `cmd.exe`. Pasting the one for your shell reads that
+  environment.
+
+## 27. An APU's Unified Memory Limits (Linux)
 
 Needs a machine whose only AMD GPU is integrated — a Strix Halo, Strix Point,
 Phoenix or Rembrandt part. Nothing in CI has one, and the e2e scenarios
-(`diagnose-111` to `diagnose-115`, and `diagnose-121`) plant a simulated one,
+(`diagnose-126` to `diagnose-130`, and `diagnose-136`) plant a simulated one,
 so this is the only
 check of `fix-25-apu-unified-memory` against real firmware and a real driver.
 

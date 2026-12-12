@@ -612,6 +612,19 @@ mod tests {
     /// path, a box-drawing character and an emoji. `provenance.symptom` repeats
     /// it verbatim, so the JSON is ASCII only because the CLI escapes it, and
     /// the text report is ASCII only because nothing in it echoes the paste.
+    ///
+    /// Two rows read torch from a project environment (`--python`,
+    /// ROCMAI-915): one at ASCII paths, so the wording only that source reaches
+    /// is held to the strict checks below, and one whose interpreter and HIP
+    /// library sit under an accented folder, as an accented user name puts
+    /// them. The report opens with both and `fix-8-wheel-rocm` cites the
+    /// library. The accented row's findings hold the real path, so their
+    /// own JSON is not ASCII; what is printed is, the text escaped where it is
+    /// rendered and the JSON on the wire, which still decodes to the path. On
+    /// every other row the host values that reach the text (paths such as
+    /// ROCM_PATH) are ASCII and the paste reaches none of it, so an escape
+    /// there would be catalog or report wording that is not ASCII, and the
+    /// text must hold none.
     #[test]
     fn every_message_the_diagnose_catalog_can_emit_is_ascii() {
         let no_engine = None;
@@ -619,6 +632,30 @@ mod tests {
         let windows = Examination {
             os_family: "windows".to_owned(),
             ..Examination::default()
+        };
+        let accented_project_env = Examination {
+            framework: "pytorch".to_owned(),
+            framework_version: "2.9.0+cpu".to_owned(),
+            framework_source: crate::InterpreterOrigin::PythonFlag
+                .framework_source()
+                .to_owned(),
+            framework_hip_library: "/home/jos\u{e9}/venv/lib/libamdhip64.so.7".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![Gpu {
+                gfx_target: "gfx1100".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..linux_base()
+        };
+        let ascii_project_env = Examination {
+            framework_hip_library: "/home/jose/venv/lib/libamdhip64.so.7".to_owned(),
+            ..accented_project_env.clone()
+        };
+        let project_interpreter = |library: &str| crate::FrameworkInterpreter {
+            python: library.replace("lib/libamdhip64.so.7", "bin/python").into(),
+            library_paths: Vec::new(),
+            origin: crate::InterpreterOrigin::PythonFlag,
         };
         let corpus: Vec<(&str, Examination, &str, Option<SymptomEngine>)> = vec![
             ("linux, no symptom", linux_base(), "", no_engine),
@@ -686,10 +723,23 @@ mod tests {
                 NON_ASCII_PASTE,
                 vllm,
             ),
+            (
+                "linux, project environment at an ASCII path",
+                ascii_project_env,
+                "",
+                no_engine,
+            ),
+            (
+                "linux, project environment at a non-ASCII path",
+                accented_project_env,
+                "",
+                no_engine,
+            ),
         ];
 
         let mut everything_seen = String::new();
         for (label, examination, symptom, engine) in &corpus {
+            let hip_library_is_ascii = examination.framework_hip_library.is_ascii();
             // Every catalog entry, not only the ones that scored high enough to
             // be reported on this host: a message is still shipped text when the
             // host it describes is not the one under test.
@@ -697,7 +747,8 @@ mod tests {
                 let diagnosis = check.run(examination, symptom, *engine);
                 let json = serde_json::to_string(&diagnosis).expect("a Diagnosis serializes");
                 assert!(
-                    json.is_ascii(),
+                    json.is_ascii()
+                        || (!hip_library_is_ascii && diagnosis.id == "fix-8-wheel-rocm"),
                     "{label}: diagnosis `{}` carries non-ASCII text, which renders as \
                      mojibake on a Windows console using the OEM code page (ROCMAI-543): {json}",
                     diagnosis.id
@@ -705,17 +756,44 @@ mod tests {
                 everything_seen.push_str(&json);
             }
 
-            let report = diagnose_with_engine(examination, symptom, *engine);
+            let mut report = diagnose_with_engine(examination, symptom, *engine);
+            report.python_environment = crate::diagnose::PythonEnvironment::from_examination(
+                &project_interpreter(&examination.framework_hip_library),
+                examination,
+            )
+            .filter(|_| {
+                examination.framework_source
+                    == crate::InterpreterOrigin::PythonFlag.framework_source()
+            });
             let text = render_report_text(&report, report.matched.len());
             assert!(
                 text.is_ascii(),
                 "{label}: `rocm diagnose` text output must be ASCII-only (ROCMAI-543):\n{text}"
+            );
+            assert!(
+                !hip_library_is_ascii || !text.contains("\\u{"),
+                "{label}: report or catalog wording is not ASCII, and was escaped:\n{text}"
             );
             let json = render_report_json(&report).expect("the report renders");
             assert!(
                 json.is_ascii(),
                 "{label}: `rocm diagnose --json` output must be ASCII-only (ROCMAI-543): {json}"
             );
+            if !hip_library_is_ascii {
+                let library = &examination.framework_hip_library;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&json).expect("the --json is valid JSON");
+                let evidence_cites_it = parsed["matched"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|d| d["evidence"].as_array().into_iter().flatten())
+                    .any(|ev| ev.as_str().is_some_and(|ev| ev.contains(library.as_str())));
+                assert!(
+                    evidence_cites_it,
+                    "{label}: --json must decode to the library path as read: {json}"
+                );
+            }
             everything_seen.push_str(&text);
         }
         assert!(
@@ -734,6 +812,14 @@ mod tests {
         assert!(
             everything_seen.contains("reservation will not help"),
             "the corpus no longer reaches check_16's does-not-fit wording, so it is unguarded"
+        );
+        assert!(
+            everything_seen.contains("Python environment: /home/jos\\u{e9}/venv/bin/python")
+                && everything_seen.contains("Python environment: /home/jose/venv/bin/python")
+                && everything_seen
+                    .contains("torch loads the HIP runtime library /home/jos\\u{e9}/venv/lib"),
+            "the corpus no longer reaches a project environment's header and library \
+             evidence, so the paths they echo are unguarded"
         );
         for marker in [
             "reads it as its own list of AMD GPUs",
@@ -976,7 +1062,7 @@ mod tests {
         let mut e = wsl_base();
         e.framework = "pytorch".to_owned();
         e.framework_version = "2.6.0".to_owned();
-        e.framework_rocm_version = "6.4".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
         e.rocm_version = "6.4.1".to_owned();
         e.framework_arch_list = vec!["gfx1100".to_owned(), "gfx1151".to_owned()];
         e.rocm_path = "/opt/rocm".to_owned();

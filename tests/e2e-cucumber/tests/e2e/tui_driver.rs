@@ -21,6 +21,7 @@
 //! It stays black-box: it drives the compiled binary and reads its terminal
 //! output, importing nothing from the product crates.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -33,6 +34,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 use e2e_cucumber::paced_download::is_intermediate_download_progress_frame;
 use e2e_cucumber::panic_capture::panic_message;
+use e2e_cucumber::pty_parent_env::apply_terminal_env;
 use e2e_cucumber::quit_and_wait::{ExitPoll, QuitError, quit_and_wait as retry_quit_and_wait};
 use e2e_cucumber::reader_failure::{ReaderFailure, ReaderFailureObservation};
 use e2e_cucumber::send_until::{RetryTiming, TerminalState, send_until as retry_send_until};
@@ -244,6 +246,25 @@ impl TuiSession {
         Self::spawn_binary_with_env(world, crate::rocm_binary(), args, extra_env, None)
     }
 
+    /// Wait for `question` on the screen, send `keys` as the answer and wait for
+    /// the process to exit, returning its exit code. The screen is then what the
+    /// user was left looking at.
+    ///
+    /// For a command that asks `[y/N]`: the piped harness can never reach the
+    /// question, because with no terminal the command is refused before asking.
+    /// The caller spawns the session first, so no `&E2eWorld` is held across an
+    /// await here: `E2eWorld` is not `Sync`, and that future would not be `Send`.
+    pub async fn answer(&mut self, question: &str, keys: &str) -> Result<i32, String> {
+        self.wait_for_screen(question, default_timeout())
+            .await
+            .map_err(|e| format!("the question never appeared: {e}"))?;
+        self.send(keys)
+            .map_err(|e| format!("failed to answer the question: {e}"))?;
+        self.wait_for_exit_code(default_timeout())
+            .await
+            .map_err(|e| format!("the CLI never exited after the answer: {e}"))
+    }
+
     /// Like [`spawn`](Self::spawn), but spawned with `dir` as the child's
     /// working directory. Without this, portable-pty's `CommandBuilder`
     /// never inherits the harness's own cwd on Unix — it falls back to
@@ -309,53 +330,37 @@ impl TuiSession {
             }
             cmd.cwd(dir);
         }
-        // Inherit the parent environment first, then overlay the isolation and
-        // deterministic-terminal vars — mirroring how the piped `run_rocm` path
-        // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries. One deliberate difference: this path drops the
-        // caller's `RUST_LOG`, which piped runs still inherit.
-        for (key, value) in std::env::vars_os() {
-            cmd.env(key, value);
-        }
-        // Steps read the client log and count the info-level lines `rocm`
-        // writes under its default filter, which a `RUST_LOG` in the shell
-        // running the suite would replace (e.g. `warn` drops every such line).
-        // Removed before the overlays below, so a scenario that sets its own
-        // filter still can.
-        cmd.env_remove("RUST_LOG");
-        for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
-            cmd.env(key, value);
-        }
-        // Behavioural fixtures attached by Given steps apply to PTY commands too,
-        // just as they do to the piped `run_rocm_with_scenario_env` path.
-        for (key, value) in &world.command_env {
-            cmd.env(key, value);
-        }
-        // Caller-supplied overrides win over the scenario's own isolation
-        // (e.g. a `Given` step's HOME/SHELL for state it planted itself), but
-        // deliberately stay *above* the provider-credential strip below, so no
-        // `extra_env` entry can reinstate a credential and select a cloud
-        // backend for a journey that is meant to be deterministic local chat.
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-        // Provider configuration changes product startup semantics: a host API
-        // key or endpoint suppresses local managed-service detection. These PTY
-        // journeys exercise deterministic local/mock chat, so do not let the
-        // developer's shell or CI credential environment select a cloud backend.
-        for key in [
-            "ROCMDASH_CHAT_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "ANTHROPIC_API_KEY",
-        ] {
+        // The child's environment is `apply_terminal_env`'s: the order of its
+        // layers and what a PTY must not inherit are decided there, where a
+        // plain `#[test]` can cover them. The scenario layer is assembled here:
+        // the world's isolation, the PTY-only isolation, then the `Given`
+        // fixtures (which apply to PTY commands as they do to the piped
+        // `run_rocm_with_scenario_env` path). `extra_env` is the caller's own
+        // overrides, e.g. a `Given` step's HOME/SHELL for state it planted.
+        let scenario = world
+            .isolate_env()
+            .into_iter()
+            .chain(world.pty_env())
+            .map(|(key, value)| (OsString::from(key), value))
+            .chain(
+                world
+                    .command_env
+                    .iter()
+                    .map(|(key, value)| (OsString::from(key), value.clone())),
+            );
+        let step_overrides = extra_env
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        // As `isolate_cmd` does for piped runs, the shell's own values of
+        // `AMBIENT_ENV_TO_CLEAR` are not inherited; a scenario can still set one.
+        // `CommandBuilder::new` has already copied the process environment, so
+        // the copy is removed as well as left out of `inherited`.
+        for key in crate::AMBIENT_ENV_TO_CLEAR {
             cmd.env_remove(key);
         }
-        // Deterministic terminal type; the PTY ioctl size above is authoritative
-        // for crossterm, with COLUMNS/LINES as a belt-and-braces fallback.
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLUMNS", COLS.to_string());
-        cmd.env("LINES", ROWS.to_string());
+        let inherited = std::env::vars_os()
+            .filter(|(key, _)| !crate::AMBIENT_ENV_TO_CLEAR.iter().any(|k| key == *k));
+        apply_terminal_env(&mut cmd, inherited, scenario, step_overrides, ROWS, COLS);
 
         let mut child = pair
             .slave

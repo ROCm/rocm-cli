@@ -343,6 +343,10 @@ installation consistent across Linux distributions.
 
 ## Known issues
 
+- A dashboard that reconnects to the same daemon can show up to about 30 recent
+  chart points twice, because the daemon replays its recent snapshots to every
+  client that connects and the dashboard appends them to the history it
+  already has.
 - Instinct serving on RHEL 9.6 can still need manual vLLM, OpenMPI, and
   `amdsmi` workarounds.
 - The AIM engine runs the same vLLM server inside its container but doesn't
