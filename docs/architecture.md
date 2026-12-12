@@ -873,6 +873,7 @@ Gherkin `.feature` files under `features/` backed by Rust step functions that dr
 | [`src/tasklist.rs`](../tests/e2e-cucumber/src/tasklist.rs) | What `tasklist` says about one process, read so that a failed query cannot pass for an answer: the exit status is judged before the text, so a run that did not succeed gives no answer rather than "the process exited". Pure, so a table test covers every case on every host. | flat |
 | [`src/terminal_size.rs`](../tests/e2e-cucumber/src/terminal_size.rs) | Validates a requested terminal size and applies it to the emulated screen before the real PTY. | flat |
 | [`src/torch_alignment_outcome.rs`](../tests/e2e-cucumber/src/torch_alignment_outcome.rs) | Which `torch_alignment:` outcomes the runtime scenarios accept as settled, including `not_applicable` when the engine declares no torch pin, and the verdict on importing the engine's stack. | flat |
+| [`src/tree_files.rs`](../tests/e2e-cucumber/src/tree_files.rs) | The files under a folder, for a scenario asserting a command left none behind: a missing folder holds none, any other read failure panics instead of passing as empty, and a symlink counts as a file and is not followed. | flat |
 | [`src/usermod_groups.rs`](../tests/e2e-cucumber/src/usermod_groups.rs) | The groups a `usermod` line in a diagnosis tells the user to join, read as a list from each spelling of the option (`-G`, `-aG`, `--groups`). A line it cannot read gives an empty list, never a guess, so a caller rejects it rather than comparing nothing. | flat |
 
 #### `src/bin/`
