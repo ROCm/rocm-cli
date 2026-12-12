@@ -163,7 +163,13 @@ pub(crate) fn provider_chat(
     request: &ChatRequest,
 ) -> Result<ChatResponse> {
     ensure_provider_prompt_enabled(paths, provider)?;
-    let response = provider_adapter(paths, provider)?.chat(request)?;
+    // No `.context(...)` between the adapter and this: `explain_chat_error`
+    // reads `Display`, which is anyhow's outermost message only, so a wrap
+    // added here would silently stop the overflow rewrite firing without
+    // failing anything. See `explain_chat_error`'s own note on the tradeoff.
+    let response = provider_adapter(paths, provider)?
+        .chat(request)
+        .map_err(explain_chat_error)?;
     append_provider_audit_event(
         paths,
         provider,
@@ -198,8 +204,12 @@ pub(crate) fn provider_stream_chat_with_callback(
     on_event: &mut dyn FnMut(ProviderStreamEvent) -> Result<()>,
 ) -> Result<()> {
     ensure_provider_prompt_enabled(paths, provider)?;
-    let summary =
-        provider_adapter(paths, provider)?.stream_chat_with_callback(request, on_event)?;
+    // No `.context(...)` between the adapter and this, for the reason given
+    // at the buffered funnel above: the rewrite reads only anyhow's outermost
+    // message, so a wrap here would disable it silently.
+    let summary = provider_adapter(paths, provider)?
+        .stream_chat_with_callback(request, on_event)
+        .map_err(explain_chat_error)?;
     append_provider_audit_event(
         paths,
         provider,
@@ -210,6 +220,64 @@ pub(crate) fn provider_stream_chat_with_callback(
             request.messages.len()
         ),
     )
+}
+
+/// Rewrite a provider's context-overflow refusal into plain language, and
+/// leave every other error exactly as the transport reported it.
+///
+/// The rewrite belongs here, not in the transport: `local_http.rs` and
+/// `post_json_with_headers` report what the server said, the way
+/// `rocm-core`'s `net.rs` states as its policy for `http_post_json_with_auth`,
+/// and these two funnels are the one seam every CLI chat caller passes through
+/// (`chat/turn.rs`, `serve_summary.rs`, `freeform_planner.rs`). One rewrite
+/// here therefore covers them all, and reaches the remote providers for free,
+/// since `post_json_with_headers` already includes the body (ROCMAI-1407).
+/// Reaching them is not the same as rewriting them: `context_overflow_message`
+/// keys on the refusal body's own `"type"` *being* `exceed_context_size_error`,
+/// which is the local engine's error type — the name loose in the text is not
+/// enough — and OpenAI and Anthropic word their context-length errors
+/// differently, so today only a locally served overflow is rewritten. What the
+/// remote providers gain is that their refusal arrives here at all, ready for
+/// a rule that recognises their shape.
+///
+/// The `warn!` mirrors `chat_error_message` in the dashboard's
+/// `app/chat_runtime.rs`, so on both front ends the raw body still reaches
+/// `rocm-cli.log` even though the user no longer sees it.
+///
+/// **The tradeoff the two call sites point at: this matches on
+/// `error.to_string()`, which is anyhow's OUTERMOST message only, not the
+/// error chain.** It is deliberate — the dashboard's `chat_error_message`
+/// receives a plain `&str` too, so one string rule serves both front ends and
+/// `context_overflow_message` stays a leaf function with no `anyhow` in its
+/// signature. The cost is that a `.context(...)` added between the provider
+/// adapter and either `map_err(explain_chat_error)` above replaces the
+/// `Display` this reads, the rewrite silently stops firing, and nothing in
+/// this module notices: every test here constructs the adapter's own message
+/// and so is blind to a wrap added above it.
+///
+/// How well each call site is guarded against that differs, and it is worth
+/// knowing which is which:
+///
+/// - `provider_chat` is guarded end to end. chat-36 runs the real `rocm chat
+///   --prompt` against `MockServer::start_refusing_as_context_overflow` and
+///   asserts the plain-language sentence, so a `.context(...)` added there
+///   turns it red. Verified by making that exact edit (ROCMAI-1407).
+/// - `provider_stream_chat_with_callback` is **not**. Its only production
+///   caller is `rocm serve`'s post-launch smoke test in `serve_summary.rs`,
+///   and no scenario drives that path to a context overflow. A wrap added at
+///   that call site would reach CI silently.
+///
+/// chat-24 is no help to either: it drives the dashboard, which reaches
+/// `context_overflow_message` through `chat_runtime.rs`'s own
+/// `chat_error_message` and never passes through here.
+fn explain_chat_error(error: anyhow::Error) -> anyhow::Error {
+    match rocm_dash_core::chat_error::context_overflow_message(&error.to_string()) {
+        Some(message) => {
+            tracing::warn!(error = %error, "chat request exceeded the model's context");
+            anyhow::anyhow!("{message}")
+        }
+        None => error,
+    }
 }
 
 fn ensure_provider_prompt_enabled(paths: &AppPaths, provider: &str) -> Result<()> {
@@ -1041,6 +1109,556 @@ pub(crate) mod tests {
         assert_eq!(audit.category, "provider");
         assert_eq!(audit.actor, "provider:local");
         assert_eq!(audit.action, "chat");
+        Ok(())
+    }
+
+    /// The refusal a llama.cpp-backed server sends when a request does not fit
+    /// the window it was served with. Every place this body literal is served
+    /// or asserted must stay in step with it — today this one, the mock's
+    /// `start_refusing_as_context_overflow` in
+    /// `tests/e2e-cucumber/src/mock_server.rs`, and the `CONTEXT_OVERFLOW_ERROR`
+    /// the unit tests fabricate in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`. Grep for
+    /// `exceed_context_size_error` rather than trusting that list to be
+    /// complete.
+    const LOCAL_CONTEXT_OVERFLOW_BODY: &str = r#"{"error":{"code":400,"message":"request (53820 tokens) exceeds the available context size (32768 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":53820,"n_ctx":32768}}"#;
+
+    /// A refusal the user can act on reaches the one-shot CLI as a sentence,
+    /// not as the status line the transport saw. `rocm chat --prompt` used to
+    /// print `local provider returned HTTP/1.1 400 Bad Request` and drop the
+    /// body that said why, while the dashboard's Chat tab explained the same
+    /// refusal properly (ROCMAI-1407).
+    ///
+    /// The buffered `provider_chat` this drives is the funnel a `rocm chat`
+    /// invocation reaches when it resolves a prompt — from `--prompt` or from
+    /// piped stdin, both rendered through `chat::render_chat_prompt_text`. That
+    /// is one of the three ways `run_chat_command` (`apps/rocm/src/chat_cmd.rs`)
+    /// can branch, and the other two reach neither funnel: with `--prompt`
+    /// absent and stdin and stdout both terminals it hands off to the dashboard
+    /// chat, which sends through a backend of its own and explains an overflow
+    /// with its own `chat_error_message`; and where no prompt is resolved at all
+    /// it prints the status screen through `chat::render_chat_text`, which asks
+    /// `providers::provider_status` and sends no chat request for an overflow to
+    /// arise from. Outside `rocm chat` the freeform planner
+    /// (`apps/rocm/src/freeform_planner.rs`) reaches this same buffered funnel.
+    #[test]
+    fn a_local_context_overflow_is_explained_in_plain_language_not_as_a_status_line() -> Result<()>
+    {
+        let (root, paths) = temp_app_paths("local-provider-context-overflow");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = spawn_local_provider_test_server(
+            listener,
+            "Qwen/Qwen3.5",
+            move |stream, _request| {
+                let body = LOCAL_CONTEXT_OVERFLOW_BODY;
+                write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+                Ok(())
+            },
+        );
+
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        // Without the latch the readiness check sends its own completion,
+        // which this stub would answer with the refusal meant for the turn.
+        ready.inference_verified_at_unix_ms = Some(1);
+        ready.write()?;
+
+        let error = provider_chat(
+            &paths,
+            "local",
+            &ChatRequest {
+                model: Some("Qwen/Qwen3.5".to_owned()),
+                messages: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                }],
+                max_tokens: Some(16),
+                rocm_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("a 400 must fail the turn");
+        server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        // The whole error, not a prefix of it: the plain-language sentence is
+        // all the user gets, so anything else here would be a second copy of
+        // the wire detail the rewrite exists to remove.
+        assert_eq!(
+            error.to_string(),
+            "This request is larger than the model's context window (53,820 of 32,768 tokens). \
+             The assistant's built-in instructions and any long ROCm check result both count \
+             toward it. Try a more specific question, or use a model served with a larger context."
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "n_ctx"] {
+            assert!(
+                !error.to_string().contains(noise),
+                "`{noise}` leaked: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The generic half of the same contract: a refusal with no cause the user
+    /// can act on is not rewritten, and the engine's own words now travel with
+    /// the status line instead of being discarded (ROCMAI-1407).
+    #[test]
+    fn a_local_refusal_that_is_not_a_context_overflow_still_shows_the_engines_own_words()
+    -> Result<()> {
+        let (root, paths) = temp_app_paths("local-provider-plain-refusal");
+        paths.ensure()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = spawn_local_provider_test_server(
+            listener,
+            "Qwen/Qwen3.5",
+            move |stream, _request| {
+                let body = r#"{"error":{"message":"model not loaded"}}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )?;
+                Ok(())
+            },
+        );
+
+        let mut ready = ManagedServiceRecord::new(
+            &paths,
+            "svc-ready",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            123,
+            None,
+            None,
+            None,
+        );
+        ready.status = "ready".to_owned();
+        ready.inference_verified_at_unix_ms = Some(1);
+        ready.write()?;
+
+        let error = provider_chat(
+            &paths,
+            "local",
+            &ChatRequest {
+                model: Some("Qwen/Qwen3.5".to_owned()),
+                messages: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                }],
+                max_tokens: Some(16),
+                rocm_tools: false,
+                ..Default::default()
+            },
+        )
+        .expect_err("a 400 must fail the turn");
+        server.join().expect("server thread should not panic")?;
+        fs::remove_dir_all(root).ok();
+
+        let error = error.to_string();
+        assert!(
+            error.contains("local provider returned HTTP/1.1 400 Bad Request"),
+            "the status line must survive: {error}"
+        );
+        assert!(
+            error.contains("model not loaded"),
+            "the engine's own body must survive: {error}"
+        );
+        Ok(())
+    }
+
+    /// The streamed path (`rocm serve`'s post-launch smoke test, its only
+    /// caller outside tests — no `rocm chat` invocation reaches it) reads its
+    /// refusal body straight off the socket, where the buffered path above
+    /// hands an already-read body to the same `read_refusal_body`.
+    /// A refusal there must carry the same words: the overflow is explained,
+    /// any other refusal keeps the engine's own body (ROCMAI-1407). An engine
+    /// that refuses with a body of only whitespace has said nothing, so the
+    /// refusal is the bare status line: a trailing `:` or space would read as
+    /// though a reason had been cut off. A body larger than the cap the reader
+    /// bounds itself with is cut there, so a non-200 answered with an
+    /// unbounded body cannot hold the error open.
+    #[test]
+    fn a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained() -> Result<()> {
+        let streamed_refusal = |reply_body: String| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-streamed-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    write!(
+                        stream,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_body.len(),
+                        reply_body
+                    )?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_stream_chat_with_callback(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+                &mut |_event| Ok(()),
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        let overflow = streamed_refusal(LOCAL_CONTEXT_OVERFLOW_BODY.to_owned())?;
+        assert!(
+            overflow.starts_with("This request is larger than the model's context window"),
+            "an overflow must be explained, not reported as a status line: {overflow}"
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "n_ctx"] {
+            assert!(!overflow.contains(noise), "`{noise}` leaked: {overflow}");
+        }
+
+        let plain = streamed_refusal(r#"{"error":{"message":"model not loaded"}}"#.to_owned())?;
+        assert!(
+            plain.contains("local provider returned HTTP/1.1 400 Bad Request"),
+            "the status line must survive: {plain}"
+        );
+        assert!(
+            plain.contains("model not loaded"),
+            "the engine's own body must survive: {plain}"
+        );
+
+        let blank = streamed_refusal("  \n".to_owned())?;
+        assert_eq!(blank, "local provider returned HTTP/1.1 400 Bad Request");
+
+        // 4096 bytes of body and not one more. The number is written out here
+        // rather than read from the constant so that widening the cap has to
+        // be a deliberate edit to this expectation too, and the marker sits
+        // past it so a reader that took the whole body would be caught by
+        // something other than the length.
+        let marker = "PAST-THE-CAP";
+        let oversized = streamed_refusal(format!(
+            r#"{{"error":{{"message":"{}{marker}"}}}}"#,
+            "o".repeat(5000)
+        ))?;
+        let capped_body = oversized
+            .strip_prefix("local provider returned HTTP/1.1 400 Bad Request: ")
+            .unwrap_or_else(|| panic!("the status line must introduce the body: {oversized}"));
+        assert_eq!(
+            capped_body.len(),
+            4096,
+            "an unbounded refusal body must be cut at the cap: {} bytes",
+            capped_body.len()
+        );
+        assert!(
+            !oversized.contains(marker),
+            "nothing past the cap may reach the message: {oversized}"
+        );
+        Ok(())
+    }
+
+    /// The buffered funnel — the one `rocm chat --prompt` takes — must handle a
+    /// `Transfer-Encoding: chunked` refusal exactly as the streamed one does.
+    /// `read_http_response_bounded_bytes` judges such a response complete by
+    /// its terminal chunk marker and returns the accumulated bytes verbatim, so
+    /// before this was routed through `read_refusal_body` the chunk-size lines
+    /// reached the user inside the sentence, uncapped. Worse than cosmetic: a
+    /// size line between `"type":` and its value splits the key/value pair the
+    /// overflow match is anchored on, so the refusal this PR exists to explain
+    /// would arrive as raw wire detail instead. Both halves are pinned here.
+    #[test]
+    fn a_chunked_buffered_refusal_is_de_framed_and_capped_like_the_streamed_one() -> Result<()> {
+        let buffered_refusal = |wire: String| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-chunked-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    stream.write_all(wire.as_bytes())?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_chat(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        let chunked_response = |chunks: Vec<String>| -> String {
+            let framed = chunks
+                .iter()
+                .map(|chunk| format!("{:x}\r\n{chunk}\r\n", chunk.len()))
+                .collect::<Vec<_>>()
+                .concat();
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{framed}0\r\n\r\n"
+            )
+        };
+
+        // The split point is chosen inside the key/value pair the match is
+        // anchored on, so neither chunk carries it whole. Located rather than
+        // hard-coded because it is an offset into the fixture, not the value
+        // under test — and asserted to be a genuine split, so the test cannot
+        // quietly stop discriminating if the fixture body is ever reworded.
+        let anchor = r#""type":"exceed_context_size_error""#;
+        let anchor_at = LOCAL_CONTEXT_OVERFLOW_BODY
+            .find(anchor)
+            .expect("the fixture must carry the anchored key/value the overflow match looks for");
+        let split = anchor_at + anchor.len() / 2;
+        let (first, second) = LOCAL_CONTEXT_OVERFLOW_BODY.split_at(split);
+        assert!(
+            !first.contains(anchor) && !second.contains(anchor),
+            "the split must fall inside the anchored pair or this test pins nothing"
+        );
+
+        let overflow =
+            buffered_refusal(chunked_response(vec![first.to_owned(), second.to_owned()]))?;
+        assert_eq!(
+            overflow,
+            "This request is larger than the model's context window (53,820 of 32,768 tokens). \
+             The assistant's built-in instructions and any long ROCm check result both count \
+             toward it. Try a more specific question, or use a model served with a larger context."
+        );
+        for noise in ["HTTP/1.1", "400", "exceed_context_size_error", "\r\n"] {
+            assert!(
+                !overflow.contains(noise),
+                "`{noise:?}` leaked through the chunked framing: {overflow}"
+            );
+        }
+
+        // 4096 bytes of de-framed body and not one more, written out here
+        // rather than read from `LOCAL_REFUSAL_BODY_CAP` so widening the cap
+        // has to be a deliberate edit to this expectation too. Five chunks of
+        // 1,000 bytes: over the cap, with no single chunk reaching it.
+        let marker = "PAST-THE-CAP";
+        let chunk = "o".repeat(1000);
+        assert!(
+            5 * chunk.len() > 4096,
+            "the five chunks must together exceed the cap, or this test pins nothing"
+        );
+        let mut chunks = vec![chunk; 5];
+        chunks.push(marker.to_owned());
+        let oversized = buffered_refusal(chunked_response(chunks))?;
+        let capped_body = oversized
+            .strip_prefix("local provider returned HTTP/1.1 400 Bad Request: ")
+            .unwrap_or_else(|| panic!("the status line must introduce the body: {oversized}"));
+        assert_eq!(
+            capped_body.len(),
+            4096,
+            "an unbounded chunked refusal body must be cut at the cap: {} bytes",
+            capped_body.len()
+        );
+        assert!(
+            !oversized.contains(marker),
+            "nothing past the cap may reach the message: {oversized}"
+        );
+        Ok(())
+    }
+
+    /// A multi-byte character the chunk framing interrupts must reach the user
+    /// whole on the buffered funnel, as it already does on the streamed one.
+    ///
+    /// The hazard is a layer below `read_refusal_body`'s own boundary-safe cut,
+    /// which is why that reader's tests cannot see it: the buffered path used
+    /// to take `read_http_response_bounded`, whose string is
+    /// `from_utf8_lossy` over the *entire* wire buffer — headers, chunk-size
+    /// lines and body still interleaved. A character split across a chunk
+    /// boundary has ASCII framing sitting between its lead byte and its
+    /// continuation bytes, so that one pass decodes each side as its own
+    /// invalid sequence and replaces both with U+FFFD before any de-framing
+    /// happens. `read_refusal_body` then gets corruption rather than bytes and
+    /// has nothing left to protect. Reading raw bytes and converting only
+    /// after de-framing is what makes the guarantee the reader is tested for
+    /// ("never a replacement character ... whatever the framing") true of this
+    /// funnel too (ROCMAI-1407).
+    ///
+    /// Non-ASCII refusal text is the ordinary case this protects, not an
+    /// exotic one: an engine reports in whatever language it was built to
+    /// report in, and a proxy is free to re-chunk a body at any byte.
+    #[test]
+    fn a_multi_byte_character_split_across_chunks_reaches_the_user_whole() -> Result<()> {
+        let buffered_refusal = |wire: Vec<u8>| -> Result<String> {
+            let (root, paths) = temp_app_paths("local-provider-split-character-refusal");
+            paths.ensure()?;
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let port = listener.local_addr()?.port();
+            let server = spawn_local_provider_test_server(
+                listener,
+                "Qwen/Qwen3.5",
+                move |stream, _request| {
+                    stream.write_all(&wire)?;
+                    Ok(())
+                },
+            );
+            let mut ready = ManagedServiceRecord::new(
+                &paths,
+                "svc-ready",
+                "vllm",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                123,
+                None,
+                None,
+                None,
+            );
+            ready.status = "ready".to_owned();
+            ready.inference_verified_at_unix_ms = Some(1);
+            ready.write()?;
+
+            let error = provider_chat(
+                &paths,
+                "local",
+                &ChatRequest {
+                    model: Some("Qwen/Qwen3.5".to_owned()),
+                    messages: vec![ChatMessage {
+                        role: "user".to_owned(),
+                        content: "hello".to_owned(),
+                    }],
+                    max_tokens: Some(16),
+                    rocm_tools: false,
+                    ..Default::default()
+                },
+            )
+            .expect_err("a 400 must fail the turn");
+            server.join().expect("server thread should not panic")?;
+            fs::remove_dir_all(root).ok();
+            Ok(error.to_string())
+        };
+
+        // An engine refusing in its own language, which is what makes this the
+        // ordinary case rather than a contrived one.
+        let body = r#"{"error":{"message":"モデルが読み込まれていません"}}"#;
+        // One byte into the first multi-byte character, so the chunk framing
+        // falls between its lead byte and its continuation bytes. Located
+        // rather than hard-coded because it is an offset into the fixture, and
+        // then asserted to be a genuine mid-character split so the test cannot
+        // quietly stop discriminating if the fixture is ever reworded.
+        let split = body
+            .char_indices()
+            .find(|(_, character)| character.len_utf8() > 1)
+            .map(|(at, _)| at + 1)
+            .expect("the fixture must carry a multi-byte character");
+        assert!(
+            !body.is_char_boundary(split),
+            "the split must fall inside a character or this test pins nothing"
+        );
+        let raw = body.as_bytes();
+        let mut wire = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        for chunk in [&raw[..split], &raw[split..]] {
+            wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let refusal = buffered_refusal(wire)?;
+        assert_eq!(
+            refusal,
+            format!("local provider returned HTTP/1.1 400 Bad Request: {body}"),
+            "the engine's own body must arrive byte for byte, not re-encoded"
+        );
+        // Written as the literal replacement character rather than read back
+        // from the message: this is the symptom the whole-buffer lossy decode
+        // produced, and naming it directly is what makes a regression here
+        // readable rather than just a failed string comparison.
+        assert!(
+            !refusal.contains('\u{FFFD}'),
+            "a character the framing split must not reach the user as U+FFFD: {refusal}"
+        );
         Ok(())
     }
 

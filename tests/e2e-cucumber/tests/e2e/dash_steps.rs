@@ -486,7 +486,7 @@ async fn running_managed_model(world: &mut E2eWorld) {
 /// together, so they cannot drift apart silently.
 const OVERFLOW_PROMPT_TOKENS: u64 = 53_820;
 const OVERFLOW_CONTEXT_TOKENS: u64 = 32_768;
-const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
+pub const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
 
 #[given("a running managed model that refuses a request larger than its context window")]
 async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
@@ -3558,18 +3558,24 @@ async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
 
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
-/// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
-/// depend on the TUI. Change them together. Squashed before matching: it wraps
+/// `crates/rocm-dash-core/src/chat_error.rs` because `e2e-cucumber` does not
+/// depend on `rocm-dash-core`. Change them together. Squashed before matching: it wraps
 /// across transcript rows, possibly at a space (see [`squash`]).
-const CONTEXT_OVERFLOW_SENTENCE: &str = "This request is larger than the model's context window";
-const CONTEXT_OVERFLOW_CAUSES: &str =
+///
+/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-36). One
+/// copy, deliberately: the whole point of the shared rewrite is that both front
+/// ends say the identical thing, so two scenarios asserting two copies of the
+/// sentence could pass while the front ends disagreed.
+pub const CONTEXT_OVERFLOW_SENTENCE: &str =
+    "This request is larger than the model's context window";
+pub const CONTEXT_OVERFLOW_CAUSES: &str =
     "The assistant's built-in instructions and any long ROCm check result both count toward it.";
-const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
+pub const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
 
 /// The provider's own wire detail, which the transcript used to show verbatim
 /// and must not show now. Deliberately not `400`, which a port or a byte count
 /// elsewhere on screen could supply.
-const PROVIDER_WIRE_DETAIL: [&str; 4] = [
+pub const PROVIDER_WIRE_DETAIL: [&str; 4] = [
     "exceed_context_size_error",
     "n_prompt_tokens",
     "n_ctx",

@@ -834,9 +834,10 @@ impl MockServer {
     /// and the model would be demoted before the scenario starts.
     ///
     /// The body shape is a real one, not an invention -- it is the body behind
-    /// `CONTEXT_OVERFLOW_ERROR` in
-    /// `crates/rocm-dash-tui/src/app/chat_runtime.rs`, whose unit tests
-    /// fabricate it instead of receiving it. Change the two together.
+    /// `CONTEXT_OVERFLOW_ERROR` in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`, and behind
+    /// `LOCAL_CONTEXT_OVERFLOW_BODY` in `apps/rocm/src/providers.rs`, whose
+    /// unit tests fabricate it instead of receiving it. Change them together.
     pub async fn start_refusing_as_context_overflow(
         model_name: &str,
         prompt_tokens: u64,

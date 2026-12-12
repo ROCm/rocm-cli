@@ -13,8 +13,11 @@
 //! persist edges do not touch the backend and stay in `event_loop`.
 //!
 //! [`chat_error_message`] sits on the dispatch edge: it turns a failed round
-//! trip into the line the transcript shows, rewriting a provider context
-//! overflow into plain language and leaving every other error as it is.
+//! trip into the line the transcript shows, logging the raw body and showing
+//! the plain-language rewrite [`rocm_dash_core::chat_error`] decides on, and
+//! leaving every other error as it is. The rewrite itself lives in that leaf
+//! crate because the `rocm` CLI's chat funnels apply the same one
+//! (ROCMAI-1407).
 
 use tokio::sync::mpsc;
 
@@ -40,8 +43,13 @@ type SharedAgent = std::sync::Arc<dyn AgentClient>;
 /// happened or what to do next. That one case is rewritten into a sentence
 /// that names the cause and a way forward, and the raw body is logged so the
 /// detail is still available in `rocm-cli.log`.
+///
+/// Which errors get rewritten, and into what, is
+/// [`rocm_dash_core::chat_error::context_overflow_message`]'s to decide — the
+/// `rocm` CLI reaches the same sentence through it. What stays here is the UI
+/// boundary: the logging, and returning the raw text otherwise.
 fn chat_error_message(raw: &str) -> String {
-    let Some(message) = context_overflow_message(raw) else {
+    let Some(message) = rocm_dash_core::chat_error::context_overflow_message(raw) else {
         return raw.to_owned();
     };
     // Only on the rewritten path: an error shown verbatim is already logged
@@ -49,70 +57,6 @@ fn chat_error_message(raw: &str) -> String {
     // longer contains what a maintainer would need.
     tracing::warn!(error = %raw, "chat request exceeded the model's context");
     message
-}
-
-/// The plain-language form of a provider context-overflow error, or `None`
-/// when `raw` is some other failure.
-///
-/// Matches on the provider's own error type rather than on the HTTP status:
-/// a 400 covers many unrelated mistakes, and only this one has a cause the
-/// user can act on. The token counts come out of the same body; a body that
-/// omits them still gets the sentence, without the numbers.
-///
-/// The sentence does not blame a tool result: the body does not say whether
-/// one was involved, and a small window (4,096 tokens, what Lemonade
-/// auto-tuned on a Vega iGPU) is already full from the assistant's own
-/// instructions and tool definitions before any tool runs. It names both
-/// causes, so it is true for either.
-fn context_overflow_message(raw: &str) -> Option<String> {
-    if !raw.contains("exceed_context_size_error") {
-        return None;
-    }
-    let counts = json_number_field(raw, "n_prompt_tokens")
-        .zip(json_number_field(raw, "n_ctx"))
-        .map(|(used, available)| {
-            format!(
-                " ({} of {} tokens)",
-                group_thousands(used),
-                group_thousands(available)
-            )
-        })
-        .unwrap_or_default();
-    Some(format!(
-        "This request is larger than the model's context window{counts}. \
-         The assistant's built-in instructions and any long ROCm check result \
-         both count toward it. Try a more specific question, or use a model \
-         served with a larger context."
-    ))
-}
-
-/// Read `"<field>": <integer>` out of a JSON fragment embedded in a longer
-/// message. Deliberately not a full parse: the body arrives wrapped in the
-/// backend's own error prose, so there is no single value to deserialize.
-fn json_number_field(raw: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{field}\"");
-    let after = raw.split_once(&needle)?.1;
-    let after = after.trim_start().strip_prefix(':')?.trim_start();
-    let digits = after
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .filter(|digits| !digits.is_empty())?;
-    digits.parse().ok()
-}
-
-/// `53820` → `53,820`. The counts are the point of the message, and an
-/// ungrouped five-digit number next to another one is hard to compare at a
-/// glance.
-fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 pub(super) struct ChatRuntime {
@@ -963,6 +907,11 @@ mod tests {
 
     /// The body a local llama.cpp-style server answers a too-large request
     /// with, wrapped in the backend prose the Chat tab used to show verbatim.
+    /// The same body is served by `start_refusing_as_context_overflow` in
+    /// `tests/e2e-cucumber/src/mock_server.rs`, fabricated again beside
+    /// `context_overflow_message` in `crates/rocm-dash-core/src/chat_error.rs`,
+    /// and served by the CLI's own regression test in
+    /// `apps/rocm/src/providers.rs`; change them together.
     const CONTEXT_OVERFLOW_ERROR: &str = "chat request failed: CompletionError: HttpError: \
          Invalid status code 400 Bad Request with message: \
          {\"error\":{\"code\":400,\"message\":\"request (53820 tokens) exceeds the available \
@@ -1022,34 +971,45 @@ mod tests {
         );
     }
 
+    /// The other half of `chat_error_message`: everything that is not a
+    /// context overflow reaches the transcript exactly as the backend wrote
+    /// it, and is not logged a second time. The rewrite decision itself is
+    /// tested beside `context_overflow_message` in `rocm-dash-core`; what
+    /// only this file can say is that its `None` arm returns the input
+    /// untouched and leaves the `warn!` alone, since an error shown verbatim
+    /// is already in the log by the time it gets here.
     #[test]
-    fn a_context_overflow_without_token_counts_still_reads_as_plain_language() {
-        let message = chat_error_message(
-            "chat request failed: HttpError: 400 {\"error\":{\"type\":\"exceed_context_size_error\"}}",
-        );
-        assert!(
-            message.starts_with("This request is larger than the model's context window"),
-            "{message}"
-        );
-        assert!(
-            !message.contains('('),
-            "with no counts in the body the sentence carries no numbers: {message}"
-        );
-    }
-
-    #[test]
-    fn every_other_backend_error_is_left_alone() {
-        // Only the one error with an actionable cause is rewritten; rewriting
-        // the rest would hide detail the user needs to report a real fault.
+    fn every_other_error_passes_through_unchanged_and_is_not_logged_again() {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
         for raw in [
             "chat request failed: connection refused",
             "request timed out after 120s",
-            "failed to build chat client: no endpoint configured",
-            // A 400 that is not a context overflow keeps its own text.
-            "chat request failed: HttpError: Invalid status code 400 Bad Request",
+            // A 400 that is not an overflow keeps the engine's own words.
+            "chat request failed: HttpError: Invalid status code 400 Bad Request with message: \
+             {\"error\":{\"message\":\"model not loaded\",\"type\":\"invalid_request_error\"}}",
+            // Empty and whitespace shapes still round-trip rather than
+            // acquiring a sentence of their own.
+            "",
+            "   ",
         ] {
-            assert_eq!(chat_error_message(raw), raw);
+            assert_eq!(
+                chat_error_message(raw),
+                raw,
+                "`{raw}` was not passed through unchanged"
+            );
         }
+        drop(guard);
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).expect("utf-8 log");
+        assert!(
+            logged.is_empty(),
+            "a verbatim error is already logged by the backend; this logged it again: {logged}"
+        );
     }
 
     #[tokio::test]

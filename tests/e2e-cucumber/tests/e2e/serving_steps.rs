@@ -829,6 +829,30 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
         &[("RUST_BACKTRACE", "0")],
     )
     .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
+    // What this scenario reads is the LAST SCREEN, and `vt100::Parser` is built
+    // with 0 lines of scrollback, so anything that scrolls past the top of the
+    // default 24 rows reads as absent. The failure here is not one short line:
+    // the headline, the "The server did not start" sentence and the fatal-error
+    // note wrap to about nine rows at 80 columns, and `anyhow` then prints a
+    // `Stack backtrace:` of a dozen more under it. That lands within one row of
+    // 24 — so a backtrace one frame longer pushes `failed: the server process
+    // exited` off the top and the assertion fails on a message the CLI printed
+    // perfectly well. The frame count is not fixed: the backtrace grew by a
+    // frame on an unrelated chat-provider change (ROCMAI-1407), turning this
+    // scenario red with nothing on the serve path touched. An inlining
+    // decision around `rocm::run`/`rocm::main` is the likely cause and would
+    // explain it, but that was not reproduced by building both commits and
+    // diffing the backtraces — what is established is that the margin is one
+    // row and that an unrelated change consumed it. Grow the rows so the assertion
+    // reads the whole message instead of whatever last fitted, the same fix
+    // `therock_steps.rs` and `comfyui_steps.rs` already carry.
+    //
+    // As in those two: issued right after spawn with no synchronization point,
+    // on the assumption that the child's fork/exec and first repaint take
+    // longer than this resize call.
+    session
+        .grow_rows(60)
+        .unwrap_or_else(|e| panic!("failed to grow the pty's row count: {e}"));
     let code = session
         .wait_for_exit_code(interactive_summary_timeout())
         .await
