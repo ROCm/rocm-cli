@@ -496,3 +496,26 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Given something answers on ComfyUI's default address
     When the user asks the assistant about ComfyUI while no assistant model is running
     Then the assistant's summary says ComfyUI is running but was not started by rocm-cli
+
+  # `rocm comfyui install` pins the runtime's torch stack to its installed versions
+  # (comfyui-14) by handing `uv` a constraint file. A managed ROCm torch also
+  # requires one exact `triton` build, and a runtime that has vLLM holds the
+  # `triton` vLLM requires instead, so `uv` had to resolve torch's own requirement
+  # for a `triton` no index serves and the install failed with "no version of
+  # triton" on every Instinct GPU lane (comfyui-14 there). The CLI now also hands
+  # `uv` an override that names the installed `triton`, so the install leaves it
+  # where it is. An override also replaces any other requirement on `triton`, such
+  # as one ComfyUI's own requirements file may come to make, so the install log
+  # records such a requirement. This scenario checks what the CLI hands `uv`, what
+  # it leaves on disk and what it logs; that `uv` then resolves is what comfyui-14
+  # checks on a real runtime, which only a GPU host with vLLM has, behind @nightly.
+  @id:comfyui-install-keeps-the-triton-the-runtime-holds
+  Scenario: comfyui-23 - A ComfyUI install keeps the triton a runtime holds when torch requires another
+    Given a ready ROCm runtime with a ComfyUI checkout pending dependencies
+    And the runtime holds torch 2.14.0 and a triton other than the one torch requires
+    And ComfyUI's requirements ask for a triton version
+    And the ComfyUI dependency install with uv records its arguments and succeeds
+    When the user installs ComfyUI
+    Then the CLI succeeds
+    And uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement
+    And the install log records the requirement the override replaced
