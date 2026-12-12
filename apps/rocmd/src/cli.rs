@@ -392,6 +392,9 @@ mod tests {
             .expect("run subcommand should exist")
             .render_long_help()
             .to_string();
+        // Whitespace collapsed: help wraps to the terminal, and a phrase can
+        // straddle the break.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(help.contains("--local-webhook-port"));
         assert!(help.contains("127.0.0.1:<PORT>"));
         assert!(help.contains("never binds publicly"));

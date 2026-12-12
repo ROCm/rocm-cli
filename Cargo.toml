@@ -39,7 +39,11 @@ base64 = "0.23"
 # Read mail dates (xtask) and check a hand-written calendar against a library
 # (rocm-core tests). The dashboard crates keep their own entries, with `serde`.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-clap = { version = "4.6", features = ["derive", "string", "suggestions"] }
+# `wrap_help` wraps `--help` to the width of the terminal on stdout, stderr or stdin
+# (else `COLUMNS`, else 100 columns) and hang-indents continuation lines under the
+# description column; without it clap prints each description on one physical line and
+# the terminal wraps it at column 0.
+clap = { version = "4.6", features = ["derive", "string", "suggestions", "wrap_help"] }
 clap_complete = "4.6"
 crossterm = { version = "0.29", features = ["libc", "use-dev-tty"] }
 directories = "6.0"
