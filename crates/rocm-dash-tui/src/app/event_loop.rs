@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The tick loop that drives the dashboard: `run` (set up, run, tear down) and
-//! `event_loop`, plus the frame gate and registry-probe seeding they use. Split
+//! `event_loop`, plus the frame gate, registry-probe seeding and
+//! mouse-capture-toggle dispatch (`apply_mouse_capture_dispatch`, ROCMAI-405)
+//! they use. Split
 //! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
 //! the shutdown latch and the termination-signal watcher live in
 //! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
@@ -38,7 +40,7 @@ use super::scrollbar::resolve_mouse;
 use super::summary::{parse_plan_result, summarize_slash_tool};
 use super::terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_after_session,
-    restore_terminal, shutdown_claimed_on, spawn_termination_watcher,
+    restore_terminal, shutdown_claimed_on, spawn_termination_watcher, write_mouse_capture_sequence,
 };
 use super::types::{ChatKeyCtx, ConnState, Focus, PaneFocus, ReplayState, ResolvedArgs};
 use super::update_check::refresh_update_status;
@@ -204,11 +206,8 @@ fn ctrl_c_should_exit(state: &AppState, k: KeyEvent) -> bool {
 /// the frame must not land after the restore and undo it. See the ordering note
 /// on [`restore_terminal`].
 ///
-/// The gate is the latch read **plus** [`lock_terminal_writer`], and needs both.
-/// The lock is taken first and held across the whole frame, so the restore can
-/// neither splice its bytes into the middle of this frame nor be overtaken by its
-/// tail; the latch is then read *under* that lock, so a restore that got there
-/// first suppresses this frame entirely instead of merely preceding it.
+/// The gate itself is [`with_terminal_unless_shutting_down`], which carries the
+/// ordering argument; this function is the frame that runs under it.
 ///
 /// Extracted from the event loop's body — and parameterised over the backend and
 /// the latch — purely so the gate is *testable*: a test can drive a
@@ -224,16 +223,39 @@ fn draw_frame_unless_shutting_down<B: ratatui::backend::Backend>(
     focus: Option<Focus>,
     latch: &AtomicBool,
 ) -> Result<(), <B as ratatui::backend::Backend>::Error> {
+    with_terminal_unless_shutting_down(latch, || {
+        if should_skip_daemon(focus) {
+            terminal.draw(|f| ui::draw_focused(f, state)).map(|_| ())
+        } else {
+            terminal.draw(|f| ui::draw(f, state)).map(|_| ())
+        }
+    })
+    .unwrap_or(Ok(()))
+}
+
+/// Run `write` with exclusive ownership of the process's one stdout, unless a
+/// shutdown has already been claimed on `latch` — in which case `write` never
+/// runs and `None` comes back.
+///
+/// The gate is the latch read **plus** [`lock_terminal_writer`], and needs
+/// both. The lock is taken first and held across the whole of `write`, so a
+/// concurrent restore can neither splice its bytes into the middle of it nor
+/// be overtaken by its tail; the latch is then read *under* that lock, so a
+/// restore that got there first suppresses `write` entirely instead of merely
+/// preceding it.
+///
+/// Shared by both tick-loop writers — [`draw_frame_unless_shutting_down`] and
+/// [`apply_mouse_capture_dispatch`] — so the two cannot drift apart and the
+/// argument above is stated once.
+fn with_terminal_unless_shutting_down<T>(
+    latch: &AtomicBool,
+    write: impl FnOnce() -> T,
+) -> Option<T> {
     let _writer = lock_terminal_writer();
     if shutdown_claimed_on(latch) {
-        return Ok(());
+        return None;
     }
-    if should_skip_daemon(focus) {
-        terminal.draw(|f| ui::draw_focused(f, state))?;
-    } else {
-        terminal.draw(|f| ui::draw(f, state))?;
-    }
-    Ok(())
+    Some(write())
 }
 
 async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Result<()> {
@@ -811,8 +833,66 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                 }
             }
         }
+
+        // Release/restore terminal mouse capture on the toggle edge
+        // (ROCMAI-405). `apply_action` only flips `mouse_capture_enabled` and
+        // raises the dispatch edge — the escape-sequence write is I/O and
+        // belongs here, not in the reducer.
+        apply_mouse_capture_dispatch(&mut state, &mut io::stdout(), &SHUTTING_DOWN);
     }
     Ok(())
+}
+
+/// Decide whether a pending mouse-capture toggle needs writing, and clear the
+/// edge flag. Pure — the caller performs the actual escape-sequence I/O with
+/// the returned value — so a test can assert the *direction* independently of
+/// `write_mouse_capture_sequence`'s own byte-level test (ROCMAI-405).
+const fn drain_mouse_capture_dispatch(state: &mut AppState) -> Option<bool> {
+    if state.mouse_capture_dispatch {
+        state.mouse_capture_dispatch = false;
+        Some(state.mouse_capture_enabled)
+    } else {
+        None
+    }
+}
+
+/// Write the escape sequence for a pending mouse-capture toggle, reverting
+/// `state.mouse_capture_enabled` if the write fails so the footer's claim
+/// cannot outlive a write that never reached the terminal.
+///
+/// Runs under the shared [`with_terminal_unless_shutting_down`] gate, for the
+/// identical reason a frame does: `restore_terminal` releases the lock before
+/// the signal watcher reaches `process::exit`, so a write parked on that mutex
+/// can wake in the window after a teardown and emit `EnableMouseCapture` after
+/// the teardown's `DisableMouseCapture` — leaving the real terminal reporting
+/// mouse events after `rocm dash` has already exited.
+///
+/// Parameterised over the writer and the latch, for the same reason
+/// `draw_frame_unless_shutting_down` is: so the whole decision + I/O +
+/// failure-revert path is testable end-to-end against an in-memory sink and
+/// a local latch, rather than only the byte-level shape
+/// `write_mouse_capture_sequence` checks in isolation (ROCMAI-405). Covers
+/// the Unix path only — on Windows, crossterm's `EnableMouseCapture`/
+/// `DisableMouseCapture` report `is_ansi_code_supported() == false` and
+/// `execute!` takes the WinAPI console-mode branch instead of writing bytes
+/// to `out`, so this is verified only by hand there.
+fn apply_mouse_capture_dispatch<W: io::Write>(
+    state: &mut AppState,
+    out: &mut W,
+    latch: &AtomicBool,
+) {
+    let Some(enabled) = drain_mouse_capture_dispatch(state) else {
+        return;
+    };
+    let Some(written) =
+        with_terminal_unless_shutting_down(latch, || write_mouse_capture_sequence(out, enabled))
+    else {
+        return;
+    };
+    if let Err(e) = written {
+        tracing::warn!(error = %e, "failed to write mouse-capture escape sequence");
+        state.mouse_capture_enabled = !enabled;
+    }
 }
 
 #[cfg(test)]
@@ -823,6 +903,145 @@ mod tests {
     use super::super::terminal::claim_shutdown;
     use super::super::test_support::{press, st};
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn drain_mouse_capture_dispatch_reports_the_direction_and_clears_the_edge() {
+        // ROCMAI-405: must fail if the call site's direction is ever inverted
+        // (the escape-sequence write asked for `!state.mouse_capture_enabled`
+        // instead of `state.mouse_capture_enabled`) — the byte-level test on
+        // `write_mouse_capture_sequence` alone cannot catch that, since both
+        // directions emit a correct-looking sequence in isolation.
+        let mut s = st();
+        assert_eq!(
+            drain_mouse_capture_dispatch(&mut s),
+            None,
+            "nothing pending by default"
+        );
+
+        s.mouse_capture_enabled = false;
+        s.mouse_capture_dispatch = true;
+        assert_eq!(
+            drain_mouse_capture_dispatch(&mut s),
+            Some(false),
+            "must report the released state, not its inverse"
+        );
+        assert!(
+            !s.mouse_capture_dispatch,
+            "edge must be cleared after drain"
+        );
+        assert_eq!(
+            drain_mouse_capture_dispatch(&mut s),
+            None,
+            "drained once must not report again"
+        );
+
+        s.mouse_capture_enabled = true;
+        s.mouse_capture_dispatch = true;
+        assert_eq!(
+            drain_mouse_capture_dispatch(&mut s),
+            Some(true),
+            "must report the restored state, not its inverse"
+        );
+    }
+
+    /// A writer whose every write fails, for exercising
+    /// `apply_mouse_capture_dispatch`'s failure-revert path without needing a
+    /// real broken pipe.
+    ///
+    /// Unix-only alongside its one caller below, so it is not dead code on
+    /// Windows under `-D warnings`.
+    #[cfg(unix)]
+    struct FailingWriter;
+    #[cfg(unix)]
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("sink refuses every write"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("sink refuses every write"))
+        }
+    }
+
+    // Unix-only for the same reason as
+    // `write_mouse_capture_sequence_enables_and_disables` in `terminal.rs`, and
+    // as `apply_mouse_capture_dispatch`'s own doc records: crossterm's
+    // `EnableMouseCapture`/`DisableMouseCapture` return
+    // `is_ansi_code_supported() == false` on Windows, so `execute!` takes the
+    // `execute_winapi` console-mode branch and writes *nothing* to `out`. The
+    // sink therefore comes back empty there and the assertion below is about
+    // the platform, not about the call site's direction.
+    #[cfg(unix)]
+    #[test]
+    fn apply_mouse_capture_dispatch_writes_the_direction_it_reports() {
+        // ROCMAI-405: closes the gap `drain_mouse_capture_dispatch`'s own test
+        // cannot — that test proves the *decision* is correct in isolation,
+        // but the call site could still pass the wrong half of that decision
+        // to the writer. Only exercising this exact function, sink and all,
+        // can catch that.
+        let mut s = st();
+        s.mouse_capture_enabled = false;
+        s.mouse_capture_dispatch = true;
+        let mut sink: Vec<u8> = Vec::new();
+        apply_mouse_capture_dispatch(&mut s, &mut sink, &AtomicBool::new(false));
+        let written = String::from_utf8(sink).expect("mouse sequences are ASCII escapes");
+        assert!(
+            written.contains("\x1b[?1006l"),
+            "released state must write the disable sequence, not enable: {written:?}"
+        );
+        assert!(!s.mouse_capture_enabled, "state must stay released");
+
+        let mut s = st();
+        s.mouse_capture_enabled = true;
+        s.mouse_capture_dispatch = true;
+        let mut sink: Vec<u8> = Vec::new();
+        apply_mouse_capture_dispatch(&mut s, &mut sink, &AtomicBool::new(false));
+        let written = String::from_utf8(sink).expect("mouse sequences are ASCII escapes");
+        assert!(
+            written.contains("\x1b[?1006h"),
+            "restored state must write the enable sequence, not disable: {written:?}"
+        );
+    }
+
+    #[test]
+    fn apply_mouse_capture_dispatch_skips_the_write_once_shutdown_is_claimed() {
+        // Mirrors `draw_frame_unless_shutting_down`'s own gate and its own
+        // regression test: a teardown that already dropped the lock must
+        // suppress a toggle write parked on the same mutex, the same way it
+        // suppresses a frame, or `EnableMouseCapture` can land after the
+        // teardown's `DisableMouseCapture` and leave the real terminal
+        // reporting mouse events after `rocm dash` has exited.
+        let mut s = st();
+        s.mouse_capture_enabled = false;
+        s.mouse_capture_dispatch = true;
+        let claimed = AtomicBool::new(false);
+        assert!(claim_shutdown(&claimed), "the test must win its own latch");
+        let mut sink: Vec<u8> = Vec::new();
+        apply_mouse_capture_dispatch(&mut s, &mut sink, &claimed);
+        assert!(
+            sink.is_empty(),
+            "no escape sequence may be written once shutdown is claimed: {sink:?}"
+        );
+    }
+
+    // Unix-only for the same reason as the direction test above, and more
+    // sharply: on Windows crossterm bypasses `out` entirely, so `FailingWriter`
+    // is never called and whether the write fails is decided by whether the
+    // host has a real console to set a mode on — which is a fact about the
+    // runner, not about the revert path this test names.
+    #[cfg(unix)]
+    #[test]
+    fn apply_mouse_capture_dispatch_reverts_state_when_the_write_fails() {
+        // The footer's claim about mouse-capture state must not outlive a
+        // write that never reached the terminal.
+        let mut s = st();
+        s.mouse_capture_enabled = false;
+        s.mouse_capture_dispatch = true;
+        apply_mouse_capture_dispatch(&mut s, &mut FailingWriter, &AtomicBool::new(false));
+        assert!(
+            s.mouse_capture_enabled,
+            "a failed write releasing capture must revert back to enabled"
+        );
+    }
 
     #[test]
     fn ctrl_c_exits_the_session_but_a_job_console_keeps_cancelling_the_job() {

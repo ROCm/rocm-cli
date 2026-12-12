@@ -1366,6 +1366,65 @@ impl TuiSession {
             .alternate_screen()
     }
 
+    /// Whether the terminal's real mouse-tracking mode is currently on
+    /// (ROCMAI-405): `vt100` tracks the three mode-setting DEC private modes
+    /// `rocm dash` writes (`?1000`/`?1002`/`?1003`) in its own `Screen`, so
+    /// this reads the PTY's actual tracking state rather than anything the
+    /// dashboard claims about itself — the same reasoning
+    /// [`in_alternate_screen`](Self::in_alternate_screen) and
+    /// [`cursor_hidden`](Self::cursor_hidden) already rely on. It does NOT
+    /// cover `?1006` (SGR mouse *encoding*, a separate `vt100` field this
+    /// accessor doesn't read) or `?1015` (urxvt encoding, which `vt100`
+    /// 0.18.1 does not track at all) — both are encoding details, not
+    /// whether tracking itself is on.
+    #[must_use]
+    pub fn mouse_capture_active(&self) -> bool {
+        self.parser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .screen()
+            .mouse_protocol_mode()
+            != vt100::MouseProtocolMode::None
+    }
+
+    /// Poll until [`mouse_capture_active`](Self::mouse_capture_active)
+    /// matches `expected`, the same synchronising-wait shape every other
+    /// emitted-state read in this driver uses before asserting
+    /// (`wait_for_screen`, `wait_for_refusal`) — reading the parser
+    /// immediately after sending a keystroke is a race against the reader
+    /// thread actually processing the response bytes.
+    pub async fn wait_for_mouse_capture(
+        &mut self,
+        expected: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.mouse_capture_active() == expected {
+                return Ok(());
+            }
+            if let Some(panic_message) = self.take_reader_panic() {
+                return Err(format!(
+                    "pty reader thread panicked while waiting for mouse capture \
+                     to become {expected}: {panic_message}"
+                ));
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.finished = true;
+                self.record_once(i32::try_from(status.exit_code()).unwrap_or(-1));
+                return Err(format!(
+                    "process exited ({status:?}) before mouse capture became {expected}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for mouse capture to become {expected}"
+                ));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
     /// Poll until the child exits, returning its raw exit code regardless of
     /// whether it is zero — journeys whose success case is a specific *nonzero*
     /// code (a declined confirmation, a signal exit) need the code rather than
