@@ -12,7 +12,9 @@
 //!   `README.md`, `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform
 //!   installer (`install.sh` on Unix, `install.ps1` on Windows);
 //! * an archive of that directory — `<dist>.tar.gz` on Unix, `<dist>.zip` on
-//!   Windows — with the bundle directory as the single top-level entry;
+//!   Windows — with the bundle directory as the single top-level entry, whose
+//!   bytes depend only on the staged files and one timestamp (see
+//!   [`archive`] and [`resolve_epoch`]);
 //! * a `<archive>.sha256` sidecar in `sha256sum`/`Get-FileHash` syntax
 //!   (`<lowercase-hex>  <archive-file-name>`, two spaces);
 //! * a detached `<archive>.sig` when a signing key is configured.
@@ -22,9 +24,15 @@
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM). Set
 //! `ROCM_CLI_REQUIRE_SIGNATURE` to a truthy value to fail unless a key is
 //! configured and a signature is produced.
+//!
+//! The archive timestamp is `SOURCE_DATE_EPOCH` when set, otherwise the commit
+//! time of the checkout's `HEAD`; packaging fails if neither is available.
+
+mod archive;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use rocm_core::sign_rsa_pkcs1_sha256_signature;
@@ -60,10 +68,14 @@ pub fn run(dist_name: &str, output_dir: &Path, target_triple: Option<&str>) -> R
         root.join(output_dir)
     };
     let bin_dir = release_binary_dir(&root, target_triple);
+    // Resolved before anything is staged, so a missing timestamp source fails
+    // without leaving a half-built bundle behind.
+    let source_date_epoch = source_date_epoch_value(std::env::var(SOURCE_DATE_EPOCH))?;
+    let epoch = resolve_epoch(source_date_epoch, || head_commit_time(&root))?;
 
     let plan = BundlePlan::new(&root, &output_root, &bin_dir, dist_name);
     plan.stage()?;
-    let archive = plan.archive()?;
+    let archive = plan.archive(epoch)?;
     let checksum = write_checksum(&archive)?;
 
     let signature = sign_archive(&archive)?;
@@ -142,15 +154,27 @@ impl BundlePlan {
     }
 
     /// Archive the staged bundle directory into the platform archive format,
-    /// with the bundle directory as the single top-level entry.
-    fn archive(&self) -> Result<PathBuf> {
-        #[cfg(windows)]
-        {
-            zip_bundle(&self.bundle_dir, &self.archive_path, &self.dist_name)?;
+    /// with the bundle directory as the single top-level entry and every entry
+    /// stamped with `epoch`.
+    fn archive(&self, epoch: u64) -> Result<PathBuf> {
+        // The tar layout lists directories as entries of their own, as
+        // `tar -cf` over the bundle directory did; the zip layout lists files
+        // only, as `Compress-Archive` did. Entries (and, for zip, the date) are
+        // checked before the archive file exists, so a refusal leaves none.
+        // A runtime branch rather than `#[cfg]`, so both arms are compiled
+        // (and linted) on every platform.
+        let zip = cfg!(windows);
+        let entries = archive::bundle_entries(&self.bundle_dir, &self.dist_name, !zip)?;
+        if zip {
+            archive::zip_date_time(epoch)?;
         }
-        #[cfg(not(windows))]
-        {
-            targz_bundle(&self.output_root, &self.dist_name, &self.archive_path)?;
+        let file = fs::File::create(&self.archive_path)
+            .with_context(|| format!("failed to create {}", self.archive_path.display()))?;
+        let out = std::io::BufWriter::new(file);
+        if zip {
+            archive::write_zip(&entries, epoch, out)?;
+        } else {
+            archive::write_targz(&entries, epoch, out)?;
         }
         Ok(self.archive_path.clone())
     }
@@ -207,99 +231,74 @@ fn copy_required(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Build `<dist>.tar.gz` containing the bundle directory as its top-level entry,
-/// mirroring `(cd output; tar -cf dist.tar dist) && gzip dist.tar`.
-#[cfg(not(windows))]
-fn targz_bundle(output_root: &Path, dist_name: &str, archive_path: &Path) -> Result<()> {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
+/// The environment variable that fixes the archive timestamp, in seconds since
+/// the Unix epoch, as <https://reproducible-builds.org/specs/source-date-epoch/>
+/// defines it.
+const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
-    let file = fs::File::create(archive_path)
-        .with_context(|| format!("failed to create {}", archive_path.display()))?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-    // Match the old script's relative layout: entries are `<dist>/...` because
-    // the tar was created from within the output dir over the `<dist>` dir.
-    builder
-        .append_dir_all(dist_name, output_root.join(dist_name))
-        .with_context(|| format!("failed to add {dist_name} to the tar archive"))?;
-    let encoder = builder
-        .into_inner()
-        .context("failed to finalize the tar archive")?;
-    encoder.finish().context("failed to finish gzip stream")?;
-    Ok(())
-}
-
-/// Build `<dist>.zip` containing the bundle directory as its top-level entry,
-/// mirroring PowerShell's `Compress-Archive -LiteralPath <dist-dir>`.
-#[cfg(windows)]
-fn zip_bundle(bundle_dir: &Path, archive_path: &Path, dist_name: &str) -> Result<()> {
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
-    let file = fs::File::create(archive_path)
-        .with_context(|| format!("failed to create {}", archive_path.display()))?;
-    let mut writer = zip::ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o755);
-
-    let mut entries = Vec::new();
-    collect_files(bundle_dir, &mut entries)?;
-    entries.sort();
-    for absolute in entries {
-        let relative = absolute.strip_prefix(bundle_dir).with_context(|| {
-            format!(
-                "collected {} outside the bundle dir {}",
-                absolute.display(),
-                bundle_dir.display()
-            )
-        })?;
-        // Top-level entry is the `<dist>/...` bundle directory, with `/`
-        // separators regardless of host, matching the tar layout.
-        let name = format!("{dist_name}/{}", to_zip_path(relative));
-        writer
-            .start_file(name, options)
-            .with_context(|| format!("failed to add {} to the zip archive", absolute.display()))?;
-        let bytes = fs::read(&absolute)
-            .with_context(|| format!("failed to read {}", absolute.display()))?;
-        writer.write_all(&bytes).with_context(|| {
-            format!(
-                "failed to write {} into the zip archive",
-                absolute.display()
-            )
-        })?;
+/// The value of [`SOURCE_DATE_EPOCH`] from an environment read: `None` when it
+/// is not set, an error when it is set but not valid Unicode.
+fn source_date_epoch_value(read: Result<String, std::env::VarError>) -> Result<Option<String>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error).context(format!("{SOURCE_DATE_EPOCH} is not valid")),
     }
-    writer
-        .finish()
-        .context("failed to finalize the zip archive")?;
-    Ok(())
 }
 
-/// Recursively collect regular files under `dir` into `out`.
-#[cfg(windows)]
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
-        let entry =
-            entry.with_context(|| format!("failed to read an entry in {}", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
+/// The timestamp every archive entry records: `source_date_epoch` (the value of
+/// [`SOURCE_DATE_EPOCH`]) when it is set and not empty, otherwise what
+/// `commit_time` returns. A set value that is not a non-negative integer is an
+/// error, not a reason to fall back.
+fn resolve_epoch(
+    source_date_epoch: Option<String>,
+    commit_time: impl FnOnce() -> Result<u64>,
+) -> Result<u64> {
+    match source_date_epoch.as_deref().map(str::trim) {
+        Some(value) if !value.is_empty() => value.parse::<u64>().with_context(|| {
+            format!("{SOURCE_DATE_EPOCH}={value:?} is not a non-negative integer number of seconds")
+        }),
+        _ => commit_time().with_context(|| {
+            format!(
+                "set {SOURCE_DATE_EPOCH}, or package from a git checkout so the archive \
+                 timestamp can be taken from the HEAD commit"
+            )
+        }),
     }
-    Ok(())
 }
 
-/// Render a relative path with `/` separators for a zip entry name.
-#[cfg(windows)]
-fn to_zip_path(relative: &Path) -> String {
-    relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+/// The committer time of `HEAD` in the checkout at `root`, in seconds since the
+/// Unix epoch.
+fn head_commit_time(root: &Path) -> Result<u64> {
+    head_commit_time_with(root, Command::new("git"))
+}
+
+/// [`head_commit_time`], running `git` as `git`, so a test can hand in a
+/// command carrying the environment a hook would export.
+fn head_commit_time_with(root: &Path, mut git: Command) -> Result<u64> {
+    // A pre-push hook exports GIT_DIR and friends; clear them so `root` alone
+    // picks the repository. The ceiling stops git from walking above `root`
+    // into an enclosing repository when `root` itself is not a checkout.
+    crate::affected::scrub_git_env(&mut git);
+    if let Some(parent) = root.parent() {
+        git.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let output = git
+        .arg("-C")
+        .arg(root)
+        .args(["log", "-1", "--format=%ct", "HEAD"])
+        .output()
+        .context("failed to run git to read the HEAD commit time")?;
+    if !output.status.success() {
+        bail!(
+            "git could not read the HEAD commit time: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse::<u64>()
+        .with_context(|| format!("git printed an unexpected HEAD commit time: {text:?}"))
 }
 
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
@@ -498,7 +497,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn targz_bundle_produces_expected_layout() {
         use flate2::read::GzDecoder;
@@ -512,7 +510,9 @@ mod tests {
         fs::write(bundle.join("README.md"), b"readme").expect("readme");
 
         let archive = output_root.join(format!("{dist}.tar.gz"));
-        targz_bundle(output_root, dist, &archive).expect("targz");
+        let entries = archive::bundle_entries(&bundle, dist, true).expect("entries");
+        let file = fs::File::create(&archive).expect("create archive");
+        archive::write_targz(&entries, 0, file).expect("targz");
         assert!(archive.is_file());
 
         let file = fs::File::open(&archive).expect("open archive");
@@ -583,7 +583,7 @@ mod tests {
                 .is_file()
         );
 
-        let archive = plan.archive().expect("archive");
+        let archive = plan.archive(1_700_000_000).expect("archive");
         let checksum = write_checksum(&archive).expect("checksum");
         assert!(checksum.is_file());
 
@@ -596,6 +596,203 @@ mod tests {
         let signature_bytes = fs::read(&signature).expect("read signature");
         verify_rsa_pkcs1_sha256_signature(&public_pem, &payload, &signature_bytes, "archive")
             .expect("signature verifies");
+    }
+
+    #[test]
+    fn platform_installer_is_archived_executable() {
+        assert!(archive::EXECUTABLE_TOP_LEVEL_FILES.contains(&PLATFORM_INSTALLER));
+        assert_eq!(archive::entry_mode(PLATFORM_INSTALLER, false), 0o755);
+    }
+
+    #[test]
+    fn source_date_epoch_wins_over_the_commit_time() {
+        let epoch = resolve_epoch(Some(" 1700000000\n".to_owned()), || {
+            panic!("the commit time must not be read when SOURCE_DATE_EPOCH is set")
+        })
+        .expect("epoch");
+        assert_eq!(epoch, 1_700_000_000);
+    }
+
+    #[test]
+    fn unset_or_empty_source_date_epoch_falls_back_to_the_commit_time() {
+        assert_eq!(resolve_epoch(None, || Ok(42)).expect("epoch"), 42);
+        assert_eq!(
+            resolve_epoch(Some("  ".to_owned()), || Ok(42)).expect("epoch"),
+            42
+        );
+    }
+
+    #[test]
+    fn malformed_source_date_epoch_is_an_error_not_a_fallback() {
+        for value in ["-1", "1.5", "yesterday", "0x10"] {
+            let error = resolve_epoch(Some(value.to_owned()), || {
+                panic!("a malformed SOURCE_DATE_EPOCH must not fall back")
+            })
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("SOURCE_DATE_EPOCH"),
+                "{value:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_timestamp_source_names_both_remedies() {
+        let error = resolve_epoch(None, || bail!("not a git repository")).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("set SOURCE_DATE_EPOCH"), "{message}");
+        assert!(message.contains("git checkout"), "{message}");
+        assert!(message.contains("not a git repository"), "{message}");
+    }
+
+    #[test]
+    fn head_commit_time_reads_the_committer_date() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        repo_with_commit(dir.path(), 1_600_000_000);
+        // The committer date, not the author date, and as seconds since the
+        // epoch whatever the timezone it was recorded in.
+        assert_eq!(
+            head_commit_time(dir.path()).expect("commit time"),
+            1_600_000_000
+        );
+    }
+
+    #[test]
+    fn source_date_epoch_value_reads_set_unset_and_invalid() {
+        assert_eq!(
+            source_date_epoch_value(Ok("5".to_owned())).expect("set"),
+            Some("5".to_owned())
+        );
+        assert_eq!(
+            source_date_epoch_value(Err(std::env::VarError::NotPresent)).expect("unset"),
+            None
+        );
+        let invalid = std::env::VarError::NotUnicode(std::ffi::OsString::from("x"));
+        let error = source_date_epoch_value(Err(invalid)).unwrap_err();
+        assert!(error.to_string().contains("SOURCE_DATE_EPOCH"), "{error}");
+    }
+
+    /// A git repository with one empty commit dated `@<committer_time>`.
+    fn repo_with_commit(dir: &Path, committer_time: u64) {
+        let git = |args: &[&str]| {
+            let mut git = Command::new("git");
+            crate::affected::scrub_git_env(&mut git);
+            let status = git
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_COMMITTER_DATE", format!("@{committer_time} +0300"))
+                .env("GIT_AUTHOR_DATE", "@1500000000 +0000")
+                // Keep the user's config (signing, hooks) out of the fixture.
+                .env("GIT_CONFIG_GLOBAL", dir.join("no-such-gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "fixture"]);
+    }
+
+    #[test]
+    fn head_commit_time_ignores_a_repository_a_hook_exported() {
+        let outer = tempfile::tempdir().expect("outer repo");
+        let inner = tempfile::tempdir().expect("inner repo");
+        repo_with_commit(outer.path(), 1_111_111_111);
+        repo_with_commit(inner.path(), 1_600_000_000);
+        let mut hostile = Command::new("git");
+        hostile
+            .env("GIT_DIR", outer.path().join(".git"))
+            .env("GIT_WORK_TREE", outer.path());
+        assert_eq!(
+            head_commit_time_with(inner.path(), hostile).expect("commit time"),
+            1_600_000_000
+        );
+    }
+
+    #[test]
+    fn head_commit_time_does_not_use_an_enclosing_repository() {
+        let outer = tempfile::tempdir().expect("outer repo");
+        repo_with_commit(outer.path(), 1_600_000_000);
+        let nested = outer.path().join("unpacked-source");
+        fs::create_dir(&nested).expect("nested dir");
+        assert!(head_commit_time(&nested).is_err());
+    }
+
+    /// Stage a bundle from a fake workspace into `out`, then give every staged
+    /// file the mtime `mtime_secs`, so two plans differ only in mtimes.
+    fn staged_plan(dir: &Path, out: &str, mtime_secs: u64) -> BundlePlan {
+        let root = dir.join("ws");
+        let bin_dir = root.join("target/release");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        for name in ["rocm", "rocmd"] {
+            let file = binary_name(name);
+            fs::write(bin_dir.join(&file), format!("{name}-bytes")).expect("write binary");
+        }
+        for name in SHARED_TOP_LEVEL_FILES.iter().chain([&PLATFORM_INSTALLER]) {
+            fs::write(root.join(name), format!("{name}-content")).expect("write top-level");
+        }
+        let plan = BundlePlan::new(&root, &dir.join(out), &bin_dir, "rocm-cli-plan-amd64");
+        plan.stage().expect("stage");
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime_secs);
+        for entry in
+            archive::bundle_entries(&plan.bundle_dir, &plan.dist_name, false).expect("entries")
+        {
+            if let archive::EntryKind::File(path) = entry.kind {
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .expect("open staged")
+                    .set_modified(mtime)
+                    .expect("set mtime");
+            }
+        }
+        plan
+    }
+
+    #[test]
+    fn bundle_plan_archive_is_byte_identical_across_stagings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let one = staged_plan(dir.path(), "one", 1_000_000_001);
+        let two = staged_plan(dir.path(), "two", 1_800_000_001);
+        let one = fs::read(one.archive(1_700_000_000).expect("archive one")).expect("read");
+        let two = fs::read(two.archive(1_700_000_000).expect("archive two")).expect("read");
+        assert_eq!(one, two);
+    }
+
+    /// The platform's archive keeps the layout its old packaging script had:
+    /// directory entries in the tarball, files only in the zip.
+    #[test]
+    fn bundle_plan_archive_uses_the_platform_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = staged_plan(dir.path(), "out", 1_000_000_001);
+        let archive_path = plan.archive(1_700_000_000).expect("archive");
+        let bin_dir_entry = format!("{}/bin/", plan.dist_name);
+        // A runtime branch rather than `#[cfg]`, so both arms compile on every
+        // platform.
+        if cfg!(windows) {
+            let file = fs::File::open(&archive_path).expect("open zip");
+            let zip = zip::ZipArchive::new(file).expect("read zip");
+            let names: Vec<String> = zip
+                .file_names()
+                .map(|name| name.expect("UTF-8 entry name").into_owned())
+                .collect();
+            assert!(!names.iter().any(|name| name.ends_with('/')), "{names:?}");
+            assert!(!names.contains(&bin_dir_entry));
+        } else {
+            let file = fs::File::open(&archive_path).expect("open tar.gz");
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            let names: Vec<String> = tar
+                .entries()
+                .expect("entries")
+                .map(|entry| {
+                    let entry = entry.expect("entry");
+                    String::from_utf8_lossy(&entry.path_bytes()).into_owned()
+                })
+                .collect();
+            assert!(names.contains(&bin_dir_entry), "{names:?}");
+        }
     }
 
     #[test]

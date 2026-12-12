@@ -260,6 +260,11 @@ pub(crate) enum Command {
     /// for parity with those scripts: `ROCM_CLI_SIGNING_PRIVATE_KEY_PATH` (a PEM
     /// file) or `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM); set
     /// `ROCM_CLI_REQUIRE_SIGNATURE=1` to fail unless a signature is produced.
+    ///
+    /// Every archive entry records one timestamp: `SOURCE_DATE_EPOCH` (seconds
+    /// since the Unix epoch) when it is set and not empty, otherwise the commit
+    /// time of the checkout's `HEAD`. Outside a git checkout, set
+    /// `SOURCE_DATE_EPOCH` or packaging fails.
     Package {
         /// Distribution name (the archive stem and top-level bundle directory),
         /// e.g. `rocm-cli-1.2.3-linux-amd64`.
