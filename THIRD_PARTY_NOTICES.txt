@@ -4285,7 +4285,6 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - reqwest 0.12.28 <https://github.com/seanmonstar/reqwest>
   - reqwest 0.13.4 <https://github.com/seanmonstar/reqwest>
 
                               Apache License
