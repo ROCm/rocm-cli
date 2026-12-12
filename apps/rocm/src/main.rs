@@ -27,6 +27,8 @@ mod dash;
 mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
+#[cfg(test)]
+mod skill_flag_mentions;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
 #[cfg(test)]
 #[cfg(unix)]
@@ -177,10 +179,10 @@ use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
-// Reached only as `super::run_approved_service_action` from
+// Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
-use crate::services_cmd::run_approved_service_action;
+use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
 use crate::services_text::{
     render_internal_status_text, render_logs_browser_text, render_logs_text,
@@ -694,6 +696,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             top,
             json,
             distro,
+            python,
             model,
             context_size,
             kv_cache_type,
@@ -709,7 +712,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 text,
                 engine: engine.map(Into::into),
             });
-            diagnose(symptom, top, json, distro, model, report, send)
+            diagnose(symptom, top, json, distro, python, model, report, send)
         }
         // Keep this error chained rather than discarding it into a fresh
         // `anyhow!(...)` (e.g. via a `.map_err` that restringifies it) -- see

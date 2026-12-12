@@ -268,6 +268,25 @@ impl TuiSession {
         Self::spawn_binary_with_env(world, crate::rocm_binary(), args, extra_env, None)
     }
 
+    /// Wait for `question` on the screen, send `keys` as the answer and wait for
+    /// the process to exit, returning its exit code. The screen is then what the
+    /// user was left looking at.
+    ///
+    /// For a command that asks `[y/N]`: the piped harness can never reach the
+    /// question, because with no terminal the command is refused before asking.
+    /// The caller spawns the session first, so no `&E2eWorld` is held across an
+    /// await here: `E2eWorld` is not `Sync`, and that future would not be `Send`.
+    pub async fn answer(&mut self, question: &str, keys: &str) -> Result<i32, String> {
+        self.wait_for_screen(question, default_timeout())
+            .await
+            .map_err(|e| format!("the question never appeared: {e}"))?;
+        self.send(keys)
+            .map_err(|e| format!("failed to answer the question: {e}"))?;
+        self.wait_for_exit_code(default_timeout())
+            .await
+            .map_err(|e| format!("the CLI never exited after the answer: {e}"))
+    }
+
     /// Like [`spawn`](Self::spawn), but spawned with `dir` as the child's
     /// working directory. Without this, portable-pty's `CommandBuilder`
     /// never inherits the harness's own cwd on Unix — it falls back to
@@ -354,14 +373,16 @@ impl TuiSession {
         let step_overrides = extra_env
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)));
-        apply_terminal_env(
-            &mut cmd,
-            std::env::vars_os(),
-            scenario,
-            step_overrides,
-            ROWS,
-            COLS,
-        );
+        // As `isolate_cmd` does for piped runs, the shell's own values of
+        // `AMBIENT_ENV_TO_CLEAR` are not inherited; a scenario can still set one.
+        // `CommandBuilder::new` has already copied the process environment, so
+        // the copy is removed as well as left out of `inherited`.
+        for key in crate::AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
+        let inherited = std::env::vars_os()
+            .filter(|(key, _)| !crate::AMBIENT_ENV_TO_CLEAR.iter().any(|k| key == *k));
+        apply_terminal_env(&mut cmd, inherited, scenario, step_overrides, ROWS, COLS);
 
         let mut child = pair
             .slave
