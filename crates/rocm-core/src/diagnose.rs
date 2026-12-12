@@ -46,7 +46,9 @@ pub use engine::{
     VLLM_OOM_CANONICAL_SYMPTOM,
 };
 pub use host::IGPU_BOTH_GPUS_VISIBLE_EVIDENCE;
-pub use linux::{AMDGPU_MISSING_EVIDENCE, dkms_driver_plan_is_supported};
+pub use linux::{
+    AMDGPU_MISSING_EVIDENCE, APU_UNIFIED_MEMORY_FIX_ID, dkms_driver_plan_is_supported,
+};
 pub use report::{
     ESCAPED_COMMAND_NOTE, SYMPTOM_DID_NOT_CONTRIBUTE_NOTE, ascii_for_display, render_report_json,
     render_report_text, upstream_route,
