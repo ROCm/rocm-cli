@@ -42,6 +42,7 @@ mod archive_extract;
 mod archive_props;
 mod backend_alignment;
 mod backend_install;
+mod backend_probe;
 mod context_size;
 mod device_policy;
 mod direct_llama;
@@ -80,6 +81,17 @@ pub(crate) const LLAMACPP_RECIPE: &str = "llamacpp";
 pub(crate) const ROCM_BACKEND_NAME: &str = "rocm";
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE";
+/// Points the backend test run at a `llama-server` the scenario planted, so the
+/// real check -- its two runs, its messages and its fix id -- is exercised from
+/// outside the CLI on a lane with no GPU, no Lemonade download and no `lemond`.
+/// Only the binary's location is injected; everything the user sees is
+/// production code. It is read here, in the install, because that is the run a
+/// mock lane can reach: the serve-time run needs a real `llama-server` under
+/// the runtime tree, which only a real Lemonade download puts there. See
+/// `serve-88` and `serve-89` in
+/// `tests/e2e-cucumber/features/model_serving.feature`.
+#[cfg(feature = "e2e-test-hooks")]
+const BACKEND_TEST_RUN_BINARY_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY";
 /// The base URL of a stand-in `lemond` the backend install is sent to instead
 /// of the real one, so a scenario can script the event stream it answers with.
 /// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
@@ -453,6 +465,17 @@ fn install_response(request: InstallRequest) -> Result<InstallResponse> {
             anyhow::bail!("scripted Lemonade backend install failure")
         })?;
     }
+    // Same seam, for the backend test run: the real check against a planted
+    // `llama-server`, so a backend that crashes stops the install here instead
+    // of becoming a readiness timeout two minutes into a serve (ROCMAI-545).
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(binary) = std::env::var_os(BACKEND_TEST_RUN_BINARY_TEST_ENV) {
+        crate::backend_probe::verify_backend_runs(
+            ROCM_BACKEND_NAME,
+            std::path::Path::new(&binary),
+            &[],
+        )?;
+    }
     // The same seam for a backend install that succeeds: the scenario's stand-in
     // `lemond` answers the real install call, which is reached the way the
     // production caller reaches it (a host and a port, the endpoint key from the
@@ -736,8 +759,30 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
     let log_path = request.log_path.as_deref();
     crate::state::write_running_state(request, &runtime, std::process::id(), None, "starting")?;
     let route = crate::direct_llama::serving_route(&runtime.manifest, request, is_linux)?;
+    // Each route test-runs its backend before it launches anything with it. A
+    // backend that crashes on launch used to surface only as a readiness wait
+    // running out minutes later, with no exit code anywhere (ROCMAI-545), and
+    // one that sees no GPU used to serve on the CPU without saying so.
+    //
+    // Never before `serving_route`: it can refuse a request from its shape
+    // alone before anything is downloaded or installed, and that refusal must
+    // stay exactly as fast and as silent about the backend as it was -- a
+    // request that was never going to reach an engine must not pay for a probe
+    // on its way to being refused.
+    //
+    // And per route rather than once here, because the two learn which backend
+    // they are using at different moments. The direct route is already
+    // committed to one: `serving_route` resolved its server out of
+    // `manifest.backend_name`, so the manifest in hand names the binary that is
+    // about to be started. The router route has not chosen yet -- its
+    // `select_backend` step queries `lemond` live and can install and record a
+    // different backend than the manifest came in with, and that is the one
+    // `lemond` loads. Probing here would have test-run the backend the manifest
+    // held *before* the selection, leaving the one actually served unchecked;
+    // so the router does it in `select_backend`, once the answer is known.
     let router_model_ref = match route {
         crate::direct_llama::ServeRoute::Direct { model, server } => {
+            record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
             let model_path = crate::direct_llama::ensure_model_in(
                 &paths,
                 request,
@@ -780,6 +825,97 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
         &steps.parent,
         is_linux,
     )
+}
+
+/// Test-run the backend this serve is about to use and write what came of it
+/// into the service state (`backend_state`), then let a failure stop the serve.
+///
+/// `backend_state` already carried `ready`, written once the model is loaded and
+/// has answered a chat request. This adds the step before it:
+///
+/// - `verified` — the backend ran and listed a GPU device. The serve goes on,
+///   and the later `ready` replaces it.
+/// - `skipped` — the test run is turned off ([`backend_probe`]'s opt-out). Not
+///   `verified`: nothing was verified, and a reader must be able to tell.
+/// - `unusable` — it would not run, or it saw no GPU. The serve stops here, and
+///   this is the state a reader finds beside the `failed` status, with the
+///   reason in `backend_test_run.detail`.
+/// - `uncheckable` — the test run itself could not be carried out (a full
+///   `TMPDIR` being the case to picture), so nothing is known about the backend
+///   one way or the other. Not `unusable`: that would record a backend as
+///   broken on the strength of a temporary file that could not be made.
+///
+/// A state write that fails does not stop a serve that is otherwise fine: the
+/// record is for a reader after the fact, and the engine has already said the
+/// same thing on stderr. A test run that fails does stop it -- that is the point.
+///
+/// `manifest` has to be the one that names the backend this serve will actually
+/// load, which is why this takes it rather than reading one for itself: on the
+/// router route that is only true after `select_backend` has run, and the
+/// router calls this from there (see [`crate::router_serve::LemondRouterSteps`]).
+pub(crate) fn record_backend_test_run(
+    request: &ServeHttpRequest,
+    manifest: &crate::install::LemonadeInstallManifest,
+    process_env: &crate::process::LemonadeProcessEnvironment,
+    parent: &crate::runtime_dir::ParentRuntimeEnvironment,
+) -> Result<()> {
+    let backend = manifest.backend_name.clone();
+    // No binary to run: the router serves through `lemond`, which has none of
+    // its own, and the direct route refuses with its own advice when the
+    // selected backend's server is missing. Nothing to record either way.
+    let Some(binary) =
+        crate::llamacpp_backend::find_llama_server_binary_for_backend(manifest, &backend)
+    else {
+        return Ok(());
+    };
+    let env_vars = crate::process::lemonade_process_environment_vars(process_env, parent)?;
+    let outcome = crate::backend_probe::verify_backend_runs(&backend, &binary, &env_vars);
+    let patch = backend_test_run_patch(&backend, &binary, &outcome);
+    let _ = crate::state::merge_json_state(&request.state_path, &patch);
+    outcome.map(|_| ())
+}
+
+/// The state [`record_backend_test_run`] writes for `outcome`.
+///
+/// Apart from the probe so that each of the four states it can write is a test
+/// rather than a host nobody has: `skipped` needs the opt-out set in the
+/// process, and `uncheckable` needs a `TMPDIR` that cannot hold a file.
+fn backend_test_run_patch(
+    backend: &str,
+    binary: &Path,
+    outcome: &Result<crate::backend_probe::BackendTestRun>,
+) -> serde_json::Value {
+    match outcome {
+        Ok(run) => json!({
+            "backend_state": if run.skipped { "skipped" } else { "verified" },
+            "backend_requested": backend,
+            "backend_test_run": {
+                "status": run.status(),
+                "binary": binary,
+                "devices": run.devices,
+            },
+        }),
+        Err(error) => {
+            // A check that could not be carried out says nothing about the
+            // backend, so it must not be written down as one that was found
+            // broken: a reader (and `rocm serve`'s own failure advice) would
+            // otherwise go looking at a backend that was never run.
+            let state = if crate::backend_probe::is_check_unavailable(error) {
+                "uncheckable"
+            } else {
+                "unusable"
+            };
+            json!({
+                "backend_state": state,
+                "backend_requested": backend,
+                "backend_test_run": {
+                    "status": state,
+                    "binary": binary,
+                    "detail": format!("{error:#}"),
+                },
+            })
+        }
+    }
 }
 
 /// Route a router serve's outcome. The router already stopped its server and,
@@ -1158,13 +1294,31 @@ mod tests {
         }
     }
 
+    /// Plant a stand-in `llama-server` that answers the backend test run like a
+    /// working GPU backend, and does what `script` says for everything else.
+    ///
+    /// Every serve now runs the selected backend briefly once a route is chosen
+    /// ([`record_backend_test_run`]), so a stand-in that answers neither
+    /// `--version` nor `--list-devices` is refused before the behaviour under
+    /// test is reached. These fixtures all stand for a backend that works, so
+    /// they answer as one; the ones that stand for a backend that does not are
+    /// in [`crate::backend_probe`], where that is the subject.
     #[cfg(target_os = "linux")]
     fn install_fake_llama_server(manifest: &install::LemonadeInstallManifest, script: &str) {
+        let body = script.strip_prefix("#!/bin/sh\n").unwrap_or(script);
         crate::test_http::fake_runtime::write_executable(
             &manifest
                 .runtime_dir
                 .join("bin/llamacpp/vulkan/llama-server"),
-            script,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                 --version) echo 'version: 0 (test)'; exit 0 ;;\n\
+                 --list-devices) echo 'Available devices:'; \
+                 echo '  Vulkan0: Test GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+                 esac\n\
+                 {body}"
+            ),
         );
     }
 
@@ -1388,6 +1542,238 @@ mod tests {
             "{state}"
         );
         assert_eq!(state["backend_mode"], "lemonade-packaged-llama-server");
+    }
+
+    /// Every serve records what the backend test run found, before the model
+    /// is loaded and `backend_state` becomes `ready`: a reader looking at a
+    /// service that never got that far can tell a backend that was checked and
+    /// works from one that was never checked at all (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_serve_records_that_the_backend_was_test_run_before_the_model_is_loaded() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        install_fake_llama_server(&manifest, "#!/bin/sh\nexit 0\n");
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        crate::state::write_running_state(
+            &request,
+            &install::LemonadeRuntime {
+                manifest: manifest.clone(),
+            },
+            std::process::id(),
+            None,
+            "starting",
+        )
+        .unwrap();
+
+        record_backend_test_run(
+            &request,
+            &manifest,
+            &crate::process::LemonadeProcessEnvironment::default(),
+            &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+        )
+        .unwrap();
+
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(state["backend_state"], "verified", "{state}");
+        assert_eq!(state["backend_requested"], "vulkan", "{state}");
+        assert_eq!(state["backend_test_run"]["status"], "ok", "{state}");
+        assert_eq!(
+            state["backend_test_run"]["devices"],
+            json!(["Vulkan0"]),
+            "the devices the backend listed are what make `verified` mean anything: {state}"
+        );
+    }
+
+    /// Each of the four things the test run can have found reaches the service
+    /// state as a different word, because a reader has to be able to tell them
+    /// apart: a backend that passed, one nobody checked, one that was checked
+    /// and found broken, and one where the check itself could not be carried
+    /// out. `skipped` read as `verified` would claim a verification that never
+    /// happened; `uncheckable` read as `unusable` would blame a backend for a
+    /// `TMPDIR` that was full.
+    #[test]
+    fn what_the_test_run_found_reaches_the_state_as_four_distinguishable_words() {
+        let binary = Path::new("/opt/lemonade/bin/llamacpp/vulkan/llama-server");
+        let patch = |outcome| backend_test_run_patch("vulkan", binary, &outcome);
+
+        let verified = patch(Ok(crate::backend_probe::BackendTestRun {
+            devices: vec!["Vulkan0".to_owned()],
+            skipped: false,
+        }));
+        assert_eq!(verified["backend_state"], "verified");
+        assert_eq!(verified["backend_test_run"]["devices"], json!(["Vulkan0"]));
+
+        let skipped = patch(Ok(crate::backend_probe::BackendTestRun {
+            devices: Vec::new(),
+            skipped: true,
+        }));
+        assert_eq!(skipped["backend_state"], "skipped", "{skipped}");
+        assert_eq!(skipped["backend_test_run"]["status"], "skipped");
+        assert_eq!(skipped["backend_test_run"]["devices"], json!([]));
+
+        let unusable = patch(Err(anyhow::anyhow!("it ended with exit code 134")));
+        assert_eq!(unusable["backend_state"], "unusable", "{unusable}");
+        assert!(
+            unusable["backend_test_run"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("exit code 134")),
+            "{unusable}"
+        );
+
+        let uncheckable = patch(crate::backend_probe::verify_backend_runs_with(
+            "vulkan",
+            binary,
+            &mut |_| {
+                crate::backend_probe::ProbeRun::CheckUnavailable(
+                    "No space left on device".to_owned(),
+                )
+            },
+        ));
+        assert_eq!(uncheckable["backend_state"], "uncheckable", "{uncheckable}");
+        assert_eq!(uncheckable["backend_test_run"]["status"], "uncheckable");
+    }
+
+    /// The serve path runs the backend once a route has been chosen and before
+    /// that route launches anything: a backend that will not run stops
+    /// `serve_http` where it stands, rather than at a readiness wait minutes
+    /// later (ROCMAI-545). Reached through the real entry point, so removing the
+    /// step fails this test rather than only the ones that call it directly.
+    /// (That the probe runs *after* routing, never before it, is
+    /// `a_request_serving_route_refuses_by_shape_never_reaches_the_backend_probe`.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_serve_stops_at_once_when_the_backend_will_not_run() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        write_registry(&manifest);
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            "#!/bin/sh\nexit 134\n",
+        );
+        let gguf = dir.join(
+            "cache/huggingface/hub/models--owner--serve-test-repo/snapshots/rev/model-Q4_0.gguf",
+        );
+        std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
+        std::fs::write(&gguf, b"gguf").unwrap();
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        let context = fake_context(dir, manifest);
+
+        let started = std::time::Instant::now();
+        let error = serve_http_resolving(request.clone(), |_| Ok(context))
+            .expect_err("a backend that will not run cannot serve")
+            .to_string();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the serve waited rather than test-running the backend"
+        );
+        assert!(error.contains("will not run"), "{error}");
+        assert!(error.contains("exit code 134 (0x00000086)"), "{error}");
+        assert!(
+            error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{error}"
+        );
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(state["status"], "failed", "{state}");
+        assert_eq!(state["backend_state"], "unusable", "{state}");
+    }
+
+    /// And a backend that will not run is recorded as unusable, with the reason,
+    /// rather than leaving the last thing written (`starting`) to be read as a
+    /// backend nobody had any trouble with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_serve_whose_backend_will_not_run_records_it_as_unusable_with_the_reason() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        // Not through `install_fake_llama_server`: this one stands for a
+        // backend that does not work, which is the case that helper exists to
+        // keep out of every other test.
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            "#!/bin/sh\nexit 134\n",
+        );
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        crate::state::write_running_state(
+            &request,
+            &install::LemonadeRuntime {
+                manifest: manifest.clone(),
+            },
+            std::process::id(),
+            None,
+            "starting",
+        )
+        .unwrap();
+
+        let error = record_backend_test_run(
+            &request,
+            &manifest,
+            &crate::process::LemonadeProcessEnvironment::default(),
+            &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("will not run"), "{error}");
+        assert!(error.contains("exit code 134 (0x00000086)"), "{error}");
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(state["backend_state"], "unusable", "{state}");
+        assert!(
+            state["backend_test_run"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("exit code 134")),
+            "the reason has to survive into the record, not only the terminal: {state}"
+        );
+    }
+
+    /// The ordering this guards: the backend probe must run only after
+    /// `serving_route` has already decided whether this request can be served
+    /// at all, so a request refused by its own shape never pays for a probe it
+    /// was never going to need. A recipe mismatch is the case to pin, rather
+    /// than a missing binary: `serving_route`'s missing-binary bail and the
+    /// probe's own no-op both key off the same "binary absent" condition, so a
+    /// probe running ahead of that particular bail would still look like a
+    /// no-op. A recipe mismatch fires independently of whether a binary
+    /// exists, so if the probe ran before routing here, it would reach and
+    /// invoke the real binary this test plants, not silently skip it
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_serving_route_refuses_by_shape_never_reaches_the_backend_probe() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let mut manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        manifest.backend_recipe = "oga".to_owned();
+        let probed_marker = dir.join("probed.marker");
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", probed_marker.display()),
+        );
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        let context = fake_context(dir, manifest);
+
+        let error = serve_http_resolving(request, |_| Ok(context))
+            .expect_err("a recipe that cannot serve this checkpoint directly refuses it")
+            .to_string();
+
+        assert!(
+            error.contains("does not support direct HF checkpoint serving"),
+            "{error}"
+        );
+        assert!(
+            !probed_marker.exists(),
+            "the backend probe ran even though serving_route had already refused the request"
+        );
     }
 
     #[cfg(target_os = "linux")]

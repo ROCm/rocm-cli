@@ -954,7 +954,11 @@ Feature: Model serving
   # repo that ships no GGUF at all. @requires-gpu because a host with no usable
   # GPU is turned away earlier, for that reason instead, and never reaches this
   # one. No @requires-os deliberately — Windows is the lane the failure was silent
-  # on, so it is the one most worth watching.
+  # on, so it is the one most worth watching. The step also turns the llama.cpp
+  # backend test run off (ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN) for that
+  # same reason: on the Strix Halo Windows runner the ROCm backend `lemond`
+  # picks lists no GPU device, and that refusal pre-empts this one. See the
+  # step's comment in `serving_steps.rs`.
   @id:serve-missing-gguf-variant-refused @requires-gpu @requires-engine:lemonade
   Scenario: serve-56 - Serving a Hugging Face repo with no quantization variant is refused
     When the user serves a Hugging Face repo with no quantization variant on Lemonade
@@ -1547,3 +1551,54 @@ Feature: Model serving
     When the user opens the interactive serve summary against that engine
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  # A GPU backend that dies the instant it is started used to reach the user
+  # only as a readiness wait running out two minutes later, with the exit code
+  # nowhere in the failure (ROCMAI-545: on Windows 11 the packaged Vulkan server
+  # crashed with 0xC0000005 against a Visual C++ runtime older than the build
+  # needed). Serving now runs the backend briefly first, so the refusal arrives
+  # at once and carries the code and a fix.
+  #
+  # The stand-in backend is a small script that exits with a chosen code, so no
+  # GPU, no download and no Lemonade server are involved and this runs on the
+  # mock lane every PR -- which is also the only lane where a crash can be
+  # staged on demand. The hook that points the test run at the planted binary
+  # (`ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY`) needs the `rocm/e2e-test-hooks`
+  # build `cargo xtask e2e` makes; everything the user sees -- the two runs, the
+  # wording, the exit code and the fix id -- is the shipped code.
+  #
+  # Which of the two test runs this reaches: the INSTALL-time one. `rocm serve
+  # --managed` on this scenario's fresh root installs the Lemonade engine first,
+  # and the install's own run of the backend is where the planted binary is
+  # read. The serve-time run needs a real `llama-server` under the runtime tree,
+  # which only a real Lemonade download puts there, so no mock lane can reach
+  # it; it is covered by the unit tests in engines/lemonade/src/lib.rs
+  # (`a_serve_stops_at_once_when_the_backend_will_not_run` and its siblings).
+  # What this scenario holds is the user-visible half that is the same either
+  # way: a `rocm serve` that is refused in seconds, naming the exit code and a
+  # fix, instead of a readiness wait running out.
+  #
+  # Linux only, because the stand-in is a shell script. The failure being
+  # reported is a Windows one, and the machinery that reports it is the same on
+  # both: the hex exit code, the fast refusal and the fix id are unit-tested
+  # against a Windows access-violation status in engines/lemonade/src/backend_probe.rs.
+  @id:serve-lemonade-backend-crash-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-88 - Serving with a GPU backend that crashes when it is run fails at once and names the exit code
+    Given the GPU backend Lemonade would serve with crashes as soon as it is run
+    When the user serves a model with Lemonade
+    Then serving is refused in seconds rather than after a readiness timeout
+    And the refusal reports the exit code the backend crashed with, in hexadecimal
+    And the refusal names a fix, and the CLI explains that fix when it is asked for
+
+  # The other half of the same test run. A llama.cpp server that starts
+  # perfectly well and sees no GPU serves the model on the CPU without
+  # complaint, however many layers it was told to put on the GPU: that is the
+  # silent downgrade this CLI does not do (AGENTS.md section 6). Same stand-in
+  # backend and same lane as serve-88, with the script answering as a build whose
+  # device list is empty.
+  @id:serve-lemonade-backend-without-gpu-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-89 - Serving with a GPU backend that reports no GPU device is refused rather than run on the CPU
+    Given the GPU backend Lemonade would serve with starts but reports no GPU device
+    When the user serves a model with Lemonade
+    Then serving is refused rather than run on the CPU
+    And the user is told to look at the GPU rather than at the backend

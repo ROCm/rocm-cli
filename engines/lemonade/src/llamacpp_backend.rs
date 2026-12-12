@@ -44,12 +44,45 @@ pub(crate) fn install_best_llamacpp_backend(
             Duration::from_secs(30),
             log_path,
             &process_env,
+            &mut || child.state(),
         )?;
         ensure_best_llamacpp_backend(manifest, DEFAULT_HOST, port, &process_env, force_reinstall)
     })();
     let _ = terminate_pid(child.id(), true);
     let _ = child.wait();
     manifest.backend_name = result?;
+    // Only once `lemond` is stopped, so the backend's own run is not competing
+    // with the server that installed it for the GPU it is about to enumerate.
+    // The install is the first place this can be caught, and catching it here
+    // is what stops a backend that cannot start from being recorded as the
+    // installed one (ROCMAI-545).
+    verify_installed_backend_runs(manifest, &process_env, &ParentRuntimeEnvironment::current())?;
+    Ok(())
+}
+
+/// Test-run the backend the install just put in place, before the manifest it
+/// is recorded in is believed.
+///
+/// A backend with no `llama-server` to run is not failed here: the router path
+/// serves through `lemond` and never touches one, and `serving_route` already
+/// refuses the direct path with the reinstall advice when the binary is
+/// missing. Failing here would turn that into a failed *install*, for a tree
+/// that can still serve.
+///
+/// `process_env` and `parent` are the caller's, both so the probe resolves the
+/// same libraries the install's own `lemond` just did, and so this is reachable
+/// from a test without an `AppPaths::discover()` against the real user dirs.
+fn verify_installed_backend_runs(
+    manifest: &LemonadeInstallManifest,
+    process_env: &LemonadeProcessEnvironment,
+    parent: &ParentRuntimeEnvironment,
+) -> Result<()> {
+    let backend_name = manifest.backend_name.clone();
+    let Some(binary) = find_llama_server_binary_for_backend(manifest, &backend_name) else {
+        return Ok(());
+    };
+    let env_vars = crate::process::lemonade_process_environment_vars(process_env, parent)?;
+    crate::backend_probe::verify_backend_runs(&backend_name, &binary, &env_vars)?;
     Ok(())
 }
 
@@ -74,6 +107,7 @@ pub(crate) fn best_llamacpp_backend_for_host(
             Duration::from_secs(30),
             log_path,
             &process_env,
+            &mut || child.state(),
         )?;
         let listing = run_lemonade_backends_list(
             manifest,
@@ -517,6 +551,170 @@ mod tests {
         assert!(rendered.contains("retry `rocm serve`"), "{rendered}");
     }
 
+    /// A fake `lemonade` that answers `status` with success, `backends` with a
+    /// table that selects `vulkan` as already installed (so the install never
+    /// has to run `lemonade backends install`), and anything else with success.
+    /// The script is `/bin/sh`, and it is planted through
+    /// [`crate::test_http::fake_runtime`], which is itself Linux-only — so this
+    /// carries the same gate as its one caller below.
+    #[cfg(target_os = "linux")]
+    fn fake_lemonade_selecting_installed_vulkan(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("lemonade");
+        crate::test_http::fake_runtime::write_executable(
+            &path,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             if [ \"$arg\" = backends ]; then\n\
+             printf 'Recipe              Backend     Status          Message/Version\\n'\n\
+             printf 'llamacpp            vulkan      installed       b0 (test)\\n'\n\
+             exit 0\n\
+             fi\n\
+             done\n\
+             exit 0\n",
+        );
+        path
+    }
+
+    /// `install_best_llamacpp_backend` end to end: a fake `lemond` that idles
+    /// until killed, a fake `lemonade` that reports `vulkan` already installed,
+    /// and a planted `llama-server` whose own run decides whether the install
+    /// succeeds. The real function this calls (`verify_installed_backend_runs`)
+    /// is what every mocked-`RouterSteps`/`DirectServerSteps` test in this crate
+    /// bypasses, so this is the only place a mutation that removed its call from
+    /// [`install_best_llamacpp_backend`] would be caught (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    fn install_best_llamacpp_backend_with_server_script(script: &str) -> anyhow::Result<()> {
+        let dir = scratch_dir("install-best-backend-probe");
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemond"),
+            "#!/bin/sh\nexec sleep 30\n",
+        );
+        let lemonade = fake_lemonade_selecting_installed_vulkan(&dir);
+        let server = dir
+            .join("runtime/bin/llamacpp/vulkan")
+            .join(platform_binary_name("llama-server"));
+        crate::test_http::fake_runtime::write_executable(&server, script);
+        let mut manifest = LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: rocm_deps::LEMONADE_VERSION.to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade,
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 0,
+        };
+        let result = install_best_llamacpp_backend(&mut manifest, false);
+        fs::remove_dir_all(&dir).ok();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_best_llamacpp_backend_succeeds_when_the_chosen_backend_runs() {
+        install_best_llamacpp_backend_with_server_script(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'version: 0 (test)'; exit 0 ;;\n\
+             --list-devices) echo 'Available devices:'; \
+             echo '  Vulkan0: Test GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+        )
+        .expect("a backend that runs and lists a GPU device installs cleanly");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_best_llamacpp_backend_fails_when_the_chosen_backend_will_not_run() {
+        let error = install_best_llamacpp_backend_with_server_script("#!/bin/sh\nexit 134\n")
+            .expect_err("a backend that crashes must not be accepted as installed");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("will not run"), "{rendered}");
+        assert!(
+            rendered.contains("exit code 134 (0x00000086)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{rendered}"
+        );
+    }
+
+    /// A manifest whose `lemond` exits at once with code 7, and whose
+    /// `lemonade` never answers `status` successfully -- so the only thing that
+    /// can end a readiness wait against it is the spawned child's own exit.
+    #[cfg(target_os = "linux")]
+    fn manifest_whose_lemond_exits_immediately(dir: &Path) -> LemonadeInstallManifest {
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemond"),
+            "#!/bin/sh\nexit 7\n",
+        );
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh\nexit 1\n",
+        );
+        LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: rocm_deps::LEMONADE_VERSION.to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade: dir.join("lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 0,
+        }
+    }
+
+    /// The install spawns its own `lemond` and waits for it, and the wiring that
+    /// ends that wait early is this call site's own `&mut || child.state()`.
+    /// A test of the shared wait function with a hand-fed closure cannot catch a
+    /// mistake here (a closure that always says `Running`, or one capturing the
+    /// wrong child), so this drives the real call site with a real `lemond` that
+    /// dies at its first instruction: the install fails at once, with that exit
+    /// code, rather than idling out the 30-second timeout (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_readiness_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("install-lemond-exits");
+        let mut manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = install_best_llamacpp_backend(&mut manifest, false)
+            .expect_err("a `lemond` that exited cannot install a backend");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the install sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
+    /// The same wiring at the alignment probe's own call site, which spawns a
+    /// second `lemond` of its own: a mistake here would be invisible to the
+    /// install's test above, since neither site shares the other's closure
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_backend_probe_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("host-backend-lemond-exits");
+        let manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = best_llamacpp_backend_for_host(&manifest)
+            .expect_err("a `lemond` that exited cannot say which backends the host supports");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the probe sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
     #[test]
     fn without_retry_advice_drops_only_the_outermost_advice_layer() {
         let from_the_retry =
@@ -877,5 +1075,100 @@ llamacpp            rocm        core          native     update_required Backend
             );
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Plant a `llama-server` for the manifest's recorded backend that behaves
+    /// as `script` says, and hand back the manifest that names it.
+    #[cfg(target_os = "linux")]
+    fn manifest_with_backend_server(dir: &Path, script: &str) -> LemonadeInstallManifest {
+        let runtime_dir = dir.join("runtime");
+        crate::test_http::fake_runtime::write_executable(
+            &runtime_dir
+                .join("bin/llamacpp")
+                .join(ROCM_BACKEND_NAME)
+                .join(platform_binary_name("llama-server")),
+            script,
+        );
+        test_manifest(runtime_dir)
+    }
+
+    /// The install's own test run, which is the first place a backend that
+    /// cannot start can be caught: the install has just chosen this backend and
+    /// is about to record it in the manifest as the installed one, and a
+    /// backend that will not run must not get that far (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_that_will_not_run_fails_the_install_naming_the_fix() {
+        let dir = scratch_dir("install-backend-crashes");
+        let manifest = manifest_with_backend_server(dir.path(), "#!/bin/sh\nexit 134\n");
+
+        let error = verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect_err("an install must not record a backend that will not run");
+        let rendered = format!("{error:#}");
+
+        assert!(rendered.contains("will not run"), "{rendered}");
+        // In both bases, because the Windows crash this came from is published
+        // in hex and says nothing in decimal.
+        assert!(
+            rendered.contains("exit code 134 (0x00000086)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{rendered}"
+        );
+    }
+
+    /// The other side of it, so the refusal above is failing on the backend
+    /// rather than on anything the fixture does: a backend that answers both
+    /// runs and lists a GPU leaves the install alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_that_runs_and_sees_a_gpu_leaves_the_install_alone() {
+        let dir = scratch_dir("install-backend-works");
+        let manifest = manifest_with_backend_server(
+            dir.path(),
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'version: 0 (test)'; exit 0 ;;\n\
+             --list-devices) echo 'Available devices:'; \
+             echo '  ROCm0: Test GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+        );
+
+        verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect("a backend that runs and sees a GPU is what a good install leaves behind");
+    }
+
+    /// A tree with no `llama-server` for the recorded backend is not a failed
+    /// install. The router route serves through `lemond` and never runs one, so
+    /// failing here would break a tree that can still serve -- and the direct
+    /// route already refuses with its own reinstall advice when it looks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_install_with_no_backend_server_to_run_is_not_failed() {
+        let dir = scratch_dir("install-backend-absent");
+        let manifest = test_manifest(dir.join("runtime"));
+        assert_eq!(
+            find_llama_server_binary_for_backend(&manifest, &manifest.backend_name),
+            None,
+            "the fixture has to be a tree with no server, or this proves nothing"
+        );
+
+        verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect("an install with nothing to test-run is not a failed install");
     }
 }

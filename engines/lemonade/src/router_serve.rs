@@ -91,9 +91,13 @@ pub(crate) fn serve_router<S: RouterSteps>(
         steps
             .wait_ready()
             .context("Lemonade server did not become ready")?;
+        // Not "failed to select ...": `select_backend` now also test-runs what it
+        // picked, so the common failure here is a backend that *was* selected and
+        // then would not run. Naming the step rather than its first half keeps the
+        // top line true for both, and the inner error says which one it was.
         let backend = steps
             .select_backend()
-            .context("failed to select a supported Lemonade llama.cpp backend")?;
+            .context("could not settle on a Lemonade llama.cpp backend to serve with")?;
         // A load failure is tagged `RouterLoadFailure`, which is what lets
         // `with_direct_fallback` serve a registered model directly on Linux. The
         // router's own error is kept and returned when no direct route is open.
@@ -214,6 +218,12 @@ impl RouterSteps for LemondRouterSteps<'_> {
     }
 
     fn wait_ready(&mut self) -> Result<()> {
+        // The child this spawned, so a `lemond` that died at the first
+        // instruction ends the wait at once instead of after its full timeout.
+        // `None` cannot happen on this path (`spawn_server` runs first and
+        // stores it), and reports the server as running rather than inventing
+        // an exit nobody observed.
+        let child = &mut self.child;
         crate::process::wait_for_lemonade_cli_status_with_parent(
             &self.runtime.manifest,
             &self.request.host,
@@ -222,18 +232,43 @@ impl RouterSteps for LemondRouterSteps<'_> {
             self.log_path,
             self.process_env,
             &self.parent,
+            &mut || {
+                child
+                    .as_mut()
+                    .map_or(crate::process::ServerProcess::Running, LemondChild::state)
+            },
         )
     }
 
     fn select_backend(&mut self) -> Result<String> {
-        crate::llamacpp_backend::ensure_best_llamacpp_backend_with_parent(
+        let backend = crate::llamacpp_backend::ensure_best_llamacpp_backend_with_parent(
             &mut self.runtime.manifest,
             &self.request.host,
             self.request.port,
             self.process_env,
             false,
             &self.parent,
-        )
+        )?;
+        // Here rather than before the router serve started, because here is
+        // where the answer exists. `ensure_best_llamacpp_backend_with_parent`
+        // asks `lemond` which backends this host supports, installs the best
+        // one if it is not there, and writes its name over
+        // `manifest.backend_name` -- so the backend `load_model` is about to
+        // use is not necessarily the one the manifest arrived with. Test-running
+        // the arriving one would have proved a binary nothing is going to start
+        // and left the one that is unchecked (ROCMAI-545).
+        //
+        // `lemond` is up at this point, unlike at the install's own test run,
+        // which stops it first. That is not a conflict: neither `--version` nor
+        // `--list-devices` loads a model or takes the GPU, and no model has
+        // been loaded yet -- `load_model` is the next step.
+        crate::record_backend_test_run(
+            self.request,
+            &self.runtime.manifest,
+            self.process_env,
+            &self.parent,
+        )?;
+        Ok(backend)
     }
 
     fn load_model(&mut self, router_model_ref: &str, backend: &str) -> Result<()> {
@@ -299,6 +334,74 @@ mod tests {
     use super::*;
     use crate::install::LemonadeInstallManifest;
     use std::path::PathBuf;
+
+    /// `LemondRouterSteps::wait_ready` against a real (short-lived, stand-in)
+    /// `lemond` child: the wiring this adds is `self.child.as_mut()...state()`,
+    /// which every `FakeSteps` test below bypasses by construction. A `lemond`
+    /// that exits before it ever answers `status` ends the wait at once, with
+    /// its exit code, rather than waiting out the 30-second timeout
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_ready_ends_at_once_when_the_spawned_lemond_has_already_exited() {
+        let dir = crate::test_support::scratch_dir("router-wait-ready-real-child");
+        // Never answers `status` successfully, so only the child's own exit can
+        // end the wait.
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh
+exit 1
+",
+        );
+        let manifest = LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: "test".to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade: dir.join("lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: "vulkan".to_owned(),
+            installed_at_unix_ms: 0,
+        };
+        let request = crate::ServeHttpRequest {
+            service_id: "svc".to_owned(),
+            model_ref: "model".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            device_policy: rocm_engine_protocol::DevicePolicy::GpuRequired,
+            gpu_indices: Vec::new(),
+            runtime_id: None,
+            env_id: None,
+            state_path: dir.join("state.json"),
+            log_path: None,
+            engine_recipe: None,
+        };
+        let process_env = LemonadeProcessEnvironment::default();
+        let child = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut steps = LemondRouterSteps {
+            runtime: LemonadeRuntime { manifest },
+            request: &request,
+            process_env: &process_env,
+            log_path: None,
+            parent: crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(&dir),
+            child: Some(crate::process::LemondChild::Child(child)),
+        };
+
+        let started = std::time::Instant::now();
+        let error = steps.wait_ready().unwrap_err().to_string();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait sat out its timeout against a server that had already exited"
+        );
+        assert!(error.contains("the server exited"), "{error}");
+        assert!(error.contains("exit code 7 (0x00000007)"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Fail {
@@ -489,7 +592,7 @@ mod tests {
     fn router_failures_return_error_stop_server_and_mark_state_failed() {
         for (fail, expected, last_call) in [
             (Fail::Ready, "did not become ready", "ready"),
-            (Fail::Backend, "failed to select a supported", "backend"),
+            (Fail::Backend, "could not settle on a Lemonade", "backend"),
             (
                 Fail::Load,
                 "failed to load qwen-smoke with Lemonade",
@@ -924,6 +1027,88 @@ llamacpp  vulkan  installed  ok  none
         );
         // The listing said `installed`, so nothing was installed.
         assert_eq!(steps.runtime.manifest.backend_name, "vulkan");
+    }
+
+    /// The backend test run on this route has to follow the selection, not the
+    /// manifest it started from. `select_backend` asks `lemond` live and
+    /// rewrites `manifest.backend_name`, so a serve that arrives holding `rocm`
+    /// can go on to load `vulkan` -- and a probe taken before the selection
+    /// would have run the `rocm` binary, passed, and left the crashing `vulkan`
+    /// one that is actually loaded unchecked (ROCMAI-545).
+    ///
+    /// Staged so that only the right answer can produce it: the stale backend's
+    /// server works and records that it ran, the selected one crashes. A probe
+    /// of the stale backend returns `Ok` and leaves a marker; a probe of the
+    /// selected one fails naming its own binary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_router_test_runs_the_backend_it_selected_rather_than_the_one_it_arrived_with() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let request = request(dir);
+        let env = LemonadeProcessEnvironment::default();
+        let mut manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        manifest.backend_name = crate::ROCM_BACKEND_NAME.to_owned();
+        manifest.lemonade = dir.join("lemonade-backends");
+        rocm_core::fake_executable::write_fake_executable(
+            &manifest.lemonade,
+            "#!/bin/sh\nprintf 'Recipe  Backend  Status  Message  Action\n\
+             llamacpp  vulkan  installed  ok  none\n'\n",
+        )
+        .unwrap();
+
+        let stale_marker = dir.join("stale-backend-ran");
+        let stale = manifest.runtime_dir.join("bin/llamacpp/rocm/llama-server");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        rocm_core::fake_executable::write_fake_executable(
+            &stale,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n\
+                 case \"$1\" in\n\
+                 --version) echo 'version: 0 (stale)'; exit 0 ;;\n\
+                 --list-devices) echo 'Available devices:'; \
+                 echo '  ROCm0: Stale GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+                 esac\nexit 0\n",
+                stale_marker.display()
+            ),
+        )
+        .unwrap();
+        let selected = manifest
+            .runtime_dir
+            .join("bin/llamacpp/vulkan/llama-server");
+        std::fs::create_dir_all(selected.parent().unwrap()).unwrap();
+        rocm_core::fake_executable::write_fake_executable(&selected, "#!/bin/sh\nexit 134\n")
+            .unwrap();
+
+        let mut steps = LemondRouterSteps {
+            runtime: LemonadeRuntime { manifest },
+            request: &request,
+            process_env: &env,
+            log_path: None,
+            parent: ParentRuntimeEnvironment::rooted_at(dir),
+            child: None,
+        };
+        let error = format!(
+            "{:#}",
+            steps
+                .select_backend()
+                .expect_err("the selected backend will not run, so the serve cannot go on")
+        );
+
+        assert_eq!(steps.runtime.manifest.backend_name, "vulkan");
+        assert!(error.contains("will not run"), "{error}");
+        assert!(
+            error.contains(&selected.display().to_string()),
+            "the refusal must name the backend that was selected: {error}"
+        );
+        assert!(
+            error.contains("exit code 134 (0x00000086)"),
+            "the selected backend's own exit code, not the stale one's: {error}"
+        );
+        assert!(
+            !stale_marker.exists(),
+            "the backend the manifest arrived with was test-run instead of the selected one"
+        );
     }
 
     #[cfg(target_os = "linux")]

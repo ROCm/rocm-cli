@@ -181,6 +181,11 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "info-20-gpu-no-rocm-support",
     "fix-23-vllm-extension-load",
     "fix-24-vllm-gpu-memory-fault",
+    // No checker produces this one: the Lemonade engine's backend test run
+    // raises it, with the binary and the exit code in hand. `rocm fix` still
+    // has to resolve it, because the engine prints `apply with: rocm fix
+    // fix-25-llamacpp-backend-crash` for it (ROCMAI-545).
+    "fix-25-llamacpp-backend-crash",
     "fix-26-mixed-vendor-gpus",
 ];
 

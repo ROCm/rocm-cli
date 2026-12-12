@@ -164,9 +164,9 @@ pub use examine::{
 };
 pub use fix::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
-    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
-    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
-    list_recipes as list_fix_recipes,
+    LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit, fix_plan_text,
+    fix_preview_text, list_recipes as list_fix_recipes,
 };
 pub use gfx_target::{
     GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,

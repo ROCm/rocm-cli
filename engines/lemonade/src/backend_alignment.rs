@@ -759,10 +759,15 @@ fn alignment_attempt_failure(
             "{attempt_label} installed for ROCm {target_version}, but its GPU backend does not \
              resolve against rocm-cli's active ROCm SDK; not using it."
         ),
+        // Deliberately not "may predate this attempt": since the install test-runs
+        // the backend it just installed (ROCMAI-545), this branch is now reached just
+        // as often by a binary this very round wrote and that then would not run. Only
+        // `has_usable_binary` is known here — the libraries resolve — so that is all
+        // this says.
         Err(error) if has_usable_binary => format!(
-            "could not install {attempt_label} for ROCm {target_version} ({}); a backend binary \
-             is present but may predate this alignment attempt, so it is not trusted without a \
-             completed install.",
+            "aligning {attempt_label} to ROCm {target_version} did not complete ({}); a backend \
+             binary is present and its libraries resolve, but nothing in this attempt verified \
+             that it serves, so it is not trusted.",
             crate::llamacpp_backend::without_retry_advice(error)
         ),
         Err(error) => format!(
@@ -2409,9 +2414,10 @@ mod tests {
         assert_eq!(
             attempt(true),
             format!(
-                "could not install its pinned llama.cpp build for ROCm 10.1.0 (Lemonade backend \
-                 install of llamacpp:rocm failed: {reason}); a backend binary is present but may \
-                 predate this alignment attempt, so it is not trusted without a completed install."
+                "aligning its pinned llama.cpp build to ROCm 10.1.0 did not complete (Lemonade \
+                 backend install of llamacpp:rocm failed: {reason}); a backend binary is present \
+                 and its libraries resolve, but nothing in this attempt verified that it serves, \
+                 so it is not trusted."
             )
         );
         for message in [attempt(false), attempt(true)] {

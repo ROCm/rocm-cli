@@ -284,6 +284,57 @@ customization point. It does not change whether the SDK is offered to Lemonade
 (next section); with the pin left where it is, the SDK is reused only when its
 version matches that pin.
 
+## Lemonade backend test run
+
+The alignment above only establishes that the backend's libraries *resolve*
+(`ldd` on Linux, a DLL search on Windows). Neither check runs the program, and
+a backend whose libraries all resolve can still die the instant it starts —
+Lemonade 11.5.1's packaged Vulkan `llama-server` did exactly that on Windows,
+with `0xC0000005`, against a Visual C++ runtime older than the build needed.
+
+So the selected `llama-server` is run twice and briefly before it is trusted,
+once by `rocm engines install lemonade` after the backend is installed and
+`lemond` has been stopped, and once by `rocm serve` after it has chosen a route
+and before that route launches anything. The two runs are `--version`, which a
+working server answers in milliseconds, and `--list-devices`, which also
+answers whether the backend can see a GPU at all. Either run is given ten
+seconds before it counts as stuck and is stopped.
+
+**This is a new way for an install that previously succeeded to fail.** A
+backend that is installed, whose libraries resolve, and that Lemonade is
+willing to report as installed is now refused when it will not run: the
+install stops with the binary it ran, the command, the exit code in decimal and
+hexadecimal, and `apply with: rocm fix fix-25-llamacpp-backend-crash`, which
+explains the usual causes. A backend that runs but lists no GPU device is also
+refused, with no fix id — serving it would run the model on the CPU, which the
+GPU-required policy does not allow — and points at `rocm examine` and
+`rocm diagnose` instead. A backend with no `llama-server` to run at all is not
+failed by either check: the router path serves through `lemond` and never
+touches one.
+
+`rocm serve` records what the run found in the service state, as
+`backend_state` and `backend_test_run`, so a service that never reached `ready`
+can be told apart from one whose backend was never checked. The four states are
+`verified` (it ran and listed a GPU), `skipped` (the opt-out below), `unusable`
+(it was run and would not serve), and `uncheckable` — the check itself could
+not be carried out, a `TMPDIR` that is full or read-only being the case to
+picture. The last is deliberately not `unusable`: the backend was never run, so
+nothing is known about it, and the refusal says so and names no fix.
+
+Set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` to skip both runs — any value
+works, including an empty one, since the variable being set is the signal:
+
+```bash
+ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN=1 rocm engines install lemonade --yes
+```
+
+Use it on a host where the run is wrong about a backend that does work. It
+repairs nothing: the server that would not run is then started anyway, and the
+failure moves back to where it was before this check existed — minutes later,
+at a readiness wait, with no exit code in it. `rocm serve` records
+`backend_state: skipped` rather than `verified` when it is set, so nothing
+later reads the opt-out as a backend that passed.
+
 ## Lemonade and the active ROCm SDK
 
 Lemonade's `llamacpp:rocm` backend install downloads a ROCm runtime of its own

@@ -28,7 +28,13 @@ use super::cli_command;
 /// Flags the skill names that belong to a tool other than `rocm`, with whose
 /// they are. The skill tells an agent about that tool's own option, so it is not
 /// held to the clap tree.
-const FOREIGN_FLAGS: &[(&str, &str)] = &[("n-gpu-layers", "llama.cpp")];
+const FOREIGN_FLAGS: &[(&str, &str)] = &[
+    ("n-gpu-layers", "llama.cpp"),
+    // `fix-25-llamacpp-backend-crash` names the two arguments the backend test
+    // run gives llama.cpp's own server when it runs it. `--version` happens to
+    // be a `rocm` flag too, so only this one needs the exemption.
+    ("list-devices", "llama.cpp"),
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

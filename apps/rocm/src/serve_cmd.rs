@@ -589,6 +589,10 @@ pub(crate) fn serve(args: ServeArgs) -> Result<()> {
             "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE",
             "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT",
             "ROCM_E2E_LEMONADE_FREE_SPACE_BYTES",
+            // The backend test run against a planted `llama-server`: it refuses
+            // the install for a backend that will not run, which `rocm serve`
+            // only reaches past this bail.
+            "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY",
         ]
         .iter()
         .any(|variable| std::env::var_os(variable).is_some());
