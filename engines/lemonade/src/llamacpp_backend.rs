@@ -77,6 +77,8 @@ pub(crate) fn best_llamacpp_backend_for_host(
         )?;
         let listing = run_lemonade_backends_list(
             manifest,
+            DEFAULT_HOST,
+            port,
             &process_env,
             &ParentRuntimeEnvironment::current(),
         )?;
@@ -186,7 +188,7 @@ pub(crate) fn ensure_best_llamacpp_backend_with_parent(
     force_reinstall: bool,
     parent: &ParentRuntimeEnvironment,
 ) -> Result<String> {
-    let listing = run_lemonade_backends_list(manifest, process_env, parent)?;
+    let listing = run_lemonade_backends_list(manifest, host, port, process_env, parent)?;
     let backends = parse_llamacpp_backend_statuses(&listing);
     let Some((backend, already_installed)) = select_best_llamacpp_backend(&backends) else {
         bail!(
@@ -366,13 +368,28 @@ fn describe_llamacpp_backends(backends: &[(String, String)]) -> String {
         .join(", ")
 }
 
+/// `lemonade backends` asked of the server at `host:port`, the one this engine
+/// started. Without `--host` and `--port` the client asks `127.0.0.1:13305`
+/// first, and any other `lemond` it hears from when nothing answers there
+/// (`discover_local_server_port` and its caller in `src/cpp/cli/main.cpp`, at
+/// the Lemonade version `runtime-deps.toml` pins; discovery is skipped when
+/// `--host` or `--port` is given), so a `lemond` already running on the host
+/// would answer with its own install state instead of the state of the
+/// backends in this runtime, and the install would reinstall a backend that is
+/// there, or skip one that is not.
 fn run_lemonade_backends_list(
     manifest: &LemonadeInstallManifest,
+    host: &str,
+    port: u16,
     process_env: &LemonadeProcessEnvironment,
     parent: &ParentRuntimeEnvironment,
 ) -> Result<String> {
     let mut command = ProcessCommand::new(&manifest.lemonade);
     command
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
         .arg("backends")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -877,5 +894,162 @@ llamacpp            rocm        core          native     update_required Backend
             );
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The `lemonade` stand-in for a host where another `lemond` already runs
+    /// on the client's default port. The server this engine started, at
+    /// `engine_port`, lists the `llamacpp:rocm` backend as installed; a client
+    /// given any other port, or none, is answered by a server that lists it as
+    /// not installed. Every call's arguments are recorded in `argv.txt` beside
+    /// the script.
+    #[cfg(target_os = "linux")]
+    fn lemonade_beside_a_resident_server(dir: &Path, engine_port: u16) -> PathBuf {
+        let installed_here = LEMONADE_2026_44_BACKENDS_TABLE
+            .lines()
+            .map(|line| {
+                if line.contains("backends install llamacpp:rocm") {
+                    // Same width as `installable`, so the Status column holds.
+                    line.replacen("installable     ", "installed       ", 1)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.join("table-engine.txt"), installed_here).unwrap();
+        fs::write(
+            dir.join("table-resident.txt"),
+            LEMONADE_2026_44_BACKENDS_TABLE,
+        )
+        .unwrap();
+        let script = dir.join("lemonade");
+        rocm_core::fake_executable::write_fake_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/argv.txt"
+port=13305
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host) shift ;;
+    --port) port=$2; shift ;;
+    backends) break ;;
+  esac
+  shift
+done
+if [ "$port" = {engine_port} ]; then
+  cat "$dir/table-engine.txt"
+else
+  cat "$dir/table-resident.txt"
+fi
+"#
+            ),
+        )
+        .unwrap();
+        script
+    }
+
+    #[cfg(target_os = "linux")]
+    fn manifest_with_lemonade(dir: &Path, lemonade: PathBuf) -> LemonadeInstallManifest {
+        LemonadeInstallManifest {
+            lemonade,
+            ..test_manifest(dir.join("runtime"))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backend_listing_asks_the_server_the_engine_started() {
+        let dir = scratch_dir("backends-list-target");
+        let engine_port = free_local_port().unwrap();
+        let manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+
+        let engine_listing = run_lemonade_backends_list(
+            &manifest,
+            "127.0.0.1",
+            engine_port,
+            &LemonadeProcessEnvironment::default(),
+            &parent,
+        )
+        .unwrap();
+
+        // The stand-in answers a client given the engine's port from the engine's
+        // table and one given no port from the resident server's, which is what
+        // tells the two apart here; it also records what it was run with.
+        assert_eq!(
+            fs::read_to_string(dir.join("argv.txt")).unwrap().trim(),
+            format!("--host 127.0.0.1 --port {engine_port} backends")
+        );
+        assert_eq!(
+            parse_llamacpp_backend_statuses(&engine_listing)
+                .into_iter()
+                .find(|(backend, _)| backend == "rocm"),
+            Some(("rocm".to_owned(), "installed".to_owned())),
+            "{engine_listing}"
+        );
+    }
+
+    /// A host where another `lemond` answers a client that names no server, and
+    /// lists `llamacpp:rocm` as not installed, while the server the engine
+    /// started lists it as installed. The install must go by the engine's own
+    /// server and reuse the backend: nothing listens on the engine's port here,
+    /// so an install request would fail the call.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_is_reused_whatever_a_resident_server_lists() {
+        let dir = scratch_dir("backend-reuse-resident");
+        let engine_port = free_local_port().unwrap();
+        let mut manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+
+        let backend = ensure_best_llamacpp_backend_with_parent(
+            &mut manifest,
+            "127.0.0.1",
+            engine_port,
+            &LemonadeProcessEnvironment::default(),
+            false,
+            &parent,
+        )
+        .unwrap();
+
+        assert_eq!(backend, "rocm");
+        assert_eq!(manifest.backend_name, "rocm");
+    }
+
+    /// A control for the test above, not a test of the change: it shows that
+    /// where the server asked does not list the backend as installed, the call
+    /// goes on to install it, which fails here for want of a server on that
+    /// port, so the reuse test's success cannot come from a call that never
+    /// installs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_runs_when_the_server_asked_lists_no_backend() {
+        let dir = scratch_dir("backend-install-not-listed");
+        let engine_port = free_local_port().unwrap();
+        let mut manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+        let other_port = free_local_port().unwrap();
+        assert_ne!(other_port, engine_port);
+
+        let error = ensure_best_llamacpp_backend_with_parent(
+            &mut manifest,
+            "127.0.0.1",
+            other_port,
+            &LemonadeProcessEnvironment::default(),
+            false,
+            &parent,
+        )
+        .unwrap_err();
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(BACKEND_INSTALL_RETRY_FAILED),
+            "{rendered}"
+        );
     }
 }
