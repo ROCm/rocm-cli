@@ -34,8 +34,8 @@ packaging steps also stop if the `.sig` is missing and run the dist verifier
 with `--require-signatures` before anything is uploaded, and the nightly publish
 job verifies the combined asset set the same way before replacing the public
 `nightly` release, so neither workflow publishes an unsigned bundle archive. The
-nightly release's convenience assets, attached after those checks, carry no
-sidecars (see
+nightly release's convenience assets, attached after those checks, carry a
+`.sha256` sidecar each but no `.sig` (see
 [Remaining Owner Step](#remaining-owner-step)).
 
 Release CI also runs the cross-platform dist verifier before upload. Release
@@ -549,11 +549,15 @@ and pinned in both installers. The release and nightly workflows sign every
 archive the installers download with the matching private key and verify the
 signature before upload, and the installers already enforce it (see
 [Installer Verification](#installer-verification)). The nightly release also
-carries convenience assets uploaded with neither a `.sig` nor a `.sha256` of
-their own: `linux-binaries.tar.gz` and `windows-binaries.zip`, byte-identical
-copies of the signed Linux and Windows nightly archives, and the standalone
-`rocm` and `rocm.exe` binaries, extracted from those archives. No installer
-downloads them; to check what you download, prefer the signed archives.
+carries convenience assets: `linux-binaries.tar.gz` and `windows-binaries.zip`,
+byte-identical copies of the signed Linux and Windows nightly archives, and the
+standalone `rocm` and `rocm.exe` binaries, extracted from those archives. Each
+is uploaded with a `<name>.sha256` sidecar in `sha256sum` format (check it with
+`sha256sum -c rocm.sha256`) but no `.sig`, and the release-readiness gate does
+not check them: it runs before they are attached. The sidecar sits on the same
+release as the file, so it catches a corrupted download, not a tampered
+release. No installer downloads them; to check what you download against the
+release key, prefer the signed archives.
 
 Two owner-controlled inputs are still not published:
 

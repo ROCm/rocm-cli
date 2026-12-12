@@ -2980,6 +2980,66 @@ jobs:
         );
     }
 
+    /// The nightly release's convenience assets (the standalone binaries and
+    /// the archive aliases) are uploaded after the signed exact-asset gate, so
+    /// nothing else checks them: each must go up with a `.sha256` sidecar. The
+    /// publish step routes every `gh release upload nightly` through one
+    /// `uploads` array that a loop fills with each name and its sidecar.
+    #[test]
+    fn nightly_convenience_assets_ship_with_sha256_sidecars() {
+        let nightly = read_workflow("nightly.yml");
+        let step = named_step(
+            job_block(&nightly, "publish-nightly"),
+            "- name: Publish staged nightly",
+        );
+        let lines: Vec<&str> = step.lines().map(str::trim).collect();
+
+        let uploads: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("gh release upload nightly"))
+            .collect();
+        assert_eq!(
+            uploads,
+            [&"gh release upload nightly \"${uploads[@]}\" --clobber"],
+            "every convenience upload must go through the `uploads` array, \
+             which pairs each asset with its sidecar:\n{step}"
+        );
+
+        let convenience = lines
+            .iter()
+            .find_map(|line| line.strip_prefix("convenience=(")?.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("publish step lists `convenience=(...)`:\n{step}"));
+        assert_eq!(
+            convenience.split_whitespace().collect::<Vec<_>>(),
+            [
+                "rocm",
+                "rocm.exe",
+                "linux-binaries.tar.gz",
+                "windows-binaries.zip"
+            ],
+            "the convenience assets docs/release-trust.md names"
+        );
+
+        let loop_at = lines
+            .iter()
+            .position(|line| *line == "for name in \"${convenience[@]}\"; do")
+            .unwrap_or_else(|| panic!("publish step loops over `convenience`:\n{step}"));
+        let body: Vec<&str> = lines[loop_at + 1..]
+            .iter()
+            .take_while(|line| **line != "done")
+            .copied()
+            .collect();
+        assert_eq!(
+            body,
+            [
+                "(cd \"${EXTRA}\" && sha256sum \"${name}\" > \"${name}.sha256\")",
+                "uploads+=(\"${EXTRA}/${name}\" \"${EXTRA}/${name}.sha256\")",
+            ],
+            "each convenience asset gets a `sha256sum` sidecar named `<asset>.sha256` \
+             and both are queued for upload:\n{step}"
+        );
+    }
+
     /// A step env value, e.g. `QUEUE_DEADLINE_MINUTES: "120"`, as the bare value.
     fn env_value(block: &str, key: &str) -> String {
         let prefix = format!("{key}:");

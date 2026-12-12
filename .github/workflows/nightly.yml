@@ -392,7 +392,13 @@ jobs:
           #                            rocm-cli-nightly-linux-amd64.tar.gz bundle
           #   windows-binaries.zip   - byte-identical alias of the signed
           #                            rocm-cli-nightly-windows-amd64.zip bundle
-          # Integrity-conscious users should prefer the signed *-amd64 archives.
+          # Each goes up with a `<name>.sha256` sidecar in `sha256sum` format,
+          # like the archives' sidecars, and no `.sig`: integrity-conscious
+          # users should still prefer the signed *-amd64 archives. Every
+          # upload goes through `uploads`, which the loop fills in pairs, so a
+          # name added to `convenience` cannot go up without its sidecar
+          # (xtask's workflow_contract test
+          # `nightly_convenience_assets_ship_with_sha256_sidecars` holds this).
           EXTRA="$(mktemp -d)"
           mkdir -p "${EXTRA}/lin" "${EXTRA}/win"
           tar -xzf "${ASSET_DIR}/rocm-cli-nightly-linux-amd64.tar.gz" -C "${EXTRA}/lin"
@@ -401,9 +407,13 @@ jobs:
           cp "$(find "${EXTRA}/win" -type f -name rocm.exe)" "${EXTRA}/rocm.exe"
           cp "${ASSET_DIR}/rocm-cli-nightly-linux-amd64.tar.gz" "${EXTRA}/linux-binaries.tar.gz"
           cp "${ASSET_DIR}/rocm-cli-nightly-windows-amd64.zip" "${EXTRA}/windows-binaries.zip"
-          gh release upload nightly \
-            "${EXTRA}/rocm" "${EXTRA}/rocm.exe" \
-            "${EXTRA}/linux-binaries.tar.gz" "${EXTRA}/windows-binaries.zip" --clobber
+          convenience=(rocm rocm.exe linux-binaries.tar.gz windows-binaries.zip)
+          uploads=()
+          for name in "${convenience[@]}"; do
+            (cd "${EXTRA}" && sha256sum "${name}" > "${name}.sha256")
+            uploads+=("${EXTRA}/${name}" "${EXTRA}/${name}.sha256")
+          done
+          gh release upload nightly "${uploads[@]}" --clobber
 
           # The staging release is a draft, which never creates a git tag, so
           # --cleanup-tag would 422 on a nonexistent ref. Just delete the draft.
