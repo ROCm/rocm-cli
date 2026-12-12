@@ -3,7 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 //! The tick loop that drives the dashboard: `run` (set up, run, tear down) and
-//! `event_loop`, plus the frame gate and registry-probe seeding they use. Split
+//! `event_loop`, plus the frame gate and registry-probe seeding they use. It
+//! also carries the chat endpoint's liveness question, which is I/O and so
+//! cannot live in the reducer: `run_endpoint_recheck` re-asks a silent endpoint
+//! on the `ENDPOINT_RECHECK` cadence, and every loop iteration drains
+//! `chat_probe_dispatch` into a `ClientMsg::ChatEndpointProbe` whose answer
+//! comes back as an event the reducer folds in. Both sit after the `select!`
+//! rather than inside its `tick.tick()` arm, so a key press, a mouse event or a
+//! daemon message reaches them just as a timer tick does: the 250ms timer paces
+//! the *frame*, while the recheck is paced only by `run_endpoint_recheck`'s own
+//! `due`/`now` comparison. Split
 //! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
 //! the shutdown latch and the termination-signal watcher live in
 //! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
@@ -12,7 +21,7 @@
 
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{EnableMouseCapture, Event as CtEvent, EventStream, KeyEvent};
 use crossterm::execute;
@@ -27,12 +36,12 @@ use tokio::time::interval;
 use crate::client::{self, ClientMsg};
 use crate::ui;
 
-use super::AppState;
 use super::actions::{
     apply_action, console_scroll_delta, handle_key, is_actionable_key, run_approved,
 };
-use super::chat::{detect_local_chat, persist_chat_endpoint};
+use super::chat::{detect_local_chat, endpoint_answers, persist_chat_endpoint};
 use super::chat_runtime::ChatRuntime;
+use super::chat_state::ENDPOINT_RECHECK;
 use super::focus::{apply_startup_focus, focused_close_key_blocked, should_skip_daemon};
 use super::scrollbar::resolve_mouse;
 use super::summary::{parse_plan_result, summarize_slash_tool};
@@ -42,6 +51,7 @@ use super::terminal::{
 };
 use super::types::{ChatKeyCtx, ConnState, Focus, PaneFocus, ReplayState, ResolvedArgs};
 use super::update_check::refresh_update_status;
+use super::{ActiveTab, AppState};
 
 type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -65,6 +75,40 @@ fn seed_registry_probe_and_hosting(
 ) {
     state.managed_registry_probe = managed_registry_probe;
     state.launcher_hosted = launcher_hosted;
+}
+
+/// Ask a silent chat endpoint again, no more often than [`ENDPOINT_RECHECK`].
+///
+/// Keeps asking while the endpoint is known silent, so a model the user
+/// restarts is picked up without them leaving the tab and coming back — the
+/// gesture the refusal message does not mention, because it tells them to
+/// restart the model instead. Only fires on the Chat tab and only once the
+/// endpoint is already down (`recheck_stopped_chat_endpoint`'s own gate), so a
+/// healthy chat is asked once on arrival and never again.
+///
+/// `due` is the last time this fired and `now` the current instant, both passed
+/// in rather than read here, so the cadence and its tab gate are testable
+/// without the async terminal loop that owns the real clock.
+///
+/// Time spent on another tab does not accrue towards the interval: `due` is held
+/// at `now` while away, so arriving at Chat starts a fresh [`ENDPOINT_RECHECK`].
+/// Without that hold, a *short* absence carried its spent interval across the
+/// trip — leave with 3s gone and come back 2s later, and the recheck fired 2s
+/// after `enter_tab`'s own arrival question, asking the same endpoint twice.
+///
+/// Only a short one: this runs on every loop iteration including the arrival,
+/// so a longer absence was already past the interval on that first tick and
+/// reset `due` there anyway.
+fn run_endpoint_recheck(state: &mut AppState, due: &mut Instant, now: Instant) {
+    if state.active_tab != ActiveTab::Chat {
+        *due = now;
+        return;
+    }
+    if now.duration_since(*due) < ENDPOINT_RECHECK {
+        return;
+    }
+    *due = now;
+    state.recheck_stopped_chat_endpoint();
 }
 
 /// Whether the dashboard polls the managed-service registry for its instance
@@ -261,6 +305,9 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
 
     let mut events = EventStream::new();
     let mut tick = interval(Duration::from_millis(250));
+    // Paces the silent-endpoint recheck. Held here rather than in `AppState`
+    // so the reducer stays free of wall-clock reads.
+    let mut endpoint_recheck_due = Instant::now();
     let connect_label = match &args.replay {
         Some(p) => format!(
             "replay:{}",
@@ -311,6 +358,11 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
     }
 
     let mut chat = ChatRuntime::start(&mut state, args, &chat_tx).await;
+    // Arrival work for the tab the dashboard opened on. Deferred to here
+    // because `ChatRuntime::start` is what installs the chat endpoint: run at
+    // the point `initial_tab` is assigned, a Chat start would find no endpoint
+    // to ask about and silently skip the liveness check.
+    state.enter_tab(state.active_tab);
 
     loop {
         draw_frame_unless_shutting_down(terminal, &mut state, args.focus, &SHUTTING_DOWN)?;
@@ -351,6 +403,11 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
                     Some(ClientMsg::SlashToolReply { text }) => state.on_slash_tool_reply(text),
                     Some(ClientMsg::ChatError { message }) => state.on_chat_error(message),
                     Some(ClientMsg::ChatDetectResult { offer }) => state.set_detect_result(offer),
+                    Some(ClientMsg::ChatEndpointProbe {
+                        base_url,
+                        epoch,
+                        alive,
+                    }) => state.set_chat_probe_result(&base_url, epoch, alive),
                     // A mutating tool (or slash command) surfaced an approval —
                     // open the modal; nothing executes until the operator approves.
                     Some(ClientMsg::ChatApprovalRequired { intent }) => state.open_approval(intent),
@@ -794,6 +851,31 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
             });
         }
 
+        // Ask the chat endpoint for its served models on the arrival edge, off
+        // the reducer. Raised by `on_chat_tab_entered` and by the recheck
+        // below; verdict returns via `ClientMsg::ChatEndpointProbe`.
+        if state.chat_probe_dispatch {
+            state.chat_probe_dispatch = false;
+            let reply_tx = chat_tx.clone();
+            let epoch = state.chat_probe_epoch;
+            if let Some(base_url) = state.chat_llm.as_ref().map(|c| c.base_url.clone()) {
+                tokio::spawn(async move {
+                    let alive = endpoint_answers(&base_url).await;
+                    let _ = reply_tx.send(ClientMsg::ChatEndpointProbe {
+                        base_url,
+                        epoch,
+                        alive,
+                    });
+                });
+            } else {
+                // The endpoint went away between raising the edge and draining
+                // it. Clear the in-flight flag so the next arrival can ask.
+                state.chat_probing = false;
+            }
+        }
+
+        run_endpoint_recheck(&mut state, &mut endpoint_recheck_due, Instant::now());
+
         // Persist the accepted endpoint on the save edge (a small synchronous
         // file write; the message surfaces success/failure on the gate is not
         // shown once Accepted, so we keep it terse via tracing + chat_detect_msg).
@@ -847,6 +929,171 @@ mod tests {
         assert!(
             !ctrl_c_should_exit(&s, ctrl_c),
             "Ctrl+C over a live job console must cancel the job, not the process"
+        );
+    }
+
+    // --- run_endpoint_recheck ------------------------------------------------
+
+    /// A chat sitting on a silent endpoint: the only state in which the
+    /// periodic recheck has anything to ask about.
+    fn chatting_with_a_silent_endpoint() -> AppState {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:18321/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.enter_tab(ActiveTab::Chat);
+        // Answer the arrival question so the endpoint is *known* silent, which
+        // is what `recheck_stopped_chat_endpoint` gates on, and drain the edge
+        // that arrival raised so only the recheck can raise another.
+        s.chat_probe_dispatch = false;
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: no question is outstanding before the recheck"
+        );
+        s
+    }
+
+    /// The cadence itself. Nothing but this timer re-asks a silent endpoint
+    /// while the user stays on the tab, so a regression that never fired it
+    /// would leave a restarted model reported stopped indefinitely.
+    #[test]
+    fn a_silent_endpoint_is_asked_again_once_the_recheck_interval_has_passed() {
+        let mut s = chatting_with_a_silent_endpoint();
+        let start = Instant::now();
+        let mut due = start;
+
+        // Literal durations, not `ENDPOINT_RECHECK`: a bound computed from the
+        // constant it pins moves with it and can never fail.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(4));
+        assert!(
+            !s.chat_probe_dispatch,
+            "4s is inside the interval — asking that often would hammer the endpoint"
+        );
+        assert_eq!(
+            due, start,
+            "a recheck that did not fire must not reset the clock"
+        );
+
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(5));
+        assert!(s.chat_probe_dispatch, "5s of silence must ask again");
+        assert_eq!(
+            due,
+            start + Duration::from_secs(5),
+            "the clock restarts from the firing"
+        );
+    }
+
+    /// Firing must restart the interval. Without that the elapsed time keeps
+    /// growing past the threshold and every subsequent tick re-asks, turning a
+    /// 5s cadence into a request per frame.
+    #[test]
+    fn asking_again_restarts_the_interval_rather_than_firing_every_tick() {
+        let mut s = chatting_with_a_silent_endpoint();
+        let start = Instant::now();
+        let mut due = start;
+
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(5));
+        assert!(
+            s.chat_probe_dispatch,
+            "precondition: the first recheck fired"
+        );
+        // Drain the edge and the in-flight flag the way the event loop and a
+        // reply would, so a second ask is observable.
+        s.chat_probe_dispatch = false;
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
+
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(6));
+
+        assert!(
+            !s.chat_probe_dispatch,
+            "1s after the last question is inside the interval"
+        );
+    }
+
+    /// The tab gate. The recheck exists so the open Chat tab notices a restart;
+    /// running it from elsewhere would poll a dead endpoint in the background
+    /// for as long as the dashboard is up.
+    #[test]
+    fn a_silent_endpoint_is_not_asked_again_from_another_tab() {
+        let mut s = chatting_with_a_silent_endpoint();
+        s.enter_tab(ActiveTab::Observe);
+        let start = Instant::now();
+        let mut due = start;
+
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_mins(1));
+
+        assert!(
+            !s.chat_probe_dispatch,
+            "a tab that draws no chat must not drive the recheck"
+        );
+        assert_eq!(
+            due,
+            start + Duration::from_mins(1),
+            "and the interval is held at the present while away, so time spent \
+             on another tab does not count towards the next recheck"
+        );
+    }
+
+    /// A *short* absence is the case this guards, and it has to be short to
+    /// bite. The loop runs `run_endpoint_recheck` on every iteration including
+    /// the one that arrives at Chat, so after a long spell away that arrival
+    /// tick is already past the interval and resets `due` by itself — nothing
+    /// redundant follows, and a test built on a long absence passes with the
+    /// guard reverted and so pins nothing.
+    ///
+    /// Leave with 3s of the interval already spent and return 2s later, and the
+    /// old code carried those 3s across: the arrival question went out, and 2s
+    /// after it the recheck asked the same endpoint all over again.
+    ///
+    /// Every instant is a literal offset from `start` rather than computed from
+    /// `ENDPOINT_RECHECK`, so the timings cannot drift with the constant.
+    #[test]
+    fn a_short_absence_does_not_leave_the_recheck_overdue_on_arrival() {
+        let mut s = chatting_with_a_silent_endpoint();
+        let start = Instant::now();
+        // The last recheck fired at `start`, so by the time the user leaves at
+        // 3s, 3s of the interval is spent and 2s of it is left.
+        let mut due = start;
+
+        // One second on another tab, ticking the loop as the dashboard does.
+        s.enter_tab(ActiveTab::Observe);
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(3));
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(4));
+
+        // Back to Chat at 4s: the arrival question goes out, the loop ticks
+        // once more, and the answer comes back silent. Neither rule fires on
+        // that tick — 4s is inside the interval under both.
+        s.enter_tab(ActiveTab::Chat);
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(4));
+        s.chat_probe_dispatch = false;
+        let epoch = s.chat_probe_epoch;
+        s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
+
+        // 6s. Carrying the spent interval across the trip put the recheck past
+        // 5s here, 2s after the arrival question had already asked.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(6));
+        assert!(
+            !s.chat_probe_dispatch,
+            "the arrival question was answered 2s ago — asking again now is the \
+             redundant probe this guards against"
+        );
+
+        // The cadence still runs, measured from arrival rather than from the
+        // recheck that fired before the user left.
+        run_endpoint_recheck(&mut s, &mut due, start + Duration::from_secs(9));
+        assert!(
+            s.chat_probe_dispatch,
+            "5s after arrival the endpoint is asked again as usual"
         );
     }
 

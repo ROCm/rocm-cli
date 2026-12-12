@@ -107,7 +107,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
     match action {
         KeyAction::Quit => return request_quit(state),
         KeyAction::SwitchTab(t) => {
-            state.active_tab = t;
+            state.enter_tab(t);
             state.modal = Modal::None;
             // A fresh tab always starts with focus on its Actions list, never
             // stranded in the Details pane from a previous visit.
@@ -322,7 +322,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             },
             Modal::Palette => {
                 if let Some((_, tab)) = PALETTE_DESTS.get(state.palette_sel) {
-                    state.active_tab = *tab;
+                    state.enter_tab(*tab);
                 }
                 state.modal = Modal::None;
             }
@@ -2046,9 +2046,18 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert!(s.chat_detect_offer.is_none());
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "accept raises the rebuild edge carrying the previous provider"
+        );
+        assert_eq!(
+            s.chat_endpoint_rebuild
+                .as_ref()
+                .and_then(|r| r.llm.as_ref())
+                .map(|c| c.base_url.as_str()),
+            Some("https://gw/OpenAI"),
+            "and the endpoint it replaced, so a failed rebuild can put back \
+             the one the live agent is still built from"
         );
         assert_eq!(s.active_provider, ChatProvider::Local);
     }
@@ -2089,7 +2098,7 @@ mod tests {
         assert_eq!(s.chat_consent, ChatConsent::Accepted);
         assert!(s.chat_persist_dispatch, "save raises the persist edge");
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "save also raises the rebuild edge carrying the previous provider"
         );
@@ -2323,5 +2332,74 @@ mod tests {
         s.on_chat_error(err.to_string());
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Error);
         assert!(!s.chat_sending);
+    }
+
+    /// A chat accepted against a local HTTP endpoint and currently *not* on the
+    /// Chat tab, so arriving there is an arrival.
+    fn ready_to_arrive_at_chat() -> AppState {
+        let mut s = st();
+        s.active_tab = ActiveTab::Home;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: nothing has asked the endpoint yet"
+        );
+        s
+    }
+
+    /// Every production route to the Chat tab goes through `enter_tab`, which
+    /// is what asks the endpoint whether it is still serving. There are four:
+    /// the two covered here (a tab key press and the command palette), bare
+    /// `/chat`, and the startup arrival at `initial_tab` in `event_loop`. The
+    /// first two are this file's, and these are the only tests of them — most
+    /// other tests of the liveness question call `enter_tab` themselves, so
+    /// reverting either call site below to a bare `active_tab` assignment left
+    /// the suite green while no real key press or palette selection ever probed
+    /// again. The other two routes are covered where they live: `slash.rs`
+    /// drives `handle_slash_command` for its own, and `event_loop.rs` the
+    /// startup one.
+    #[test]
+    fn a_key_press_switching_to_chat_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+
+        apply_action(&mut s, KeyAction::SwitchTab(ActiveTab::Chat));
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by key press must ask the endpoint"
+        );
+    }
+
+    #[test]
+    fn choosing_chat_in_the_command_palette_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+        s.modal = Modal::Palette;
+        // Written as a literal rather than searched for in `PALETTE_DESTS`: an
+        // index derived from that table would follow it wherever it moved and
+        // so could never disagree with it.
+        s.palette_sel = 4;
+        assert_eq!(
+            PALETTE_DESTS[s.palette_sel].1,
+            ActiveTab::Chat,
+            "palette entry 4 is Chat"
+        );
+
+        apply_action(&mut s, KeyAction::MenuActivate);
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by palette selection must ask the endpoint"
+        );
     }
 }

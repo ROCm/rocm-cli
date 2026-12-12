@@ -312,12 +312,13 @@ pub enum ChatConsent {
     Declined,
 }
 
-/// Whether the managed instance backing the chat endpoint can answer a request.
+/// Whether the endpoint backing the chat can answer a request.
 ///
-/// Only meaningful for a loopback endpoint served by an instance this dashboard
-/// can see. Every other endpoint — a cloud gateway, a local engine nobody
-/// registered — reports [`Serving`](Self::Serving), so the liveness rule can
-/// never block a backend it has no visibility into.
+/// Decided from two sources. The managed-instance registry distinguishes all
+/// four states, but only sees a loopback endpoint served by an instance this
+/// dashboard registered. [`ChatProbe`] covers the rest — an endpoint restored
+/// from config, a local engine nobody registered — at the cost of telling only
+/// "answering" from "silent".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatEndpointHealth {
     /// Answering, or not an endpoint whose health we can observe.
@@ -328,6 +329,31 @@ pub enum ChatEndpointHealth {
     Stopped,
     /// Registered and reporting a failure.
     Failed,
+}
+
+/// What asking the chat endpoint for its served models last established.
+///
+/// The registry cannot see an endpoint it never registered, so without this a
+/// `chat_url` restored from config, or an engine started outside the CLI, reads
+/// as serving until a message is sent into it and comes back a transport error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatProbe {
+    /// Not asked yet, or the endpoint changed since the last answer. Carries no
+    /// opinion, so the registry alone decides.
+    #[default]
+    Unknown,
+    /// Answered when last asked.
+    ///
+    /// Intentionally inert today: every read of `chat_probe` asks only whether
+    /// it is [`ChatProbe::Down`], so `Alive` and `Unknown` both fall through to
+    /// the registry's account of the endpoint. The two are kept distinct
+    /// because they differ in what they know — `Unknown` has no evidence,
+    /// `Alive` has a fresh answer — so a consumer that needs the distinction
+    /// (rechecking a never-answered endpoint sooner, say) finds it recorded
+    /// rather than having to reintroduce it.
+    Alive,
+    /// Did not answer when last asked.
+    Down,
 }
 
 impl ChatEndpointHealth {
@@ -426,6 +452,36 @@ pub(crate) enum ChatProvider {
     Openai,
     /// Anthropic's Claude API (`ANTHROPIC_API_KEY`).
     Anthropic,
+}
+
+/// What accepting a detected endpoint optimistically replaced, carried on the
+/// `chat_endpoint_rebuild` edge so a failed rebuild can put all of it back.
+///
+/// One payload rather than a provider on the edge and the rest in fields of
+/// their own: the three are captured together and restored together, and the
+/// endpoint half was the piece that went missing while only the provider was
+/// carried — the live agent stayed on the old backend while `chat_llm`, which
+/// every liveness question is asked about, kept pointing at the candidate that
+/// failed to build.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChatEndpointRebuild {
+    /// The provider active before the optimistic switch to `Local`.
+    pub(crate) provider: ChatProvider,
+    /// The endpoint `chat_llm` held before the offer replaced it — the one the
+    /// live `agent` is built from, and so the one a revert has to restore.
+    pub(crate) llm: Option<crate::llm::LlmConfig>,
+    /// Whether the registry had been seen holding that endpoint's port. The
+    /// accept clears the latch so the new endpoint starts with its own
+    /// history; a revert hands the old endpoint its history back.
+    pub(crate) endpoint_managed: bool,
+    /// What the registry last said about that endpoint's port. Travels with
+    /// `endpoint_managed` because the two are read together: the latch says
+    /// whether the port was ever watched, and this says what was last seen
+    /// there, which `refresh_chat_endpoint_health` compares the live
+    /// observation against to decide the registry has changed its mind.
+    /// Restoring one without the other would leave the old endpoint's latch
+    /// beside a stale opinion about the candidate that failed to build.
+    pub(crate) endpoint_registered: Option<ChatEndpointHealth>,
 }
 
 impl ChatProvider {

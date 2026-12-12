@@ -933,8 +933,10 @@ async fn install_tarball_sdk_under_pty(world: &mut E2eWorld) {
     .unwrap_or_else(|e| panic!("failed to spawn `rocm install sdk` under a pty: {e}"));
     world.tui = Some(session);
     // A successful install's summary is ~20 lines; on the default 24-row
-    // screen (no scrollback) it would scroll the download/extraction spinner
-    // rows off the top before `assert_spinner_lines_cleared` ever reads them,
+    // screen it would scroll the download/extraction spinner rows off the top
+    // before `assert_spinner_lines_cleared` ever reads them — that assertion
+    // reads `screen_text`, the visible grid only, not the scrollback the
+    // emulator retains behind it —
     // turning that assertion into a tautology regardless of whether
     // `Spinner::clear` actually ran. Grow rows only — not `use_detail_size`,
     // which also widens the terminal and would stop the label from
