@@ -108,7 +108,16 @@ pub(crate) fn prepare_llamacpp_backend_for_active_rocm(
                 target_version,
                 pinned_version,
                 disabled,
-                try_llamacpp_backend_alignment,
+                |manifest, target_version, force_reinstall, attempt_label| {
+                    try_llamacpp_backend_alignment(
+                        manifest,
+                        target_version,
+                        force_reinstall,
+                        attempt_label,
+                        install_best_llamacpp_backend,
+                        &mut |message| eprintln!("Warning: {message}"),
+                    )
+                },
                 install_best_llamacpp_backend,
                 llamacpp_builds_for,
                 SystemTime::now,
@@ -453,7 +462,11 @@ fn install_pinned_backend_or_restore_packaged_pins(
 /// A revert whose fallback install succeeds records the failure
 /// ([`crate::alignment_record`]), stamped with `now`, so the next install does not
 /// repeat it; a verified alignment removes any such record. `warn` receives the
-/// warning printed when either fails, so a test asserts it with the file state.
+/// fallback announcement (made once the pin is back on the pinned version, so the
+/// install it describes is for that version), the warning printed when a record
+/// write fails, and the warning printed when clearing the record of an earlier
+/// failed alignment fails ([`forget_alignment_failure`]), so a test asserts them
+/// with the file state.
 #[allow(clippy::too_many_arguments)]
 fn align_llamacpp_backend_to_version(
     manifest: &mut LemonadeInstallManifest,
@@ -586,17 +599,14 @@ fn align_llamacpp_backend_to_version(
     // restore the pin still lets the fallback install run rather than hard-failing
     // the whole install, though it does leave the pin holding the unverified
     // target version until a later run corrects it.
-    eprintln!(
-        "Warning: could not align Lemonade's ROCm backend to {target_version}; reverting to the \
-         default pinned version."
-    );
-    if let Err(error) =
-        write_backend_versions_therock_version(backend_versions_path, pinned_version)
-    {
-        eprintln!(
+    match write_backend_versions_therock_version(backend_versions_path, pinned_version) {
+        // Said once the pin names that version, so the install below is for the
+        // version the message gives. Before the install starts, as what is being done.
+        Ok(()) => warn(alignment_fallback(target_version, pinned_version)),
+        Err(error) => eprintln!(
             "Warning: could not restore Lemonade's default pinned backend version \
              ({pinned_version}): {error:#}"
-        );
+        ),
     }
     if found_tag_applied {
         // Best-effort, matching the therock.version restore above: a failure here
@@ -679,12 +689,16 @@ fn forget_alignment_failure(manifest: &LemonadeInstallManifest, warn: &mut impl 
 /// installed" reinstall would leave a stale, pre-alignment binary that can still
 /// pass the `ldd`-resolves check below, reporting success for a version that was
 /// never actually installed. Returns whether a verified backend is now in place; on
-/// success, `manifest.backend_name` is updated to match it.
+/// success, `manifest.backend_name` is updated to match it. `install` is the backend
+/// install and `warn` receives what the user is told when the attempt does not
+/// produce a verified backend, so a test asserts that text where it is printed.
 fn try_llamacpp_backend_alignment(
     manifest: &mut LemonadeInstallManifest,
     target_version: &str,
     force_reinstall: bool,
     attempt_label: &str,
+    install: impl FnOnce(&mut LemonadeInstallManifest, bool) -> Result<()>,
+    warn: &mut impl FnMut(String),
 ) -> bool {
     debug_assert!(
         force_reinstall,
@@ -693,13 +707,14 @@ fn try_llamacpp_backend_alignment(
     let aside_dirs = set_aside_rocm_llamacpp_backend_dirs(manifest);
     // No `NotRetried` check here, unlike `install_pinned_backend_or_restore_packaged_pins`:
     // every install runs in its own `lemond`, which `install_best_llamacpp_backend`
-    // (`llamacpp_backend.rs`) force-stops and waits for before it returns, so a later
-    // attempt cannot overlap this one. A later request answered `complete` for an install
-    // that failed after it (`NotRetried` in `backend_install.rs`) is not guarded against
-    // here either; `llamacpp_backend_alignment_succeeded` only requires that the backend
-    // binary found resolves against the active ROCm SDK, which says nothing about
-    // whether Lemonade's own runtime step finished.
-    let install_result = install_best_llamacpp_backend(manifest, force_reinstall);
+    // (`llamacpp_backend.rs`, the `install` every caller outside the tests passes)
+    // force-stops and waits for before it returns, so a later attempt cannot overlap this
+    // one. A later request answered `complete` for an install that failed after it
+    // (`NotRetried` in `backend_install.rs`) is not guarded against here either;
+    // `llamacpp_backend_alignment_succeeded` only requires that the backend binary found
+    // resolves against the active ROCm SDK, which says nothing about whether Lemonade's
+    // own runtime step finished.
+    let install_result = install(manifest, force_reinstall);
     // `ensure_best_llamacpp_backend` records the backend it attempted into
     // `manifest.backend_name` before the fallible install step runs, so this is accurate
     // even when `install_result` is `Err` below. Scoping to it — rather than scanning
@@ -715,30 +730,64 @@ fn try_llamacpp_backend_alignment(
     let succeeded = llamacpp_backend_alignment_succeeded(&install_result, has_usable_binary);
     resolve_rocm_llamacpp_backend_dirs_aside(manifest, &aside_dirs, succeeded);
     if !succeeded {
-        match install_result {
-            Ok(()) => eprintln!(
-                "Warning: {attempt_label} installed for ROCm {target_version}, but its GPU \
-                 backend does not resolve against rocm-cli's active ROCm SDK; not using it."
-            ),
-            // Deliberately not "may predate this attempt": since the install
-            // test-runs the backend it just installed (ROCMAI-545), this branch
-            // is now reached just as often by a binary this very round wrote and
-            // that then would not run. Only `has_usable_binary` is known here —
-            // the libraries resolve — so that is all this says.
-            Err(error) if has_usable_binary => eprintln!(
-                "Warning: aligning {attempt_label} to ROCm {target_version} did not \
-                 complete ({error:#}); a backend binary is present and its libraries \
-                 resolve, but nothing in this attempt verified that it serves, so it \
-                 is not trusted."
-            ),
-            Err(error) => eprintln!(
-                "Warning: could not install {attempt_label} for ROCm {target_version}: {error:#}"
-            ),
-        }
+        warn(alignment_attempt_failure(
+            attempt_label,
+            target_version,
+            &install_result,
+            has_usable_binary,
+        ));
         return false;
     }
     eprintln!("Aligned Lemonade's ROCm backend to {target_version} using {attempt_label}.");
     true
+}
+
+/// What an alignment attempt that did not produce a verified backend tells the
+/// user. The reason is the install's error without the advice to run `--reinstall`
+/// and retry that its outermost layer carries (see `BACKEND_INSTALL_RETRY_FAILED`):
+/// that advice is right when nothing follows but contradicts a CLI that moves on to
+/// the next attempt or the pinned backend by itself. The rest of the chain stays, so
+/// a failure to reach Lemonade still says at which address.
+fn alignment_attempt_failure(
+    attempt_label: &str,
+    target_version: &str,
+    install_result: &Result<()>,
+    has_usable_binary: bool,
+) -> String {
+    match install_result {
+        Ok(()) => format!(
+            "{attempt_label} installed for ROCm {target_version}, but its GPU backend does not \
+             resolve against rocm-cli's active ROCm SDK; not using it."
+        ),
+        // Deliberately not "may predate this attempt": since the install test-runs
+        // the backend it just installed (ROCMAI-545), this branch is now reached just
+        // as often by a binary this very round wrote and that then would not run. Only
+        // `has_usable_binary` is known here — the libraries resolve — so that is all
+        // this says.
+        Err(error) if has_usable_binary => format!(
+            "aligning {attempt_label} to ROCm {target_version} did not complete ({}); a backend \
+             binary is present and its libraries resolve, but nothing in this attempt verified \
+             that it serves, so it is not trusted.",
+            crate::llamacpp_backend::without_retry_advice(error)
+        ),
+        Err(error) => format!(
+            "could not install {attempt_label} for ROCm {target_version}: {}",
+            crate::llamacpp_backend::without_retry_advice(error)
+        ),
+    }
+}
+
+/// What the user is told when no alignment attempt produced a verified backend
+/// and the install goes on to the backend pinned for another ROCm version. It names
+/// that version, because the backend that ends up serving is for it and not for the
+/// active runtime. Said before that install starts, as what is being done: whether
+/// it finishes is the install's own result, and a failure there is reported with its
+/// own advice.
+fn alignment_fallback(target_version: &str, pinned_version: &str) -> String {
+    format!(
+        "could not align Lemonade's ROCm backend to {target_version}; falling back to the \
+         backend pinned for ROCm {pinned_version}."
+    )
 }
 
 /// Whether an alignment attempt counts as a verified success: the install must
@@ -2336,6 +2385,123 @@ mod tests {
         fs::remove_dir_all(&flow.dir).ok();
     }
 
+    /// The error an install gives after its one retry also failed, as the real
+    /// install path builds it.
+    fn exhausted_install(reason: &str) -> Result<()> {
+        Err(anyhow!("{reason}")
+            .context("Lemonade backend install of llamacpp:rocm failed")
+            .context(crate::llamacpp_backend::BACKEND_INSTALL_RETRY_FAILED))
+    }
+
+    #[test]
+    fn a_failed_attempt_names_what_failed_and_gives_no_advice_the_cli_is_already_following() {
+        let reason = "Download failed after 6 attempts. Last error: HTTP error 404";
+        let attempt = |has_usable_binary| {
+            alignment_attempt_failure(
+                "its pinned llama.cpp build",
+                "10.1.0",
+                &exhausted_install(reason),
+                has_usable_binary,
+            )
+        };
+        assert_eq!(
+            attempt(false),
+            format!(
+                "could not install its pinned llama.cpp build for ROCm 10.1.0: Lemonade backend \
+                 install of llamacpp:rocm failed: {reason}"
+            )
+        );
+        assert_eq!(
+            attempt(true),
+            format!(
+                "aligning its pinned llama.cpp build to ROCm 10.1.0 did not complete (Lemonade \
+                 backend install of llamacpp:rocm failed: {reason}); a backend binary is present \
+                 and its libraries resolve, but nothing in this attempt verified that it serves, \
+                 so it is not trusted."
+            )
+        );
+        for message in [attempt(false), attempt(true)] {
+            assert!(
+                !message.contains("--reinstall") && !message.contains("retry `rocm serve`"),
+                "the CLI goes on by itself, so the message must not tell the user to retry: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_is_printed_with_its_reason_and_no_retry_advice() {
+        // The text is asserted where the attempt prints it, with the state the attempt
+        // leaves: `try_llamacpp_backend_alignment` is the only production caller of
+        // `alignment_attempt_failure`, so a print that bypassed the helper (and its
+        // `--reinstall` filtering) would pass the tests of the helper alone.
+        let dir = scratch_dir("attempt-failure-printed");
+        let mut manifest = test_manifest(dir.to_path_buf());
+        let reason = "Download failed after 6 attempts. Last error: HTTP error 404";
+        let mut warnings = Vec::new();
+
+        let aligned = try_llamacpp_backend_alignment(
+            &mut manifest,
+            "10.1.0",
+            true,
+            "its pinned llama.cpp build",
+            |_manifest, force| {
+                assert!(force, "an alignment attempt forces a reinstall");
+                exhausted_install(reason)
+            },
+            &mut |message| warnings.push(message),
+        );
+
+        assert!(!aligned);
+        assert_eq!(
+            warnings,
+            [format!(
+                "could not install its pinned llama.cpp build for ROCm 10.1.0: Lemonade backend \
+                 install of llamacpp:rocm failed: {reason}"
+            )]
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.contains("--reinstall") && !w.contains("failed again")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_to_reach_lemonade_keeps_the_address_that_was_tried() {
+        // The root cause alone would read "connection refused" and lose the address.
+        let error = Err(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        ))
+        .context("could not reach Lemonade at http://127.0.0.1:8000/api/v1/install")
+        .context(crate::llamacpp_backend::BACKEND_INSTALL_RETRY_FAILED));
+        let message =
+            alignment_attempt_failure("the latest llama.cpp build", "10.1.0", &error, false);
+        assert!(
+            message.contains("could not reach Lemonade at http://127.0.0.1:8000/api/v1/install: "),
+            "{message}"
+        );
+        assert!(!message.contains("--reinstall"), "{message}");
+    }
+
+    #[test]
+    fn an_installed_backend_that_does_not_resolve_says_so_without_a_reason() {
+        assert_eq!(
+            alignment_attempt_failure("the latest llama.cpp build", "10.1.0", &Ok(()), false),
+            "the latest llama.cpp build installed for ROCm 10.1.0, but its GPU backend does not \
+             resolve against rocm-cli's active ROCm SDK; not using it."
+        );
+    }
+
+    #[test]
+    fn the_fallback_names_the_rocm_version_of_the_backend_that_will_serve() {
+        assert_eq!(
+            alignment_fallback("10.1.0", "7.13.0"),
+            "could not align Lemonade's ROCm backend to 10.1.0; falling back to the backend \
+             pinned for ROCm 7.13.0."
+        );
+    }
+
     #[test]
     fn the_restored_warning_names_the_root_cause_not_the_reinstall_advice() {
         // The install path wraps its error in advice to run `--reinstall`; the
@@ -3186,6 +3352,7 @@ mod tests {
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
         let mut manifest = test_manifest(dir.to_path_buf());
         let mut fallback_called = false;
+        let mut warnings = Vec::new();
 
         // Corrupt the file's `therock` object between tier attempts and the revert, so
         // the revert's own write fails.
@@ -3210,7 +3377,7 @@ mod tests {
             },
             |_target, _pinned| bail!("network unavailable"),
             || SystemTime::UNIX_EPOCH,
-            &mut |_| {},
+            &mut |message| warnings.push(message),
         );
 
         assert_eq!(
@@ -3219,6 +3386,11 @@ mod tests {
             "never propagates the restore-write failure"
         );
         assert!(fallback_called, "the fallback reinstall still ran");
+        assert!(
+            warnings.is_empty(),
+            "the pin was not restored, so the install is not for the pinned version and the \
+             fallback announcement (which names it) is not made: {warnings:?}"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3519,6 +3691,8 @@ mod tests {
         let (dir, pin_file) = runtime_dir_with_packaged_pin("record-not-repeated");
         let mut tier_attempts = 0;
         let mut first_installs = Vec::new();
+        let mut first_warnings = Vec::new();
+        let mut pin_the_fallback_installed_against = None;
         let mut manifest = test_manifest(dir.to_path_buf());
         let first = prepare_llamacpp_backend_for_active_rocm_impl(
             &mut manifest,
@@ -3544,15 +3718,27 @@ mod tests {
                     },
                     |_manifest, force_reinstall| {
                         first_installs.push(force_reinstall);
+                        pin_the_fallback_installed_against =
+                            read_backend_versions_therock_version(&pin_file);
                         Ok(())
                     },
                     |_target, _pinned| listed_builds(Ok("b10952"), Some(true)),
                     || at(FAILED_AT),
-                    &mut |message| panic!("the record is writable: {message}"),
+                    &mut |message| first_warnings.push(message),
                 )
             },
         );
         assert_eq!(first.unwrap(), None);
+        assert_eq!(
+            first_warnings,
+            [alignment_fallback(RECORD_TARGET, RECORD_PIN)],
+            "the record is writable, so the fallback is the only thing said"
+        );
+        assert_eq!(
+            pin_the_fallback_installed_against.as_deref(),
+            Some(RECORD_PIN),
+            "the install the announcement describes runs against the pin it names"
+        );
         assert_eq!(tier_attempts, 2, "the first install tries both tiers");
         assert_eq!(
             first_installs,
@@ -4234,10 +4420,15 @@ mod tests {
 
         assert_eq!(result.unwrap(), None, "the install itself succeeded");
         assert_eq!(installs, [true]);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            alignment_fallback(RECORD_TARGET, RECORD_PIN),
+            "the fallback is announced, naming the pinned version it falls back to"
+        );
         assert!(
-            warnings[0].contains("could not record")
-                && warnings[0].contains("the next install tries it again"),
+            warnings[1].contains("could not record")
+                && warnings[1].contains("the next install tries it again"),
             "{warnings:?}"
         );
         assert!(
