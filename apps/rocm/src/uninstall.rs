@@ -164,7 +164,12 @@ pub(crate) fn approval(
 
 pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
     let (paths, sources) = AppPaths::discover_with_sources()?;
-    let plan = build_uninstall_plan(&paths, &sources, &options)?;
+    let mut plan = build_uninstall_plan(&paths, &sources, &options)?;
+    plan.sizes = crate::uninstall_plan::measure_plan_sizes_with_spinner(
+        &plan,
+        &options,
+        interactive_terminal(),
+    );
     print!(
         "{}",
         render_uninstall_plan(
@@ -206,7 +211,7 @@ pub(crate) fn run_uninstall_plan(
     let already_approved = approval(options, interactive)?;
     if !already_approved && !confirm()? {
         println!("uninstall cancelled");
-        return Ok(());
+        return Err(crate::declined());
     }
 
     apply_uninstall_plan(plan)?;
@@ -400,14 +405,14 @@ fn untold_line(entry: &UninstallPlanEntry) -> String {
     )
 }
 
-/// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::real_location`
+/// [`RecordedPlace`] of `entry`, from the place `uninstall_plan::recorded_location`
 /// recorded. Only a confirmed "not found" is `Gone`, the rule `existing_entry`
 /// in `uninstall_plan.rs` applies to a path it cannot look at. `execute_plan`
 /// reports from this value; for a place found present or unreadable only after
 /// every entry has had its turn, since a later entry can remove that place, and
 /// it then says removed.
 fn recorded_place(entry: &UninstallPlanEntry) -> RecordedPlace {
-    let Some(real) = crate::uninstall_plan::real_location(entry) else {
+    let Some(real) = crate::uninstall_plan::recorded_location(entry) else {
         return RecordedPlace::NotRecorded;
     };
     match std::fs::symlink_metadata(&real) {

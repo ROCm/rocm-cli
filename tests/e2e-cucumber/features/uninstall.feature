@@ -156,6 +156,7 @@ Feature: Uninstall
     When the assistant previews an uninstall
     Then the preview succeeds
     And the preview lists the config folder
+    And the preview shows how much space the config folder holds
     And the preview says removal needs approval
     And the config folder still holds the user's files
 
@@ -166,12 +167,18 @@ Feature: Uninstall
   # pseudo-terminal. An answer that is neither yes nor no used to be declined with
   # no sign it was not understood, and ending the input (Ctrl-D) left the
   # cancellation on the prompt line because no newline had been echoed.
+  # A no also ends the command with the declined status (exit 5, the code `rocm fix`
+  # publishes as `declined`), which each of these asserts beside the state it leaves.
+  # `rocm runtimes uninstall` and `rocm storage remove-downloads` and `remove-old-installs` end a no the same way
+  # (runtime-lifecycle-37, storage-05, storage-07). The SDK-overwrite prompt does not yet: its decline
+  # returns a plan result from `rocm install sdk`, so no scenario asserts a status for it.
   @id:uninstall-unrecognized-answer-is-declined-and-said-so @requires-os:linux
   Scenario: uninstall-13 - An answer that is neither yes nor no is declined, and the user is told so
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and types an answer that is neither yes nor no
     Then the user is told the answer was not understood and is treated as no
     And the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   @id:uninstall-end-of-input-cancels-on-a-fresh-line @requires-os:linux
@@ -179,6 +186,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and ends the input instead of answering
     Then the cancellation is reported on its own line, not on the prompt line
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   # The other side of uninstall-13: a deliberate no is not an error to explain.
@@ -187,6 +195,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and types no
     Then the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the user is not told the answer was misunderstood
     And the config folder still holds the user's files
 
@@ -388,6 +397,63 @@ Feature: Uninstall
     Then the uninstall succeeds
     And the interpreter uv installed is gone
 
+  # The question is only answerable if the review shows what is being decided
+  # on. The size is the apparent size of the files below each listed folder
+  # (`measure_path` in `disk_usage.rs`, the walk `rocm storage` also uses). One
+  # round figure, not the whole tree's exact byte count, so nothing else in the
+  # folder moves it. The progress spinner shown while sizes are measured goes to
+  # stderr and is cleared before the review prints, and on the trees a scenario
+  # plants the walk ends in milliseconds, so no scenario can catch it on screen:
+  # its lifecycle is unit-tested in `uninstall_plan.rs`
+  # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
+  # spinner itself in `cli_progress.rs`.
+  # Linux only like the rest of this file: the size is platform-neutral code,
+  # but nothing here has been run on Windows, so the claim is not made there.
+  @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
+  Scenario: uninstall-29 - The review shows how much space an entry holds
+    Given the config folder holds a file of two mebibytes
+    When the user previews an uninstall
+    Then the review shows the config folder holds 2.0 MiB
+
+  # The sentence is only true because removal deletes and keeps no copy, which
+  # the property test `uninstall_removes_exactly_what_the_review_lists`
+  # (`apps/rocm/src/deletion_properties.rs`) proves against a real sandbox; this
+  # scenario answers no, so it pins only the text and its order. The terminal is
+  # the only place a question follows, so this is where the order is checked.
+  @id:uninstall-review-says-removal-is-permanent @requires-os:linux
+  Scenario: uninstall-30 - The user is told removal cannot be undone before being asked
+    Given the config folder holds the user's files
+    When the user is asked to confirm an uninstall on a real terminal and types no
+    Then the review says removal cannot be undone before the question is asked
+    And the config folder still holds the user's files
+
+  # Removal unlinks a link and never follows it (uninstall-01 proves that), so
+  # crediting the link with its target's size would overstate what goes. The line
+  # says what this entry does and promises nothing about the target, because
+  # whether the target survives depends on the other entries (uninstall-33).
+  @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
+  Scenario: uninstall-31 - A linked cache folder is shown as a link that is unlinked, not as its target's size
+    Given the cache folder is a link to another folder holding the user's files
+    When the user previews an uninstall of only the cache
+    Then the review shows the cache as a link that is unlinked and not followed
+
+  # The same line when the link points into the config folder, which the
+  # uninstall removes whole: the review must not tell the user the target is
+  # kept, and uninstall-33 shows it is not.
+  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config @requires-os:linux
+  Scenario: uninstall-32 - A cache link into the config folder is not said to keep its target
+    Given the cache folder is a link to a folder inside the config folder
+    When the user previews an uninstall of the config and the linked cache
+    Then the review shows the linked cache as a link that is unlinked and not followed
+    And the review does not say what the link points to is kept
+
+  @id:uninstall-link-target-inside-the-config-goes-with-it @requires-os:linux
+  Scenario: uninstall-33 - A folder a cache link points to inside the config folder is removed with the config folder
+    Given the cache folder is a link to a folder inside the config folder
+    When the user uninstalls the config and the linked cache
+    Then the uninstall succeeds
+    And the folder inside the config folder that the link pointed to is gone
+
   # A config folder moved to a bigger disk and left behind as a link
   # (`~/.rocm`) is the README's own example, and the default cache sits inside it.
   # Removal unlinks the link and never follows it (uninstall-01 proves that), so
@@ -398,7 +464,7 @@ Feature: Uninstall
   # together because the review's claim is the thing to hold to the behaviour.
   # Linux only, like the other link scenarios (see above).
   @id:uninstall-leaves-an-entry-behind-a-planned-link @requires-os:linux
-  Scenario: uninstall-29 - A cache reached through a linked config folder is left in place and not reported as removed
+  Scenario: uninstall-34 - A cache reached through a linked config folder is left in place and not reported as removed
     Given the config folder is a link to another folder that also holds the cache
     When the user uninstalls the linked config and the cache behind it
     Then the uninstall succeeds
@@ -409,12 +475,12 @@ Feature: Uninstall
 
   # The same linked config folder, but a data folder set to where the link
   # points: it removes that folder whole, the cache behind the link inside it. The
-  # review must not promise the cache stays (uninstall-29) when it does not, and
+  # review must not promise the cache stays (uninstall-34) when it does not, and
   # says under `Please review:` that it goes with the data folder, since it is a
   # removal. One real run holds the review line, its section and the resulting
-  # state together, as uninstall-29 does.
+  # state together, as uninstall-34 does.
   @id:uninstall-entry-behind-a-link-goes-with-the-folder-that-holds-it @requires-os:linux
-  Scenario: uninstall-30 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
+  Scenario: uninstall-35 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
     Given the config folder is a link to another folder that also holds the cache
     When the user uninstalls the linked config with the data folder set to where it points
     Then the uninstall succeeds
@@ -428,7 +494,7 @@ Feature: Uninstall
   # path; the run then says it left the cache in place where it still is, and its
   # files survive. The scenario holds the run's line and the state together.
   @id:uninstall-run-leaves-a-cut-off-entry-in-place @requires-os:linux
-  Scenario: uninstall-31 - A cache the plan did not match to the linked config is reported as left in place by the run
+  Scenario: uninstall-36 - A cache the plan did not match to the linked config is reported as left in place by the run
     Given the config folder is a link to another folder that also holds the cache
     And a plain folder in the home folder
     When the user uninstalls the linked config and the cache written with a step back out of that folder

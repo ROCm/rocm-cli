@@ -2557,7 +2557,7 @@ Expected result:
   `uninstall-09`).
 - On Linux or WSL, with the config folder a link to another folder that also
   holds the cache (the layout of a config folder moved to a bigger disk,
-  scenario `uninstall-29`), the cache is left in place, and neither the review
+  scenario `uninstall-34`), the cache is left in place, and neither the review
   nor the run calls it removed. Use a scratch home, so every folder is inside it:
 
   ```bash
@@ -2575,7 +2575,7 @@ Expected result:
   that the cache is `behind the link` and `really at` the other folder, and that
   you can delete it yourself; the run
   prints `removed config` and no `removed cache` line. For the case where a
-  data folder holds the cache (scenario `uninstall-30`), make a fresh scratch
+  data folder holds the cache (scenario `uninstall-35`), make a fresh scratch
   home as above and run the same command with the data folder set to where the
   link points and `--keep-data` left out:
 
@@ -2588,7 +2588,7 @@ Expected result:
   The review says under `Please review:` that the cache goes with the data
   folder, and `"$scratch/bigdisk/rocm"` is gone afterwards.
 
-  For a cache written with a `..` before the link (scenario `uninstall-31`), which
+  For a cache written with a `..` before the link (scenario `uninstall-36`), which
   the review does not match to the link, make a fresh scratch home and name the
   folders so the cache path sorts after the link:
 
@@ -2654,8 +2654,38 @@ Expected result:
   as no.`; an answer longer than 40 characters is shown cut to its first 40,
   with `...` after the closing quote. Press Ctrl-D and `uninstall cancelled`
   appears on a line of its own, not after the prompt. Nothing is removed in
-  either case. The same prompt is shared by `rocm fix` and the SDK-overwrite
-  prompt, so the same answers behave the same way there.
+  either case, and `echo $?` straight after prints 5: the status `rocm fix`
+  also ends with when its confirmation is declined, and the one `rocm runtimes
+  uninstall` and `rocm storage remove-downloads` / `remove-old-installs` end
+  with too. Answer `y` and it prints 0. The same prompt is shared by `rocm fix`
+  and the SDK-overwrite prompt, so the same answers are read the same way there;
+  the status above is not yet applied to the SDK-overwrite prompt, because its
+  decline returns a plan result from `rocm install sdk` rather than an error, so
+  that command still ends with 0 after a no (the `SdkInstallApproval::PromptOverwrite`
+  arms in [therock.rs](../apps/rocm/src/therock.rs)).
+
+  Before the question, the review lists each folder with its size, for example
+  `config: <path> (12.3 GiB)`, and says that removal is permanent. The size
+  should be close to `du -sl --apparent-size` of the same folder: `-l` counts a
+  hard-linked file once per name, as the review does (the managed `uv` cache
+  hard-links packages into environments, so without `-l` `du` reads lower). `du`
+  can also count the folders themselves, so a small difference is expected. On
+  the default layout the cache folder sits inside `~/.rocm` and its line says it
+  is already counted in the config entry. A `--yes` run (without `--dry-run`)
+  shows no size at all.
+
+  On a large install, several GiB spread over many files, a spinner shows on
+  stderr while it measures. Check both sides of it: at a terminal,
+  `rocm uninstall --dry-run > /dev/null` redirects only stdout, so the spinner
+  must still show on the terminal and be gone when the command ends; and
+  `rocm uninstall --dry-run 2>/dev/null` and `rocm uninstall --dry-run 2>&1 |
+  cat` must show none, because stderr is then not a terminal. A folder you made
+  a link to another place (`ln -s`) shows as `a link: this entry unlinks it and
+  does not follow it`, and answering `y` leaves the target in place. Make the
+  link point inside the config folder instead (the cache setting a link to a
+  folder under the config folder) and the line reads the same, but answering
+  `y` removes the target with the config folder, because that entry removes
+  the whole folder.
 
 ## 12. AIM (Docker) Engine Verification
 
