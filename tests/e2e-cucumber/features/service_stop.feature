@@ -174,7 +174,7 @@ Feature: Stopping a managed service
   #
   # No required CI job runs this scenario; "Windows host check" in
   # docs/manual-testing.md says how to run it and what no test reaches on
-  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[01])"`,
+  # Windows. Select the Linux scenarios with `-n "service-stop-(0[1-689]|1[0-6])"`,
   # not `-n "service-stop"`, which would run this one on Linux, where it fails
   # for want of PowerShell. No scenario records a matching token before the tree
   # kill, the path a record written by this version takes; it rests on
@@ -286,3 +286,68 @@ Feature: Stopping a managed service
     And the server's record reads stopped and names no process
     And the server's endpoint key file is gone
     And the server is not listed as running
+
+  # `rocm services stop` and `restart` ask `[y/N]` (default no) at a terminal and
+  # refuse outside one unless approval is given in advance (`--yes`), as
+  # `uninstall` does (uninstall-04, -07, -15). Approval in advance is already
+  # covered above: service-stop-01 for a stop and service-stop-09 to -11 for a
+  # restart. A confirmed restart is not staged here: it starts a real engine,
+  # which the mock lane cannot, so the answering terminal is driven for a stop
+  # (service-stop-12) and a restart is only asked about and declined
+  # (service-stop-15). The question is answered on a pseudo-terminal, which is
+  # why the terminal scenarios are Linux-only like the other prompt scenarios;
+  # the refusals need none and run everywhere.
+  #
+  # Each decline or refusal checks the message together with what it claims: the
+  # planted record is not marked stopped and still lists as running.
+
+  @id:service-stop-asks-first-and-a-yes-stops-it
+  @requires-os:linux
+  Scenario: service-stop-12 - At a terminal, stopping a managed service asks first and a yes stops it
+    Given a managed service that is running
+    When the user stops it at a terminal and answers yes
+    Then the CLI asks before stopping, naming the server
+    And the CLI reports the service as stopped
+    And the service record on disk is marked stopped
+
+  @id:service-stop-default-answer-leaves-it-running
+  @requires-os:linux
+  Scenario: service-stop-13 - At a terminal, accepting the default answer leaves a managed service running
+    Given a managed service that is running
+    When the user stops it at a terminal and accepts the default answer
+    Then the CLI asks before stopping, naming the server
+    And the CLI says nothing was stopped
+    And the service record on disk is not marked stopped
+    And the server is still listed as running
+
+  @id:service-stop-refused-without-approval-outside-terminal
+  Scenario: service-stop-14 - Outside a terminal, stopping a managed service without approval in advance is refused, names the command that stops it, and that command works
+    Given a managed service that is running
+    When the user stops it with no terminal and without approval in advance
+    Then the CLI refuses the stop because approval in advance is required outside a terminal
+    And the refusal names the command that stops it with approval given
+    And the service record on disk is not marked stopped
+    And the server is still listed as running
+    When the user runs the command the refusal named
+    Then the CLI reports the service as stopped
+    And the service record on disk is marked stopped
+
+  @id:service-stop-restart-default-answer-leaves-it-as-it-was
+  @requires-os:linux
+  Scenario: service-stop-15 - At a terminal, accepting the default answer when asked about a restart leaves a managed service as it was
+    Given a managed service that is running
+    When the user restarts it at a terminal and accepts the default answer
+    Then the CLI asks before restarting, naming the server
+    And the CLI says nothing was restarted
+    And the service record on disk is not marked stopped
+    And the service record on disk is as it was planted
+    And the server is still listed as running
+
+  @id:service-stop-restart-refused-without-approval-outside-terminal
+  Scenario: service-stop-16 - Outside a terminal, restarting a managed service without approval in advance is refused and names the command that restarts it
+    Given a managed service that is running
+    When the user restarts it with no terminal and without approval in advance
+    Then the CLI refuses the restart because approval in advance is required outside a terminal
+    And the refusal names the command that restarts it with approval given
+    And the service record on disk is not marked stopped
+    And the server is still listed as running

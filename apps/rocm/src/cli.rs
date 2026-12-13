@@ -184,6 +184,27 @@ pub(crate) enum Command {
         /// name only when more than one is installed.
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         distro: Option<String>,
+        /// Examine the PyTorch of this Python environment: an interpreter, or
+        /// a folder holding one, as `bin/python` (`Scripts\python.exe` on
+        /// Windows) or directly.
+        ///
+        /// Without it, the active managed runtime's interpreter is examined,
+        /// or else the `python` on `PATH`; an activated environment of your
+        /// own (`VIRTUAL_ENV`) is never read as a project environment, only
+        /// named in a note with the command that checks it. Use it for an app
+        /// that brings its own Python, such as a ComfyUI install. The report
+        /// then opens with the interpreter it examined, its torch build and the
+        /// HIP runtime library that torch loaded, and the framework checks read
+        /// that torch: one built for another ROCm release than the system's, or
+        /// a CPU-only, DirectML or CUDA torch beside an AMD GPU whose target
+        /// ROCm builds for (and no NVIDIA GPU). Nothing in the environment is
+        /// changed.
+        /// Not combinable with `--distro`, which examines another machine, where
+        /// this host's Python environment does not apply, or with `--report`:
+        /// a report records which cause was established, not which environment
+        /// it was read from.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["distro", "report"])]
+        python: Option<PathBuf>,
         /// Also answer whether a model would run on this machine, before
         /// downloading it.
         ///
@@ -260,7 +281,9 @@ pub(crate) enum Command {
         /// Not combinable with `--distro`: a report describes this machine, and
         /// a WSL distribution reached remotely is not fully examined (see
         /// `--distro`'s own help), so it cannot back the disclosure guard's
-        /// architecture check.
+        /// architecture check. Not combinable with `--python` either: a report
+        /// is shared, and one that read a project's own environment would
+        /// describe that environment rather than the machine's runtime.
         #[arg(long, conflicts_with = "distro")]
         report: bool,
         /// Also offer a prefilled mail, so the report can be sent.
@@ -1190,6 +1213,10 @@ mod tests {
         //                          (the line is the argv with --yes, no environment)
         //   runtimes uninstall     runtime-lifecycle-04
         //   storage remove-*       storage-01, `removal_requires_yes_when_there_is_no_terminal_to_prompt`
+        //   services stop, restart service-stop-12 to -16 (the question, the default answer and
+        //                          the refusal without a terminal, each with the record checked);
+        //                          `without_a_terminal_a_stop_or_restart_is_refused_with_the_command_that_clears_it`,
+        //                          `a_no_at_the_prompt_runs_nothing_and_leaves_the_record_as_it_was`
         //   fix                    diagnose-08, `consent_without_prompt` unit tests
         //   install driver         driver-install-02
         //   engines install        `system_package_install_action` unit tests
@@ -1200,12 +1227,17 @@ mod tests {
         // The trailing comma keeps `exit 1` from matching `exit 10`. Everything
         // refuses with 1 except `fix`, whose exit 5 covers that refusal as well.
         // A typed no ends with exit 5 for `fix` and for the commands whose help
-        // says so (uninstall-13 to -15, runtime-lifecycle-37, storage-02 prove it).
+        // says so (uninstall-13 to -15, runtime-lifecycle-37, storage-05 and storage-07 prove it).
         const REFUSES: &[&str] = &[
             "(default: no)",
             "refuses with exit 1,",
             "Answering no removes nothing and exits with code 5,",
         ];
+        // `rocm services stop` and `restart` ask the same question, but a no
+        // there prints `nothing was stopped` (or `restarted`) and exits 0
+        // (`run_approved_service_action_with` in `services_cmd.rs`), so their help
+        // makes no exit-5 claim until they end a no like the commands above.
+        const REFUSES_ONLY: &[&str] = &["(default: no)", "refuses with exit 1,"];
         const NEVER_ASKS: &[&str] = &["never asks for confirmation"];
         const NEVER_PROMPTS: &[&str] = &["never prompts"];
         let cases: &[(&[&str], &[&str])] = &[
@@ -1222,6 +1254,8 @@ mod tests {
             (&["runtimes", "uninstall"], REFUSES),
             (&["storage", "remove-old-installs"], REFUSES),
             (&["storage", "remove-downloads"], REFUSES),
+            (&["services", "stop"], REFUSES_ONLY),
+            (&["services", "restart"], REFUSES_ONLY),
             (
                 &["fix"],
                 &["(default: no)", "refuses with exit 5,", "also exits 5"],
@@ -1645,6 +1679,30 @@ mod tests {
         let mut argv = vec!["rocm", "diagnose"];
         argv.extend_from_slice(args);
         Cli::try_parse_from(argv)
+    }
+
+    // `--python` points the framework checks at a project environment on this
+    // machine; `--distro` examines another machine, where it could not apply,
+    // and `--report` describes the torch the engines load.
+    #[test]
+    fn diagnose_python_takes_a_path_and_refuses_distro() {
+        match parse_diagnose(&["--python", "venv/bin/python"]) {
+            Ok(Cli {
+                command: Some(Command::Diagnose { python, .. }),
+                ..
+            }) => assert_eq!(python, Some(PathBuf::from("venv/bin/python"))),
+            other => panic!("expected diagnose, got {other:?}"),
+        }
+        for other in [&["--distro", "Ubuntu"][..], &["--report"][..]] {
+            let mut args = vec!["--python", "venv"];
+            args.extend_from_slice(other);
+            let error = parse_diagnose(&args).expect_err("--python takes neither");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
     }
 
     // `--symptom-file` exists because a pasted error does not survive the shell

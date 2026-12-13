@@ -169,8 +169,8 @@ Feature: Uninstall
   # cancellation on the prompt line because no newline had been echoed.
   # A no also ends the command with the declined status (exit 5, the code `rocm fix`
   # publishes as `declined`), which each of these asserts beside the state it leaves.
-  # `rocm runtimes uninstall` and `rocm storage remove-downloads` end a no the same way
-  # (runtime-lifecycle-37, storage-02). The SDK-overwrite prompt does not yet: its decline
+  # `rocm runtimes uninstall` and `rocm storage remove-downloads` and `remove-old-installs` end a no the same way
+  # (runtime-lifecycle-37, storage-05, storage-07). The SDK-overwrite prompt does not yet: its decline
   # returns a plan result from `rocm install sdk`, so no scenario asserts a status for it.
   @id:uninstall-unrecognized-answer-is-declined-and-said-so @requires-os:linux
   Scenario: uninstall-13 - An answer that is neither yes nor no is declined, and the user is told so

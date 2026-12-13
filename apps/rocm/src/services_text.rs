@@ -40,10 +40,11 @@
 //! `render_logs_browser_text`, and `render_logs_text` — re-imported via
 //! `use crate::services_text::{...};`. `services_cmd.rs`'s `services()` calls
 //! `render_services_text`, `render_services_json` and
-//! `render_service_logs_text` through its own imports, and its
-//! `run_approved_service_action` and
-//! `finish_service_action` also read `render_service_action_result`,
-//! `service_stop_unconfirmed` and `validate_service_id`. `service_records.rs`
+//! `render_service_logs_text` through its own imports, its
+//! `service_action_approved` reads `validate_service_id` and
+//! `read_managed_service_manifest`, and its `finish_service_action` reads
+//! `render_service_action_result`, `render_service_action_result_with_helper_note`
+//! and `service_stop_unconfirmed`. `service_records.rs`
 //! reads `validate_service_id` (in `service_record_artifacts` and
 //! `remove_managed_service_record`) and
 //! `load_managed_service` (in `remove_managed_service_record` and
@@ -51,9 +52,9 @@
 //! `load_managed_service` is `pub(crate)` and read from `runtime_services.rs`
 //! (reconciling live servers against a runtime activation), from
 //! `service_control.rs` and from `managed_service_status.rs`'s own test module;
-//! `read_managed_service_manifest`, `internal_stop_server_value` and
-//! `process_check_command` are `pub(crate)` for `service_control.rs` (the last
-//! one only for its tests); `load_managed_service` and
+//! `read_managed_service_manifest` (also read from `services_cmd.rs`),
+//! `internal_stop_server_value` and `process_check_command` are `pub(crate)` for
+//! `service_control.rs` (the last one only for its tests); `load_managed_service` and
 //! `render_service_logs_text` are also what `service_log_follow.rs` calls back
 //! into this module for (the liveness re-read and the snapshot it prints before
 //! the follow starts); `read_log_tail`, `render_logs_text`,
