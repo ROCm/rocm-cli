@@ -3021,6 +3021,13 @@ removed through the link. Another link that points straight at the folder the
 config link points to is a different path that stays reachable, so what is
 spelled through it is removed.
 
+When `rocm uninstall` cannot tell what became of a folder cut off like this, it
+says so instead of calling it removed. If the place the review recorded for it
+cannot be read, it prints `warning: could not check whether … was removed`, with
+the error and where the folder is recorded. If the review recorded no place for
+it, it prints `warning: could not tell whether … was removed`. In both cases,
+look at the folder yourself.
+
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
 the folder before anything is removed.

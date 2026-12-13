@@ -2587,6 +2587,35 @@ Expected result:
 
   The review says under `Please review:` that the cache goes with the data
   folder, and `"$scratch/bigdisk/rocm"` is gone afterwards.
+
+  For a cache written with a `..` before the link (scenario `uninstall-31`), which
+  the review does not match to the link, make a fresh scratch home and name the
+  folders so the cache path sorts after the link:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache" "$scratch/stepping-stone"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/linked-rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/linked-rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" \
+    ROCM_CLI_CACHE_DIR="$scratch/stepping-stone/../linked-rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the cache for removal, since it does not see it behind the
+  link, and the run prints `removed config` and then
+  `warning: left cache … in place`, naming where the cache really is.
+
+  The other two outcomes for a folder cut off this way, `warning: could not check
+  whether … was removed` (the place the review recorded for it cannot be read)
+  and `warning: could not tell whether … was removed` (the review recorded no
+  place for it), need a place that cannot be read after the review or an entry
+  with no recorded place, which none of the layouts above produces. The unit
+  tests `an_entry_whose_recorded_location_cannot_be_read_is_not_reported_removed`
+  and `an_entry_with_no_recorded_place_is_not_reported_removed` in `uninstall.rs`
+  cover them; there is no manual run.
 - With a `rocm remote` session record that is refused (see *Remote session
   records* in section 4), the dry run warns that it `could not be used and may
   still name models running on remote machines`, names the file, and says
