@@ -1190,7 +1190,8 @@ Feature: GPU detection and system inspection
   Scenario: examine-77 - A machine that is ready gets its answer on one screen
     Given a machine with a supported AMD GPU and a working driver
     When the user checks the machine
-    Then the report fits on one screen
+    Then the short report is printed with a successful exit
+    And the report fits on one screen
     And the report says the GPU has full ROCm support
     And the report lists no per-field details
 

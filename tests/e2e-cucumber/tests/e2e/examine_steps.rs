@@ -5037,6 +5037,19 @@ async fn user_checks_the_machine(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+#[then("the short report is printed with a successful exit")]
+async fn assert_short_report_exits_successfully(world: &mut E2eWorld) {
+    // `examine` reports whether it ran, not what it found, so a machine that
+    // is not ready still exits 0; the plain form is the one every user runs.
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the plain report failed:\n{}\n{}",
+        short_report(world),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+}
+
 /// Both runs read the same planted machine, so the scenario environment is
 /// restored between them: `run_rocm_with_scenario_env` consumes it. The short
 /// report goes in `cli_output`, the full one in `cli_other_output`.

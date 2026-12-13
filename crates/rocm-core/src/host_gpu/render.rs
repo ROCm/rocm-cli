@@ -94,6 +94,10 @@ impl ExamineSummary {
     /// Vulkan GPU device here, which a repair or update of that driver can
     /// change and a fresh install cannot.
     fn no_gpu_backend_next_step(&self) -> &'static str {
+        // "The Driver line above" is true because `examine_summary_lines` in
+        // `apps/rocm/src/examine_report_text.rs` opens both report forms with it;
+        // `the_driver_line_comes_before_the_support_sentence_in_both_reports` there
+        // holds the order.
         if self.install_advice_is_contradicted_by_the_driver() {
             "the AMD display driver is installed (see the Driver line above) but is exposing no Vulkan \
              GPU device here, so repairing or updating it is the step that could open one"

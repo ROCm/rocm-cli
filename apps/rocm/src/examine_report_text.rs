@@ -1234,6 +1234,28 @@ mod tests {
         }
     }
 
+    /// Advice in the support sentence says "see the Driver line above" (`rocm_support_sentence`
+    /// in `rocm-core`'s `host_gpu/render.rs`), so the `Driver:` line has to come
+    /// first in both report forms.
+    #[test]
+    fn the_driver_line_comes_before_the_support_sentence_in_both_reports() {
+        let summary = concise_summary(Some("gfx1100"), None, "amdgpu_available", None);
+        let short = render_examine_concise(&summary);
+        let full = format!(
+            "{}{}",
+            render_examine_plain_header(&summary),
+            summary.render_text()
+        );
+        for (name, report, support) in [
+            ("short", &short, "ROCm support:"),
+            ("full", &full, "rocm_support:"),
+        ] {
+            let driver = report.find("  Driver:").expect("a Driver line");
+            let sentence = report.find(support).expect("a support line");
+            assert!(driver < sentence, "{name} report:\n{report}");
+        }
+    }
+
     /// The full report opens with the same three result lines the short one
     /// does, so a reader who adds `--verbose` sees the same start.
     #[test]
