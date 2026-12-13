@@ -66,6 +66,16 @@ fn linked_config_target(world: &E2eWorld) -> PathBuf {
     home(world).join("bigdisk").join("rocm")
 }
 
+/// [`linked_config_target`] as the program prints a real location: resolved
+/// from the home folder, so it also works after a run removed the target itself.
+fn linked_config_target_real(world: &E2eWorld) -> PathBuf {
+    let target = linked_config_target(world);
+    let inside_home = target
+        .strip_prefix(home(world))
+        .expect("the linked config target is inside the home folder");
+    crate::e2e::runtime_steps::canonical_without_verbatim(&home(world)).join(inside_home)
+}
+
 /// The scenario's config folder (absent until a step or the CLI creates it).
 fn config_dir(world: &E2eWorld) -> PathBuf {
     config_dir_at(root(world))
@@ -372,10 +382,7 @@ async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
 #[then("the run says it left the cache in place where it still is")]
 async fn run_leaves_cache_in_place(world: &mut E2eWorld) {
     let spelled = cache_with_step_back(world);
-    let really = crate::e2e::runtime_steps::canonical_without_verbatim(&home(world))
-        .join("bigdisk")
-        .join("rocm")
-        .join("cache");
+    let really = linked_config_target_real(world).join("cache");
     let said = format!(
         "warning: left cache {} in place: it can no longer be reached by that path, and is \
          still at {}",
@@ -790,10 +797,7 @@ async fn review_leaves_cache_behind_link(world: &mut E2eWorld) {
          left in place (really at {}); delete it yourself if you no longer need it",
         cache.display(),
         link.display(),
-        crate::e2e::runtime_steps::canonical_without_verbatim(
-            &linked_config_target(world).join("cache")
-        )
-        .display()
+        linked_config_target_real(world).join("cache").display()
     );
     let lines = screen_lines(world);
     assert!(
@@ -841,11 +845,7 @@ async fn uninstall_linked_config_and_data_at_target(world: &mut E2eWorld) {
 async fn review_says_cache_goes_with_data(world: &mut E2eWorld) {
     let link = linked_config(world);
     let cache = link.join("cache");
-    // Resolved from the home folder, which is still there after the run removed
-    // the target itself.
-    let target = crate::e2e::runtime_steps::canonical_without_verbatim(&home(world))
-        .join("bigdisk")
-        .join("rocm");
+    let target = linked_config_target_real(world);
     let said = format!(
         "  - cache {} is behind the link {}, which is removed without being followed, so it is \
          not removed by that path; it goes with the data folder {}, which holds it (really at {})",

@@ -680,7 +680,8 @@ pub(crate) fn real_location(entry: &UninstallPlanEntry) -> Option<PathBuf> {
 }
 
 /// Take every entry that is spelled through another planned entry that is a
-/// link out of the plan, and say in `skipped` what becomes of it.
+/// link out of the plan, and say what becomes of it: in `skipped` where it stays
+/// in place, or in `warnings` where a folder the plan removes takes it along.
 ///
 /// Removal unlinks a link and never follows it (`remove_path`), and a path
 /// spelled through a link stops naming anything once the link is gone: a cache
