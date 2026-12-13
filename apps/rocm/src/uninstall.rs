@@ -161,7 +161,12 @@ pub(crate) fn approval(
 
 pub(crate) fn uninstall(options: UninstallOptions) -> Result<()> {
     let (paths, sources) = AppPaths::discover_with_sources()?;
-    let plan = build_uninstall_plan(&paths, &sources, &options)?;
+    let mut plan = build_uninstall_plan(&paths, &sources, &options)?;
+    plan.sizes = crate::uninstall_plan::measure_plan_sizes_with_spinner(
+        &plan,
+        &options,
+        interactive_terminal(),
+    );
     print!(
         "{}",
         render_uninstall_plan(
@@ -203,7 +208,7 @@ pub(crate) fn run_uninstall_plan(
     let already_approved = approval(options, interactive)?;
     if !already_approved && !confirm()? {
         println!("uninstall cancelled");
-        return Ok(());
+        return Err(crate::declined());
     }
 
     apply_uninstall_plan(plan)?;
