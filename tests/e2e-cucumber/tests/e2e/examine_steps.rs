@@ -130,8 +130,73 @@ async fn user_inspects_system(world: &mut E2eWorld) {
 
 #[when("the user asks for help")]
 async fn user_asks_help(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["help"]);
+    // Consumes the terminal width a Given step recorded, if any.
+    let (stdout, _, _) = crate::run_rocm_with_scenario_env(world, &["help"]);
     world.cli_output = Some(stdout);
+}
+
+#[given(expr = "a terminal {int} columns wide")]
+async fn terminal_columns_wide(world: &mut E2eWorld, columns: usize) {
+    // `COLUMNS` is what clap reads for the width when the output is a pipe, as it
+    // is here; a real terminal reports its own size to the same effect.
+    world
+        .command_env
+        .push(("COLUMNS", columns.to_string().into()));
+}
+
+/// The description column and the columns the command list's continuation lines
+/// start at, read from the help of the current scenario.
+fn command_list_layout(world: &E2eWorld) -> (usize, Vec<usize>, &str) {
+    let help = world.cli_output.as_ref().expect("no help output");
+    let (column, continuations) = e2e_cucumber::help_text::description_layout(help)
+        .unwrap_or_else(|| panic!("the help has no command list:\n{help}"));
+    (column, continuations, help)
+}
+
+#[then("some command descriptions continue on a second line")]
+async fn some_help_descriptions_wrap(world: &mut E2eWorld) {
+    // The longest command row is a little over 100 characters, so a terminal narrower
+    // than that is sure to need a wrap. Without this the alignment Then would pass on
+    // a help text that never wraps anything.
+    let (_, continuations, help) = command_list_layout(world);
+    assert!(
+        !continuations.is_empty(),
+        "no command description continued onto a second line:\n{help}"
+    );
+}
+
+#[then("every continuation line is aligned under the description column")]
+async fn help_descriptions_hang_under_the_description_column(world: &mut E2eWorld) {
+    let (column, continuations, help) = command_list_layout(world);
+    assert!(
+        continuations.iter().all(|&indent| indent == column),
+        "a description continues at a column other than {column}, where the descriptions \
+         start; a continuation at column 0 reads as the start of another command. \
+         Continuation columns: {continuations:?}\n{help}"
+    );
+}
+
+#[then("no command description continues on a second line")]
+async fn no_help_description_wraps(world: &mut E2eWorld) {
+    let (_, continuations, help) = command_list_layout(world);
+    assert!(
+        continuations.is_empty(),
+        "a description was wrapped although the terminal is wide enough for every row; \
+         continuation columns: {continuations:?}\n{help}"
+    );
+}
+
+#[then(expr = "no line of the help is wider than {int} columns")]
+async fn help_fits_the_terminal(world: &mut E2eWorld, columns: usize) {
+    let help = world.cli_output.as_ref().expect("no help output");
+    let too_wide: Vec<&str> = help
+        .lines()
+        .filter(|line| line.chars().count() > columns)
+        .collect();
+    assert!(
+        too_wide.is_empty(),
+        "help lines wider than a {columns}-column terminal: {too_wide:#?}"
+    );
 }
 
 #[when("the user previews the driver install plan")]
@@ -273,27 +338,13 @@ async fn assert_driver_plan_repo_version_resolved(world: &mut E2eWorld) {
 #[then("the subcommands are listed in alphabetical order")]
 async fn assert_subcommands_alphabetical(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no help output");
-    // Parse the leading token of each line in the `Commands:` block (the
-    // subcommand name), stopping at the blank line before `Options:`. Exclude
-    // the clap-appended `help` subcommand, which is conventionally listed last.
-    let mut names: Vec<String> = Vec::new();
-    let mut in_commands = false;
-    for line in output.lines() {
-        if line.trim_start().starts_with("Commands:") {
-            in_commands = true;
-            continue;
-        }
-        if in_commands {
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some(name) = line.split_whitespace().next()
-                && name != "help"
-            {
-                names.push(name.to_string());
-            }
-        }
-    }
+    // The name each row of the `Commands:` block starts with, not the first word of
+    // a wrapped description line. Exclude the clap-appended `help` subcommand,
+    // which is conventionally listed last.
+    let names: Vec<String> = e2e_cucumber::help_text::listed_commands(output)
+        .into_iter()
+        .filter(|name| name != "help")
+        .collect();
     assert!(
         names.len() > 1,
         "could not parse subcommands from help output:\n{output}"
