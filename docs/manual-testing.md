@@ -3572,7 +3572,7 @@ python3 -m venv rocm-env
 rocm-env/bin/pip install torch --index-url https://download.pytorch.org/whl/rocm<X.Y>
 ```
 
-With `<X.Y>` the ROCm release `rocm examine` reports, or a different one to
+With `<X.Y>` the ROCm release `rocm examine --verbose` reports, or a different one to
 test a mismatch. ROCm 10 has no released PyTorch index yet: use
 `--pre` and `whl/nightly/rocm10.0` for it.
 

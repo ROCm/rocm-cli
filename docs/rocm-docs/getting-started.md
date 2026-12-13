@@ -56,10 +56,10 @@ Follow these steps:
 
 ```{include} ../../README.md
 :start-after: "`rocm version` prints the CLI version."
-:end-before: "If the GPU is detected but the `rocm_support` line says it is not supported"
+:end-before: "If the GPU is detected but the ROCm support line says it is not supported"
 ```
 
-   If the GPU is detected but the `rocm_support` line says it is not supported
+   If the GPU is detected but the ROCm support line says it is not supported
    by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.
    See "GPUs with no ROCm build" under
    [ROCm installation](commands.md#rocm-installation).

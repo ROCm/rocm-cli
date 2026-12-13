@@ -399,7 +399,7 @@ Follow these steps:
    such as `amdgpu` not loaded, whose fix does not make a GPU appear.
    If nothing matches, the report says where to file the problem.
 
-   If the GPU is detected but the `rocm_support` line says it is not supported
+   If the GPU is detected but the ROCm support line says it is not supported
    by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.
    See
    [GPUs with no ROCm build](https://github.com/ROCm/rocm-cli/blob/main/README.md#gpus-with-no-rocm-build).
