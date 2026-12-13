@@ -410,12 +410,11 @@ async fn asks_about_removing_installs(world: &mut E2eWorld) {
 }
 
 /// Said with the state it describes, in each scenario that checks it: the files
-/// are checked beside it.
+/// are checked beside it, and so is the status the command ends with (the shared
+/// step in `uninstall_steps.rs`: a no is neither success nor a failure).
 #[then("the CLI says nothing was removed")]
 async fn says_nothing_was_removed(world: &mut E2eWorld) {
-    let rc = world.cli_rc.expect("no exit code captured");
     let screen = world.cli_output.as_deref().unwrap_or("");
-    assert_eq!(rc, 0, "declining is not a failure, got rc={rc}:\n{screen}");
     assert!(
         screen
             .lines()
