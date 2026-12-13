@@ -1206,6 +1206,10 @@ mod tests {
         //                          (the line is the argv with --yes, no environment)
         //   runtimes uninstall     runtime-lifecycle-04
         //   storage remove-*       storage-01, `removal_requires_yes_when_there_is_no_terminal_to_prompt`
+        //   services stop, restart service-stop-12 to -16 (the question, the default answer and
+        //                          the refusal without a terminal, each with the record checked);
+        //                          `without_a_terminal_a_stop_or_restart_is_refused_with_the_command_that_clears_it`,
+        //                          `a_no_at_the_prompt_runs_nothing_and_leaves_the_record_as_it_was`
         //   fix                    diagnose-08, `consent_without_prompt` unit tests
         //   install driver         driver-install-02
         //   engines install        `system_package_install_action` unit tests
@@ -1231,6 +1235,8 @@ mod tests {
             (&["runtimes", "uninstall"], REFUSES),
             (&["storage", "remove-old-installs"], REFUSES),
             (&["storage", "remove-downloads"], REFUSES),
+            (&["services", "stop"], REFUSES),
+            (&["services", "restart"], REFUSES),
             (
                 &["fix"],
                 &["(default: no)", "refuses with exit 5,", "also exits 5"],
