@@ -415,6 +415,20 @@ fn report_created(archive: &Path, checksum: &Path, signature: Option<&Path>) {
     }
 }
 
+/// Give a placeholder file the execute bits a Linux bundle's executables carry.
+#[cfg(test)]
+#[cfg(unix)]
+fn mark_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A Windows file has no execute bit to set, and the gate checks none in a `.zip`
+/// (`required_for_archive` in `verify_dist_archive.rs` lists no executables for one).
+#[cfg(test)]
+#[cfg(not(unix))]
+const fn mark_executable(_path: &Path) {}
+
 /// Stage, archive, checksum and sign a bundle with the functions [`run`] uses for
 /// each step (signing through `sign_archive_with`, which `sign_archive` calls once
 /// it has the key), from a scratch workspace of placeholder files, and return its
@@ -429,23 +443,17 @@ pub(crate) fn build_signed_test_bundle(
     let root = scratch.join("ws");
     let bin_dir = root.join("target/release");
     fs::create_dir_all(&bin_dir).expect("bin dir");
-    let mut executables = Vec::new();
     for binary in ["rocm", "rocmd"] {
         let path = bin_dir.join(binary_name(binary));
         fs::write(&path, format!("{binary}-bytes")).expect("write binary");
-        executables.push(path);
+        mark_executable(&path);
     }
     for name in SHARED_TOP_LEVEL_FILES {
         fs::write(root.join(name), format!("{name}-content")).expect("write top-level file");
     }
     let installer = root.join(PLATFORM_INSTALLER);
     fs::write(&installer, "installer-content").expect("write installer");
-    executables.push(installer);
-    #[cfg(unix)]
-    for path in &executables {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
+    mark_executable(&installer);
 
     let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name);
     plan.stage().expect("stage");

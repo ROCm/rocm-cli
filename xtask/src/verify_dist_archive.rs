@@ -190,12 +190,61 @@ fn archive_file_name(archive: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The most a pax global header may hold. A real one is a few records; the bound
+/// keeps a header that claims gigabytes from being read into memory.
+const MAX_GLOBAL_HEADER_BYTES: u64 = 64 * 1024;
+
+/// Refuse a pax global header that sets `path` or `size`.
+///
+/// The script's `tarfile` applied a global header's `path` and `size` to every
+/// entry after it, so it judged those entries under the header's name and length
+/// and rejected an absolute or `..` path, a second top-level directory, a repeated
+/// name, or a required file of size 0 that way. This reader yields the header as
+/// metadata and applies neither, so it would judge the entries' own names and sizes
+/// and accept all of those. Refusing the header is at least as strict as the
+/// script, and `cargo xtask package` writes no global header (its `Builder` calls
+/// are in `package.rs`; the test
+/// `a_bundle_built_by_xtask_package_passes_the_gate_that_follows_it` passes a bundle
+/// it built through this reader), so it cannot refuse a bundle `package` builds.
+/// Records that set anything else, such as the `comment` `git archive` writes, are
+/// metadata and pass.
+fn reject_overriding_global_header(
+    entry: &mut tar::Entry<'_, impl std::io::Read>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+
+    if entry.size() > MAX_GLOBAL_HEADER_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "a pax global header holds {} bytes, more than the {MAX_GLOBAL_HEADER_BYTES} read",
+                entry.size()
+            ),
+        ));
+    }
+    let mut records = Vec::new();
+    entry.read_to_end(&mut records)?;
+    for record in tar::PaxExtensions::new(&records) {
+        let key = record?.key_bytes();
+        if matches!(key, b"path" | b"size") {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "a pax global header sets `{}`, which changes every later entry",
+                    String::from_utf8_lossy(key)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every member of a `.tar.gz`, in archive order.
 fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
     let mut package = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     let mut members = Vec::new();
     for entry in package.entries()? {
-        let entry = entry?;
+        let mut entry = entry?;
         let kind = match entry.header().entry_type() {
             EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => Kind::File,
             EntryType::Directory => Kind::Directory,
@@ -208,7 +257,12 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
             // list them either. The reader applies GNU long names and pax local
             // headers to the entry they precede and never yields them, so these arms
             // see a pax global header, and a local one only in an old-format archive.
-            EntryType::XGlobalHeader | EntryType::XHeader => continue,
+            // A global header that overrides what is judged is refused first.
+            EntryType::XGlobalHeader => {
+                reject_overriding_global_header(&mut entry)?;
+                continue;
+            }
+            EntryType::XHeader => continue,
             _ => Kind::Other,
         };
         members.push(Member {
@@ -451,16 +505,35 @@ pub(crate) mod fixtures {
         builder.append(&header, &b"x"[..]).expect("append raw name");
     }
 
-    /// A pax global header (type `g`): metadata that `tarfile` does not list as a
-    /// member either.
-    pub(crate) fn add_tar_pax_global_header(builder: &mut TarBuilder) {
-        let data = b"18 comment=global\n";
+    /// One pax record, `<length> <key>=<value>\n`, where the length counts its own
+    /// digits.
+    fn pax_record(key: &str, value: &str) -> String {
+        let body = format!(" {key}={value}\n");
+        let mut total = body.len() + 1;
+        while body.len() + total.to_string().len() != total {
+            total = body.len() + total.to_string().len();
+        }
+        format!("{total}{body}")
+    }
+
+    /// A pax global header (type `g`) holding `records`, as the bytes a hostile
+    /// archive would carry: metadata that `tarfile` does not list as a member.
+    pub(crate) fn add_tar_pax_global_header(builder: &mut TarBuilder, records: &[(&str, &str)]) {
+        let data: String = records
+            .iter()
+            .map(|(key, value)| pax_record(key, value))
+            .collect();
+        add_tar_global_header_data(builder, data.as_bytes());
+    }
+
+    /// A pax global header whose data is exactly `data`, whatever it holds.
+    pub(crate) fn add_tar_global_header_data(builder: &mut TarBuilder, data: &[u8]) {
         let mut header = Header::new_ustar();
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
         header.set_entry_type(EntryType::XGlobalHeader);
         builder
-            .append_data(&mut header, "pax_global_header", &data[..])
+            .append_data(&mut header, "pax_global_header", data)
             .expect("append global header");
     }
 
@@ -602,8 +675,8 @@ mod tests {
 
     use super::fixtures::{
         add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
-        add_tar_pax_global_header, add_tar_raw_name, add_tar_special, add_zip_file,
-        create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
+        add_tar_global_header_data, add_tar_pax_global_header, add_tar_raw_name, add_tar_special,
+        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
     };
     use super::*;
 
@@ -913,7 +986,7 @@ mod tests {
     fn a_pax_global_header_is_metadata_not_a_member() {
         let dir = tempfile::tempdir().expect("scratch");
         let path = tar_in(dir.path(), |builder| {
-            add_tar_pax_global_header(builder);
+            add_tar_pax_global_header(builder, &[("comment", "global")]);
             add_tar_directory(builder, "root");
             for required in LINUX_REQUIRED {
                 add_tar_file(
@@ -935,6 +1008,104 @@ mod tests {
         assert_eq!(first.header().entry_type(), EntryType::XGlobalHeader);
         // Counted as a member it would be a second top-level directory.
         validate_archive_contents(&path).expect("the bundle is valid with the header in front");
+    }
+
+    /// A complete bundle plus one more entry, `root/extra`, with `header` written
+    /// by `add_header` in front of the bundle or between the bundle and the extra
+    /// entry.
+    fn bundle_with_global_header(
+        dir: &Path,
+        add_header: impl Fn(&mut fixtures::TarBuilder),
+        after_bundle: bool,
+    ) -> std::path::PathBuf {
+        tar_in(dir, |builder| {
+            if !after_bundle {
+                add_header(builder);
+            }
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED {
+                add_tar_file(
+                    builder,
+                    "root",
+                    required,
+                    LINUX_EXECUTABLES.contains(required),
+                );
+            }
+            if after_bundle {
+                add_header(builder);
+            }
+            add_tar_file(builder, "root", "extra", false);
+        })
+    }
+
+    #[test]
+    fn a_pax_global_header_that_sets_path_or_size_is_rejected() {
+        // The script judged every entry after such a header under its `path` or
+        // `size`: an absolute or `..` path, a second top-level directory, a repeated
+        // name and an empty required file were each rejected that way.
+        let dir = tempfile::tempdir().expect("scratch");
+        let with_comment = |builder: &mut fixtures::TarBuilder| {
+            add_tar_pax_global_header(builder, &[("comment", "global")]);
+        };
+        for after_bundle in [false, true] {
+            let control = bundle_with_global_header(dir.path(), with_comment, after_bundle);
+            validate_archive_contents(&control)
+                .expect("a global header that sets nothing judged is metadata");
+        }
+
+        let cases: [(&[(&str, &str)], &str); 6] = [
+            (&[("path", "/etc/evil")], "path"),
+            (&[("path", "../escape/x")], "path"),
+            (&[("path", "other-root/x")], "path"),
+            (&[("path", "root/README.md")], "path"),
+            (&[("size", "0")], "size"),
+            // Not the first record of the header.
+            (&[("comment", "global"), ("path", "/etc/evil")], "path"),
+        ];
+        for (records, key) in cases {
+            for after_bundle in [false, true] {
+                let path = bundle_with_global_header(
+                    dir.path(),
+                    |builder| add_tar_pax_global_header(builder, records),
+                    after_bundle,
+                );
+                let text = message(&path);
+                assert!(
+                    text.contains(&format!(
+                        "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: a pax \
+                         global header sets `{key}`"
+                    )),
+                    "{records:?}, after the bundle: {after_bundle}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pax_global_header_is_read_up_to_a_bound() {
+        let dir = tempfile::tempdir().expect("scratch");
+        // Records of exactly the bound: `<len> comment=<value>\n` with a five-digit
+        // length, so the value is the bound less the fifteen other bytes.
+        let value = "x".repeat(MAX_GLOBAL_HEADER_BYTES as usize - 15);
+        let at_the_bound = bundle_with_global_header(
+            dir.path(),
+            |builder| add_tar_pax_global_header(builder, &[("comment", &value)]),
+            false,
+        );
+        validate_archive_contents(&at_the_bound).expect("a header at the bound is read");
+
+        // One byte more is refused without being read: the data is not even records.
+        let over = vec![b'x'; MAX_GLOBAL_HEADER_BYTES as usize + 1];
+        let path = bundle_with_global_header(
+            dir.path(),
+            |builder| add_tar_global_header_data(builder, &over),
+            false,
+        );
+        let text = message(&path);
+        assert!(
+            text.contains("a pax global header holds 65537 bytes, more than the 65536 read"),
+            "{text}"
+        );
     }
 
     #[test]
