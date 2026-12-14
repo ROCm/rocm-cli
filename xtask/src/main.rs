@@ -32,6 +32,7 @@ mod eval_fixtures;
 mod lychee;
 mod manifest;
 mod module_size;
+mod nightly_canary;
 mod package;
 mod paths;
 mod powershell;
@@ -44,6 +45,7 @@ mod report_rollup;
 mod rocm_releases;
 #[cfg(test)]
 mod rust_source;
+mod sdk_dry_run;
 mod signing;
 mod smoke;
 mod test_work_dir;
@@ -425,6 +427,27 @@ pub(crate) enum Command {
         #[arg(long)]
         target_dir: Option<PathBuf>,
     },
+    /// Check that an unpinned nightly SDK install still resolves to the current
+    /// TheRock nightly stream, by running `rocm install sdk --dry-run` for each
+    /// family. Metadata only: nothing is installed and no GPU is needed. Exits 1
+    /// when a family does not resolve to the current stream, 2 when the check
+    /// could not run.
+    NightlyCanary {
+        /// The `rocm` binary to probe.
+        #[arg(long)]
+        rocm: PathBuf,
+        /// The resolver source that declares the nightly stream's constants.
+        /// Defaults to `apps/rocm/src/therock/source.rs` under the workspace root.
+        #[arg(long)]
+        source_file: Option<PathBuf>,
+        /// A family to probe; repeat for several. Defaults to `gfx1100`,
+        /// `gfx1200` and, off Windows, `gfx950`.
+        #[arg(long = "family")]
+        families: Vec<String>,
+        /// How many days old the selected build may be before it is reported.
+        #[arg(long, default_value_t = nightly_canary::DEFAULT_MAX_AGE_DAYS)]
+        max_age_days: i64,
+    },
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -551,6 +574,12 @@ fn run() -> Result<()> {
             skip_build,
             target_dir,
         } => smoke::run(profile, skip_build, target_dir)?,
+        Command::NightlyCanary {
+            rocm,
+            source_file,
+            families,
+            max_age_days,
+        } => nightly_canary::run(&rocm, source_file.as_deref(), &families, max_age_days)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
     }
     Ok(())
@@ -575,10 +604,21 @@ fn run_pre_push_check(
     run(check, base, dry_run, rerun)
 }
 
+/// The status a command asked to exit with, when its error is only that: a probe
+/// that has already printed its findings returns [`sdk_dry_run::ExitWith`].
+fn requested_exit_status(error: &anyhow::Error) -> Option<u8> {
+    error
+        .downcast_ref::<sdk_dry_run::ExitWith>()
+        .map(|exit| exit.0)
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(status) = requested_exit_status(&error) {
+                return ExitCode::from(status);
+            }
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }
@@ -587,6 +627,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::Parser;
 
     use super::{Cli, Command};
@@ -646,5 +688,64 @@ mod tests {
     fn pre_push_check_takes_rerun_and_defaults_to_off() {
         assert!(rerun(&["xtask", "pre-push-check", "test", "--rerun"]));
         assert!(!rerun(&["xtask", "pre-push-check", "test"]));
+    }
+
+    /// The probes' callers tell a finding (1) from a check that could not run
+    /// (2); any other error is the ordinary failure `main` prints.
+    #[test]
+    fn a_probes_exit_status_is_carried_out_of_the_error_and_other_errors_carry_none() {
+        for status in [1, 2] {
+            let error = anyhow::Error::new(crate::sdk_dry_run::ExitWith(status));
+            assert_eq!(super::requested_exit_status(&error), Some(status));
+        }
+        assert_eq!(
+            super::requested_exit_status(&anyhow::anyhow!("an ordinary failure")),
+            None
+        );
+    }
+
+    #[test]
+    fn nightly_canary_takes_a_repeatable_family_and_defaults_the_rest() {
+        let parsed = |args: &[&str]| {
+            let Command::NightlyCanary {
+                rocm,
+                source_file,
+                families,
+                max_age_days,
+            } = Cli::try_parse_from(args)
+                .expect("the arguments parse")
+                .command
+            else {
+                panic!("expected nightly-canary");
+            };
+            (rocm, source_file, families, max_age_days)
+        };
+        let (rocm, source_file, families, max_age_days) =
+            parsed(&["xtask", "nightly-canary", "--rocm", "target/release/rocm"]);
+        assert_eq!(rocm, PathBuf::from("target/release/rocm"));
+        assert_eq!((source_file, families.len(), max_age_days), (None, 0, 3));
+        let (_, source_file, families, max_age_days) = parsed(&[
+            "xtask",
+            "nightly-canary",
+            "--rocm",
+            "rocm",
+            "--family",
+            "gfx1100",
+            "--family",
+            "gfx950",
+            "--max-age-days",
+            "7",
+            "--source-file",
+            "elsewhere.rs",
+        ]);
+        assert_eq!(families, ["gfx1100", "gfx950"]);
+        assert_eq!(
+            (source_file, max_age_days),
+            (Some(PathBuf::from("elsewhere.rs")), 7)
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "nightly-canary"]).is_err(),
+            "--rocm is required: there is no binary to probe without it"
+        );
     }
 }
