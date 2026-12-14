@@ -205,7 +205,7 @@ jobs:
           NIGHTLY_DATE: ${{ steps.meta.outputs.date }}
         run: |
           OUTPUT="$(target/release/rocm --version)"
-          if [[ "${OUTPUT}" == "rocm-cli 0.0.0-"* || "${OUTPUT}" != "rocm-cli "*"-nightly.${NIGHTLY_DATE} ("*", commit "*")" ]]; then
+          if [[ "${OUTPUT}" == "rocm-cli 0.0.0-"* || "${OUTPUT}" != "rocm-cli "*".0-nightly.${NIGHTLY_DATE} ("*", commit "*")" ]]; then
             echo "nightly binary reports '${OUTPUT}', expected 'rocm-cli X.Y.0-nightly.${NIGHTLY_DATE} (<ref>, commit <hash>)' with X.Y.0 from the latest v* tag" >&2
             exit 1
           fi
@@ -327,7 +327,7 @@ jobs:
         run: |
           $output = (& .\target\release\rocm.exe --version | Out-String).Trim()
           $nightly = "-nightly.$($env:NIGHTLY_DATE) ("
-          if ($output.StartsWith('rocm-cli 0.0.0-', [StringComparison]::Ordinal) -or -not ($output.StartsWith('rocm-cli ', [StringComparison]::Ordinal) -and $output.Contains($nightly) -and $output.EndsWith(')', [StringComparison]::Ordinal))) {
+          if ($output.StartsWith('rocm-cli 0.0.0-', [StringComparison]::Ordinal) -or -not ($output.StartsWith('rocm-cli ', [StringComparison]::Ordinal) -and $output.Contains(".0$nightly") -and $output.EndsWith(')', [StringComparison]::Ordinal))) {
             throw "nightly binary reports '$output', expected 'rocm-cli X.Y.0$nightly<ref>, commit <hash>)' with X.Y.0 from the latest v* tag"
           }
           Write-Host "nightly binary reports: $output"

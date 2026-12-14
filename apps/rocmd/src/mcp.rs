@@ -84,19 +84,7 @@ pub(crate) fn run_mcp_server(paths: &AppPaths) -> Result<()> {
                         &json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "protocolVersion": protocol_version,
-                                "capabilities": {
-                                    "tools": {
-                                        "listChanged": true,
-                                    }
-                                },
-                                "serverInfo": {
-                                    "name": "rocmd-mcp-server",
-                                    "title": "ROCm AI Command Center",
-                                    "version": env!("ROCM_CLI_VERSION_NUMBER"),
-                                }
-                            }
+                            "result": initialize_result(protocol_version),
                         }),
                     )?;
                 }
@@ -170,6 +158,24 @@ pub(crate) fn run_mcp_server(paths: &AppPaths) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `result` of an MCP `initialize` reply. `serverInfo.version` is the
+/// CLI's version number, the one `rocm --version` leads with.
+fn initialize_result(protocol_version: &str) -> Value {
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {
+                "listChanged": true,
+            }
+        },
+        "serverInfo": {
+            "name": "rocmd-mcp-server",
+            "title": "ROCm AI Command Center",
+            "version": env!("ROCM_CLI_VERSION_NUMBER"),
+        }
+    })
 }
 
 fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<()> {
@@ -880,6 +886,16 @@ mod tests {
         let root = TestRoot::new("rocmd-mcp");
         let path = root.join(label);
         (root, path)
+    }
+
+    #[test]
+    fn initialize_reply_reports_the_cli_version_number() {
+        let result = initialize_result("2025-03-26");
+        assert_eq!(
+            result["serverInfo"]["version"],
+            env!("ROCM_CLI_VERSION_NUMBER")
+        );
+        assert_eq!(result["protocolVersion"], "2025-03-26");
     }
 
     #[test]
