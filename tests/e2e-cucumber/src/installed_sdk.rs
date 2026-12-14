@@ -351,32 +351,42 @@ mod tests {
         }
     }
 
+    /// What `find_libraries` printing `entries` looks like: one JSON list of paths
+    /// per library. Built by serialising, because a path can hold the backslashes
+    /// and quotes that a JSON text written by hand would leave unescaped.
+    fn discovery_output(entries: &[(&str, &[&str])]) -> String {
+        let libraries: serde_json::Map<String, Value> = entries
+            .iter()
+            .map(|(name, paths)| ((*name).to_owned(), json!(paths)))
+            .collect();
+        Value::Object(libraries).to_string()
+    }
+
+    fn utf8(path: &Path) -> &str {
+        path.to_str().expect("a UTF-8 path")
+    }
+
     #[test]
     fn a_library_has_to_resolve_to_a_file_that_exists() {
         let runtime = runtime();
-        let found = |name: &str, path: &Path| format!("{{\"{name}\": [\"{}\"]}}", path.display());
-        let both = serde_json::to_string(&json!({
-            "amdhip64": [runtime.libraries[0]],
-            "hipblas": [runtime.libraries[1]],
-        }))
-        .expect("json");
+        let (hip, blas) = (utf8(&runtime.libraries[0]), utf8(&runtime.libraries[1]));
+        let both = discovery_output(&[("amdhip64", &[hip]), ("hipblas", &[blas])]);
         assert_eq!(
             library_discovery_problems(&both, &SDK_LIBRARIES),
             Vec::<String>::new()
         );
 
-        let only_one = found("amdhip64", &runtime.libraries[0]);
+        let only_one = discovery_output(&[("amdhip64", &[hip])]);
         let problems = library_discovery_problems(&only_one, &SDK_LIBRARIES);
         assert!(mentions(&problems, "resolved no hipblas"), "{problems:?}");
 
         let empty = r#"{"amdhip64": [], "hipblas": []}"#;
         assert_eq!(library_discovery_problems(empty, &SDK_LIBRARIES).len(), 2);
 
-        let missing_file = serde_json::to_string(&json!({
-            "amdhip64": ["/nowhere/libamdhip64.so"],
-            "hipblas": [runtime.libraries[1]],
-        }))
-        .expect("json");
+        let missing_file = discovery_output(&[
+            ("amdhip64", &["/nowhere/libamdhip64.so"]),
+            ("hipblas", &[blas]),
+        ]);
         let problems = library_discovery_problems(&missing_file, &SDK_LIBRARIES);
         assert!(
             mentions(&problems, "missing path for amdhip64"),
@@ -385,6 +395,51 @@ mod tests {
 
         let problems = library_discovery_problems("Traceback", &SDK_LIBRARIES);
         assert!(mentions(&problems, "no JSON"), "{problems:?}");
+    }
+
+    /// A Windows path, with the backslashes and the quotes a path may hold, the way
+    /// `rocm_sdk.find_libraries` would print it there. Fed in as text so it is the
+    /// same on every host.
+    const WINDOWS_PATH: &str = r#"C:\Users\a "b"\libamdhip64.dll"#;
+
+    #[test]
+    fn a_path_with_backslashes_and_quotes_survives_the_fixture_and_the_judge() {
+        let output =
+            discovery_output(&[("amdhip64", &[WINDOWS_PATH]), ("hipblas", &[WINDOWS_PATH])]);
+        let parsed: Value = serde_json::from_str(&output).expect("the fixture is JSON");
+        assert_eq!(parsed["amdhip64"][0], WINDOWS_PATH);
+        // The judge reads the path back whole: it is not a file here, and the
+        // problem names it as it was printed.
+        let problems = library_discovery_problems(&output, &SDK_LIBRARIES);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(mentions(&problems, WINDOWS_PATH), "{problems:?}");
+    }
+
+    /// A Python string literal for `text`: JSON's string syntax, which Python reads
+    /// the same way for every character a path can hold.
+    fn python_literal(text: &str) -> String {
+        serde_json::to_string(text).expect("a string serialises")
+    }
+
+    #[test]
+    fn a_python_literal_keeps_backslashes_quotes_and_control_characters() {
+        let Some(python) = host_python() else { return };
+        // The control character is what Rust's `{:?}` writes as `\u{1}`, which
+        // Python does not read as that character.
+        let text = format!("{WINDOWS_PATH}\u{1}");
+        let output = Command::new(python)
+            .args([
+                "-c",
+                &format!("import sys; sys.stdout.write({})", python_literal(&text)),
+            ])
+            .output()
+            .expect("run the interpreter");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), text);
     }
 
     #[test]
@@ -448,7 +503,7 @@ mod tests {
         let libraries = runtime
             .libraries
             .iter()
-            .map(|path| format!("{:?}", path.display().to_string()))
+            .map(|path| python_literal(utf8(path)))
             .collect::<Vec<_>>();
         fs::write(
             site.join("rocm_sdk.py"),
