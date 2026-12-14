@@ -13,15 +13,31 @@ use std::time::Duration;
 
 const WIN_GPU_SCRIPT: &str = "Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $_.Name -match 'AMD|Radeon|Instinct' -or $_.PNPDeviceID -match 'VEN_10DE' -or $_.Name -match 'NVIDIA' } | ForEach-Object { \"$($_.Name)`t$($_.DriverVersion)`t$($_.PNPDeviceID)\" }";
 
+/// The `probe_failures` entry for a Windows read that could not list the GPUs:
+/// the query failed, timed out or could not start. A query that answered with no
+/// adapter is not a failure and leaves no entry.
+pub(crate) const WINDOWS_GPUS_NOT_LISTED: &str =
+    "Win32_VideoController query failed; cannot enumerate GPUs.";
+
 pub(super) fn probe_gpus_windows(e: &mut Examination) {
-    let (rc, out, _) = run(
+    probe_gpus_windows_with(e, run);
+}
+
+/// [`probe_gpus_windows`] with the command runner injected, so a test on any
+/// host drives the whole probe, the failure entry included. `query` is handed the
+/// program, its arguments and the time limit, and answers as
+/// [`run`] does: `(exit code, stdout, stderr)`.
+pub(crate) fn probe_gpus_windows_with(
+    e: &mut Examination,
+    query: impl FnOnce(&str, &[&str], Duration) -> (i32, String, String),
+) {
+    let (rc, out, _) = query(
         "powershell",
         &["-NoProfile", "-Command", WIN_GPU_SCRIPT],
         MEDIUM,
     );
     if rc != 0 {
-        e.probe_failures
-            .push("Win32_VideoController query failed; cannot enumerate GPUs.".to_owned());
+        e.probe_failures.push(WINDOWS_GPUS_NOT_LISTED.to_owned());
         return;
     }
     parse_gpus_windows_output(&out, e);
@@ -596,5 +612,171 @@ mod tests {
              other still belongs to the card nothing has identified: {:?}",
             gpus[1]
         );
+    }
+
+    /// One display adapter as the video controller reports it.
+    struct Adapter {
+        name: &'static str,
+        pnp: &'static str,
+    }
+
+    const RX_9070_XT: Adapter = Adapter {
+        name: "AMD Radeon RX 9070 XT",
+        pnp: "PCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019",
+    };
+
+    const RTX_3090: Adapter = Adapter {
+        name: "NVIDIA GeForce RTX 3090",
+        pnp: "PCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1\\4&2283f625&0&0019",
+    };
+
+    /// How the video controller can answer the question "which GPUs are there".
+    enum Answer<'a> {
+        /// It answered, listing these adapters (possibly none).
+        Adapters(&'a [&'a Adapter]),
+        /// It did not answer: the query exited with this code. A real answer
+        /// printed before a failure must not be read, so the failing answers
+        /// below carry an adapter line on stdout.
+        NoAnswer { code: i32 },
+    }
+
+    /// The examination's GPU probe, fed `answer` the way the real query would
+    /// give it. The tests that use it assert what the probe has to keep if the
+    /// answer ever comes from another source; only this helper knows where it
+    /// comes from.
+    fn examine_gpus(answer: &Answer<'_>) -> Examination {
+        let mut e = Examination {
+            os_family: "windows".to_owned(),
+            ..Examination::default()
+        };
+        probe_gpus_windows_with(&mut e, |_, _, _| match answer {
+            Answer::Adapters(adapters) => (
+                0,
+                adapters
+                    .iter()
+                    .map(|a| format!("{}\t32.0.21013.1000\t{}", a.name, a.pnp))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                String::new(),
+            ),
+            Answer::NoAnswer { code } => (
+                *code,
+                format!("{}\t32.0.21013.1000\t{}\n", RX_9070_XT.name, RX_9070_XT.pnp),
+                "powershell failed".to_owned(),
+            ),
+        });
+        e
+    }
+
+    #[test]
+    fn one_amd_adapter_is_listed_with_its_target() {
+        let e = examine_gpus(&Answer::Adapters(&[&RX_9070_XT]));
+        assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
+        assert_eq!(e.gpus[0].name, RX_9070_XT.name);
+        assert_eq!(e.gpus[0].pci_id, RX_9070_XT.pnp);
+        assert_eq!(e.gpus[0].gfx_target, "gfx1201");
+        assert!(e.gpus[0].is_amd);
+        assert!(!e.has_nvidia_gpu);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn an_amd_and_an_nvidia_adapter_are_both_listed_in_the_order_given() {
+        let e = examine_gpus(&Answer::Adapters(&[&RTX_3090, &RX_9070_XT]));
+        let listed: Vec<(&str, bool)> =
+            e.gpus.iter().map(|g| (g.name.as_str(), g.is_amd)).collect();
+        assert_eq!(
+            listed,
+            [(RTX_3090.name, false), (RX_9070_XT.name, true)],
+            "{:?}",
+            e.gpus
+        );
+        assert_eq!(e.gpus[0].pci_id, RTX_3090.pnp);
+        assert!(e.gpus[0].gfx_target.is_empty(), "{:?}", e.gpus[0]);
+        assert!(e.has_nvidia_gpu);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn an_nvidia_only_host_lists_its_card_and_no_amd_gpu() {
+        let mut e = examine_gpus(&Answer::Adapters(&[&RTX_3090]));
+        assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
+        assert!(!e.gpus[0].is_amd);
+        assert!(e.has_nvidia_gpu);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        summarise_gpu_categories(&mut e);
+        assert!(!e.has_amd_gpu, "an NVIDIA card is not an AMD GPU");
+    }
+
+    #[test]
+    fn no_adapter_is_not_a_failure() {
+        let e = examine_gpus(&Answer::Adapters(&[]));
+        assert!(e.gpus.is_empty(), "{:?}", e.gpus);
+        assert!(!e.has_nvidia_gpu);
+        assert!(
+            e.probe_failures.is_empty(),
+            "a query that answered 'no adapter' is not a failed one: {:?}",
+            e.probe_failures
+        );
+    }
+
+    /// The three ways a query does not answer, as the runner reports them: a
+    /// non-zero exit, a timeout (`124`) and a program that could not start
+    /// (`127`). Each is "could not ask", which leaves the entry that degrades
+    /// `status` and, with it, an empty list: the one place the two meanings of an
+    /// empty `gpus` are told apart.
+    #[test]
+    fn a_query_that_does_not_answer_is_a_failure_and_lists_nothing() {
+        for code in [1, 124, 127] {
+            let e = examine_gpus(&Answer::NoAnswer { code });
+            assert!(e.gpus.is_empty(), "exit {code}: {:?}", e.gpus);
+            assert!(!e.has_nvidia_gpu, "exit {code}");
+            assert_eq!(e.probe_failures, [WINDOWS_GPUS_NOT_LISTED], "exit {code}");
+        }
+    }
+
+    /// The differences the examination's own query has from the summary's, held
+    /// here as they are so that a later change shows up as a change to this test:
+    /// it runs its own PowerShell, once, under eight seconds, without
+    /// `-NonInteractive`.
+    #[test]
+    fn the_examination_runs_its_own_query_once_under_eight_seconds() {
+        let mut e = Examination::default();
+        let mut asked = Vec::new();
+        probe_gpus_windows_with(&mut e, |program, args, timeout| {
+            asked.push((
+                program.to_owned(),
+                args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+                timeout,
+            ));
+            (0, String::new(), String::new())
+        });
+        assert_eq!(
+            asked,
+            [(
+                "powershell".to_owned(),
+                vec![
+                    "-NoProfile".to_owned(),
+                    "-Command".to_owned(),
+                    WIN_GPU_SCRIPT.to_owned()
+                ],
+                Duration::from_secs(8),
+            )]
+        );
+    }
+
+    /// The AMD test the examination applies to a name is a substring test: an
+    /// adapter the query returns with no AMD PCI id and "AMD" inside a longer
+    /// word of its name still counts as AMD. The summary's `pnputil` rows apply a
+    /// word test instead.
+    #[test]
+    fn an_amd_name_inside_a_longer_word_still_counts_as_amd() {
+        let adapter = Adapter {
+            name: "AMDGPU Virtual Display",
+            pnp: "ROOT\\DISPLAY\\0000",
+        };
+        let e = examine_gpus(&Answer::Adapters(&[&adapter]));
+        assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
+        assert!(e.gpus[0].is_amd, "{:?}", e.gpus[0]);
     }
 }
