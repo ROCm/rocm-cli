@@ -477,6 +477,7 @@ Feature: Runtime configuration
     And a machine whose own ROCm install reports a newer version with a packaging build number
     When the user previews a tarball SDK install
     Then the preview explains that the host's newer ROCm is passed over for the selected SDK
+    And the preview installed no runtime
 
   # A host version the CLI cannot read is "can't tell", and "can't tell" is
   # never "newer". The regression this pins: a suffix that merely starts with a
@@ -494,6 +495,7 @@ Feature: Runtime configuration
     When the user previews a tarball SDK install
     Then the preview selects the newest SDK in the catalog
     And the preview does not claim the host's ROCm is newer
+    And the preview installed no runtime
 
   # The `tool_call:` lines `rocm <request>` prints are the command the operator
   # reviews before re-running with `--yes`, and the one that then runs. Their
@@ -558,6 +560,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release
     Then the preview says a real install would prepare a managed Python
     And the preview prepared no Python, as it says
+    And the preview installed no runtime
 
   # A preview must not announce a plan the install would refuse.
   # `ROCM_CLI_MANAGED_PYTHON_VERSION` can name a Python other than the one the
@@ -644,6 +647,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview requests the gfx1200 device extras
     And the preview resolved the versions with the uv that was present
+    And the preview installed no runtime
 
   # A preview is a promise that nothing on the machine changes, and runtime-23 held
   # the Python half of it. The other half is `uv`: a preview of a ROCm 10 or newer
@@ -674,6 +678,7 @@ Feature: Runtime configuration
     And a host with no uv and no usable Python
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview says it did not resolve the ROCm 10 package versions, as it says
+    And the preview installed no runtime
 
   # ROCm 10 installs use Python 3.14 because vLLM, flash-attn and amd-aiter for
   # ROCm 10 exist for it alone, but the SDK and PyTorch wheels are published for
