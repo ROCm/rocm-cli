@@ -2504,6 +2504,9 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
         "wheel",
         "--version",
         &version,
+        // The Thens read what the install resolved (the source's layout generation,
+        // the device target, the interpreter), which only `--verbose` prints.
+        "--verbose",
     ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(
