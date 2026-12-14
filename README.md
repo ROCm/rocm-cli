@@ -1640,7 +1640,8 @@ picks a route. A backend that is installed and whose libraries all resolve can
 still die the instant it starts, and that used to surface only as a readiness
 wait running out minutes later with no exit code in it. So an install that
 would previously have succeeded now fails when the backend will not run,
-naming the binary, the exit code in decimal and hexadecimal, and a fix to
+naming the binary, the exit code in decimal and hexadecimal — or, when a signal
+killed the backend and so left no exit code, that signal — and a fix to
 apply; a backend that runs but lists no GPU device is refused too, rather than
 served on the CPU. Set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
 an empty one included) to skip both runs on a host where they are wrong about a

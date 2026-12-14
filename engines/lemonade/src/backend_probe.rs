@@ -33,7 +33,10 @@ use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::process::{apply_environment_vars, describe_exit_status, hide_child_console_window};
+use crate::process::{
+    QUOTED_CHILD_OUTPUT_LINE_CHARS, apply_environment_vars, describe_exit_status,
+    hide_child_console_window,
+};
 
 /// The opt-out, for a host where the test run is wrong about a backend that
 /// does work. Mirrors the backend alignment's own opt-out
@@ -64,11 +67,6 @@ const MAX_PROBE_OUTPUT_BYTES: u64 = 16 * 1024;
 
 /// How many of the output's last lines are quoted in a failure.
 const QUOTED_OUTPUT_LINES: usize = 6;
-
-/// Longest quoted line, in characters. Matches
-/// `direct_llama::READY_FAILURE_LOG_LINE_CHARS`: one untrusted line must not be
-/// able to push the rest of the refusal off the screen.
-const QUOTED_OUTPUT_LINE_CHARS: usize = 300;
 
 /// The run that answers "does this program start at all".
 const VERSION_ARGS: &[&str] = &["--version"];
@@ -364,7 +362,7 @@ fn quoted_output(output: &str) -> String {
             rocm_core::strip_terminal_control_sequences(frame)
                 .trim_end()
                 .chars()
-                .take(QUOTED_OUTPUT_LINE_CHARS)
+                .take(QUOTED_CHILD_OUTPUT_LINE_CHARS)
                 .collect::<String>()
         })
         .filter(|line| !line.trim().is_empty())
@@ -988,18 +986,56 @@ note: something: else
     fn one_very_long_output_line_cannot_bury_the_rest_of_the_refusal() {
         let error = verify_backend_runs_with("vulkan", &binary(), &mut |_| ProbeRun::Failed {
             status: "exit code 134 (0x00000086)".to_owned(),
-            output: format!("{}\n", "x".repeat(QUOTED_OUTPUT_LINE_CHARS * 4)),
+            output: format!("{}\n", "x".repeat(QUOTED_CHILD_OUTPUT_LINE_CHARS * 4)),
         })
         .expect_err("a crashing backend is refused");
         let rendered = format!("{error:#}");
         let longest = rendered.lines().map(|line| line.chars().count()).max();
         assert!(
-            longest.is_some_and(|longest| longest <= QUOTED_OUTPUT_LINE_CHARS + 2),
+            longest.is_some_and(|longest| longest <= QUOTED_CHILD_OUTPUT_LINE_CHARS + 2),
             "a quoted line was not capped: longest {longest:?}"
         );
         assert!(
             rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
             "{rendered}"
+        );
+    }
+
+    /// The two places that quote a child's output back to a user -- this
+    /// module's refusal and `direct_llama`'s readiness failure -- cap a line at
+    /// one width, because a user meets both and a line that is safe in one is
+    /// safe in the other. The width is written out here rather than taken from
+    /// [`QUOTED_CHILD_OUTPUT_LINE_CHARS`]: a test that reads the constant agrees
+    /// with whatever it is set to and so pins nothing.
+    #[test]
+    fn the_two_quoted_failures_cap_a_line_at_the_same_width() {
+        const WIDTH: usize = 300;
+        let long = "x".repeat(WIDTH * 3);
+        let dir = crate::test_support::scratch_dir("probe-cap");
+        let log_path = dir.path().join("serve.log");
+        std::fs::write(&log_path, format!("{long}\n")).unwrap();
+
+        let from_log = crate::direct_llama::quoted_log_tail(Some(&log_path));
+        let from_probe = quoted_output(&format!("{long}\n"));
+        // Only the quoted line itself is measured: each helper writes a header
+        // of its own around it (the log's path, " It printed:"), and those are
+        // not what is capped.
+        let longest = |text: &str| {
+            text.lines()
+                .filter(|line| line.trim_start().starts_with('x'))
+                .map(|line| line.trim().chars().count())
+                .max()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            longest(&from_log),
+            WIDTH,
+            "the readiness failure capped a line somewhere other than {WIDTH}: {from_log:?}"
+        );
+        assert_eq!(
+            longest(&from_probe),
+            WIDTH,
+            "the test run's refusal capped a line somewhere other than {WIDTH}: {from_probe:?}"
         );
     }
 

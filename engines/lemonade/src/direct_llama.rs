@@ -14,10 +14,10 @@ use std::time::Duration;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
 use crate::llamacpp_backend::{backend_server_dirs, find_llama_server_binary_for_backend};
 use crate::process::{
-    LemonadeProcessEnvironment, LogMode, ServerProcess, apply_environment_vars,
-    describe_exit_status, hide_child_console_window, lemonade_process_environment_vars,
-    query_chat_smoke_endpoint, run_lemonade_pull_with_parent, spawn_lemond_with_parent,
-    summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
+    LemonadeProcessEnvironment, LogMode, QUOTED_CHILD_OUTPUT_LINE_CHARS, ServerProcess,
+    apply_environment_vars, describe_exit_status, hide_child_console_window,
+    lemonade_process_environment_vars, query_chat_smoke_endpoint, run_lemonade_pull_with_parent,
+    spawn_lemond_with_parent, summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
 };
 use crate::runtime_dir::ParentRuntimeEnvironment;
 use crate::state::{
@@ -751,18 +751,16 @@ fn wait_for_openai_models_ready(
     }
 }
 
-/// Longest log line quoted in a readiness failure, in characters.
-const READY_FAILURE_LOG_LINE_CHARS: usize = 300;
-
 /// The server log's tail for a readiness failure. The log is untrusted (a server
 /// prints model-file metadata at load), so each line is reduced to its last
 /// non-blank `\r`-delimited frame (a progress bar redraws one line that way),
 /// stripped of whole terminal escape sequences by
-/// `rocm_core::terminal::strip_terminal_control_sequences`, and capped, before it
-/// reaches a terminal or the service log. Credential redaction (`redact_log_line`
-/// in `apps/rocm/src/serve_progress.rs`) is done where the CLI shows a log, not
+/// `rocm_core::terminal::strip_terminal_control_sequences`, and capped at
+/// [`QUOTED_CHILD_OUTPUT_LINE_CHARS`], before it reaches a terminal or the
+/// service log. Credential redaction (`redact_log_line` in
+/// `apps/rocm/src/serve_progress.rs`) is done where the CLI shows a log, not
 /// here.
-fn quoted_log_tail(log_path: Option<&Path>) -> String {
+pub(crate) fn quoted_log_tail(log_path: Option<&Path>) -> String {
     summarize_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
         .lines()
         .map(|line| {
@@ -772,7 +770,7 @@ fn quoted_log_tail(log_path: Option<&Path>) -> String {
                 .unwrap_or(line);
             rocm_core::terminal::strip_terminal_control_sequences(frame)
                 .chars()
-                .take(READY_FAILURE_LOG_LINE_CHARS)
+                .take(QUOTED_CHILD_OUTPUT_LINE_CHARS)
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
@@ -3222,7 +3220,7 @@ mod tests {
     fn a_readiness_failure_quotes_the_log_without_control_sequences() {
         let dir = scratch_dir("direct-quote");
         let log_path = dir.join("serve.log");
-        let long = "x".repeat(READY_FAILURE_LOG_LINE_CHARS * 3);
+        let long = "x".repeat(QUOTED_CHILD_OUTPUT_LINE_CHARS * 3);
         fs::write(
             &log_path,
             format!(
@@ -3239,7 +3237,7 @@ mod tests {
             [
                 "evil",
                 "Downloading: 100%",
-                &long[..READY_FAILURE_LOG_LINE_CHARS]
+                &long[..QUOTED_CHILD_OUTPUT_LINE_CHARS]
             ],
             "{quoted:?}"
         );

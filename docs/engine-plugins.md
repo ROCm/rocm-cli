@@ -305,7 +305,9 @@ backend that is installed, whose libraries resolve, and that Lemonade is
 willing to report as installed is now refused when it will not run: the
 install stops with the binary it ran, the command, the exit code in decimal and
 hexadecimal, and `apply with: rocm fix fix-25-llamacpp-backend-crash`, which
-explains the usual causes. A backend that runs but lists no GPU device is also
+explains the usual causes. A backend a signal killed has no exit code, and the
+refusal names the signal instead (`signal: 11 (SIGSEGV)`); everything else about
+the message is the same. A backend that runs but lists no GPU device is also
 refused, with no fix id — serving it would run the model on the CPU, which the
 GPU-required policy does not allow — and points at `rocm examine` and
 `rocm diagnose` instead. A backend with no `llama-server` to run at all is not

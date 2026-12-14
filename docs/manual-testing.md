@@ -591,7 +591,9 @@ A llama.cpp backend that dies at start with an access violation (`0xC0000005`
 in `MSVCP140.dll`, from a Visual C++ runtime older than 14.40) no longer reaches
 a running server at all. `rocm engines install lemonade` and `rocm serve`
 test-run the backend with `--version` and `--list-devices` before trusting it,
-so the refusal arrives in seconds, naming the binary, the exit code in hex, and
+so the refusal arrives in seconds, naming the binary, the exit code in decimal
+and hexadecimal (or, on a Linux host where a signal killed the backend, the
+signal, which is what there is instead of an exit code), and
 `rocm fix fix-25-llamacpp-backend-crash` — whose Windows step is
 `fix-21-msvc-redist-outdated`, which prints the update plan and changes nothing.
 After the update, repeat the serve command above. A backend that starts but

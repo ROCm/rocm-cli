@@ -30,6 +30,20 @@ const STARTUP_FAILURE_LOG_TAIL_LINES: usize = 80;
 /// reads it, so both name it through this.
 pub(crate) const LEMONADE_API_KEY_ENV: &str = "LEMONADE_API_KEY";
 
+/// Longest line, in characters, of a child process's output quoted back to a
+/// user in a failure.
+///
+/// Two failures quote untrusted child output: the readiness failure in
+/// [`crate::direct_llama`], which quotes a server log's tail, and the backend
+/// test run's refusal in [`crate::backend_probe`], which quotes what
+/// `llama-server` printed. Both cap a line for the same reason -- a single line
+/// whose length the child chose must not push the rest of the message (the
+/// binary, the exit code, the fix to apply) off the screen -- so this is one
+/// value rather than two that happen to agree.
+/// `the_two_quoted_failures_cap_a_line_at_the_same_width` in
+/// [`crate::backend_probe`] holds both quoting helpers to it.
+pub(crate) const QUOTED_CHILD_OUTPUT_LINE_CHARS: usize = 300;
+
 /// Environment variables to set on a child: a name and a value.
 #[cfg(any(windows, test))]
 type EnvironmentVars = Vec<(&'static str, OsString)>;
@@ -2130,6 +2144,31 @@ helper line
             describe_exit_code(-1_073_741_515),
             "exit code -1073741515 (0xC0000135)",
             "and the DLL-not-found status it is most often confused with"
+        );
+    }
+
+    /// The exception the docs carve out of the sentence above: a child a signal
+    /// killed -- which is how a native crash usually ends on Linux, and so how
+    /// the backend test run meets one here -- has no exit code at all, in
+    /// either base. What a reader gets instead is the signal, so the refusal
+    /// still says what happened. Driven through a real killed child rather
+    /// than a constructed status, because only the kernel can make one.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_a_signal_killed_is_named_by_that_signal_and_by_no_exit_code() {
+        let status = ProcessCommand::new("sh")
+            .args(["-c", "kill -SEGV $$"])
+            .status()
+            .expect("sh runs");
+        assert!(status.code().is_none(), "the child was not signalled");
+        let described = describe_exit_status(&status);
+        assert!(
+            described.contains("SIGSEGV") || described.contains("signal: 11"),
+            "the signal was not named: {described}"
+        );
+        assert!(
+            !described.contains("0x") && !described.contains("exit code"),
+            "an exit code was claimed for a child that has none: {described}"
         );
     }
 
