@@ -285,6 +285,8 @@ undo more than one activation."
         /// Do not ask for interactive confirmation. Without it, the command
         /// asks `[y/N]` (default: no) in an interactive terminal; outside one
         /// it prints the plan and refuses with exit 1, removing nothing.
+        /// Answering no removes nothing and exits with code 5, the status
+        /// `rocm uninstall` and `rocm fix` use when a confirmation is declined.
         #[arg(long)]
         yes: bool,
         /// Show what would be removed without deleting anything.
@@ -350,7 +352,9 @@ pub(crate) enum StorageCommand {
         /// Do not ask for confirmation. Without it, the command asks `[y/N]`
         /// (default: no) in an interactive terminal; outside one, when there
         /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
+        /// removing nothing. Answering no removes nothing and exits with code 5,
+        /// the status `rocm uninstall` and `rocm fix` use when a confirmation
+        /// is declined.
         #[arg(long)]
         yes: bool,
     },
@@ -363,7 +367,9 @@ pub(crate) enum StorageCommand {
         /// Do not ask for confirmation. Without it, the command asks `[y/N]`
         /// (default: no) in an interactive terminal; outside one, when there
         /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
+        /// removing nothing. Answering no removes nothing and exits with code 5,
+        /// the status `rocm uninstall` and `rocm fix` use when a confirmation
+        /// is declined.
         #[arg(long)]
         yes: bool,
     },
@@ -486,7 +492,9 @@ pub(crate) enum ServicesCommand {
     Stop {
         /// Service id from `rocm services list`.
         service_id: String,
-        /// Required; stop refuses without it.
+        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
+        /// (default: no) in an interactive terminal; outside one it refuses
+        /// with exit 1, stopping nothing.
         #[arg(long)]
         yes: bool,
     },
@@ -500,7 +508,9 @@ pub(crate) enum ServicesCommand {
     Restart {
         /// Service id from `rocm services list --all`.
         service_id: String,
-        /// Required; restart refuses without it.
+        /// Do not ask for confirmation. Without it, the command asks `[y/N]`
+        /// (default: no) in an interactive terminal; outside one it refuses
+        /// with exit 1, restarting nothing.
         #[arg(long)]
         yes: bool,
     },

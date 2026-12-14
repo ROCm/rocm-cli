@@ -47,7 +47,9 @@
 //!   `\`, is not read as one literal, and a backtick span wrapped across lines
 //!   in Rust source is not seen (Markdown and `--help` join wrapped spans);
 //! - a `--help` EXAMPLES row an author breaks onto a second line is checked
-//!   only up to the break (clap is built without `wrap_help`);
+//!   only up to the break (clap's own wrapping does not break one: the scan
+//!   renders at a fixed width, and `examples_in_every_help_text_fit_an_80_column_terminal`
+//!   in `cli.rs` keeps every row on one line down to 80 columns);
 //! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
 //!   item early or late;
 //! - advice whose verb is a format argument (`{action}` in `service_hints.rs`,
@@ -562,7 +564,13 @@ pub(crate) fn help_text_advice() -> Vec<Advice> {
 /// [`help_text_advice`] for any command tree, so a fixture tree can test it.
 fn help_advice_of(mut root: clap::Command) -> Vec<Advice> {
     fn visit(command: &mut clap::Command, path: &str, out: &mut Vec<Advice>) {
-        let help = command.render_long_help().to_string();
+        // A fixed wide width: clap wraps help to the terminal the test runs in, and a
+        // narrow one would split an EXAMPLES row this reads one line at a time.
+        let help = command
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
         let push_spans = |start: usize, prose: &str, out: &mut Vec<Advice>| {
             for raw in backtick_spans(prose) {
                 out.push(Advice {
@@ -1289,7 +1297,7 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "rocm services {action} {} --yes",
         "the verb is a format argument; every value it takes is checked against the \
          real hint by `service_action_retry_advice_parses_for_generated_ids` (the \
-         `run_approved_service_action` verbs) and `every_service_action_hint_verb_parses` \
+         `service_action_approved` verbs) and `every_service_action_hint_verb_parses` \
          (each literal verb a caller passes)",
     ),
     (
@@ -1771,7 +1779,7 @@ fn a_flag_that_requires_another_is_advised_only_with_it() {
 /// per-character map, so one representative per class covers it.
 #[test]
 fn service_action_retry_advice_parses_for_generated_ids() {
-    use super::{AppPaths, run_approved_service_action};
+    use super::{AppPaths, service_action_approved};
 
     // Never touched: the missing-`--yes` branch bails before any disk access.
     let unused = std::env::temp_dir().join("rocm-advised-commands-never-created");
@@ -1784,8 +1792,18 @@ fn service_action_retry_advice_parses_for_generated_ids() {
     let actions = [("stop_server", "stop"), ("restart_server", "restart")];
     for id in generated_service_ids() {
         for (tool, verb) in actions {
-            let error = run_approved_service_action(&paths, tool, &id, false)
-                .expect_err("an action without --yes is refused")
+            let refusal = |yes| {
+                service_action_approved(
+                    &paths,
+                    tool,
+                    &id,
+                    yes,
+                    || false,
+                    |_| panic!("no question without a terminal"),
+                )
+            };
+            let error = refusal(false)
+                .expect_err("an action without --yes outside a terminal is refused")
                 .to_string();
             let advised = rocm_core::recovery_hint::try_command(&error)
                 .unwrap_or_else(|| panic!("no `Try:` advice in: {error}"));
@@ -1798,6 +1816,10 @@ fn service_action_retry_advice_parses_for_generated_ids() {
             // It names the same action on the same service and carries the
             // `--yes` the refusal asked for, so following it clears the gate.
             assert_eq!(argv, ["rocm", "services", verb, id.as_str(), "--yes"]);
+            assert!(
+                refusal(true).expect("the advised --yes clears the refusal"),
+                "following the advice for {id:?} must approve without asking"
+            );
         }
     }
 }
@@ -1831,7 +1853,7 @@ fn generated_service_ids() -> Vec<String> {
 
 /// `service_hints::service_action_hint(action, id)` is excluded from the scan
 /// because its verb is a format argument. The verbs come from its callers:
-/// `run_approved_service_action` (checked through the real message above) and
+/// `service_action_approved` (checked through the real message above) and
 /// string literals at the other call sites, which this test finds in the
 /// source and checks one by one. A call with any other kind of argument fails
 /// here, so a new caller cannot slip past both checks.
