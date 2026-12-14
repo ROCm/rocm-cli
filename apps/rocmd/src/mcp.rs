@@ -561,7 +561,7 @@ pub(crate) fn handle_mcp_tool_call(paths: &AppPaths, params: &Value) -> Result<V
     match name {
         "examine" => {
             let examine = ExamineSummary::gather()?;
-            let output = run_rocm_capture(&["examine"])?;
+            let output = run_rocm_capture(&EXAMINE_TOOL_ARGV)?;
             let text = command_capture_text(&output);
             if output.exit_status == 0 {
                 Ok(tool_success(text, json!(examine)))
@@ -772,6 +772,11 @@ pub(crate) fn handle_mcp_tool_call(paths: &AppPaths, params: &Value) -> Result<V
     }
 }
 
+/// What the `examine` tool runs. `--verbose` because the tool hands the text to a
+/// client that reads its keys (`driver_status`, `detected_gfx_target`), and the
+/// plain report no longer prints them.
+const EXAMINE_TOOL_ARGV: [&str; 2] = ["examine", "--verbose"];
+
 fn run_rocm_capture(args: &[&str]) -> Result<CommandCapture> {
     let paths = AppPaths::discover()?;
     common::run_rocm_capture_for_paths(&paths, args, Duration::from_mins(2))
@@ -924,6 +929,11 @@ mod tests {
                 "hidden direct MCP helper approval classification drifted for `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn the_examine_tool_asks_for_the_full_report() {
+        assert_eq!(EXAMINE_TOOL_ARGV, ["examine", "--verbose"]);
     }
 
     #[test]

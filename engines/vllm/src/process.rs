@@ -468,8 +468,8 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
     if usable.is_empty() {
         bail!(
             "no usable AMD GPU detected; vLLM requires ROCm GPU execution and does not fall back \
-             to CPU. Check the driver with `rocm examine` and ensure HIP_VISIBLE_DEVICES / \
-             ROCR_VISIBLE_DEVICES are not masking every device."
+             to CPU. Check the driver with `rocm examine --verbose` and ensure \
+             HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
     if requested.is_empty() {
@@ -1061,7 +1061,9 @@ mod tests {
     fn gpu_required_launch_rejects_no_usable_device() {
         let error = resolve_gpu_indices_against(&[], Some(Vec::new()))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
     #[test]
     fn gpu_required_launch_selects_and_validates_visible_devices() {

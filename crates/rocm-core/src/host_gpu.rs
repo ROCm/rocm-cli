@@ -188,6 +188,28 @@ pub struct DriverSummary {
     pub windows: Option<crate::windows_driver::WindowsDriverInfo>,
 }
 
+/// The [`DriverSummary::status`] word for a Linux host whose `amdgpu` kernel
+/// module is present.
+const AMDGPU_AVAILABLE: &str = "amdgpu_available";
+
+impl DriverSummary {
+    /// Whether this status says the GPU driver is usable as it stands: the
+    /// `amdgpu` module on Linux, the ROCDXG path on WSL, the AMD display driver
+    /// on Windows.
+    ///
+    /// Any other word reads as not ready, including a status a later change
+    /// adds: the failure that costs least is showing a detail line that was not
+    /// needed, not hiding the one that was. The concise `rocm examine` report
+    /// uses this to decide whether to print [`Self::detail`].
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            AMDGPU_AVAILABLE | WSL_ROCDXG_READY | AMD_DISPLAY_DRIVER_DETECTED
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WslSummary {
     pub is_wsl: bool,
@@ -436,7 +458,7 @@ fn detect_driver_summary() -> DriverSummary {
         return DriverSummary {
             policy: "linux_official_amd_dkms_wrapper".to_owned(),
             status: if module_detected {
-                "amdgpu_available".to_owned()
+                AMDGPU_AVAILABLE.to_owned()
             } else {
                 "not_detected".to_owned()
             },
@@ -733,6 +755,36 @@ mod tests {
     use crate::test_support::temp_app_paths;
     use std::path::PathBuf;
     use windows_inventory::WindowsInventorySources;
+
+    /// Which driver statuses the concise `rocm examine` report treats as ready,
+    /// so it hides the detail line only for a driver that needs no attention.
+    /// The three ready words are the ones the three platform producers emit;
+    /// everything else, including a word no producer emits yet, is not ready.
+    #[test]
+    fn only_the_statuses_that_mean_a_usable_driver_read_as_ready() {
+        let driver = |status: &str| DriverSummary {
+            policy: "test".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        for ready in [
+            AMDGPU_AVAILABLE,
+            WSL_ROCDXG_READY,
+            AMD_DISPLAY_DRIVER_DETECTED,
+        ] {
+            assert!(driver(ready).is_ready(), "{ready} is a usable driver");
+        }
+        for not_ready in [
+            "not_detected",
+            "unsupported_platform",
+            "wsl_rocdxg_missing",
+            "wsl_gpu_plumbing_missing",
+            "a_status_added_later",
+        ] {
+            assert!(!driver(not_ready).is_ready(), "{not_ready} needs attention");
+        }
+    }
 
     /// The summary's CPU on Windows is the inventory's CPU row and nothing else:
     /// with an inventory that has no such row, or with no inventory at all, it

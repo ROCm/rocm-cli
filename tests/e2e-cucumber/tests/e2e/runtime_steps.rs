@@ -1328,7 +1328,7 @@ async fn assert_release_device_payload(world: &mut E2eWorld) {
     // Read the chip from the CLI's own detection surface rather than from this
     // harness's host probe. That makes this a claim about two commands agreeing
     // on which GPU is present, instead of a restatement of the plan.
-    let examine = crate::run_rocm_ok(world, &["examine"]);
+    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
     // `examine` always prints the line, using `<unknown>` when it found nothing,
     // so the placeholder has to be rejected explicitly — otherwise a host that
     // reached here without a detectable GPU fails on the comparison below and
@@ -1438,7 +1438,7 @@ async fn assert_install_reported_yes_approval(world: &mut E2eWorld) {
 
 #[then("the runtime includes an inference engine")]
 async fn assert_runtime_has_stack(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     assert!(
         stdout.contains("torch") || stdout.contains("vllm"),
         "no inference stack found in runtime:\n{stdout}"
@@ -1562,7 +1562,7 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
 /// about it is indistinguishable, from the outside, from one that does not.
 #[then("the inspection reports the active runtime has no compiler toolchain")]
 async fn assert_examine_reports_no_toolchain(world: &mut E2eWorld) {
-    let examine = crate::run_rocm_ok(world, &["examine"]);
+    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
     let reported = super::examine_steps::field_value(&examine, "active_runtime_toolchain")
         .unwrap_or_else(|| {
             panic!("`rocm examine` reported no toolchain state for the active runtime:\n{examine}")
