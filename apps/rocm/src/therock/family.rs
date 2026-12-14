@@ -15,7 +15,8 @@ use rocm_core::{
     AppPaths, GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
     VULKAN_UNCONFIRMED_NEXT_STEP, VulkanStatus, detect_host_gfx_target,
     detect_host_gpu_diagnostics, detect_managed_therock_family, detect_vulkan_support,
-    gpu_support_level, known_therock_families, normalize_therock_family, runtime_is_windows,
+    gpu_support_level, is_wsl_host, known_therock_families, normalize_therock_family,
+    runtime_is_windows,
 };
 use std::fmt::Write as _;
 
@@ -173,11 +174,58 @@ pub(super) fn resolve_family(
     }
 
     bail!(
-        "unable to resolve a supported TheRock GPU family for this host.\n\
-         Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
-         Recognized families: {}.\n\n{}",
-        known_therock_families().join(", "),
+        "{}\n\n{}",
+        unresolved_family_message(host_arch.as_deref(), is_wsl_host()),
         detect_host_gpu_diagnostics()
+    )
+}
+
+/// The install error when no package family could be resolved and the GPU is
+/// not one the catalog knows has no ROCm build.
+///
+/// `host_arch` is what detection returned. `None` means no AMD GPU is visible
+/// at all, which is the cause to name first: listing families before saying so
+/// sends the user to pick one without saying why none was chosen. The
+/// `--family` advice then states what each layout does with it. An unpinned
+/// install uses the next layout (`layout_serving` in `source.rs`), which takes
+/// the device target from an exact arch named in `--family` and refuses a group
+/// family (`select_source_layout`, same file). A pinned earlier build uses the
+/// canonical layout, which takes it from the host probe, so
+/// `AggregateDeviceTarget::resolve` in `resolve/wheel.rs` leaves it undetermined
+/// and `install_wheel_runtime` (`therock.rs`) refuses outside `--dry-run`.
+///
+/// Both branches end on `rocm diagnose`, which names the failing check, and
+/// `rocm examine`, which prints what was detected.
+fn unresolved_family_message(host_arch: Option<&str>, wsl: bool) -> String {
+    let families = known_therock_families().join(", ");
+    let inspect = "Run `rocm diagnose` to see which check fails, and `rocm examine` to see \
+                   what was detected.";
+    let Some(raw_arch) = host_arch else {
+        let cause = if wsl {
+            "this is WSL and the GPU device `/dev/dxg` or the Windows AMD driver is missing, \
+             or the GPU is not exposed to this distribution"
+        } else if runtime_is_windows() {
+            "the AMD display driver is not installed or the GPU is disabled"
+        } else {
+            "the `amdgpu` kernel driver is not loaded, or `/dev/kfd` is missing or not \
+             readable by this user"
+        };
+        return format!(
+            "no AMD GPU was detected on this host, so `rocm install sdk` cannot choose a \
+             package family.\nLikely cause: {cause}.\n{inspect}\n\n\
+             To prepare an install for a GPU on another machine, pass its exact arch: run \
+             `rocm examine` there and use `detected_gfx_target`, for example `rocm install sdk \
+             --family gfx1100`. A group family such as `gfx110X-all` is refused unless you pin an \
+             earlier build (`--version 7.14.1`), and that install still needs a visible GPU here: \
+             preview it with `--dry-run`.\n\
+             Recognized families: {families}."
+        );
+    };
+    format!(
+        "unable to resolve a supported TheRock GPU family for the detected GPU target \
+         `{raw_arch}`.\n{inspect}\n\n\
+         Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
+         Recognized families: {families}."
     )
 }
 
@@ -432,6 +480,29 @@ mod tests {
         test_paths, test_runtime_manifest, write_test_runtime_manifest,
     };
     use std::fs;
+
+    #[test]
+    fn no_detected_gpu_message_names_cause_and_diagnose_before_families() {
+        for wsl in [false, true] {
+            let message = unresolved_family_message(None, wsl);
+            let cause = message.find("no AMD GPU was detected").expect(&message);
+            let diagnose = message.find("`rocm diagnose`").expect(&message);
+            let families = message.find("Recognized families").expect(&message);
+            assert!(cause < diagnose && diagnose < families, "{message}");
+            assert!(message.contains("`rocm examine`"), "{message}");
+            assert!(message.contains("`--dry-run`"), "{message}");
+            assert_eq!(message.contains("/dev/dxg"), wsl, "{message}");
+        }
+    }
+
+    #[test]
+    fn unmapped_detected_gpu_message_keeps_families_and_points_at_diagnose() {
+        let message = unresolved_family_message(Some("gfx9999"), false);
+        assert!(message.contains("`gfx9999`"), "{message}");
+        assert!(message.contains("`rocm diagnose`"), "{message}");
+        assert!(message.contains("--family <FAMILY>"), "{message}");
+        assert!(!message.contains("no AMD GPU was detected"), "{message}");
+    }
 
     #[test]
     fn family_override_raw_arch_accepts_only_exact_arch_codes() {

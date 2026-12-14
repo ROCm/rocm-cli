@@ -164,6 +164,12 @@ struct ResolvedAggregateWheelSource {
 /// yet reads as incomplete rather than as installable.
 const UNDETERMINED_DEVICE_TARGET: &str = "<undetermined>";
 
+/// The `Undetermined` reason for a host whose probe found no GPU target at all.
+/// `undetermined_target_refusal` (`therock.rs`) compares against it to point at
+/// `rocm diagnose` only for this cause, so both sites share the one constant.
+pub(in crate::therock) const NO_DETECTED_TARGET_REASON: &str =
+    "no AMD GPU target was detected on this host";
+
 impl AggregateDeviceTarget {
     pub(in crate::therock) fn resolve(
         detected: Option<&str>,
@@ -171,7 +177,7 @@ impl AggregateDeviceTarget {
         published: &[String],
     ) -> Self {
         let Some(detected) = detected else {
-            return Self::Undetermined("no AMD GPU target was detected on this host".to_owned());
+            return Self::Undetermined(NO_DETECTED_TARGET_REASON.to_owned());
         };
         // KFD reports feature suffixes (`gfx90a:sramecc+:xnack-`); published
         // targets never carry them.
