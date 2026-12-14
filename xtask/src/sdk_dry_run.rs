@@ -150,11 +150,19 @@ pub(crate) fn run(rocm: &Path, channel: &str, family: &str, timeout: Duration) -
         return DryRun::Plan(stdout);
     }
     let said = if stderr.is_empty() { &stdout } else { &stderr };
-    let lines: Vec<&str> = said.trim().lines().collect();
     DryRun::Failed {
         code: exit_code_text(&status),
-        tail: lines[lines.len().saturating_sub(TAIL_LINES)..].join(" | "),
+        tail: failure_tail(said),
     }
+}
+
+/// The closing lines of what a failed run said, joined with ` | `. Only the whole
+/// text is trimmed: a line keeps its own trailing blanks, as it did under the
+/// script's `strip().splitlines()`, so a line a program ended with a blank is named
+/// with it on every host.
+fn failure_tail(said: &str) -> String {
+    let lines: Vec<&str> = said.trim().lines().collect();
+    lines[lines.len().saturating_sub(TAIL_LINES)..].join(" | ")
 }
 
 /// Every `key: value` line of a plan, in order: an indented lowercase key, a colon,
@@ -188,7 +196,6 @@ pub(crate) fn plan_map(output: &str) -> BTreeMap<String, String> {
 /// A stand-in `rocm` for the tests of the probes that run one.
 #[cfg(test)]
 pub(crate) mod test_support {
-    #[cfg(unix)]
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
 
@@ -206,55 +213,72 @@ pub(crate) mod test_support {
         pub(crate) exit: u8,
     }
 
+    /// The stand-in as a POSIX shell script. Rendered on every host so a test can
+    /// read it anywhere, written out only on Unix.
+    pub(crate) fn shell_script(fake: &Fake<'_>) -> String {
+        let mut script = String::from("#!/bin/sh\n");
+        if fake.echo_args {
+            script.push_str("echo \"args: $*\"\n");
+        }
+        for line in fake.stdout {
+            let _ = writeln!(script, "echo '{line}'");
+        }
+        for line in fake.stderr {
+            let _ = writeln!(script, "echo '{line}' >&2");
+        }
+        if fake.sleep_secs > 0 {
+            let _ = writeln!(script, "sleep {}", fake.sleep_secs);
+        }
+        if let Some(marker) = fake.marker {
+            let _ = writeln!(script, "touch '{}'", marker.display());
+        }
+        let _ = writeln!(script, "exit {}", fake.exit);
+        script
+    }
+
+    /// The stand-in as a Windows batch file. Rendered on every host so a test can
+    /// read it anywhere, written out only on Windows.
+    ///
+    /// `cmd` echoes everything after `echo ` up to the end of the line or the
+    /// redirection operator, and a blank before the operator is part of the text:
+    /// `echo two 1>&2` writes `two ` and a line break. The redirection therefore
+    /// comes first, `>&2 echo two`, and writes exactly `two`.
+    pub(crate) fn batch_script(fake: &Fake<'_>) -> String {
+        let mut script = String::from("@echo off\r\n");
+        if fake.echo_args {
+            script.push_str("echo args: %*\r\n");
+        }
+        for line in fake.stdout {
+            script.extend(["echo ", line, "\r\n"]);
+        }
+        for line in fake.stderr {
+            script.extend([">&2 echo ", line, "\r\n"]);
+        }
+        if fake.sleep_secs > 0 {
+            let pings = (fake.sleep_secs + 1).to_string();
+            script.extend(["ping -n ", &pings, " 127.0.0.1 >nul\r\n"]);
+        }
+        if let Some(marker) = fake.marker {
+            script.extend(["echo done> \"", &marker.display().to_string(), "\"\r\n"]);
+        }
+        script.extend(["exit /b ", &fake.exit.to_string(), "\r\n"]);
+        script
+    }
+
     /// Write `fake` into `dir` as a script this host can run: a shell script on
     /// Unix and a batch file on Windows.
     pub(crate) fn fake_rocm(dir: &Path, fake: &Fake<'_>) -> PathBuf {
         #[cfg(unix)]
         {
-            let mut script = String::from("#!/bin/sh\n");
-            if fake.echo_args {
-                script.push_str("echo \"args: $*\"\n");
-            }
-            for line in fake.stdout {
-                let _ = writeln!(script, "echo '{line}'");
-            }
-            for line in fake.stderr {
-                let _ = writeln!(script, "echo '{line}' >&2");
-            }
-            if fake.sleep_secs > 0 {
-                let _ = writeln!(script, "sleep {}", fake.sleep_secs);
-            }
-            if let Some(marker) = fake.marker {
-                let _ = writeln!(script, "touch '{}'", marker.display());
-            }
-            let _ = writeln!(script, "exit {}", fake.exit);
             let path = dir.join("rocm");
-            rocm_core::fake_executable::write_fake_executable(&path, script)
+            rocm_core::fake_executable::write_fake_executable(&path, shell_script(fake))
                 .expect("write the stand-in rocm");
             path
         }
         #[cfg(windows)]
         {
-            let mut script = String::from("@echo off\r\n");
-            if fake.echo_args {
-                script.push_str("echo args: %*\r\n");
-            }
-            for line in fake.stdout {
-                script.extend(["echo ", line, "\r\n"]);
-            }
-            for line in fake.stderr {
-                script.extend(["echo ", line, " 1>&2\r\n"]);
-            }
-            if fake.sleep_secs > 0 {
-                let pings = (fake.sleep_secs + 1).to_string();
-                script.extend(["ping -n ", &pings, " 127.0.0.1 >nul\r\n"]);
-            }
-            if let Some(marker) = fake.marker {
-                script.extend(["echo done> \"", &marker.display().to_string(), "\"\r\n"]);
-            }
-            script.extend(["exit /b ", &fake.exit.to_string(), "\r\n"]);
             let path = dir.join("rocm.cmd");
-            std::fs::write(&path, script).expect("write the stand-in rocm");
+            std::fs::write(&path, batch_script(fake)).expect("write the stand-in rocm");
             path
         }
     }
@@ -266,7 +290,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use super::test_support::{Fake, fake_rocm};
+    use super::test_support::{Fake, batch_script, fake_rocm, shell_script};
     use super::*;
 
     const SAMPLE_PLAN: &str = "sdk install\n  channel: nightly\n  index_url: https://example.test/whl\n  \
@@ -375,6 +399,75 @@ mod tests {
                 code: "2".to_string(),
                 tail: "only | output".to_string(),
             }
+        );
+    }
+
+    /// The script trimmed the whole text and split it into lines, so a line that
+    /// ends in a blank is named with it. Its Python gives the same on the same
+    /// bytes (`" | ".join(text.strip().splitlines()[-3:])`), whatever host wrote
+    /// them: the first case is what a Windows batch file's `echo two 1>&2` writes.
+    #[test]
+    fn the_closing_lines_keep_their_own_trailing_blanks_whichever_host_wrote_them() {
+        assert_eq!(
+            failure_tail("one \r\ntwo \r\nthree \r\nfour \r\n"),
+            "two  | three  | four"
+        );
+        assert_eq!(
+            failure_tail("one \ntwo \nthree \nfour \n"),
+            "two  | three  | four"
+        );
+        // The same lines without the blank, the Unix stand-in's bytes and the
+        // Windows stand-in's once it writes none.
+        for said in ["one\ntwo\nthree\nfour\n", "one\r\ntwo\r\nthree\r\nfour\r\n"] {
+            assert_eq!(failure_tail(said), "two | three | four", "{said:?}");
+        }
+        // Only the whole text is trimmed: blanks around it go, the line count
+        // and the order stay.
+        assert_eq!(failure_tail("\n\n  a\nb\n\n"), "a | b");
+        assert_eq!(failure_tail("only\n"), "only");
+        assert_eq!(failure_tail(""), "");
+    }
+
+    /// The Windows stand-in must write exactly the lines it is given: `cmd`
+    /// keeps a blank that stands between `echo text` and a redirection, so a
+    /// stderr line written as `echo two 1>&2` is `two ` and no longer matches what
+    /// the Unix stand-in writes for it. Rendered on every host, so this holds on a
+    /// host that cannot run the batch file.
+    #[test]
+    fn the_windows_stand_in_writes_exactly_the_lines_it_is_given() {
+        let script = batch_script(&Fake {
+            stdout: &["  selected_rocm_version: 10.1.0"],
+            stderr: &["one", "two"],
+            echo_args: true,
+            sleep_secs: 1,
+            exit: 3,
+            ..Fake::default()
+        });
+        assert!(script.contains(">&2 echo two\r\n"), "{script:?}");
+        assert!(
+            script.contains("echo   selected_rocm_version: 10.1.0\r\n"),
+            "{script:?}"
+        );
+        for line in script.split("\r\n").filter(|line| line.contains("echo")) {
+            assert!(
+                !line.contains(" >") && !line.contains(" 1>"),
+                "a blank before a redirection is part of what `cmd` echoes: {line:?}"
+            );
+        }
+        assert!(script.ends_with("exit /b 3\r\n"), "{script:?}");
+    }
+
+    #[test]
+    fn the_unix_stand_in_writes_the_lines_it_is_given_to_the_stream_asked_for() {
+        let script = shell_script(&Fake {
+            stdout: &["  selected_rocm_version: 10.1.0"],
+            stderr: &["two"],
+            exit: 3,
+            ..Fake::default()
+        });
+        assert_eq!(
+            script,
+            "#!/bin/sh\necho '  selected_rocm_version: 10.1.0'\necho 'two' >&2\nexit 3\n"
         );
     }
 
