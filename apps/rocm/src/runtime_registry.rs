@@ -1019,15 +1019,17 @@ mod tests {
 
     /// Newest install first, a shared timestamp broken on the runtime key
     /// ascending, and a full tie left in read order (a manifest carries no
-    /// path). A sort that ignored the timestamp, flipped the key tiebreak or
-    /// reordered a full tie would each change the result.
+    /// path). The two fully tied manifests are read in the opposite order to
+    /// their ids, so a sort that ignored the timestamp, flipped the key
+    /// tiebreak, or reordered a full tie (by reversing it or by adding an id
+    /// tiebreak) would each change the result.
     #[test]
     fn sort_manifests_newest_install_first_breaks_ties_on_key_and_keeps_read_order() {
         let mut manifests = vec![
-            test_runtime_manifest("b", "first-read", 5),
+            test_runtime_manifest("b", "z-read-first", 5),
             test_runtime_manifest("a", "only", 5),
             test_runtime_manifest("c", "newest", 9),
-            test_runtime_manifest("b", "second-read", 5),
+            test_runtime_manifest("b", "y-read-second", 5),
             test_runtime_manifest("z", "oldest", 1),
         ];
         sort_manifests_newest_install_first(&mut manifests);
@@ -1040,8 +1042,8 @@ mod tests {
             [
                 ("c", "newest"),
                 ("a", "only"),
-                ("b", "first-read"),
-                ("b", "second-read"),
+                ("b", "z-read-first"),
+                ("b", "y-read-second"),
                 ("z", "oldest"),
             ]
         );

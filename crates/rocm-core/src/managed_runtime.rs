@@ -281,8 +281,11 @@ pub fn newest_install_first_key<'a>(
 }
 
 /// Order registry records newest install first by [`newest_install_first_key`].
-/// Shared by every fallback that picks among the TheRock family records read
-/// from the registry, here and in `amd_smi.rs`.
+/// Shared by `select_active_managed_therock_record`,
+/// `managed_therock_sdk_probe_candidates` and the registry lookup in
+/// `resolve_amd_smi_binary_in_registry` (`amd_smi.rs` in this crate).
+/// `detect_managed_therock_family` keeps its own newest-wins rule
+/// (`newer_therock_family`) and does not sort by this key.
 pub(crate) fn sort_records_newest_install_first(records: &mut [(PathBuf, TheRockFamilyManifest)]) {
     fn key((path, record): &(PathBuf, TheRockFamilyManifest)) -> impl Ord + '_ {
         newest_install_first_key(
