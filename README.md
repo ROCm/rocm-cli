@@ -2172,9 +2172,9 @@ failing to start, or a GPU fault: see
 [Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
 for the lines that count) gives up within seconds of that line rather than at
 the timeout, tears down its server and records the failure. `--wait` checks
-that the server is still running on every poll, so it reports that failure
-with no added delay once it is recorded, rather than up to a further readiness
-pass, and the failure names the line. For a server an earlier
+that the server is still running on every poll, so it reports that failure on
+its next poll rather than up to a further readiness pass, and the failure
+names the line. For a server an earlier
 `rocm serve` launched, which this invocation only waits on, it names no cause
 and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait

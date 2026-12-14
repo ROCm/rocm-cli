@@ -377,9 +377,15 @@ pub(crate) fn rocm_child_app_path_env(paths: &AppPaths) -> Vec<(&'static str, Os
 /// `restart_internal_managed_service_with`) and of the launch path's own
 /// per-tick stop watch. The sample that is skipped was only ever a narrowing
 /// of an already-narrow window, never a closure of it (see `StopWatch`'s own
-/// doc comment): both `finalize_managed_launch_readiness` and
-/// `record_restart_readiness` make a final, independent check after this
-/// returns, through `managed_service_stop_was_requested`, which reads
+/// doc comment): the restart path's `record_restart_readiness` makes a final,
+/// independent check after this returns, through
+/// `managed_service_stop_was_requested`, and the launch (`--wait`) path's
+/// `died_during_wait` reaches the same evidence through
+/// `settle_exited_service`'s `record_shows_stop_was_requested` before
+/// `finalize_managed_launch_readiness` is ever reached — that function backs
+/// the *non*-`--wait` background launch instead, which polls through
+/// `serve_progress::wait_for_serve_startup`, not this function, so it has no
+/// tick of this function's to lose in the first place. Either way the read is
 /// `ManagedServiceRecord::settled_stop_unix_ms` straight from disk — a durable
 /// field a confirmed stop *moves* its evidence into rather than dropping. So a
 /// stop confirmed on exactly the skipped tick is still caught by that final

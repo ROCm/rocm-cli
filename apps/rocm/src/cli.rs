@@ -655,10 +655,10 @@ rocm serve qwen --verbose --device gpu_required")]
         /// a vLLM engine that logs a fatal error while starting gives up within
         /// seconds of that line, tears down its server and records the
         /// failure instead; this wait checks that the server is still
-        /// running on every poll, so it follows that record with no added
-        /// delay, rather than up to a further readiness pass. It names that
-        /// line, except for a server an earlier `rocm serve` launched, which
-        /// it names no cause for),
+        /// running on every poll, so it notices on its next poll rather than
+        /// up to a further readiness pass. It names that line, except for a
+        /// server an earlier `rocm serve` launched, which it names no cause
+        /// for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits

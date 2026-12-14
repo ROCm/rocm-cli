@@ -765,8 +765,7 @@ the wait. The wrapper marker covers any engine core death, not only a GPU fault.
 The engine's wait stops within its 500 ms poll of the line (a wrapper alone one
 poll later), then tears down the server and records the failure. `rocm serve
 --wait` checks that the server is still running on every poll too, so its own
-failure follows with no added delay once that record lands, rather than up to
-a further readiness pass.
+failure follows on its next poll rather than up to a further readiness pass.
 
 When the launch failed to become ready, `rocm serve` adds a note quoting that
 line, saying the server cannot recover so a longer wait or readiness timeout will
