@@ -896,7 +896,8 @@ mod tests {
 
     /// The engine publishes the ROCm version of its backend in its state file, and the
     /// record follows it: a later publication replaces an earlier one, a `null`
-    /// clears it (the service came back on a backend with no such version), a state
+    /// clears it (the service came back on a backend with no such version), and so
+    /// does any other present value that is not a non-empty string, a state
     /// that says nothing keeps what was there, and a restart clears it until the
     /// new process publishes its own.
     #[test]
@@ -943,6 +944,23 @@ mod tests {
             record.backend_rocm_version, None,
             "a null clears what an earlier run published"
         );
+        for not_a_version in [
+            serde_json::json!(""),
+            serde_json::json!("  "),
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::json!(["7.13.0"]),
+        ] {
+            record.backend_rocm_version = Some("7.13.0".to_owned());
+            write_state(
+                serde_json::json!({ "status": "ready", BACKEND_ROCM_VERSION_STATE_KEY: not_a_version }),
+            );
+            record.refresh_from_engine_state().unwrap();
+            assert_eq!(
+                record.backend_rocm_version, None,
+                "a present {not_a_version} is not a version and clears the held one"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
 
         let mut restarted = probe_test_record(11442);
