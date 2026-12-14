@@ -625,16 +625,22 @@ fn common_options(key: &Path) -> Vec<OsString> {
     options
 }
 
-/// `command` with `input` on its standard input, through `sh`: the bounded
-/// executor gives every child a null stdin, and passing the input and the program
-/// as positional parameters means neither is ever parsed as shell text.
-fn with_stdin(input: &str, program: &str, arguments: Vec<OsString>) -> Command {
+/// `program` with the contents of `stdin_file` as its standard input, as one process.
+///
+/// The bounded executor gives every child a null stdin and, on a timeout, kills only
+/// the child it started. So the program is not run as a stage of a pipeline, where
+/// a timeout would kill the shell and leave the program running: `exec` makes the
+/// shell become the program, with the file as its stdin, and the child the executor
+/// kills is the program itself (`a_timed_out_call_with_stdin_leaves_no_child_behind`).
+/// The file and the program travel as positional parameters, so neither is ever
+/// parsed as shell text.
+fn with_stdin_from(stdin_file: &Path, program: &str, arguments: Vec<OsString>) -> Command {
     let mut command = Command::new("sh");
     command
         .arg("-c")
-        .arg(r#"input=$1; shift; printf '%s' "$input" | "$@""#)
+        .arg(r#"stdin=$1; shift; exec "$@" < "$stdin""#)
         .arg("sh")
-        .arg(input)
+        .arg(stdin_file)
         .arg(program)
         .args(arguments);
     command
@@ -673,6 +679,16 @@ impl SshMachine {
         ssh.args(self.ssh_args(control_master, REMOTE_USER, command));
         ssh
     }
+
+    /// A scratch file holding `input`, to be a program's stdin through
+    /// [`with_stdin_from`]. It is removed when dropped, which is after the call.
+    fn stdin_file(&self, input: &str) -> Result<tempfile::NamedTempFile> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.scratch)
+            .context("failed to make a stdin file")?;
+        file.write_all(input.as_bytes())
+            .context("failed to write a stdin file")?;
+        Ok(file)
+    }
 }
 
 impl Machine for SshMachine {
@@ -682,7 +698,13 @@ impl Machine for SshMachine {
 
     fn run_with_stdin(&self, input: &str, command: &str) -> Result<Run> {
         let args = self.ssh_args(false, REMOTE_USER, command);
-        run_with_timeout(with_stdin(input, "ssh", args), SSH_DEADLINE, "ssh").map(Run::from)
+        let stdin = self.stdin_file(input)?;
+        run_with_timeout(
+            with_stdin_from(stdin.path(), "ssh", args),
+            SSH_DEADLINE,
+            "ssh",
+        )
+        .map(Run::from)
     }
 
     fn copy_to(&self, contents: &str, remote_path: &str) -> Result<()> {
@@ -703,9 +725,10 @@ impl Machine for SshMachine {
         args.extend(["-p".into(), self.port.to_string().into()]);
         args.push(format!("{PASSWORD_USER}@127.0.0.1").into());
         args.extend(["--".into(), "true".into()]);
+        let stdin = self.stdin_file(&format!("{PASSWORD_USER_SECRET}\n"))?;
         let started = Instant::now();
         let outcome = run_with_timeout(
-            with_stdin(&format!("{PASSWORD_USER_SECRET}\n"), "ssh", args),
+            with_stdin_from(stdin.path(), "ssh", args),
             BATCH_REFUSAL_DEADLINE,
             "ssh",
         );
@@ -895,8 +918,8 @@ fn run_harness(out: &mut dyn Write) -> Result<()> {
     let keygen = run_with_timeout(keygen, DOCKER_DEADLINE, "ssh-keygen")?;
     Run::from(keygen).require_success("ssh-keygen")?;
     let public_key = key.with_extension("pub");
-    let install = with_stdin(
-        &fs::read_to_string(&public_key).context("failed to read the public key")?,
+    let install = with_stdin_from(
+        &public_key,
         "docker",
         [
             "exec",
@@ -1595,29 +1618,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_value_reaches_a_programs_stdin_unparsed() {
+    fn a_files_contents_reach_a_programs_stdin_unparsed() {
         // Quotes, a leading dash, a variable and a trailing newline all arrive as
-        // written: the input is a positional parameter, never shell text.
+        // written: the file and the program are positional parameters, never shell
+        // text, and the program's stdin is the file's bytes.
+        let dir = tempfile::tempdir().expect("scratch");
         let input = "-n 'quoted' $HOME `id` \"x\"\n";
+        let stdin_file = dir.path().join("stdin");
+        fs::write(&stdin_file, input).expect("write the stdin file");
         let output = run_with_timeout(
-            with_stdin(input, "cat", Vec::new()),
+            with_stdin_from(&stdin_file, "cat", Vec::new()),
             Duration::from_secs(20),
             "cat",
         )
         .expect("cat runs");
         assert_eq!(String::from_utf8_lossy(&output.stdout), input);
         let exit = run_with_timeout(
-            with_stdin("", "sh", vec!["-c".into(), "exit 3".into()]),
+            with_stdin_from(&stdin_file, "sh", vec!["-c".into(), "exit 3".into()]),
             Duration::from_secs(20),
             "sh",
         )
         .expect("sh runs");
-        assert_eq!(
-            exit.status.code(),
-            Some(3),
-            "the program's own exit code is the pipeline's"
-        );
+        assert_eq!(exit.status.code(), Some(3), "the program's own exit code");
     }
 
     #[test]
@@ -1634,6 +1658,47 @@ mod tests {
         )
         .expect_err("cannot start");
         assert!(!is_timeout(&missing), "{missing:#}");
+    }
+
+    /// A call that outlives its deadline must leave no process behind. The bounded
+    /// executor kills only the child it started, so the program given the stdin has
+    /// to be that child and not a process further down a pipeline. The stand-in for
+    /// `ssh` records its pid and then sleeps far past the deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_call_with_stdin_leaves_no_child_behind() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let pid_file = dir.path().join("pid");
+        let stdin_file = dir.path().join("stdin");
+        fs::write(&stdin_file, "input").expect("write the stdin file");
+        let ssh_like = vec![
+            "-c".into(),
+            "echo $$ > \"$1\"; exec sleep 300".into(),
+            "sh".into(),
+            pid_file.clone().into(),
+        ];
+        let error = run_with_timeout(
+            with_stdin_from(&stdin_file, "sh", ssh_like),
+            Duration::from_secs(1),
+            "ssh-like",
+        )
+        .expect_err("outlives its deadline");
+        assert!(is_timeout(&error), "{error:#}");
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("the stand-in recorded its pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let gone = wait_until(
+            20,
+            || !Path::new(&format!("/proc/{pid}")).exists(),
+            || std::thread::sleep(Duration::from_millis(100)),
+        );
+        if !gone {
+            // Do not leave the sleeper running because the assertion below fails.
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+        assert!(gone, "the ssh-like child (pid {pid}) outlived the timeout");
     }
 
     #[test]
