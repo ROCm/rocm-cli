@@ -5,7 +5,7 @@
 //! The AMD display driver on Windows: what version and date it has, and
 //! whether it is old.
 //!
-//! Three commands report this driver: `rocm examine` prints it,
+//! Three commands report this driver: `rocm examine --verbose` prints it,
 //! `rocm install driver` describes it, and `rocm diagnose` raises
 //! [`DISPLAY_DRIVER_OLD_FIX_ID`] from it. What is guaranteed:
 //!
@@ -291,7 +291,7 @@ pub fn old_driver_evidence(info: &WindowsDriverInfo) -> Option<String> {
     ))
 }
 
-/// The `driver_age` line of `rocm examine`.
+/// The `driver_age` line of `rocm examine --verbose`.
 #[must_use]
 pub fn age_summary(info: &WindowsDriverInfo) -> String {
     match info.age() {
@@ -317,7 +317,7 @@ pub fn age_summary(info: &WindowsDriverInfo) -> String {
 #[must_use]
 pub fn install_driver_summary(info: Option<&WindowsDriverInfo>) -> String {
     let Some(info) = info else {
-        return "Windows driver install is validate-only in rocm-cli; no driver is installed or changed. The AMD display driver version could not be read; run `rocm examine` to inspect it.".to_owned();
+        return "Windows driver install is validate-only in rocm-cli; no driver is installed or changed. The AMD display driver version could not be read; run `rocm examine --verbose` to inspect it.".to_owned();
     };
     let date = info
         .date
@@ -461,7 +461,7 @@ mod tests {
         }
     }
 
-    /// `rocm examine` and `rocm install driver` both print a "no" verdict for a
+    /// `rocm examine --verbose` and `rocm install driver` both print a "no" verdict for a
     /// date at or after the floor, and both must say the date cannot judge the
     /// newer GPUs.
     #[test]

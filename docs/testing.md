@@ -20,10 +20,8 @@ The guide is this page and the pages under [testing/](testing/):
 - [CI test selection and the pre-push hooks](testing/ci-test-selection.md):
   which crates a pull request and a push test, pass stamps, coverage floors.
 
-Each page is held to 250 lines and 16,000 bytes (about 4k tokens) by
-`every_page_of_the_testing_guide_is_within_its_size_limit` in
-[testing_guide_size.rs](../xtask/src/testing_guide_size.rs), which fails the
-`test` job of a pull request that takes a page over.
+Each page is held to 250 lines and 16,000 bytes by
+[testing_guide_size.rs](../xtask/src/testing_guide_size.rs).
 
 ## Where a test goes
 
@@ -116,6 +114,11 @@ end-to-end harness, needs an entry in [architecture.md](architecture.md):
 `cargo xtask check-architecture-doc`. The `lychee` link check is the other
 direction: it confirms that the links already in a doc resolve.
 
+A free function whose body spans five or more lines, copied into another file
+or named like a `pub` function in `rocm-core` or `rocm-engine-protocol`, fails
+`cargo xtask check-duplicate-helpers` unless
+[duplicate-helpers.toml](../duplicate-helpers.toml) lists it with a reason.
+
 These are the source-scan tests a change most often meets (`xtask/src/*_contract.rs`
 holds more). Each file's module comment says what it sees and what it cannot:
 
@@ -129,7 +132,7 @@ holds more). Each file's module comment says what it sees and what it cannot:
 | Every `rocm`/`rocmd` command the CLI and its docs advise parses | [advised_commands.rs](../apps/rocm/src/advised_commands.rs) | `cargo test -p rocm --bin rocm advised_commands` |
 | Each page of this guide stays within its size | [testing_guide_size.rs](../xtask/src/testing_guide_size.rs) | `cargo test -p xtask testing_guide_size` |
 
-When one of them fails, its failure message or module comment says what to change; the
+When one of them fails, its failure message says what to change; the
 advised-commands one, for example, wants the advice or the CLI fixed rather
 than an exemption.
 
@@ -138,8 +141,7 @@ Line coverage has a committed floor per crate; see
 
 ## Sections that moved
 
-This page used to describe each feature's tests. Each old section is below,
-with where its text went; most of it restated the scenarios, which now carry it.
+Each section this page used to hold, and where its text went:
 
 - <a id="local-verification"></a><a id="source-file-size"></a><a id="module-map-check"></a>Local Verification, Source file size, Module map check: [Checks that fail the build](#checks-that-fail-the-build)
 - <a id="tests-that-touch-the-environment"></a><a id="test-scratch-directories"></a><a id="tests-that-run-a-fake-executable"></a><a id="known-gap-reproducers"></a>Environment, scratch directories, fake executables, known gaps: [testing/rust-tests.md](testing/rust-tests.md)
