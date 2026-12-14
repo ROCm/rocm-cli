@@ -477,6 +477,7 @@ Feature: Runtime configuration
     And a machine whose own ROCm install reports a newer version with a packaging build number
     When the user previews a tarball SDK install
     Then the preview explains that the host's newer ROCm is passed over for the selected SDK
+    And the preview installed no runtime
 
   # A host version the CLI cannot read is "can't tell", and "can't tell" is
   # never "newer". The regression this pins: a suffix that merely starts with a
@@ -494,6 +495,7 @@ Feature: Runtime configuration
     When the user previews a tarball SDK install
     Then the preview selects the newest SDK in the catalog
     And the preview does not claim the host's ROCm is newer
+    And the preview installed no runtime
 
   # The `tool_call:` lines `rocm <request>` prints are the command the operator
   # reviews before re-running with `--yes`, and the one that then runs. Their

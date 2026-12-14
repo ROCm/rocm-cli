@@ -1768,8 +1768,10 @@ fn assert_no_python_prepared(world: &E2eWorld) {
 
 /// What the `--dry-run` help and README promise beyond Python and `uv`: no
 /// runtime is added. A real install leaves a manifest in the runtimes folder's
-/// registry and its install root under that folder (the plan's `manifest:` and
-/// `target:` lines); the preview creates the folder empty but no file inside it.
+/// registry and, unless `--prefix` points it elsewhere (none of the scenarios
+/// using this step passes it), its install root under that folder (the plan's
+/// `manifest:` and `target:` lines); the preview creates the folder empty but
+/// no file inside it.
 #[then("the preview installed no runtime")]
 async fn preview_installed_no_runtime(world: &mut E2eWorld) {
     let runtimes = world.app_paths().data_dir.join("runtimes");
