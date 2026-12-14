@@ -1275,7 +1275,7 @@ async fn when_examine_isolated(world: &mut E2eWorld) {
     let st = state(world);
     let rocm = installed_binary(&st.install_dir, "rocm");
     let mut cmd = Command::new(&rocm);
-    cmd.arg("examine");
+    cmd.args(["examine", "--verbose"]);
     if let Some(dir) = &st.smoke_config {
         cmd.env("ROCM_CLI_CONFIG_DIR", dir);
     }
