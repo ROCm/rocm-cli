@@ -578,9 +578,10 @@ impl ManagedServiceRecord {
         {
             self.served_model_id = Some(served.to_owned());
         }
-        // Present-but-null is an answer ("this backend has no ROCm version") that
-        // replaces whatever an earlier run published; absent is no answer, so the
-        // value is kept.
+        // A present key is an answer and replaces whatever an earlier run published:
+        // a non-empty string is the version, and anything else (the `null` Lemonade
+        // writes for "this backend has no ROCm version", an empty string, another
+        // JSON type) clears it. An absent key is no answer, so the value is kept.
         let version_before = self.backend_rocm_version.clone();
         if let Some(reported) = state.get(BACKEND_ROCM_VERSION_STATE_KEY) {
             self.backend_rocm_version = reported

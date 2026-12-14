@@ -568,7 +568,8 @@ Expected result:
   services` shows the same `device` while it runs. The first word is the half
   that decides this check.
 - When the engine is Lemonade on its ROCm backend, the deployment summary also has a
-  `backend ROCm:` row, and it names the ROCm version Lemonade pinned for that backend.
+  `backend ROCm` row (no colon, like its other rows), and it names the ROCm version
+  Lemonade pinned for that backend.
   Read the same version from `rocm services list` (`backend ROCm:`) and from the
   dashboard's instance detail (select the instance and open its detail; the
   `backend ROCm:` label sits on the line with `partition`, `quantization` and
@@ -692,7 +693,7 @@ could not look up a llama.cpp build` line first. Expected result:
   is not answering, so there is no second) prints `Warning: could not install ...
   for ROCm 7.99.0: <reason>`, which names the reason and gives no command to run,
   because the install carries on by itself. A `rocm serve` afterwards names that
-  pinned ROCm version on its `backend ROCm:` row.
+  pinned ROCm version on its `backend ROCm` row.
 - The second install prints no alignment warning and does not download or
   reinstall the backend (`Using installed Lemonade llamacpp:rocm backend.`). It
   prints `Lemonade's ROCm backend could not be aligned to ROCm 7.99.0 less than

@@ -99,8 +99,10 @@ pub(crate) fn serve_backend_rocm_version(
 
 /// Writes `version` into the service's manifest and nothing else, onto the manifest as
 /// it is now rather than as it was when the caller read it, so a status or PID a
-/// `rocm services stop` or restart wrote since is kept. A failed read or write leaves
-/// the manifest as it was: the next load adopts the version again.
+/// `rocm services stop` or restart wrote since is kept. The read and the write are
+/// still two separate file operations with no lock around them, so a change landing
+/// between them is not excluded. A failed read or write leaves the manifest as it
+/// was: the next load adopts the version again.
 fn persist_backend_rocm_version(
     paths: &rocm_core::AppPaths,
     service_id: &str,
