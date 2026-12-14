@@ -38,8 +38,10 @@ const PIPED_ARGS: [&str; 4] = ["diagnose", "--symptom-file", "-", "--json"];
 const TERMINAL_ARGS: [&str; 3] = ["diagnose", "--symptom-file", "-"];
 
 /// Rows of the terminal the paste is typed into: enough for the hint, the
-/// echoed paste and a whole report at the default `--top`, because the
-/// emulated screen keeps no scrollback and a scrolled-off row reads as absent.
+/// echoed paste and a whole report at the default `--top`, because these steps
+/// read the visible screen (`screen_text`) and a scrolled-off row reads as
+/// absent there — the emulator's retained scrollback is reachable only through
+/// `transcript_text`.
 const TERMINAL_ROWS: u16 = 400;
 
 /// One `rocm diagnose --symptom-file` run: which shell piped it (or which file

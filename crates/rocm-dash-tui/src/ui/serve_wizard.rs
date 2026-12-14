@@ -86,6 +86,13 @@ pub const PUBLIC_HOST_NEEDS_CLI: &str = "Dash serves on loopback only; for a pub
      `rocm serve --host … --port … --allow-public-bind` from the CLI.";
 
 /// Whether `host` is one of the exact loopback spellings accepted by the CLI.
+///
+/// An exact-string allowlist on purpose, and not interchangeable with
+/// [`is_loopback_host`](crate::llm::is_loopback_host), which parses the
+/// address: this one has to agree with what the CLI itself lets through
+/// without `--allow-public-bind`, so widening it here would let the serve form
+/// bind a host the CLI would have stopped. The two disagree on `127.0.0.2`,
+/// which is a real loopback address and not a spelling the CLI accepts.
 #[must_use]
 pub fn is_loopback_host(host: &str) -> bool {
     LOOPBACK_HOSTS.contains(&host)
