@@ -61,11 +61,16 @@
 //! A group is identified by its kind, name and the set of files it spans, and
 //! counted: two groups of one identity (same-named functions in two inline
 //! modules, or under two `cfg`s, in the same files) need two entries, which are
-//! written out in full and may look alike. A group that moves, loses a file or is
-//! renamed is a new group and its old entry is stale. The failure pairs the two
-//! (same kind and name with a file in common, or same kind and files with one
-//! stale entry of them) and says to edit the old entry in place, keeping its
-//! reason.
+//! written out in full and may look alike. A group that moves, gains or loses a
+//! file or is renamed is a new group and its old entry is stale. The failure pairs
+//! the two (same kind and name with a file in common, or same kind and files with
+//! one stale entry of them) and says to edit the old entry in place, keeping its
+//! reason. Where the group now spans more files than the entry, a copy was added,
+//! and a reason covers only the copies it was written for: that entry is printed
+//! with an empty reason, which the check refuses, so a reason has to be written.
+//! The check cannot tell whether it covers the added copy, because it never sees
+//! the old entry once the file is edited; review reads it. A group with no more
+//! files than its entry is treated as a move, even if some of its files are new.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -221,16 +226,61 @@ pub(crate) struct Outcome {
     new_groups: Vec<Group>,
     stale: Vec<Group>,
     /// New groups that are a listed group after a move, a merge of some of its
-    /// copies or a rename, each with the listed group's reason.
+    /// copies, a rename or the addition of a copy, each with the listed group's
+    /// reason.
     successors: Vec<Successor>,
 }
 
-/// A listed group that changed: its entry is edited, and its reason stays.
+/// A listed group that changed: its entry is edited, and its reason stays unless
+/// the group gained a file (`added`), when the reason has to be written again.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Successor {
     old: Group,
     new: Group,
     reason: String,
+}
+
+impl Successor {
+    /// The files the new group has that the entry did not list, where the group
+    /// now spans more files than its entry: a function was added to it, which is a
+    /// new copy and not a move, a merge or a rename.
+    fn added(&self) -> Option<Vec<&String>> {
+        (self.new.locations.len() > self.old.locations.len()).then(|| {
+            self.new
+                .locations
+                .iter()
+                .filter(|file| !self.old.locations.contains(file))
+                .collect()
+        })
+    }
+}
+
+/// What an entry has to say for a group of this kind to stay, as the failure
+/// states it. A shadow's body differs from the shared function's, so no test can
+/// hold it equal: its reason says how the job differs.
+const fn keep_bar(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Clone => {
+            "a copy that cannot be merged, with a comment saying so and a test holding it \
+             equal to its original (AGENTS.md section 6)"
+        }
+        Kind::Shadow => {
+            "a function that does a different job from the shared one, which the reason names"
+        }
+    }
+}
+
+/// [`keep_bar`] for the kinds among `kinds`, each named only where both are there.
+fn keep_bars(kinds: &[Kind]) -> String {
+    match (kinds.contains(&Kind::Clone), kinds.contains(&Kind::Shadow)) {
+        (true, true) => format!(
+            "for a clone, {}; for a shadow, {}",
+            keep_bar(Kind::Clone),
+            keep_bar(Kind::Shadow)
+        ),
+        (false, true) => keep_bar(Kind::Shadow).to_owned(),
+        _ => keep_bar(Kind::Clone).to_owned(),
+    }
 }
 
 /// `cargo xtask check-duplicate-helpers`: fail, naming every location, if a
@@ -319,8 +369,9 @@ fn surplus(have: &BTreeMap<Group, usize>, other: &BTreeMap<Group, usize>) -> Vec
 }
 
 /// Pair each new group with the stale entry it most likely is: the same kind and
-/// either the same name and a file in common (a move, or a merge of some of the
-/// copies) or, failing that, the same files with exactly one stale entry of them
+/// either the same name and a file in common (a move, a merge of some of the
+/// copies, or a copy added) or, failing that, the same files with exactly one stale
+/// entry of them
 /// (a rename); among the first, the one with the most files in common, and the
 /// earliest on a tie. A stale entry and a listed reason are each used at most
 /// once, so two entries of one identity that both changed keep their own reasons.
@@ -394,8 +445,15 @@ fn failed_text(outcome: &Outcome) -> String {
     if !fresh.is_empty() {
         sections.push(fresh_text(&fresh));
     }
-    if !outcome.successors.is_empty() {
-        sections.push(changed_text(&outcome.successors));
+    let (grown, moved): (Vec<&Successor>, Vec<&Successor>) = outcome
+        .successors
+        .iter()
+        .partition(|successor| successor.added().is_some());
+    if !grown.is_empty() {
+        sections.push(grown_text(&grown));
+    }
+    if !moved.is_empty() {
+        sections.push(changed_text(&moved));
     }
     if !gone.is_empty() {
         sections.push(gone_text(&gone));
@@ -442,11 +500,12 @@ fn fresh_text(groups: &[&Group]) -> String {
              group then no longer exists.",
         );
     }
+    let kinds: Vec<Kind> = groups.iter().map(|group| group.kind).collect();
     let _ = write!(
         text,
-        "\nA group that has to stay is a reviewed entry in {BASELINE_FILE} that says why: a copy \
-         that cannot be merged, with a comment saying so and a test holding it equal to its \
-         original (AGENTS.md section 6). Write the reason into the entry:\n"
+        "\nA group that has to stay is a reviewed entry in {BASELINE_FILE} that says why: {}. \
+         Write the reason into the entry:\n",
+        keep_bars(&kinds)
     );
     for group in groups {
         let _ = write!(text, "\n{}", group.entry_text(""));
@@ -454,7 +513,81 @@ fn fresh_text(groups: &[&Group]) -> String {
     text
 }
 
-fn changed_text(successors: &[Successor]) -> String {
+/// Listed groups that gained a file. An entry's reason was written for the
+/// functions it listed, so the entry is printed without one: the check refuses an
+/// entry with no reason, and a reviewer reads the one written for the added copy.
+/// The reason so far is shown for reference.
+fn grown_text(successors: &[&Successor]) -> String {
+    let mut text = format!(
+        "{} listed group(s) of {BASELINE_FILE} gained a file, which is a new copy and not a \
+         change to a listed one:",
+        successors.len()
+    );
+    let mut kinds = Vec::new();
+    for successor in successors {
+        let Some(added) = successor.added() else {
+            continue;
+        };
+        kinds.push(successor.new.kind);
+        let added: Vec<String> = added
+            .into_iter()
+            .map(|file| {
+                if successor.new.kind == Kind::Shadow && in_shared_crate(file) {
+                    format!("{file} (shared)")
+                } else {
+                    file.clone()
+                }
+            })
+            .collect();
+        let _ = write!(
+            text,
+            "\n  {} `{}` in {} is now `{}` in {}; added: {}",
+            successor.old.kind.as_str(),
+            successor.old.name,
+            successor.old.locations.join(", "),
+            successor.new.name,
+            successor.new.locations.join(", "),
+            added.join(", ")
+        );
+    }
+    if kinds.contains(&Kind::Clone) {
+        text.push_str(
+            "\nto fix a clone: do not add the copy; move the helper to the lowest crate both \
+             callers may depend on, normally crates/rocm-core, and call it from each place.",
+        );
+    }
+    if kinds.contains(&Kind::Shadow) {
+        text.push_str(
+            "\nto fix a shadow: call the shared `pub` function (in crates/rocm-core or \
+             crates/rocm-engine-protocol) instead of adding a function of its name, or name the \
+             added function for the different job it does.",
+        );
+    }
+    let _ = write!(
+        text,
+        "\nA listed reason covers the functions it was written for, so an entry that gained a \
+         file needs a new one: {}. Edit each of those entries in place so that it reads as \
+         printed below and write that reason; do not add a second entry. The check refuses an \
+         entry with no reason, and the reviewer reads the new one. The reason so far, for \
+         reference:",
+        keep_bars(&kinds)
+    );
+    for successor in successors {
+        let _ = write!(
+            text,
+            "\n  `{}`: {}",
+            successor.new.name,
+            toml_string(&successor.reason)
+        );
+    }
+    text.push('\n');
+    for successor in successors {
+        let _ = write!(text, "\n{}", successor.new.entry_text(""));
+    }
+    text
+}
+
+fn changed_text(successors: &[&Successor]) -> String {
     let mut text = format!(
         "{} listed group(s) of {BASELINE_FILE} changed (a helper moved, some of its copies were \
          merged, or one was renamed):",
@@ -1083,7 +1216,8 @@ mod tests {
     const THIRD: &str = "apps/rocm/src/c.rs";
     const REASON: &str = "kept until the shared home exists";
 
-    /// The `[[group]]` entries the failure prints, which are its last lines.
+    /// The `[[group]]` entries the failure prints, from the first one to the end of
+    /// the text: right for a failure with one section that prints entries.
     fn printed_entries(text: &str) -> &str {
         &text[text.find("[[group]]").expect("the failure prints an entry")..]
     }
@@ -1118,11 +1252,103 @@ mod tests {
     }
 
     #[test]
-    fn a_group_that_gained_a_file_is_cleared_by_editing_its_entry() {
+    fn a_group_that_gained_a_file_is_a_new_copy_that_needs_a_new_reason() {
         let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
         let mut tree = clone_pair();
         tree.push((THIRD, long("helper")));
-        follow_the_advice_for_a_changed_group(&tree, &baseline, "helper");
+        let outcome = found(&tree, &baseline);
+        assert_eq!(outcome.successors.len(), 1, "{outcome:?}");
+        let text = verdict(&outcome).expect_err("fails").to_string();
+        assert!(
+            text.contains("gained a file, which is a new copy")
+                && text.contains(&format!("; added: {THIRD}")),
+            "the failure says a copy was added, and which: {text}"
+        );
+        assert!(
+            !text.contains("keep its reason") && !text.contains("does not list"),
+            "a grown group is not told it merely changed: {text}"
+        );
+        assert!(
+            text.contains(&format!("`helper`: {REASON:?}")),
+            "the reason so far is shown for reference: {text}"
+        );
+        let printed = printed_entries(&text);
+        assert!(
+            printed.contains("reason = \"\""),
+            "the entry is printed without a reason: {printed}"
+        );
+
+        let error = evaluate(&files(&tree), printed).expect_err("the entry as printed is refused");
+        assert!(error.to_string().contains("no reason"), "{error}");
+
+        let filled = printed.replace("reason = \"\"", "reason = \"the third copy cannot merge\"");
+        verdict(&found(&tree, &filled)).expect("the entry with a new reason clears the failure");
+
+        // The check sees only the baseline file, so it cannot tell that this reason
+        // is the old one; review reads the entry, and the module doc says so.
+        let pasted = printed.replace("reason = \"\"", &format!("reason = {REASON:?}"));
+        verdict(&found(&tree, &pasted)).expect("any reason clears the check");
+    }
+
+    #[test]
+    fn a_shadow_group_that_gained_a_file_is_not_asked_for_an_equality_test() {
+        let baseline = listing("shadow", "helper", &[CLI_A, CORE], REASON);
+        let tree = [
+            (CORE, function("pub ", "helper", MIN_BODY_LINES, 0)),
+            (CLI_A, function("", "helper", MIN_BODY_LINES, 7)),
+            (CLI_B, function("", "helper", MIN_BODY_LINES, 9)),
+        ];
+        let outcome = found(&tree, &baseline);
+        assert_eq!(outcome.successors.len(), 1, "{outcome:?}");
+        let text = verdict(&outcome).expect_err("fails").to_string();
+        assert!(
+            text.contains("to fix a shadow: call the shared `pub` function")
+                && !text.contains("to fix a clone")
+                && text.contains("a different job from the shared one"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("equal to its original"),
+            "a shadow's body differs from the shared one, so no test can hold it equal: {text}"
+        );
+        let printed = printed_entries(&text);
+        let filled = printed.replace("reason = \"\"", "reason = \"does another job\"");
+        verdict(&found(&tree, &filled)).expect("the entry with a new reason clears the failure");
+    }
+
+    #[test]
+    fn a_new_shadow_is_not_asked_for_an_equality_test() {
+        let shared = function("pub ", "helper", MIN_BODY_LINES, 0);
+        let other = function("", "helper", MIN_BODY_LINES, 7);
+        let text = verdict(&found(&[(CORE, shared), (CLI_A, other)], ""))
+            .expect_err("a new shadow fails")
+            .to_string();
+        assert!(
+            text.contains("a different job from the shared one")
+                && !text.contains("equal to its original"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_group_that_moved_and_gained_a_file_names_every_added_file() {
+        let fourth = "apps/rocm/src/d.rs";
+        let baseline = listing("clone", "helper", &[CLI_A, CLI_B], REASON);
+        let tree = [
+            (CLI_A, long("helper")),
+            (THIRD, long("helper")),
+            (fourth, long("helper")),
+        ];
+        let text = verdict(&found(&tree, &baseline))
+            .expect_err("a copy was added")
+            .to_string();
+        assert!(
+            text.contains(&format!("; added: {THIRD}, {fourth}")),
+            "{text}"
+        );
+        let error = evaluate(&files(&tree), printed_entries(&text))
+            .expect_err("the entry without a reason is refused");
+        assert!(error.to_string().contains("no reason"), "{error}");
     }
 
     #[test]
