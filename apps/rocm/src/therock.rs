@@ -1369,7 +1369,7 @@ mod tests {
         );
         let pointer = with.find("Run `rocm diagnose`").expect(&with);
         let quoted = with.find(line).expect(&with);
-        let examine = with.find("`rocm examine` shows").expect(&with);
+        let examine = with.find("`rocm examine --verbose` shows").expect(&with);
         assert!(examine < pointer && pointer < quoted, "{with}");
         let without =
             undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
