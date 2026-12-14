@@ -291,6 +291,17 @@ fn newest_listed_version(listing_html: &str) -> Option<String> {
 }
 
 /// The text at `url`, read with the CLI's own proxy-aware HTTP agent.
+///
+/// Not `rocm_releases.rs`'s `curl_listing`, which reads the same kind of index
+/// listing, because the two differ in transport and in what a failure means. A
+/// listing that cannot be read here is a warning (`probe` pushes it onto
+/// `warnings` and the run goes on), so one attempt is made and a stall costs 30
+/// seconds per phase. In `resolve_pins_with` a failed read fails the matrix leg,
+/// so `curl_listing` retries three times, bounds each attempt to 60 seconds,
+/// follows `curl`'s own proxy handling and refuses non-UTF-8 text, where this
+/// reads through `rocm_core::http_proxy` (the CLI's proxy rules), caps the body
+/// at `MAX_LISTING_BYTES` and decodes lossily. Sharing one helper would mean a
+/// transport switch with nothing in common behind it.
 fn fetch(url: &str) -> Result<String> {
     let agent = rocm_core::http_proxy::agent_builder(url)
         .timeout_connect(FETCH_TIMEOUT)
