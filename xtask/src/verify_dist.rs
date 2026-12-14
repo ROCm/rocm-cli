@@ -43,8 +43,12 @@
 //!   `path` that a GNU long name contradicts. The script judged the name or size
 //!   `tarfile` chose; this reader refuses the header instead of judging another,
 //!   even when the name it sets is harmless, so it rejects some archives the script
-//!   accepted. A tar archive whose last record is a pax global header is rejected
-//!   too, as the script's `tarfile` rejected it.
+//!   accepted. So is an entry's pax header, or GNU long name, followed by a pax
+//!   global header: the `tar` crate hands the records to the global header, and
+//!   `tarfile` carried them to the entry after it. The script accepted such an
+//!   archive when the name or size the records set was harmless. A tar archive
+//!   whose last record is a pax global header is rejected too, as the script's
+//!   `tarfile` rejected it.
 
 use std::collections::BTreeSet;
 use std::fs;

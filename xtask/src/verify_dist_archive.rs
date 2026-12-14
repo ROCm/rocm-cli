@@ -22,7 +22,10 @@
 //! it, so a tar stream split across members at an entry boundary is one archive.
 //! Its pax headers are read where the `tar` crate and the script's `tarfile` would
 //! choose different names or sizes, and those are refused rather than judged
-//! (`reject_overriding_global_header`, `reject_ambiguous_local_pax`).
+//! (`reject_overriding_global_header`, `reject_ambiguous_local_pax`). So are the
+//! records written for an entry that the reader does not carry to it, because a pax
+//! global header comes between them and the entry
+//! (`reject_extension_lost_to_global_header`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -212,6 +215,12 @@ fn is_sparse_key(key: &[u8]) -> bool {
     key.starts_with(b"GNU.sparse.")
 }
 
+/// Whether a pax record sets what the gate judges an entry by, its name or size,
+/// as `tarfile` reads it.
+fn sets_name_or_size(key: &[u8]) -> bool {
+    matches!(key, b"path" | b"size") || is_sparse_key(key)
+}
+
 /// Refuse a pax global header that sets `path`, `size` or a `GNU.sparse.*` record.
 ///
 /// The script's `tarfile` applied a global header's `path` and `size` (and the
@@ -241,12 +250,48 @@ fn reject_overriding_global_header(
     entry.read_to_end(&mut records)?;
     for record in tar::PaxExtensions::new(&records) {
         let key = record?.key_bytes();
-        if matches!(key, b"path" | b"size") || is_sparse_key(key) {
+        if sets_name_or_size(key) {
             return Err(invalid_pax(format!(
                 "a pax global header sets `{}`, which changes every later entry",
                 String::from_utf8_lossy(key)
             )));
         }
+    }
+    Ok(())
+}
+
+/// Refuse a global header that the extension records written just before it
+/// would govern.
+///
+/// A pax `x` header or GNU long name describes the entry that follows it. The `tar`
+/// crate attaches the ones it has read to the next record it returns, and when that
+/// record is a global header they are cleared with it, so they never reach the
+/// entry after the global header. The script's `tarfile` carries them past the
+/// global header to that entry, so it judged an entry under a `path` or `size` this
+/// reader never applied. Records that set neither, a comment or a long link name,
+/// change nothing the gate judges and pass. A global header's own payload is read
+/// first (see [`reject_overriding_global_header`]), which leaves only the records
+/// carried over from before it for `pax_extensions`.
+fn reject_extension_lost_to_global_header(
+    entry: &mut tar::Entry<'_, impl std::io::Read>,
+) -> std::io::Result<()> {
+    if let Some(records) = entry.pax_extensions()? {
+        for record in records {
+            let key = record?.key_bytes();
+            if sets_name_or_size(key) {
+                return Err(invalid_pax(format!(
+                    "a pax header sets `{}` and is followed by a pax global header, not by the \
+                     entry it governs",
+                    String::from_utf8_lossy(key)
+                )));
+            }
+        }
+    }
+    if entry.path_bytes() != entry.header().path_bytes() {
+        return Err(invalid_pax(
+            "a GNU long name is followed by a pax global header, not by the entry it governs"
+                .to_owned(),
+        ));
     }
     Ok(())
 }
@@ -341,6 +386,7 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
             // A global header that overrides what is judged is refused first.
             EntryType::XGlobalHeader => {
                 reject_overriding_global_header(&mut entry)?;
+                reject_extension_lost_to_global_header(&mut entry)?;
                 ends_in_global_header = true;
                 continue;
             }
@@ -647,15 +693,24 @@ pub(crate) mod fixtures {
 
     /// A GNU long name entry (type `L`): the entry added next is named `name`.
     pub(crate) fn add_tar_gnu_long_name(builder: &mut TarBuilder, name: &str) {
-        let mut data = name.as_bytes().to_vec();
+        add_tar_gnu_long_entry(builder, EntryType::GNULongName, name);
+    }
+
+    /// A GNU long link entry (type `K`): the entry added next links to `target`.
+    pub(crate) fn add_tar_gnu_long_link(builder: &mut TarBuilder, target: &str) {
+        add_tar_gnu_long_entry(builder, EntryType::GNULongLink, target);
+    }
+
+    fn add_tar_gnu_long_entry(builder: &mut TarBuilder, kind: EntryType, text: &str) {
+        let mut data = text.as_bytes().to_vec();
         data.push(0);
         let mut header = Header::new_gnu();
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
-        header.set_entry_type(EntryType::GNULongName);
+        header.set_entry_type(kind);
         builder
-            .append_data(&mut header, "long_name", &data[..])
-            .expect("append long name");
+            .append_data(&mut header, "long_entry", &data[..])
+            .expect("append long entry");
     }
 
     /// A 512-byte block of text where the next member's header would be, written
@@ -800,9 +855,9 @@ mod tests {
 
     use super::fixtures::{
         add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
-        add_tar_global_header_data, add_tar_gnu_long_name, add_tar_pax_global_header,
-        add_tar_pax_local_header, add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar,
-        create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
+        add_tar_global_header_data, add_tar_gnu_long_link, add_tar_gnu_long_name,
+        add_tar_pax_global_header, add_tar_pax_local_header, add_tar_raw_name, add_tar_special,
+        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
     };
     use super::*;
 
@@ -1459,6 +1514,115 @@ mod tests {
                     "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: {needle}"
                 )),
                 "{label}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_followed_by_a_global_header_is_rejected() {
+        // The reader hands the records written before a global header to that
+        // header and clears them there, so they never reach `root/extra`, which the
+        // script's `tarfile` judged under them.
+        let dir = tempfile::tempdir().expect("scratch");
+        let comment_global = |builder: &mut fixtures::TarBuilder| {
+            add_tar_pax_global_header(builder, &[("comment", "global")]);
+        };
+        let rejected: [(&str, AddHeader<'_>, &str); 5] = [
+            (
+                "a pax path, then a global header",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                    comment_global(builder);
+                },
+                "a pax header sets `path` and is followed by a pax global header",
+            ),
+            (
+                "a pax size after a harmless record",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("comment", "x"), ("size", "0")]);
+                    comment_global(builder);
+                },
+                "a pax header sets `size` and is followed by a pax global header",
+            ),
+            (
+                "a pax sparse name",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("GNU.sparse.name", "/etc/evil")]);
+                    comment_global(builder);
+                },
+                "a pax header sets `GNU.sparse.name` and is followed by a pax global header",
+            ),
+            (
+                "a GNU long name",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "/etc/evil");
+                    comment_global(builder);
+                },
+                "a GNU long name is followed by a pax global header",
+            ),
+            (
+                "a pax path and a long name, then a global header",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                    add_tar_gnu_long_name(builder, "root/extra");
+                    comment_global(builder);
+                },
+                "a pax header sets `path` and is followed by a pax global header",
+            ),
+        ];
+        for (label, add_header, needle) in rejected {
+            let path = bundle_with_extra_entry(dir.path(), add_header, true);
+            let text = message(&path);
+            assert!(
+                text.contains(&format!(
+                    "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: {needle}"
+                )),
+                "{label}: {text}"
+            );
+        }
+
+        // What sets neither a name nor a size changes nothing the gate judges.
+        let accepted: [(&str, AddHeader<'_>); 3] = [
+            ("a pax comment", &|builder| {
+                add_tar_pax_local_header(builder, &[("comment", "x")]);
+                comment_global(builder);
+            }),
+            ("a long link name", &|builder| {
+                add_tar_gnu_long_link(builder, "target");
+                comment_global(builder);
+            }),
+            ("no extension at all", &comment_global),
+        ];
+        for (label, add_header) in accepted {
+            let path = bundle_with_extra_entry(dir.path(), add_header, true);
+            validate_archive_contents(&path).unwrap_or_else(|error| panic!("{label}: {error:#}"));
+        }
+
+        // An extension with no entry after it is refused by the reader itself, which
+        // the script's `tarfile` also failed on.
+        let dangling: [AddHeader<'_>; 2] = [
+            &|builder| add_tar_pax_local_header(builder, &[("path", "/etc/evil")]),
+            &|builder| add_tar_gnu_long_name(builder, "/etc/evil"),
+        ];
+        for add_header in dangling {
+            let path = tar_in(dir.path(), |builder| {
+                add_tar_directory(builder, "root");
+                for required in LINUX_REQUIRED {
+                    add_tar_file(
+                        builder,
+                        "root",
+                        required,
+                        LINUX_EXECUTABLES.contains(required),
+                    );
+                }
+                add_header(builder);
+            });
+            let text = message(&path);
+            assert!(
+                text.contains(
+                    "members found describing a future member but no future member found"
+                ),
+                "{text}"
             );
         }
     }
