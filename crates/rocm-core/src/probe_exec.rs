@@ -141,10 +141,26 @@ pub(crate) fn read_host_text(path: &str) -> String {
 ///   today; they stay in the shared candidate list because the runner needs
 ///   them and one list cannot drift from the other.
 pub(crate) fn which(program: &str) -> bool {
-    let dirs = std::env::var_os("PATH")
-        .map(|path| path_dirs(&path))
-        .unwrap_or_default();
-    found_in(&dirs, &tool_path_candidates(program), Path::is_file)
+    which_in(
+        program,
+        &std::env::var_os("PATH").unwrap_or_default(),
+        Path::is_file,
+    )
+}
+
+/// `which` over a given `PATH` value, with the caller deciding which candidate
+/// counts as the tool.
+///
+/// For a caller outside this crate (the repository's `xtask` harness asks it
+/// whether `docker` can be started) and for a test that must not set `PATH`:
+/// everything `which` says about directories, empty entries, a `PATH` that is
+/// not Unicode and the Windows spellings holds here, because `which` is this
+/// function with the process's `PATH` and [`Path::is_file`]. `is_tool` is asked
+/// about each candidate path, directories in order and within one the spellings
+/// in order, and answers whether it is the tool, so a caller that needs more than
+/// a file (an execute bit) says so without walking `PATH` itself.
+pub fn which_in(program: &str, path: &OsStr, is_tool: impl Fn(&Path) -> bool) -> bool {
+    found_in(&path_dirs(path), &tool_path_candidates(program), is_tool)
 }
 
 /// The directories of a `PATH` value, empty entries dropped.
@@ -370,7 +386,7 @@ mod tests {
 /// program to ask about and passes without doing anything.
 #[cfg(test)]
 mod path_lookup_tests {
-    use super::{found_in, path_candidates, path_dirs, which};
+    use super::{found_in, path_candidates, path_dirs, which, which_in};
     use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
@@ -695,6 +711,47 @@ mod path_lookup_tests {
         let bin = empty_dir(scratch.path(), "bin");
         std::fs::create_dir_all(bin.join(PROGRAM)).expect("plant a directory with the name");
         assert!(!ask(Some(&join(&[&bin])), scratch.path()));
+    }
+
+    #[test]
+    fn which_in_searches_the_path_it_is_given_and_not_the_process_s() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let present = dir_holding(scratch.path(), OsStr::new("present"), PROGRAM);
+        let absent = empty_dir(scratch.path(), "absent");
+
+        assert!(which_in(
+            PROGRAM,
+            &join(&[&absent, &present]),
+            Path::is_file
+        ));
+        assert!(!which_in(PROGRAM, &join(&[&absent]), Path::is_file));
+        assert!(
+            !which_in(PROGRAM, OsStr::new(""), Path::is_file),
+            "an empty PATH finds nothing, as an unset one does for `which`"
+        );
+    }
+
+    #[test]
+    fn which_in_lets_the_caller_decide_which_candidate_is_the_tool() {
+        let scratch = tempfile::tempdir().expect("scratch directory");
+        let first = dir_holding(scratch.path(), OsStr::new("first"), PROGRAM);
+        let second = dir_holding(scratch.path(), OsStr::new("second"), PROGRAM);
+        let path = join(&[&first, &second]);
+
+        let asked = RefCell::new(Vec::new());
+        assert!(which_in(PROGRAM, &path, |candidate| {
+            asked.borrow_mut().push(candidate.to_path_buf());
+            candidate.starts_with(&second)
+        }));
+        assert_eq!(
+            *asked.borrow(),
+            [first.join(PROGRAM), second.join(PROGRAM)],
+            "the candidates are asked about in PATH order, up to the first the caller accepts"
+        );
+        assert!(
+            !which_in(PROGRAM, &path, |_| false),
+            "a file the caller rejects is not the tool, however many directories hold it"
+        );
     }
 
     /// The decision this lookup was merged on: an empty `PATH` entry is skipped,

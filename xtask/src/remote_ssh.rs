@@ -21,7 +21,7 @@
 //! against an in-memory stand-in (`tests::StandIn`); [`SshMachine`] is the real
 //! one, which only a run against the container exercises (CI's `remote-ssh` job).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
@@ -771,12 +771,19 @@ impl Machine for SshMachine {
 
 // ── The container ──────────────────────────────────────────────────
 
-/// Whether `name` is an executable file in one of the directories of `path`.
-fn found_in(name: &str, path: &std::ffi::OsStr) -> bool {
-    std::env::split_paths(path).any(|directory| {
-        let candidate = directory.join(name);
-        candidate.is_file() && is_executable(&candidate)
-    })
+/// Whether `path` is a file the harness can run: a regular file that carries an
+/// execute bit where the platform has one.
+fn is_runnable(path: &Path) -> bool {
+    path.is_file() && is_executable(path)
+}
+
+/// Whether `name` can be started from one of the directories of `path`. The walk
+/// of `PATH` is the shared one (`rocm_core::which_in`, the lookup `rocm examine`
+/// uses): it skips empty entries, searches a `PATH` that is not Unicode and, on
+/// Windows, tries the `PATHEXT` spellings. The harness adds only its own test of
+/// what counts as the tool.
+fn on_path_in(name: &str, path: &OsStr) -> bool {
+    rocm_core::which_in(name, path, is_runnable)
 }
 
 #[cfg(unix)]
@@ -794,7 +801,7 @@ const fn is_executable(_path: &Path) -> bool {
 }
 
 fn on_path(name: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|path| found_in(name, &path))
+    on_path_in(name, &std::env::var_os("PATH").unwrap_or_default())
 }
 
 /// The first of `tools` that `present` does not find.
@@ -1723,16 +1730,16 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).expect("chmod");
             assert!(
-                !found_in("docker", dir.path().as_os_str()),
+                !on_path_in("docker", dir.path().as_os_str()),
                 "a file that cannot run is not a tool"
             );
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        assert!(found_in("docker", dir.path().as_os_str()));
-        assert!(!found_in("scp", dir.path().as_os_str()));
+        assert!(on_path_in("docker", dir.path().as_os_str()));
+        assert!(!on_path_in("scp", dir.path().as_os_str()));
         fs::create_dir(dir.path().join("ssh")).expect("mkdir");
         assert!(
-            !found_in("ssh", dir.path().as_os_str()),
+            !on_path_in("ssh", dir.path().as_os_str()),
             "a directory is not a tool"
         );
 
