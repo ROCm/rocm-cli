@@ -4114,9 +4114,11 @@ async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
 
 /// How long the process planted for a reused server stays alive. The serve under
 /// test must find it live when it starts (it decides whether to reuse), and it
-/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
-/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
-/// noticed. 20 s leaves room on a loaded host at either end.
+/// must be gone well before the `--wait` pass it is in could run out its 45 s
+/// budget (`READINESS_WAIT` in `apps/rocm/src/service_launch/readiness.rs`) —
+/// the death itself is noticed within about one poll interval of it happening
+/// (ROCMAI-482), not at the end of that budget. 20 s leaves room on a loaded
+/// host at either end.
 const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
 
 /// Start `sleep` detached from this test process and return its pid.
@@ -4176,8 +4178,10 @@ async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
     // The same arguments as the reuse scenarios, plus `--wait`. The planted
     // service is reused rather than launched, so the GPU-required pre-flight is
     // bypassed and the run reaches `wait_on_existing_service`. Off the executor
-    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
-    // most of a readiness pass.
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait runs
+    // for roughly `REUSED_SERVER_LIFETIME_SECS` before the planted process
+    // exits and ROCMAI-482's liveness check notices within the next poll, not
+    // an instant return like the scenarios above.
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
@@ -5895,10 +5899,13 @@ async fn user_serves_model_requiring_api_key(world: &mut E2eWorld) {
 // without any GPU. Both attach with `--verbose` under piped (non-TTY) stdio,
 // so both exercise `stream_attached_logs_no_tty` and
 // `run_attached_service`'s `AttachOutcome::ServerExited` arm specifically —
-// the ROCMAI-541 code path, not the background-launch readiness wait
-// (covered by unit tests instead: a real HTTP readiness wait never completes
-// early against an engine that never binds a port, so driving that path here
-// would cost the full 45s timeout for no extra coverage).
+// the ROCMAI-541 code path, not the background-launch readiness wait. Unit
+// tests cover that path instead:
+// `wait_for_record_ready_ends_promptly_for_a_record_already_dead_on_disk`
+// (`service_launch/readiness.rs`) for a dead engine, which ROCMAI-482 made
+// fast; for one that stays alive without ever binding a port, a real HTTP
+// readiness wait still runs out the full 45s timeout, which is why driving
+// that case here would cost it for no extra coverage.
 
 /// Engine the scripted-engine scenarios launch under. Lemonade because it
 /// manages its own runtime, so `serve_cmd.rs`'s "no active ROCm runtime

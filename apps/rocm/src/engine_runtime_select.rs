@@ -348,11 +348,14 @@ pub(crate) fn rocm_child_app_path_env(paths: &AppPaths) -> Vec<(&'static str, Os
 /// result seen before `timeout` is what gets returned.
 ///
 /// Polls until `timeout` elapses or `still_alive` reports the engine gone,
-/// invoking `on_tick(elapsed)` once per iteration so a caller can animate a
-/// spinner. Engine-neutral: `service_http_readiness_paths` maps each engine to
-/// the right listing path. `endpoint_api_key` is sent as a bearer token so
-/// both the listing check and the inference probe still succeed against a
-/// public endpoint that requires authentication.
+/// invoking `on_tick(elapsed)` once per iteration that keeps polling — the
+/// iteration that ends the wait early because `still_alive` turned false
+/// returns before calling `on_tick` for it, so a caller does not get a tick
+/// for an iteration it never animates past. Engine-neutral:
+/// `service_http_readiness_paths` maps each engine to the right listing path.
+/// `endpoint_api_key` is sent as a bearer token so both the listing check and
+/// the inference probe still succeed against a public endpoint that requires
+/// authentication.
 ///
 /// `still_alive` is sampled once per poll, after the HTTP probe and before the
 /// 250ms sleep (ROCMAI-482). Without it, an engine that exited after its
@@ -368,6 +371,19 @@ pub(crate) fn rocm_child_app_path_env(paths: &AppPaths) -> Vec<(&'static str, Os
 /// launch path, `ManagedChildLiveness::is_running` on the restart path) to
 /// settle the crash-vs-stop verdict, the same way it does when this returns at
 /// `timeout` instead.
+///
+/// Skipping `on_tick` on that same exiting iteration also skips one sample of
+/// the restart path's `StopWatch` (`service_control.rs`'s
+/// `restart_internal_managed_service_with`) and of the launch path's own
+/// per-tick stop watch. The sample that is skipped was only ever a narrowing
+/// of an already-narrow window, never a closure of it (see `StopWatch`'s own
+/// doc comment): both `finalize_managed_launch_readiness` and
+/// `record_restart_readiness` make a final, independent check after this
+/// returns, through `managed_service_stop_was_requested`, which reads
+/// `ManagedServiceRecord::settled_stop_unix_ms` straight from disk — a durable
+/// field a confirmed stop *moves* its evidence into rather than dropping. So a
+/// stop confirmed on exactly the skipped tick is still caught by that final
+/// check, not lost.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_for_service_http_ready_with_progress(
     engine: &str,
@@ -1049,7 +1065,7 @@ mod tests {
                 // A fixed count, not derived from the wait's own internals:
                 // alive for the first check, reported dead from the second
                 // on, so a regression that stops calling `still_alive` at all
-                // (or calls it more than once per iteration) is caught too.
+                // is caught too.
                 checks < 2
             },
         );
@@ -1069,6 +1085,77 @@ mod tests {
              45s timeout (took {:?})",
             started.elapsed()
         );
+    }
+
+    /// ROCMAI-482: combines the two prior regressions. The model is listed
+    /// (readiness reaches `Listing`) before the engine is reported dead, so
+    /// the dead-engine early exit must carry that `Listing` forward as `best`
+    /// rather than collapsing to `Unreachable` — the value `best` happens to
+    /// be initialized to, and the value every dead-engine test above also
+    /// happens to end on, so none of them would notice the early-exit branch
+    /// returning a hardcoded `Unreachable` instead of `best`.
+    #[test]
+    fn serve_readiness_wait_carries_listing_forward_when_a_listing_engine_dies_mid_poll()
+    -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            while let Ok((mut stream, _)) = listener.accept() {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buffer = [0_u8; 1024];
+                let Ok(read) = stream.read(&mut buffer) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let (status_line, body) = if request.starts_with("POST /v1/chat/completions ") {
+                    ("HTTP/1.1 503 Service Unavailable", r#"{"error":"loading"}"#)
+                } else {
+                    ("HTTP/1.1 200 OK", r#"{"data":[{"id":"Qwen3-0.6B-GGUF"}]}"#)
+                };
+                let _ = write!(
+                    stream,
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            Ok(())
+        });
+
+        let mut checks = 0_u32;
+        let started = std::time::Instant::now();
+        let readiness = wait_for_service_http_ready_with_progress(
+            "vllm",
+            "127.0.0.1",
+            port,
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
+            None,
+            Duration::from_secs(45),
+            &mut |_elapsed| {},
+            &mut || {
+                checks += 1;
+                // Alive long enough for a `Listing` probe to land at least
+                // once before the engine is reported dead.
+                checks < 3
+            },
+        );
+
+        assert_eq!(
+            readiness,
+            EndpointReadiness::Listing,
+            "a model already listed when the engine dies must not be reported \
+             as `Unreachable`"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a dead engine must end the wait almost immediately (took {:?})",
+            started.elapsed()
+        );
+        drop(server);
+        Ok(())
     }
 
     #[test]
