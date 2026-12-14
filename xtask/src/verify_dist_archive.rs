@@ -20,6 +20,9 @@
 //!
 //! A `.tar.gz` is read through every gzip member, as Python's gzip reader reads
 //! it, so a tar stream split across members at an entry boundary is one archive.
+//! Its pax headers are read where the `tar` crate and the script's `tarfile` would
+//! choose different names or sizes, and those are refused rather than judged
+//! (`reject_overriding_global_header`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -197,16 +200,28 @@ fn archive_file_name(archive: &Path) -> String {
 /// keeps a header that claims gigabytes from being read into memory.
 const MAX_GLOBAL_HEADER_BYTES: u64 = 64 * 1024;
 
-/// Refuse a pax global header that sets `path` or `size`.
+fn invalid_pax(message: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+/// Whether a pax key is one of the sparse-file records, `GNU.sparse.name`,
+/// `GNU.sparse.size`, `GNU.sparse.realsize` and the rest. The script's `tarfile`
+/// applied the first as the entry's name and the other two as its size; this
+/// reader ignores every one of them and judges the header's own name and size.
+fn is_sparse_key(key: &[u8]) -> bool {
+    key.starts_with(b"GNU.sparse.")
+}
+
+/// Refuse a pax global header that sets `path`, `size` or a `GNU.sparse.*` record.
 ///
-/// The script's `tarfile` applied a global header's `path` and `size` to every
-/// entry after it, so it judged those entries under the header's name and length
-/// and rejected an absolute or `..` path, a second top-level directory, a repeated
-/// name, or a required file of size 0 that way. This reader yields the header as
-/// metadata and applies neither, so it would judge the entries' own names and sizes
-/// and accept all of those. Refusing the header is at least as strict as the
-/// script, and `cargo xtask package` writes no global header (its `Builder` calls
-/// are in `package.rs`; the test
+/// The script's `tarfile` applied a global header's `path` and `size` (and the
+/// sparse records that stand for them) to every entry after it, so it judged those
+/// entries under the header's name and length and rejected an absolute or `..` path,
+/// a second top-level directory, a repeated name, or a required file of size 0 that
+/// way. This reader yields the header as metadata and applies none of them, so it
+/// would judge the entries' own names and sizes and accept all of those. Refusing
+/// the header is at least as strict as the script, and `cargo xtask package` writes
+/// no global header (its `Builder` calls are in `package.rs`; the test
 /// `a_bundle_built_by_xtask_package_passes_the_gate_that_follows_it` passes a bundle
 /// it built through this reader), so it cannot refuse a bundle `package` builds.
 /// Records that set anything else, such as the `comment` `git archive` writes, are
@@ -214,29 +229,23 @@ const MAX_GLOBAL_HEADER_BYTES: u64 = 64 * 1024;
 fn reject_overriding_global_header(
     entry: &mut tar::Entry<'_, impl std::io::Read>,
 ) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Read};
+    use std::io::Read;
 
     if entry.size() > MAX_GLOBAL_HEADER_BYTES {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "a pax global header holds {} bytes, more than the {MAX_GLOBAL_HEADER_BYTES} read",
-                entry.size()
-            ),
-        ));
+        return Err(invalid_pax(format!(
+            "a pax global header holds {} bytes, more than the {MAX_GLOBAL_HEADER_BYTES} read",
+            entry.size()
+        )));
     }
     let mut records = Vec::new();
     entry.read_to_end(&mut records)?;
     for record in tar::PaxExtensions::new(&records) {
         let key = record?.key_bytes();
-        if matches!(key, b"path" | b"size") {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "a pax global header sets `{}`, which changes every later entry",
-                    String::from_utf8_lossy(key)
-                ),
-            ));
+        if matches!(key, b"path" | b"size") || is_sparse_key(key) {
+            return Err(invalid_pax(format!(
+                "a pax global header sets `{}`, which changes every later entry",
+                String::from_utf8_lossy(key)
+            )));
         }
     }
     Ok(())
@@ -1078,7 +1087,7 @@ mod tests {
                 .expect("a global header that sets nothing judged is metadata");
         }
 
-        let cases: [(&[(&str, &str)], &str); 6] = [
+        let cases: [(&[(&str, &str)], &str); 9] = [
             (&[("path", "/etc/evil")], "path"),
             (&[("path", "../escape/x")], "path"),
             (&[("path", "other-root/x")], "path"),
@@ -1086,6 +1095,10 @@ mod tests {
             (&[("size", "0")], "size"),
             // Not the first record of the header.
             (&[("comment", "global"), ("path", "/etc/evil")], "path"),
+            // `tarfile` read these as the entry's name and size.
+            (&[("GNU.sparse.name", "/etc/evil")], "GNU.sparse.name"),
+            (&[("GNU.sparse.size", "0")], "GNU.sparse.size"),
+            (&[("GNU.sparse.realsize", "0")], "GNU.sparse.realsize"),
         ];
         for (records, key) in cases {
             for after_bundle in [false, true] {

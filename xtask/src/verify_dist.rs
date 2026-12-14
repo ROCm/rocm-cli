@@ -36,11 +36,11 @@
 //!   as it was by the script's `infolist()` walk, but the message does not name
 //!   the path: the `zip` crate keeps one record per name and reports only that a
 //!   repeat exists (see [`crate::verify_dist_archive`]).
-//! - A tar archive holding a pax global header that sets `path` or `size` is
-//!   rejected. The script's `tarfile` applied those to every later entry and judged
-//!   them under it; this reader does not, so it refuses the header instead, even
-//!   when the name it sets is harmless. A tar archive whose last record is a pax
-//!   global header is rejected too, as the script's `tarfile` rejected it.
+//! - A tar archive holding a pax global header that sets `path`, `size` or a
+//!   `GNU.sparse.*` record is rejected. The script's `tarfile` applied those to every
+//!   later entry and judged them under it; this reader does not, so it refuses the
+//!   header instead, even when the name it sets is harmless. A tar archive whose last
+//!   record is a pax global header is rejected too, as the script's `tarfile` rejected it.
 
 use std::collections::BTreeSet;
 use std::fs;
