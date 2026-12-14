@@ -52,7 +52,6 @@ mod tpn;
 mod verify_commits;
 mod verify_dist;
 mod verify_dist_archive;
-mod verify_dist_pax;
 mod verify_dist_trust;
 mod verify_pinned_keys;
 mod workflow_contract;

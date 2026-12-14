@@ -36,29 +36,13 @@
 //!   as it was by the script's `infolist()` walk, but the message does not name
 //!   the path: the `zip` crate keeps one record per name and reports only that a
 //!   repeat exists (see [`crate::verify_dist_archive`]).
-//! - A tar archive is read record by record, and a member's name and size are
-//!   derived the way the script's Python `tarfile` derives them, not taken from
-//!   the `tar` crate's own view of an entry (see [`crate::verify_dist_archive`]).
-//!   Where the two cannot be made to agree the archive is rejected, which rejects
-//!   some archives the script accepted: a pax global header that sets `path`,
-//!   `size` or a `GNU.sparse.*` record, or that follows an entry's pax header or
-//!   GNU long name; and an entry's pax header that repeats `path` or `size`, sets a
-//!   `GNU.sparse.*` record, sets a `path` that a GNU long name contradicts, or sets
-//!   a `size` other than the header's own. The script accepted these when the name
-//!   or size they chose was harmless. A tar archive whose last record is a pax
-//!   global header is rejected too, as the script's `tarfile` rejected it. So is a
-//!   directory header that states a size, because `tarfile` reads the data blocks
-//!   after one as headers where the gate skips them (the script rejected it when
-//!   the blocks held an unsafe entry), and a GNU sparse entry, whose size
-//!   `tarfile` takes from a field the gate does not read (the script accepted one
-//!   whose size was harmless).
-//! - Cases the crate's view got wrong are now read as `tarfile` reads them, so the
-//!   gate no longer takes archives the script rejected: a pax header, GNU long name
-//!   or GNU long link without GNU or ustar magic, or a Solaris `X` pax header, is
-//!   applied to the next entry; a ustar `prefix` is joined to the name whatever the
-//!   header's magic; a GNU long name ends at its first NUL; and an entry with a NUL
-//!   type byte whose own header name ends in a slash is a directory, not a regular
-//!   file.
+//! - A tar archive is accepted only if every header is one `cargo xtask package`
+//!   writes: a GNU header for a regular file or a directory, plain octal numbers,
+//!   a correct checksum, and nothing else (see [`crate::verify_dist_archive`]).
+//!   This rejects what the script accepted: a name longer than 100 bytes, any pax
+//!   or GNU extension header, any entry that is not a file or a directory, a number
+//!   in a form other than plain octal, and a header that is not a GNU one. A
+//!   bundle built by `package` uses none of them.
 //! - A member name must be one string to the script's Python, or the archive is
 //!   rejected (the invariant in [`crate::verify_dist_archive`]): a tar or zip name
 //!   that is not valid UTF-8 or holds a NUL, and a zip name that is neither ASCII
@@ -68,18 +52,6 @@
 //!   byte and a zip name repeated after a NUL, which the script rejected. It now
 //!   also rejects some archives the script accepted: a bundle whose single root is
 //!   not UTF-8, an unflagged non-ASCII zip name, and a name ending in a backslash.
-//! - A pax header whose records do not fit `tarfile`'s grammar (a signed length, a
-//!   blank line, a record with no newline, a length that is wrong, data that is not
-//!   padding after the records) is rejected, local or global. The script's
-//!   `tarfile` ends the archive at such a header without an error (3.13), so it
-//!   accepted the members before it and never saw the rest; another Python
-//!   version may read the records before the bad one and judge what follows. The
-//!   gate used the `tar` crate's parser, which reads some of these payloads and
-//!   skips the records after a blank line. The padding after an extension record's
-//!   data is read as part of it, as `tarfile` reads it: the script rejected an
-//!   archive whose padding held a pax record naming an unsafe path, or ending a
-//!   long name in an unsafe one, which the gate read only up to the data and
-//!   accepted. A padding that holds anything but NULs after the records is refused.
 //! - A file name the gate compares must be valid UTF-8 too: an archive, or a
 //!   publishable file in `dist`, whose name is not is rejected. The gate compared a
 //!   lossy copy of it, so a sidecar could record the copy and be taken to name an
