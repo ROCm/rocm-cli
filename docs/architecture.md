@@ -813,6 +813,7 @@ Repository tasks, run through the workspace alias `cargo xtask <command>`: relea
 | [`verify_commits.rs`](../xtask/src/verify_commits.rs) | `cargo xtask verify-commits`: checks that every commit in a range is signed and carries a DCO `Signed-off-by` trailer, or only that signing is configured. | flat |
 | [`verify_pinned_keys.rs`](../xtask/src/verify_pinned_keys.rs) | `cargo xtask verify-pinned-keys`: checks that the public keys pinned in the installers and the CLI match the canonical keys under `docs/keys/`. | flat |
 | [`workflow_contract.rs`](../xtask/src/workflow_contract.rs) | Source-scan tests over the GitHub workflow files, the local actions under `.github/actions/` and CI scripts: path classification of the `changes` jobs, action pinning, lane placement and concurrency groups, runner labels, timeouts, permissions and other CI invariants, including that CI lints and runs every crate's `e2e-test-hooks`-only tests, found by walking the module tree [`module_size.rs`](../xtask/src/module_size.rs) walks. | flat |
+| [`xfail_hint.rs`](../xtask/src/xfail_hint.rs) | `cargo xtask xfail-hint`: the advisory pull-request note that names a referenced bug which still has an expected-failure row in `tests/e2e-cucumber/expectations.toml`. It reads only each row's `bug` field with `toml`, not the e2e crate's matrix parser, so xtask takes no dependency on that crate; a test holds its reading of the committed matrix to the rows the file carries. | flat |
 
 Boundaries:
 

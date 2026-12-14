@@ -52,6 +52,7 @@ mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;
 mod workflow_contract;
+mod xfail_hint;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -440,6 +441,22 @@ pub(crate) enum Command {
         /// (excluding `third_party/`) are checked.
         files: Vec<PathBuf>,
     },
+    /// Print an advisory note when a pull request references a bug that still
+    /// has an expected-failure row in `tests/e2e-cucumber/expectations.toml`.
+    /// Never fails a pull request over its content; CI appends the output to the
+    /// job summary.
+    XfailHint {
+        /// Pull request title.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        title: String,
+        /// Pull request body.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        body: String,
+        /// File holding the pull request's commit messages. Ignored when the file
+        /// does not exist.
+        #[arg(long)]
+        commits_file: Option<PathBuf>,
+    },
 }
 
 fn run() -> Result<()> {
@@ -552,6 +569,11 @@ fn run() -> Result<()> {
             target_dir,
         } => smoke::run(profile, skip_build, target_dir)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
+        Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } => xfail_hint::run(&title, &body, commits_file.as_deref())?,
     }
     Ok(())
 }
@@ -646,5 +668,52 @@ mod tests {
     fn pre_push_check_takes_rerun_and_defaults_to_off() {
         assert!(rerun(&["xtask", "pre-push-check", "test", "--rerun"]));
         assert!(!rerun(&["xtask", "pre-push-check", "test"]));
+    }
+
+    /// CI passes the pull request's own text as the values, and a body that opens
+    /// with a markdown bullet or a title that opens with `-` must be taken as the
+    /// value, not read as a flag.
+    #[test]
+    fn xfail_hint_takes_text_that_starts_with_a_hyphen_as_its_value() {
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "xfail-hint",
+            "--title",
+            "--not-a-flag",
+            "--body",
+            "- first bullet",
+            "--commits-file",
+            "/tmp/commits.txt",
+        ])
+        .expect("the arguments parse");
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = cli.command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(title, "--not-a-flag");
+        assert_eq!(body, "- first bullet");
+        assert_eq!(
+            commits_file,
+            Some(std::path::PathBuf::from("/tmp/commits.txt"))
+        );
+
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = Cli::try_parse_from(["xtask", "xfail-hint"])
+            .expect("every argument is optional")
+            .command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(
+            (title.as_str(), body.as_str(), commits_file),
+            ("", "", None)
+        );
     }
 }
