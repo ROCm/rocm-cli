@@ -1481,38 +1481,25 @@ fn installed_runtime_manifest(world: &E2eWorld) -> (std::path::PathBuf, serde_js
     (manifest_path, manifest)
 }
 
-/// What the runtime's own interpreter printed for `args`, failing with
-/// everything it said when it exits non-zero.
+/// What the runtime's own interpreter printed for `args`. It runs under the
+/// probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2 minutes by default), and a hang,
+/// a non-zero exit, no output or a stdout a child still holds open fails the
+/// step with what the interpreter said: the GPU lane runs one scenario at a
+/// time, so an unbounded wait here would stall every scenario after it.
 fn runtime_python_output(manifest: &serde_json::Value, args: &[&str]) -> String {
     let python = manifest
         .get("python_executable")
         .and_then(serde_json::Value::as_str)
         .expect("wheel runtime manifest has no python_executable");
-    let output = std::process::Command::new(python)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("failed to run the runtime's interpreter {python}: {error}")
-        });
-    assert!(
-        output.status.success(),
-        "`{python} {}` failed:\nstdout:\n{}\nstderr:\n{}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[then("the runtime's SDK reports a version and its GPU targets")]
 async fn assert_runtime_sdk_reports_version_and_targets(world: &mut E2eWorld) {
     let (_, manifest) = installed_runtime_manifest(world);
     for subcommand in ["version", "targets"] {
-        let output = runtime_python_output(&manifest, &["-m", "rocm_sdk", subcommand]);
-        assert!(
-            !output.trim().is_empty(),
-            "`python -m rocm_sdk {subcommand}` printed nothing in the freshly installed runtime"
-        );
+        runtime_python_output(&manifest, &["-m", "rocm_sdk", subcommand]);
     }
 }
 
@@ -1609,27 +1596,15 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
         "default SDK install requested the toolchain: {rocm_spec}"
     );
 
-    let python = manifest
-        .get("python_executable")
-        .and_then(serde_json::Value::as_str)
-        .expect("wheel runtime manifest has no python_executable");
-    let output = std::process::Command::new(python)
-        .args([
+    let output = runtime_python_output(
+        &manifest,
+        &[
             "-c",
             "import importlib.metadata as m; print('present' if any(d.metadata['Name'].lower() == 'rocm-sdk-devel' for d in m.distributions()) else 'absent')",
-        ])
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("failed to inspect the installed runtime with {python}: {error}")
-        });
-    assert!(
-        output.status.success(),
-        "failed to enumerate installed runtime packages:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        ],
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output.trim(),
         "absent",
         "default SDK install pulled rocm-sdk-devel back transitively"
     );

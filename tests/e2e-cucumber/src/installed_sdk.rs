@@ -12,8 +12,12 @@
 //! library can have unit tests that run on a host with no GPU.
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::Value;
+
+use crate::capability::{self, ProbeError};
 
 /// The libraries `rocm_sdk` has to resolve in a working install.
 pub const SDK_LIBRARIES: [&str; 2] = ["amdhip64", "hipblas"];
@@ -193,6 +197,37 @@ pub fn distribution_problems(output: &str, names: &[&str]) -> Vec<String> {
         .filter(|name| string_at(&versions, name).is_none_or(str::is_empty))
         .map(|name| format!("the runtime reports no installed version of {name}: {versions}"))
         .collect()
+}
+
+/// Run the runtime's interpreter `python` with `args` and return its stdout, or
+/// why there is none.
+///
+/// It has the deadline a `rocm` probe has ([`capability::probe_timeout_from_env`]
+/// over [`capability::PROBE_TIMEOUT_ENV`]), so a hung interpreter fails the step
+/// with a named reason instead of holding up the GPU lane, which runs one
+/// scenario at a time.
+pub fn interpreter_output(python: &str, args: &[&str]) -> Result<String, ProbeError> {
+    let timeout = capability::probe_timeout_from_env(
+        std::env::var_os(capability::PROBE_TIMEOUT_ENV).as_deref(),
+    );
+    interpreter_output_within(python, args, timeout, capability::PROBE_DRAIN_GRACE)
+}
+
+/// [`interpreter_output`] with the deadline and drain grace passed in, so a
+/// test can name them without setting an environment variable.
+pub fn interpreter_output_within(
+    python: &str,
+    args: &[&str],
+    timeout: Duration,
+    grace: Duration,
+) -> Result<String, ProbeError> {
+    let mut command = Command::new(python);
+    command.args(args);
+    let label = std::iter::once(python)
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>()
+        .join(" ");
+    capability::probe_command(&label, command, timeout, grace)
 }
 
 #[cfg(test)]
@@ -427,19 +462,12 @@ mod tests {
         // The control character is what Rust's `{:?}` writes as `\u{1}`, which
         // Python does not read as that character.
         let text = format!("{WINDOWS_PATH}\u{1}");
-        let output = Command::new(python)
-            .args([
-                "-c",
-                &format!("import sys; sys.stdout.write({})", python_literal(&text)),
-            ])
-            .output()
-            .expect("run the interpreter");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        let stdout = host_probe(
+            python,
+            &format!("import sys; sys.stdout.write({})", python_literal(&text)),
+            None,
         );
-        assert_eq!(String::from_utf8_lossy(&output.stdout), text);
+        assert_eq!(stdout, text);
     }
 
     #[test]
@@ -487,11 +515,135 @@ mod tests {
     /// for real.
     fn host_python() -> Option<&'static str> {
         ["python3", "python"].into_iter().find(|candidate| {
-            Command::new(candidate)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success())
+            let mut command = Command::new(candidate);
+            command.arg("--version");
+            capability::output_within(command, TEST_DEADLINE, capability::PROBE_DRAIN_GRACE)
+                .is_ok_and(|finished| {
+                    matches!(finished, capability::Finished::Exited { output, .. }
+                        if output.status.success())
+                })
         })
+    }
+
+    /// Longer than any of these snippets takes, short enough that a wedged host
+    /// interpreter fails the test rather than the unit-test run.
+    const TEST_DEADLINE: Duration = Duration::from_mins(1);
+
+    /// `python -c code` under [`TEST_DEADLINE`], with `PYTHONPATH` set when a
+    /// stand-in module folder is given; its stdout, or a failed test naming why
+    /// there is none.
+    fn host_probe(python: &str, code: &str, pythonpath: Option<&Path>) -> String {
+        let mut command = Command::new(python);
+        command.args(["-c", code]);
+        if let Some(path) = pythonpath {
+            command.env("PYTHONPATH", path);
+        }
+        capability::probe_command(
+            python,
+            command,
+            TEST_DEADLINE,
+            capability::PROBE_DRAIN_GRACE,
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// `python -c code` through [`interpreter_output_within`], the call the
+    /// scenario steps make, with the deadline and grace a test wants.
+    fn run_interpreter(
+        python: &str,
+        code: &str,
+        timeout: Duration,
+        grace: Duration,
+    ) -> Result<String, ProbeError> {
+        interpreter_output_within(python, &["-c", code], timeout, grace)
+    }
+
+    #[test]
+    fn an_interpreter_that_prints_is_read_whole() {
+        let Some(python) = host_python() else { return };
+        let stdout = run_interpreter(
+            python,
+            "print('ok')",
+            TEST_DEADLINE,
+            capability::PROBE_DRAIN_GRACE,
+        )
+        .expect("a printing interpreter is read");
+        assert_eq!(stdout.trim(), "ok");
+    }
+
+    #[test]
+    fn a_hung_interpreter_fails_at_the_deadline_instead_of_waiting() {
+        let Some(python) = host_python() else { return };
+        let started = std::time::Instant::now();
+        let error = run_interpreter(
+            python,
+            "import time; time.sleep(60)",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .expect_err("a sleeping interpreter has no output");
+        assert!(
+            matches!(error, ProbeError::Timeout { after, .. } if after == Duration::from_secs(1)),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the step waited {:?} for a 1 s deadline",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interpreter_whose_child_holds_its_stdout_is_not_read_as_finished() {
+        let Some(python) = host_python() else { return };
+        // The child inherits stdout and outlives the interpreter, which exits 0
+        // having printed: the output cannot be known to be whole.
+        let code = "import subprocess, sys; print('partial', flush=True); \
+                    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])";
+        let error = run_interpreter(python, code, TEST_DEADLINE, Duration::from_millis(500))
+            .expect_err("an open stdout is not a finished probe");
+        assert!(
+            matches!(error, ProbeError::OutputNotClosed { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_interpreter_that_fails_reports_its_exit_and_stderr() {
+        let Some(python) = host_python() else { return };
+        let error = run_interpreter(
+            python,
+            "import sys; sys.stderr.write('no rocm_sdk here'); sys.exit(3)",
+            TEST_DEADLINE,
+            capability::PROBE_DRAIN_GRACE,
+        )
+        .expect_err("a failing interpreter has no output");
+        assert!(
+            matches!(&error, ProbeError::Exit { stderr_tail, .. }
+                if stderr_tail.contains("no rocm_sdk here")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_interpreter_that_prints_nothing_is_an_error_not_an_empty_answer() {
+        let Some(python) = host_python() else { return };
+        let error = run_interpreter(python, "pass", TEST_DEADLINE, capability::PROBE_DRAIN_GRACE)
+            .expect_err("no output is no answer");
+        assert!(matches!(error, ProbeError::EmptyOutput { .. }), "{error}");
+    }
+
+    #[test]
+    fn an_interpreter_that_is_not_there_fails_to_start() {
+        let error = interpreter_output_within(
+            "this-interpreter-does-not-exist",
+            &["-c", "print(1)"],
+            TEST_DEADLINE,
+            capability::PROBE_DRAIN_GRACE,
+        )
+        .expect_err("nothing to run");
+        assert!(matches!(error, ProbeError::Spawn { .. }), "{error}");
     }
 
     #[test]
@@ -513,17 +665,7 @@ mod tests {
             ),
         )
         .expect("write the stand-in rocm_sdk");
-        let output = Command::new(python)
-            .args(["-c", &library_discovery_code(&SDK_LIBRARIES)])
-            .env("PYTHONPATH", &site)
-            .output()
-            .expect("run the interpreter");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stdout = host_probe(python, &library_discovery_code(&SDK_LIBRARIES), Some(&site));
         assert_eq!(
             library_discovery_problems(&stdout, &SDK_LIBRARIES),
             Vec::<String>::new(),
@@ -547,17 +689,7 @@ mod tests {
             )
             .expect("write the metadata");
         }
-        let output = Command::new(python)
-            .args(["-c", &distribution_probe_code(&names)])
-            .env("PYTHONPATH", dir.path())
-            .output()
-            .expect("run the interpreter");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stdout = host_probe(python, &distribution_probe_code(&names), Some(dir.path()));
         assert_eq!(
             distribution_problems(&stdout, &names),
             Vec::<String>::new(),
