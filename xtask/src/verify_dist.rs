@@ -46,12 +46,19 @@
 //!   `GNU.sparse.*` record, sets a `path` that a GNU long name contradicts, or sets
 //!   a `size` other than the header's own. The script accepted these when the name
 //!   or size they chose was harmless. A tar archive whose last record is a pax
-//!   global header is rejected too, as the script's `tarfile` rejected it.
-//! - Three cases the crate's view got wrong are now read as `tarfile` reads them,
-//!   so the gate no longer takes archives the script rejected: a pax header, GNU
-//!   long name or GNU long link without GNU or ustar magic, or a Solaris `X` pax
-//!   header, is applied to the next entry; a ustar `prefix` is joined to the name
-//!   whatever the header's magic; a GNU long name ends at its first NUL.
+//!   global header is rejected too, as the script's `tarfile` rejected it. So is a
+//!   directory header that states a size, because `tarfile` reads the data blocks
+//!   after one as headers where the gate skips them (the script rejected it when
+//!   the blocks held an unsafe entry), and a GNU sparse entry, whose size
+//!   `tarfile` takes from a field the gate does not read (the script accepted one
+//!   whose size was harmless).
+//! - Cases the crate's view got wrong are now read as `tarfile` reads them, so the
+//!   gate no longer takes archives the script rejected: a pax header, GNU long name
+//!   or GNU long link without GNU or ustar magic, or a Solaris `X` pax header, is
+//!   applied to the next entry; a ustar `prefix` is joined to the name whatever the
+//!   header's magic; a GNU long name ends at its first NUL; and an entry with a NUL
+//!   type byte whose own header name ends in a slash is a directory, not a regular
+//!   file.
 
 use std::collections::BTreeSet;
 use std::fs;

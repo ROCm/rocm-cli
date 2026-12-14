@@ -31,7 +31,10 @@
 //! archive is refused: a pax global header that sets `path`, `size` or a
 //! `GNU.sparse.*` record, one that follows an entry's extension records, repeated
 //! `path` or `size` records, a `GNU.sparse.*` record, a pax `path` that contradicts
-//! a GNU long name, and a pax `size` that is not the header's own.
+//! a GNU long name, a pax `size` that is not the header's own, a directory header
+//! that states a size, and a GNU sparse entry. An entry's type is read as `tarfile`
+//! reads it as well: a NUL type byte with a trailing slash on the header's own name is
+//! a directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -222,6 +225,7 @@ const PAX_LOCAL: u8 = b'x';
 /// crate does not know it.
 const PAX_LOCAL_SOLARIS: u8 = b'X';
 const PAX_GLOBAL: u8 = b'g';
+const GNU_SPARSE: u8 = b'S';
 
 fn invalid_pax(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
@@ -404,7 +408,8 @@ fn read_member(
 ) -> std::io::Result<Member> {
     let header = entry.header();
     let block = header.as_bytes();
-    let mut name = until_nul(&block[NAME]).to_vec();
+    let header_name = until_nul(&block[NAME]);
+    let mut name = header_name.to_vec();
     let prefix = until_nul(&block[PREFIX]);
     if !prefix.is_empty() {
         let mut joined = prefix.to_vec();
@@ -440,16 +445,41 @@ fn read_member(
             size = pax_size;
         }
     }
-    let kind = match header.entry_type() {
-        EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => Kind::File,
-        EntryType::Directory => Kind::Directory,
-        EntryType::Char
-        | EntryType::Block
-        | EntryType::Fifo
-        | EntryType::Symlink
-        | EntryType::Link => Kind::Special,
-        _ => Kind::Other,
+    let typeflag = block[TYPEFLAG];
+    if typeflag == GNU_SPARSE {
+        return Err(invalid_pax(
+            "a GNU sparse entry, whose size `tarfile` takes from a header field and whose \
+             extra header blocks it reads, which this reader does not"
+                .to_owned(),
+        ));
+    }
+    // A NUL type byte is a regular file to the `tar` crate. `tarfile` reads one whose
+    // own header name ends in a slash as a directory, the V7 form of one, and looks at
+    // no other name: not the prefix, a long name or a pax path.
+    let legacy_directory = typeflag == 0 && header_name.ends_with(b"/");
+    let kind = if legacy_directory {
+        Kind::Directory
+    } else {
+        match header.entry_type() {
+            EntryType::Regular | EntryType::Continuous => Kind::File,
+            EntryType::Directory => Kind::Directory,
+            EntryType::Char
+            | EntryType::Block
+            | EntryType::Fifo
+            | EntryType::Symlink
+            | EntryType::Link => Kind::Special,
+            _ => Kind::Other,
+        }
     };
+    // This reader skips a header's data blocks whatever its type. `tarfile` skips them
+    // only for a regular file or a type it does not know, so after a directory with data
+    // it reads the blocks as headers, and the entries in them are ones the gate never saw.
+    if kind == Kind::Directory && size > 0 {
+        return Err(invalid_pax(format!(
+            "a directory header states a size of {size}: `tarfile` reads the data blocks after it \
+             as headers where this reader skips them"
+        )));
+    }
     Ok(Member {
         name: String::from_utf8_lossy(&name).into_owned(),
         kind,
@@ -849,6 +879,15 @@ pub(crate) mod fixtures {
         record: &RawRecord<'_>,
         data: &[u8],
     ) {
+        builder
+            .get_mut()
+            .write_all(&raw_record_bytes(record, data))
+            .expect("write record");
+    }
+
+    /// The bytes of [`add_tar_raw_record`], for a record that is itself the data of
+    /// another one.
+    pub(crate) fn raw_record_bytes(record: &RawRecord<'_>, data: &[u8]) -> Vec<u8> {
         let mut block = [0_u8; 512];
         let mut put = |at: usize, bytes: &[u8]| block[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, record.name.as_bytes());
@@ -863,11 +902,10 @@ pub(crate) mod fixtures {
         put(345, record.prefix.as_bytes());
         let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
         block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        let writer = builder.get_mut();
-        writer.write_all(&block).expect("write header");
-        writer.write_all(data).expect("write data");
-        let padding = (512 - data.len() % 512) % 512;
-        writer.write_all(&vec![0; padding]).expect("write padding");
+        let mut bytes = block.to_vec();
+        bytes.extend_from_slice(data);
+        bytes.resize(512 + data.len().div_ceil(512) * 512, 0);
+        bytes
     }
 
     /// A record of `entry_type` holding `data`, written as the header bytes a hostile
@@ -1065,7 +1103,7 @@ mod tests {
         add_tar_gnu_long_link, add_tar_gnu_long_name, add_tar_pax_global_header,
         add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record, add_tar_special,
         add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, pax_data,
-        raw_zip,
+        raw_record_bytes, raw_zip,
     };
     use super::*;
 
@@ -1892,14 +1930,137 @@ mod tests {
 
     /// The bundle's directory and every required file, with nothing after them.
     fn add_bundle(builder: &mut fixtures::TarBuilder) {
+        add_bundle_except(builder, "");
+    }
+
+    /// The same without the required file `skipped`, which a test writes itself.
+    fn add_bundle_except(builder: &mut fixtures::TarBuilder, skipped: &str) {
         add_tar_directory(builder, "root");
-        for required in LINUX_REQUIRED {
+        for required in LINUX_REQUIRED
+            .iter()
+            .filter(|required| **required != skipped)
+        {
             add_tar_file(
                 builder,
                 "root",
                 required,
                 LINUX_EXECUTABLES.contains(required),
             );
+        }
+    }
+
+    /// A case of `a_type_is_read_as_tarfile_reads_it`: the label, the required file the
+    /// record replaces, a long name written before it, the record and its data, and the
+    /// text the rejection holds (`None` where the archive is valid).
+    type TypeRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        RawRecord<'a>,
+        &'a [u8],
+        Option<&'a str>,
+    );
+
+    #[test]
+    fn a_type_is_read_as_tarfile_reads_it() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let content: &[u8] = b"test content for the file\n";
+        let size = content.len() as u64;
+        // A whole record, as the data of a directory header: `tarfile` reads it as the
+        // next header, and this reader skipped it.
+        let hidden = raw_record_bytes(&RawRecord::file("/etc/evil", 7), b"hidden\n");
+        let hidden_size = hidden.len() as u64;
+        let record = |name, typeflag, size, magic| RawRecord {
+            typeflag,
+            magic,
+            mode: 0o755,
+            ..RawRecord::file(name, size)
+        };
+        // Each row replaces the required file `skipped` (or adds one) with a record.
+        let rows: [TypeRow<'_>; 8] = [
+            (
+                "a legacy directory in the place of a required executable",
+                "bin/rocm",
+                None,
+                record("root/bin/rocm/", 0, 0, USTAR_MAGIC),
+                b"",
+                Some("is missing bin/rocm"),
+            ),
+            (
+                "the same with data after it",
+                "bin/rocm",
+                None,
+                record("root/bin/rocm/", 0, size, USTAR_MAGIC),
+                content,
+                Some("a directory header states a size of 26"),
+            ),
+            (
+                "a legacy directory that is not a required file",
+                "",
+                None,
+                record("root/sub/", 0, 0, USTAR_MAGIC),
+                b"",
+                None,
+            ),
+            (
+                "a file with a NUL type byte",
+                "README.md",
+                None,
+                record("root/README.md", 0, size, USTAR_MAGIC),
+                content,
+                None,
+            ),
+            (
+                "a regular file whose name ends in a slash",
+                "README.md",
+                None,
+                record("root/README.md/", b'0', size, USTAR_MAGIC),
+                content,
+                None,
+            ),
+            (
+                "a NUL-type file whose long name, not its own, ends in a slash",
+                "README.md",
+                Some("root/README.md/"),
+                record("root/README.md", 0, size, USTAR_MAGIC),
+                content,
+                None,
+            ),
+            (
+                "a directory header with data that holds an entry",
+                "",
+                None,
+                record("root/sub", b'5', hidden_size, USTAR_MAGIC),
+                &hidden,
+                Some("a directory header states a size of 1024"),
+            ),
+            (
+                "a GNU sparse entry",
+                "README.md",
+                None,
+                record("root/README.md", b'S', size, GNU_MAGIC),
+                content,
+                Some("a GNU sparse entry"),
+            ),
+        ];
+        for (label, skipped, long_name, record, data, expected) in rows {
+            let path = tar_in(dir.path(), |builder| {
+                add_bundle_except(builder, skipped);
+                if let Some(long_name) = long_name {
+                    add_tar_gnu_long_name(builder, long_name);
+                }
+                add_tar_raw_record(builder, &record, data);
+            });
+            match expected {
+                None => {
+                    validate_archive_contents(&path)
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
         }
     }
 
