@@ -11,7 +11,8 @@
 //! - **Automatic** (`--port` omitted) is accepted only on the canonical default
 //!   loopback host `127.0.0.1`, and scans [`AUTO_PORT_FIRST`]..=[`AUTO_PORT_LAST`]
 //!   for a candidate that is neither reserved by a live managed service nor
-//!   occupied on the OS.
+//!   occupied on the OS. [`AUTO_PORT_RANGE_ENV`] moves that window for one
+//!   process (see [`AutoPortRange`]).
 //! - **Explicit on canonical loopback** goes through the same reservation and
 //!   OS preflight, so a collision fails immediately with a clear message instead
 //!   of surfacing as an engine bind error minutes into startup.
@@ -33,9 +34,71 @@ use std::io;
 pub(crate) const AUTO_PORT_FIRST: u16 = DEFAULT_LOCAL_PORT;
 /// Number of candidates *after* the first one. The scanned range is inclusive on
 /// both ends: `11435..=11535`, 101 candidates.
-pub(crate) const AUTO_PORT_SPAN: u16 = 100;
+pub(crate) const AUTO_PORT_SPAN: u16 = rocm_core::AUTO_SERVE_PORT_SPAN;
 /// Last automatic candidate.
 pub(crate) const AUTO_PORT_LAST: u16 = AUTO_PORT_FIRST + AUTO_PORT_SPAN;
+
+/// Environment variable that replaces the automatic scan window for one
+/// process, as `FIRST-LAST` (both inclusive, each 1-65535, `FIRST` not above
+/// `LAST`). Unset or empty keeps `AUTO_PORT_FIRST`-`AUTO_PORT_LAST`. A value
+/// that does not parse fails an automatic `rocm serve` instead of being
+/// ignored: a scan that quietly ran over the default window would bind ports
+/// the caller set the variable to stay out of.
+///
+/// It exists for hosts where several runs share one network namespace (a
+/// GPU container with host networking): each run is given its own block of
+/// ports and sets this to that block, so an automatic serve never lands on
+/// another run's port. An explicit `--port` ignores it.
+pub(crate) const AUTO_PORT_RANGE_ENV: &str = rocm_core::SERVE_PORT_RANGE_ENV;
+
+/// The inclusive window an automatic `rocm serve` scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AutoPortRange {
+    pub(crate) first: u16,
+    pub(crate) last: u16,
+}
+
+impl AutoPortRange {
+    /// The window every run scans when [`AUTO_PORT_RANGE_ENV`] is not set.
+    pub(crate) const DEFAULT: Self = Self {
+        first: AUTO_PORT_FIRST,
+        last: AUTO_PORT_LAST,
+    };
+
+    /// Read the window from a value of [`AUTO_PORT_RANGE_ENV`]: `None`, or a
+    /// value that is empty after trimming, is the default window.
+    ///
+    /// # Errors
+    /// Returns a message naming the variable for anything but `FIRST-LAST`.
+    pub(crate) fn from_env_value(value: Option<&str>) -> Result<Self, String> {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::DEFAULT);
+        };
+        let invalid = || {
+            format!(
+                "{AUTO_PORT_RANGE_ENV} must be FIRST-LAST, two ports between 1 and 65535 with \
+                 FIRST not above LAST, got '{value}'"
+            )
+        };
+        let (first, last) = value.split_once('-').ok_or_else(invalid)?;
+        let first = parse_serve_port(first).map_err(|_| invalid())?;
+        let last = parse_serve_port(last).map_err(|_| invalid())?;
+        if first > last {
+            return Err(invalid());
+        }
+        Ok(Self { first, last })
+    }
+
+    const fn ports(self) -> std::ops::RangeInclusive<u16> {
+        self.first..=self.last
+    }
+}
+
+/// The current value of [`AUTO_PORT_RANGE_ENV`]. A value that is not valid
+/// Unicode reads as set-but-invalid, so it is refused rather than ignored.
+pub(crate) fn auto_port_range_env_value() -> Option<String> {
+    std::env::var_os(AUTO_PORT_RANGE_ENV).map(|value| value.to_string_lossy().into_owned())
+}
 
 /// The one phrase used wherever a port must be described *before* it is
 /// resolved. Defined in `rocm-dash-core`, which the Dash approval card also
@@ -105,9 +168,23 @@ pub(crate) fn parse_serve_port(value: &str) -> Result<u16, String> {
 /// Reject an automatic request on a host this policy cannot preflight, before
 /// any engine resolution or side effect happens.
 ///
+/// An automatic request also fails here when [`AUTO_PORT_RANGE_ENV`] holds a
+/// value that is not a window, so the mistake shows before a model is resolved
+/// or an engine prepared, not when the port is finally leased.
+///
 /// # Errors
-/// Fails when `--port` was omitted for anything but the canonical loopback host.
+/// Fails when `--port` was omitted for anything but the canonical loopback host,
+/// or for a malformed window.
 pub(crate) fn validate_port_request(host: &str, request: PortRequest) -> Result<()> {
+    validate_port_request_in(host, request, auto_port_range_env_value().as_deref())
+}
+
+/// [`validate_port_request`] with the value of [`AUTO_PORT_RANGE_ENV`] passed in.
+fn validate_port_request_in(
+    host: &str,
+    request: PortRequest,
+    range_env: Option<&str>,
+) -> Result<()> {
     if request.is_auto() && !rocm_core::is_canonical_loopback_host(host) {
         bail!(
             "`rocm serve --host {host}` needs an explicit `--port <1-65535>`. Automatic port \
@@ -115,6 +192,9 @@ pub(crate) fn validate_port_request(host: &str, request: PortRequest) -> Result<
              can prove a port is free before launching; on any other address the engine owns \
              the bind."
         );
+    }
+    if request.is_auto() {
+        AutoPortRange::from_env_value(range_env).map_err(anyhow::Error::msg)?;
     }
     Ok(())
 }
@@ -207,6 +287,24 @@ pub(crate) fn resolve_serve_port(
     reserved: &[ReservedPort],
     probe: &mut dyn FnMut(u16) -> io::Result<LoopbackPortLease>,
 ) -> Result<LoopbackPortLease> {
+    resolve_serve_port_in(
+        host,
+        request,
+        reserved,
+        probe,
+        auto_port_range_env_value().as_deref(),
+    )
+}
+
+/// [`resolve_serve_port`] with the value of [`AUTO_PORT_RANGE_ENV`] passed in,
+/// so a test drives the window without touching the process environment.
+fn resolve_serve_port_in(
+    host: &str,
+    request: PortRequest,
+    reserved: &[ReservedPort],
+    probe: &mut dyn FnMut(u16) -> io::Result<LoopbackPortLease>,
+    range_env: Option<&str>,
+) -> Result<LoopbackPortLease> {
     if !rocm_core::is_canonical_loopback_host(host) {
         // Custom host: an explicit port passes through untouched so bind success
         // or failure stays engine-owned. Automatic is refused here as well as in
@@ -240,10 +338,17 @@ pub(crate) fn resolve_serve_port(
                 // model/engine resolution first.
                 bail!("{}", reserved_message(DEFAULT_LOCAL_HOST, port, owner));
             }
-            probe(port).map_err(|error| explicit_bind_error(port, &error))
+            // An explicit port ignores the window, so a bad variable must not fail
+            // it. The message's advice to omit `--port` is only given where that
+            // would work: with a bad variable an automatic serve fails.
+            let auto_first = AutoPortRange::from_env_value(range_env)
+                .ok()
+                .map(|range| range.first);
+            probe(port).map_err(|error| explicit_bind_error(port, auto_first, &error))
         }
         PortRequest::Auto => {
-            for port in AUTO_PORT_FIRST..=AUTO_PORT_LAST {
+            let range = AutoPortRange::from_env_value(range_env).map_err(anyhow::Error::msg)?;
+            for port in range.ports() {
                 if reserved.iter().any(|entry| entry.port == port) {
                     continue;
                 }
@@ -264,21 +369,31 @@ pub(crate) fn resolve_serve_port(
                 }
             }
             bail!(
-                "no free TCP port for {DEFAULT_LOCAL_HOST} in {AUTO_PORT_FIRST}-{AUTO_PORT_LAST}; \
+                "no free TCP port for {DEFAULT_LOCAL_HOST} in {}-{}; \
                  every candidate is reserved by a live managed service or already in use. Stop an \
                  unused server with `{}`, or pass an explicit `--port`.",
+                range.first,
+                range.last,
                 service_hints::service_action_hint("stop", "<service-id>")
             );
         }
     }
 }
 
-fn explicit_bind_error(port: u16, error: &io::Error) -> anyhow::Error {
+/// `auto_first` is where an automatic serve would start, or `None` when it would
+/// refuse to run (a malformed [`AUTO_PORT_RANGE_ENV`]) and the message must not
+/// advise it.
+fn explicit_bind_error(port: u16, auto_first: Option<u16>, error: &io::Error) -> anyhow::Error {
     if error.kind() == io::ErrorKind::AddrInUse {
+        let advice = match auto_first {
+            Some(first) => format!(
+                "Choose a free `--port`, stop the process holding it, or omit `--port` to let \
+                 ROCm pick an available port starting at {first}."
+            ),
+            None => "Choose a free `--port` or stop the process holding it.".to_owned(),
+        };
         return anyhow::anyhow!(
-            "{DEFAULT_LOCAL_HOST}:{port} is already in use by another process. Choose a free \
-             `--port`, stop the process holding it, or omit `--port` to let ROCm pick an \
-             available port starting at {AUTO_PORT_FIRST}."
+            "{DEFAULT_LOCAL_HOST}:{port} is already in use by another process. {advice}"
         );
     }
     anyhow::anyhow!("failed to reserve {DEFAULT_LOCAL_HOST}:{port}: {error}")
@@ -288,6 +403,19 @@ fn explicit_bind_error(port: u16, error: &io::Error) -> anyhow::Error {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// Every test here but the ones that pass the variable themselves runs
+    /// against the default window, whatever `ROCM_CLI_SERVE_PORT_RANGE` the
+    /// developer's shell holds; this shadows the glob-imported
+    /// `resolve_serve_port`, which reads the process environment.
+    fn resolve_serve_port(
+        host: &str,
+        request: PortRequest,
+        reserved: &[ReservedPort],
+        probe: &mut dyn FnMut(u16) -> io::Result<LoopbackPortLease>,
+    ) -> Result<LoopbackPortLease> {
+        resolve_serve_port_in(host, request, reserved, probe, None)
+    }
 
     fn reserved(port: u16, service_id: &str, status: &str) -> ReservedPort {
         ReservedPort {
@@ -345,15 +473,16 @@ mod tests {
 
     #[test]
     fn automatic_is_refused_on_every_custom_host() {
-        validate_port_request(DEFAULT_LOCAL_HOST, PortRequest::Auto).expect("canonical host is ok");
+        validate_port_request_in(DEFAULT_LOCAL_HOST, PortRequest::Auto, None)
+            .expect("canonical host is ok");
         for host in ["localhost", "::1", "0.0.0.0", "127.0.0.2", "10.0.0.5"] {
-            let error = validate_port_request(host, PortRequest::Auto)
+            let error = validate_port_request_in(host, PortRequest::Auto, None)
                 .expect_err("automatic must be refused on a custom host");
             let message = format!("{error:#}");
             assert!(message.contains("explicit `--port"), "{message}");
             assert!(message.contains(host), "{message}");
             // An explicit port is always accepted there.
-            validate_port_request(host, PortRequest::Explicit(8000))
+            validate_port_request_in(host, PortRequest::Explicit(8000), None)
                 .expect("explicit port is valid on a custom host");
         }
     }
@@ -670,6 +799,215 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("11435-11535"), "{message}");
         assert_eq!(probes, 101, "every port in the inclusive window is probed");
+    }
+
+    #[test]
+    fn range_variable_unset_or_empty_is_the_default_window() {
+        for value in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                AutoPortRange::from_env_value(value),
+                Ok(AutoPortRange::DEFAULT),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_variable_reads_an_inclusive_first_last_pair() {
+        assert_eq!(
+            AutoPortRange::from_env_value(Some(" 12000-12019 ")),
+            Ok(AutoPortRange {
+                first: 12_000,
+                last: 12_019
+            })
+        );
+        assert_eq!(
+            AutoPortRange::from_env_value(Some("12000-12000")),
+            Ok(AutoPortRange {
+                first: 12_000,
+                last: 12_000
+            }),
+            "a one-port window is allowed"
+        );
+    }
+
+    #[test]
+    fn range_variable_rejects_anything_but_an_ordered_pair_of_ports() {
+        for bad in [
+            "12000",
+            "-",
+            "a-b",
+            "0-5",
+            "12019-12000",
+            "1-65536",
+            "12000-",
+            "-12019",
+            "1-2-3",
+        ] {
+            let error = AutoPortRange::from_env_value(Some(bad)).expect_err(bad);
+            assert!(error.contains(AUTO_PORT_RANGE_ENV), "{bad}: {error}");
+            assert!(error.contains(bad), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn automatic_scan_stays_inside_the_window_the_variable_names() {
+        let mut probed = Vec::new();
+        let mut occupied = |port: u16| {
+            probed.push(port);
+            Err::<LoopbackPortLease, _>(io::Error::new(io::ErrorKind::AddrInUse, "occupied"))
+        };
+        let error = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Auto,
+            &[],
+            &mut occupied,
+            Some("12000-12019"),
+        )
+        .expect_err("an exhausted window must fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("12000-12019"), "{message}");
+        assert!(!message.contains("11435"), "{message}");
+        assert_eq!(probed, (12_000..=12_019).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn automatic_scan_starts_at_the_first_port_of_the_window_and_walks_past_a_held_one() {
+        let mut tried = Vec::new();
+        let mut held_first = scripted(vec![(12_000, io::ErrorKind::AddrInUse)]);
+        let mut probe = |port: u16| {
+            tried.push(port);
+            held_first(port)
+        };
+        let lease = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Auto,
+            &[],
+            &mut probe,
+            Some("12000-12019"),
+        )
+        .expect("the second port of the window is free");
+        assert_eq!(lease.port(), 12_001);
+        assert_eq!(
+            tried,
+            [12_000, 12_001],
+            "the scan starts at the window's first port"
+        );
+
+        let mut probe = scripted(Vec::new());
+        let lease = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Auto,
+            &[reserved(12_000, "svc-a", "running")],
+            &mut probe,
+            Some("12000-12019"),
+        )
+        .expect("a reserved first port is skipped");
+        assert_eq!(lease.port(), 12_001);
+    }
+
+    #[test]
+    fn automatic_scan_without_the_variable_is_the_default_window() {
+        let mut probe = scripted(Vec::new());
+        let lease =
+            resolve_serve_port_in(DEFAULT_LOCAL_HOST, PortRequest::Auto, &[], &mut probe, None)
+                .expect("the default window has a free port");
+        assert_eq!(lease.port(), AUTO_PORT_FIRST);
+    }
+
+    #[test]
+    fn a_bad_range_variable_fails_an_automatic_serve_but_not_an_explicit_one() {
+        let probes = std::cell::Cell::new(0usize);
+        let mut counting = |port: u16| {
+            probes.set(probes.get() + 1);
+            Ok(LoopbackPortLease::engine_owned(port))
+        };
+        let error = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Auto,
+            &[],
+            &mut counting,
+            Some("nonsense"),
+        )
+        .expect_err("a bad window must not fall back to the default one");
+        assert!(format!("{error:#}").contains(AUTO_PORT_RANGE_ENV));
+        assert_eq!(
+            probes.get(),
+            0,
+            "nothing was probed outside the named window"
+        );
+
+        let lease = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Explicit(9),
+            &[],
+            &mut counting,
+            Some("nonsense"),
+        )
+        .expect("an explicit port does not read the window");
+        assert_eq!(lease.port(), 9);
+    }
+
+    #[test]
+    fn the_occupied_explicit_port_advice_does_not_send_the_user_to_a_refused_automatic_serve() {
+        let mut probe = scripted(vec![(9, io::ErrorKind::AddrInUse)]);
+        let error = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Explicit(9),
+            &[],
+            &mut probe,
+            Some("nonsense"),
+        )
+        .expect_err("occupied");
+        let message = format!("{error:#}");
+        assert!(message.contains("already in use"), "{message}");
+        assert!(!message.contains("omit `--port`"), "{message}");
+        // The advice that is given clears the condition: the same variable still
+        // fails an automatic serve, so it must not be the advice.
+        assert!(
+            resolve_serve_port_in(
+                DEFAULT_LOCAL_HOST,
+                PortRequest::Auto,
+                &[],
+                &mut scripted(Vec::new()),
+                Some("nonsense"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_malformed_range_variable_refuses_an_automatic_request_up_front() {
+        let error =
+            validate_port_request_in(DEFAULT_LOCAL_HOST, PortRequest::Auto, Some("12019-12000"))
+                .expect_err("a reversed window");
+        assert!(format!("{error:#}").contains(AUTO_PORT_RANGE_ENV));
+        validate_port_request_in(DEFAULT_LOCAL_HOST, PortRequest::Auto, Some("12000-12019"))
+            .expect("a usable window");
+        validate_port_request_in(DEFAULT_LOCAL_HOST, PortRequest::Auto, None).expect("default");
+        validate_port_request_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Explicit(8000),
+            Some("nonsense"),
+        )
+        .expect("an explicit port does not read the window");
+    }
+
+    #[test]
+    fn the_occupied_explicit_port_advice_starts_at_the_window() {
+        let mut probe = scripted(vec![(12_005, io::ErrorKind::AddrInUse)]);
+        let error = resolve_serve_port_in(
+            DEFAULT_LOCAL_HOST,
+            PortRequest::Explicit(12_005),
+            &[],
+            &mut probe,
+            Some("12000-12019"),
+        )
+        .expect_err("occupied");
+        assert!(
+            format!("{error:#}").contains("starting at 12000"),
+            "{error:#}"
+        );
     }
 
     #[test]

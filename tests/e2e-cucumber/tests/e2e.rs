@@ -662,6 +662,15 @@ impl E2eWorld {
             env.push(("ROCM_CLI_VLLM_READY_TIMEOUT_SECS", secs.to_string().into()));
             env.push(("ROCM_CLI_AIM_READY_TIMEOUT_SECS", secs.to_string().into()));
         }
+        // Confine `rocm serve`'s automatic scan to the lane's block of ports
+        // (`E2E_PORT_BASE`), so a scenario that omits `--port` can
+        // never land on a port another lane on the same host owns. A lane with no
+        // block gets the CLI's own window, stated outright so that a value left in the
+        // runner's environment cannot move the scan away from the ports the steps
+        // expect. The value comes from `PortBlock`, which also names the ports the
+        // steps bind.
+        let (name, value) = e2e_cucumber::port_block::PortBlock::current().scan_range_env();
+        env.push((name, value.into()));
         env
     }
 
@@ -1989,6 +1998,10 @@ fn load_expectations() -> e2e_cucumber::expectation::Expectations {
 const SUITE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
 fn main() {
+    // Read the lane's port block once, here, so an unusable `E2E_PORT_BASE` stops
+    // the run at the start instead of failing each scenario that
+    // first needs a port.
+    let _ = e2e_cucumber::port_block::PortBlock::current();
     let suite = std::thread::Builder::new()
         .name("e2e-suite".to_owned())
         .stack_size(SUITE_STACK_BYTES)
@@ -2110,7 +2123,7 @@ async fn run_suite() {
     // `discard_stats_writes()` so the `Tee` bound (both sides implement `Stats`)
     // is satisfied — `Tee`'s counts then come from the summarized side.
     // On a GPU host, serve scenarios share one card and the fixed serve port
-    // (11435) — cucumber-rs defaults to 64 concurrent scenarios, which would run
+    // (`PortBlock::serve_port`: 11435 unless the lane has a block) — cucumber-rs defaults to 64 concurrent scenarios, which would run
     // several serves at once and collide on the port + oversubscribe VRAM. Pin to
     // one scenario at a time whenever a GPU is present. The no-GPU mock job keeps
     // the default parallelism (its scenarios use isolated in-process mock servers

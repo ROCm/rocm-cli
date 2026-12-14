@@ -96,8 +96,9 @@ const CHAT_COMPLETIONS_SUFFIX: &str = "/chat/completions";
 /// The OpenAI-compatible base URL a serve printed for itself, if any.
 ///
 /// `rocm serve` without `--port` takes the first bindable port from 11435
-/// upward, so a port something else holds moves the service (#1130); what it
-/// printed is the only account of where it went. Two renderings carry it, and
+/// (or from the start of the window `ROCM_CLI_SERVE_PORT_RANGE` names) upward,
+/// so a port something else holds moves the service (#1130); what it printed is
+/// the only account of where it went. Two renderings carry it, and
 /// both are read:
 ///
 /// - the `endpoint: <base>/v1` row of a piped or `--verbose` launch
