@@ -50,6 +50,7 @@
 //! cannot be read). Findings are printed as GitHub annotations on standard
 //! output.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read as _;
@@ -229,9 +230,43 @@ fn mixed_build_ids(plan: &BTreeMap<String, String>) -> Vec<String> {
     problems
 }
 
+/// Order two digit strings by the number they spell, however many digits each has:
+/// a longer string (without leading zeros) is the greater, equal lengths compare
+/// digit by digit. Comparing the text instead puts `9` above `10`.
+fn digits_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// The release numbers of a version: `major.minor.patch`, the part before the `a`
+/// of the build date.
+fn release_part(version: &str) -> &str {
+    version.split('a').next().unwrap_or(version)
+}
+
+/// Order two versions by their release numbers, each compared as a number; a
+/// version that is a prefix of another is the lesser.
+fn release_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (release_part(a).split('.'), release_part(b).split('.'));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = digits_cmp(x, y);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
+}
+
 /// The newest dated nightly `rocm` wheel version in an index listing. Of two
-/// versions built on one day the greater is named, so the answer does not depend
-/// on the order the listing happens to hold them in.
+/// versions built on one day the numerically greater is named (`10.10.0` over
+/// `10.9.0`), so the answer does not depend on the order the listing happens to
+/// hold them in.
 fn newest_listed_version(listing_html: &str) -> Option<String> {
     #[expect(
         clippy::expect_used,
@@ -247,7 +282,11 @@ fn newest_listed_version(listing_html: &str) -> Option<String> {
         .collect();
     versions
         .into_iter()
-        .max_by(|a, b| date_part(a).cmp(date_part(b)).then(a.cmp(b)))
+        .max_by(|a, b| {
+            date_part(a)
+                .cmp(date_part(b))
+                .then_with(|| release_cmp(a, b))
+        })
         .map(str::to_string)
 }
 
@@ -642,12 +681,40 @@ const THEROCK_NEXT_LAYOUT_GENERATION: &str = "next-v1";
             Some("10.3.0a20261103")
         );
         assert_eq!(newest_listed_version("<html></html>"), None);
-        // Two builds of one day: the greater version, whatever the listing order.
-        let same_day = "rocm-10.4.0a20261105.tar.gz rocm-10.3.0a20261105.tar.gz";
-        assert_eq!(
-            newest_listed_version(same_day).as_deref(),
-            Some("10.4.0a20261105")
-        );
+        // Two builds of one day: the numerically greater version, whatever the
+        // listing order and however many digits each number has. Compared as text,
+        // `10.9.0` would beat `10.10.0`, and `9` would beat `10`.
+        let same_day = |first: &str, second: &str| {
+            let listing = format!("rocm-{first}.tar.gz rocm-{second}.tar.gz");
+            let reversed = format!("rocm-{second}.tar.gz rocm-{first}.tar.gz");
+            (
+                newest_listed_version(&listing),
+                newest_listed_version(&reversed),
+            )
+        };
+        for (lesser, greater) in [
+            ("10.3.0a20261105", "10.4.0a20261105"),
+            ("10.9.0a20261105", "10.10.0a20261105"),
+            ("10.3.9a20261105", "10.3.10a20261105"),
+            ("9.99.99a20261105", "10.0.0a20261105"),
+            ("10.2.0a20261105", "10.10.0a20261105"),
+            // More digits than any integer type holds, and leading zeros.
+            (
+                "1.99999999999999999999.0a20261105",
+                "1.100000000000000000000.0a20261105",
+            ),
+            ("10.09.0a20261105", "10.10.0a20261105"),
+        ] {
+            let expected = Some(greater.to_string());
+            assert_eq!(
+                same_day(lesser, greater),
+                (expected.clone(), expected),
+                "{lesser} {greater}"
+            );
+        }
+        // A newer date wins whatever the version says.
+        let (newer_date, _) = same_day("10.3.0a20261106", "10.10.0a20261105");
+        assert_eq!(newer_date.as_deref(), Some("10.3.0a20261106"));
         // Not a rocm wheel, or not dated.
         assert_eq!(
             newest_listed_version("torch-2.11.0a20261105.whl rocm-10.3.0.tar.gz"),
