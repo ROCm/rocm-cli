@@ -967,6 +967,91 @@ pub fn lease_loopback_port_or_bind_error(
     lease_loopback_port(port).map_err(|error| bind_error(port, &error, in_use_message))
 }
 
+/// How long [`wait_for_lingering_socket`] waits: one Linux `TIME-WAIT` period
+/// (60 seconds) with a margin.
+pub const LINGERING_SOCKET_WAIT: Duration = Duration::from_secs(75);
+
+/// How often a wait for a lingering socket tries the bind again.
+const LINGERING_SOCKET_POLL: Duration = Duration::from_secs(1);
+
+/// How long one probe connection to the port may take before it counts as not
+/// accepted. A loopback connect to a port with nothing on it is refused at once,
+/// so this is only reached when a listener's accept queue is full or the
+/// connection is dropped; such a listener reads as not accepting.
+const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether anything accepts a TCP connection on `127.0.0.1:<port>`.
+fn loopback_port_accepts(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        LOOPBACK_PROBE_TIMEOUT,
+    )
+    .is_ok()
+}
+
+/// Wait, up to `wait`, for a port that cannot be bound although nothing listens
+/// on it.
+///
+/// A server that closed a connection first leaves a socket on its port in
+/// `TIME-WAIT` for about a minute (Linux). When that server's listening socket
+/// did not set `SO_REUSEADDR` the socket inherits that, and then no process holds
+/// the port, a connect to it is refused, and a bind fails with `AddrInUse` even
+/// with `SO_REUSEADDR` set on the new socket. The comment on
+/// `wait_for_port_usable_killing` in the e2e harness
+/// (`tests/e2e-cucumber/tests/e2e/serving_steps.rs`) records this state as seen
+/// with a Lemonade server. A server that does set the option never leaves it, and
+/// there this returns at once.
+///
+/// It returns as soon as the port can be bound (the probe socket is dropped
+/// again), something accepts connections on it, the bind fails for any other
+/// reason, or `wait` has run out. It never fails: the caller binds the port itself
+/// next and reports what it finds, with its own message. `on_wait` is called once,
+/// with the port and `wait`, when the first retry starts, so the caller can say why
+/// it is not returning yet.
+pub fn wait_for_lingering_socket(
+    port: u16,
+    wait: Duration,
+    mut on_wait: impl FnMut(u16, Duration),
+) {
+    let deadline = Instant::now() + wait;
+    let mut announced = false;
+    wait_until_bindable(
+        &mut || lease_loopback_port(port).map(drop),
+        &|| loopback_port_accepts(port),
+        &mut || {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if !announced {
+                announced = true;
+                on_wait(port, wait);
+            }
+            std::thread::sleep(LINGERING_SOCKET_POLL);
+            true
+        },
+    );
+}
+
+/// The decision half of [`wait_for_lingering_socket`], with the bind, the connect
+/// probe and the wait supplied so each branch is tested without a real socket or a
+/// real minute. `keep_waiting` sleeps and returns whether the budget allows
+/// another try.
+fn wait_until_bindable(
+    bind: &mut dyn FnMut() -> std::io::Result<()>,
+    accepts: &dyn Fn() -> bool,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) {
+    loop {
+        match bind() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && !accepts()
+                    && keep_waiting() => {}
+            _ => return,
+        }
+    }
+}
+
 /// Pure error-mapping half of [`lease_loopback_port_or_bind_error`], split out
 /// so the `AddrInUse`-vs-other-error distinction is tested against a
 /// synthetic `io::Error` rather than needing a real bind failure (a
@@ -1617,6 +1702,156 @@ mod tests {
 
         assert_eq!(lease.release(), port);
         lease_loopback_port(port).expect("the port is bindable again after release");
+    }
+
+    fn in_use() -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+    }
+
+    #[test]
+    fn a_port_nothing_listens_on_is_waited_for_until_it_can_be_bound() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        wait_until_bindable(
+            &mut || {
+                attempts += 1;
+                if attempts < 3 { in_use() } else { Ok(()) }
+            },
+            &|| false,
+            &mut || {
+                waits += 1;
+                true
+            },
+        );
+        assert_eq!((attempts, waits), (3, 2));
+    }
+
+    #[test]
+    fn a_port_something_accepts_connections_on_is_not_waited_for() {
+        let mut waits = 0;
+        wait_until_bindable(&mut in_use, &|| true, &mut || {
+            waits += 1;
+            true
+        });
+        assert_eq!(waits, 0, "a held port must not cost the caller a wait");
+    }
+
+    #[test]
+    fn the_wait_ends_when_its_budget_is_spent() {
+        let mut attempts = 0;
+        let mut budget = 2;
+        wait_until_bindable(
+            &mut || {
+                attempts += 1;
+                in_use()
+            },
+            &|| false,
+            &mut || {
+                budget -= 1;
+                budget >= 0
+            },
+        );
+        assert_eq!(attempts, 3, "one bind per wait granted, plus the first");
+    }
+
+    #[test]
+    fn a_bind_failure_that_is_not_a_collision_is_not_waited_for() {
+        let mut waits = 0;
+        wait_until_bindable(
+            &mut || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            &|| false,
+            &mut || {
+                waits += 1;
+                true
+            },
+        );
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn the_probe_sees_a_listener_and_a_closed_port_differently() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(loopback_port_accepts(port), "a listening port accepts");
+        drop(listener);
+        // A port number just released can be taken by a test running in parallel
+        // before it is probed, so look for one that is closed when it is probed.
+        let refused = (0..50).any(|_| {
+            let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let port = closed.local_addr().expect("addr").port();
+            drop(closed);
+            !loopback_port_accepts(port)
+        });
+        assert!(refused, "a closed port refuses");
+    }
+
+    #[test]
+    fn a_free_port_returns_at_once_without_announcing() {
+        let ephemeral = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let port = ephemeral.local_addr().expect("local addr").port();
+        drop(ephemeral);
+        wait_for_lingering_socket(port, Duration::from_secs(30), |_, _| {
+            panic!("a free port is not waited for")
+        });
+    }
+
+    #[test]
+    fn a_port_a_live_listener_holds_returns_at_once() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let started = Instant::now();
+        wait_for_lingering_socket(port, Duration::from_secs(30), |_, _| {
+            panic!("a held port is not waited for")
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(listener);
+    }
+
+    /// A port that stays unbindable with nothing listening on it, made by a
+    /// listener that does not set `SO_REUSEADDR` closing a connection first (what
+    /// `std`'s listener cannot do: it always sets the option). `None` where there
+    /// is no python3 to make one.
+    #[cfg(target_os = "linux")]
+    fn lingering_port() -> Option<u16> {
+        const SCRIPT: &str = "import socket,time\n\
+            s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
+            p=s.getsockname()[1]\n\
+            c=socket.create_connection(('127.0.0.1',p)); a,_=s.accept()\n\
+            a.close(); time.sleep(0.2); c.close(); s.close()\n\
+            print(p)\n";
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .output()
+            .ok()?;
+        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_lingering_socket_is_waited_for_until_the_budget_is_spent() {
+        let Some(port) = lingering_port() else {
+            eprintln!("skipped: python3 could not make a lingering socket here");
+            return;
+        };
+        let refused = lease_loopback_port(port).expect_err("the lingering socket blocks the bind");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(!loopback_port_accepts(port), "nothing listens on it");
+
+        let mut announced = Vec::new();
+        let started = Instant::now();
+        wait_for_lingering_socket(port, Duration::from_secs(2), |p, wait| {
+            announced.push((p, wait));
+        });
+        assert_eq!(announced, [(port, Duration::from_secs(2))]);
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            lease_loopback_port(port).is_err(),
+            "TIME-WAIT lasts a minute, far past this wait"
+        );
     }
 
     #[test]

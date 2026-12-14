@@ -249,10 +249,10 @@ pub use process::{
     spawn_hidden_console_with_log, wait_for_process_exit,
 };
 pub use process::{
-    FileLock, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe, detach_command_session,
-    is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
+    FileLock, LINGERING_SOCKET_WAIT, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe,
+    detach_command_session, is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
     lease_loopback_port_or_bind_error, probe_process, process_is_running, terminate_process,
-    terminate_process_tree, windows_system_tool,
+    terminate_process_tree, wait_for_lingering_socket, windows_system_tool,
 };
 pub use quoting::{posix_shell_quote, powershell_quote};
 pub use report::{

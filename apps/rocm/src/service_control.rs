@@ -478,6 +478,16 @@ fn restart_readiness_timeout() -> Duration {
     Duration::from_secs(45)
 }
 
+/// How long a restart waits for a socket the stopped server left on its port.
+#[allow(clippy::missing_const_for_fn)] // not const under `cfg(test)`, where a test shortens it
+fn restart_lingering_socket_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = tests::LINGERING_WAIT_OVERRIDE.with(std::cell::Cell::get) {
+        return wait;
+    }
+    rocm_core::LINGERING_SOCKET_WAIT
+}
+
 /// How long a restart waits for the launch lock once its stop has completed.
 #[allow(clippy::missing_const_for_fn)] // not const under `cfg(test)`, where a test shortens it
 fn restart_launch_lock_timeout() -> Duration {
@@ -574,6 +584,25 @@ fn restart_internal_managed_service_inner(
     // record, it does not touch the network — so it stays ahead of the launch
     // lock below and a refused device policy still fails before anything binds.
     let serve_args = restart_child_argv(&record)?;
+    // A server that closed a connection first can leave a socket on the port the
+    // stop just freed that no process holds: the lease below would refuse the
+    // port though nothing uses it. Give it time to clear, here and not under the
+    // launch lock, which every other launch and recovery waits for only
+    // `MANAGED_LAUNCH_LOCK_TIMEOUT`. The re-check under the lock is unchanged and
+    // is what refuses a port that is still unusable.
+    if rocm_core::is_canonical_loopback_host(&stopped_record.host) {
+        rocm_core::wait_for_lingering_socket(
+            stopped_record.port,
+            restart_lingering_socket_wait(),
+            |port, wait| {
+                eprintln!(
+                    "waiting up to {}s for 127.0.0.1:{port}: nothing is listening on it, but it \
+                     cannot be bound yet",
+                    wait.as_secs()
+                );
+            },
+        );
+    }
     // The confirmed stop just released this (host, port): nothing holds it again
     // until the new child binds and `record_restarted_child` publishes below.
     // Close that gap the same way a fresh launch and `rocmd` recovery do —
@@ -3172,6 +3201,85 @@ mod tests {
         Ok(())
     }
 
+    /// A restart's port re-check must give a lingering socket time to clear, and
+    /// must not make a port something holds wait: the held-port refusal returns at
+    /// once even with a long wait allowed.
+    #[test]
+    fn restart_does_not_make_a_held_port_wait() -> Result<()> {
+        let (root, paths) = test_paths("restart-held-port-no-wait");
+        paths.ensure()?;
+        let service_id = "svc-restart-held-port-no-wait";
+        let record = stop_test_record(&paths, service_id);
+        let port = record.port;
+        record.write()?;
+        let _blocker = std::net::TcpListener::bind(("127.0.0.1", port))?;
+
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_mins(1))));
+        let started = std::time::Instant::now();
+        let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
+            bare_termination(Vec::new(), true)
+        });
+        let elapsed = started.elapsed();
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(None));
+
+        let _ = fs::remove_dir_all(root);
+        let rendered = format!("{:#}", result.expect_err("a held port refuses the restart"));
+        assert!(rendered.contains("its port is in use"), "{rendered}");
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "waited {elapsed:?} for a held port"
+        );
+        Ok(())
+    }
+
+    /// The restart waits for a port a stopped server's socket still holds before
+    /// its lease refuses it: with a wait of two seconds the refusal comes after
+    /// them, not at once. Linux only, and only where python3 can make the
+    /// lingering socket (`std`'s listener always sets `SO_REUSEADDR`, so it cannot).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_waits_for_a_lingering_socket_before_refusing_the_port() -> Result<()> {
+        const SCRIPT: &str = "import socket,time\n\
+            s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
+            p=s.getsockname()[1]\n\
+            c=socket.create_connection(('127.0.0.1',p)); a,_=s.accept()\n\
+            a.close(); time.sleep(0.2); c.close(); s.close()\n\
+            print(p)\n";
+        let Some(port) = std::process::Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.trim().parse::<u16>().ok())
+        else {
+            eprintln!("skipped: python3 could not make a lingering socket here");
+            return Ok(());
+        };
+        let (root, paths) = test_paths("restart-lingering-socket");
+        paths.ensure()?;
+        let service_id = "svc-restart-lingering-socket";
+        let mut record = stop_test_record(&paths, service_id);
+        record.port = port;
+        record.write()?;
+
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(2))));
+        let started = std::time::Instant::now();
+        let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
+            bare_termination(Vec::new(), true)
+        });
+        let elapsed = started.elapsed();
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(None));
+
+        let _ = fs::remove_dir_all(root);
+        let rendered = format!("{:#}", result.expect_err("the socket outlasts this wait"));
+        assert!(rendered.contains("its port is in use"), "{rendered}");
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "the refusal came after {elapsed:?}: the restart did not wait"
+        );
+        Ok(())
+    }
+
     /// Mirrors `launch_releases_the_leased_port_before_spawning_the_child` and
     /// its rocmd twin: the restart's probe lease must be closed by the time the
     /// child is spawned, or the child's own bind of the port fails. Without
@@ -3364,6 +3472,10 @@ mod tests {
 
         /// Lets a test that lets a restart reach its readiness wait shorten it.
         pub(super) static READINESS_TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+
+        /// Lets a test shorten the restart's wait for a lingering socket.
+        pub(super) static LINGERING_WAIT_OVERRIDE: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
     }
 

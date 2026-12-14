@@ -506,7 +506,9 @@ pub(crate) enum ServicesCommand {
     /// recorded is confirmed gone. If the stop cannot confirm that, nothing is
     /// started and the stop request stays recorded. A server that dies during
     /// the restart fails loudly: its exit status and a log pointer are printed,
-    /// and the record is marked `failed`.
+    /// and the record is marked `failed`. A port nothing listens on but that
+    /// cannot be bound yet is waited for, up to 75 seconds, before the restart
+    /// refuses it; a port something listens on is refused at once.
     Restart {
         /// Service id from `rocm services list --all`.
         service_id: String,
