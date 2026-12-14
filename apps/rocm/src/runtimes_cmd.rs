@@ -244,7 +244,7 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
                 match confirm_and_revalidate_runtime_uninstall(&paths, plan, confirm_uninstall)? {
                     RuntimeUninstallConfirmation::Cancelled => {
                         println!("runtime uninstall cancelled");
-                        return Ok(());
+                        return Err(crate::declined());
                     }
                     RuntimeUninstallConfirmation::Confirmed {
                         plan: revalidated,

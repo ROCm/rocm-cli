@@ -966,8 +966,9 @@ fn active_runtime_version(world: &E2eWorld) -> String {
 /// warnings) while still printing no "Aligned ..." line, so absence of that
 /// line alone cannot distinguish a
 /// failed-restore from an honestly untouched pin -- hence also checking for
-/// the revert path's own "could not align ... reverting" warning, which does
-/// fire whenever a restore was attempted. `--reinstall` (the When's own
+/// the revert path's own warnings: "could not align ... falling back" after a
+/// restore that worked, and "could not restore ..." after one that failed, so
+/// between them one fires whenever a restore was attempted. `--reinstall` (the When's own
 /// mechanism) always re-extracts the packaged embeddable first, and the
 /// disabled gate returns before any write to `backend_versions.json` at all
 /// (see `prepare_llamacpp_backend_for_active_rocm_impl`'s early return, the
@@ -985,6 +986,10 @@ async fn assert_packaged_pin_survives(world: &mut E2eWorld) {
     assert!(
         !stderr.contains("could not align Lemonade's ROCm backend to"),
         "an alignment attempt ran (and failed) instead of never starting:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("could not restore Lemonade's default pinned backend version"),
+        "a revert ran (and failed to restore the pin) instead of no alignment starting:\n{stderr}"
     );
 
     let pinned_version = installed_therock_pin(output);
@@ -1756,9 +1761,12 @@ async fn ask_rollback_help(world: &mut E2eWorld) {
 
 #[then("the help states that rollback remembers only one runtime")]
 async fn rollback_help_states_limit(world: &mut E2eWorld) {
+    // Whitespace collapsed: clap wraps the help at the terminal width, and the
+    // sentence can straddle the break.
     let out = world.cli_output.clone().unwrap_or_default();
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        out.contains("rollback remembers only the runtime you just left"),
+        flat.contains("rollback remembers only the runtime you just left"),
         "expected `rocm runtimes rollback --help` to state the single-level limit, got:\n{out}"
     );
 }
@@ -1779,8 +1787,9 @@ async fn install_sdk_help_separates_consents(world: &mut E2eWorld) {
     // The distinction is the point: without it a script author reads the flag as
     // a synonym for `--yes` and reaches for `--yes`, which on a host without
     // passwordless sudo raises a password prompt the script cannot answer.
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        out.contains("does not approve system-package installs"),
+        flat.contains("does not approve system-package installs"),
         "expected `rocm install sdk --help` to say the narrow flag excludes system-package installs, got:\n{out}"
     );
 }

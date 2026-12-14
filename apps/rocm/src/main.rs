@@ -27,11 +27,14 @@ mod dash;
 mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
+#[cfg(test)]
+mod skill_flag_mentions;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
 #[cfg(test)]
 #[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
+mod disk_usage;
 mod driver_install;
 mod driver_plan;
 mod endpoint_keys;
@@ -177,10 +180,10 @@ use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
-// Reached only as `super::run_approved_service_action` from
+// Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
-use crate::services_cmd::run_approved_service_action;
+use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
 use crate::services_text::{
     render_internal_status_text, render_logs_browser_text, render_logs_text,
@@ -229,8 +232,9 @@ fn reset_sigpipe() {
 #[allow(clippy::missing_const_for_fn)]
 fn reset_sigpipe() {}
 
-/// Marker error carrying `rocm fix`'s exit code back through `main()`'s
-/// ordinary return path, instead of calling `std::process::exit` mid-stack
+/// Marker error carrying a command's chosen exit code back through `main()`'s
+/// ordinary return path (`rocm fix`'s codes, and the declined status other
+/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
@@ -244,11 +248,20 @@ struct FixExitCode(i32);
 
 impl std::fmt::Display for FixExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fix exited with code {}", self.0)
+        write!(f, "exited with code {}", self.0)
     }
 }
 
 impl std::error::Error for FixExitCode {}
+
+/// What a command ends with when its `[y/N]` question was answered no: the
+/// shared declined status, with nothing more printed on stderr. The caller has
+/// already said what was not done (`uninstall cancelled`); a second line saying
+/// the same as an error would repeat it. Returned through `exit_code_for`, so
+/// it must stay in the error chain like any [`FixExitCode`].
+fn declined() -> anyhow::Error {
+    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+}
 
 /// Marker error carrying a clap usage/parse error's exit code back through
 /// `main()`'s ordinary return path, for the same reason [`FixExitCode`]
@@ -694,6 +707,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             top,
             json,
             distro,
+            python,
             model,
             context_size,
             kv_cache_type,
@@ -709,7 +723,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 text,
                 engine: engine.map(Into::into),
             });
-            diagnose(symptom, top, json, distro, model, report, send)
+            diagnose(symptom, top, json, distro, python, model, report, send)
         }
         // Keep this error chained rather than discarding it into a fresh
         // `anyhow!(...)` (e.g. via a `.map_err` that restringifies it) -- see

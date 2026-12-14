@@ -45,8 +45,8 @@ impl AppState {
 
         match cmd.as_str() {
             // --- Group A: nav / session (deterministic, no executor) ---
-            "home" => self.active_tab = ActiveTab::Home,
-            "gpu" => self.active_tab = ActiveTab::Observe,
+            "home" => self.enter_tab(ActiveTab::Home),
+            "gpu" => self.enter_tab(ActiveTab::Observe),
             "help" | "?" => self.modal = Modal::Help,
             "clear" => self.chat.clear(),
             // Shares `KeyAction::Quit`'s own gate (issue #145): a model still
@@ -491,6 +491,19 @@ impl AppState {
                         // a failed switch (missing key) can revert to it.
                         let previous = self.active_provider;
                         self.active_provider = p;
+                        // The liveness verdict was taken against the endpoint
+                        // this switch stops using, so it says nothing about the
+                        // one now in use — and a switch back to Local must ask
+                        // again rather than re-surface it.
+                        self.forget_chat_probe();
+                        if p == ChatProvider::Local {
+                            // Discarding the verdict is only half of it: nothing
+                            // asks again while the user stays on the Chat tab, so
+                            // without this the endpoint reads `Unknown` and the
+                            // registry-only fallback reports a dead unregistered
+                            // engine as serving.
+                            self.on_local_provider_restored();
+                        }
                         self.provider_switch = Some(ProviderSwitch {
                             previous,
                             target: p,
@@ -546,8 +559,14 @@ impl AppState {
                     .map(|(_, tail)| tail.trim())
                     .unwrap_or_default();
                 if prompt.is_empty() {
-                    self.active_tab = ActiveTab::Chat;
+                    self.enter_tab(ActiveTab::Chat);
                     self.chat_focused = true;
+                } else if self.refuse_dispatch_if_endpoint_down() {
+                    // `submit_chat`'s refusal sits *below* the slash branch, so
+                    // it never sees this prompt — carry the same guard here or
+                    // `/chat hello` walks straight into a transport error
+                    // against an endpoint already known to be silent. The
+                    // refusal turn is pushed by the guard itself.
                 } else if !self.chat_sending {
                     // Mirror `submit_chat`'s dispatch tail (the slash already
                     // consumed `chat_input`); guarded so an in-flight request is
@@ -641,7 +660,7 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert_eq!(s.active_provider, ChatProvider::Local);
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "re-detect accept raises the rebuild edge exactly like the initial accept"
         );
@@ -914,6 +933,29 @@ mod tests {
         );
     }
 
+    /// A `/provider` switch leaves `chat_llm` pointing at the endpoint it
+    /// stopped using, so the liveness verdict is the only thing that can say
+    /// the question no longer applies. Left standing, a `Down` would report
+    /// the backend that replaced it dead, and would re-surface on a switch
+    /// back to Local without anything having re-asked.
+    #[test]
+    fn slash_provider_discards_the_liveness_verdict_of_the_backend_it_leaves() {
+        let mut s = st();
+        s.chat_probe = crate::app::ChatProbe::Down;
+        s.chat_probing = true;
+
+        assert_eq!(
+            s.handle_slash_command("/provider anthropic"),
+            SlashOutcome::Handled
+        );
+
+        assert_eq!(s.chat_probe, crate::app::ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the outstanding question is no longer counted as in flight"
+        );
+    }
+
     #[test]
     fn slash_provider_switch_captures_previous_provider() {
         // (Phase-8 polish) A failed switch must revert to the provider that was
@@ -976,6 +1018,76 @@ mod tests {
         assert_eq!(s.active_tab, ActiveTab::Chat);
         assert!(s.chat_focused);
         assert!(!s.chat_dispatch, "bare /chat does not dispatch");
+    }
+
+    /// An accepted local endpoint, so the arrival work has something to do —
+    /// `st()`'s default leaves `chat_llm` empty, under which every route to
+    /// the tab looks identical.
+    fn chatting_with_a_local_endpoint() -> AppState {
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert!(
+            !s.chat_probe_dispatch && !s.chat_probing,
+            "precondition: nothing has been asked yet"
+        );
+        s
+    }
+
+    /// Bare `/chat` goes through `enter_tab` rather than assigning
+    /// `active_tab`, so it is an arrival like a tab key or the palette and
+    /// cannot skip the liveness question. Asserting only on `active_tab`
+    /// cannot tell the two routes apart.
+    #[test]
+    fn slash_chat_bare_arrives_at_the_tab_and_asks_the_endpoint() {
+        let mut s = chatting_with_a_local_endpoint();
+        s.active_tab = ActiveTab::Home;
+
+        assert_eq!(s.handle_slash_command("/chat"), SlashOutcome::Handled);
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "bare /chat is an arrival, so it asks whether the endpoint serves"
+        );
+        assert!(s.chat_probing, "and marks the question in flight");
+    }
+
+    /// `/provider` discards the verdict it was carrying, and nothing else asks
+    /// while the user stays on the Chat tab. Left unasked, the endpoint reads
+    /// `Unknown`, the registry-only fallback reports an endpoint it never
+    /// tracked as serving, and a message to a dead local engine is dispatched
+    /// for real.
+    #[test]
+    fn switching_back_to_local_asks_the_endpoint_again() {
+        let mut s = chatting_with_a_local_endpoint();
+        assert_eq!(
+            s.handle_slash_command("/provider anthropic"),
+            SlashOutcome::Handled
+        );
+        assert!(
+            !s.chat_probe_dispatch && !s.chat_probing,
+            "precondition: a cloud backend is never asked"
+        );
+
+        assert_eq!(
+            s.handle_slash_command("/provider local"),
+            SlashOutcome::Handled
+        );
+
+        assert!(
+            s.chat_probe_dispatch,
+            "the switch back must ask, not inherit the registry's default"
+        );
+        assert!(s.chat_probing);
     }
 
     #[test]
