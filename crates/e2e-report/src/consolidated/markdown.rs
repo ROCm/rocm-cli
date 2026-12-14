@@ -464,6 +464,41 @@ mod tests {
     }
 
     #[test]
+    fn a_record_for_a_report_with_no_known_artifact_name_makes_it_a_linux_queue_lane() {
+        // A report downloaded on its own is named from the slug it probed, which
+        // parses as an unknown OS: the record is what makes it a Linux lane.
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi350x"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-unknown-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("| MI350X (queue) | Linux |"), "{md}");
+    }
+
+    #[test]
+    fn a_null_field_in_the_record_does_not_cost_it_the_model() {
+        let report = feature_json(&[(&[], &["passed"])]);
+        let (dir, path) = write_platform(&report, r#"{"platform_slug":"mi300x"}"#);
+        std::fs::write(
+            dir.path().join("queue-hardware.json"),
+            r#"{"model":"mi355x","worker":"1a2b3c4d","driver_version":null,"rocm_version":"7.1.0"}"#,
+        )
+        .expect("write hardware");
+        let inputs = vec![("e2e-gpu-report".to_string(), path)];
+        let md = consolidated_summary_markdown(&load_platform_reports(&inputs));
+        assert!(md.contains("MI355X (queue)"), "{md}");
+        assert!(md.contains("queue worker 1a2b3c4d"), "{md}");
+        assert!(
+            md.contains("host ROCm 7.1.0") && !md.contains("host driver"),
+            "{md}"
+        );
+    }
+
+    #[test]
     fn the_queue_record_names_the_gpu_whatever_artifact_name_the_report_has() {
         // A lane downloaded without its artifact directory is named from the slug
         // it probed, and an MI355X probes as `mi350p`: the record still wins.

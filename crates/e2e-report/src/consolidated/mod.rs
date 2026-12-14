@@ -5,8 +5,8 @@
 //! Multi-platform consolidated report: the `PlatformReport` model, the
 //! reconciled (scenario × platform) `Grid`, and the `PlatformReports` bundle the
 //! two renderers draw from. Artifact-name parsing lives in the `descriptor`
-//! submodule, the `platform.json`/`commands.jsonl` schema and parsing in the
-//! `sidecars` submodule, and the HTML and markdown renderers in the `html` and
+//! submodule, the `platform.json`/`commands.jsonl`/`queue-hardware.json` schema
+//! and parsing in the `sidecars` submodule, and the HTML and markdown renderers in the `html` and
 //! `markdown` submodules.
 
 use std::collections::BTreeMap;
@@ -658,7 +658,9 @@ impl PlatformReport {
         // A pull request's queue lane is claimed by GPU family, so neither the
         // artifact name nor the slug can say which GPU took it (a lane downloaded
         // without its artifact directory is named from the slug): the queue's own
-        // record, which only the gate that uploads the report puts beside it, can.
+        // record beside the report can. It is read beside any lane's report, and
+        // only the queue lane's gate strips a forged one (see
+        // `docs/nightly-on-the-queue.md`, "The hardware").
         let hardware = parse_queue_hardware(json_path);
         if let Some(model) = hardware.as_ref().and_then(QueueHardware::model) {
             desc.platform = pr_queue_platform(&model);
@@ -833,8 +835,8 @@ pub fn platform_status(label: &str, report_json: &Path) -> PlatformStatus {
 }
 
 /// Parse every `(label, json_path)` input into a [`PlatformReport`], in input
-/// order. The one place `report.json`/`platform.json`/`commands.jsonl` are
-/// read from disk — [`Grid::build`] and [`scenario_reference`] consume the
+/// order. The one place `report.json`/`platform.json`/`commands.jsonl`/
+/// `queue-hardware.json` are read from disk — [`Grid::build`] and [`scenario_reference`] consume the
 /// resulting `PlatformReport`s instead of re-reading.
 fn load_reports(inputs: &[(String, PathBuf)]) -> Vec<PlatformReport> {
     inputs

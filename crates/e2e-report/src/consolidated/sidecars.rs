@@ -167,14 +167,20 @@ pub(super) struct ManifestExpectation {
 /// trusted to hold nothing else.
 #[derive(Deserialize)]
 pub(super) struct QueueHardware {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     worker: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     driver_version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     rocm_version: String,
+}
+
+/// A field the queue wrote as `null` reads as absent, as the gate's `// empty`
+/// reads it, so one missing version does not cost the record its model.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// `value` if it is 1 to `max` characters of the allowed kind, else empty.

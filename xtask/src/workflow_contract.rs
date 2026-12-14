@@ -14941,6 +14941,24 @@ esac
             ],
             ..Gate::default()
         });
+        // What a rejected record names is printed only if it is a plain model name.
+        let odd_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"x\n::error::forged"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd_model.report, ["report.json"], "{}", odd_model.log);
+        assert!(
+            odd_model.log.contains("queue-hardware.json not taken")
+                && !odd_model.log.contains("forged"),
+            "{}",
+            odd_model.log
+        );
         assert_eq!(other_model.code, 0, "{}", other_model.log);
         assert_eq!(other_model.report, ["report.json"], "{}", other_model.log);
         // A value that is not a plain one is not printed.

@@ -122,7 +122,7 @@ their own budgets. The queue run tests the branch as it is when the run starts, 
 the pull request's merge with its base: a fix that reached the base after the
 branch was cut is in a run only once the branch has been brought up to date and
 pushed, and re-running the gate job tests the same branch again. When a run
-leaves no MI325X release report and the branch is behind its base, the gate says
+leaves no single release report and the branch is behind its base, the gate says
 so; its wording is in [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml).
 For a push or a dispatch the gate first
 reads the branch's tip and, when a newer commit has moved it since the run was
