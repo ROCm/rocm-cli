@@ -4059,17 +4059,29 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
     // command must exist, accept those arguments, and show the condition the
     // refusal is about.
     push_planted_wsl_machine_env(world, "");
-    let (stdout, stderr, rc) =
+    let (text, _, text_rc) =
         crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--verbose"]);
+    assert_eq!(text_rc, 0, "`rocm examine --verbose` failed:\n{text}");
+    assert_eq!(
+        field_value(&text, "driver_status"),
+        Some("wsl_rocdxg_missing"),
+        "{text}"
+    );
+    // The machine-readable form of the same machine keeps its own check, so the
+    // JSON field cannot drift unnoticed while the text form passes. Each run
+    // consumes the scenario environment, so it is planted again.
+    push_planted_wsl_machine_env(world, "");
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
-    assert_eq!(world.cli_rc, Some(0), "`rocm examine --verbose` failed");
-    let text = world.cli_output.as_deref().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
+    let json = parsed_json(world);
     assert_eq!(
-        field_value(text, "driver_status"),
-        Some("wsl_rocdxg_missing"),
-        "{text}"
+        inspection_str(&json, "/summary/driver/status"),
+        "wsl_rocdxg_missing",
+        "{json:#}"
     );
 }
 
