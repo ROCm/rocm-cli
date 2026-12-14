@@ -135,6 +135,8 @@ Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforc
 
 The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`. `docs/architecture.md` has the details.
 
+Copies of a helper function are checked by `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. AGENTS.md section 6 says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
+
 Every production source file, meaning a `.rs` file under `apps/*/src`, `crates/*/src` or `engines/*/src`, must have an entry in `docs/architecture.md`. So must every `.rs` file under `xtask/src`, `tests/e2e-cucumber/src` and `tests/e2e-cucumber/tests`. Out of scope are `build.rs` files and the `tests/` and `examples/` trees of the product crates. Test-only helpers (`test_support.rs`, `test_env.rs`, `*_proptests.rs`, `*_props.rs`, `*_properties.rs`) of those product crates need no entry; the `xtask` and `tests/e2e-cucumber` trees have no such exemption.
 
 An entry is a relative markdown link to the file, and it has to render as a link. A path inside an HTML comment, a code block, or a code span does not count, and neither does a malformed link (such as one missing its `)`) or an image. Use an inline `[text](path)` link with its text on one line; reference-style links, a `?query` suffix, and root-relative paths are not recognized.
@@ -200,6 +202,7 @@ Reviewers look for the following:
 - License headers on new source files (see `licenserc.toml`)
 - Comments and documentation a pull request adds or changes that state how the code behaves are checked against that code, and one that is the reason for a decision names the file and the function, constant or test that makes it true, as AGENTS.md section 3 states
 - A fix, guard or hardening applied at one place is checked against the other sites that share its defect, as AGENTS.md section 3 states
+- A helper a pull request adds was checked against existing ones: none already does the same job, and it is not a copy of one, as AGENTS.md section 6 states
 - What a pull request adds to `README.md` or a page under `docs/rocm-docs/` keeps to the audience AGENTS.md section 5 states: words a user would use, with no source symbol names and no changelog wording
 - A blocking objection resting on a timing, ordering, concurrency or "this cannot happen" argument names the mechanism it assumes and where that mechanism is defined, and one whose mechanism cannot be located is raised as a question instead, as AGENTS.md section 11 states
 - A revision answering review feedback is re-reviewed as a whole change, and a commit in it that answers the feedback widens no documented user-facing option's meaning or authority, as AGENTS.md section 11 states

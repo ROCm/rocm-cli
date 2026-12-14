@@ -1768,6 +1768,23 @@ fn assert_no_python_prepared(world: &E2eWorld) {
     );
 }
 
+/// What the `--dry-run` help and README promise beyond Python and `uv`: no
+/// runtime is added. A real install leaves a manifest in the runtimes folder's
+/// registry and, unless `--prefix` points it elsewhere (none of the scenarios
+/// using this step passes it), its install root under that folder (the plan's
+/// `manifest:` and `target:` lines); the preview creates the folder empty but
+/// no file inside it.
+#[then("the preview installed no runtime")]
+async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    let runtimes = world.app_paths().data_dir.join("runtimes");
+    let files = e2e_cucumber::tree_files::files_under(&runtimes);
+    assert!(
+        files.is_empty(),
+        "the preview added files to {}, which a runtime install would: {files:?}",
+        runtimes.display()
+    );
+}
+
 /// Plants an interpreter on the empty `PATH` folder that cannot serve the
 /// install: `fake-python` answers the wheel-tag probe with `{}`, which is not
 /// the tag the layout needs, so the search finds a Python and rejects it.
@@ -2429,7 +2446,7 @@ async fn assert_install_used_next_source(world: &mut E2eWorld) {
 
 #[then("the install requested the device extras for this host's detected GPU")]
 async fn assert_install_used_detected_device_target(world: &mut E2eWorld) {
-    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     let detected = examine_stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("detected_gfx_target: "))
