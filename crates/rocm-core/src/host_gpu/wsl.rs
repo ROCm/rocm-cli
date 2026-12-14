@@ -61,7 +61,9 @@ pub(crate) fn detect_local_windows_host_driver() -> WslHostDriverProbe {
     // with no AMD adapter that is what makes the inventory non-empty, and an
     // empty inventory reads as "could not ask" rather than "no adapter". It is
     // not a startup path.
-    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts())
+    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts(
+        &super::WindowsVideoRead::new(),
+    ))
 }
 
 /// Map an inventory result to the host-driver answer. `None` means no source

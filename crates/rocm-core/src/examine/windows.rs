@@ -7,66 +7,35 @@
 
 use super::linux_gpus::{apu_verdict_from_target, classify_amd_marketing_name, gfx_is_apu_family};
 use super::{Examination, Gpu};
+use crate::host_gpu::{AdapterVendor, VideoControllerAdapter, WindowsVideoRead};
 use crate::probe_exec::{MEDIUM, run};
 use std::path::Path;
 use std::time::Duration;
 
-const WIN_GPU_SCRIPT: &str = "Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $_.Name -match 'AMD|Radeon|Instinct' -or $_.PNPDeviceID -match 'VEN_10DE' -or $_.Name -match 'NVIDIA' } | ForEach-Object { \"$($_.Name)`t$($_.DriverVersion)`t$($_.PNPDeviceID)\" }";
-
 /// The `probe_failures` entry for a Windows read that could not list the GPUs:
 /// the query failed, timed out or could not start. A query that answered with no
 /// adapter is not a failure and leaves no entry.
-pub(crate) const WINDOWS_GPUS_NOT_LISTED: &str =
-    "Win32_VideoController query failed; cannot enumerate GPUs.";
+const WINDOWS_GPUS_NOT_LISTED: &str = "Win32_VideoController query failed; cannot enumerate GPUs.";
 
-pub(super) fn probe_gpus_windows(e: &mut Examination) {
-    probe_gpus_windows_with(e, run);
+/// The GPU list, from the video controller's answer held in `video`: the read
+/// the host summary's adapter inventory takes too when
+/// `Examination::probe_with_summary` made both, so those two share one query.
+pub(super) fn probe_gpus_windows(e: &mut Examination, video: &WindowsVideoRead) {
+    probe_gpus_windows_from(e, video.adapters().as_deref());
 }
 
-/// [`probe_gpus_windows`] with the command runner injected, so a test on any
-/// host drives the whole probe, the failure entry included. `query` is handed the
-/// program, its arguments and the time limit, and answers as
-/// [`run`] does: `(exit code, stdout, stderr)`.
-pub(crate) fn probe_gpus_windows_with(
-    e: &mut Examination,
-    query: impl FnOnce(&str, &[&str], Duration) -> (i32, String, String),
-) {
-    let (rc, out, _) = query(
-        "powershell",
-        &["-NoProfile", "-Command", WIN_GPU_SCRIPT],
-        MEDIUM,
-    );
-    if rc != 0 {
+/// [`probe_gpus_windows`] for an answer already in hand. `None` is a controller
+/// that could not be asked, which is a `probe_failures` entry; an empty list is
+/// one that answered with no adapter, which is not.
+fn probe_gpus_windows_from(e: &mut Examination, adapters: Option<&[VideoControllerAdapter]>) {
+    let Some(adapters) = adapters else {
         e.probe_failures.push(WINDOWS_GPUS_NOT_LISTED.to_owned());
         return;
-    }
-    parse_gpus_windows_output(&out, e);
-}
-
-/// Split out from [`probe_gpus_windows`] so the parsing can be driven with
-/// synthetic `Win32_VideoController` output -- there is no Windows host to run
-/// the real probe against in this test suite.
-pub(super) fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
-    for line in out.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let name = fields
-            .first()
-            .copied()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let pnp = fields.get(2).copied().unwrap_or_default().trim().to_owned();
-        let lname = name.to_lowercase();
-        let is_amd = pnp.to_uppercase().contains("VEN_1002")
-            || lname.contains("amd")
-            || lname.contains("radeon")
-            || lname.contains("instinct");
-        let is_nvidia = pnp.to_uppercase().contains("VEN_10DE") || lname.contains("nvidia");
-        if is_nvidia && !is_amd {
+    };
+    for adapter in adapters {
+        let name = adapter.name.clone();
+        let pnp = adapter.pnp_device_id.clone();
+        if adapter.vendor == AdapterVendor::Nvidia {
             e.has_nvidia_gpu = true;
             e.gpus.push(Gpu {
                 name,
@@ -75,9 +44,6 @@ pub(super) fn parse_gpus_windows_output(out: &str, e: &mut Examination) {
                 is_apu: Some(false),
                 ..Gpu::default()
             });
-            continue;
-        }
-        if !is_amd {
             continue;
         }
         // The PNP id first, the marketing name only as a fallback -- tried in
@@ -293,6 +259,58 @@ fn oldest_runtime_version(output: &str) -> String {
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, word)| word.to_owned())
         .unwrap_or_default()
+}
+
+/// The vendor the video-controller script prints for an adapter: AMD when its
+/// PCI id or name says so, else NVIDIA when they say that, and none (the adapter
+/// is not printed) for any other. The script's tests on the name and the PCI id,
+/// in its order of precedence; the script also tests `AdapterCompatibility`,
+/// which the rows these tests build do not carry.
+#[cfg(test)]
+fn script_vendor(name: &str, pnp: &str) -> Option<&'static str> {
+    let (lname, pnp) = (name.to_lowercase(), pnp.to_uppercase());
+    if pnp.contains("VEN_1002")
+        || ["amd", "radeon", "instinct"]
+            .iter()
+            .any(|word| lname.contains(word))
+    {
+        Some("AMD")
+    } else if pnp.contains("VEN_10DE") || lname.contains("nvidia") {
+        Some("NVIDIA")
+    } else {
+        None
+    }
+}
+
+/// Rows written `name<TAB>driver<TAB>PNP id`, one per line, as the lines the
+/// video-controller script prints for them: `GPU`, those three fields, an empty
+/// driver date and the vendor.
+#[cfg(test)]
+fn script_output(rows: &str) -> String {
+    rows.lines()
+        .filter_map(|row| {
+            let fields: Vec<&str> = row.split('\t').collect();
+            script_vendor(fields[0], fields[2]).map(|vendor| {
+                format!(
+                    "GPU\t{}\t{}\t{}\t\t{vendor}",
+                    fields[0], fields[1], fields[2]
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The GPU list the examination builds from a video controller that answered
+/// with `rows`, written as [`script_output`] takes them. Kept under the name the
+/// text-reading function had, for the tests and property tests that feed the
+/// probe rows.
+#[cfg(test)]
+pub(super) fn parse_gpus_windows_output(rows: &str, e: &mut Examination) {
+    probe_gpus_windows(
+        e,
+        &WindowsVideoRead::answered_with(Some(&script_output(rows))),
+    );
 }
 
 #[cfg(test)]
@@ -634,10 +652,10 @@ mod tests {
     enum Answer<'a> {
         /// It answered, listing these adapters (possibly none).
         Adapters(&'a [&'a Adapter]),
-        /// It did not answer: the query exited with this code. A real answer
-        /// printed before a failure must not be read, so the failing answers
-        /// below carry an adapter line on stdout.
-        NoAnswer { code: i32 },
+        /// It did not answer: the query failed, timed out or could not start.
+        /// How each of those becomes "no answer" is held where the query's
+        /// output is read, by `optional_stdout_tests` in `host_gpu/capture.rs`.
+        NoAnswer,
     }
 
     /// The examination's GPU probe, fed `answer` the way the real query would
@@ -649,22 +667,18 @@ mod tests {
             os_family: "windows".to_owned(),
             ..Examination::default()
         };
-        probe_gpus_windows_with(&mut e, |_, _, _| match answer {
-            Answer::Adapters(adapters) => (
-                0,
-                adapters
+        let read = match answer {
+            Answer::Adapters(adapters) => {
+                let rows = adapters
                     .iter()
                     .map(|a| format!("{}\t32.0.21013.1000\t{}", a.name, a.pnp))
                     .collect::<Vec<_>>()
-                    .join("\n"),
-                String::new(),
-            ),
-            Answer::NoAnswer { code } => (
-                *code,
-                format!("{}\t32.0.21013.1000\t{}\n", RX_9070_XT.name, RX_9070_XT.pnp),
-                "powershell failed".to_owned(),
-            ),
-        });
+                    .join("\n");
+                WindowsVideoRead::answered_with(Some(&script_output(&rows)))
+            }
+            Answer::NoAnswer => WindowsVideoRead::answered_with(None),
+        };
+        probe_gpus_windows(&mut e, &read);
         e
     }
 
@@ -720,63 +734,42 @@ mod tests {
         );
     }
 
-    /// The three ways a query does not answer, as the runner reports them: a
-    /// non-zero exit, a timeout (`124`) and a program that could not start
-    /// (`127`). Each is "could not ask", which leaves the entry that degrades
-    /// `status` and, with it, an empty list: the one place the two meanings of an
-    /// empty `gpus` are told apart.
+    /// A query that could not be asked is "could not ask": an empty list with a
+    /// `probe_failures` entry, which is the one place the two meanings of an empty
+    /// `gpus` are told apart. (`compute_status` tests `has_amd_gpu` before
+    /// `probe_failures`, so on a host with no AMD GPU listed the entry records
+    /// that the list could not be read and does not move `status`.)
     #[test]
     fn a_query_that_does_not_answer_is_a_failure_and_lists_nothing() {
-        for code in [1, 124, 127] {
-            let e = examine_gpus(&Answer::NoAnswer { code });
-            assert!(e.gpus.is_empty(), "exit {code}: {:?}", e.gpus);
-            assert!(!e.has_nvidia_gpu, "exit {code}");
-            assert_eq!(e.probe_failures, [WINDOWS_GPUS_NOT_LISTED], "exit {code}");
-        }
+        let e = examine_gpus(&Answer::NoAnswer);
+        assert!(e.gpus.is_empty(), "{:?}", e.gpus);
+        assert!(!e.has_nvidia_gpu);
+        assert_eq!(e.probe_failures, [WINDOWS_GPUS_NOT_LISTED]);
     }
 
-    /// The differences the examination's own query has from the summary's, held
-    /// here as they are so that a later change shows up as a change to this test:
-    /// it runs its own PowerShell, once, under eight seconds, without
-    /// `-NonInteractive`.
+    /// The query's script decides the vendor, and the probe takes its word: an
+    /// adapter it prints as AMD is listed as AMD whatever its name says. The
+    /// script prints it that way for an adapter whose manufacturer field alone
+    /// says AMD, which the examination's own query used to drop because its name
+    /// and PCI id carried no AMD token.
     #[test]
-    fn the_examination_runs_its_own_query_once_under_eight_seconds() {
+    fn an_adapter_the_script_calls_amd_is_listed_as_amd_whatever_its_name() {
+        let line = "GPU\tGeneric Display Adapter\t1.0\tROOT\\DISPLAY\\0001\t\tAMD";
         let mut e = Examination::default();
-        let mut asked = Vec::new();
-        probe_gpus_windows_with(&mut e, |program, args, timeout| {
-            asked.push((
-                program.to_owned(),
-                args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
-                timeout,
-            ));
-            (0, String::new(), String::new())
-        });
-        assert_eq!(
-            asked,
-            [(
-                "powershell".to_owned(),
-                vec![
-                    "-NoProfile".to_owned(),
-                    "-Command".to_owned(),
-                    WIN_GPU_SCRIPT.to_owned()
-                ],
-                Duration::from_secs(8),
-            )]
-        );
-    }
-
-    /// The AMD test the examination applies to a name is a substring test: an
-    /// adapter the query returns with no AMD PCI id and "AMD" inside a longer
-    /// word of its name still counts as AMD. The summary's `pnputil` rows apply a
-    /// word test instead.
-    #[test]
-    fn an_amd_name_inside_a_longer_word_still_counts_as_amd() {
-        let adapter = Adapter {
-            name: "AMDGPU Virtual Display",
-            pnp: "ROOT\\DISPLAY\\0000",
-        };
-        let e = examine_gpus(&Answer::Adapters(&[&adapter]));
+        probe_gpus_windows(&mut e, &WindowsVideoRead::answered_with(Some(line)));
         assert_eq!(e.gpus.len(), 1, "{:?}", e.gpus);
         assert!(e.gpus[0].is_amd, "{:?}", e.gpus[0]);
+        assert!(!e.has_nvidia_gpu);
+    }
+
+    /// A vendor the script does not print is not listed and is not a failure: the
+    /// controller answered, and this adapter is not one the document lists.
+    #[test]
+    fn an_adapter_of_an_unknown_vendor_is_not_listed() {
+        let line = "GPU\tIntel(R) UHD Graphics\t1.0\tPCI\\VEN_8086&DEV_9A49\t\tINTEL";
+        let mut e = Examination::default();
+        probe_gpus_windows(&mut e, &WindowsVideoRead::answered_with(Some(line)));
+        assert!(e.gpus.is_empty(), "{:?}", e.gpus);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
 }

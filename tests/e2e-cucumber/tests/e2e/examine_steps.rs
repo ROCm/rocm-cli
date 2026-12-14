@@ -2806,6 +2806,40 @@ async fn assert_examine_driver_age_follows_the_date(world: &mut E2eWorld) {
     );
 }
 
+#[then("the report names the machine's GPU target")]
+async fn assert_report_names_a_gpu_target(world: &mut E2eWorld) {
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    assert!(
+        field_value(text, "detected_gfx_target").is_some_and(|target| target.starts_with("gfx")),
+        "the report names no GPU target:\n{text}"
+    );
+}
+
+#[then("the machine-readable form lists an AMD GPU with that same target")]
+async fn assert_listed_gpu_has_the_reported_target(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    let reported = field_value(text, "detected_gfx_target")
+        .unwrap_or_else(|| panic!("the report names no GPU target:\n{text}"));
+    let listed: Vec<&str> = json["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gpu| gpu["is_amd"].as_bool() == Some(true))
+        .filter_map(|gpu| gpu["gfx_target"].as_str())
+        .collect();
+    assert!(
+        listed.contains(&reported),
+        "the report names {reported} but the AMD GPUs listed carry {listed:?}:\n{json:#}"
+    );
+}
+
 // ── ROCDXG reachable through LD_LIBRARY_PATH ───────────────────────
 
 /// Plant a WSL machine under the simulated host root: `/dev/dxg`, DXCore, and
