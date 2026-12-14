@@ -142,6 +142,12 @@ jobs:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
           persist-credentials: false
+      # The hint is `cargo xtask xfail-hint`, so this job builds xtask.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -152,7 +158,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git log --format=%B "$BASE_SHA..$HEAD_SHA" > /tmp/pr-commits.txt || true
-          python3 scripts/xfail_expectations_hint.py \
+          cargo xtask xfail-hint \
             --title "$PR_TITLE" \
             --body "$PR_BODY" \
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
@@ -1444,6 +1450,13 @@ jobs:
       - name: Source files are within the module-size limit
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-module-size
+
+      # Blocking, like the module-size step above: a helper copied into a second
+      # file, or a listed copy that is gone, fails this job (a required check),
+      # and `merge_group` runs it too.
+      - name: Helper functions are not duplicated beyond duplicate-helpers.toml
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo xtask check-duplicate-helpers
 
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this

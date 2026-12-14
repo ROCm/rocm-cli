@@ -28,7 +28,7 @@ Feature: Runtime configuration
   @id:runtime-path-not-nested @requires-gpu
   Scenario: runtime-02 - The managed runtime path is not nested inside another runtime
     Given a managed runtime is active
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the managed runtime folder path is not recursively nested
 
   # The SDK and the engine share one Python environment and both write torch into

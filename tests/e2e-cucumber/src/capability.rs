@@ -7,7 +7,7 @@
 //! The suite is black-box (it never imports rocm-cli crates), but its
 //! per-scenario expectations must still follow the product's real behaviour —
 //! chiefly *which serve engine the CLI would pick on this host*. We learn that
-//! by spawning the real binary (`rocm examine` + `rocm engines list`) once at
+//! by spawning the real binary (`rocm examine --verbose` + `rocm engines list`) once at
 //! startup and caching the result.
 //!
 //! IMPORTANT — the effective serve engine is RE-IMPLEMENTED here (see
@@ -307,7 +307,7 @@ pub fn collect_versions(runtimes_dir: Option<&std::path::Path>) -> PlatformVersi
         // only leaves the report heading's OS blank. The capability probe ran
         // the same command before any scenario and already refused the run if
         // it failed.
-        let examine = run_probe(tmp.path(), &["examine"]).unwrap_or_default();
+        let examine = run_probe(tmp.path(), &["examine", "--verbose"]).unwrap_or_default();
         v.os = examine
             .lines()
             .find_map(|l| l.trim().strip_prefix("distro:"))
@@ -527,13 +527,14 @@ fn probe_host_capability() -> HostCapability {
         tempfile::TempDir::with_prefix("rocm-e2e-probe-").expect("failed to create probe temp dir");
     let root = tmp.path();
 
-    // Parse the HUMAN `examine` text, not `--json`: the two disagree on GPU
+    // Parse the full HUMAN `examine` text (`--verbose`: the keys below are not in
+    // the short report), not `--json`: the two disagree on GPU
     // detection on the self-hosted runners (the JSON `Examination` reported
     // has_amd_gpu:false / no gfx on a real MI300X, while the human text — the
     // signal the scenarios themselves trust via `detected_gfx_target:` — reports
     // it correctly). Keying on the human text keeps the probe consistent with
     // what the scenarios see.
-    let examine = run_probe(root, &["examine"]);
+    let examine = run_probe(root, &["examine", "--verbose"]);
     let engines = run_probe(root, &["engines", "list"]);
     capability_from_probes(examine, engines, root)
 }
