@@ -318,6 +318,15 @@ const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
         read_routes(SAMPLE_DISCOVER, SAMPLE_STATIC).expect("the sample tables parse")
     }
 
+    /// The text of the engine's discovery table and static pin table, as the
+    /// check reads them in a real run.
+    fn real_tables() -> (String, String) {
+        let real = |file: &str| {
+            fs::read_to_string(repo_root().join(file)).expect("read the engine's table")
+        };
+        (real(DISCOVER_FILE), real(STATIC_FILE))
+    }
+
     fn problem(version: &str) -> Option<String> {
         route_problem(version, &routes())
     }
@@ -333,11 +342,7 @@ const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
         );
         // The real tables still hold literals this reads, or every run would
         // end with exit 2.
-        let real = |file: &str| {
-            fs::read_to_string(repo_root().join(file)).expect("read the engine's table")
-        };
-        let discover = real("engines/vllm/src/discover_builds.rs");
-        let static_text = real("engines/vllm/src/wheel_builds.rs");
+        let (discover, static_text) = real_tables();
         let real = read_routes(&discover, &static_text)
             .expect("the engine's tables hold the rows the check reads");
         assert!(!real.discover.is_empty() && !real.static_pins.is_empty());
@@ -367,16 +372,37 @@ const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
     }
 
     /// A runtime records its SDK as e.g. `7.2.3a20260423`; the engine finds that
-    /// version's static row through `rocm_release_triple`, so every pin its own
-    /// table lists must be routed here under any suffix a probe carries.
+    /// version's row through `rocm_release_triple`, so every row of its real
+    /// tables (not the sample, which holds fixed rows) must be routed here under
+    /// any suffix a probe carries.
     #[test]
-    fn every_pin_in_the_engines_table_is_routed_under_the_suffixes_a_probe_carries() {
-        let routes = routes();
-        assert!(!routes.static_pins.is_empty());
-        for (major, minor, patch) in &routes.static_pins {
+    fn every_row_in_the_engines_real_tables_is_routed_under_the_suffixes_a_probe_carries() {
+        let (discover_text, static_text) = real_tables();
+        let real = read_routes(&discover_text, &static_text)
+            .expect("the engine's tables hold the rows the check reads");
+
+        // The rows read must be every row the files hold: count the literals
+        // by text, not through the pattern `sdk_versions` reads them with, so a
+        // row the reader skips makes this fail instead of going unrouted.
+        for (name, text) in [("discovery", &discover_text), ("static", &static_text)] {
+            let production = text.split("#[cfg(test)]").next().unwrap_or(text);
+            assert_eq!(
+                sdk_versions(text).len(),
+                production.matches("rocm_sdk_version: \"").count(),
+                "the {name} table holds a rocm_sdk_version literal the check does not read"
+            );
+        }
+        assert!(!real.static_pins.is_empty() && !real.discover.is_empty());
+
+        let discovery_rows = real
+            .discover
+            .iter()
+            .map(|&(major, minor)| (major, minor, 0));
+        let static_rows = real.static_pins.iter().copied();
+        for (major, minor, patch) in discovery_rows.chain(static_rows) {
             for suffix in ["", "a20260423", ".dev0+abc"] {
                 let version = format!("{major}.{minor}.{patch}{suffix}");
-                assert_eq!(problem(&version), None, "{version}");
+                assert_eq!(route_problem(&version, &real), None, "{version}");
             }
         }
     }
