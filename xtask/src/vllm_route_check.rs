@@ -38,6 +38,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use rocm_core::rocm_install::rocm_release_triple;
 
 use crate::paths;
 use crate::sdk_dry_run::{self, DRY_RUN_TIMEOUT, DryRun, ExitWith};
@@ -112,25 +113,13 @@ fn read_routes(discover_text: &str, static_text: &str) -> Result<Routes, String>
     })
 }
 
-/// The leading `major.minor.patch` of a version, ignoring any suffix.
-fn release_triple(version: &str) -> Option<(u64, u64, u64)> {
-    #[expect(
-        clippy::expect_used,
-        reason = "a literal pattern; `a_version_is_judged_by_its_release_triple_whatever_follows_it` compiles it on every test run"
-    )]
-    static TRIPLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(\d+)\.(\d+)\.(\d+)").expect("static pattern"));
-    let caps = TRIPLE.captures(version)?;
-    Some((
-        caps[1].parse().ok()?,
-        caps[2].parse().ok()?,
-        caps[3].parse().ok()?,
-    ))
-}
-
-/// Why vLLM has no install route for `version`; `None` when it has one.
+/// Why vLLM has no install route for `version`; `None` when it has one. The
+/// version is read by `rocm_core::rocm_install::rocm_release_triple`, the same
+/// function the engine's `rocm_sdk_version_matches` in
+/// `engines/vllm/src/wheel_builds.rs` matches a recorded SDK version to its
+/// static row with.
 fn route_problem(version: &str, routes: &Routes) -> Option<String> {
-    let Some((major, minor, patch)) = release_triple(version) else {
+    let Some((major, minor, patch)) = rocm_release_triple(version) else {
         return Some(format!(
             "selected version '{version}' is not a ROCm release version"
         ));
@@ -186,7 +175,7 @@ fn judge(channel: &str, family: &str, dry_run: DryRun, routes: &Routes) -> Resul
             "{label}: the plan has no selected_rocm_version line"
         ));
     };
-    if release_triple(&version).is_none() {
+    if rocm_release_triple(&version).is_none() {
         return Err(format!(
             "{label}: unparseable selected_rocm_version '{version}'"
         ));
@@ -375,6 +364,21 @@ const VLLM_ROCM_BUILD_TABLE: &[VllmRocmBuild] = &[VllmRocmBuild {
             problem("nightly").as_deref(),
             Some("selected version 'nightly' is not a ROCm release version")
         );
+    }
+
+    /// A runtime records its SDK as e.g. `7.2.3a20260423`; the engine finds that
+    /// version's static row through `rocm_release_triple`, so every pin its own
+    /// table lists must be routed here under any suffix a probe carries.
+    #[test]
+    fn every_pin_in_the_engines_table_is_routed_under_the_suffixes_a_probe_carries() {
+        let routes = routes();
+        assert!(!routes.static_pins.is_empty());
+        for (major, minor, patch) in &routes.static_pins {
+            for suffix in ["", "a20260423", ".dev0+abc"] {
+                let version = format!("{major}.{minor}.{patch}{suffix}");
+                assert_eq!(problem(&version), None, "{version}");
+            }
+        }
     }
 
     #[test]
