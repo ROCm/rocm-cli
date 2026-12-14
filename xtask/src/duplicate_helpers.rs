@@ -972,6 +972,50 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_with_a_renamed_parameter_is_not_a_clone() {
+        // The body leaves the parameter unused, so only the signature differs.
+        let body =
+            "    let a = 1;\n    let b = a + 1;\n    let c = b + 1;\n    let d = c + 1;\n    d\n";
+        let first = format!("fn helper(value: u32) -> u32 {{\n{body}}}\n");
+        let renamed = format!("fn helper(input: u32) -> u32 {{\n{body}}}\n");
+        let outcome = found(&[(CLI_A, first.clone()), (CLI_B, renamed)], "");
+        assert!(
+            outcome.new_groups.is_empty(),
+            "parameter names are part of the signature: {outcome:?}"
+        );
+        let outcome = found(&[(CLI_A, first.clone()), (CLI_B, first)], "");
+        assert_eq!(outcome.new_groups.len(), 1, "the same signature is a clone");
+    }
+
+    #[test]
+    fn a_copy_with_a_different_generic_bound_is_not_a_clone() {
+        let body = "    let a = value.clone();\n    let b = a.clone();\n    let c = b.clone();\n    let d = c.clone();\n    d\n";
+        let inline = |bound: &str| format!("fn helper<T: {bound}>(value: T) -> T {{\n{body}}}\n");
+        let clause = |bound: &str| {
+            format!("fn helper<T>(value: T) -> T\nwhere\n    T: {bound},\n{{\n{body}}}\n")
+        };
+        for (label, make) in [
+            (
+                "a bound in the generics",
+                &inline as &dyn Fn(&str) -> String,
+            ),
+            ("a bound in a where clause", &clause),
+        ] {
+            let outcome = found(&[(CLI_A, make("Clone")), (CLI_B, make("Clone"))], "");
+            assert_eq!(
+                outcome.new_groups.len(),
+                1,
+                "the same {label} is a clone: {outcome:?}"
+            );
+            let outcome = found(&[(CLI_A, make("Clone")), (CLI_B, make("Copy"))], "");
+            assert!(
+                outcome.new_groups.is_empty(),
+                "a different {label} is not a clone: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_declaration_with_qualifiers_loses_only_its_name() {
         let body = "    let a = value + 1;\n    let b = a + 1;\n    let c = b + 1;\n    let d = c + 1;\n    d\n";
         let first =
