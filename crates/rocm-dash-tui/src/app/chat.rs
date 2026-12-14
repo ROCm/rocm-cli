@@ -414,7 +414,10 @@ pub(super) fn with_discovered_model(
 }
 
 /// How long a `/v1/models` request waits before the endpoint counts as silent.
-const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+///
+/// Visible to `chat_state`, which asserts it is shorter than `ENDPOINT_RECHECK`
+/// — the recheck drops the in-flight latch on the strength of that ordering.
+pub(super) const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// GET `{base}/models`, or `None` when nothing answered.
 ///

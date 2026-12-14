@@ -27,7 +27,7 @@ use super::{
 ///
 /// Names both recovery paths, since neither is discoverable from the tab. Says
 /// the tab picks a restart up by itself because it does — the endpoint is asked
-/// again while this holds (`recheck_stopped_chat_endpoint`), so advice to start
+/// again while this holds (`recheck_unanswered_chat_endpoint`), so advice to start
 /// the model again is advice that works without a further gesture.
 pub(crate) const ENDPOINT_DOWN_MSG: &str = "the model backing this chat is no longer being served — start it again and this \
      tab will pick it up, or use `/detect` to switch to another local engine \
@@ -39,6 +39,16 @@ pub(crate) const ENDPOINT_DOWN_MSG: &str = "the model backing this chat is no lo
 /// known silent, so the steady state costs nothing: a healthy chat is asked
 /// once on arrival and never again.
 pub(super) const ENDPOINT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The cadence has to outlast the question it re-asks, or
+/// [`AppState::recheck_unanswered_chat_endpoint`] would drop the in-flight
+/// latch on a question that is still legitimately outstanding and send a second
+/// one beside it. Held here rather than left to the two literals agreeing by
+/// luck: they are in different modules and either can be tuned alone.
+const _: () = assert!(
+    super::chat::MODELS_TIMEOUT.as_secs() < ENDPOINT_RECHECK.as_secs(),
+    "a liveness question must time out before the recheck that replaces it"
+);
 
 impl AppState {
     /// The loopback port of the chat endpoint, when it is one a managed
@@ -191,21 +201,26 @@ impl AppState {
     /// Ask again once a `/provider` switch has settled back on `Local`.
     ///
     /// The switch discards the verdict it was carrying
-    /// ([`forget_chat_probe`](Self::forget_chat_probe)), and nothing else asks
-    /// while the user stays on the Chat tab:
+    /// ([`forget_chat_probe`](Self::forget_chat_probe)), and no other *edge*
+    /// asks while the user stays on the Chat tab:
     /// [`on_chat_tab_entered`](Self::on_chat_tab_entered) needs an arrival they
-    /// never make, and
-    /// [`recheck_stopped_chat_endpoint`](Self::recheck_stopped_chat_endpoint)
-    /// only fires while the verdict is already `Down`. Left unasked the verdict
-    /// stays `Unknown`, [`chat_endpoint_health`](Self::chat_endpoint_health)
-    /// falls through to a registry that reports `Serving` for any endpoint it
-    /// never tracked, and a message to a dead local engine is dispatched for
-    /// real — the raw transport error the liveness check exists to replace.
+    /// never make. Left unasked the verdict stays `Unknown`,
+    /// [`chat_endpoint_health`](Self::chat_endpoint_health) falls through to a
+    /// registry that reports `Serving` for any endpoint it never tracked, and a
+    /// message to a dead local engine is dispatched for real — the raw
+    /// transport error the liveness check exists to replace.
+    ///
+    /// [`recheck_unanswered_chat_endpoint`](Self::recheck_unanswered_chat_endpoint)
+    /// would now reach that `Unknown` too, so this is no longer the only thing
+    /// standing between the switch and a silent dead endpoint — but it is the
+    /// difference between asking now and asking up to one [`ENDPOINT_RECHECK`]
+    /// later, and the user may send a message in that window. The cadence is
+    /// the safety net; this is the answer.
     pub(crate) fn on_local_provider_restored(&mut self) {
         self.ask_whether_endpoint_serves();
     }
 
-    /// Ask again while the endpoint is known silent.
+    /// Ask again while the endpoint has not answered.
     ///
     /// Without this the verdict latches: it is written only when asked, and
     /// arriving at the tab is the only thing that asks, so an endpoint that
@@ -215,13 +230,43 @@ impl AppState {
     /// case is not a restart at all: open Chat while a model is still loading,
     /// and it cannot answer yet.
     ///
-    /// Only while already `Down`, so a healthy chat is never asked twice.
+    /// `Unknown` is covered as well as `Down`, and that is the half that is not
+    /// about recovery. Everything else that asks is an *edge* — a tab arrival,
+    /// consent, a provider restored, the registry contradicting a verdict — and
+    /// an edge raises a question into `event_loop` rather than returning an
+    /// answer. A question that does not come back therefore leaves the verdict
+    /// at `Unknown`, where
+    /// [`chat_endpoint_health`](Self::chat_endpoint_health) falls through to a
+    /// registry that reports `Serving` for any endpoint it never tracked: a
+    /// chat that reads usable over an endpoint nothing has vouched for, which
+    /// is the defect this module exists to remove. Gated on `Down` alone that
+    /// state was terminal for as long as the user stayed on the tab, because
+    /// the one cadence that re-asks was gated on the very verdict that had just
+    /// been dropped — [`forget_chat_probe`](Self::forget_chat_probe) is reached
+    /// from [`refresh_chat_endpoint_health`](Self::refresh_chat_endpoint_health)
+    /// on an ordinary registry snapshot, so it is not an exotic path.
+    ///
+    /// `Alive` is still never re-asked, so the steady state of a healthy chat
+    /// costs nothing: it is asked once on arrival and never again.
     /// `event_loop` paces the calls; this only decides whether there is
     /// anything to ask about.
-    pub fn recheck_stopped_chat_endpoint(&mut self) {
-        if self.chat_probe == ChatProbe::Down {
-            self.ask_whether_endpoint_serves();
+    ///
+    /// The in-flight latch is dropped first, and only here. `chat_probing`
+    /// stops a second question going out while one is outstanding and is
+    /// cleared by the answer, so a question nothing answers leaves it set and
+    /// [`ask_whether_endpoint_serves`](Self::ask_whether_endpoint_serves)
+    /// refuses every later question — the arrival and the provider restore
+    /// included. A question still marked in flight *here* has outlived its own
+    /// transport timeout, since [`ENDPOINT_RECHECK`] is the longer of the two
+    /// (held that way by the assertion beside it), so there is nothing left to
+    /// protect. An answer that lands late is about this same endpoint and this
+    /// same epoch, so applying it is still right.
+    pub fn recheck_unanswered_chat_endpoint(&mut self) {
+        if self.chat_probe == ChatProbe::Alive {
+            return;
         }
+        self.chat_probing = false;
+        self.ask_whether_endpoint_serves();
     }
 
     /// Record whether the chat endpoint answered.
@@ -379,9 +424,11 @@ impl AppState {
     ///   permanently true for an endpoint the registry never tracked, which is
     ///   the kind this whole feature exists for.
     /// - **The recheck cadence.**
-    ///   [`recheck_stopped_chat_endpoint`](Self::recheck_stopped_chat_endpoint)
-    ///   only fires while the verdict is already `Down`, and the verdict can
-    ///   only get there by being asked.
+    ///   [`recheck_unanswered_chat_endpoint`](Self::recheck_unanswered_chat_endpoint)
+    ///   does reach an unasked verdict, but no sooner than one
+    ///   [`ENDPOINT_RECHECK`] after consent — and the first message is
+    ///   typically sent inside that window, which is the dispatch this gate
+    ///   exists to catch.
     ///
     /// Left unasked the verdict stays `Unknown`,
     /// [`chat_endpoint_health`](Self::chat_endpoint_health) falls through to a
@@ -513,8 +560,9 @@ impl AppState {
     /// Chat-tab gesture — so
     /// [`on_chat_tab_entered`](Self::on_chat_tab_entered) waits on an arrival
     /// they have no reason to make, and
-    /// [`recheck_stopped_chat_endpoint`](Self::recheck_stopped_chat_endpoint)
-    /// only fires while the verdict is already `Down`), and
+    /// [`recheck_unanswered_chat_endpoint`](Self::recheck_unanswered_chat_endpoint)
+    /// is a cadence rather than an answer, no sooner than one
+    /// [`ENDPOINT_RECHECK`] away), and
     /// [`chat_endpoint_health`](Self::chat_endpoint_health) falls through to a
     /// registry that answers `Serving` for any endpoint it never tracked — true
     /// by construction for a detected engine, since the detect search exists to
@@ -1328,7 +1376,7 @@ mod tests {
         answer_probe(&mut s, false);
         assert!(s.chat_endpoint_health().blocks_send(), "precondition");
 
-        s.recheck_stopped_chat_endpoint();
+        s.recheck_unanswered_chat_endpoint();
         assert!(s.chat_probe_dispatch, "a silent endpoint is asked again");
         s.chat_probe_dispatch = false;
         answer_probe(&mut s, true);
@@ -1347,9 +1395,84 @@ mod tests {
         answer_probe(&mut s, true);
         s.chat_probe_dispatch = false;
 
-        s.recheck_stopped_chat_endpoint();
+        s.recheck_unanswered_chat_endpoint();
 
         assert!(!s.chat_probe_dispatch);
+    }
+
+    /// A question that goes unanswered must not strand the tab.
+    ///
+    /// Everything but the cadence asks on an *edge*, and an edge raises a
+    /// question rather than returning an answer — `forget_chat_probe` drops the
+    /// verdict and whatever was in flight, then something else has to carry a
+    /// new question all the way back. If that does not happen, the verdict sits
+    /// at `Unknown`, which `chat_endpoint_health` reads through to a registry
+    /// that calls any endpoint it never tracked `Serving`: the tab draws a
+    /// usable chat over an endpoint it has just been told nothing about, and
+    /// accepts a message into it.
+    ///
+    /// Gated on `Down` alone that state was terminal for as long as the user
+    /// stayed on the tab — the one thing that re-asks was gated on the verdict
+    /// that had just been dropped.
+    #[test]
+    fn an_endpoint_left_without_a_verdict_is_asked_again() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, false);
+        assert!(s.chat_endpoint_health().blocks_send(), "precondition");
+
+        // Exactly what a contradicted verdict leaves behind, through the
+        // production path that leaves it: no verdict, nothing in flight, and
+        // the dispatch edge cleared with them.
+        s.forget_chat_probe();
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: no question is outstanding"
+        );
+        assert_eq!(
+            s.chat_endpoint_health(),
+            ChatEndpointHealth::Serving,
+            "precondition: with no verdict the tab reads the dead endpoint as usable"
+        );
+
+        s.recheck_unanswered_chat_endpoint();
+
+        assert!(
+            s.chat_probe_dispatch,
+            "an endpoint with no verdict must be asked again"
+        );
+    }
+
+    /// The in-flight latch must not outlive the question it guards.
+    ///
+    /// `chat_probing` exists to stop a second question going out while one is
+    /// still outstanding, and it is cleared by the answer. An answer that never
+    /// arrives therefore leaves it set forever, and
+    /// `ask_whether_endpoint_serves` refuses every later question on it — so
+    /// the arrival, the provider restore and this cadence all become silent
+    /// no-ops and the endpoint is never asked again.
+    ///
+    /// The cadence is where that is safe to break, and the reason is the
+    /// constants: a question carries `MODELS_TIMEOUT` and the cadence is
+    /// `ENDPOINT_RECHECK`, so one still marked in flight here has already
+    /// outlived its own transport timeout. The assertion beside
+    /// `ENDPOINT_RECHECK` holds the two in that order.
+    #[test]
+    fn a_question_that_outlived_its_timeout_does_not_block_the_next_one() {
+        let mut s = chatting_with_an_unregistered_endpoint();
+        answer_probe(&mut s, false);
+        assert!(s.chat_endpoint_health().blocks_send(), "precondition");
+
+        // A question went out and nothing ever answered it.
+        s.ask_whether_endpoint_serves();
+        s.chat_probe_dispatch = false;
+        assert!(s.chat_probing, "precondition: a question is outstanding");
+
+        s.recheck_unanswered_chat_endpoint();
+
+        assert!(
+            s.chat_probe_dispatch,
+            "a lost question must not block the next one"
+        );
     }
 
     /// The registry seeing the instance return contradicts a silent verdict,

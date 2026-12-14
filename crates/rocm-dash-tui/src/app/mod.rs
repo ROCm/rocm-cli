@@ -270,7 +270,7 @@ pub struct AppState {
     /// True while a liveness request to the chat endpoint is in flight.
     pub(crate) chat_probing: bool,
     /// Edge flag: set wherever the endpoint is asked — `on_chat_tab_entered`,
-    /// `on_local_provider_restored`, `recheck_stopped_chat_endpoint` and
+    /// `on_local_provider_restored`, `recheck_unanswered_chat_endpoint` and
     /// `refresh_chat_endpoint_health` — and consumed once by `event_loop` to
     /// ask the endpoint for its models off the reducer. Keeps `apply_action`
     /// I/O-free (it only mutates).

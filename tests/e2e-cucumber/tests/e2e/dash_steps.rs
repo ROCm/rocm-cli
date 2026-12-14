@@ -3622,15 +3622,26 @@ async fn leave_and_return_to_chat(world: &mut E2eWorld) {
     // into the message rather than switching tabs. Esc leaves insert mode, but
     // it is NOT safe to resend: a second Esc on an unfocused tab opens the Esc
     // menu. Plain `send` plus a wait, as `open_instance_detail` does for the
-    // same reason. The idle hint is the marker rather than the panel title,
-    // which reads "Message" focused or not. (The title does change once the
-    // endpoint is known silent, but nothing has asked it yet at this point —
-    // leaving the tab and returning is what triggers the question.)
+    // same reason. An idle hint is the marker rather than the panel title,
+    // which reads "Message" focused or not.
+    //
+    // EITHER idle hint, because which one is drawn depends on the liveness
+    // verdict (`draw_input` in `crates/rocm-dash-tui/src/ui/tabs/chat.rs`) and
+    // the verdict is not settled here. Accepting the endpoint can itself ask —
+    // `accept_chat_consent` does whenever no managed instance holds the chat
+    // port yet, which depends on whether the daemon's first instance snapshot
+    // has landed — so waiting on the healthy hint alone makes this step race
+    // that snapshot. Both hints mean the same thing about the input, which is
+    // all this wait is for: unfocused, and still empty.
     tui.send("\u{1b}")
         .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
-    tui.wait_for_screen("press i to type", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
+    tui.wait_for_screen_where(
+        "the chat input shows an idle hint",
+        |screen| screen.contains("press i to type") || screen.contains("model stopped — /detect"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
     tui.send_until("3", "● Serving", default_timeout())
         .await
         .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));

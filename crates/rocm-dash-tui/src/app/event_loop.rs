@@ -77,14 +77,18 @@ fn seed_registry_probe_and_hosting(
     state.launcher_hosted = launcher_hosted;
 }
 
-/// Ask a silent chat endpoint again, no more often than [`ENDPOINT_RECHECK`].
+/// Ask an unanswered chat endpoint again, no more often than
+/// [`ENDPOINT_RECHECK`].
 ///
 /// Keeps asking while the endpoint is known silent, so a model the user
 /// restarts is picked up without them leaving the tab and coming back — the
 /// gesture the refusal message does not mention, because it tells them to
-/// restart the model instead. Only fires on the Chat tab and only once the
-/// endpoint is already down (`recheck_stopped_chat_endpoint`'s own gate), so a
-/// healthy chat is asked once on arrival and never again.
+/// restart the model instead. It is also the only thing that asks again after a
+/// question goes unanswered, which is why the gate is "has not answered" rather
+/// than "is known silent" — see
+/// `recheck_unanswered_chat_endpoint`. Only fires on the Chat tab, and never
+/// once the endpoint has answered, so a healthy chat is asked once on arrival
+/// and never again.
 ///
 /// `due` is the last time this fired and `now` the current instant, both passed
 /// in rather than read here, so the cadence and its tab gate are testable
@@ -108,7 +112,7 @@ fn run_endpoint_recheck(state: &mut AppState, due: &mut Instant, now: Instant) {
         return;
     }
     *due = now;
-    state.recheck_stopped_chat_endpoint();
+    state.recheck_unanswered_chat_endpoint();
 }
 
 /// Whether the dashboard polls the managed-service registry for its instance
@@ -949,9 +953,10 @@ mod tests {
             true,
         );
         s.enter_tab(ActiveTab::Chat);
-        // Answer the arrival question so the endpoint is *known* silent, which
-        // is what `recheck_stopped_chat_endpoint` gates on, and drain the edge
-        // that arrival raised so only the recheck can raise another.
+        // Answer the arrival question so the endpoint is *known* silent — the
+        // `Down` half of what `recheck_unanswered_chat_endpoint` gates on, and
+        // the one these cadence tests are about — and drain the edge that
+        // arrival raised so only the recheck can raise another.
         s.chat_probe_dispatch = false;
         let epoch = s.chat_probe_epoch;
         s.set_chat_probe_result("http://127.0.0.1:18321/v1", epoch, false);
