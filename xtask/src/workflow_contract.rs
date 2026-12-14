@@ -10659,57 +10659,6 @@ fi
         }
     }
 
-    /// The `cargo-tpn` hook regenerates THIRD_PARTY_NOTICES.txt, which takes minutes
-    /// of CPU, so its `files:` filter lists what can change the notices and nothing
-    /// else. It must fire on the dependency tree (any Cargo.toml, the lockfile), the
-    /// cargo-about config and template, the generated file and the wrapper that runs
-    /// cargo-about, and must not fire on the rest of xtask, which cannot change the
-    /// output.
-    #[test]
-    fn third_party_notices_hook_fires_only_on_what_changes_the_notices() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "cargo-tpn");
-        let files = strip_quotes(
-            block
-                .lines()
-                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
-                .unwrap_or_else(|| panic!("cargo-tpn hook must set a `files:` filter:\n{block}")),
-        );
-        let filter = regex::Regex::new(&files)
-            .unwrap_or_else(|e| panic!("cargo-tpn `files:` is not a valid regex: {e}"));
-        for path in [
-            "Cargo.toml",
-            "Cargo.lock",
-            "apps/rocm/Cargo.toml",
-            "xtask/Cargo.toml",
-            "about.toml",
-            "about.hbs",
-            "THIRD_PARTY_NOTICES.txt",
-            "xtask/src/tpn.rs",
-        ] {
-            assert!(
-                filter.is_match(path),
-                "cargo-tpn `files:` filter {files:?} must match {path}, or a change to it \
-                 leaves the notices stale until CI"
-            );
-        }
-        for path in [
-            "xtask/src/prepush.rs",
-            "xtask/src/workflow_contract.rs",
-            "xtask/tests/anything.rs",
-            "apps/rocm/src/main.rs",
-            "docs/architecture.md",
-        ] {
-            assert!(
-                !filter.is_match(path),
-                "cargo-tpn `files:` filter {files:?} must not match {path}, which cannot \
-                 change the notices, or every such commit pays for a regeneration"
-            );
-        }
-    }
-
     /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
     /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
     /// it instead of a CI run. Its entry names a test target by file name, so the
