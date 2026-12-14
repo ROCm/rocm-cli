@@ -60,6 +60,7 @@ mod e2e {
     pub mod uninstall_steps;
     pub mod update_steps;
     pub mod vllm_companion_steps;
+    pub mod vllm_runtime_steps;
     pub mod vllm_tensorizer_steps;
 }
 
