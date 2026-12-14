@@ -22,7 +22,7 @@
 //! it, so a tar stream split across members at an entry boundary is one archive.
 //! Its pax headers are read where the `tar` crate and the script's `tarfile` would
 //! choose different names or sizes, and those are refused rather than judged
-//! (`reject_overriding_global_header`).
+//! (`reject_overriding_global_header`, `reject_ambiguous_local_pax`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -251,6 +251,70 @@ fn reject_overriding_global_header(
     Ok(())
 }
 
+/// Refuse an entry whose own pax header (the records written just before it) the
+/// `tar` crate and the script's `tarfile` would read differently.
+///
+/// Both apply a local header's `path` and `size` to the entry, so one of each is
+/// fine. They part ways in three cases, each of which would leave this reader
+/// judging a different name or size from the one `tarfile` judged:
+///
+/// - `path` or `size` more than once: `tarfile` keeps the last, the crate the first.
+/// - a `GNU.sparse.*` record: `tarfile` applies it as the name or size, the crate
+///   ignores it.
+/// - a `path` record together with a GNU long name that names another path:
+///   `tarfile` lets the pax record win, the crate the long name.
+///
+/// `cargo xtask package` writes no pax header, so it cannot refuse a bundle that
+/// command builds. An entry with no pax header has nothing to read.
+fn reject_ambiguous_local_pax(
+    entry: &mut tar::Entry<'_, impl std::io::Read>,
+) -> std::io::Result<()> {
+    // The crate's own choice: the GNU long name when there is one, else the first
+    // pax `path`, else the header's name.
+    let effective_path = entry.path_bytes().into_owned();
+    let Some(records) = entry.pax_extensions()? else {
+        return Ok(());
+    };
+    let mut pax_path: Option<Vec<u8>> = None;
+    let mut sizes = 0_usize;
+    for record in records {
+        let record = record?;
+        let key = record.key_bytes();
+        let shown = String::from_utf8_lossy(key);
+        if is_sparse_key(key) {
+            return Err(invalid_pax(format!(
+                "a pax header sets `{shown}`, which `tarfile` reads as the entry's name or size \
+                 and this reader does not"
+            )));
+        }
+        if key == b"path" && pax_path.replace(record.value_bytes().to_vec()).is_some() {
+            return Err(invalid_pax(
+                "a pax header sets `path` more than once, and `tarfile` keeps the last where \
+                 this reader keeps the first"
+                    .to_owned(),
+            ));
+        }
+        if key == b"size" {
+            sizes += 1;
+            if sizes > 1 {
+                return Err(invalid_pax(
+                    "a pax header sets `size` more than once, and `tarfile` keeps the last \
+                     where this reader keeps the first"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    if pax_path.is_some_and(|path| path != effective_path) {
+        return Err(invalid_pax(
+            "a GNU long name and a pax `path` name different paths for one entry, and \
+             `tarfile` and this reader pick different ones"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Every member of a `.tar.gz`, in archive order.
 ///
 /// The stream is read through every gzip member, as Python's gzip reader reads it:
@@ -284,6 +348,7 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
             _ => Kind::Other,
         };
         ends_in_global_header = false;
+        reject_ambiguous_local_pax(&mut entry)?;
         members.push(Member {
             name: String::from_utf8_lossy(&entry.path_bytes()).into_owned(),
             kind,
@@ -567,6 +632,32 @@ pub(crate) mod fixtures {
             .expect("append global header");
     }
 
+    /// A pax local header (type `x`) holding `records`, written as the bytes a
+    /// hostile archive would carry: it applies to the entry added next.
+    pub(crate) fn add_tar_pax_local_header(builder: &mut TarBuilder, records: &[(&str, &str)]) {
+        let data = pax_data(records);
+        let mut header = Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(EntryType::XHeader);
+        builder
+            .append_data(&mut header, "pax_local_header", data.as_bytes())
+            .expect("append local header");
+    }
+
+    /// A GNU long name entry (type `L`): the entry added next is named `name`.
+    pub(crate) fn add_tar_gnu_long_name(builder: &mut TarBuilder, name: &str) {
+        let mut data = name.as_bytes().to_vec();
+        data.push(0);
+        let mut header = Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(EntryType::GNULongName);
+        builder
+            .append_data(&mut header, "long_name", &data[..])
+            .expect("append long name");
+    }
+
     /// A 512-byte block of text where the next member's header would be, written
     /// straight into the stream: not a header, and not the zero blocks that end an
     /// archive.
@@ -709,8 +800,9 @@ mod tests {
 
     use super::fixtures::{
         add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
-        add_tar_global_header_data, add_tar_pax_global_header, add_tar_raw_name, add_tar_special,
-        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
+        add_tar_global_header_data, add_tar_gnu_long_name, add_tar_pax_global_header,
+        add_tar_pax_local_header, add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar,
+        create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
     };
     use super::*;
 
@@ -1254,6 +1346,121 @@ mod tests {
             text.contains("archive contains an absolute path entry: \"/etc/evil\""),
             "{text}"
         );
+    }
+
+    /// What a case writes into the archive in front of the extra entry.
+    type AddHeader<'a> = &'a dyn Fn(&mut fixtures::TarBuilder);
+
+    #[test]
+    fn a_pax_local_header_the_reader_and_tarfile_would_read_differently_is_rejected() {
+        // The names and sizes the script judged were `tarfile`'s: the last of
+        // repeated `path` or `size` records, a `GNU.sparse.*` record as the name or
+        // size, and a pax `path` over a GNU long name. Each case below was judged by
+        // the script under a name it rejected (`/etc/evil`) or a size of 0.
+        let dir = tempfile::tempdir().expect("scratch");
+        let extra_size = "test content for extra\n".len().to_string();
+        let accepted: [(&str, AddHeader<'_>); 5] = [
+            ("one path, as the entry is named", &|builder| {
+                add_tar_pax_local_header(builder, &[("path", "root/extra")]);
+            }),
+            ("one path, naming it differently", &|builder| {
+                add_tar_pax_local_header(builder, &[("path", "root/renamed")]);
+            }),
+            ("one size, as long as the entry", &|builder| {
+                add_tar_pax_local_header(builder, &[("size", &extra_size)]);
+            }),
+            ("a long name alone", &|builder| {
+                add_tar_gnu_long_name(builder, "root/extra");
+            }),
+            ("a long name and the same pax path", &|builder| {
+                add_tar_gnu_long_name(builder, "root/extra");
+                add_tar_pax_local_header(builder, &[("path", "root/extra")]);
+            }),
+        ];
+        for (label, add_header) in accepted {
+            let path = bundle_with_extra_entry(dir.path(), add_header, true);
+            validate_archive_contents(&path).unwrap_or_else(|error| panic!("{label}: {error:#}"));
+        }
+
+        let rejected: [(&str, AddHeader<'_>, &str); 8] = [
+            (
+                "path twice, the harmless one first",
+                &|builder| {
+                    add_tar_pax_local_header(
+                        builder,
+                        &[("path", "root/extra"), ("path", "/etc/evil")],
+                    );
+                },
+                "a pax header sets `path` more than once",
+            ),
+            (
+                "path twice, the harmless one last",
+                &|builder| {
+                    add_tar_pax_local_header(
+                        builder,
+                        &[("path", "/etc/evil"), ("path", "root/extra")],
+                    );
+                },
+                "a pax header sets `path` more than once",
+            ),
+            (
+                "size twice",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("size", &extra_size), ("size", "0")]);
+                },
+                "a pax header sets `size` more than once",
+            ),
+            (
+                "a sparse name",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("GNU.sparse.name", "/etc/evil")]);
+                },
+                "a pax header sets `GNU.sparse.name`",
+            ),
+            (
+                "a sparse size",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("GNU.sparse.size", "0")]);
+                },
+                "a pax header sets `GNU.sparse.size`",
+            ),
+            (
+                "a sparse record after a harmless one",
+                &|builder| {
+                    add_tar_pax_local_header(
+                        builder,
+                        &[("comment", "x"), ("GNU.sparse.realsize", "0")],
+                    );
+                },
+                "a pax header sets `GNU.sparse.realsize`",
+            ),
+            (
+                "a pax path, then a long name",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                    add_tar_gnu_long_name(builder, "root/extra");
+                },
+                "a GNU long name and a pax `path` name different paths",
+            ),
+            (
+                "a long name, then a pax path",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "root/extra");
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                },
+                "a GNU long name and a pax `path` name different paths",
+            ),
+        ];
+        for (label, add_header, needle) in rejected {
+            let path = bundle_with_extra_entry(dir.path(), add_header, true);
+            let text = message(&path);
+            assert!(
+                text.contains(&format!(
+                    "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: {needle}"
+                )),
+                "{label}: {text}"
+            );
+        }
     }
 
     #[test]
