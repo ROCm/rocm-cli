@@ -102,10 +102,12 @@ pub(crate) fn restore_after_session(latch: &AtomicBool, restore: impl FnOnce()) 
 /// the long-standing shape of the race and not a new one.
 ///
 /// So the window is closed rather than accepted: [`TERMINAL_WRITE_LOCK`] is held
-/// across one whole frame and across one whole restore, and both render loops
-/// re-check the latch *while holding it*. Every interleaving then ends with these
-/// bytes last — either the frame completes first and this restore follows it, or
-/// this restore goes first and the gate suppresses the frame behind it.
+/// across one whole frame and across one whole restore, and *every* other writer
+/// re-checks the latch *while holding it* — the two render loops, and (since
+/// ROCMAI-405) the mouse-capture toggle write, which is a third writer that is
+/// neither a frame nor a teardown. Every interleaving then ends with these
+/// bytes last — either the other write completes first and this restore follows
+/// it, or this restore goes first and the gate suppresses the write behind it.
 ///
 /// This adds no new hang: a renderer blocked mid-frame on a full terminal blocks
 /// this restore's own writes to that same terminal just as surely, so the lock
@@ -143,11 +145,12 @@ pub(crate) fn restore_terminal() {
 /// or one teardown). Conflating them is what made a clean session exit
 /// permanently wedge the launcher hub.
 ///
-/// The two are used *together* in the render gates — the latch is re-read under
-/// this lock — because neither alone is enough: the lock without the latch would
-/// merely order a late frame after the restore, and the latch without the lock
-/// cannot stop a frame that has already passed the gate. See the ordering notes
-/// on [`restore_terminal`].
+/// The two are used *together* in every write gate — the two render gates and
+/// the mouse-capture toggle write — with the latch re-read under this lock,
+/// because neither alone is enough: the lock without the latch would merely
+/// order a late write after the restore, and the latch without the lock cannot
+/// stop a write that has already passed the gate. See the ordering notes on
+/// [`restore_terminal`].
 static TERMINAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Take exclusive ownership of the terminal for the length of one frame, one
@@ -357,13 +360,16 @@ pub(super) fn claim_shutdown(latch: &AtomicBool) -> bool {
 /// watcher or by a typed Ctrl-C — meaning the terminal is being restored and the
 /// process is about to exit.
 ///
-/// Both render gates
+/// Every gated writer consults this before touching the terminal, so a write
+/// cannot land after [`restore_terminal`] has run and undo it: the two render
+/// gates
 /// ([`draw_frame_unless_shutting_down`](super::event_loop::draw_frame_unless_shutting_down)
-/// and the launcher's `draw_menu_unless_shutting_down`) consult this before
-/// every frame so a `draw` cannot land after [`restore_terminal`] has run and
-/// undo it. See the ordering
-/// note on [`restore_terminal`] for why that is the chosen fix rather than a lock
-/// on every terminal write.
+/// and the launcher's `draw_menu_unless_shutting_down`), and — since
+/// ROCMAI-405 — the mouse-capture toggle write, which shares
+/// `draw_frame_unless_shutting_down`'s own
+/// `with_terminal_unless_shutting_down` helper rather than a copy of it. See
+/// the ordering note on [`restore_terminal`] for why that is the chosen fix
+/// rather than a lock on every terminal write.
 ///
 /// Takes the latch explicitly rather than reading [`SHUTTING_DOWN`] directly so
 /// a test can drive a fresh one and stay order-independent — the process global
@@ -620,7 +626,8 @@ mod tests {
     #[test]
     fn claiming_the_shutdown_latch_suspends_rendering() {
         // The narrow serialization that stops a frame landing after
-        // `restore_terminal()` has run and undoing it: both render loops gate on
+        // `restore_terminal()` has run and undoing it: every gated writer — the
+        // two render loops and the mouse-capture toggle write — gates on
         // the SAME latch the shutdown path claims, and the claim happens before
         // the restore begins. Driven on a local latch so the test never touches
         // the process global.

@@ -10,9 +10,10 @@
 //! single static frame, complementing the render-only characterization in
 //! `dash_characterization.rs`.
 //!
-//! The e2e-cucumber suite's `tui_driver.rs` *does* drive a real PTY session
-//! (`tests/e2e-cucumber/features/dash.feature`, 20+ scenarios) — this file is
-//! the cheaper, non-interactive complement to that, not a substitute for it:
+//! The e2e-cucumber suite's `tui_driver.rs` *does* drive a real PTY session —
+//! the `dash-NN` scenarios in `tests/e2e-cucumber/features/dash.feature`, as
+//! many as that file holds — and this file is the cheaper, non-interactive
+//! complement to it, not a substitute for it:
 //! real terminal-mode facts (raw mode, alt-screen, signals) are that suite's
 //! job, while state-transition journeys are faster to drive and assert here.
 //!

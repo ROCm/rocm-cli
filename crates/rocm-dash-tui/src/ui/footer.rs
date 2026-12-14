@@ -3,7 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 //! The dashboard footer: the key-hint chips, the Esc chip's context-dependent
-//! label, and the chip regions the mouse hit-testing resolves against.
+//! label, the chip regions the mouse hit-testing resolves against, and the
+//! width budget that decides which chips an over-subscribed row keeps.
+//!
+//! Each keycap and the label explaining it are laid out as one group, painted
+//! whole or not at all — a part-painted label can state the opposite of the
+//! truth — and `q`/quit's width is withheld from the budget the other chips
+//! compete for, so the one key that leaves the app is never the one an
+//! overflow drops.
 //!
 //! Split out of `ui/mod.rs`; `draw_footer` returns the clickable chips so the
 //! caller can record them in `last_footer_chips` for mouse hit-testing.
@@ -285,6 +292,16 @@ pub(super) fn draw_footer(
     // maps a real `q` to `Quit` (see `handle_key`).
     // `?`/help before `t`/theme: when the row cannot hold both, the key that
     // documents every other key is the one to keep.
+    //
+    // Both of them still compete for the body budget, so this is an ordering
+    // rule and NOT a guarantee that `?` survives. Measured at the minimum
+    // supported width (80 columns), and pinned by
+    // `which_help_and_theme_chips_survive_at_the_minimum_supported_width`:
+    // Home/Chat keep `?  help` in both capture states and `t  theme` only
+    // while capture is on; Observe, Rocm and Serving show neither, because
+    // their per-tab chips come first. `?` is not given `q`'s reserved budget
+    // on purpose — see that test's doc for what reserving it was measured to
+    // cost.
     if hotkeys_owned_elsewhere {
         segs.push(Seg::Key("?", None));
         segs.push(Seg::Sep(" help  "));
@@ -562,6 +579,106 @@ mod tests {
                             chip.x1
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Invariant: exactly which of `?  help` and `t  theme` each tab shows at
+    /// the minimum supported width, in both capture states.
+    ///
+    /// The row drops whole groups that do not fit and `?`/`t` sit behind the
+    /// per-tab chips, so what survives at 80 columns differs per tab — the
+    /// three list-driven tabs show neither. Nothing pinned that before, so the
+    /// PR text claiming `?  help` survived on Rocm/Serving at 80 went
+    /// unchallenged by any test.
+    ///
+    /// The table is a set of literals read off a real render at exactly 80
+    /// columns, deliberately **not** computed from the layout: a table derived
+    /// from `draw_footer` would agree with it for every budget, including a
+    /// wrong one.
+    ///
+    /// `?` is deliberately NOT budgeted out of the row the way `q` is.
+    /// Measured by moving the `?`/help group into that reserved tail: it buys
+    /// `?  help` on Observe, Rocm and Serving at 80 columns and costs
+    /// `j/k  select` on all three — the only on-screen hint for moving the
+    /// selection in the list those tabs are built around, and one of the keys
+    /// `?` itself documents. `q` earns its reservation because nothing else on
+    /// screen leaves the app; `?` does not, because the Esc menu opens help too.
+    #[test]
+    fn which_help_and_theme_chips_survive_at_the_minimum_supported_width() {
+        assert_eq!(
+            MIN_SUPPORTED_COLS, 80,
+            "the table below was read off a render at exactly 80 columns; \
+             re-measure it before moving the minimum supported width"
+        );
+        // (tab, capture on, shows `?  help`, shows `t  theme`)
+        let expected = [
+            (ActiveTab::Home, true, true, true),
+            (ActiveTab::Home, false, true, false),
+            (ActiveTab::Chat, true, true, true),
+            (ActiveTab::Chat, false, true, false),
+            (ActiveTab::Observe, true, false, false),
+            (ActiveTab::Observe, false, false, false),
+            (ActiveTab::Rocm, true, false, false),
+            (ActiveTab::Rocm, false, false, false),
+            (ActiveTab::Serving, true, false, false),
+            (ActiveTab::Serving, false, false, false),
+        ];
+        for (tab, capture_on, shows_help, shows_theme) in expected {
+            let row = footer_row_at(tab, MIN_SUPPORTED_COLS, capture_on);
+            assert_eq!(
+                row.contains("?  help"),
+                shows_help,
+                "tab={tab:?} capture_on={capture_on}: `?  help` presence at \
+                 {MIN_SUPPORTED_COLS} cols must be {shows_help}: {row:?}"
+            );
+            assert_eq!(
+                row.contains("t  theme"),
+                shows_theme,
+                "tab={tab:?} capture_on={capture_on}: `t  theme` presence at \
+                 {MIN_SUPPORTED_COLS} cols must be {shows_theme}: {row:?}"
+            );
+        }
+    }
+
+    /// Invariant: `q`/quit and the whole mouse-capture chip are present across
+    /// the width ranges this change claims them at — not only at the single
+    /// width the per-tab checks render.
+    ///
+    /// The clipping sweep above only proves nothing is painted in part and
+    /// nothing is recorded past the edge; a layout change that dropped `quit`
+    /// or the mouse chip *entirely* at 100 or 150 columns would satisfy it.
+    ///
+    /// The bounds are the claimed ones written as literals. `q` is measured
+    /// present from 10 columns, so 48 is comfortably inside the guarantee
+    /// rather than on its edge; the mouse chip is measured from 57 (captured) /
+    /// 61 (released), and 80 is the narrowest terminal the dashboard is laid
+    /// out for.
+    #[test]
+    fn quit_and_the_mouse_chip_are_present_at_every_width_they_are_claimed_at() {
+        for tab in EVERY_TAB {
+            for capture_on in [true, false] {
+                for width in 48u16..=220 {
+                    let row = footer_row_at(tab, width, capture_on);
+                    assert!(
+                        row.contains("quit"),
+                        "tab={tab:?} capture_on={capture_on} at {width} cols \
+                         dropped the quit chip: {row:?}"
+                    );
+                    if width < MIN_SUPPORTED_COLS {
+                        continue;
+                    }
+                    let label = if capture_on {
+                        " mouse  "
+                    } else {
+                        " mouse off  "
+                    };
+                    assert!(
+                        row.contains(label),
+                        "tab={tab:?} capture_on={capture_on} at {width} cols \
+                         dropped {label:?}: {row:?}"
+                    );
                 }
             }
         }
