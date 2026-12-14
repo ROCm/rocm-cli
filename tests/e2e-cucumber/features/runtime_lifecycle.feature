@@ -543,3 +543,14 @@ Feature: Runtime lifecycle state machine
     And the managed engine dies during startup
     When the user serves a model with Lemonade on that host
     Then the serve plan names the ROCm SDK 10.2.0 runtime and stderr warns that model loading can be slow on WSL2
+
+  # Declining is not success and not failure: a script that runs the command at a
+  # terminal can tell "the person said no" from both. The same status as
+  # `rocm uninstall` and `rocm fix`.
+  @id:runtime-lifecycle-uninstall-declined-at-a-terminal @requires-os:linux
+  Scenario: runtime-lifecycle-37 - Declining a runtime uninstall tells the caller nothing was removed
+    Given a registered read-only runtime
+    When the user is asked to confirm uninstalling that runtime on a real terminal and types no
+    Then the runtime uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
+    And the runtime's registry entry is still there

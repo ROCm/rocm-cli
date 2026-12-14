@@ -16,6 +16,8 @@ Feature: Storage cleanup
   # CLI installed itself, planted as plain manifests: the default keeps the two
   # most recent of a kind (`DEFAULT_KEEP` and `retention_group` in `storage.rs`),
   # so the oldest is the one a yes removes.
+  # A no ends with the status for a declined confirmation, which the two
+  # default-answer scenarios (storage-05 and storage-07) check beside the files.
   #
   # Linux only, like `uninstall.feature`: the refusal itself is not
   # platform-specific, but nothing here has been run on Windows, so the claim is
@@ -66,6 +68,7 @@ Feature: Storage cleanup
     When the user removes the downloaded files at a terminal and accepts the default answer
     Then the CLI asks whether to proceed with removing the downloaded files
     And the CLI says nothing was removed
+    And the command ends with the status for a declined confirmation, not the one for success
     And the downloaded file is still there
     And the file that is not a download is still there
 
@@ -82,4 +85,5 @@ Feature: Storage cleanup
     When the user removes the old installs at a terminal and accepts the default answer
     Then the CLI asks whether to proceed with removing the old installs
     And the CLI says nothing was removed
+    And the command ends with the status for a declined confirmation, not the one for success
     And all three runtimes are still installed
