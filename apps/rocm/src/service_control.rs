@@ -2818,6 +2818,14 @@ mod tests {
             !rendered.contains("was stopped while it was restarting"),
             "an unasked-for exit must not be reported as a deliberate stop: {rendered}"
         );
+        assert!(
+            rendered.contains("exited unexpectedly"),
+            "this must take the readiness-wait path (`managed_engine_exit_failure_detail`), \
+             not the startup-window one (`managed_engine_startup_failure_detail`, which says \
+             \"exited immediately\") — a sleeper that happened to die before the startup \
+             check's own try_wait would pass every other assertion here without ever reaching \
+             the code this test exists to pin: {rendered}"
+        );
         assert_eq!(on_disk.status, "failed", "an unasked-for exit is a crash");
         assert!(
             elapsed < Duration::from_secs(10),
