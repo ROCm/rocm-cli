@@ -14,28 +14,33 @@
 //! `the_plan_keys_the_probes_read_are_still_printed` fails when either stops
 //! printing one.
 //!
-//! [`run`] is bounded: a dry run that outlives its deadline is killed, so a
-//! resolver that hangs on an index costs one failed probe and not the CI job's own
-//! timeout. It reports how the run ended as a [`DryRun`], and leaves what that
-//! means to the probe: the canary counts every outcome but a plan as a failure of
-//! that family, the vLLM check counts it as a check that could not run.
+//! [`run`] runs the dry run through `rocm-core`'s bounded executor,
+//! [`rocm_core::process::run_bounded`], and [`dry_run_of`] adapts how it ended to a
+//! [`DryRun`]. The executor closes standard input, drains both streams on a thread
+//! each from the start (retrying an interrupted read), and kills a run that
+//! outlives its deadline, so a resolver that hangs on an index costs one failed
+//! probe and not the CI job's own timeout. A process the run started and left
+//! holding its output open does not make a finished run a timeout: `settle` in
+//! `crates/rocm-core/src/process/bounded.rs` gives the readers `DRAIN_GRACE` once
+//! the child has exited and then abandons them, discarding what they read later,
+//! so the plan is what `rocm` wrote before it exited. A [`DryRun`] says how the
+//! run ended and leaves what that means to the probe: the canary counts every
+//! outcome but a plan as a failure of that family, the vLLM check counts it as a
+//! check that could not run.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
-
-use crate::smoke::{OutputPipe, exit_code_text};
+use rocm_core::process::run_bounded;
+use rocm_core::{CommandCapture, CommandOutcome};
 
 /// How long one dry run may take, as the scripts this replaced allowed.
 pub(crate) const DRY_RUN_TIMEOUT: Duration = Duration::from_mins(5);
-
-/// How often a running dry run is polled against its deadline.
-const POLL: Duration = Duration::from_millis(20);
 
 /// How many closing lines of a failed run's output a failure names.
 const TAIL_LINES: usize = 3;
@@ -89,69 +94,52 @@ impl DryRun {
 /// Resolve the SDK an unpinned install picks for `channel` and `family`, giving
 /// up on it after `timeout`.
 ///
-/// Standard input is closed rather than inherited, so a dry run can never wait for
-/// the caller's terminal. A process the dry run started and left behind is not
-/// killed (the standard library can only kill the child itself), but a probe does
-/// not wait for it past the deadline either.
+/// The child is the direct one only: a process the dry run started and left
+/// behind is not killed, since the executor can only kill the child itself.
 pub(crate) fn run(rocm: &Path, channel: &str, family: &str, timeout: Duration) -> DryRun {
-    let started = Instant::now();
-    let spawned = Command::new(rocm)
+    let mut command = Command::new(rocm);
+    command
         .args(["install", "sdk", "--channel", channel, "--family", family])
-        .arg("--dry-run")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => {
-            return DryRun::CannotRun(format!("cannot run {}: {error}", rocm.display()));
-        }
-    };
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return DryRun::CannotRun(format!(
-            "cannot run {}: it was started without piped output",
-            rocm.display()
-        ));
-    };
-    let (stdout, stderr) = (OutputPipe::read(stdout), OutputPipe::read(stderr));
+        .arg("--dry-run");
+    dry_run_of(&run_bounded(command, timeout, "rocm"), timeout, rocm)
+}
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return DryRun::CannotRun(format!("cannot wait for {}: {error}", rocm.display()));
-            }
+/// How the bounded executor's capture of a dry run ended, as a [`DryRun`].
+///
+/// Only a child that exited 0 has a plan, and the plan is its standard output as
+/// the executor captured it. A capture whose `detail` says output was still
+/// arriving or that a pipe failed to read keeps its outcome: a plan cut short by
+/// that is judged as it stands, and the probes report the key line it lacks.
+fn dry_run_of(capture: &CommandCapture, timeout: Duration, rocm: &Path) -> DryRun {
+    let detail = capture.detail.as_deref().unwrap_or_default();
+    match capture.outcome {
+        CommandOutcome::Exited(0) => DryRun::Plan(capture.stdout.clone()),
+        CommandOutcome::Exited(code) => failed(code.to_string(), capture),
+        CommandOutcome::Signaled(signal) => failed(
+            signal.map_or_else(|| "signal".to_string(), |s| format!("-{s}")),
+            capture,
+        ),
+        CommandOutcome::TimedOut => DryRun::TimedOut(timeout),
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
+            DryRun::CannotRun(format!("cannot run {}: {detail}", rocm.display()))
         }
-        if started.elapsed() >= timeout {
-            // Best effort: the child may have exited between the poll and here.
-            let _ = child.kill();
-            let _ = child.wait();
-            return DryRun::TimedOut(timeout);
+        CommandOutcome::WaitFailed => {
+            DryRun::CannotRun(format!("cannot wait for {}: {detail}", rocm.display()))
         }
-        std::thread::sleep(POLL);
-    };
-    // The child has exited, but a process it started can still hold the pipes
-    // open; wait for them only until the same deadline.
-    while !(stdout.closed() && stderr.closed()) {
-        if started.elapsed() >= timeout {
-            return DryRun::TimedOut(timeout);
-        }
-        std::thread::sleep(POLL);
     }
+}
 
-    let (stdout, stderr) = (stdout.text(), stderr.text());
-    if status.success() {
-        return DryRun::Plan(stdout);
-    }
-    let said = if stderr.is_empty() { &stdout } else { &stderr };
+/// A run that ended without a plan: `code` is the exit code, or the negated signal
+/// number for a child a signal killed. What it said is what it wrote to standard
+/// error, or to standard output when it wrote nothing to standard error.
+fn failed(code: String, capture: &CommandCapture) -> DryRun {
+    let said = if capture.stderr.is_empty() {
+        &capture.stdout
+    } else {
+        &capture.stderr
+    };
     DryRun::Failed {
-        code: exit_code_text(&status),
+        code,
         tail: failure_tail(said),
     }
 }
@@ -510,26 +498,114 @@ mod tests {
         assert!(marker.exists(), "the stand-in ran to its end");
     }
 
-    /// A dry run that exits but leaves a process of its own holding its output is
-    /// not waited for past the deadline. The leftover process is written as a
-    /// shell background job, so this runs on Unix only.
+    /// A dry run that exits 0 but leaves a process of its own writing to the pipe
+    /// is neither waited for nor turned into a timeout: the plan is what `rocm`
+    /// wrote before it exited, and the leftover's output is not part of it. The
+    /// executor's `DRAIN_GRACE` (in `crates/rocm-core/src/process/bounded.rs`) is
+    /// what ends the wait; with that grace lengthened past the writer's life this
+    /// call takes as long as the writer runs and the elapsed time fails. The
+    /// leftover is a shell background job that stops by itself after five seconds,
+    /// so this runs on Unix only.
     #[cfg(unix)]
     #[test]
-    fn a_process_the_dry_run_left_holding_its_output_is_not_waited_for() {
+    fn a_process_still_writing_after_the_dry_run_exited_does_not_hold_the_run() {
         let dir = tempfile::tempdir().expect("scratch directory");
         let rocm = dir.path().join("rocm");
         rocm_core::fake_executable::write_fake_executable(
             &rocm,
-            "#!/bin/sh\necho '  selected_rocm_version: 10.1.0'\nsleep 6 &\nexit 0\n",
+            "#!/bin/sh\necho '  selected_rocm_version: 10.1.0'\n\
+             ( i=0; while [ $i -lt 100 ]; do echo noise; sleep 0.05; i=$((i+1)); done ) &\n\
+             exit 0\n",
         )
         .expect("write the stand-in rocm");
-        let started = Instant::now();
-        let outcome = run(&rocm, "nightly", "gfx942", Duration::from_secs(1));
-        assert_eq!(outcome, DryRun::TimedOut(Duration::from_secs(1)));
+        let started = std::time::Instant::now();
+        let outcome = run(&rocm, "nightly", "gfx942", Duration::from_mins(1));
+        let DryRun::Plan(plan) = outcome else {
+            panic!("a finished dry run is a plan whoever still holds its pipe: {outcome:?}");
+        };
         assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "the leftover process was waited for: {:?}",
+            plan.contains("selected_rocm_version: 10.1.0"),
+            "the plan was cut short: {plan:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the leftover writer was waited for: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// What `dry_run_of` makes of each way the executor reports a run ending,
+    /// built from captures so it holds on every host.
+    fn capture(outcome: CommandOutcome, stdout: &str, stderr: &str) -> CommandCapture {
+        let mut capture = CommandCapture::from_text(
+            vec!["rocm".to_string()],
+            1,
+            stdout.to_string(),
+            stderr.to_string(),
+        );
+        capture.outcome = outcome;
+        capture
+    }
+
+    #[test]
+    fn the_executors_outcomes_are_adapted_to_how_a_dry_run_ended() {
+        let rocm = Path::new("/x/rocm");
+        let timeout = Duration::from_secs(7);
+        let adapted = |capture: &CommandCapture| dry_run_of(capture, timeout, rocm);
+
+        assert_eq!(
+            adapted(&capture(CommandOutcome::Exited(0), "the plan\n", "noise")),
+            DryRun::Plan("the plan\n".to_string())
+        );
+        // Output still arriving, or a pipe that failed to read, is only noted on
+        // the capture: what arrived is the plan as it stands.
+        let mut cut_short = capture(CommandOutcome::Exited(0), "the plan\n", "");
+        cut_short.detail = Some("output was still arriving when the drain grace ended".into());
+        assert_eq!(adapted(&cut_short), DryRun::Plan("the plan\n".to_string()));
+
+        let failed = |code: &str, tail: &str| DryRun::Failed {
+            code: code.to_string(),
+            tail: tail.to_string(),
+        };
+        assert_eq!(
+            adapted(&capture(CommandOutcome::Exited(3), "out\n", "a\nb\n")),
+            failed("3", "a | b")
+        );
+        assert_eq!(
+            adapted(&capture(CommandOutcome::Exited(2), "x\ny\n", "")),
+            failed("2", "x | y")
+        );
+        assert_eq!(
+            adapted(&capture(CommandOutcome::Signaled(Some(9)), "", "killed\n")),
+            failed("-9", "killed")
+        );
+        assert_eq!(
+            adapted(&capture(CommandOutcome::Signaled(None), "", "")),
+            failed("signal", "")
+        );
+        assert_eq!(
+            adapted(&capture(CommandOutcome::TimedOut, "partial", "")),
+            DryRun::TimedOut(timeout)
+        );
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(std::io::ErrorKind::PermissionDenied),
+        ] {
+            let mut spawn = capture(outcome, "", "");
+            spawn.detail = Some("No such file or directory (os error 2)".to_string());
+            assert_eq!(
+                adapted(&spawn),
+                DryRun::CannotRun(
+                    "cannot run /x/rocm: No such file or directory (os error 2)".to_string()
+                ),
+                "{outcome:?}"
+            );
+        }
+        let mut wait = capture(CommandOutcome::WaitFailed, "", "");
+        wait.detail = Some("failed to poll rocm".to_string());
+        assert_eq!(
+            adapted(&wait),
+            DryRun::CannotRun("cannot wait for /x/rocm: failed to poll rocm".to_string())
         );
     }
 

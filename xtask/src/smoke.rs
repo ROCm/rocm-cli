@@ -647,13 +647,13 @@ fn print_output(combined: &str) {
 /// One of a child's output pipes, drained on its own thread so the child can
 /// never block on a full pipe, and readable at any moment, including after a
 /// deadline when the pipe may never close.
-pub(crate) struct OutputPipe {
+struct OutputPipe {
     bytes: Arc<Mutex<Vec<u8>>>,
     closed: Arc<AtomicBool>,
 }
 
 impl OutputPipe {
-    pub(crate) fn read(mut pipe: impl Read + Send + 'static) -> Self {
+    fn read(mut pipe: impl Read + Send + 'static) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (sink, done) = (Arc::clone(&bytes), Arc::clone(&closed));
@@ -671,11 +671,11 @@ impl OutputPipe {
         Self { bytes, closed }
     }
 
-    pub(crate) fn closed(&self) -> bool {
+    fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn text(&self) -> String {
+    fn text(&self) -> String {
         let bytes = self
             .bytes
             .lock()
@@ -687,7 +687,7 @@ impl OutputPipe {
 /// The script printed Python's `returncode`, which is the negated signal number
 /// for a child that was killed. Keep that, so an OOM kill and a segfault stay
 /// distinguishable.
-pub(crate) fn exit_code_text(status: &std::process::ExitStatus) -> String {
+fn exit_code_text(status: &std::process::ExitStatus) -> String {
     if let Some(code) = status.code() {
         return code.to_string();
     }
