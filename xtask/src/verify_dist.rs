@@ -36,22 +36,22 @@
 //!   as it was by the script's `infolist()` walk, but the message does not name
 //!   the path: the `zip` crate keeps one record per name and reports only that a
 //!   repeat exists (see [`crate::verify_dist_archive`]).
-//! - A tar archive is rejected when a pax header would give an entry one name or
-//!   size under the script's `tarfile` and another under this reader: a global
-//!   header that sets `path`, `size` or a `GNU.sparse.*` record, and an entry's own
-//!   header that repeats `path` or `size`, sets a `GNU.sparse.*` record, or sets a
-//!   `path` that a GNU long name contradicts. The script judged the name or size
-//!   `tarfile` chose; this reader refuses the header instead of judging another,
-//!   even when the name it sets is harmless, so it rejects some archives the script
-//!   accepted. So is an entry's pax header, or GNU long name, followed by a pax
-//!   global header: the `tar` crate hands the records to the global header, and
-//!   `tarfile` carried them to the entry after it. The script accepted such an
-//!   archive when the name or size the records set was harmless. A pax header, GNU
-//!   long name or GNU long link whose own header has no GNU or ustar magic, and a
-//!   Solaris `X` pax header, are rejected: the `tar` crate does not apply them to the
-//!   entry after them and `tarfile` does. The script accepted such an archive when
-//!   what they set was harmless. A tar archive whose last record is a pax global
-//!   header is rejected too, as the script's `tarfile` rejected it.
+//! - A tar archive is read record by record, and a member's name and size are
+//!   derived the way the script's Python `tarfile` derives them, not taken from
+//!   the `tar` crate's own view of an entry (see [`crate::verify_dist_archive`]).
+//!   Where the two cannot be made to agree the archive is rejected, which rejects
+//!   some archives the script accepted: a pax global header that sets `path`,
+//!   `size` or a `GNU.sparse.*` record, or that follows an entry's pax header or
+//!   GNU long name; and an entry's pax header that repeats `path` or `size`, sets a
+//!   `GNU.sparse.*` record, sets a `path` that a GNU long name contradicts, or sets
+//!   a `size` other than the header's own. The script accepted these when the name
+//!   or size they chose was harmless. A tar archive whose last record is a pax
+//!   global header is rejected too, as the script's `tarfile` rejected it.
+//! - Three cases the crate's view got wrong are now read as `tarfile` reads them,
+//!   so the gate no longer takes archives the script rejected: a pax header, GNU
+//!   long name or GNU long link without GNU or ustar magic, or a Solaris `X` pax
+//!   header, is applied to the next entry; a ustar `prefix` is joined to the name
+//!   whatever the header's magic; a GNU long name ends at its first NUL.
 
 use std::collections::BTreeSet;
 use std::fs;

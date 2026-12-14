@@ -20,14 +20,18 @@
 //!
 //! A `.tar.gz` is read through every gzip member, as Python's gzip reader reads
 //! it, so a tar stream split across members at an entry boundary is one archive.
-//! Its pax headers are read where the `tar` crate and the script's `tarfile` would
-//! choose different names or sizes, and those are refused rather than judged
-//! (`reject_overriding_global_header`, `reject_ambiguous_local_pax`). So are the
-//! records written for an entry that the reader does not carry to it, because a pax
-//! global header comes between them and the entry
-//! (`reject_extension_lost_to_global_header`), and an extension header the crate
-//! does not apply at all, one without GNU or ustar magic or a Solaris `X` one
-//! (`unapplied_extension`).
+//!
+//! The tar records are read raw, and a member's name and size are derived here the
+//! way the script's Python `tarfile` derives them, not taken from the `tar` crate's
+//! own view of an entry: the crate joins a ustar prefix only for ustar magic, keeps
+//! the first of a repeated pax record where `tarfile` keeps the last, attaches the
+//! extension records pending before a global header to the global header, and
+//! applies a long name or pax header only when its own header has GNU or ustar magic
+//! (`read_tar_members`, `read_member`). Where the two cannot be made to agree, the
+//! archive is refused: a pax global header that sets `path`, `size` or a
+//! `GNU.sparse.*` record, one that follows an entry's extension records, repeated
+//! `path` or `size` records, a `GNU.sparse.*` record, a pax `path` that contradicts
+//! a GNU long name, and a pax `size` that is not the header's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -201,18 +205,40 @@ fn archive_file_name(archive: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The most a pax global header may hold. A real one is a few records; the bound
-/// keeps a header that claims gigabytes from being read into memory.
-const MAX_GLOBAL_HEADER_BYTES: u64 = 64 * 1024;
+/// The most a tar extension record (a pax header, a GNU long name or link) may
+/// hold. A real one is a few records or one path; the bound keeps a record that
+/// claims gigabytes from being read into memory.
+const MAX_EXTENSION_BYTES: u64 = 64 * 1024;
+
+/// Where a tar header holds its type byte, its name and its ustar `prefix`.
+const TYPEFLAG: usize = 156;
+const NAME: std::ops::Range<usize> = 0..100;
+const PREFIX: std::ops::Range<usize> = 345..500;
+
+const GNU_LONG_NAME: u8 = b'L';
+const GNU_LONG_LINK: u8 = b'K';
+const PAX_LOCAL: u8 = b'x';
+/// A Solaris pax header: `tarfile` reads it as a pax `x` header, and the `tar`
+/// crate does not know it.
+const PAX_LOCAL_SOLARIS: u8 = b'X';
+const PAX_GLOBAL: u8 = b'g';
 
 fn invalid_pax(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
+/// The bytes of a C-string field up to its first NUL, as `tarfile` reads one.
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .map_or(bytes, |end| &bytes[..end])
+}
+
 /// Whether a pax key is one of the sparse-file records, `GNU.sparse.name`,
 /// `GNU.sparse.size`, `GNU.sparse.realsize` and the rest. The script's `tarfile`
 /// applied the first as the entry's name and the other two as its size; this
-/// reader ignores every one of them and judges the header's own name and size.
+/// reader applies none of them.
 fn is_sparse_key(key: &[u8]) -> bool {
     key.starts_with(b"GNU.sparse.")
 }
@@ -221,6 +247,84 @@ fn is_sparse_key(key: &[u8]) -> bool {
 /// as `tarfile` reads it.
 fn sets_name_or_size(key: &[u8]) -> bool {
     matches!(key, b"path" | b"size") || is_sparse_key(key)
+}
+
+/// The `path` and `size` records of a pax header, as the bytes after the `=`.
+#[derive(Default)]
+struct PaxRecords {
+    path: Option<Vec<u8>>,
+    size: Option<Vec<u8>>,
+}
+
+/// The extension records read since the last entry, which describe the entry that
+/// comes next. The reader gathers them itself, from the raw records, because the
+/// `tar` crate's own gathering applies them to whatever record follows, a global
+/// header included, and only when a header's magic is GNU or ustar.
+#[derive(Default)]
+struct Pending {
+    /// A GNU long name (`L`), cut at its first NUL as `tarfile` reads it.
+    long_name: Option<Vec<u8>>,
+    /// Whether a GNU long link (`K`) was read. A link target is not judged.
+    long_link: bool,
+    /// The records of a pax local header (`x`, or a Solaris `X`).
+    pax: Option<PaxRecords>,
+}
+
+impl Pending {
+    const fn is_empty(&self) -> bool {
+        self.long_name.is_none() && !self.long_link && self.pax.is_none()
+    }
+}
+
+/// The data of an extension record, up to [`MAX_EXTENSION_BYTES`].
+fn read_extension(
+    entry: &mut tar::Entry<'_, impl std::io::Read>,
+    what: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    if entry.size() > MAX_EXTENSION_BYTES {
+        return Err(invalid_pax(format!(
+            "a {what} holds {} bytes, more than the {MAX_EXTENSION_BYTES} read",
+            entry.size()
+        )));
+    }
+    let mut data = Vec::new();
+    entry.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// The records of a pax local header, refusing the ones `tarfile` and this reader
+/// would read differently.
+///
+/// Both apply `path` and `size`, so one of each is fine. They part ways when a
+/// record repeats (`tarfile` keeps the last), and on a `GNU.sparse.*` record
+/// (`tarfile` applies it as the name or size, and this reader does not).
+fn parse_local_pax(data: &[u8]) -> std::io::Result<PaxRecords> {
+    let mut records = PaxRecords::default();
+    for record in tar::PaxExtensions::new(data) {
+        let record = record?;
+        let key = record.key_bytes();
+        let shown = String::from_utf8_lossy(key);
+        if is_sparse_key(key) {
+            return Err(invalid_pax(format!(
+                "a pax header sets `{shown}`, a sparse-file record that `tarfile` applies as the \
+                 entry's name or size and this reader does not"
+            )));
+        }
+        let slot = match key {
+            b"path" => &mut records.path,
+            b"size" => &mut records.size,
+            _ => continue,
+        };
+        if slot.replace(record.value_bytes().to_vec()).is_some() {
+            return Err(invalid_pax(format!(
+                "a pax header sets `{shown}` more than once, and `tarfile` keeps the last where \
+                 this reader keeps the first"
+            )));
+        }
+    }
+    Ok(records)
 }
 
 /// Refuse a pax global header that sets `path`, `size` or a `GNU.sparse.*` record.
@@ -237,20 +341,8 @@ fn sets_name_or_size(key: &[u8]) -> bool {
 /// it built through this reader), so it cannot refuse a bundle `package` builds.
 /// Records that set anything else, such as the `comment` `git archive` writes, are
 /// metadata and pass.
-fn reject_overriding_global_header(
-    entry: &mut tar::Entry<'_, impl std::io::Read>,
-) -> std::io::Result<()> {
-    use std::io::Read;
-
-    if entry.size() > MAX_GLOBAL_HEADER_BYTES {
-        return Err(invalid_pax(format!(
-            "a pax global header holds {} bytes, more than the {MAX_GLOBAL_HEADER_BYTES} read",
-            entry.size()
-        )));
-    }
-    let mut records = Vec::new();
-    entry.read_to_end(&mut records)?;
-    for record in tar::PaxExtensions::new(&records) {
+fn reject_overriding_global_header(data: &[u8]) -> std::io::Result<()> {
+    for record in tar::PaxExtensions::new(data) {
         let key = record?.key_bytes();
         if sets_name_or_size(key) {
             return Err(invalid_pax(format!(
@@ -265,31 +357,24 @@ fn reject_overriding_global_header(
 /// Refuse a global header that the extension records written just before it
 /// would govern.
 ///
-/// A pax `x` header or GNU long name describes the entry that follows it. The `tar`
-/// crate attaches the ones it has read to the next record it returns, and when that
-/// record is a global header they are cleared with it, so they never reach the
-/// entry after the global header. The script's `tarfile` carries them past the
-/// global header to that entry, so it judged an entry under a `path` or `size` this
-/// reader never applied. Records that set neither, a comment or a long link name,
-/// change nothing the gate judges and pass. A global header's own payload is read
-/// first (see [`reject_overriding_global_header`]), which leaves only the records
-/// carried over from before it for `pax_extensions`.
-fn reject_extension_lost_to_global_header(
-    entry: &mut tar::Entry<'_, impl std::io::Read>,
-) -> std::io::Result<()> {
-    if let Some(records) = entry.pax_extensions()? {
-        for record in records {
-            let key = record?.key_bytes();
-            if sets_name_or_size(key) {
+/// A pax `x` header or GNU long name describes the entry that follows it, and
+/// `tarfile` carries one past a global header to that entry, so it judged an entry
+/// under a `path` or `size` set before the global header. This reader hands the
+/// records on only to the entry that follows them directly, so a global header in
+/// between would drop them. Records that set neither, a comment or a long link
+/// name, change nothing the gate judges and pass.
+fn reject_extension_lost_to_global_header(pending: &Pending) -> std::io::Result<()> {
+    if let Some(pax) = &pending.pax {
+        for (key, set) in [("path", &pax.path), ("size", &pax.size)] {
+            if set.is_some() {
                 return Err(invalid_pax(format!(
-                    "a pax header sets `{}` and is followed by a pax global header, not by the \
-                     entry it governs",
-                    String::from_utf8_lossy(key)
+                    "a pax header sets `{key}` and is followed by a pax global header, not by the \
+                     entry it governs"
                 )));
             }
         }
     }
-    if entry.path_bytes() != entry.header().path_bytes() {
+    if pending.long_name.is_some() {
         return Err(invalid_pax(
             "a GNU long name is followed by a pax global header, not by the entry it governs"
                 .to_owned(),
@@ -298,147 +383,151 @@ fn reject_extension_lost_to_global_header(
     Ok(())
 }
 
-/// Refuse an entry whose own pax header (the records written just before it) the
-/// `tar` crate and the script's `tarfile` would read differently.
+/// A pax `size` as a number, which must be plain digits: `tarfile` also takes
+/// signs and underscores there, and reads a malformed value as 0.
+fn plain_number(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+/// The member a header describes, with what the extension records before it say.
 ///
-/// Both apply a local header's `path` and `size` to the entry, so one of each is
-/// fine. They part ways in three cases, each of which would leave this reader
-/// judging a different name or size from the one `tarfile` judged:
-///
-/// - `path` or `size` more than once: `tarfile` keeps the last, the crate the first.
-/// - a `GNU.sparse.*` record: `tarfile` applies it as the name or size, the crate
-///   ignores it.
-/// - a `path` record together with a GNU long name that names another path:
-///   `tarfile` lets the pax record win, the crate the long name.
-///
-/// `cargo xtask package` writes no pax header, so it cannot refuse a bundle that
-/// command builds. An entry with no pax header has nothing to read.
-fn reject_ambiguous_local_pax(
-    entry: &mut tar::Entry<'_, impl std::io::Read>,
-) -> std::io::Result<()> {
-    // The crate's own choice: the GNU long name when there is one, else the first
-    // pax `path`, else the header's name.
-    let effective_path = entry.path_bytes().into_owned();
-    let Some(records) = entry.pax_extensions()? else {
-        return Ok(());
-    };
-    let mut pax_path: Option<Vec<u8>> = None;
-    let mut sizes = 0_usize;
-    for record in records {
-        let record = record?;
-        let key = record.key_bytes();
-        let shown = String::from_utf8_lossy(key);
-        if is_sparse_key(key) {
-            return Err(invalid_pax(format!(
-                "a pax header sets `{shown}`, which `tarfile` reads as the entry's name or size \
-                 and this reader does not"
-            )));
-        }
-        if key == b"path" && pax_path.replace(record.value_bytes().to_vec()).is_some() {
-            return Err(invalid_pax(
-                "a pax header sets `path` more than once, and `tarfile` keeps the last where \
-                 this reader keeps the first"
-                    .to_owned(),
-            ));
-        }
-        if key == b"size" {
-            sizes += 1;
-            if sizes > 1 {
+/// The name is read as `tarfile` reads it: the header's own name up to its first
+/// NUL, behind the ustar `prefix` whatever the header's magic, replaced by a GNU
+/// long name, then by a pax `path`. The crate joins the prefix only for ustar
+/// magic, so on any other header it would judge the name without it.
+fn read_member(
+    entry: &tar::Entry<'_, impl std::io::Read>,
+    pending: Pending,
+) -> std::io::Result<Member> {
+    let header = entry.header();
+    let block = header.as_bytes();
+    let mut name = until_nul(&block[NAME]).to_vec();
+    let prefix = until_nul(&block[PREFIX]);
+    if !prefix.is_empty() {
+        let mut joined = prefix.to_vec();
+        joined.push(b'/');
+        joined.extend_from_slice(&name);
+        name = joined;
+    }
+    let mut size = entry.size();
+    let long_name = pending.long_name;
+    if let Some(long) = &long_name {
+        name.clone_from(long);
+    }
+    if let Some(pax) = pending.pax {
+        if let Some(path) = pax.path {
+            if long_name.is_some_and(|long| long != path) {
                 return Err(invalid_pax(
-                    "a pax header sets `size` more than once, and `tarfile` keeps the last \
-                     where this reader keeps the first"
+                    "a GNU long name and a pax `path` name different paths for one entry, and \
+                     `tarfile` and this reader pick different ones"
                         .to_owned(),
                 ));
             }
+            name = path;
+        }
+        if let Some(value) = pax.size {
+            let pax_size = plain_number(&value)
+                .ok_or_else(|| invalid_pax("a pax `size` that is not a plain number".to_owned()))?;
+            if pax_size != size {
+                return Err(invalid_pax(format!(
+                    "a pax `size` of {pax_size} where the header says {size}: `tarfile` finds the \
+                     next header after the pax size, and this reader reads past the header's"
+                )));
+            }
+            size = pax_size;
         }
     }
-    if pax_path.is_some_and(|path| path != effective_path) {
-        return Err(invalid_pax(
-            "a GNU long name and a pax `path` name different paths for one entry, and \
-             `tarfile` and this reader pick different ones"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// The type byte of a Solaris pax header, which `tarfile` reads as a pax `x`
-/// header and the `tar` crate does not know.
-const SOLARIS_PAX_HEADER: u8 = b'X';
-
-/// The error for an extension header the `tar` crate handed over as an entry of its
-/// own instead of applying it to the entry after it.
-///
-/// The crate applies a pax `x` header, a GNU long name or a GNU long link only when
-/// its own header has GNU or ustar magic (`next_entry` in the crate's `archive.rs`),
-/// and has no notion of a Solaris `X` header at all. `tarfile` applies all of them
-/// whatever the magic, so the entry after one was judged under its `path` or
-/// `size`, and here it would be judged under its own header, with the extension
-/// counted as a member or dropped.
-fn unapplied_extension(entry: &tar::Entry<'_, impl std::io::Read>) -> std::io::Error {
-    invalid_pax(format!(
-        "an extension header of type `{}` was not applied to the entry after it: the `tar` \
-         crate applies one only with GNU or ustar magic, and never a Solaris `X` one, where \
-         `tarfile` applies each",
-        char::from(entry.header().entry_type().as_byte())
-    ))
+    let kind = match header.entry_type() {
+        EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => Kind::File,
+        EntryType::Directory => Kind::Directory,
+        EntryType::Char
+        | EntryType::Block
+        | EntryType::Fifo
+        | EntryType::Symlink
+        | EntryType::Link => Kind::Special,
+        _ => Kind::Other,
+    };
+    Ok(Member {
+        name: String::from_utf8_lossy(&name).into_owned(),
+        kind,
+        size,
+        mode: header.mode()?,
+    })
 }
 
 /// Every member of a `.tar.gz`, in archive order.
 ///
 /// The stream is read through every gzip member, as Python's gzip reader reads it:
 /// a tar stream split across members at an entry boundary is one archive.
+///
+/// The records are read raw (`Entries::raw`), and the extension records are
+/// applied here: the `tar` crate otherwise decides what a record means from its
+/// header's magic and attaches the pending records to whatever comes next, which is
+/// not what `tarfile` does and so not what the script judged.
 fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
     let mut package = tar::Archive::new(MultiGzDecoder::new(File::open(archive)?));
     let mut members = Vec::new();
+    let mut pending = Pending::default();
     // Whether the last record read was a global header, with no entry after it yet.
     let mut ends_in_global_header = false;
-    for entry in package.entries()? {
+    for entry in package.entries()?.raw(true) {
         let mut entry = entry?;
-        let kind = match entry.header().entry_type() {
-            EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => Kind::File,
-            EntryType::Directory => Kind::Directory,
-            EntryType::Char
-            | EntryType::Block
-            | EntryType::Fifo
-            | EntryType::Symlink
-            | EntryType::Link => Kind::Special,
-            // Pax extended headers are metadata, not members, and `tarfile` does not
-            // list them either. The reader applies GNU long names and pax local
-            // headers to the entry they precede and never yields them, so the first
-            // arm sees a pax global header. A global header that overrides what is
-            // judged, or that cuts off the records before it, is refused first.
-            EntryType::XGlobalHeader => {
-                reject_overriding_global_header(&mut entry)?;
-                reject_extension_lost_to_global_header(&mut entry)?;
+        match entry.header().as_bytes()[TYPEFLAG] {
+            GNU_LONG_NAME => {
+                let data = read_extension(&mut entry, "GNU long name")?;
+                if pending
+                    .long_name
+                    .replace(until_nul(&data).to_vec())
+                    .is_some()
+                {
+                    return Err(invalid_pax(
+                        "two GNU long names describe one entry".to_owned(),
+                    ));
+                }
+            }
+            GNU_LONG_LINK => {
+                read_extension(&mut entry, "GNU long link")?;
+                if std::mem::replace(&mut pending.long_link, true) {
+                    return Err(invalid_pax(
+                        "two GNU long links describe one entry".to_owned(),
+                    ));
+                }
+            }
+            PAX_LOCAL | PAX_LOCAL_SOLARIS => {
+                let data = read_extension(&mut entry, "pax header")?;
+                if pending.pax.replace(parse_local_pax(&data)?).is_some() {
+                    return Err(invalid_pax("two pax headers describe one entry".to_owned()));
+                }
+            }
+            // A pax global header is metadata, not a member, and `tarfile` does not
+            // list it either. One that overrides what is judged, or that cuts off
+            // the records before it, is refused.
+            PAX_GLOBAL => {
+                let data = read_extension(&mut entry, "pax global header")?;
+                reject_overriding_global_header(&data)?;
+                reject_extension_lost_to_global_header(&pending)?;
+                pending = Pending::default();
                 ends_in_global_header = true;
-                continue;
             }
-            // An extension header that does reach here was not applied to the entry
-            // after it, which `tarfile` applies it to.
-            EntryType::XHeader | EntryType::GNULongName | EntryType::GNULongLink => {
-                return Err(unapplied_extension(&entry));
+            _ => {
+                ends_in_global_header = false;
+                members.push(read_member(&entry, std::mem::take(&mut pending))?);
             }
-            other if other.as_byte() == SOLARIS_PAX_HEADER => {
-                return Err(unapplied_extension(&entry));
-            }
-            _ => Kind::Other,
-        };
-        ends_in_global_header = false;
-        reject_ambiguous_local_pax(&mut entry)?;
-        members.push(Member {
-            name: String::from_utf8_lossy(&entry.path_bytes()).into_owned(),
-            kind,
-            size: entry.size(),
-            mode: entry.header().mode()?,
-        });
+        }
     }
-    // `tarfile` fetches the entry a pax header precedes and fails when the archive
-    // ends first ("end of file header"), so an archive cut off there was rejected.
+    // `tarfile` fetches the entry a header precedes and fails when the archive ends
+    // first ("end of file header"), so an archive cut off there was rejected.
+    if !pending.is_empty() {
+        return Err(invalid_pax(
+            "members found describing a future member but no future member found".to_owned(),
+        ));
+    }
     if ends_in_global_header {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "a pax global header is the last record, with no entry after it",
+        return Err(invalid_pax(
+            "a pax global header is the last record, with no entry after it".to_owned(),
         ));
     }
     Ok(members)
@@ -722,6 +811,65 @@ pub(crate) mod fixtures {
             .expect("append local header");
     }
 
+    pub(crate) const USTAR_MAGIC: &[u8; 8] = b"ustar\x0000";
+    pub(crate) const GNU_MAGIC: &[u8; 8] = b"ustar  \0";
+    pub(crate) const NO_MAGIC: &[u8; 8] = &[0; 8];
+
+    /// The fields of a tar header that `add_tar_raw_record` writes, every one of them
+    /// chosen by the caller: the `tar` crate's `Header` cannot hold a NUL type byte or
+    /// a prefix under GNU magic.
+    pub(crate) struct RawRecord<'a> {
+        pub(crate) name: &'a str,
+        pub(crate) prefix: &'a str,
+        pub(crate) typeflag: u8,
+        pub(crate) mode: u32,
+        pub(crate) magic: &'a [u8; 8],
+        /// The size the header states, which need not be the length of `data`.
+        pub(crate) size: u64,
+    }
+
+    impl<'a> RawRecord<'a> {
+        /// A regular file named `name`, in ustar form, with no prefix.
+        pub(crate) fn file(name: &'a str, size: u64) -> Self {
+            Self {
+                name,
+                prefix: "",
+                typeflag: b'0',
+                mode: 0o644,
+                magic: USTAR_MAGIC,
+                size,
+            }
+        }
+    }
+
+    /// One record written byte by byte: the 512-byte header, with its checksum, and
+    /// `data` padded to a whole block.
+    pub(crate) fn add_tar_raw_record(
+        builder: &mut TarBuilder,
+        record: &RawRecord<'_>,
+        data: &[u8],
+    ) {
+        let mut block = [0_u8; 512];
+        let mut put = |at: usize, bytes: &[u8]| block[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, record.name.as_bytes());
+        put(100, format!("{:07o}\0", record.mode).as_bytes());
+        put(108, b"0000000\0");
+        put(116, b"0000000\0");
+        put(124, format!("{:011o}\0", record.size).as_bytes());
+        put(136, b"00000000000\0");
+        put(148, b"        ");
+        put(156, &[record.typeflag]);
+        put(257, record.magic);
+        put(345, record.prefix.as_bytes());
+        let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let writer = builder.get_mut();
+        writer.write_all(&block).expect("write header");
+        writer.write_all(data).expect("write data");
+        let padding = (512 - data.len() % 512) % 512;
+        writer.write_all(&vec![0; padding]).expect("write padding");
+    }
+
     /// A record of `entry_type` holding `data`, written as the header bytes a hostile
     /// archive would carry: `header_name` is the header's own name, and an
     /// `old_format` header has no GNU or ustar magic, which makes the `tar` crate hand
@@ -912,11 +1060,12 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::fixtures::{
-        add_tar_data, add_tar_directory, add_tar_extension_record, add_tar_file,
-        add_tar_garbage_block, add_tar_global_header_data, add_tar_gnu_long_link,
-        add_tar_gnu_long_name, add_tar_pax_global_header, add_tar_pax_local_header,
-        add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar, create_test_zip,
-        finish_tar, new_tar, new_zip, pax_data, raw_zip,
+        GNU_MAGIC, NO_MAGIC, RawRecord, USTAR_MAGIC, add_tar_data, add_tar_directory,
+        add_tar_extension_record, add_tar_file, add_tar_garbage_block, add_tar_global_header_data,
+        add_tar_gnu_long_link, add_tar_gnu_long_name, add_tar_pax_global_header,
+        add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record, add_tar_special,
+        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, pax_data,
+        raw_zip,
     };
     use super::*;
 
@@ -1364,7 +1513,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("scratch");
         // Records of exactly the bound: `<len> comment=<value>\n` with a five-digit
         // length, so the value is the bound less the fifteen other bytes.
-        let value = "x".repeat(MAX_GLOBAL_HEADER_BYTES as usize - 15);
+        let value = "x".repeat(MAX_EXTENSION_BYTES as usize - 15);
         let at_the_bound = bundle_with_extra_entry(
             dir.path(),
             |builder| add_tar_pax_global_header(builder, &[("comment", &value)]),
@@ -1373,7 +1522,7 @@ mod tests {
         validate_archive_contents(&at_the_bound).expect("a header at the bound is read");
 
         // One byte more is refused without being read: the data is not even records.
-        let over = vec![b'x'; MAX_GLOBAL_HEADER_BYTES as usize + 1];
+        let over = vec![b'x'; MAX_EXTENSION_BYTES as usize + 1];
         let path = bundle_with_extra_entry(
             dir.path(),
             |builder| add_tar_global_header_data(builder, &over),
@@ -1496,7 +1645,7 @@ mod tests {
             validate_archive_contents(&path).unwrap_or_else(|error| panic!("{label}: {error:#}"));
         }
 
-        let rejected: [(&str, AddHeader<'_>, &str); 8] = [
+        let rejected: [(&str, AddHeader<'_>, &str); 11] = [
             (
                 "path twice, the harmless one first",
                 &|builder| {
@@ -1564,6 +1713,24 @@ mod tests {
                 },
                 "a GNU long name and a pax `path` name different paths",
             ),
+            // `tarfile` finds the next header after the pax size and the header's
+            // reader after the header's, so a pax size that differs hides entries
+            // from one of them.
+            (
+                "a pax size other than the header's",
+                &|builder| add_tar_pax_local_header(builder, &[("size", "0")]),
+                "a pax `size` of 0 where the header says 23",
+            ),
+            (
+                "a pax size with a sign",
+                &|builder| add_tar_pax_local_header(builder, &[("size", "+23")]),
+                "a pax `size` that is not a plain number",
+            ),
+            (
+                "a pax size with an underscore",
+                &|builder| add_tar_pax_local_header(builder, &[("size", "2_3")]),
+                "a pax `size` that is not a plain number",
+            ),
         ];
         for (label, add_header, needle) in rejected {
             let path = bundle_with_extra_entry(dir.path(), add_header, true);
@@ -1579,14 +1746,24 @@ mod tests {
 
     #[test]
     fn an_extension_followed_by_a_global_header_is_rejected() {
-        // The reader hands the records written before a global header to that
-        // header and clears them there, so they never reach `root/extra`, which the
-        // script's `tarfile` judged under them.
+        // The records written before a global header describe `root/extra`, past it:
+        // the script's `tarfile` carried them there and judged the entry under them.
+        // This reader hands them only to the record that follows them directly.
         let dir = tempfile::tempdir().expect("scratch");
         let comment_global = |builder: &mut fixtures::TarBuilder| {
             add_tar_pax_global_header(builder, &[("comment", "global")]);
         };
-        let rejected: [(&str, AddHeader<'_>, &str); 5] = [
+        let comment = pax_data(&[("comment", "global")]);
+        let named_global = |builder: &mut fixtures::TarBuilder, name: &str| {
+            add_tar_extension_record(
+                builder,
+                EntryType::XGlobalHeader,
+                false,
+                name,
+                comment.as_bytes(),
+            );
+        };
+        let rejected: [(&str, AddHeader<'_>, &str); 8] = [
             (
                 "a pax path, then a global header",
                 &|builder| {
@@ -1609,7 +1786,7 @@ mod tests {
                     add_tar_pax_local_header(builder, &[("GNU.sparse.name", "/etc/evil")]);
                     comment_global(builder);
                 },
-                "a pax header sets `GNU.sparse.name` and is followed by a pax global header",
+                "a pax header sets `GNU.sparse.name`",
             ),
             (
                 "a GNU long name",
@@ -1627,6 +1804,33 @@ mod tests {
                     comment_global(builder);
                 },
                 "a pax header sets `path` and is followed by a pax global header",
+            ),
+            // The global header's own name is the extension's name: a test that
+            // compares the two names cannot tell the extension was there.
+            (
+                "a GNU long name, then a global header of the same name",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "/etc/evil");
+                    named_global(builder, "/etc/evil");
+                },
+                "a GNU long name is followed by a pax global header",
+            ),
+            (
+                "a pax path, then a global header of the same name",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                    named_global(builder, "/etc/evil");
+                },
+                "a pax header sets `path` and is followed by a pax global header",
+            ),
+            // An equal-name override can hide a repeat of a bundle path.
+            (
+                "a long name repeating a bundle path, then a global header of that name",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "root/README.md");
+                    named_global(builder, "root/README.md");
+                },
+                "a GNU long name is followed by a pax global header",
             ),
         ];
         for (label, add_header, needle) in rejected {
@@ -1686,74 +1890,188 @@ mod tests {
         }
     }
 
+    /// The bundle's directory and every required file, with nothing after them.
+    fn add_bundle(builder: &mut fixtures::TarBuilder) {
+        add_tar_directory(builder, "root");
+        for required in LINUX_REQUIRED {
+            add_tar_file(
+                builder,
+                "root",
+                required,
+                LINUX_EXECUTABLES.contains(required),
+            );
+        }
+    }
+
     #[test]
-    fn an_extension_header_the_reader_did_not_apply_is_rejected() {
-        // The header's own name sits inside `root`, so that a rejection cannot come
-        // from the extension being counted as a second top-level directory.
+    fn extension_headers_are_applied_whatever_their_magic_or_type() {
+        // `tarfile` applies a pax `x` header, a GNU long name or link and a Solaris
+        // `X` header to the next entry whatever the magic of their own header. The
+        // `tar` crate applies them only with GNU or ustar magic, and handed the
+        // others over as entries that the gate dropped or counted as members, so
+        // `root/extra` was judged under its own name where `tarfile` judged it
+        // under `/etc/evil`.
         let dir = tempfile::tempdir().expect("scratch");
         let evil_path = pax_data(&[("path", "/etc/evil")]);
         let comment = pax_data(&[("comment", "x")]);
-        let old = |builder: &mut fixtures::TarBuilder, kind, data: &[u8]| {
-            add_tar_extension_record(builder, kind, true, "root/ghost", data);
+        let record = |builder: &mut fixtures::TarBuilder, kind: u8, magic, data: &[u8]| {
+            let record = RawRecord {
+                typeflag: kind,
+                magic,
+                ..RawRecord::file("ext", data.len() as u64)
+            };
+            add_tar_raw_record(builder, &record, data);
         };
-        let solaris = |builder: &mut fixtures::TarBuilder, data: &[u8]| {
-            let kind = EntryType::new(SOLARIS_PAX_HEADER);
-            add_tar_extension_record(builder, kind, false, "root/ghost", data);
-        };
-        let rejected: [(&str, AddHeader<'_>, char); 7] = [
+        let rows: [(&str, AddHeader<'_>, Option<&str>); 12] = [
             (
-                "an old-format pax header",
-                &|builder| old(builder, EntryType::XHeader, evil_path.as_bytes()),
-                'x',
+                "an old-format pax header setting a path",
+                &|builder| record(builder, b'x', NO_MAGIC, evil_path.as_bytes()),
+                Some("archive contains an absolute path entry"),
             ),
             (
-                "an old-format pax header that sets nothing judged",
-                &|builder| old(builder, EntryType::XHeader, comment.as_bytes()),
-                'x',
+                "an old-format pax header setting nothing judged",
+                &|builder| record(builder, b'x', NO_MAGIC, comment.as_bytes()),
+                None,
             ),
             (
                 "an old-format GNU long name",
-                &|builder| old(builder, EntryType::GNULongName, b"/etc/evil\0"),
-                'L',
+                &|builder| record(builder, b'L', NO_MAGIC, b"/etc/evil\0"),
+                Some("archive contains an absolute path entry"),
             ),
             (
                 "an old-format GNU long link",
-                &|builder| old(builder, EntryType::GNULongLink, b"target\0"),
-                'K',
+                &|builder| record(builder, b'K', NO_MAGIC, b"target\0"),
+                None,
             ),
             (
-                "a Solaris pax header",
-                &|builder| solaris(builder, evil_path.as_bytes()),
-                'X',
+                "a Solaris pax header setting a path",
+                &|builder| record(builder, b'X', USTAR_MAGIC, evil_path.as_bytes()),
+                Some("archive contains an absolute path entry"),
+            ),
+            (
+                "a Solaris pax header setting nothing judged",
+                &|builder| record(builder, b'X', USTAR_MAGIC, comment.as_bytes()),
+                None,
+            ),
+            (
+                "a GNU long name with GNU magic",
+                &|builder| add_tar_gnu_long_name(builder, "/etc/evil"),
+                Some("archive contains an absolute path entry"),
             ),
             (
                 "a pax header, then an old-format one",
                 &|builder| {
                     add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
-                    old(builder, EntryType::XHeader, comment.as_bytes());
+                    record(builder, b'x', NO_MAGIC, comment.as_bytes());
                 },
-                'x',
+                Some("two pax headers describe one entry"),
             ),
             (
-                "a GNU long name, then a Solaris pax header",
+                "a long name, then an old-format one",
                 &|builder| {
                     add_tar_gnu_long_name(builder, "/etc/evil");
-                    solaris(builder, comment.as_bytes());
+                    record(builder, b'L', NO_MAGIC, b"root/extra\0");
                 },
-                'X',
+                Some("two GNU long names describe one entry"),
+            ),
+            (
+                "a long link, then another",
+                &|builder| {
+                    add_tar_gnu_long_link(builder, "target");
+                    add_tar_gnu_long_link(builder, "target");
+                },
+                Some("two GNU long links describe one entry"),
+            ),
+            (
+                "a long name, then an old-format pax header",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "/etc/evil");
+                    record(builder, b'X', USTAR_MAGIC, comment.as_bytes());
+                },
+                Some("archive contains an absolute path entry"),
+            ),
+            (
+                "a long link and a pax header",
+                &|builder| {
+                    add_tar_gnu_long_link(builder, "target");
+                    add_tar_pax_local_header(builder, &[("comment", "x")]);
+                },
+                None,
             ),
         ];
-        for (label, add_header, kind) in rejected {
+        for (label, add_header, expected) in rows {
             let path = bundle_with_extra_entry(dir.path(), add_header, true);
-            let text = message(&path);
-            assert!(
-                text.contains(&format!(
-                    "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: an extension \
-                     header of type `{kind}` was not applied to the entry after it"
-                )),
-                "{label}: {text}"
-            );
+            match expected {
+                None => {
+                    validate_archive_contents(&path)
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_name_is_read_as_tarfile_reads_it() {
+        // `tarfile` joins a header's ustar `prefix` to its name whatever the magic
+        // says; the `tar` crate joins it only for ustar magic, so `/etc` as the
+        // prefix of a GNU-magic header went unseen.
+        let dir = tempfile::tempdir().expect("scratch");
+        let rows: [(&str, &str, &[u8; 8], Option<&str>); 7] = [
+            ("root", "extra", USTAR_MAGIC, None),
+            ("root", "extra", GNU_MAGIC, None),
+            ("root", "extra", NO_MAGIC, None),
+            ("", "root/extra", GNU_MAGIC, None),
+            ("/etc", "x", GNU_MAGIC, Some("absolute path entry")),
+            ("/etc", "x", NO_MAGIC, Some("absolute path entry")),
+            (
+                "other",
+                "x",
+                USTAR_MAGIC,
+                Some("exactly one top-level directory"),
+            ),
+        ];
+        for (prefix, name, magic, expected) in rows {
+            let path = tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                let record = RawRecord {
+                    prefix,
+                    magic,
+                    ..RawRecord::file(name, 2)
+                };
+                add_tar_raw_record(builder, &record, b"x\n");
+            });
+            let label = format!("prefix {prefix:?}, name {name:?}, magic {magic:?}");
+            match expected {
+                None => {
+                    validate_archive_contents(&path).unwrap_or_else(|e| panic!("{label}: {e:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
+        }
+
+        // `tarfile` reads a long name up to its first NUL, so two entries whose long
+        // names differ only after one are a repeated path. The crate keeps what is
+        // after the NUL, and the two names went unmatched.
+        let build = |names: &[&str]| {
+            tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                for name in names {
+                    add_tar_gnu_long_name(builder, name);
+                    add_tar_data(builder, "ignored", b"x\n", false);
+                }
+            })
+        };
+        validate_archive_contents(&build(&["root/dup\0a"]))
+            .expect("one name cut at its NUL is the path before it");
+        let text = message(&build(&["root/dup\0a", "root/dup\0b"]));
+        assert!(text.contains("contains duplicate path: root/dup"), "{text}");
     }
 
     #[test]
