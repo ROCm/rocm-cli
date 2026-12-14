@@ -281,8 +281,8 @@ pub fn newest_install_first_key<'a>(
 }
 
 /// Order registry records newest install first by [`newest_install_first_key`].
-/// Shared by all three registry fallbacks: the active-runtime fallback, the
-/// `amd-smi` binary resolver, and the SDK probe candidate list.
+/// Shared by every fallback that picks among the TheRock family records read
+/// from the registry, here and in `amd_smi.rs`.
 pub(crate) fn sort_records_newest_install_first(records: &mut [(PathBuf, TheRockFamilyManifest)]) {
     fn key((path, record): &(PathBuf, TheRockFamilyManifest)) -> impl Ord + '_ {
         newest_install_first_key(

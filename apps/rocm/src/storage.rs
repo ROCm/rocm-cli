@@ -326,8 +326,8 @@ pub(crate) fn select_runtimes_to_remove(
     for candidates in groups.values_mut() {
         // Newest first; ties broken by key so the order is deterministic.
         candidates.sort_by(|left, right| {
-            crate::runtime_registry::newest_install_first_key(left)
-                .cmp(&crate::runtime_registry::newest_install_first_key(right))
+            crate::runtime_registry::manifest_sort_key(left)
+                .cmp(&crate::runtime_registry::manifest_sort_key(right))
         });
         for (index, manifest) in candidates.iter().enumerate() {
             if index < keep {

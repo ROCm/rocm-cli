@@ -608,7 +608,7 @@ pub(crate) fn load_runtime_manifests_reporting_unparsed(
 /// newest-install-first order: [`rocm_core::newest_install_first_key`] over the
 /// manifest's install time and runtime key. A manifest carries no path, so full
 /// ties keep the order they were read in.
-pub(crate) fn newest_install_first_key(
+pub(crate) fn manifest_sort_key(
     manifest: &InstalledRuntimeManifest,
 ) -> (Reverse<u128>, Option<&str>, Option<&Path>) {
     rocm_core::newest_install_first_key(
@@ -619,7 +619,7 @@ pub(crate) fn newest_install_first_key(
 }
 
 /// Order installed runtimes newest install first, breaking ties on the runtime
-/// key, by [`newest_install_first_key`].
+/// key, by [`manifest_sort_key`].
 ///
 /// The tiebreak is what makes this a function of the registry contents rather
 /// than of the order `read_dir` happened to return them in. Two runtimes can
@@ -630,9 +630,7 @@ pub(crate) fn newest_install_first_key(
 /// runtime the startup update check looked at. `select_runtimes_to_remove`
 /// orders its retention groups by the same key.
 pub(crate) fn sort_manifests_newest_install_first(manifests: &mut [InstalledRuntimeManifest]) {
-    manifests.sort_by(|left, right| {
-        newest_install_first_key(left).cmp(&newest_install_first_key(right))
-    });
+    manifests.sort_by(|left, right| manifest_sort_key(left).cmp(&manifest_sort_key(right)));
 }
 
 pub(crate) fn validate_rocm_sdk_runtime_probe(probe: &RocmSdkPythonProbe) -> Result<()> {
@@ -1017,6 +1015,36 @@ mod tests {
             devel: true,
             installed_at_unix_ms,
         }
+    }
+
+    /// Newest install first, a shared timestamp broken on the runtime key
+    /// ascending, and a full tie left in read order (a manifest carries no
+    /// path). A sort that ignored the timestamp, flipped the key tiebreak or
+    /// reordered a full tie would each change the result.
+    #[test]
+    fn sort_manifests_newest_install_first_breaks_ties_on_key_and_keeps_read_order() {
+        let mut manifests = vec![
+            test_runtime_manifest("b", "first-read", 5),
+            test_runtime_manifest("a", "only", 5),
+            test_runtime_manifest("c", "newest", 9),
+            test_runtime_manifest("b", "second-read", 5),
+            test_runtime_manifest("z", "oldest", 1),
+        ];
+        sort_manifests_newest_install_first(&mut manifests);
+        let order: Vec<(&str, &str)> = manifests
+            .iter()
+            .map(|manifest| (manifest.runtime_key.as_str(), manifest.runtime_id.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("c", "newest"),
+                ("a", "only"),
+                ("b", "first-read"),
+                ("b", "second-read"),
+                ("z", "oldest"),
+            ]
+        );
     }
 
     /// The adoption marker is persisted manifest format: every runtime adopted
