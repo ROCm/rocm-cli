@@ -826,7 +826,9 @@ fn docker_checked(args: &[&str], deadline: Duration, label: &str) -> Result<Outp
 }
 
 /// A port that was free a moment ago. Only a candidate: the listener is closed
-/// before docker uses the port, which is why [`start_on_a_free_port`] retries.
+/// before docker uses the port, so another process can take it in between, which
+/// is why [`start_on_a_free_port`] retries and why a caller never assumes it can
+/// bind the port.
 fn free_port() -> Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))
         .context("failed to find a free port")?
@@ -1779,11 +1781,43 @@ mod tests {
         );
     }
 
+    /// What `free_port` guarantees without racing anything: a port no listener of
+    /// ours holds right now. The listeners held here stay open for the whole call,
+    /// so the answer cannot be one of them whatever else binds ports meanwhile.
     #[test]
-    fn a_free_port_can_be_bound_straight_away() {
+    fn a_free_port_is_not_one_that_is_held() {
+        let held: Vec<TcpListener> = (0..8)
+            .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("a held port"))
+            .collect();
+        let held_ports: Vec<u16> = held
+            .iter()
+            .map(|listener| listener.local_addr().expect("local address").port())
+            .collect();
+
         let port = free_port().expect("a port");
+
         assert!(port > 0);
-        TcpListener::bind(("127.0.0.1", port)).expect("the port was free");
+        assert!(
+            !held_ports.contains(&port),
+            "{port} is held by a listener that is still open: {held_ports:?}"
+        );
+    }
+
+    /// The port is only a candidate (another process may take it between the close
+    /// and the next bind, which is why [`start_on_a_free_port`] retries), so a
+    /// test that binds it again has to allow for a miss in the same way: it passes
+    /// when any of `PORT_ATTEMPTS` fresh candidates binds, and a `free_port` that
+    /// answered a port nobody can bind fails every attempt.
+    #[test]
+    fn a_free_port_can_be_bound_again_within_the_attempts_the_harness_allows() {
+        let bound = (0..PORT_ATTEMPTS).any(|_| {
+            let port = free_port().expect("a port");
+            TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(
+            bound,
+            "no free port could be bound in {PORT_ATTEMPTS} attempts"
+        );
     }
 
     fn repo_root() -> PathBuf {
