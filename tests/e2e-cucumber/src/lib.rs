@@ -19,6 +19,7 @@ pub mod fake_uv_python;
 pub mod fixture_binary;
 pub mod harness_diagnostics;
 pub mod help_text;
+pub mod host_state;
 pub mod http_server;
 pub mod installer_fixture;
 pub mod lane_verdict;

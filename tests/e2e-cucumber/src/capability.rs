@@ -1031,7 +1031,11 @@ impl PipeReader {
 ///
 /// Public because `serve_log::probe_text` runs the `ss`/`fuser` holder probes
 /// through it: those need the stderr (`fuser -v` prints there) and the exit
-/// status that `device_memory::bounded_stdout` discards.
+/// status that `device_memory::bounded_stdout` discards. `host_state` runs `ss`
+/// and `ps` through it as well, on every serve step and on the teardown of every
+/// scenario that launched a service, which is far more than a handful of runs;
+/// both are bounded by the probe deadline and answer in milliseconds, so the
+/// grace is only spent when a tool is stuck.
 pub fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,

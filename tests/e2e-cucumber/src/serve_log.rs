@@ -361,10 +361,15 @@ pub struct ServeAttempt<'a> {
     /// The caller owns this because only it knows whether the serve failed
     /// outright or exited 0 and then never served.
     pub headline: &'a str,
-    /// What the device looked like before this attempt started (see the serve
-    /// steps' `ensure_serve_port_free`). An undrained GPU is a common cause of a
-    /// serve that never becomes ready, and is invisible from anything else here.
+    /// What the device and the serve ports looked like before this attempt
+    /// started (see the serve steps' `ensure_serve_port_free`). An undrained GPU
+    /// or a port a previous engine still holds is a common cause of a serve that
+    /// never becomes ready, and is invisible from anything else here.
     pub device_state: &'a str,
+    /// The listeners and engine processes at the moment of failure
+    /// ([`crate::host_state::HostState::render`]), read BEFORE the service was
+    /// stopped. Set against `device_state` it shows what appeared in between.
+    pub host_state_at_failure: &'a str,
     pub stdout: &'a str,
     pub stderr: &'a str,
     /// [`service_log_tail`], read BEFORE the service was stopped so it reflects
@@ -390,9 +395,10 @@ pub struct ServeAttempt<'a> {
 pub fn serve_attempt_report(attempt: &ServeAttempt<'_>) -> String {
     use crate::section;
     let mut report = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         attempt.headline,
-        section("device state", attempt.device_state),
+        section("state before launch", attempt.device_state),
+        section("host state at failure", attempt.host_state_at_failure),
         section("stdout", attempt.stdout),
         section("stderr", attempt.stderr),
         section("service log (tail)", attempt.log_tail),
@@ -1182,6 +1188,7 @@ managed service launched
             headline: "`rocm serve unsloth/Qwen3-0.6B-GGUF:Q4_0 --engine lemonade --managed` \
                        exited 0, but the endpoint never served `Qwen3-0.6B` within 600s",
             device_state: "device state: drained (48000 MiB free of 49000 MiB, floor 44100 MiB)",
+            host_state_at_failure: "host state at failure (unix 5s)\n    none",
             stdout: "managed service launched\n  readiness: starting",
             stderr: "",
             log_tail: "load: failed to load model",
@@ -1200,6 +1207,7 @@ managed service launched
         for expected in [
             "exited 0",
             "device state: drained",
+            "host state at failure (unix 5s)",
             "readiness: starting",
             "load: failed to load model",
             "service-logs/scenario--svc.log",
@@ -1210,6 +1218,18 @@ managed service launched
                 "'{expected}' missing from the report:\n{report}"
             );
         }
+        // Each piece sits under its own header, in the order a reader compares
+        // them: what the host looked like before the launch, then at the failure.
+        let before = report
+            .find("--- state before launch ---\ndevice state: drained")
+            .unwrap_or_else(|| panic!("the pre-launch state is not under its header:\n{report}"));
+        let at_failure = report
+            .find("--- host state at failure ---\nhost state at failure (unix 5s)")
+            .unwrap_or_else(|| panic!("the failure-time state is not under its header:\n{report}"));
+        let stdout = report
+            .find("--- stdout ---")
+            .unwrap_or_else(|| panic!("no stdout section:\n{report}"));
+        assert!(before < at_failure && at_failure < stdout, "{report}");
         // A silent stream is a finding, so it is labelled rather than dropped.
         assert!(report.contains("stderr: (empty)"), "{report}");
     }
