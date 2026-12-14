@@ -762,6 +762,17 @@ fn restart_internal_managed_service_inner(
         // again here does not consume anything `is_running`'s doc comment
         // says is single-use: a second call after the child is reaped keeps
         // reading dead, which is the type's own contract.
+        //
+        // `ManagedChildLiveness::is_running` reads a `try_wait` error as
+        // *dead*, the opposite of `rocmd`'s `EngineChild::is_running` (which
+        // this same ticket adds, reading the same kind of error as *alive*).
+        // Sampled repeatedly like this, a dead reading on a healthy engine
+        // ends the restart's wait early, which is the failure mode
+        // `EngineChild::is_running` was written to avoid — but `is_running`'s
+        // own doc says that error is in practice only reachable if something
+        // else already reaped this pid out from under the process that still
+        // holds it, which does not happen here, so the divergence costs
+        // nothing in practice.
         &mut || liveness.is_running(),
     );
     // A readiness wait that never reaches `Serving` is ambiguous (still

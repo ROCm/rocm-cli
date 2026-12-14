@@ -1056,9 +1056,11 @@ Expected result:
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
   during startup (the lines are listed in
   [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
-  of that line, not at the timeout, and `--wait` checks that the server is still
-  running on every poll, so it notices within about a quarter of a second of the
-  engine giving up. It names that log line instead of advising a longer timeout.
+  of that line, not at the timeout, tears down its server and records the
+  failure. `--wait` checks that the server is still running on every poll, so
+  it notices with no added delay once that record lands, rather than up to a
+  further readiness pass. It names that log line instead of advising a longer
+  timeout.
   A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
   and keeps the readiness-timeout advice.
   When the deployment summary is printed for such a launch, its heading and `status` row
