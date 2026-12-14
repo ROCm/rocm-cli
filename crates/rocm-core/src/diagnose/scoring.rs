@@ -261,6 +261,124 @@ pub(super) const KEYWORDS_IOMMU_HANG: KeywordTable = &[
     ("iommu", 30, "user mentions iommu"),
 ];
 
+/// What an exhausted unified-memory pool leaves in a paste, for
+/// [`check_25_apu_unified_memory`](super::linux::check_25_apu_unified_memory).
+///
+/// The amdkfd driver's own line (`crate::examine::SVM_MAPPING_FAILED`) is the
+/// third entry, behind the two parameter names, and it clears
+/// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) alone because nothing
+/// else in the kernel prints it: it comes from one `pr_info` in
+/// `drivers/gpu/drm/amd/amdkfd/kfd_svm.c`'s `svm_range_new`, on the one path
+/// where a host-memory reservation was refused.
+///
+/// `crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED` is the *second half of that
+/// same `pr_info`*, which a user quoting an error often pastes on its own. It
+/// scores 45 rather than 50 because it is the weaker way to name the same
+/// line: the first half says what failed, while this half says only what the
+/// failure was measured against, and the words are ordinary enough English to
+/// turn up in a user's own prose about a host that ran out of room. One notch
+/// under [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) is exactly what
+/// that buys -- the half-quote cannot reach a verdict by itself and must be
+/// joined by something else, a parameter name at 20 or the structural score,
+/// while the first half still carries the entry alone. It anchors either way
+/// (`apu_unified_memory_anchor_pattern`), because both halves name the same
+/// refused reservation; `the_anchor_gate_admits_the_refusal_and_refuses_the_collision`
+/// pins that.
+///
+/// The `already allocated by svm` entry is a different line from a different
+/// file, which is why it scores lower rather than sharing that reasoning: it
+/// is `pr_err` in `kfd_ioctl_alloc_memory_of_gpu`, in
+/// `drivers/gpu/drm/amd/amdkfd/kfd_chardev.c`, and it reports an address
+/// collision between a buffer the application registered and an existing SVM
+/// range. That is a different fault from running out of host memory, and it is
+/// not always one the aperture parameters explain, so it is weighted as
+/// corroboration rather than as proof.
+///
+/// The rest stay below the threshold on their own. A bare `ttm.pages_limit` or
+/// `amdgpu.gttsize` only says the user is talking about the parameters, which
+/// is as true of someone who has just set them correctly, and "out of memory"
+/// belongs to every allocator on the machine -- the vLLM entry already scores
+/// that shape, and this one must not claim it.
+///
+/// Ordered so the two entries that may only be scored behind a failure anchor
+/// come FIRST, because [`apu_unified_memory_keywords`] draws its line by
+/// index. That grouping, not weight order, is what the slice boundary means.
+pub(super) const KEYWORDS_APU_UNIFIED_MEMORY: KeywordTable = &[
+    // 20, not 25, and the pair of them is the reason. `keyword_score` keeps the
+    // top **two** weights and sums them, so two entries at 25 total exactly
+    // `MIN_SCORE_FOR_MATCH`. These two name only the parameters -- not a
+    // failure -- and both appear in the output of `cat /proc/cmdline`, which
+    // this entry's own plan tells the user to capture first. A healthy host
+    // whose owner pasted that would have matched and been handed the
+    // GRUB-editing plan.
+    //
+    // Lowering them to 20 was not enough on its own, which is why they are
+    // also behind [`apu_unified_memory_keywords`]'s anchor. The 40 they sum to
+    // is only "safely below threshold" when the structural score is 0, and the
+    // commonest real host state -- an integrated GPU with neither parameter
+    // set -- scores 15 before the table is consulted at all, so 15 + 40 = 55
+    // cleared `MIN_SCORE_FOR_MATCH` and handed an untouched machine the
+    // GRUB-editing plan. Behind the anchor they cannot create a verdict at
+    // all, only add to one (50 + 20 = 70). Pinned by
+    // `a_cmdline_paste_alone_cannot_reach_the_threshold_by_summing` and
+    // `the_parameter_names_are_withheld_without_a_failure_anchor`; the same
+    // defect, and the same fix, as `KEYWORDS_VLLM_EXTENSION_LOAD` below.
+    (
+        r"(?:amd)?ttm\.pages_limit",
+        20,
+        "user mentions the ttm.pages_limit kernel parameter",
+    ),
+    (
+        r"amdgpu\.gttsize",
+        20,
+        "user mentions the amdgpu.gttsize kernel parameter",
+    ),
+    // All three SVM phrases are the probe's own constants rather than copies of
+    // them. Each is plain lower-case text with no regex metacharacter in it, so
+    // each drops straight into a pattern slot -- and a correction to the
+    // kernel's wording in `examine/host_env.rs` now moves the detector and this
+    // table together, instead of leaving this one matching the old spelling
+    // with nothing to say so.
+    (
+        crate::examine::SVM_MAPPING_FAILED,
+        50,
+        "error names the kernel's 'SVM mapping failed' line",
+    ),
+    (
+        crate::examine::SVM_RESIDENT_LIMIT_EXCEEDED,
+        45,
+        "error names the kernel's resident system memory limit",
+    ),
+    (
+        crate::examine::SVM_ALREADY_ALLOCATED,
+        30,
+        "error says a host buffer is already covered by an SVM range",
+    ),
+];
+
+/// The part of [`KEYWORDS_APU_UNIFIED_MEMORY`] that may be scored against
+/// `symptom` text which names no failure of its own (`anchored == false`).
+///
+/// The two withheld entries name only the kernel parameters. They say the
+/// user is talking about the aperture, never that anything went wrong with
+/// it, so they are corroboration for a verdict reached elsewhere and must
+/// never be the thing that reaches one. Withholding them rather than lowering
+/// them again is what makes that true of *every* structural score instead of
+/// only of zero.
+///
+/// The collision line stays scoreable unanchored on purpose: it is a real
+/// amdkfd complaint, and at 30 it is below
+/// [`MIN_SCORE_FOR_MATCH`](super::MIN_SCORE_FOR_MATCH) on its own, so it
+/// surfaces as the sub-threshold corroboration it is rather than vanishing --
+/// the same answer `svm_evidence` gives the identical line in the kernel log.
+pub(super) fn apu_unified_memory_keywords(anchored: bool) -> KeywordTable {
+    if anchored {
+        KEYWORDS_APU_UNIFIED_MEMORY
+    } else {
+        &KEYWORDS_APU_UNIFIED_MEMORY[2..]
+    }
+}
+
 pub(super) const KEYWORDS_DPKG_BROKEN: KeywordTable = &[
     ("half[- ]configured", 50, "dpkg 'half-configured'"),
     ("dkms .*failed", 45, "DKMS build failure"),
@@ -781,6 +899,72 @@ mod tests {
     use super::*;
     use crate::diagnose::{HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH};
 
+    /// The two entries the unanchored slice withholds are the two that name
+    /// only a kernel parameter.
+    ///
+    /// `apu_unified_memory_keywords` cuts the table at index 2, so which
+    /// entries are withheld is a property of their *position*. Nothing else
+    /// says so: reordering the table for readability, or inserting a new
+    /// entry at the top, would silently let a bare `amdgpu.gttsize` in a paste
+    /// score again, or withhold a real failure phrase instead.
+    ///
+    /// The patterns are literals here rather than read back out of the table,
+    /// because an assertion built from the thing it is pinning holds for every
+    /// ordering of it.
+    #[test]
+    fn the_apu_slice_withholds_exactly_the_two_parameter_name_patterns() {
+        let withheld: Vec<&str> = KEYWORDS_APU_UNIFIED_MEMORY
+            .iter()
+            .take(2)
+            .map(|(pattern, _, _)| *pattern)
+            .collect();
+        assert_eq!(
+            withheld,
+            vec![r"(?:amd)?ttm\.pages_limit", r"amdgpu\.gttsize"],
+            "the first two entries are the ones withheld from an unanchored \
+             paste, so they must be the two that name a parameter and nothing \
+             more"
+        );
+
+        let unanchored = apu_unified_memory_keywords(false);
+        assert_eq!(unanchored.len() + 2, KEYWORDS_APU_UNIFIED_MEMORY.len());
+        assert!(
+            !unanchored
+                .iter()
+                .any(|(pattern, _, _)| withheld.contains(pattern)),
+            "neither parameter name may survive into the unanchored slice: \
+             {unanchored:?}"
+        );
+    }
+
+    /// The SVM patterns are the probe's constants, not copies that can drift.
+    ///
+    /// The table and the kernel-log detector have to agree about the kernel's
+    /// wording; if they stop agreeing, a pasted error and the host's own log
+    /// reach different verdicts about the same machine.
+    ///
+    /// What this does *not* check, and cannot: that the wording itself is
+    /// right. Both sides read the same constant now, so a correction to it
+    /// moves them together and the assertion holds for every value of it. What
+    /// it does catch is a row being dropped from the table, which is the one
+    /// way the two can still come apart.
+    #[test]
+    fn the_apu_table_scores_the_same_svm_phrases_the_probe_detects() {
+        let patterns: Vec<&str> = KEYWORDS_APU_UNIFIED_MEMORY
+            .iter()
+            .map(|(pattern, _, _)| *pattern)
+            .collect();
+        for phrase in [
+            crate::examine::SVM_MAPPING_FAILED,
+            crate::examine::SVM_ALREADY_ALLOCATED,
+        ] {
+            assert!(
+                patterns.contains(&phrase),
+                "the probe detects {phrase:?} but the paste table does not score it: {patterns:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_only_unanchored_keyword_is_the_one_this_withholds() {
         // `vllm_extension_load_keywords(false)` drops exactly the first entry.
@@ -842,6 +1026,44 @@ mod tests {
              text would be diagnosed as a vLLM extension-load failure. Move one of \
              them behind `VLLM_EXTENSION_ANCHOR_PATTERN` instead. Weights: {generic:?}"
         );
+    }
+
+    /// `apu_unified_memory_keywords(false)` withholds exactly the two entries
+    /// that name a kernel parameter and no failure.
+    ///
+    /// The slice boundary is an index, so a later entry inserted in the wrong
+    /// place, or the table reordered back to weight order, silently either
+    /// scores a parameter name against an unanchored paste -- the defect the
+    /// anchor exists for -- or withholds a real failure line and makes the
+    /// entry stop firing. Neither shows up in any other test.
+    #[test]
+    fn the_parameter_names_are_withheld_without_a_failure_anchor() {
+        let all = apu_unified_memory_keywords(true);
+        let unanchored = apu_unified_memory_keywords(false);
+        assert_eq!(
+            unanchored.len() + 2,
+            all.len(),
+            "exactly two entries are withheld without a failure anchor"
+        );
+        for (_, weight, label) in &all[..2] {
+            assert!(
+                label.contains("kernel parameter"),
+                "the withheld entries are the two that name a parameter rather than a \
+                 failure: `{label}`"
+            );
+            assert!(
+                *weight < MIN_SCORE_FOR_MATCH,
+                "`{label}` is withheld because it is corroboration, so it must not be worth \
+                 a verdict on its own either"
+            );
+        }
+        for (_, _, label) in unanchored {
+            assert!(
+                !label.contains("kernel parameter"),
+                "`{label}` names a kernel parameter and no failure, so it must sit ahead of \
+                 the boundary and be withheld without an anchor"
+            );
+        }
     }
 
     #[test]

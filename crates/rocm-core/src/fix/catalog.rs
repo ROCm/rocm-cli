@@ -40,6 +40,50 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// fix-25's verify line, shared verbatim by this recipe and the `Fix` that
+/// `diagnose/linux.rs`'s `check_25_apu_unified_memory` builds, for the reason
+/// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
+/// two different things. `fix-25` is print-only, so the automated same-plan
+/// gate never looks at it, and its `commands` legitimately differ by host RAM
+/// -- sharing this constant is what keeps the one host-independent part of the
+/// plan equal, and nothing else would.
+///
+/// What its exit status checks: that **both** parameters are on the booted
+/// kernel's command line. Two greps joined by `&&`, deliberately not one
+/// `grep -o` with a `\|` alternation -- that form exits 0 when either one is
+/// present, so a GRUB edit that landed only `amdgpu.gttsize` passed a check
+/// whose whole purpose is to prove the pair took. The plan sets both together,
+/// and `check_25_apu_unified_memory` reports "only one of them set" as a fault
+/// of its own, so this has to mean both. `-o` is kept on each so the figures
+/// are printed for the user to read back against what they set.
+/// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
+/// amdgpu-dkms packages use.
+pub(crate) const APU_UNIFIED_MEMORY_VERIFY: &str = r"grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline";
+
+/// fix-25's three explanatory notes, shared verbatim by this recipe and the
+/// GRUB-editing plan `check_25_apu_unified_memory` builds, for the same reason
+/// [`APU_UNIFIED_MEMORY_VERIFY`] is shared.
+///
+/// Why these three and not the rest of the plan: `summary` and `commands` are
+/// sized against the examined host's usable RAM, so the two copies are
+/// *supposed* to differ there and byte-equality would be the wrong gate for
+/// them. These three carry no host-specific figure -- they explain the BIOS
+/// carve-out, what the kernel's host-memory ceiling is derived from, and the
+/// `amdttm` spelling -- so there is no reason for them to differ and every
+/// reason for a correction to one to reach both. Left as two literals they were
+/// already byte-identical, with nothing in the suite that would have noticed an
+/// edit to one that did not reach the other.
+///
+/// The no-recommendation plan deliberately does **not** read these: a host too
+/// small to be given a figure gets two notes written for a machine with nothing
+/// to set, and those genuinely say something different. They stay literals
+/// there because they have one call site.
+pub(crate) const APU_UNIFIED_MEMORY_NOTES: &[&str] = &[
+    "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
+    "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
+    "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
+];
+
 /// fix-1's verify line where the torch to check is the one `python` runs.
 pub(crate) const ARCH_TORCH_VERIFY: &str =
     "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"";
@@ -1108,6 +1152,47 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
     },
+    // Print-only: the change is a kernel command line and a firmware setting,
+    // and neither is something the CLI edits for the user.
+    //
+    // The generic plan below is what `rocm fix` prints when asked for this id
+    // directly, with no host to size it against. `check_25_apu_unified_memory`
+    // in diagnose/linux.rs builds its own copy with the figures filled in from
+    // the examined machine's usable RAM, the way fix-7 and fix-12 build
+    // theirs per package-manager family, so the two are deliberately not
+    // byte-identical and this id is not in
+    // `diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids`.
+    FixRecipe {
+        fix_id: crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
+        title: "Size the GTT aperture and the TTM page limit to usable RAM",
+        rationale: "An integrated GPU has no VRAM of its own: it allocates from system memory through a GTT aperture whose ceiling is set by amdgpu.gttsize, by ttm.pages_limit and by the BIOS carve-out. The two kernel parameters are in different units -- gttsize counts MiB, pages_limit counts 4 KiB pages -- so a pages_limit below gttsize x 256 silently caps the aperture however large gttsize is, and a model that should fit fails to load.",
+        commands: &[
+            "cat /proc/cmdline",
+            "free -g                                # usable RAM, to size the pair against",
+            "# Edit /etc/default/grub and put BOTH parameters on GRUB_CMDLINE_LINUX_DEFAULT,",
+            "# sized to about three quarters of usable RAM and consistent with each other:",
+            "# (usable RAM, not the RAM on the board: MemTotal is already net of the carve-out.)",
+            "#   amdgpu.gttsize=<MiB> ttm.pages_limit=<MiB x 256>",
+            "sudo $EDITOR /etc/default/grub",
+            "sudo update-grub                       # Debian/Ubuntu",
+            "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL",
+            "# Reboot, then retry the model load.",
+        ],
+        needs_sudo: true,
+        needs_reboot: true,
+        needs_relogin: false,
+        // Reads the parameters back off the live command line: only a kernel
+        // booted with BOTH of them proves the edit took. Shared with the
+        // diagnose-side copy; see `APU_UNIFIED_MEMORY_VERIFY`.
+        verify: APU_UNIFIED_MEMORY_VERIFY,
+        verify_linux: None,
+        // One list, not a second copy; see `APU_UNIFIED_MEMORY_NOTES`.
+        notes: APU_UNIFIED_MEMORY_NOTES,
+        doc_url: None,
+        // Matches `check_25_apu_unified_memory`'s `["linux"]`.
+        applies_on: PRINT_ON_LINUX,
+        runner: None,
+    },
     // Print-only: the variable is the user's, set where they chose to set it,
     // and the NVIDIA programs that read it are theirs to start with it.
     FixRecipe {
@@ -1815,13 +1900,14 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 25 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 26 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
         // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
-        // fix-26-mixed-vendor-gpus and the informational
-        // info-20-gpu-no-rocm-support among them) plus the 7 WSL ones.
-        assert_eq!(count, 32, "expected 32 catalog entries");
+        // fix-25-apu-unified-memory, fix-26-mixed-vendor-gpus and the
+        // informational info-20-gpu-no-rocm-support among them) plus the 7 WSL
+        // ones.
+        assert_eq!(count, 33, "expected 33 catalog entries");
     }
 
     #[test]
@@ -2744,6 +2830,7 @@ mod tests {
             "fix-12-installer",
             "fix-14-adrenalin-too-old",
             "fix-22-display-driver-old",
+            crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
         ]
         .into_iter()
         .collect();
