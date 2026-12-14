@@ -53,6 +53,7 @@ mod testing_guide_size;
 mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;
+mod vllm_route_check;
 mod workflow_contract;
 
 use std::path::PathBuf;
@@ -448,6 +449,33 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = nightly_canary::DEFAULT_MAX_AGE_DAYS)]
         max_age_days: i64,
     },
+    /// Check that the vLLM engine has an install route for the ROCm SDK an
+    /// unpinned install picks, by running `rocm install sdk --dry-run` for the
+    /// release and nightly channels on each Instinct arch and looking the selected
+    /// version up in the engine's two build tables. Nothing is installed and no GPU
+    /// is needed. Exits 1 when a selected SDK has no route (the workflow reports
+    /// that as a warning), 2 when the check could not run.
+    VllmRouteCheck {
+        /// The `rocm` binary to probe.
+        #[arg(long)]
+        rocm: PathBuf,
+        /// The engine's discovery table. Defaults to
+        /// `engines/vllm/src/discover_builds.rs` under the workspace root.
+        #[arg(long)]
+        discover_file: Option<PathBuf>,
+        /// The engine's static pin table. Defaults to
+        /// `engines/vllm/src/wheel_builds.rs` under the workspace root.
+        #[arg(long)]
+        static_file: Option<PathBuf>,
+        /// A channel to probe; repeat for several. Defaults to `release` and
+        /// `nightly`.
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// A family to probe; repeat for several. Defaults to `gfx942` and
+        /// `gfx950`.
+        #[arg(long = "family")]
+        families: Vec<String>,
+    },
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -580,6 +608,19 @@ fn run() -> Result<()> {
             families,
             max_age_days,
         } => nightly_canary::run(&rocm, source_file.as_deref(), &families, max_age_days)?,
+        Command::VllmRouteCheck {
+            rocm,
+            discover_file,
+            static_file,
+            channels,
+            families,
+        } => vllm_route_check::run(
+            &rocm,
+            discover_file.as_deref(),
+            static_file.as_deref(),
+            &channels,
+            &families,
+        )?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
     }
     Ok(())
@@ -745,6 +786,58 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["xtask", "nightly-canary"]).is_err(),
+            "--rocm is required: there is no binary to probe without it"
+        );
+    }
+
+    #[test]
+    fn vllm_route_check_takes_repeatable_channels_and_families_and_defaults_the_rest() {
+        let parsed = |args: &[&str]| {
+            let Command::VllmRouteCheck {
+                rocm,
+                discover_file,
+                static_file,
+                channels,
+                families,
+            } = Cli::try_parse_from(args)
+                .expect("the arguments parse")
+                .command
+            else {
+                panic!("expected vllm-route-check");
+            };
+            (rocm, discover_file, static_file, channels, families)
+        };
+        let (rocm, discover_file, static_file, channels, families) =
+            parsed(&["xtask", "vllm-route-check", "--rocm", "target/release/rocm"]);
+        assert_eq!(rocm, PathBuf::from("target/release/rocm"));
+        assert_eq!(
+            (discover_file, static_file, channels.len(), families.len()),
+            (None, None, 0, 0)
+        );
+        let (_, discover_file, static_file, channels, families) = parsed(&[
+            "xtask",
+            "vllm-route-check",
+            "--rocm",
+            "rocm",
+            "--channel",
+            "nightly",
+            "--family",
+            "gfx942",
+            "--family",
+            "gfx950",
+            "--discover-file",
+            "d.rs",
+            "--static-file",
+            "s.rs",
+        ]);
+        assert_eq!(channels, ["nightly"]);
+        assert_eq!(families, ["gfx942", "gfx950"]);
+        assert_eq!(
+            (discover_file, static_file),
+            (Some(PathBuf::from("d.rs")), Some(PathBuf::from("s.rs")))
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "vllm-route-check"]).is_err(),
             "--rocm is required: there is no binary to probe without it"
         );
     }
