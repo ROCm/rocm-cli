@@ -63,6 +63,12 @@
 //!   versions that read it (3.13 does) apply to the name and the crate applies too.
 //! - **Type and size are read as `tarfile` reads them**, or the archive is refused,
 //!   as listed above.
+//! - **A pax payload is parsed by the gate's own parser**, `tarfile`'s grammar
+//!   (`parse_pax_records` in [`crate::verify_dist_pax`], whose docs compare each
+//!   point with `tarfile`), for a local and a global header alike, and never by the
+//!   `tar` crate's `PaxExtensions`, which takes a signed length, ends its records
+//!   at a blank line and takes a record with no newline. A payload that does not
+//!   fit the grammar is refused.
 //! - **What is then compared is the normalised name** (`normalized_archive_name`, a
 //!   port of the script's): `\` is `/`, `.` and `..` components collapse, and an
 //!   empty, absolute, `..` or drive-qualified path is refused. Case, trailing dots
@@ -80,6 +86,8 @@ use flate2::read::MultiGzDecoder;
 use tar::EntryType;
 use zip::read::ZipFile;
 use zip::{ExtraField, ZipArchive};
+
+use crate::verify_dist_pax::parse_pax_records;
 
 /// Files every Linux bundle must carry. First-party engines are built into
 /// `rocm`, so no `rocm-engine-*` binary is part of the shipped bundle.
@@ -342,9 +350,8 @@ fn read_extension(
 /// (`tarfile` applies it as the name or size, and this reader does not).
 fn parse_local_pax(data: &[u8]) -> std::io::Result<PaxRecords> {
     let mut records = PaxRecords::default();
-    for record in tar::PaxExtensions::new(data) {
-        let record = record?;
-        let key = record.key_bytes();
+    for record in parse_pax_records(data)? {
+        let key = record.key.as_slice();
         let shown = String::from_utf8_lossy(key);
         if is_sparse_key(key) {
             return Err(invalid_pax(format!(
@@ -357,7 +364,7 @@ fn parse_local_pax(data: &[u8]) -> std::io::Result<PaxRecords> {
             b"size" => &mut records.size,
             _ => continue,
         };
-        if slot.replace(record.value_bytes().to_vec()).is_some() {
+        if slot.replace(record.value).is_some() {
             return Err(invalid_pax(format!(
                 "a pax header sets `{shown}` more than once, and `tarfile` keeps the last where \
                  this reader keeps the first"
@@ -382,12 +389,11 @@ fn parse_local_pax(data: &[u8]) -> std::io::Result<PaxRecords> {
 /// Records that set anything else, such as the `comment` `git archive` writes, are
 /// metadata and pass.
 fn reject_overriding_global_header(data: &[u8]) -> std::io::Result<()> {
-    for record in tar::PaxExtensions::new(data) {
-        let key = record?.key_bytes();
-        if sets_name_or_size(key) {
+    for record in parse_pax_records(data)? {
+        if sets_name_or_size(&record.key) {
             return Err(invalid_pax(format!(
                 "a pax global header sets `{}`, which changes every later entry",
-                String::from_utf8_lossy(key)
+                String::from_utf8_lossy(&record.key)
             )));
         }
     }
@@ -2658,6 +2664,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_pax_payload_that_tarfile_cannot_read_and_the_crate_can_is_refused() {
+        // The `tar` crate takes the first, third and fourth of these, and stops silently at
+        // the blank line of the second, so the records after it were never seen. Python 3.13
+        // ends the archive at an invalid header, and an older Python can read the records
+        // before it, so each is refused whatever the Python.
+        let dir = tempfile::tempdir().expect("scratch");
+        let payloads: [(&str, &[u8]); 4] = [
+            ("a signed length", b"+20 path=root/extra\n"),
+            (
+                "a blank line before a record",
+                b"5 x=\n\n18 path=/etc/evil\n",
+            ),
+            ("a record without its newline", b"19 path=root/extra"),
+            ("data after the records", b"5 x=\n\0junk"),
+        ];
+        for (label, payload) in payloads {
+            // A local header, in front of an entry whose own name is not safe: the
+            // record that would rename it is the only thing between it and the gate.
+            let local = tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                add_tar_extension_record(builder, EntryType::XHeader, false, "pax", payload);
+                add_tar_raw_record(builder, &RawRecord::file("/etc/evil", 2), b"x\n");
+            });
+            let text = message(&local);
+            assert!(
+                text.contains("an invalid pax record"),
+                "{label}, local: {text}"
+            );
+            // A global header, in front of an entry that is fine.
+            let global = tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                add_tar_extension_record(builder, EntryType::XGlobalHeader, false, "pax", payload);
+                add_tar_file(builder, "root", "extra", false);
+            });
+            let text = message(&global);
+            assert!(
+                text.contains("an invalid pax record"),
+                "{label}, global: {text}"
+            );
+        }
+        // The same records, written as `tarfile` reads them, are read.
+        let good = tar_in(dir.path(), |builder| {
+            add_bundle(builder);
+            add_tar_extension_record(
+                builder,
+                EntryType::XHeader,
+                false,
+                "pax",
+                b"0021 path=root/extra\n",
+            );
+            add_tar_raw_record(builder, &RawRecord::file("/etc/evil", 2), b"x\n");
+        });
+        validate_archive_contents(&good).expect("a padded length and a renamed entry");
     }
 
     #[test]

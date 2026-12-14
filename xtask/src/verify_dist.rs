@@ -68,6 +68,14 @@
 //!   byte and a zip name repeated after a NUL, which the script rejected. It now
 //!   also rejects some archives the script accepted: a bundle whose single root is
 //!   not UTF-8, an unflagged non-ASCII zip name, and a name ending in a backslash.
+//! - A pax header whose records do not fit `tarfile`'s grammar (a signed length, a
+//!   blank line, a record with no newline, a length that is wrong, data that is not
+//!   padding after the records) is rejected, local or global. The script's
+//!   `tarfile` ends the archive at such a header without an error (3.13), so it
+//!   accepted the members before it and never saw the rest; another Python
+//!   version may read the records before the bad one and judge what follows. The
+//!   gate used the `tar` crate's parser, which reads some of these payloads and
+//!   skips the records after a blank line.
 //! - A file name the gate compares must be valid UTF-8 too: an archive, or a
 //!   publishable file in `dist`, whose name is not is rejected. The gate compared a
 //!   lossy copy of it, so a sidecar could record the copy and be taken to name an
