@@ -17,13 +17,16 @@
 //! single member. The crate reports that fact through
 //! `ZipArchive::has_duplicate_names`, which is where [`ZipMembers`] takes it from;
 //! it does not say which name repeats.
+//!
+//! A `.tar.gz` is read through every gzip member, as Python's gzip reader reads
+//! it, so a tar stream split across members at an entry boundary is one archive.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use tar::EntryType;
 use zip::ZipArchive;
 
@@ -240,8 +243,11 @@ fn reject_overriding_global_header(
 }
 
 /// Every member of a `.tar.gz`, in archive order.
+///
+/// The stream is read through every gzip member, as Python's gzip reader reads it:
+/// a tar stream split across members at an entry boundary is one archive.
 fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
-    let mut package = tar::Archive::new(GzDecoder::new(File::open(archive)?));
+    let mut package = tar::Archive::new(MultiGzDecoder::new(File::open(archive)?));
     let mut members = Vec::new();
     // Whether the last record read was a global header, with no entry after it yet.
     let mut ends_in_global_header = false;
@@ -528,14 +534,17 @@ pub(crate) mod fixtures {
         format!("{total}{body}")
     }
 
+    fn pax_data(records: &[(&str, &str)]) -> String {
+        records
+            .iter()
+            .map(|(key, value)| pax_record(key, value))
+            .collect()
+    }
+
     /// A pax global header (type `g`) holding `records`, as the bytes a hostile
     /// archive would carry: metadata that `tarfile` does not list as a member.
     pub(crate) fn add_tar_pax_global_header(builder: &mut TarBuilder, records: &[(&str, &str)]) {
-        let data: String = records
-            .iter()
-            .map(|(key, value)| pax_record(key, value))
-            .collect();
-        add_tar_global_header_data(builder, data.as_bytes());
+        add_tar_global_header_data(builder, pax_data(records).as_bytes());
     }
 
     /// A pax global header whose data is exactly `data`, whatever it holds.
@@ -681,7 +690,11 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
 
+    use flate2::Compression;
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
     use tar::EntryType;
     use zip::write::SimpleFileOptions;
 
@@ -1022,10 +1035,10 @@ mod tests {
         validate_archive_contents(&path).expect("the bundle is valid with the header in front");
     }
 
-    /// A complete bundle plus one more entry, `root/extra`, with `header` written
-    /// by `add_header` in front of the bundle or between the bundle and the extra
-    /// entry.
-    fn bundle_with_global_header(
+    /// A complete bundle plus one more entry, `root/extra`, with whatever
+    /// `add_header` writes put in front of the bundle or between the bundle and the
+    /// extra entry.
+    fn bundle_with_extra_entry(
         dir: &Path,
         add_header: impl Fn(&mut fixtures::TarBuilder),
         after_bundle: bool,
@@ -1060,7 +1073,7 @@ mod tests {
             add_tar_pax_global_header(builder, &[("comment", "global")]);
         };
         for after_bundle in [false, true] {
-            let control = bundle_with_global_header(dir.path(), with_comment, after_bundle);
+            let control = bundle_with_extra_entry(dir.path(), with_comment, after_bundle);
             validate_archive_contents(&control)
                 .expect("a global header that sets nothing judged is metadata");
         }
@@ -1076,7 +1089,7 @@ mod tests {
         ];
         for (records, key) in cases {
             for after_bundle in [false, true] {
-                let path = bundle_with_global_header(
+                let path = bundle_with_extra_entry(
                     dir.path(),
                     |builder| add_tar_pax_global_header(builder, records),
                     after_bundle,
@@ -1133,7 +1146,7 @@ mod tests {
         // Records of exactly the bound: `<len> comment=<value>\n` with a five-digit
         // length, so the value is the bound less the fifteen other bytes.
         let value = "x".repeat(MAX_GLOBAL_HEADER_BYTES as usize - 15);
-        let at_the_bound = bundle_with_global_header(
+        let at_the_bound = bundle_with_extra_entry(
             dir.path(),
             |builder| add_tar_pax_global_header(builder, &[("comment", &value)]),
             false,
@@ -1142,7 +1155,7 @@ mod tests {
 
         // One byte more is refused without being read: the data is not even records.
         let over = vec![b'x'; MAX_GLOBAL_HEADER_BYTES as usize + 1];
-        let path = bundle_with_global_header(
+        let path = bundle_with_extra_entry(
             dir.path(),
             |builder| add_tar_global_header_data(builder, &over),
             false,
@@ -1150,6 +1163,82 @@ mod tests {
         let text = message(&path);
         assert!(
             text.contains("a pax global header holds 65537 bytes, more than the 65536 read"),
+            "{text}"
+        );
+    }
+
+    /// Rewrite the `.tar.gz` at `archive` as the same tar stream in two gzip
+    /// members, the second starting at the header of entry `index`. Python's gzip
+    /// reader, which the script used, reads through both.
+    fn split_into_two_gzip_members(archive: &Path, index: usize) {
+        let mut stream = Vec::new();
+        GzDecoder::new(File::open(archive).expect("open"))
+            .read_to_end(&mut stream)
+            .expect("decompress");
+        let boundary = {
+            let mut package = tar::Archive::new(&stream[..]);
+            let entry = package
+                .entries()
+                .expect("entries")
+                .nth(index)
+                .expect("the entry exists")
+                .expect("readable");
+            usize::try_from(entry.raw_header_position()).expect("a position that fits")
+        };
+        let mut rewritten = File::create(archive).expect("rewrite");
+        for part in [&stream[..boundary], &stream[boundary..]] {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(part).expect("compress");
+            rewritten
+                .write_all(&encoder.finish().expect("finish member"))
+                .expect("write member");
+        }
+        // One member alone is short of the stream, so a reader that stops after the
+        // first one sees a different archive.
+        let mut first_only = Vec::new();
+        GzDecoder::new(File::open(archive).expect("open"))
+            .read_to_end(&mut first_only)
+            .expect("first member");
+        assert_eq!(first_only.len(), boundary, "the split is at the entry");
+    }
+
+    #[test]
+    fn a_tar_stream_split_across_gzip_members_is_read_whole() {
+        let dir = tempfile::tempdir().expect("scratch");
+        // The required files fall on both sides of the split. Reading only the first
+        // member left README.md, LICENSE.TXT and install.sh out of the archive.
+        let split_bundle = tar_in(dir.path(), |builder| {
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED {
+                add_tar_file(
+                    builder,
+                    "root",
+                    required,
+                    LINUX_EXECUTABLES.contains(required),
+                );
+            }
+        });
+        split_into_two_gzip_members(&split_bundle, 3);
+        validate_archive_contents(&split_bundle).expect("both members are read");
+
+        // A complete bundle in the first member and an unsafe entry in the second.
+        // Reading only the first member passed it.
+        let hidden_entry = tar_in(dir.path(), |builder| {
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED {
+                add_tar_file(
+                    builder,
+                    "root",
+                    required,
+                    LINUX_EXECUTABLES.contains(required),
+                );
+            }
+            add_tar_raw_name(builder, "/etc/evil");
+        });
+        split_into_two_gzip_members(&hidden_entry, 1 + LINUX_REQUIRED.len());
+        let text = message(&hidden_entry);
+        assert!(
+            text.contains("archive contains an absolute path entry: \"/etc/evil\""),
             "{text}"
         );
     }
