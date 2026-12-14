@@ -654,10 +654,10 @@ rocm serve qwen --verbose --device gpu_required")]
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
         /// a vLLM engine that logs a fatal error while starting gives up within
         /// seconds of that line instead, and this wait checks that the server
-        /// is still running on every poll, so the failure follows the line
-        /// within about one poll interval; it names that line, except for a
-        /// server an earlier `rocm serve` launched, which it names no cause
-        /// for),
+        /// is still running on every poll, so it notices within about a
+        /// quarter of a second of the engine giving up; it names that line,
+        /// except for a server an earlier `rocm serve` launched, which it
+        /// names no cause for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
