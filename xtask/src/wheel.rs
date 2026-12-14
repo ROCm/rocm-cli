@@ -498,10 +498,16 @@ fn check_manylinux_report(report: &str) -> Result<String> {
     Ok(tag.to_string())
 }
 
-/// Run `auditwheel show --json` on `wheel` and judge it.
-fn check_manylinux(wheel: &Path, auditwheel: &str, deadline: Duration) -> Result<String> {
+/// The command that has `auditwheel` report, as JSON, what `wheel` needs.
+fn auditwheel_command(auditwheel: &str, wheel: &Path) -> Command {
     let mut command = Command::new(auditwheel);
     command.args(["show", "--json"]).arg(wheel);
+    command
+}
+
+/// Run `auditwheel show --json` on `wheel` and judge it.
+fn check_manylinux(wheel: &Path, auditwheel: &str, deadline: Duration) -> Result<String> {
+    let command = auditwheel_command(auditwheel, wheel);
     let output = rocm_core::process::run_with_timeout(command, deadline, "auditwheel")
         .with_context(|| format!("cannot run {auditwheel}"))?;
     if !output.status.success() {
@@ -1002,8 +1008,24 @@ mod tests {
         );
     }
 
-    /// Plant a stand-in `auditwheel` that prints `stdout` and `stderr`, then exits
-    /// with `code`, or that sleeps for `sleeps` seconds when that is given.
+    /// Where a stand-in `auditwheel` in `dir` writes the arguments it was run with.
+    fn arguments_file(dir: &Path) -> PathBuf {
+        dir.join("arguments.txt")
+    }
+
+    /// The arguments the stand-in in `dir` was last run with, one per element.
+    /// The Unix stand-in writes one argument per line; the Windows one writes `%*`,
+    /// the whole argument text, which the arguments these tests pass (no spaces in
+    /// any of them) split on whitespace into the same elements.
+    fn recorded_arguments(dir: &Path) -> Vec<String> {
+        let text = fs::read_to_string(arguments_file(dir))
+            .expect("the stand-in recorded the arguments it was run with");
+        text.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// Plant a stand-in `auditwheel` that records its arguments (see
+    /// [`recorded_arguments`]), prints `stdout` and `stderr`, then exits with
+    /// `code`, or that sleeps for 30 seconds when `sleeps` is given.
     fn stub_auditwheel(dir: &Path, stdout: &str, stderr: &str, code: i32, sleeps: bool) -> PathBuf {
         #[cfg(unix)]
         {
@@ -1012,9 +1034,10 @@ mod tests {
                 "#!/bin/sh\nsleep 30\n".to_string()
             } else {
                 format!(
-                    "#!/bin/sh\nif [ \"$1 $2\" != \"show --json\" ]; then echo \"unexpected arguments: $*\" >&2; exit 64; fi\n\
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
                      cat <<'STDOUT_END'\n{stdout}\nSTDOUT_END\n\
-                     cat >&2 <<'STDERR_END'\n{stderr}\nSTDERR_END\nexit {code}\n"
+                     cat >&2 <<'STDERR_END'\n{stderr}\nSTDERR_END\nexit {code}\n",
+                    arguments_file(dir).display()
                 )
             };
             rocm_core::fake_executable::write_fake_executable(&path, body).expect("write the stub");
@@ -1031,8 +1054,9 @@ mod tests {
                 fs::write(&stdout_file, stdout).expect("write the stub's stdout");
                 fs::write(&stderr_file, stderr).expect("write the stub's stderr");
                 format!(
-                    "@echo off\r\nif not \"%1 %2\"==\"show --json\" (echo unexpected arguments 1>&2 & exit /b 64)\r\n\
+                    "@echo off\r\n>\"{}\" echo %*\r\n\
                      type \"{}\"\r\ntype \"{}\" 1>&2\r\nexit /b {code}\r\n",
+                    arguments_file(dir).display(),
                     stdout_file.display(),
                     stderr_file.display()
                 )
@@ -1040,6 +1064,20 @@ mod tests {
             fs::write(&path, body).expect("write the stub");
             path
         }
+    }
+
+    /// The command is checked here without running anything, so this holds on every
+    /// host. The Windows stand-in's own recording of the arguments runs only on the
+    /// Windows CI job.
+    #[test]
+    fn auditwheel_is_asked_to_show_json_for_exactly_the_wheel_it_is_given() {
+        let command = auditwheel_command("some-auditwheel", Path::new("dist/x.whl"));
+        assert_eq!(command.get_program(), "some-auditwheel");
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments, ["show", "--json", "dist/x.whl"]);
     }
 
     #[test]
@@ -1053,6 +1091,11 @@ mod tests {
         )
         .expect("the release binaries' report passes through the runner");
         assert_eq!(tag, "manylinux_2_17_x86_64");
+        assert_eq!(
+            recorded_arguments(dir.path()),
+            ["show", "--json", "x.whl"],
+            "the program was run with the subcommand, the flag and the wheel, and nothing else"
+        );
 
         let rejecting = stub_auditwheel(dir.path(), REAL_REPORT_NEEDS_GLIBC_2_38, "", 0, false);
         let error = check_manylinux(
