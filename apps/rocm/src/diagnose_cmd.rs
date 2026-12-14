@@ -41,6 +41,37 @@ use crate::cli_report::{JsonOrText, print_json_or_text};
 use crate::diagnose_model;
 use crate::model_fit::assess_model_on_this_host;
 
+/// The active managed runtime's framework interpreter, when one is recorded.
+///
+/// Shared by [`diagnose`] and [`probe_this_host`] so both read the torch the
+/// engines will load from one lookup. Best-effort: a path-discovery failure
+/// (`paths` is `None`) costs only this lookup, never the diagnosis.
+fn active_runtime_interpreter(paths: Option<&AppPaths>) -> Option<rocm_core::FrameworkInterpreter> {
+    paths.and_then(|paths| {
+        let config = RocmCliConfig::load(paths).unwrap_or_default();
+        rocm_core::active_managed_framework_interpreter(paths, &config)
+    })
+}
+
+/// The examination `rocm diagnose` reasons over for this machine when no
+/// `--python` is given.
+///
+/// A function of its own so every caller that quotes `rocm diagnose`'s ranking
+/// (the no-GPU refusals of `rocm install sdk`, `therock/no_gpu_cause.rs`) reads
+/// the same probe and so cannot rank differently from the command it names:
+/// without `--python` the framework probe runs under the active runtime's
+/// interpreter, as in [`diagnose`] (`active_runtime_interpreter`).
+///
+/// Same reasoning as `examine --json`: the catalog reasons over the torch the
+/// engines will load, which is the active runtime's.
+pub(crate) fn probe_this_host() -> rocm_core::Examination {
+    let runtime = active_runtime_interpreter(AppPaths::discover().ok().as_ref());
+    rocm_core::Examination::probe_with_interpreter(
+        rocm_core::FrameworkProbe::Auto,
+        runtime.as_ref(),
+    )
+}
+
 /// What `--symptom` and `--engine` asked for: the error text, exactly as the
 /// user gave it, and the engine they said it came from. One value because
 /// `--engine` cannot be given without `--symptom`.
@@ -106,10 +137,7 @@ pub(crate) fn diagnose(
         // named a project environment, which then replaces it for the
         // framework probe only; the library search still emulates what the
         // engines load.
-        let runtime = paths.as_ref().and_then(|paths| {
-            let config = RocmCliConfig::load(paths).unwrap_or_default();
-            rocm_core::active_managed_framework_interpreter(paths, &config)
-        });
+        let runtime = active_runtime_interpreter(paths.as_ref());
         let interpreter = project_environment_interpreter(python.as_deref())?;
         // An activated environment is only named, never read as a project
         // environment: the project-environment checks and the report's

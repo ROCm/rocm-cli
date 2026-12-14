@@ -15,7 +15,8 @@ use rocm_core::{
     AppPaths, GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
     VULKAN_UNCONFIRMED_NEXT_STEP, VulkanStatus, detect_host_gfx_target,
     detect_host_gpu_diagnostics, detect_managed_therock_family, detect_vulkan_support,
-    gpu_support_level, known_therock_families, normalize_therock_family, runtime_is_windows,
+    gpu_support_level, is_wsl_host, known_therock_families, normalize_therock_family,
+    runtime_is_windows,
 };
 use std::fmt::Write as _;
 
@@ -172,12 +173,73 @@ pub(super) fn resolve_family(
         bail!("{message}\n\n{diagnostics}");
     }
 
+    // Only for "no AMD GPU is visible", the case `rocm diagnose` ranks a cause
+    // for; a detected GPU that maps to no family is not what it checks.
+    let top_cause = host_arch
+        .is_none()
+        .then(super::no_gpu_cause::top_cause)
+        .flatten();
     bail!(
-        "unable to resolve a supported TheRock GPU family for this host.\n\
-         Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
-         Recognized families: {}.\n\n{}",
-        known_therock_families().join(", "),
+        "{}\n\n{}",
+        unresolved_family_message(host_arch.as_deref(), is_wsl_host(), top_cause.as_deref()),
         detect_host_gpu_diagnostics()
+    )
+}
+
+/// The install error when no package family could be resolved and the GPU is
+/// not one the catalog knows has no ROCm build.
+///
+/// `host_arch` is what detection returned. `None` means no AMD GPU is visible
+/// at all, which is the cause to name first: listing families before saying so
+/// sends the user to pick one without saying why none was chosen. The
+/// `--family` advice then states what each layout does with it. An unpinned
+/// install uses the next layout (`layout_serving` in `source.rs`), which takes
+/// the device target from an exact arch named in `--family` and refuses a group
+/// family (`select_source_layout`, same file). A pinned earlier build uses the
+/// canonical layout, which takes it from the host probe, so
+/// `AggregateDeviceTarget::resolve` in `resolve/wheel.rs` leaves it undetermined
+/// and `install_wheel_runtime` (`therock.rs`) refuses outside `--dry-run`.
+///
+/// Both branches end on `rocm diagnose`, which names the failing check, and
+/// `rocm examine`, which prints what was detected. With no GPU visible,
+/// `top_cause` (`no_gpu_cause::top_cause`) is the cause `rocm diagnose` ranks
+/// first, quoted right after that pointer so the user need not run it; `None`
+/// leaves the message as it was. It is ignored when a GPU target was detected.
+fn unresolved_family_message(
+    host_arch: Option<&str>,
+    wsl: bool,
+    top_cause: Option<&str>,
+) -> String {
+    let families = known_therock_families().join(", ");
+    let inspect = "Run `rocm diagnose` to see which check fails, and `rocm examine` to see \
+                   what was detected.";
+    let Some(raw_arch) = host_arch else {
+        let cause = if wsl {
+            "this is WSL and the GPU device `/dev/dxg` or the Windows AMD driver is missing, \
+             or the GPU is not exposed to this distribution"
+        } else if runtime_is_windows() {
+            "the AMD display driver is not installed or the GPU is disabled"
+        } else {
+            "the `amdgpu` kernel driver is not loaded, or `/dev/kfd` is missing or not \
+             readable by this user"
+        };
+        let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
+        return format!(
+            "no AMD GPU was detected on this host, so `rocm install sdk` cannot choose a \
+             package family.\nLikely cause: {cause}.\n{inspect}{top_cause}\n\n\
+             To prepare an install for a GPU on another machine, pass its exact arch: run \
+             `rocm examine` there and use `detected_gfx_target`, for example `rocm install sdk \
+             --family gfx1100`. A group family such as `gfx110X-all` is refused unless you pin an \
+             earlier build (`--version 7.14.1`), and that install still needs a visible GPU here: \
+             preview it with `--dry-run`.\n\
+             Recognized families: {families}."
+        );
+    };
+    format!(
+        "unable to resolve a supported TheRock GPU family for the detected GPU target \
+         `{raw_arch}`.\n{inspect}\n\n\
+         Re-run with an explicit package family: `rocm install sdk --family <FAMILY>`.\n\
+         Recognized families: {families}."
     )
 }
 
@@ -432,6 +494,48 @@ mod tests {
         test_paths, test_runtime_manifest, write_test_runtime_manifest,
     };
     use std::fs;
+
+    #[test]
+    fn no_detected_gpu_message_names_cause_and_diagnose_before_families() {
+        for wsl in [false, true] {
+            let message = unresolved_family_message(None, wsl, None);
+            let cause = message.find("no AMD GPU was detected").expect(&message);
+            let diagnose = message.find("`rocm diagnose`").expect(&message);
+            let families = message.find("Recognized families").expect(&message);
+            assert!(cause < diagnose && diagnose < families, "{message}");
+            assert!(message.contains("`rocm examine`"), "{message}");
+            assert!(message.contains("`--dry-run`"), "{message}");
+            assert_eq!(message.contains("/dev/dxg"), wsl, "{message}");
+        }
+    }
+
+    /// The quoted line sits right after the pointer to `rocm diagnose` and before
+    /// the family list, and leaving it out gives back the message as it was.
+    #[test]
+    fn no_detected_gpu_message_quotes_what_diagnose_ranks_first_after_the_pointer() {
+        let line = "Ranked first by `rocm diagnose`: a title (fix-x)\n  - evidence";
+        for wsl in [false, true] {
+            let with = unresolved_family_message(None, wsl, Some(line));
+            let pointer = with.find("Run `rocm diagnose`").expect(&with);
+            let quoted = with.find(line).expect(&with);
+            let families = with.find("Recognized families").expect(&with);
+            assert!(pointer < quoted && quoted < families, "{with}");
+            assert_eq!(
+                with.replace(&format!("\n{line}"), ""),
+                unresolved_family_message(None, wsl, None)
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_detected_gpu_message_keeps_families_and_points_at_diagnose() {
+        let message = unresolved_family_message(Some("gfx9999"), false, Some("ignored"));
+        assert!(message.contains("`gfx9999`"), "{message}");
+        assert!(message.contains("`rocm diagnose`"), "{message}");
+        assert!(message.contains("--family <FAMILY>"), "{message}");
+        assert!(!message.contains("no AMD GPU was detected"), "{message}");
+        assert!(!message.contains("ignored"), "{message}");
+    }
 
     #[test]
     fn family_override_raw_arch_accepts_only_exact_arch_codes() {
