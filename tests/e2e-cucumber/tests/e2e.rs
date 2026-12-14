@@ -86,9 +86,10 @@ pub struct E2eWorld {
     /// Listener that deliberately occupies the default serve port while a real
     /// `rocm serve` invocation proves automatic allocation advances past it.
     pub automatic_port_guard: Option<std::net::TcpListener>,
-    /// The device, listener and process state recorded around a launch that
-    /// failed, for the step that asserts on the outcome to quote. Only the
-    /// low-VRAM plan step (`user_previews_vllm_low_vram_serve_plan`) sets it: a
+    /// The device, listener and process state recorded around a launch or a
+    /// restart that failed, for the step that asserts on the outcome to quote.
+    /// Only the low-VRAM plan step (`user_previews_vllm_low_vram_serve_plan`) and
+    /// the runtime restart step (`activate_current_restart_services`) set it: a
     /// `serve_and_wait` launch puts the same evidence in its own report, and the
     /// other launches that do not go through it are left as they were.
     pub serve_host_state: Option<String>,

@@ -972,6 +972,16 @@ async fn activate_current_restart_services(world: &mut E2eWorld) {
         world,
         &["runtimes", "activate", &key, "--restart-services", "--yes"],
     );
+    // A restart that fails on the port its server just released leaves the
+    // reason in the CLI's output but not what held the port: read that now, for
+    // `ok_output` to quote.
+    if rc != 0 {
+        world.serve_host_state = Some(
+            e2e_cucumber::host_state::capture_async()
+                .await
+                .render("after the failed restart"),
+        );
+    }
     record(world, stdout, stderr, rc);
 }
 
@@ -2204,7 +2214,16 @@ fn combined(world: &E2eWorld) -> String {
 
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}{}",
+        combined(world),
+        world
+            .serve_host_state
+            .as_deref()
+            .map_or_else(String::new, |state| format!("\n{state}"))
+    );
     world.cli_output.clone().unwrap_or_default()
 }
 

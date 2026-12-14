@@ -3292,7 +3292,10 @@ async fn assert_service_lists_anthropic_endpoint(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(endpoint) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+        // The service log, router health and host state say whether the engine was
+        // still there when the listing was read.
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
     };
     assert!(
         endpoint.starts_with("http://") && !endpoint.contains("/v1"),
@@ -3317,7 +3320,8 @@ async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) 
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     let reply = tokio::spawn(async move {
@@ -3468,7 +3472,8 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     // Same budget and model name as the non-streaming request above.
@@ -3607,7 +3612,8 @@ async fn assert_both_endpoints_healthy(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     if listed.is_none() {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
     }
     let output = world.cli_output.clone().unwrap_or_default();
     assert!(

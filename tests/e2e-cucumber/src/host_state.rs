@@ -2,22 +2,28 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! A snapshot of who listens on the serve ports and which engine processes are
-//! alive, for failure reports and the teardown audit.
+//! A snapshot of the sockets on the serve ports and the engine processes that
+//! are alive, for failure reports and the teardown audit.
 //!
 //! A serve step that fails because a port or the device is still held shows the
 //! client side only. The holder is usually gone by the time the report is
 //! written, so the report needs a listing taken *before* the launch and another
 //! taken at the moment of failure; the difference between them is the evidence.
-//! [`port_holders`](crate::serve_log::port_holders) answers the narrower
-//! question of who holds one port that never became usable.
+//! A socket row names its state, addresses, uid and inode, not the process that
+//! holds it; the process list beside it names the engines. The helper
+//! [`port_holders`](crate::serve_log::port_holders) answers the narrower question
+//! of who holds one port that never became usable, with `ss` and `fuser`.
 //!
 //! The parsing is separate from the probing so it is tested on fixed text:
-//! [`snapshot`] takes the probe runner as an argument and reads `ss -tanp` and
-//! `ps -eo pid,ppid,stat,etimes,args` through it, and [`capture`] runs it with the
-//! real tools on Linux. A probe that could not be read is a [`Reading::Unread`]
-//! with its reason, never an empty list, so a missing tool is not read as
-//! "nothing is running"; other platforms report both probes unread.
+//! [`snapshot`] takes a file reader and a probe runner as arguments, reads the
+//! sockets from `/proc/net/tcp` and `/proc/net/tcp6` and the processes from
+//! `ps -eo pid,ppid,stat,etimes,args`, and [`capture`] runs it for real on Linux.
+//! The sockets come from the kernel's own files because `ss` is not installed on
+//! every lane: the MI325X queue lane's `host-state.log` reported `could not run
+//! ss: No such file or directory` for every entry. A probe that could not be
+//! read is a [`Reading::Unread`] with its reason, never an empty list, so a
+//! missing tool is not read as "nothing is running"; other platforms report both
+//! probes unread.
 
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -52,8 +58,8 @@ const ENGINE_MARKERS: [&str; 7] = [
 /// Longest line kept from `ps`: a vLLM command line can run to kilobytes.
 const MAX_LINE_CHARS: usize = 240;
 
-/// How long each probe (`ss`, `ps`) runs before it is killed; both answer in
-/// milliseconds on a healthy host.
+/// How long the `ps` probe runs before it is killed; it answers in milliseconds
+/// on a healthy host.
 #[cfg(target_os = "linux")]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -98,8 +104,9 @@ impl Reading {
 pub struct HostState {
     /// Seconds since the Unix epoch when the snapshot was taken.
     pub taken_at_unix_secs: u64,
-    /// `ss` rows whose local port is a watched one, every socket state: a
-    /// `TIME-WAIT` row has no process behind it and still blocks a bind.
+    /// TCP sockets from `/proc/net/tcp` and `/proc/net/tcp6` whose local port is
+    /// a watched one, every socket state: a `TIME-WAIT` row has no process behind
+    /// it (its inode is 0) and still blocks a bind.
     pub listeners: Reading,
     /// `ps` rows (pid, parent, state, age in seconds, command line) of live engine
     /// processes; unreaped (zombie) ones are left out.
@@ -122,7 +129,7 @@ impl HostState {
                 .listeners
                 .rows()
                 .iter()
-                .any(|row| !row.starts_with("TIME-WAIT"))
+                .any(|row| !row.starts_with(TIME_WAIT))
     }
 
     /// The snapshot as report text, under `label` (for example `before launch`).
@@ -158,15 +165,54 @@ pub fn is_watched_port(port: u16) -> bool {
     SERVE_PORTS.contains(&port) || OTHER_ENGINE_PORTS.contains(&port)
 }
 
-/// The local port of one `ss -tan` row: its fourth column, `<address>:<port>`
-/// with a bracketed IPv6 address or a `*` wildcard.
-fn local_port(row: &str) -> Option<u16> {
-    row.split_whitespace()
-        .nth(3)?
-        .rsplit_once(':')?
-        .1
-        .parse()
-        .ok()
+/// The state name of a socket that lingers after its owner closed it. It holds
+/// a port against a bind but belongs to no process.
+const TIME_WAIT: &str = "TIME-WAIT";
+
+/// The state a `/proc/net/tcp` row's `st` column (hex) stands for.
+fn tcp_state_name(code: &str) -> &'static str {
+    match code {
+        "01" => "ESTAB",
+        "02" => "SYN-SENT",
+        "03" => "SYN-RECV",
+        "04" => "FIN-WAIT1",
+        "05" => "FIN-WAIT2",
+        "06" => TIME_WAIT,
+        "07" => "CLOSE",
+        "08" => "CLOSE-WAIT",
+        "09" => "LAST-ACK",
+        "0A" => "LISTEN",
+        "0B" => "CLOSING",
+        _ => "UNKNOWN",
+    }
+}
+
+/// An address column of `/proc/net/tcp` or `/proc/net/tcp6` (`<hex address>:<hex
+/// port>`) as text and port.
+///
+/// The kernel prints each 32-bit word of the address in host byte order, so on
+/// the little-endian hosts this runs on `0100007F` is `127.0.0.1`, and an IPv6
+/// address is four such words.
+fn socket_address(field: &str) -> Option<(String, u16)> {
+    let (address, port) = field.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let word = |hex: &str| u32::from_str_radix(hex, 16).ok();
+    match address.len() {
+        8 => {
+            let ip = std::net::Ipv4Addr::from(word(address)?.to_le_bytes());
+            Some((format!("{ip}:{port}"), port))
+        }
+        32 => {
+            let mut bytes = [0_u8; 16];
+            for (index, chunk) in address.as_bytes().chunks(8).enumerate() {
+                let hex = std::str::from_utf8(chunk).ok()?;
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&word(hex)?.to_le_bytes());
+            }
+            let ip = std::net::Ipv6Addr::from(bytes);
+            Some((format!("[{ip}]:{port}"), port))
+        }
+        _ => None,
+    }
 }
 
 fn truncated(line: &str) -> String {
@@ -178,18 +224,71 @@ fn truncated(line: &str) -> String {
     format!("{kept}…")
 }
 
-/// The rows of `ss -tanp` output whose *local* port satisfies `watch`.
+/// The rows of a `/proc/net/tcp` or `/proc/net/tcp6` file whose *local* port
+/// satisfies `watch`, each as `<state> <local> peer <remote> uid=<n> inode=<n>`.
 ///
-/// A client connection to a watched port has that port in the peer column only
-/// and is left out: it is not what holds the port. The header row has no numeric
-/// local port, so it never matches.
-fn listeners_where(ss_output: &str, watch: &dyn Fn(u16) -> bool) -> Vec<String> {
-    ss_output
+/// A client connection to a watched port has that port in the remote column only
+/// and is left out: it is not what holds the port. The header row has no hex
+/// address, so it never matches.
+fn sockets_where(proc_net: &str, watch: &dyn Fn(u16) -> bool) -> Vec<String> {
+    proc_net
         .lines()
-        .filter(|row| local_port(row).is_some_and(watch))
-        .map(truncated)
+        .filter_map(|row| {
+            let fields: Vec<&str> = row.split_whitespace().collect();
+            let (local, remote, state) = (fields.get(1)?, fields.get(2)?, fields.get(3)?);
+            let (uid, inode) = (fields.get(7)?, fields.get(9)?);
+            let (local, local_port) = socket_address(local)?;
+            if !watch(local_port) {
+                return None;
+            }
+            let (remote, _) = socket_address(remote)?;
+            Some(truncated(&format!(
+                "{} {local} peer {remote} uid={uid} inode={inode}",
+                tcp_state_name(state)
+            )))
+        })
         .collect()
 }
+
+/// Whether `text` starts with the column header every `/proc/net/tcp*` file has.
+///
+/// Anything else (empty, a different layout, a sandboxed `/proc`) is not a table
+/// that was read and found empty.
+fn is_proc_net_table(text: &str) -> bool {
+    text.lines()
+        .next()
+        .is_some_and(|header| header.contains("local_address"))
+}
+
+/// The sockets of both address families, read through `read`.
+///
+/// IPv4 is required: a failure to read it, or a file that is not a socket table,
+/// leaves the listing unread. IPv6 is absent where the kernel has it disabled, so
+/// only a missing file is skipped there; any other failure leaves the listing
+/// unread too, since a dual-stack listener would otherwise be reported as none.
+fn sockets_reading(read: &FileReader, watch: &dyn Fn(u16) -> bool) -> Reading {
+    let v4 = match read(PROC_NET_TCP) {
+        Ok(text) => text,
+        Err(error) => return Reading::Unread(format!("could not read {PROC_NET_TCP}: {error}")),
+    };
+    if !is_proc_net_table(&v4) {
+        return Reading::Unread(format!("{PROC_NET_TCP} is not a socket table"));
+    }
+    let mut rows = sockets_where(&v4, watch);
+    match read(PROC_NET_TCP6) {
+        Ok(v6) if is_proc_net_table(&v6) => rows.extend(sockets_where(&v6, watch)),
+        Ok(_) => return Reading::Unread(format!("{PROC_NET_TCP6} is not a socket table")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Reading::Unread(format!("could not read {PROC_NET_TCP6}: {error}")),
+    }
+    Reading::Rows(rows)
+}
+
+/// The kernel's table of IPv4 TCP sockets.
+const PROC_NET_TCP: &str = "/proc/net/tcp";
+
+/// The kernel's table of IPv6 TCP sockets.
+const PROC_NET_TCP6: &str = "/proc/net/tcp6";
 
 /// The columns [`snapshot`] asks `ps` for. [`engine_process_lines`] reads the
 /// state from the column at [`PS_STATE_COLUMN`], so the two move together.
@@ -223,24 +322,30 @@ fn engine_process_lines(ps_output: &str) -> Vec<String> {
 /// it could not be read.
 pub type ProbeRunner = dyn Fn(&str, &[&str]) -> Result<String, String>;
 
-/// Run `ss` and `ps` through `run` and keep the rows whose local port satisfies
-/// `watch`.
+/// A file reader: returns a file's text, or the I/O error that stopped it.
+pub type FileReader = dyn Fn(&str) -> std::io::Result<String>;
+
+/// Read the sockets through `read` and the processes through `run`, keeping the
+/// sockets whose local port satisfies `watch`.
 ///
-/// The runner is an argument so a test can feed fixed output and so a failed
-/// probe is exercised on every platform; [`capture`] passes the real one.
+/// Both are arguments so a test can feed fixed output and so a failed probe is
+/// exercised on every platform; [`capture`] passes the real ones.
 #[must_use]
-pub fn snapshot(run: &ProbeRunner, watch: &dyn Fn(u16) -> bool) -> HostState {
-    let rows = |reading: Result<String, String>, keep: &dyn Fn(&str) -> Vec<String>| match reading {
-        Ok(text) => Reading::Rows(keep(&text)),
+pub fn snapshot(run: &ProbeRunner, read: &FileReader, watch: &dyn Fn(u16) -> bool) -> HostState {
+    let processes = match run("ps", &["-eo", PS_COLUMNS]) {
+        Ok(text) => Reading::Rows(engine_process_lines(&text)),
         Err(reason) => Reading::Unread(reason),
     };
     HostState {
         taken_at_unix_secs: now_unix_secs(),
-        listeners: rows(run("ss", &["-tanp"]), &|text| listeners_where(text, watch)),
-        processes: rows(run("ps", &["-eo", PS_COLUMNS]), &|text| {
-            engine_process_lines(text)
-        }),
+        listeners: sockets_reading(read, watch),
+        processes,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_file(path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -273,12 +378,13 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// [`snapshot`] with the ports a serve can use ([`is_watched_port`]): what
-/// [`capture`] takes, with the probe runner left to the caller so a test can
-/// check that filter against fixed output.
+/// [`snapshot`] with the ports a serve can use ([`is_watched_port`]).
+///
+/// This is what [`capture`] takes, with the probe runner and file reader left to
+/// the caller so a test can check that filter against fixed output.
 #[must_use]
-pub fn capture_with(run: &ProbeRunner) -> HostState {
-    snapshot(run, &is_watched_port)
+pub fn capture_with(run: &ProbeRunner, read: &FileReader) -> HostState {
+    snapshot(run, read, &is_watched_port)
 }
 
 /// Take a snapshot now.
@@ -290,11 +396,11 @@ pub fn capture_with(run: &ProbeRunner) -> HostState {
 pub fn capture() -> HostState {
     #[cfg(target_os = "linux")]
     {
-        capture_with(&run_probe)
+        capture_with(&run_probe, &read_proc_file)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        unread("the listing reads `ss` and `ps`, which this harness runs on Linux only")
+        unread("the listing reads /proc and `ps`, which this harness runs on Linux only")
     }
 }
 
@@ -405,18 +511,24 @@ pub fn append_audit_entry(results_dir: &Path, entry: &str) -> std::io::Result<()
 mod tests {
     use super::*;
 
-    /// A real `ss -tanp` shape, with the rows that must be left out: an
-    /// unrelated port, a port just past the range, and a client connection that
-    /// names a watched port only as its peer.
-    const SS: &str = "\
-State     Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
-LISTEN    0      2048   127.0.0.1:11435     0.0.0.0:*     users:((\"python3\",pid=4242,fd=7))
-TIME-WAIT 0      0      127.0.0.1:11436     127.0.0.1:50000
-LISTEN    0      128    [::1]:11500         [::]:*
-LISTEN    0      128    *:8001              *:*
-ESTAB     0      0      127.0.0.1:41753     127.0.0.1:11435
-LISTEN    0      128    0.0.0.0:22          0.0.0.0:*
-LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
+    /// A real `/proc/net/tcp` shape (ports in hex: 2CAB is 11435, 2CAC 11436,
+    /// 1F41 8001), with the rows that must be left out: an unrelated port, a port
+    /// just past the range, and a client connection that names a watched port
+    /// only as its remote end.
+    const TCP: &str = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2CAB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11111 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:2CAC 0100007F:C350 06 00000000:00000000 03:0000012C 00000000     0        0 0 3 0000000000000000
+   2: 00000000:1F41 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22222 1 0000000000000000 100 0 0 10 0
+   3: 0100007F:A319 0100007F:2CAB 01 00000000:00000000 00:00000000 00000000     0        0 33333 1 0000000000000000 20 4 30 10 -1
+   4: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 44444 1 0000000000000000 100 0 0 10 0
+   5: 0100007F:2D10 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555 1 0000000000000000 100 0 0 10 0
+";
+
+    /// The same for IPv6: a loopback listener on 2CEC (11500).
+    const TCP6: &str = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:2CEC 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 66666 1 0000000000000000 100 0 0 10 0
 ";
 
     /// A real `ps -eo pid,ppid,stat,etimes,args` shape. Two rows are zombies of an
@@ -435,14 +547,22 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
    9998    9990 R          0 ps -eo pid,ppid,stat,etimes,args
 ";
 
-    fn fixed(
-        ss: &'static str,
-        ps: &'static str,
-    ) -> impl Fn(&str, &[&str]) -> Result<String, String> {
+    fn processes(ps: &'static str) -> impl Fn(&str, &[&str]) -> Result<String, String> {
         move |program, _args| match program {
-            "ss" => Ok(ss.to_owned()),
             "ps" => Ok(ps.to_owned()),
             other => Err(format!("unexpected probe {other}")),
+        }
+    }
+
+    fn files(
+        tcp: &'static str,
+        tcp6: Option<&'static str>,
+    ) -> impl Fn(&str) -> std::io::Result<String> {
+        move |path| match (path, tcp6) {
+            (PROC_NET_TCP, _) => Ok(tcp.to_owned()),
+            (PROC_NET_TCP6, Some(text)) => Ok(text.to_owned()),
+            (PROC_NET_TCP6, None) => Err(std::io::ErrorKind::NotFound.into()),
+            (other, _) => Err(std::io::Error::other(format!("unexpected file {other}"))),
         }
     }
 
@@ -461,30 +581,139 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
         }
     }
 
+    /// The local port of a row [`sockets_where`] produced: `<state> <local> ...`.
+    fn port_of(row: &str) -> Option<u16> {
+        row.split_whitespace()
+            .nth(1)?
+            .rsplit_once(':')?
+            .1
+            .parse()
+            .ok()
+    }
+
     fn ports_of(reading: &Reading) -> Vec<u16> {
         reading
             .rows()
             .iter()
-            .filter_map(|row| local_port(row))
+            .filter_map(|row| port_of(row))
             .collect()
     }
 
     #[test]
-    fn the_production_filter_keeps_only_rows_held_on_a_watched_local_port() {
-        let state = capture_with(&fixed(SS, PS));
+    fn the_production_filter_keeps_only_sockets_held_on_a_watched_local_port() {
+        let state = capture_with(&processes(PS), &files(TCP, Some(TCP6)));
         assert_eq!(
             ports_of(&state.listeners),
-            [11435, 11436, 11500, 8001],
+            [11435, 11436, 8001, 11500],
             "{state:#?}"
         );
-        assert!(
-            state
-                .listeners
-                .rows()
-                .iter()
-                .any(|row| row.starts_with("TIME-WAIT") && row.contains(":11436")),
-            "a TIME-WAIT row blocks a bind and has no process: {state:#?}"
+    }
+
+    #[test]
+    fn a_socket_is_reported_with_its_state_addresses_and_inode() {
+        let state = capture_with(&processes(PS), &files(TCP, Some(TCP6)));
+        let rows = state.listeners.rows();
+        assert_eq!(
+            rows[0],
+            "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=11111"
         );
+        assert_eq!(
+            rows[1], "TIME-WAIT 127.0.0.1:11436 peer 127.0.0.1:50000 uid=0 inode=0",
+            "a TIME-WAIT row blocks a bind and has no process (inode 0)"
+        );
+        assert_eq!(
+            rows[2],
+            "LISTEN 0.0.0.0:8001 peer 0.0.0.0:0 uid=0 inode=22222"
+        );
+        assert_eq!(
+            rows[3], "LISTEN [::1]:11500 peer [::]:0 uid=0 inode=66666",
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_host_without_ipv6_still_reads_its_ipv4_sockets() {
+        let state = capture_with(&processes(PS), &files(TCP, None));
+        assert_eq!(ports_of(&state.listeners), [11435, 11436, 8001]);
+        assert!(matches!(state.listeners, Reading::Rows(_)), "{state:#?}");
+    }
+
+    #[test]
+    fn a_host_whose_ipv4_table_cannot_be_read_says_so_and_never_says_none() {
+        let read = |_: &str| {
+            Err::<String, std::io::Error>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))
+        };
+        let state = capture_with(&processes(PS), &read);
+        assert_eq!(
+            state.listeners,
+            Reading::Unread("could not read /proc/net/tcp: denied".to_owned())
+        );
+        let text = state.render("at failure");
+        assert!(
+            text.contains("not read: could not read /proc/net/tcp: denied"),
+            "{text}"
+        );
+        assert!(!state.processes.rows().is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_ipv6_table_leaves_the_listing_unread_but_a_missing_one_does_not() {
+        let read = |path: &str| match path {
+            PROC_NET_TCP => Ok(TCP.to_owned()),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        let state = capture_with(&processes(PS), &read);
+        let Reading::Unread(reason) = &state.listeners else {
+            panic!("a dual-stack listener could hide behind it: {state:#?}");
+        };
+        assert!(reason.contains(PROC_NET_TCP6), "{reason}");
+        let state = capture_with(&processes(PS), &files(TCP, None));
+        assert!(matches!(state.listeners, Reading::Rows(_)), "{state:#?}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_socket_table_is_unread_not_empty() {
+        for body in ["", "nothing like a table\n", "0: 0100007F:2CAB\n"] {
+            // Only the IPv4 file has this body, so it is the IPv4 check that is
+            // exercised; the IPv6 file is simply absent.
+            let read = |path: &str| match path {
+                PROC_NET_TCP => Ok(body.to_owned()),
+                _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            };
+            let state = capture_with(&processes(PS), &read);
+            assert_eq!(
+                state.listeners,
+                Reading::Unread(format!("{PROC_NET_TCP} is not a socket table")),
+                "{body:?}"
+            );
+        }
+        let read = |path: &str| match path {
+            PROC_NET_TCP => Ok(TCP.to_owned()),
+            _ => Ok("nothing like a table\n".to_owned()),
+        };
+        let state = capture_with(&processes(PS), &read);
+        assert_eq!(
+            state.listeners,
+            Reading::Unread(format!("{PROC_NET_TCP6} is not a socket table"))
+        );
+    }
+
+    #[test]
+    fn a_host_holding_only_a_lingering_time_wait_socket_has_no_findings() {
+        const ONLY_TIME_WAIT: &str = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:2CAB 0100007F:C350 06 00000000:00000000 03:0000012C 00000000     0        0 0 3 0000000000000000
+";
+        let state = capture_with(
+            &processes("PID PPID STAT ELAPSED COMMAND\n1 0 Ss 5 /sbin/init\n"),
+            &files(ONLY_TIME_WAIT, None),
+        );
+        assert_eq!(state.listeners.rows().len(), 1, "{state:#?}");
+        assert!(state.listeners.rows()[0].starts_with(TIME_WAIT));
+        assert!(!state.has_findings());
     }
 
     #[test]
@@ -497,17 +726,36 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
     #[test]
     fn the_header_row_and_unparsable_rows_never_match() {
         assert!(
-            listeners_where("State Recv-Q Send-Q Local Address:Port\nnot a row", &|_| {
-                true
-            })
-            .is_empty()
+            sockets_where("  sl  local_address rem_address   st\nnot a row", &|_| true).is_empty()
         );
-        assert_eq!(local_port("LISTEN 0 0 *:notaport"), None);
+        assert_eq!(socket_address("0100007F:ZZZZ"), None);
+        assert_eq!(socket_address("0100007F"), None);
+        assert_eq!(socket_address("0100:2CAB"), None);
+    }
+
+    #[test]
+    fn addresses_are_read_in_the_kernels_host_byte_order() {
+        assert_eq!(
+            socket_address("0100007F:2CAB"),
+            Some(("127.0.0.1:11435".to_owned(), 11435))
+        );
+        assert_eq!(
+            socket_address("00000000:0016"),
+            Some(("0.0.0.0:22".to_owned(), 22))
+        );
+        assert_eq!(
+            socket_address("00000000000000000000000001000000:2CEC"),
+            Some(("[::1]:11500".to_owned(), 11500))
+        );
+        assert_eq!(
+            socket_address("0000000000000000FFFF00000100007F:2CAB"),
+            Some(("[::ffff:127.0.0.1]:11435".to_owned(), 11435))
+        );
     }
 
     #[test]
     fn engine_and_supervisor_processes_are_listed_and_the_rest_are_not() {
-        let state = capture_with(&fixed(SS, PS));
+        let state = capture_with(&processes(PS), &files(TCP, Some(TCP6)));
         let pids: Vec<_> = state
             .processes
             .rows()
@@ -519,7 +767,7 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
 
     #[test]
     fn an_exited_engine_that_was_not_reaped_is_not_listed() {
-        let state = capture_with(&fixed(SS, PS));
+        let state = capture_with(&processes(PS), &files(TCP, Some(TCP6)));
         let rows = state.processes.rows();
         for zombie in ["4700", "4701"] {
             assert!(
@@ -542,7 +790,10 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
    4700    4242 Z          5 [vllm] <defunct>
    4701    4242 ZN         5 [lemond] <defunct>
 ";
-        let state = capture_with(&fixed("State Recv-Q\n", ONLY_ZOMBIES));
+        let state = capture_with(
+            &processes(ONLY_ZOMBIES),
+            &files("  sl  local_address rem_address   st\n", None),
+        );
         assert_eq!(state.processes, Reading::Rows(Vec::new()));
         assert!(!state.has_findings());
         assert_eq!(
@@ -566,7 +817,7 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
                 .push(format!("{program} {}", args.join(" ")));
             Ok(String::new())
         };
-        let _ = snapshot(&run, &is_watched_port);
+        let _ = snapshot(&run, &files(TCP, None), &is_watched_port);
         assert!(
             asked.borrow().contains(&format!("ps -eo {PS_COLUMNS}")),
             "{:?}",
@@ -584,32 +835,31 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
     }
 
     #[test]
-    fn a_probe_that_failed_says_why_and_never_says_none() {
-        let run = |program: &str, _: &[&str]| match program {
-            "ss" => Err("could not run ss: not found".to_owned()),
-            _ => Ok(PS.to_owned()),
-        };
-        let state = snapshot(&run, &is_watched_port);
+    fn a_failed_ps_says_why_and_never_says_none() {
+        let run =
+            |_: &str, _: &[&str]| Err::<String, String>("could not run ps: not found".to_owned());
+        let state = snapshot(&run, &files(TCP, Some(TCP6)), &is_watched_port);
         assert_eq!(
-            state.listeners,
-            Reading::Unread("could not run ss: not found".to_owned())
+            state.processes,
+            Reading::Unread("could not run ps: not found".to_owned())
         );
-        assert!(!state.processes.rows().is_empty());
+        assert!(!state.listeners.rows().is_empty());
         let text = state.render("at failure");
         assert!(
-            text.contains("not read: could not run ss: not found"),
+            text.contains("not read: could not run ps: not found"),
             "{text}"
         );
         assert!(
             !text.contains("none"),
-            "the ss probe was not read, so it found nothing to report: {text}"
+            "the ps probe was not read, so it found nothing to report: {text}"
         );
     }
 
     #[test]
     fn a_probe_that_ran_and_found_nothing_says_none() {
         let state = snapshot(
-            &fixed("State Recv-Q\n", "PID COMMAND\n1 /sbin/init\n"),
+            &processes("PID COMMAND\n1 /sbin/init\n"),
+            &files("  sl  local_address rem_address   st\n", None),
             &is_watched_port,
         );
         let text = state.render("before launch");
@@ -632,27 +882,29 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
     fn render_lists_every_finding() {
         let state = HostState {
             taken_at_unix_secs: 1,
-            listeners: Reading::Rows(vec!["LISTEN 0 1 127.0.0.1:11435 0.0.0.0:*".to_owned()]),
+            listeners: Reading::Rows(vec![
+                "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=1".to_owned(),
+            ]),
             processes: Reading::Rows(vec!["4242 1 5 vllm serve".to_owned()]),
         };
         let text = state.render("after teardown");
-        assert!(text.contains("    LISTEN 0 1 127.0.0.1:11435"), "{text}");
+        assert!(text.contains("    LISTEN 127.0.0.1:11435"), "{text}");
         assert!(text.contains("    4242 1 5 vllm serve"), "{text}");
         assert!(!text.contains("none"), "{text}");
         assert!(state.has_findings());
     }
 
-    /// The probes against the real tools, with the watch narrowed to a port this
-    /// test owns, so a developer's own serve on 11435 cannot change the answer.
-    /// Skipped, saying so, only where `ss` itself cannot be read.
+    /// The real kernel tables, with the watch narrowed to a port this test owns,
+    /// so a developer's own serve on 11435 cannot change the answer. Skipped,
+    /// saying so, only where `/proc/net/tcp` cannot be read.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_real_listener_is_found_by_the_live_capture() {
+    fn a_real_listener_is_found_in_the_kernels_socket_table() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let state = snapshot(&run_probe, &|candidate| candidate == port);
+        let state = snapshot(&run_probe, &read_proc_file, &|candidate| candidate == port);
         if let Reading::Unread(reason) = &state.listeners {
-            eprintln!("skipped: `ss` is not usable here: {reason}");
+            eprintln!("skipped: /proc/net/tcp is not readable here: {reason}");
             return;
         }
         assert!(
@@ -660,7 +912,7 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
                 .listeners
                 .rows()
                 .iter()
-                .any(|row| row.contains(&format!(":{port}")) && row.starts_with("LISTEN")),
+                .any(|row| row.starts_with(&format!("LISTEN 127.0.0.1:{port} "))),
             "the listener this test holds on {port} was not reported: {state:#?}"
         );
         drop(listener);
@@ -715,7 +967,7 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
 
     #[test]
     fn a_lingering_time_wait_socket_alone_is_not_a_finding_but_is_still_listed_with_one() {
-        let time_wait = "TIME-WAIT 0 0 127.0.0.1:11435 127.0.0.1:50000".to_owned();
+        let time_wait = "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:50000 uid=0 inode=0".to_owned();
         let lingering = HostState {
             listeners: Reading::Rows(vec![time_wait.clone()]),
             ..quiet()
@@ -737,7 +989,9 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
         assert!(entry.contains(&time_wait), "{entry}");
 
         let listening = HostState {
-            listeners: Reading::Rows(vec!["LISTEN 0 1 127.0.0.1:11435 0.0.0.0:*".to_owned()]),
+            listeners: Reading::Rows(vec![
+                "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=1".to_owned(),
+            ]),
             ..quiet()
         };
         assert!(listening.has_findings());
