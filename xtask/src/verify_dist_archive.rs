@@ -68,7 +68,11 @@
 //!   point with `tarfile`), for a local and a global header alike, and never by the
 //!   `tar` crate's `PaxExtensions`, which takes a signed length, ends its records
 //!   at a blank line and takes a record with no newline. A payload that does not
-//!   fit the grammar is refused.
+//!   fit the grammar is refused. The grammar is applied to the whole block the
+//!   record sits in, its data and the padding after it, as `tarfile` reads it
+//!   (`Extension::apply`, `Capture`): a pax record in the padding is a record, a
+//!   long name with no NUL in its data runs on into the padding, and anything but
+//!   NULs after the records is refused.
 //! - **What is then compared is the normalised name** (`normalized_archive_name`, a
 //!   port of the script's): `\` is `/`, `.` and `..` components collapse, and an
 //!   empty, absolute, `..` or drive-qualified path is refused. Case, trailing dots
@@ -87,7 +91,7 @@ use tar::EntryType;
 use zip::read::ZipFile;
 use zip::{ExtraField, ZipArchive};
 
-use crate::verify_dist_pax::parse_pax_records;
+use crate::verify_dist_pax::{Capture, Tee, parse_pax_records};
 
 /// Files every Linux bundle must carry. First-party engines are built into
 /// `rocm`, so no `rocm-engine-*` binary is part of the shipped bundle.
@@ -553,29 +557,34 @@ fn read_member(
     })
 }
 
-/// Every member of a `.tar.gz`, in archive order.
-///
-/// The stream is read through every gzip member, as Python's gzip reader reads it:
-/// a tar stream split across members at an entry boundary is one archive.
-///
-/// The records are read raw (`Entries::raw`), and the extension records are
-/// applied here: the `tar` crate otherwise decides what a record means from its
-/// header's magic and attaches the pending records to whatever comes next, which is
-/// not what `tarfile` does and so not what the script judged.
-fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
-    let mut package = tar::Archive::new(MultiGzDecoder::new(File::open(archive)?));
-    let mut members = Vec::new();
-    let mut pending = Pending::default();
-    // Whether the last record read was a global header, with no entry after it yet.
-    let mut ends_in_global_header = false;
-    for entry in package.entries()?.raw(true) {
-        let mut entry = entry?;
-        match entry.header().as_bytes()[TYPEFLAG] {
+/// An extension record that has been read and not yet applied, because what
+/// `tarfile` reads of it includes the padding that follows its data, which comes
+/// with the next header.
+struct Extension {
+    /// The record's type byte: a GNU long name or link, or a pax header.
+    kind: u8,
+    /// Its data, the bytes the header's size field counts.
+    payload: Vec<u8>,
+}
+
+impl Extension {
+    /// Apply the record, read the way `tarfile` reads it: the block it sits in, the
+    /// payload and the padding after it. `tarfile` ends a long name at the first NUL
+    /// of the whole block, so a name with no NUL in its payload goes on into the
+    /// padding, and it reads a pax record out of the padding too. The `tar` crate
+    /// hands over the payload alone.
+    fn apply(
+        self,
+        padding: &[u8],
+        pending: &mut Pending,
+        ends_in_global_header: &mut bool,
+    ) -> std::io::Result<()> {
+        let block = [self.payload.as_slice(), padding].concat();
+        match self.kind {
             GNU_LONG_NAME => {
-                let data = read_extension(&mut entry, "GNU long name")?;
                 if pending
                     .long_name
-                    .replace(until_nul(&data).to_vec())
+                    .replace(until_nul(&block).to_vec())
                     .is_some()
                 {
                     return Err(invalid_pax(
@@ -584,7 +593,6 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
                 }
             }
             GNU_LONG_LINK => {
-                read_extension(&mut entry, "GNU long link")?;
                 if std::mem::replace(&mut pending.long_link, true) {
                     return Err(invalid_pax(
                         "two GNU long links describe one entry".to_owned(),
@@ -592,26 +600,79 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
                 }
             }
             PAX_LOCAL | PAX_LOCAL_SOLARIS => {
-                let data = read_extension(&mut entry, "pax header")?;
-                if pending.pax.replace(parse_local_pax(&data)?).is_some() {
+                if pending.pax.replace(parse_local_pax(&block)?).is_some() {
                     return Err(invalid_pax("two pax headers describe one entry".to_owned()));
                 }
             }
             // A pax global header is metadata, not a member, and `tarfile` does not
             // list it either. One that overrides what is judged, or that cuts off
             // the records before it, is refused.
-            PAX_GLOBAL => {
-                let data = read_extension(&mut entry, "pax global header")?;
-                reject_overriding_global_header(&data)?;
-                reject_extension_lost_to_global_header(&pending)?;
-                pending = Pending::default();
-                ends_in_global_header = true;
-            }
             _ => {
-                ends_in_global_header = false;
-                members.push(read_member(&entry, std::mem::take(&mut pending))?);
+                reject_overriding_global_header(&block)?;
+                reject_extension_lost_to_global_header(pending)?;
+                *pending = Pending::default();
+                *ends_in_global_header = true;
             }
         }
+        Ok(())
+    }
+}
+
+/// What an extension record is called in a message.
+const fn extension_name(kind: u8) -> &'static str {
+    match kind {
+        GNU_LONG_NAME => "GNU long name",
+        GNU_LONG_LINK => "GNU long link",
+        PAX_GLOBAL => "pax global header",
+        _ => "pax header",
+    }
+}
+
+/// Every member of a `.tar.gz`, in archive order.
+///
+/// The stream is read through every gzip member, as Python's gzip reader reads it:
+/// a tar stream split across members at an entry boundary is one archive.
+///
+/// The records are read raw (`Entries::raw`), and the extension records are
+/// applied here: the `tar` crate otherwise decides what a record means from its
+/// header's magic and attaches the pending records to whatever comes next, which is
+/// not what `tarfile` does and so not what the script judged. An extension record is
+/// applied once the padding after its data is known, which the stream hands over
+/// while the next header is read (`Capture`).
+fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
+    let capture = Capture::default();
+    let stream = Tee::new(MultiGzDecoder::new(File::open(archive)?), capture.clone());
+    let mut package = tar::Archive::new(stream);
+    let mut members = Vec::new();
+    let mut pending = Pending::default();
+    // Whether the last record read was a global header, with no entry after it yet.
+    let mut ends_in_global_header = false;
+    let mut deferred: Option<Extension> = None;
+    for entry in package.entries()?.raw(true) {
+        let mut entry = entry?;
+        if let Some(extension) = deferred.take() {
+            let padding = capture.padding_after(extension.payload.len());
+            extension.apply(&padding, &mut pending, &mut ends_in_global_header)?;
+        }
+        let typeflag = entry.header().as_bytes()[TYPEFLAG];
+        if matches!(
+            typeflag,
+            GNU_LONG_NAME | GNU_LONG_LINK | PAX_LOCAL | PAX_LOCAL_SOLARIS | PAX_GLOBAL
+        ) {
+            let payload = read_extension(&mut entry, extension_name(typeflag))?;
+            capture.start();
+            deferred = Some(Extension {
+                kind: typeflag,
+                payload,
+            });
+        } else {
+            ends_in_global_header = false;
+            members.push(read_member(&entry, std::mem::take(&mut pending))?);
+        }
+    }
+    if let Some(extension) = deferred.take() {
+        let padding = capture.padding_after(extension.payload.len());
+        extension.apply(&padding, &mut pending, &mut ends_in_global_header)?;
     }
     // `tarfile` fetches the entry a header precedes and fails when the archive ends
     // first ("end of file header"), so an archive cut off there was rejected.
@@ -1064,6 +1125,25 @@ pub(crate) mod fixtures {
             .expect("append extension record");
     }
 
+    /// An extension record whose padding, the bytes between its data and the next
+    /// block boundary, is `padding` instead of zeros: what a hostile archive may put
+    /// there, and `tarfile` reads as part of the record.
+    pub(crate) fn add_tar_extension_record_padded(
+        builder: &mut TarBuilder,
+        entry_type: EntryType,
+        data: &[u8],
+        padding: &[u8],
+    ) {
+        let record = RawRecord {
+            typeflag: entry_type.as_byte(),
+            ..RawRecord::file("ext", data.len() as u64)
+        };
+        let mut bytes = raw_record_bytes(&record, data);
+        let at = 512 + data.len();
+        bytes[at..at + padding.len()].copy_from_slice(padding);
+        builder.get_mut().write_all(&bytes).expect("write record");
+    }
+
     /// A GNU long name entry (type `L`): the entry added next is named `name`.
     pub(crate) fn add_tar_gnu_long_name(builder: &mut TarBuilder, name: &str) {
         add_tar_gnu_long_entry(builder, EntryType::GNULongName, name.as_bytes());
@@ -1264,11 +1344,12 @@ mod tests {
 
     use super::fixtures::{
         GNU_MAGIC, NO_MAGIC, RawRecord, RawZipRecord, USTAR_MAGIC, add_tar_data, add_tar_directory,
-        add_tar_extension_record, add_tar_file, add_tar_garbage_block, add_tar_global_header_data,
-        add_tar_gnu_long_link, add_tar_gnu_long_name, add_tar_gnu_long_name_bytes,
-        add_tar_pax_global_header, add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record,
-        add_tar_special, add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar,
-        new_zip, pax_data, pax_record_bytes, raw_record_bytes, raw_zip, raw_zip_records,
+        add_tar_extension_record, add_tar_extension_record_padded, add_tar_file,
+        add_tar_garbage_block, add_tar_global_header_data, add_tar_gnu_long_link,
+        add_tar_gnu_long_name, add_tar_gnu_long_name_bytes, add_tar_pax_global_header,
+        add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record, add_tar_special,
+        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, pax_data,
+        pax_record_bytes, raw_record_bytes, raw_zip, raw_zip_records,
     };
     use super::*;
 
@@ -2720,6 +2801,103 @@ mod tests {
             add_tar_raw_record(builder, &RawRecord::file("/etc/evil", 2), b"x\n");
         });
         validate_archive_contents(&good).expect("a padded length and a renamed entry");
+    }
+
+    /// A case of the padding test: what it is, its type, the data, the padding, the
+    /// entry's own name and the result.
+    type Row<'a> = (
+        &'a str,
+        EntryType,
+        &'a [u8],
+        &'a [u8],
+        &'a str,
+        Option<&'a str>,
+    );
+
+    #[test]
+    fn the_padding_after_an_extension_records_data_is_read_as_tarfile_reads_it() {
+        // `tarfile` reads an extension record's whole block, so a pax record can sit in
+        // the padding after the data, a record can run on into it, and a long name that
+        // has no NUL in its data ends at the first one in the padding. The `tar` crate
+        // hands over the data alone, so the gate read each of these as it was not read.
+        // Each row was run through `tarfile`, which names the entry as `expected` says.
+        let dir = tempfile::tempdir().expect("scratch");
+        // (what it is, its type, the data, the padding, the entry's own name, the result)
+        let rows: [Row<'_>; 7] = [
+            (
+                "a pax record in the padding of a local header",
+                EntryType::XHeader,
+                b"5 x=\n",
+                b"18 path=/etc/evil\n",
+                "root/extra",
+                Some("archive contains an absolute path entry"),
+            ),
+            (
+                "a pax record in the padding of a global header",
+                EntryType::XGlobalHeader,
+                b"5 x=\n",
+                b"18 path=/etc/evil\n",
+                "root/extra",
+                Some("a pax global header sets `path`"),
+            ),
+            (
+                "a long name whose NUL is in the padding",
+                EntryType::GNULongName,
+                b"root/ok",
+                b"/../../../etc\0",
+                "root/extra",
+                Some("archive contains an unsafe path entry"),
+            ),
+            (
+                "a pax record that runs on into the padding",
+                EntryType::XHeader,
+                b"19 path=root/extra",
+                b"\n",
+                "/etc/evil",
+                None,
+            ),
+            (
+                "a long name that runs on into the padding",
+                EntryType::GNULongName,
+                b"root/extr",
+                b"a\0",
+                "/etc/evil",
+                None,
+            ),
+            (
+                "padding that holds something after a NUL",
+                EntryType::XHeader,
+                b"5 x=\n",
+                b"\0junk",
+                "root/extra",
+                Some("data that is not padding follows the records"),
+            ),
+            (
+                "padding of zeros",
+                EntryType::XHeader,
+                b"5 x=\n",
+                b"",
+                "root/extra",
+                None,
+            ),
+        ];
+        for (label, kind, data, padding, entry_name, expected) in rows {
+            let path = tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                add_tar_extension_record_padded(builder, kind, data, padding);
+                add_tar_raw_record(builder, &RawRecord::file(entry_name, 2), b"x\n");
+            });
+            match expected {
+                None => {
+                    validate_archive_contents(&path)
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

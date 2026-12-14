@@ -13,6 +13,10 @@
 //! an error where `tarfile` reads the value. So the gate parses the payload itself,
 //! by the grammar below, and refuses what does not fit it.
 //!
+//! `tarfile` reads a record's whole block, the data and the padding after it, so a
+//! record can sit in the padding and a record can run on into it; [`Capture`] keeps
+//! the padding for the gate, which the `tar` crate otherwise skips.
+//!
 //! The grammar is `tarfile`'s own (`TarInfo._proc_pax`, Python 3.13), a record being
 //! `<length> <key>=<value>\n`:
 //!
@@ -30,7 +34,12 @@
 //! | `hdrcharset` | the first record picks how `path` and the other name fields are decoded, `BINARY` meaning the file system encoding | ignored: a name that is not UTF-8 is refused wherever it is read |
 //! | A value that is not UTF-8 | kept, with `surrogateescape` | kept as bytes |
 
-use std::io;
+use std::cell::RefCell;
+use std::io::{self, Read};
+use std::rc::Rc;
+
+/// The size of a tar block, which a record's data is padded to.
+const BLOCK: usize = 512;
 
 /// One pax record: the bytes before the first `=` and the bytes after it, up to the
 /// newline that ends the record.
@@ -96,9 +105,108 @@ pub(crate) fn parse_pax_records(buf: &[u8]) -> io::Result<Vec<PaxRecord>> {
     Ok(records)
 }
 
+/// The most of the stream a [`Capture`] keeps: the padding after one record, under
+/// a block, and the header after it, one block.
+const CAPTURE_LIMIT: usize = 4096;
+
+#[derive(Default)]
+struct CaptureState {
+    on: bool,
+    bytes: Vec<u8>,
+}
+
+/// What a [`Tee`] has read since the capture was started.
+///
+/// The padding between an extension record's data and the next header is read by the
+/// `tar` crate when it skips to the next header, and is not handed to the caller.
+/// `tarfile` reads it as part of the record's block, so it is kept here: the reader
+/// starts the capture after it has read a record's data, and the bytes read next are
+/// the padding and then the next header.
+#[derive(Clone, Default)]
+pub(crate) struct Capture(Rc<RefCell<CaptureState>>);
+
+impl Capture {
+    /// Start keeping what the stream yields next.
+    pub(crate) fn start(&self) {
+        let mut state = self.0.borrow_mut();
+        state.on = true;
+        state.bytes.clear();
+    }
+
+    /// Stop, and give the padding after a record whose data was `payload_len` bytes:
+    /// the bytes to the next block boundary, or fewer if the stream ended first.
+    pub(crate) fn padding_after(&self, payload_len: usize) -> Vec<u8> {
+        let mut state = self.0.borrow_mut();
+        state.on = false;
+        let padding = (BLOCK - payload_len % BLOCK) % BLOCK;
+        let bytes = std::mem::take(&mut state.bytes);
+        bytes[..padding.min(bytes.len())].to_vec()
+    }
+}
+
+/// A reader that tells a [`Capture`] what it reads.
+pub(crate) struct Tee<R> {
+    inner: R,
+    capture: Capture,
+}
+
+impl<R> Tee<R> {
+    pub(crate) const fn new(inner: R, capture: Capture) -> Self {
+        Self { inner, capture }
+    }
+}
+
+impl<R: Read> Read for Tee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        let mut state = self.capture.0.borrow_mut();
+        if state.on && state.bytes.len() < CAPTURE_LIMIT {
+            state.bytes.extend_from_slice(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_padding_is_what_follows_the_data_up_to_the_block_boundary() {
+        let capture = Capture::default();
+        let mut stream = Tee::new(&b"abcdefghijklmnop"[..], capture.clone());
+        let mut four = [0_u8; 4];
+        // Before the capture starts nothing is kept.
+        stream.read_exact(&mut four).expect("read");
+        capture.start();
+        stream.read_exact(&mut four).expect("read");
+        // A record of 509 bytes has 3 bytes of padding, which are the first 3 read.
+        assert_eq!(capture.padding_after(509), b"efg");
+        // A record that fills its block has none.
+        capture.start();
+        stream.read_exact(&mut four[..2]).expect("read");
+        assert_eq!(capture.padding_after(1024), b"");
+        // The stream ended before the padding did: what there is.
+        let mut short = Tee::new(&b"xy"[..], capture.clone());
+        capture.start();
+        short.read_exact(&mut four[..2]).expect("read");
+        assert_eq!(capture.padding_after(500), b"xy");
+        // A stream that goes on is not kept beyond the limit, to the chunk that crosses it.
+        let big = vec![7_u8; 10_000];
+        let mut long = Tee::new(&big[..], capture.clone());
+        capture.start();
+        let mut chunk = [0_u8; 1000];
+        while long.read(&mut chunk).expect("read") > 0 {}
+        let kept = capture.0.borrow().bytes.len();
+        assert!(
+            (CAPTURE_LIMIT..CAPTURE_LIMIT + 1000).contains(&kept),
+            "{kept} bytes kept"
+        );
+        capture.padding_after(0);
+        // And it is not kept once stopped.
+        stream.read_exact(&mut four[..1]).expect("read");
+        assert_eq!(capture.padding_after(500), b"");
+    }
 
     /// The key and value of each record a payload holds.
     type Records<'a> = &'a [(&'a [u8], &'a [u8])];

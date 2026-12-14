@@ -75,7 +75,11 @@
 //!   accepted the members before it and never saw the rest; another Python
 //!   version may read the records before the bad one and judge what follows. The
 //!   gate used the `tar` crate's parser, which reads some of these payloads and
-//!   skips the records after a blank line.
+//!   skips the records after a blank line. The padding after an extension record's
+//!   data is read as part of it, as `tarfile` reads it: the script rejected an
+//!   archive whose padding held a pax record naming an unsafe path, or ending a
+//!   long name in an unsafe one, which the gate read only up to the data and
+//!   accepted. A padding that holds anything but NULs after the records is refused.
 //! - A file name the gate compares must be valid UTF-8 too: an archive, or a
 //!   publishable file in `dist`, whose name is not is rejected. The gate compared a
 //!   lossy copy of it, so a sidecar could record the copy and be taken to name an
