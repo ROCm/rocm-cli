@@ -117,6 +117,10 @@ runs:
             # The committed per-crate coverage floors. Listed so that lowering
             # a floor re-runs the gate that floor controls.
             - 'coverage-floors.toml'
+            # The reviewed list of existing duplicate helpers that
+            # `cargo xtask check-duplicate-helpers` reads. Listed so that
+            # editing it re-runs that check.
+            - 'duplicate-helpers.toml'
             # rocm-deps compiles the pins into constants, so a pin change is a
             # source change even though no *.rs file moved.
             - 'runtime-deps.toml'
@@ -135,11 +139,13 @@ runs:
             # (`repo_root().join("...")`, `include_str!`) is missing from this
             # category, so it covers every entry such a read reaches. It does
             # not see a path held in a const or built at run time, nor a file
-            # only a command reads: not `.github/scripts/gpu-preflight.sh`,
-            # which a test reads through the `SHARED_PREFLIGHT` const, nor
+            # only a command reads. Examples are `.github/scripts/gpu-preflight.sh`,
+            # which a test reads through the `SHARED_PREFLIGHT` const,
             # `lychee.toml`, which the `cargo xtask lychee` command reads
-            # through `LYCHEE_CONFIG` rather than a test. For those two files
-            # `every_path_category_glob_is_pinned_by_a_sample` is what fails
+            # through `LYCHEE_CONFIG` rather than a test, and
+            # `duplicate-helpers.toml`, which `cargo xtask check-duplicate-helpers`
+            # and a test read through `BASELINE_FILE`. For a file read like
+            # that `every_path_category_glob_is_pinned_by_a_sample` is what fails
             # when the glob goes (the `.github/scripts/**` glob is also held by
             # the literal reads of `settle-e2e-lanes.sh`), and it checks that
             # the glob is here, not that anything reads the file.
@@ -300,6 +306,7 @@ runs:
             - '.github/CODEOWNERS'
             - '.github/ISSUE_TEMPLATE/**'
             - '.github/pull_request_template.md'
+            - '.github/copilot-instructions.md'
             - '.github/prompts/release-readiness-narrative.txt'
             - '.github/triage-maintainers.txt'
             - '.github/scan_tools_configs/**'

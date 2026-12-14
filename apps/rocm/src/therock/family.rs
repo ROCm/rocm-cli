@@ -228,7 +228,7 @@ fn unresolved_family_message(
             "no AMD GPU was detected on this host, so `rocm install sdk` cannot choose a \
              package family.\nLikely cause: {cause}.\n{inspect}{top_cause}\n\n\
              To prepare an install for a GPU on another machine, pass its exact arch: run \
-             `rocm examine` there and use `detected_gfx_target`, for example `rocm install sdk \
+             `rocm examine --verbose` there and use `detected_gfx_target`, for example `rocm install sdk \
              --family gfx1100`. A group family such as `gfx110X-all` is refused unless you pin an \
              earlier build (`--version 7.14.1`), and that install still needs a visible GPU here: \
              preview it with `--dry-run`.\n\
@@ -504,6 +504,11 @@ mod tests {
             let families = message.find("Recognized families").expect(&message);
             assert!(cause < diagnose && diagnose < families, "{message}");
             assert!(message.contains("`rocm examine`"), "{message}");
+            // `detected_gfx_target` is a key of the full report only.
+            assert!(
+                message.contains("`rocm examine --verbose` there and use `detected_gfx_target`"),
+                "{message}"
+            );
             assert!(message.contains("`--dry-run`"), "{message}");
             assert_eq!(message.contains("/dev/dxg"), wsl, "{message}");
         }

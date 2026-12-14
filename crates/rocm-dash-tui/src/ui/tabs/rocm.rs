@@ -59,7 +59,7 @@ pub const VERBS: &[Verb] = &[
             "Re-run after fixes with r",
             "Prepare a Doctor report (p): shown first, sent only on approval",
         ],
-        cmd: "rocm examine",
+        cmd: "rocm examine --verbose",
         // The report can be sent, behind an approval, so this verb is not read-only.
         read_only: false,
         badge: None,
