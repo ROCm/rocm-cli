@@ -68,6 +68,14 @@
 //!   byte and a zip name repeated after a NUL, which the script rejected. It now
 //!   also rejects some archives the script accepted: a bundle whose single root is
 //!   not UTF-8, an unflagged non-ASCII zip name, and a name ending in a backslash.
+//! - A file name the gate compares must be valid UTF-8 too: an archive, or a
+//!   publishable file in `dist`, whose name is not is rejected. The gate compared a
+//!   lossy copy of it, so a sidecar could record the copy and be taken to name an
+//!   archive it does not describe, which the script rejected. A checksum sidecar
+//!   is also split into lines and words as Python splits them (a form feed ends a
+//!   line, and U+001F separates words), so a name that holds one of those
+//!   characters is one name to both. A file in `dist` that the gate does not look
+//!   at may have any name.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -201,10 +209,27 @@ fn file_len(path: &Path) -> Result<u64> {
         .len())
 }
 
-fn file_name_of(path: &Path) -> String {
+/// The file name of `path`, which must be valid UTF-8.
+///
+/// Python reads a file name with `surrogateescape`, which keeps two names that
+/// differ only in a byte that is not UTF-8 apart. A lossy copy gives both one
+/// `U+FFFD`, which can then equal another file's name, or the name a sidecar
+/// records, so such a name is refused where a name is compared.
+fn utf8_file_name(path: &Path) -> Result<String> {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("{} has no file name that is valid UTF-8", path.display()))
+}
+
+/// The name of a file in `dist`, only to see whether it is one the gate looks at: a
+/// lossy copy decides that as well as the name does, because the suffixes it looks
+/// for are ASCII. A file it does look at then goes through [`utf8_file_name`].
+fn shown_file_name(path: &Path) -> String {
+    path.file_name()
         .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn is_archive(name: &str) -> bool {
@@ -270,7 +295,7 @@ fn validate_exact_dist_assets(
     }
     let mut expected: BTreeSet<String> = BTreeSet::new();
     for archive in archives {
-        let name = file_name_of(archive);
+        let name = utf8_file_name(archive)?;
         expected.insert(format!("{name}.sha256"));
         if expect_signatures {
             expected.insert(format!("{name}.sig"));
@@ -283,9 +308,8 @@ fn validate_exact_dist_assets(
         if !path.is_file() {
             continue;
         }
-        let name = file_name_of(&path);
-        if publishable_asset_base_name(&name).is_some() {
-            publishable.insert(name);
+        if publishable_asset_base_name(&shown_file_name(&path)).is_some() {
+            publishable.insert(utf8_file_name(&path)?);
         }
     }
     let extra: Vec<&str> = publishable
@@ -341,17 +365,47 @@ fn validate_rocm_release_asset_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The digest and the optional recorded file name from a `sha256sum`-style sidecar.
+/// Whether Python's `str.isspace` holds for `ch`. It is Unicode's `White_Space` and
+/// the four ASCII separators U+001C to U+001F, which Rust's `char::is_whitespace`
+/// leaves out.
+fn is_python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+/// Whether Python's `str.splitlines` ends a line at `ch`: more than the newline
+/// that `str::lines` ends one at.
+const fn is_python_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{1c}'
+            | '\u{1d}'
+            | '\u{1e}'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// The digest and the optional recorded file name from a `sha256sum`-style sidecar,
+/// split into lines and words as Python splits them, so a name that holds a
+/// character the two split differently is the same name to both.
 fn parse_sha256_sidecar(path: &Path) -> Result<(String, Option<String>)> {
     if !path.is_file() {
         bail!("missing checksum sidecar: {}", path.display());
     }
     let text = String::from_utf8(read_file(path)?)
         .map_err(|_| anyhow!("checksum sidecar is not UTF-8 text: {}", path.display()))?;
-    let Some(first) = text.lines().map(str::trim).find(|line| !line.is_empty()) else {
+    let Some(first) = text
+        .split(is_python_line_break)
+        .map(|line| line.trim_matches(is_python_space))
+        .find(|line| !line.is_empty())
+    else {
         bail!("checksum sidecar is empty: {}", path.display());
     };
-    let mut parts = first.split_whitespace();
+    let mut parts = first.split(is_python_space).filter(|part| !part.is_empty());
     let digest = parts.next().unwrap_or_default().to_lowercase();
     if digest.len() != 64
         || !digest
@@ -375,7 +429,7 @@ fn sidecar_path(archive: &Path, suffix: &str) -> PathBuf {
 /// Every check one archive goes through, in order, with the messages for the ones
 /// that passed.
 fn validate_archive(archive: &Path, check: &ReleaseCheck, verify: Verify) -> Result<Vec<String>> {
-    let name = file_name_of(archive);
+    let name = utf8_file_name(archive)?;
     let mut messages = Vec::new();
     if !archive.is_file() {
         bail!("missing archive: {}", archive.display());
@@ -401,10 +455,7 @@ fn validate_archive(archive: &Path, check: &ReleaseCheck, verify: Verify) -> Res
             .map(|plain| plain.to_string_lossy())
             != Some(name.as_str().into())
     {
-        bail!(
-            "checksum sidecar {} names {recorded}, expected {name}",
-            file_name_of(&sidecar)
-        );
+        bail!("checksum sidecar {name}.sha256 names {recorded}, expected {name}");
     }
     messages.push(format!("checksum ok: {name}"));
 
@@ -443,11 +494,13 @@ fn discover_archives(dist: &Path, asset_names: &[String]) -> Result<Vec<PathBuf>
     let mut archives = Vec::new();
     for entry in list_dir(dist)? {
         let path = entry?.path();
-        if path.is_file() && is_archive(&file_name_of(&path)) {
+        if path.is_file() && is_archive(&shown_file_name(&path)) {
             archives.push(path);
         }
     }
-    archives.sort_by_key(|path| file_name_of(path));
+    // A name that is not UTF-8 is refused where the archive is validated, so this
+    // order only has to be the same on every run.
+    archives.sort_by_key(|path| shown_file_name(path));
     if archives.is_empty() {
         bail!("no release archives found in {}", dist.display());
     }
@@ -493,6 +546,11 @@ mod tests {
     };
     use crate::verify_dist_trust::fixtures::env_of;
     use crate::verify_dist_trust::{SIGNING_PUBLIC_KEY_ENV, SIGNING_PUBLIC_KEY_PATH_ENV};
+
+    /// The file name of a path a test made, which is UTF-8.
+    fn file_name_of(path: &Path) -> String {
+        utf8_file_name(path).expect("a UTF-8 file name")
+    }
 
     const PLACEHOLDER_SIG: &[u8] = b"detached signature placeholder\n";
     const INLINE_PEM: &str = "-----BEGIN PUBLIC KEY-----\nself-test\n";
@@ -562,6 +620,141 @@ mod tests {
             "{:#}",
             release(dist, check).expect_err("the release is rejected")
         )
+    }
+
+    /// A file name that is not valid UTF-8: a stray byte on Unix and an unpaired
+    /// surrogate on Windows, the two ways an operating system holds one.
+    fn non_utf8_file_name(before: &str, after: &str) -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = before.as_bytes().to_vec();
+            bytes.push(0xff);
+            bytes.extend_from_slice(after.as_bytes());
+            std::ffi::OsString::from_vec(bytes)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = before.encode_utf16().collect();
+            wide.push(0xD800);
+            wide.extend(after.encode_utf16());
+            std::ffi::OsString::from_wide(&wide)
+        }
+    }
+
+    #[test]
+    fn a_file_name_is_valid_utf_8_or_it_is_refused() {
+        assert_eq!(
+            utf8_file_name(Path::new("dist/a.zip")).expect("a UTF-8 name"),
+            "a.zip"
+        );
+        let path = PathBuf::from(non_utf8_file_name("a", ".zip"));
+        let error = utf8_file_name(&path).expect_err("not UTF-8");
+        assert!(
+            format!("{error:#}").contains("has no file name that is valid UTF-8"),
+            "{error:#}"
+        );
+        assert!(
+            utf8_file_name(Path::new("..")).is_err(),
+            "no file name at all"
+        );
+    }
+
+    // Creating a file under a name that is not UTF-8 is the part that only Unix
+    // allows on every file system; `a_file_name_is_valid_utf_8_or_it_is_refused`
+    // runs the same function on a Windows name.
+    #[cfg(unix)]
+    #[test]
+    fn an_archive_name_that_is_not_utf_8_cannot_stand_for_the_name_a_sidecar_records() {
+        // The sidecar records the lossy form of the name, which is the name of no
+        // file: Python compares the real name, which keeps the byte, and rejects it.
+        let dir = tempfile::tempdir().expect("scratch");
+        let archive = dir
+            .path()
+            .join(non_utf8_file_name("rocm-a", "b-linux-amd64.tar.gz"));
+        create_test_tar(&archive, "rocm-a-b");
+        let digest = rocm_core::crypto::sha256_hex(fs::read(&archive).expect("read archive"));
+        fs::write(
+            sidecar_path(&archive, ".sha256"),
+            format!("{digest}  rocm-a\u{fffd}b-linux-amd64.tar.gz\n"),
+        )
+        .expect("sidecar");
+        let text = rejection(dir.path(), &presence_check(&[]));
+        assert!(
+            text.contains("has no file name that is valid UTF-8"),
+            "{text}"
+        );
+        // And the archive's own check does not rely on discovery having looked.
+        let mut verify = |_: &Path, _: &Path, _: Option<&Path>| Ok(());
+        let error = validate_archive(&archive, &presence_check(&[]), &mut verify)
+            .expect_err("the archive is refused");
+        assert!(
+            format!("{error:#}").contains("has no file name that is valid UTF-8"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_publishable_file_whose_name_is_not_utf_8_is_refused_and_a_stray_one_is_not() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let linux = signed_linux(dir.path(), "rocm-cli-v1.2.3-linux-amd64.tar.gz");
+        let assets = names(&[&linux]);
+        let check = || ReleaseCheck {
+            require_exact_assets: true,
+            ..presence_check(&assets)
+        };
+        // A file the gate does not look at is not its business, whatever its name.
+        fs::write(dir.path().join(non_utf8_file_name("notes-", ".txt")), "x").expect("stray");
+        release(dir.path(), &check()).expect("an unrelated file is ignored");
+        // A stale archive under a name that is not UTF-8 is one the gate must name,
+        // and a lossy name would stand for it.
+        fs::write(
+            dir.path().join(non_utf8_file_name("stale-", ".tar.gz")),
+            "x",
+        )
+        .expect("stale");
+        let text = rejection(dir.path(), &check());
+        assert!(
+            text.contains("has no file name that is valid UTF-8"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_is_split_into_lines_and_words_as_python_splits_it() {
+        // Each row was run through the script's `parse_sha256_sidecar`, which split
+        // with `str.splitlines`, `str.strip` and `str.split`. Rust's `lines` and
+        // `split_whitespace` split in fewer places, so a name holding one of these
+        // characters was a different name to the two.
+        let dir = tempfile::tempdir().expect("scratch");
+        let digest = "a".repeat(64);
+        let sidecar = dir.path().join("x.sha256");
+        let rows: [(&str, Option<&str>); 13] = [
+            ("{d}  name.zip\n", Some("name.zip")),
+            ("{d}\u{c}name.zip", None),
+            ("{d}\u{b}name.zip", None),
+            ("{d}\u{1c}name.zip", None),
+            ("{d}\u{85}name.zip", None),
+            ("{d}\u{2028}name.zip", None),
+            ("{d}\u{a0}name.zip", Some("name.zip")),
+            ("{d} a\u{1f}b.zip", Some("a")),
+            ("{d}\r\nother", None),
+            ("{d} \u{b} name.zip", None),
+            // An empty first line: Python strips and skips it.
+            ("\u{1c}\u{1c}{d}  name.zip", Some("name.zip")),
+            // A separator Rust does not strip makes a line that is empty to Python.
+            ("\u{1f}\n{d}  name.zip", Some("name.zip")),
+            ("\u{1f}{d}  name.zip", Some("name.zip")),
+        ];
+        for (template, expected) in rows {
+            let text = template.replace("{d}", &digest);
+            fs::write(&sidecar, &text).expect("write");
+            let (parsed, recorded) = parse_sha256_sidecar(&sidecar).expect("parsed");
+            assert_eq!(parsed, digest, "{text:?}");
+            assert_eq!(recorded.as_deref(), expected, "{text:?}");
+        }
     }
 
     #[test]
