@@ -14,7 +14,7 @@
 //!
 //! The parsing is separate from the probing so it is tested on fixed text:
 //! [`snapshot`] takes the probe runner as an argument and reads `ss -tanp` and
-//! `ps -eo pid,ppid,etimes,args` through it, and [`capture`] runs it with the
+//! `ps -eo pid,ppid,stat,etimes,args` through it, and [`capture`] runs it with the
 //! real tools on Linux. A probe that could not be read is a [`Reading::Unread`]
 //! with its reason, never an empty list, so a missing tool is not read as
 //! "nothing is running"; other platforms report both probes unread.
@@ -101,7 +101,8 @@ pub struct HostState {
     /// `ss` rows whose local port is a watched one, every socket state: a
     /// `TIME-WAIT` row has no process behind it and still blocks a bind.
     pub listeners: Reading,
-    /// `ps` rows (pid, parent, age in seconds, command line) of engine processes.
+    /// `ps` rows (pid, parent, state, age in seconds, command line) of live engine
+    /// processes; unreaped (zombie) ones are left out.
     pub processes: Reading,
 }
 
@@ -129,7 +130,7 @@ impl HostState {
     pub fn render(&self, label: &str) -> String {
         format!(
             "host state {label} (unix {}s)\n  listeners on {}-{} and {}:\n{}\n  engine processes \
-             (pid ppid age_s command):\n{}",
+             (pid ppid state age_s command):\n{}",
             self.taken_at_unix_secs,
             SERVE_PORTS.start(),
             SERVE_PORTS.end(),
@@ -190,11 +191,29 @@ fn listeners_where(ss_output: &str, watch: &dyn Fn(u16) -> bool) -> Vec<String> 
         .collect()
 }
 
-/// The rows of `ps -eo pid,ppid,etimes,args` output that belong to an engine or
-/// to ROCm's supervisors.
+/// The columns [`snapshot`] asks `ps` for. [`engine_process_lines`] reads the
+/// state from the column at [`PS_STATE_COLUMN`], so the two move together.
+const PS_COLUMNS: &str = "pid,ppid,stat,etimes,args";
+
+/// Where `stat` sits in [`PS_COLUMNS`], counting from zero.
+const PS_STATE_COLUMN: usize = 2;
+
+/// Whether a `ps` row is a zombie: an exited process its parent has not reaped.
+/// It still has a row (and a name that can match an engine marker, as in
+/// `[vllm] <defunct>`) but holds no socket and no device memory, so it is not a
+/// leftover engine.
+fn is_zombie(row: &str) -> bool {
+    row.split_whitespace()
+        .nth(PS_STATE_COLUMN)
+        .is_some_and(|state| state.starts_with('Z'))
+}
+
+/// The rows of `ps -eo` [`PS_COLUMNS`] output that belong to a live engine or to
+/// ROCm's supervisors.
 fn engine_process_lines(ps_output: &str) -> Vec<String> {
     ps_output
         .lines()
+        .filter(|row| !is_zombie(row))
         .filter(|row| ENGINE_MARKERS.iter().any(|marker| row.contains(marker)))
         .map(truncated)
         .collect()
@@ -218,7 +237,7 @@ pub fn snapshot(run: &ProbeRunner, watch: &dyn Fn(u16) -> bool) -> HostState {
     HostState {
         taken_at_unix_secs: now_unix_secs(),
         listeners: rows(run("ss", &["-tanp"]), &|text| listeners_where(text, watch)),
-        processes: rows(run("ps", &["-eo", "pid,ppid,etimes,args"]), &|text| {
+        processes: rows(run("ps", &["-eo", PS_COLUMNS]), &|text| {
             engine_process_lines(text)
         }),
     }
@@ -400,15 +419,20 @@ LISTEN    0      128    0.0.0.0:22          0.0.0.0:*
 LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
 ";
 
+    /// A real `ps -eo pid,ppid,stat,etimes,args` shape. Two rows are zombies of an
+    /// engine that exited and was not reaped, which `ps` still prints under the
+    /// engine's name.
     const PS: &str = "\
-    PID    PPID ELAPSED COMMAND
-      1       0   90000 /sbin/init
-   4242    4200     120 /opt/runtimes/bin/python3 /opt/runtimes/bin/vllm serve Qwen/Qwen2.5-0.5B-Instruct
-   4300    4242     118 VLLM::EngineCore
-   4400       1      60 /usr/local/bin/lemond --port 13305
-   4500    4400      59 /usr/bin/llama-server -m model.gguf
-   4600       1     500 /build/release/rocmd run
-   9998    9990       0 ps -eo pid,ppid,etimes,args
+    PID    PPID STAT ELAPSED COMMAND
+      1       0 Ss     90000 /sbin/init
+   4242    4200 Sl       120 /opt/runtimes/bin/python3 /opt/runtimes/bin/vllm serve Qwen/Qwen2.5-0.5B-Instruct
+   4300    4242 Sl       118 VLLM::EngineCore
+   4400       1 Ssl       60 /usr/local/bin/lemond --port 13305
+   4500    4400 Sl        59 /usr/bin/llama-server -m model.gguf
+   4600       1 Ss       500 /build/release/rocmd run
+   4700    4242 Z          5 [vllm] <defunct>
+   4701    4242 ZN         5 [lemond] <defunct>
+   9998    9990 R          0 ps -eo pid,ppid,stat,etimes,args
 ";
 
     fn fixed(
@@ -491,6 +515,63 @@ LISTEN    0      128    127.0.0.1:11536     0.0.0.0:*
             .filter_map(|row| row.split_whitespace().next())
             .collect();
         assert_eq!(pids, ["4242", "4300", "4400", "4500", "4600"], "{state:#?}");
+    }
+
+    #[test]
+    fn an_exited_engine_that_was_not_reaped_is_not_listed() {
+        let state = capture_with(&fixed(SS, PS));
+        let rows = state.processes.rows();
+        for zombie in ["4700", "4701"] {
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.split_whitespace().next() == Some(zombie)),
+                "a zombie holds no port or device memory, so it is no leftover: {rows:#?}"
+            );
+        }
+        assert!(
+            !rows.iter().any(|row| row.contains("<defunct>")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_host_holding_only_zombies_has_no_findings() {
+        const ONLY_ZOMBIES: &str = "\
+    PID    PPID STAT ELAPSED COMMAND
+   4700    4242 Z          5 [vllm] <defunct>
+   4701    4242 ZN         5 [lemond] <defunct>
+";
+        let state = capture_with(&fixed("State Recv-Q\n", ONLY_ZOMBIES));
+        assert_eq!(state.processes, Reading::Rows(Vec::new()));
+        assert!(!state.has_findings());
+        assert_eq!(
+            teardown_audit_entry("s", "vllm-x: stopped", &state),
+            None,
+            "a clean stop that only left an unreaped engine is not worth an entry"
+        );
+    }
+
+    #[test]
+    fn the_state_the_parser_reads_is_the_column_ps_is_asked_for() {
+        assert_eq!(
+            PS_COLUMNS.split(',').nth(PS_STATE_COLUMN),
+            Some("stat"),
+            "{PS_COLUMNS}"
+        );
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&asked);
+        let run = move |program: &str, args: &[&str]| {
+            sink.borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            Ok(String::new())
+        };
+        let _ = snapshot(&run, &is_watched_port);
+        assert!(
+            asked.borrow().contains(&format!("ps -eo {PS_COLUMNS}")),
+            "{:?}",
+            asked.borrow()
+        );
     }
 
     #[test]
