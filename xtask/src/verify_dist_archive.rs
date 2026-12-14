@@ -1756,18 +1756,14 @@ mod tests {
 
     #[test]
     fn an_archive_built_by_the_package_code_passes_header_by_header() {
-        // The `tar` crate's `Builder`, driven by the functions `cargo xtask package` runs,
-        // writes the headers this reader accepts and nothing else: every one of them is
-        // read here, files and directories, with the modes and times of real files.
+        // The `tar` crate's `Builder`, driven by `targz_bundle`, which `cargo xtask
+        // package` runs for a Linux release, writes the headers this reader accepts and
+        // nothing else: every one of them is read here, files and directories, with the
+        // modes and times of real files. It runs on every host, the tar being built
+        // through a seam that does not pick the format by host (`package.rs`).
         let dir = tempfile::tempdir().expect("scratch");
-        let (private_pem, _public_pem) =
-            rocm_core::generate_rsa_signing_keypair().expect("keypair");
-        let archive = crate::package::build_signed_test_bundle(
-            dir.path(),
-            &dir.path().join("dist"),
-            "rocm-cli-v1.2.3-linux-amd64",
-            &private_pem,
-        );
+        let archive =
+            crate::package::tar_bundle_from_package_code(dir.path(), "rocm-cli-v1.2.3-linux-amd64");
         let members = read_tar_members(&archive).expect("every header is one package writes");
         let names: Vec<&str> = members.iter().map(|member| member.name.as_str()).collect();
         for expected in [
@@ -1778,7 +1774,17 @@ mod tests {
             assert!(names.contains(&expected), "{expected} in {names:?}");
         }
         assert!(members.iter().all(|member| member.kind != Kind::Special));
-        validate_archive_contents(&archive).expect("the bundle passes");
+        if cfg!(unix) {
+            validate_archive_contents(&archive).expect("the bundle passes");
+        } else {
+            // A Windows file has no execute bit, so the tar the seam writes there is
+            // refused for that alone: every file is present and every header is read.
+            let text = message(&archive);
+            assert!(
+                text.contains("required executable is not executable"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

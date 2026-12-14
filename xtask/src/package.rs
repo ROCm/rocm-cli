@@ -209,7 +209,10 @@ fn copy_required(source: &Path, destination: &Path) -> Result<()> {
 
 /// Build `<dist>.tar.gz` containing the bundle directory as its top-level entry,
 /// mirroring `(cd output; tar -cf dist.tar dist) && gzip dist.tar`.
-#[cfg(not(windows))]
+///
+/// Built on Windows too under test, though `package` writes a zip there, so the
+/// tar headers this writes are read on every host (`tar_bundle_from_package_code`).
+#[cfg(any(not(windows), test))]
 fn targz_bundle(output_root: &Path, dist_name: &str, archive_path: &Path) -> Result<()> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -462,6 +465,29 @@ pub(crate) fn build_signed_test_bundle(
     sign_archive_with(&archive, Some(private_pem.to_owned()), true)
         .expect("sign")
         .expect("signature path");
+    archive
+}
+
+/// A Linux-shaped bundle (`bin/rocm`, `bin/rocmd`, the shared files and `install.sh`,
+/// the executables marked) archived by [`targz_bundle`], the function that writes the
+/// `.tar.gz` of a Linux release, on whatever host the test runs. [`BundlePlan`] picks
+/// the archive format by host, so on Windows it would write a zip; this is the seam
+/// that lets a test judge the tar headers there too. On Windows `mark_executable` does
+/// nothing, so the archive has no execute bits.
+#[cfg(test)]
+pub(crate) fn tar_bundle_from_package_code(output_root: &Path, dist_name: &str) -> PathBuf {
+    let bundle = output_root.join(dist_name);
+    for relative in ["bin/rocm", "bin/rocmd", "install.sh"] {
+        let path = bundle.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("bundle dir");
+        fs::write(&path, format!("{relative}-bytes")).expect("write file");
+        mark_executable(&path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(bundle.join(name), format!("{name}-content")).expect("write shared file");
+    }
+    let archive = output_root.join(format!("{dist_name}.tar.gz"));
+    targz_bundle(output_root, dist_name, &archive).expect("archive");
     archive
 }
 
