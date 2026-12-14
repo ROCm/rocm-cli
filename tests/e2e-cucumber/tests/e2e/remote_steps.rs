@@ -688,6 +688,14 @@ async fn then_credential_by_stdin(world: &mut E2eWorld) {
         !recorded_key.is_empty(),
         "no credential reached the model; argv was '{recorded_argv}'"
     );
+    // An empty record trivially does not contain the key, so the absence check
+    // below would pass having inspected nothing. A recorder that wrote nothing
+    // must fail the step instead.
+    assert!(
+        !recorded_argv.trim().is_empty(),
+        "the stand-in recorded no arguments for its last `serve`, so whether the \
+         credential appears in them was not checked"
+    );
     assert!(
         !recorded_argv.contains(recorded_key.trim_end()),
         "the credential '{recorded_key}' appears in the model's arguments: '{recorded_argv}'"
