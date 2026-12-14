@@ -929,7 +929,9 @@ async fn install_comfyui_under_pty(world: &mut E2eWorld) {
         TuiSession::spawn(world, &["comfyui", "install", "--runtime-id", RUNTIME_KEY])
             .unwrap_or_else(|e| panic!("failed to spawn `rocm comfyui install` under a pty: {e}"));
     // The completion report is only ~10 lines today, safely inside the default
-    // 24-row screen (0 lines of scrollback) — but nothing guards against that
+    // 24-row screen — which is all `screen_text` reads, the retained scrollback
+    // behind it being visible only through `transcript_text` — but nothing
+    // guards against that
     // growing and silently turning `assert_comfyui_spinner_line_cleared`'s
     // negative check into a tautology, the same trap `therock_steps.rs`'s
     // identical check hit once its own (much longer) summary was added. Grow

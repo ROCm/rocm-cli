@@ -427,6 +427,21 @@ Feature: Model serving
   # on (`stop_managed_services`, via the `stop_aim_service` step), and the
   # same serve+inference fixture `serve-26` uses, rather than adding a new
   # stop/restart mechanism just for AIM.
+  #
+  # It stays expect-pass (no xfail row), but the stop it checks can race: after
+  # a deliberate stop, `stop_service` and the supervisor's `finish_after_exit`
+  # (both in engines/aim/src/process.rs) each remove the container, and Docker
+  # refuses the second `docker rm -f` with `removal of container ... is already
+  # in progress`. `remove` in engines/aim/src/docker.rs retries on that reply
+  # until `REMOVAL_IN_PROGRESS_WAIT`; the unit tests
+  # `remove_waits_out_a_removal_that_is_already_in_progress`,
+  # `remove_fails_when_a_removal_in_progress_never_finishes` (docker.rs) and
+  # `a_forced_stop_survives_a_removal_already_in_progress` (process.rs, the stop
+  # `rocm services stop` sends) hold the retry and its bound. A stop that still
+  # fails with it carries `still in progress after` and how long it kept trying
+  # in the `not confirmed: the engine's own stop failed:` evidence line (the
+  # line is built in apps/rocm/src/services_text.rs): the removal outlasted the
+  # wait.
   @id:serve-aim-lifecycle-parity @requires-gpu @requires-engine:aim @serve-timeout:1200 @nightly
   Scenario: serve-27 - A stopped AIM service can be restarted and serves inference again
     Given a managed runtime is active
@@ -1050,11 +1065,11 @@ Feature: Model serving
   # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
+  # (the Instinct queue lane does not run on `merge_group`), so under that tag it
   # skipped everywhere. To run it on a branch before merge, run
   # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
   # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
-  # it, since its `gfx942-queue` platform runs the queue's release-channel suite
+  # it, since its `instinct-queue` platform runs the queue's release-channel suite
   # and its `name_filter` input does not reach the queue.
   # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
   # server refuse a keyless request; no test does that for Lemonade or a direct

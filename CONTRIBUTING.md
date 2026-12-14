@@ -62,7 +62,7 @@ The hooks check the whole workspace when:
 The hooks also add the crates whose tests read files from outside their own crate, as CI's selection does:
 
 - Any Rust file adds `xtask`, whose contract tests scan every source file.
-- `README.md`, `docs/`, and `skills/` add `rocm` and `xtask`.
+- `docs/` and `skills/` add `rocm` and `xtask`. `README.md` adds those two and `rocm-core`, whose test holds the README's quantization-cap figure to the constant behind it.
 - `skills/rocm-doctor/` adds `e2e-cucumber`, which the pre-push hooks only lint. The pre-push `cargo test` step never includes `e2e-cucumber`, so it never runs its `skill_reference` test. CI runs it in the Linux test job and in the Windows debug job, whose build and test steps run for any change under `skills/`.
 
 A push that changes no Rust file runs none of the cargo steps, whatever else it changes (a lockfile-only push included), except that a change to `clippy.toml` runs the two clippy steps.

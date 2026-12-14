@@ -5,7 +5,8 @@ description: >-
   Linux, Windows, or WSL2, then applies a low-risk fix with consent or hands back
   the exact next step. Also routes Lemonade, LM Studio, and Ollama problems
   upstream. Use when ROCm or HIP "isn't working",
-  torch.cuda.is_available() is False, rocminfo / hipInfo can't see the GPU,
+  torch.cuda.is_available() is False (also with no GPU vendor named: it checks
+  the machine first), rocminfo / hipInfo can't see the GPU,
   hipErrorNoBinaryForGpu, HSA_STATUS_ERROR_INVALID_ISA, "invalid device function",
   "no kernel image is available", cannot open or permission denied on /dev/kfd,
   "ROCk module is NOT loaded", a missing libamdhip64.so / amdhip64_6.dll /
@@ -50,8 +51,9 @@ https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installry
 do not invent other URLs.
 
 If the user names no GPU vendor, treat ROCm / HIP wording as AMD and continue to
-the Workflow, whose step 1 checks what the machine has. If the user then says it is
-NVIDIA, Intel or Apple, decline as above.
+the Workflow, whose step 1 checks what the machine has. A prompt with no ROCm or
+HIP wording either, such as a bare torch GPU error, continues there too. If the
+user then says it is NVIDIA, Intel or Apple, decline as above.
 
 **WSL2 is in scope** and does not stop this gate. It is a platform family of its
 own, with its own catalog entries, and the CLI scopes entries itself, so a
@@ -85,15 +87,13 @@ Everything below shells out to the CLI, so check first:
 rocm --version
 ```
 
-If that succeeds, go to the contract check. If it is not found, install the CLI
-**with the user's consent**. Before asking, say what the installer does: it runs a
-script from the project's GitHub repository that installs `rocm` and `rocmd` in
-`~/.local/bin` by default (Windows: `%USERPROFILE%\.local\bin`), edits the user's
-PATH configuration, and writes its own config under the home directory. It prints
-what it changed. To skip the PATH edit, set `ROCM_CLI_UPDATE_SHELL_PATH=0` for
-the installer: on Linux and WSL2 put it before `sh` in the command below, on
-Windows run `$env:ROCM_CLI_UPDATE_SHELL_PATH = "0"` before the PowerShell
-command.
+If that succeeds, go to the contract check. If it is not found, install the CLI **with the user's
+consent**. Before asking, say what the installer does: it runs a script from the project's GitHub
+repository that installs `rocm` and `rocmd` in `~/.local/bin` by default (Windows:
+`%USERPROFILE%\.local\bin`), edits the user's PATH configuration, and writes its own config under
+the home directory. It prints what it changed. To skip the PATH edit, set
+`ROCM_CLI_UPDATE_SHELL_PATH=0` for the installer: on Linux and WSL2 put it before `sh` in the
+command below, on Windows run `$env:ROCM_CLI_UPDATE_SHELL_PATH = "0"` before the PowerShell command.
 
 - **Linux and WSL2 (x86_64 only):**
   ```
@@ -104,20 +104,17 @@ command.
   irm https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.ps1 | iex
   ```
 
-There is no macOS build and no ARM build: both installers refuse other hosts, so
-on such a host hand the user the install page (https://github.com/ROCm/rocm-cli)
-and stop rather than suggesting the command anyway. Both installers default to the
-`release` channel, so pass no channel argument. Use `nightly` (`sh -s -- nightly`,
-or `$env:ROCM_CLI_CHANNEL = "nightly"`) only when the user asks for an unreleased
-build; it is a moving tag, so it names whatever was published last, not a fixed
-build.
+There is no macOS build and no ARM build: both installers refuse other hosts, so on such a host hand
+the user the install page (https://github.com/ROCm/rocm-cli) and stop rather than suggesting the
+command anyway. Both installers default to the `release` channel, so pass no channel argument. Use
+`nightly` (`sh -s -- nightly`, or `$env:ROCM_CLI_CHANNEL = "nightly"`) only when the user asks for
+an unreleased build; it is a moving tag, so it names whatever was published last, not a fixed build.
 
-After any install or update, the shell you are in may not find the new `rocm` first
-on the PATH, and an older one earlier on the PATH can still answer. Run the check by
-the full path of the directory the installer says it installed to, and use that full
-path wherever this skill writes `rocm`, in commands handed to the user too (in
-PowerShell as `& "<full path>"`, which a path with a space needs), for the rest of
-the session. If the full path fails as well, hand the user the install page
+After any install or update, the shell you are in may not find the new `rocm` first on the PATH, and
+an older one earlier on the PATH can still answer. Run the check by the full path of the directory
+the installer says it installed to, and use that full path wherever this skill writes `rocm`, in
+commands handed to the user too (in PowerShell as `& "<full path>"`, which a path with a space
+needs), for the rest of the session. If the full path fails as well, hand the user the install page
 and stop.
 
 **Then check the catalog contract.** Run:
@@ -126,11 +123,10 @@ and stop.
 rocm fix --json
 ```
 
-It prints the catalog manifest as JSON and applies no fix. Read `contract_version`
-from that JSON, and `exit_codes`, which names the numbers `rocm fix` exits with, and
-`exit_code_descriptions` when present; ignore the rest. Stdout holds only the JSON;
-any `rocm:` notice goes to stderr. This skill requires `contract_version` 1 or
-higher.
+It prints the catalog manifest as JSON and applies no fix. Read `contract_version` from that JSON,
+and `exit_codes`, which names the numbers `rocm fix` exits with, and `exit_code_descriptions` when
+present; ignore the rest. Stdout holds only the JSON; any `rocm:` notice goes to stderr. This skill
+requires `contract_version` 1 or higher.
 
 - **An older CLI** rejects `--json` as an unexpected argument and exits with code 2
   (a usage error), or prints a lower `contract_version`. **Stop.** Say that the
@@ -145,9 +141,8 @@ higher.
   the error text and stop, because reinstalling the same version would not clear
   it.
 
-Against a CLI without this contract, the entry ids, fix classes and field names
-this skill documents are guesses, and a guess presented as a fact is the failure
-this check prevents.
+Against a CLI without this contract, the entry ids, fix classes and field names this skill documents
+are guesses, and a guess presented as a fact is the failure this check prevents.
 
 ### Steps 1–4 — diagnose, decide, apply, verify
 
@@ -229,6 +224,8 @@ this check prevents.
      which entries are advice only.
    - `out_of_scope` — set only when the host's platform family has no catalog
      entries at all, and then `matched` is empty.
+   - `python_environment` — null unless `--python` named an environment; else the
+     interpreter read and its torch. Run any `pip` line a fix prints as it.
    - `route_when_no_match` — the upstream tracker for when `has_match` is false.
      The CLI picks it from the *host-detected* framework, not from the symptom
      text or from whose bug it is; step 2 says when that makes it the wrong
@@ -320,7 +317,7 @@ this check prevents.
      changes nothing.
 
    [reference.md](reference.md)'s table marks the entries that are not print-only.
-   The other 27 are **print-only** on every host (bootloader, kernel, reinstall,
+   The other 28 are **print-only** on every host (bootloader, kernel, reinstall,
    Windows driver, …): the CLI never performs those.
 
    To apply an `auto` fix, or a `needs-argument` fix with its argument, go in this
@@ -396,6 +393,11 @@ Step 2 says when to route.
 - **Lemonade** → https://github.com/lemonade-sdk/lemonade/issues
 - **Ollama** → https://github.com/ollama/ollama/issues
 - **LM Studio** → https://github.com/lmstudio-ai/lmstudio-bug-tracker/issues
+
+An app that brings its own Python environment (ComfyUI, for one) runs the torch installed there,
+which `rocm diagnose` reads only when pointed at it. Ask the user for that environment's folder or
+interpreter, then add `--python <path>`, the path in single quotes (double quotes in cmd.exe), to
+that command; a torch fault found there is diagnosed like any other.
 
 ## vLLM startup failures
 

@@ -19,7 +19,7 @@ pub(super) use self::torchaudio::{TorchaudioPin, unverified_torchaudio_note};
 #[cfg(test)]
 pub(super) use self::wheel::select_rocm_version;
 pub(super) use self::wheel::{
-    AggregateDeviceTarget, PipRuntimePlan, UnresolvedPipRuntime,
+    AggregateDeviceTarget, NO_DETECTED_TARGET_REASON, PipRuntimePlan, UnresolvedPipRuntime,
     canonical_auto_select_needs_next_python, preview_pip_runtime, resolve_pip_runtime,
     resolve_pip_runtime_with_timeout, wheel_runtime_composition,
 };

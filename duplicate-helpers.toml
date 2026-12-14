@@ -77,6 +77,15 @@ reason = "apps/rocm has a declared dependency on rocmd, and both crates on rocm-
 
 [[group]]
 kind = "clone"
+name = "is_a_read_timeout, is_stall"
+locations = [
+  "crates/rocm-core/src/gguf_source.rs",
+  "engines/lemonade/src/backend_install.rs",
+]
+reason = "Both decide whether an io error is a socket deadline firing (TimedOut or WouldBlock): the gguf reader in rocm-core and the Lemonade install stream each keep a private copy. The lemonade engine crate has a declared dependency on rocm-core, so one public helper there can serve both; the two copies arrived in separate changes and are still written twice."
+
+[[group]]
+kind = "clone"
 name = "is_safe_component, is_safe_hf_component"
 locations = [
   "crates/rocm-core/src/gguf_source.rs",

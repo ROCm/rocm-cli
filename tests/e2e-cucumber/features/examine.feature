@@ -1142,3 +1142,36 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the inspection reports the Mendocino GPU as integrated and makes no claim about the RX 9070 XT
     And the inspection reports the machine as having an integrated AMD GPU and no discrete one
+
+  # A description longer than the terminal used to wrap back to column 0, so its
+  # tail read as the start of another command. clap's `wrap_help` feature (the
+  # workspace `Cargo.toml`) is what turns on wrapping and the hanging indent. The
+  # longest command row is a little over 100 characters, so examine-74 and
+  # examine-75 are widths at which a description must wrap; without the feature
+  # both fail (nothing wraps, and a row is wider than the terminal). examine-76 is
+  # the control the other way: a terminal wide enough for every row must not be
+  # wrapped, and it passes with or without the feature. `COLUMNS` carries the width
+  # because the harness reads a pipe. One scenario per width, not an outline: the
+  # harness keys results by `@id`.
+  @id:examine-help-wraps-long-descriptions-in-an-80-column-terminal
+  Scenario: examine-74 - A long command description continues under its column in an 80-column terminal
+    Given a terminal 80 columns wide
+    When the user asks for help
+    Then some command descriptions continue on a second line
+    And every continuation line is aligned under the description column
+    And no line of the help is wider than 80 columns
+
+  @id:examine-help-wraps-long-descriptions-in-a-100-column-terminal
+  Scenario: examine-75 - A long command description continues under its column in a 100-column terminal
+    Given a terminal 100 columns wide
+    When the user asks for help
+    Then some command descriptions continue on a second line
+    And every continuation line is aligned under the description column
+    And no line of the help is wider than 100 columns
+
+  @id:examine-help-leaves-descriptions-whole-in-a-200-column-terminal
+  Scenario: examine-76 - A wide terminal shows each command description on one line
+    Given a terminal 200 columns wide
+    When the user asks for help
+    Then no command description continues on a second line
+    And no line of the help is wider than 200 columns

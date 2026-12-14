@@ -933,8 +933,10 @@ async fn install_tarball_sdk_under_pty(world: &mut E2eWorld) {
     .unwrap_or_else(|e| panic!("failed to spawn `rocm install sdk` under a pty: {e}"));
     world.tui = Some(session);
     // A successful install's summary is ~20 lines; on the default 24-row
-    // screen (no scrollback) it would scroll the download/extraction spinner
-    // rows off the top before `assert_spinner_lines_cleared` ever reads them,
+    // screen it would scroll the download/extraction spinner rows off the top
+    // before `assert_spinner_lines_cleared` ever reads them — that assertion
+    // reads `screen_text`, the visible grid only, not the scrollback the
+    // emulator retains behind it —
     // turning that assertion into a tautology regardless of whether
     // `Spinner::clear` actually ran. Grow rows only — not `use_detail_size`,
     // which also widens the terminal and would stop the label from
@@ -1763,6 +1765,23 @@ fn assert_no_python_prepared(world: &E2eWorld) {
         "the preview saved a configuration at {}, which would record a managed Python: {}",
         config.display(),
         std::fs::read_to_string(&config).unwrap_or_default()
+    );
+}
+
+/// What the `--dry-run` help and README promise beyond Python and `uv`: no
+/// runtime is added. A real install leaves a manifest in the runtimes folder's
+/// registry and, unless `--prefix` points it elsewhere (none of the scenarios
+/// using this step passes it), its install root under that folder (the plan's
+/// `manifest:` and `target:` lines); the preview creates the folder empty but
+/// no file inside it.
+#[then("the preview installed no runtime")]
+async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    let runtimes = world.app_paths().data_dir.join("runtimes");
+    let files = e2e_cucumber::tree_files::files_under(&runtimes);
+    assert!(
+        files.is_empty(),
+        "the preview added files to {}, which a runtime install would: {files:?}",
+        runtimes.display()
     );
 }
 
