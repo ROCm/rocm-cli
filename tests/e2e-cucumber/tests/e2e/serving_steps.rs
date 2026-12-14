@@ -837,14 +837,21 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
     world.cli_rc = Some(code);
 }
 
-/// The final screen with all whitespace removed: the 80-column PTY wraps the
+/// The whole run with all whitespace removed: the 80-column PTY wraps the
 /// failure message across rows.
+///
+/// `transcript_text`, not `screen_text`: the failure report quotes a slice of
+/// the engine's own log, so a long excerpt scrolls the headline off the top of
+/// the 24-row screen and a short one does not. Reading only the visible grid
+/// made every assertion below depend on that length — which is how `serve-74`
+/// passed locally and failed in CI on the same commit. The scrollback the
+/// emulator retains is what makes the length stop mattering.
 fn startup_exit_screen(world: &E2eWorld) -> (String, String) {
     let screen = world
         .tui
         .as_ref()
         .expect("no pty session for `rocm serve`")
-        .screen_text();
+        .transcript_text();
     (screen_without_whitespace(&screen), screen)
 }
 
@@ -3962,11 +3969,14 @@ async fn plant_gpu_fault_launch(world: &mut E2eWorld) {
 #[then("the deployment summary names the engine's fatal startup error")]
 #[then("the serve failure names the engine's fatal startup error")]
 async fn assert_gpu_fault_named(world: &mut E2eWorld) {
+    // `transcript_text`: see `startup_exit_screen` — the engine's log excerpt
+    // varies in length, so the headline's position on the visible screen is not
+    // fixed and reading only that grid makes this assertion depend on it.
     let screen = world
         .tui
         .as_ref()
         .expect("no interactive serve summary")
-        .screen_text();
+        .transcript_text();
     // Whitespace-insensitive: the note is long and the 80-column PTY wraps it.
     let flattened = screen_without_whitespace(&screen);
     assert!(
@@ -3997,11 +4007,15 @@ async fn assert_gpu_fault_named(world: &mut E2eWorld) {
 #[then("the deployment summary does not blame GPU memory")]
 #[then("the serve failure does not blame GPU memory")]
 async fn assert_gpu_fault_is_not_blamed_on_memory(world: &mut E2eWorld) {
+    // `transcript_text` matters more here than for a positive assertion: on the
+    // visible grid alone, an out-of-memory sentence that scrolled off the top
+    // reads as absent, so this would pass for the wrong reason. Against the
+    // retained transcript it has to actually never have been written.
     let screen = world
         .tui
         .as_ref()
         .expect("no interactive serve summary")
-        .screen_text();
+        .transcript_text();
     let flattened = screen_without_whitespace(&screen);
     assert!(
         !flattened.contains("ranoutofGPUmemory") && !flattened.contains("--gpu-memory-utilization"),
