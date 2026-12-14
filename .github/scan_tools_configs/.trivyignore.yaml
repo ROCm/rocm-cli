@@ -8,8 +8,8 @@
 
 misconfigurations:
   # tests/remote-ssh/Dockerfile is a throwaway sshd stand-in for a remote GPU
-  # machine, built and run only by the remote scenarios (tests/remote-ssh/run.sh)
-  # and never published. It has to run as root (sshd, adduser/chpasswd, root's
+  # machine, built and run only by the remote scenarios and `cargo xtask
+  # remote-ssh` (xtask/src/remote_ssh.rs) and never published. It has to run as root (sshd, adduser/chpasswd, root's
   # authorized_keys) and listen on port 22, because the point is to exercise a
   # real OpenSSH server the way `rocm remote` meets one.
   - id: AVD-DS-0002 # image user should not be 'root'

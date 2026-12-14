@@ -201,6 +201,32 @@ async fn then_both_listed(world: &mut E2eWorld) {
     assert!(said.contains("- phone"), "{said}");
 }
 
+/// The lines of one machine's entry in the targets listing: its `- <name>` line
+/// and the indented lines under it, up to the next entry. `online: yes` is printed
+/// for every online machine, so a check over the whole listing would be satisfied
+/// by the phone alone; this reads only the one entry.
+fn listing_entry(listing: &str, machine: &str) -> Vec<String> {
+    let header = format!("- {machine}");
+    listing
+        .lines()
+        .skip_while(|line| line.trim_end() != header)
+        .take_while(|line| line.trim_end() == header || line.starts_with(' '))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[then("the GPU machine is listed as online")]
+async fn then_online_listed(world: &mut E2eWorld) {
+    let said = said(world);
+    let entry = listing_entry(&said, "gpu-box");
+    assert!(!entry.is_empty(), "gpu-box has no entry in:\n{said}");
+    assert!(
+        entry.iter().any(|line| line.trim() == "online: yes"),
+        "gpu-box is not reported online in its own entry:\n{}",
+        entry.join("\n")
+    );
+}
+
 #[then("the listing says it is not a readiness check")]
 async fn then_not_readiness(world: &mut E2eWorld) {
     let said = said(world);
@@ -466,9 +492,9 @@ fn start_remote_machine_variant(world: &E2eWorld, include_rocm_cli: bool) -> Rem
     // Retried rather than assumed: `free_port` closes its listener before
     // docker binds, and this lane runs scenarios 64-way concurrent, so the
     // port can be taken in between. Letting docker pick (`-p 127.0.0.1:0:22`)
-    // would close the gap outright, but `tests/remote-ssh/run.sh` documents
-    // that some Docker setups do not forward ephemeral publications to the
-    // host at all — so the explicit port stays and the race is handled by
+    // would close the gap outright, but `start_on_a_free_port` in
+    // `xtask/src/remote_ssh.rs` documents that some Docker setups do not forward
+    // ephemeral publications to the host at all — so the explicit port stays and the race is handled by
     // trying again with a different one.
     let (container, port) = start_on_a_free_port(tag);
     let mut machine = RemoteMachine {
@@ -636,8 +662,36 @@ fn current_session(world: &mut E2eWorld) -> String {
 #[then("the user is given an endpoint and a credential")]
 async fn then_endpoint_and_credential(world: &mut E2eWorld) {
     let said = said(world);
-    assert!(said.contains("endpoint: http://gpu-box."), "{said}");
+    assert!(
+        said.contains("endpoint: http://gpu-box.example-tailnet.ts.net:8000/v1"),
+        "{said}"
+    );
     assert!(said.contains("api key:"), "{said}");
+}
+
+#[then("the user is told which machine is serving")]
+async fn then_told_which_machine_serves(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(said.contains("Model serving on gpu-box"), "{said}");
+}
+
+#[then("the credential reached the model without appearing in its arguments")]
+async fn then_credential_by_stdin(world: &mut E2eWorld) {
+    // The credential must have arrived by stdin, not on a command line either
+    // machine exposes in its process table. The stand-in `rocm` records the key it
+    // was handed in the environment and the arguments of its last `serve`: the
+    // last command of any kind would be a later `services list`, which says
+    // nothing about where the key went.
+    let recorded_argv = machine(world).exec(&["cat", "/var/lib/fake-rocm/last-serve-argv"]);
+    let recorded_key = machine(world).exec(&["cat", "/var/lib/fake-rocm/last-api-key"]);
+    assert!(
+        !recorded_key.is_empty(),
+        "no credential reached the model; argv was '{recorded_argv}'"
+    );
+    assert!(
+        !recorded_argv.contains(recorded_key.trim_end()),
+        "the credential '{recorded_key}' appears in the model's arguments: '{recorded_argv}'"
+    );
 }
 
 #[then("the user is told the endpoint is reachable by the whole network")]
@@ -1000,6 +1054,15 @@ async fn then_model_healthy_endpoint_gone(world: &mut E2eWorld) {
     assert!(said.contains("endpoint published: no"), "{said}");
 }
 
+#[then("re-publishing is the suggested fix")]
+async fn then_republish_suggested(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(
+        said.contains("rocm remote attach"),
+        "a withdrawn endpoint must be reported with the command that restores it:\n{said}"
+    );
+}
+
 #[then("the endpoint is restored without restarting the model")]
 async fn then_endpoint_restored(world: &mut E2eWorld) {
     let said = said(world);
@@ -1095,5 +1158,59 @@ async fn then_stop_hint_clears_the_service(world: &mut E2eWorld) {
     assert!(
         !listing.contains(service_id),
         "the service must be gone from the remote's own listing after running the hint:\n{listing}"
+    );
+}
+
+// ── The Funnel guard ───────────────────────────────────────────────
+
+#[given("Tailscale Funnel is allowed on port 443 of that machine")]
+async fn given_funnel_allowed(world: &mut E2eWorld) {
+    // Written by the machine's own Tailscale stand-in, which keys `AllowFunnel`
+    // the way the daemon does, so the CLI has to read the real shape.
+    machine(world).exec(&["tailscale", "funnel", "--tcp=443", "on"]);
+}
+
+#[when("the user serves a model on that machine over port 443")]
+async fn when_serve_over_funnel_port(world: &mut E2eWorld) {
+    let env = world.remote_env.clone();
+    run_remote(
+        world,
+        &[
+            "remote",
+            "serve",
+            "gpu-box",
+            "test-model",
+            "--tailnet-port",
+            "443",
+        ],
+        &env,
+    );
+}
+
+#[then("the user is told publishing is refused because Funnel is allowed on that port")]
+async fn then_refused_over_funnel(world: &mut E2eWorld) {
+    let said = said(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "publishing over a Funnel-exposed port went through:\n{said}"
+    );
+    assert!(said.contains("Tailscale Funnel allowed"), "{said}");
+}
+
+#[then("the way to turn Funnel off is named")]
+async fn then_funnel_way_out_named(world: &mut E2eWorld) {
+    let said = said(world);
+    assert!(said.contains("tailscale funnel --tcp=443 off"), "{said}");
+}
+
+#[then("nothing was published on the machine")]
+async fn then_nothing_published_on_machine(world: &mut E2eWorld) {
+    // `TCPForward` is what a forward looks like in the serve config, so its
+    // absence says nothing was published, whichever port it was meant for.
+    let config = machine(world).exec(&["tailscale", "serve", "status", "--json"]);
+    assert!(
+        !config.contains("\"TCPForward\""),
+        "an endpoint was published in spite of the refusal:\n{config}"
     );
 }
