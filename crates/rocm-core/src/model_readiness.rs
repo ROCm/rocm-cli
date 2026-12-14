@@ -78,6 +78,23 @@ pub enum ModelVerdict {
     Undetermined,
 }
 
+impl ModelVerdict {
+    /// Every verdict, in declaration order.
+    ///
+    /// `pub` only so the rocm-doctor skill's drift guard
+    /// (`tests/e2e-cucumber/tests/skill_reference_values.rs`) can compare the
+    /// names `reference.md` lists with the ones the CLI serializes; hidden from
+    /// the docs because it is not an API to build on. A variant left out of
+    /// this list is left out of that comparison, so a new one joins it here.
+    #[doc(hidden)]
+    pub const ALL: [Self; 4] = [
+        Self::Ready,
+        Self::Degraded,
+        Self::Blocked,
+        Self::Undetermined,
+    ];
+}
+
 /// Why no verdict about the model could be reached.
 ///
 /// Serialized so a caller can tell a local misconfiguration (the first two) from
@@ -1397,6 +1414,35 @@ pub fn render_model_readiness_text(readiness: &ModelReadiness) -> String {
 mod tests {
     use super::*;
     use crate::builtin_model_recipe_registry;
+
+    /// The verdict names `rocm diagnose --model --json` writes, which the
+    /// rocm-doctor skill's `reference.md` lists for an agent to act on.
+    /// `skill_reference_values.rs` holds that list to `ModelVerdict::ALL` run
+    /// through serde; this holds serde to these names. The `match` is exhaustive
+    /// on purpose: a new variant does not compile until it names its spelling
+    /// (and, by the comment on `ALL`, joins the list).
+    #[test]
+    fn model_verdicts_serialize_to_their_snake_case_names() {
+        for verdict in ModelVerdict::ALL {
+            let name = match verdict {
+                ModelVerdict::Ready => "ready",
+                ModelVerdict::Degraded => "degraded",
+                ModelVerdict::Blocked => "blocked",
+                ModelVerdict::Undetermined => "undetermined",
+            };
+            assert_eq!(
+                serde_json::to_value(verdict).unwrap(),
+                serde_json::json!(name),
+                "{verdict:?}"
+            );
+        }
+        for (at, verdict) in ModelVerdict::ALL.iter().enumerate() {
+            assert!(
+                !ModelVerdict::ALL[at + 1..].contains(verdict),
+                "ALL lists {verdict:?} twice"
+            );
+        }
+    }
 
     /// A recipe with a minimum far above anything a test host offers, so the
     /// "would have been blocked" premise of the unreadable-catalog test cannot
