@@ -86,6 +86,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
             family,
             python_version,
             dry_run,
+            verbose,
             yes,
             approve_replacing_active_default,
         } => {
@@ -118,17 +119,17 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                 ),
             ) {
                 Ok(result) => {
-                    let therock::SdkInstallResult {
-                        output,
-                        mutated,
-                        would_refuse,
-                    } = result;
-                    let finalized = if mutated {
+                    let finalized = if result.mutated {
                         finalize_successful_sdk_install(&paths)?
                     } else {
                         None
                     };
-                    print!("{output}");
+                    print!("{}", result.report(verbose));
+                    let therock::SdkInstallResult {
+                        mutated,
+                        would_refuse,
+                        ..
+                    } = result;
                     // A preview the real install would refuse prints its plan and
                     // then fails, so a script cannot take it for an installable plan.
                     if let Some(reason) = would_refuse {
@@ -144,8 +145,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                         );
                         bail!("dry-run: a real install would fail: {reason}");
                     }
-                    if let Some(finalized) = &finalized {
-                        print_sdk_install_success(finalized);
+                    if finalized.is_some() {
                         // The SDK runtime wheel bundles PyTorch, whose ROCm build
                         // links against libatomic.so.1 and the system numactl
                         // runtime (libnuma.so.1 / libnuma_1.2). Ensure both are
@@ -184,6 +184,12 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                             )
                         },
                     )?;
+                    // After the engine step, so the summary is the last thing a
+                    // successful install prints. An install that left a runtime
+                    // unable to open a device fails above and prints no success.
+                    if let Some(finalized) = &finalized {
+                        print_sdk_install_success(finalized);
+                    }
                 }
                 Err(error) => {
                     record_cli_audit_event(

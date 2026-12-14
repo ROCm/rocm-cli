@@ -127,6 +127,12 @@ fn render_canonical_provenance(
 #[derive(Debug)]
 pub(crate) struct SdkInstallResult {
     pub output: String,
+    /// The lines of `output` a finished install prints even without
+    /// `--verbose`: what the install did that the user did not ask for or could
+    /// not see coming (a torch kept at their request, links made for WSL, a
+    /// disk-space warning). Everything else in `output` is the install's
+    /// metadata. Empty for a plan, which prints all of `output`.
+    pub notices: String,
     pub mutated: bool,
     /// Set only on a dry run: why a real install of this same request would be
     /// refused. The plan in `output` is still complete and already says so; the
@@ -139,6 +145,7 @@ impl SdkInstallResult {
     const fn plan(output: String) -> Self {
         Self {
             output,
+            notices: String::new(),
             mutated: false,
             would_refuse: None,
         }
@@ -148,16 +155,31 @@ impl SdkInstallResult {
     const fn refused_plan(output: String, reason: String) -> Self {
         Self {
             output,
+            notices: String::new(),
             mutated: false,
             would_refuse: Some(reason),
         }
     }
 
-    const fn installed(output: String) -> Self {
+    const fn installed(output: String, notices: String) -> Self {
         Self {
             output,
+            notices,
             mutated: true,
             would_refuse: None,
+        }
+    }
+
+    /// What `rocm install sdk` prints for this result. A finished install prints
+    /// its metadata only when `verbose`, because the summary that ends the
+    /// command is what tells the user the install worked. A plan, or an install
+    /// the user declined, prints everything it has: it has no summary, so the
+    /// text is the whole answer.
+    pub(crate) fn report(&self, verbose: bool) -> &str {
+        if self.mutated && !verbose {
+            &self.notices
+        } else {
+            &self.output
         }
     }
 }
@@ -590,6 +612,7 @@ fn install_wheel_runtime(
         }),
     };
     let mut output = String::new();
+    let mut notices = String::new();
     write_wheel_plan(&mut output, &plan);
     if dry_run {
         write_dry_run_tail(&mut output, &plan);
@@ -729,6 +752,7 @@ fn install_wheel_runtime(
     }
     if let Some(line) = kept_torch::install_line(planned_kept.as_ref(), kept.as_ref()) {
         let _ = writeln!(output, "{line}");
+        let _ = writeln!(notices, "{line}");
     }
     let install_specs = kept_torch::install_specs(&wheel_composition.package_specs, kept.as_ref());
 
@@ -766,7 +790,7 @@ fn install_wheel_runtime(
         probe_rocm_sdk_runtime_for_target(&env_python, Some(device_target.as_str()))
             .context("TheRock packages did not expose a usable rocm_sdk runtime")?;
     validate_rocm_sdk_runtime_probe(&rocm_sdk_probe)?;
-    report_runtime_librocdxg_link(&mut output, &rocm_sdk_probe);
+    report_runtime_librocdxg_link(&mut output, &mut notices, &rocm_sdk_probe);
     let installed_version = rocm_sdk_probe
         .rocm_sdk_version
         .clone()
@@ -823,7 +847,7 @@ fn install_wheel_runtime(
         let _ = writeln!(output, "  rocm_sdk_target_family: {target_family}");
     }
     let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(SdkInstallResult::installed(output))
+    Ok(SdkInstallResult::installed(output, notices))
 }
 
 /// On WSL the runtime's HSA runtime opens `librocdxg.so`, which the wheel does
@@ -831,11 +855,24 @@ fn install_wheel_runtime(
 /// the runtime's own copy into the library directories the probe recorded and
 /// write one report line per copy. The WSL gate is read inside
 /// `link_installed_runtime_copies`, so the install cannot pass a wrong answer.
-fn report_runtime_librocdxg_link(output: &mut String, probe: &RocmSdkPythonProbe) {
-    write_librocdxg_report(
+fn report_runtime_librocdxg_link(
+    output: &mut String,
+    notices: &mut String,
+    probe: &RocmSdkPythonProbe,
+) {
+    // The lines say what the install changed on the user's machine, so they are
+    // notices, kept in a default install's output. The linking runs once and
+    // its lines go to both.
+    write_librocdxg_notices(
         output,
+        notices,
         rocm_core::runtime_rocdxg::link_installed_runtime_copies(&librocdxg_dirs(probe)),
     );
+}
+
+fn write_librocdxg_notices(output: &mut String, notices: &mut String, lines: Vec<String>) {
+    write_librocdxg_report(output, lines.clone());
+    write_librocdxg_report(notices, lines);
 }
 
 /// [`report_runtime_librocdxg_link`] with the WSL gate supplied, so the unit tests
@@ -985,6 +1022,7 @@ fn install_tarball_runtime(
     let cache_path = paths.cache_dir.join("therock").join(&artifact.file_name);
 
     let mut output = String::new();
+    let mut notices = String::new();
     let _ = writeln!(output, "sdk install");
     render_canonical_provenance(
         &mut output,
@@ -1075,6 +1113,7 @@ fn install_tarball_runtime(
 
     if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
         let _ = writeln!(output, "  {warning}");
+        let _ = writeln!(notices, "  {warning}");
     }
 
     let download_label = format!("Downloading {}…", artifact.file_name);
@@ -1122,7 +1161,7 @@ fn install_tarball_runtime(
 
     let _ = writeln!(output, "  extracted: {}", install_root.display());
     let _ = writeln!(output, "  manifest: {}", manifest_path.display());
-    Ok(SdkInstallResult::installed(output))
+    Ok(SdkInstallResult::installed(output, notices))
 }
 
 /// Identify a wheel runtime by channel, version, AND the exact composition it
@@ -1262,6 +1301,43 @@ fn slugify(value: &str) -> String {
 mod tests {
     use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
+
+    /// A finished install prints its notices and keeps the metadata for
+    /// `--verbose`. A plan, and an install the user declined, have no summary
+    /// after them, so they print everything they have either way.
+    #[test]
+    fn a_finished_install_prints_only_its_notices_unless_verbose() {
+        let installed = SdkInstallResult::installed(
+            "sdk install\n  package_specs: rocm\n  torch_kept: torch 2.9\n".to_owned(),
+            "  torch_kept: torch 2.9\n".to_owned(),
+        );
+        assert_eq!(installed.report(false), "  torch_kept: torch 2.9\n");
+        assert_eq!(installed.report(true), installed.output);
+
+        let plan = SdkInstallResult::plan("sdk install\n  mode: dry-run\n".to_owned());
+        assert_eq!(plan.report(false), plan.output);
+        assert_eq!(plan.report(true), plan.output);
+        let refused = SdkInstallResult::refused_plan(
+            "sdk install\n  dry_run_refusal: no target\n".to_owned(),
+            "no target".to_owned(),
+        );
+        assert_eq!(refused.report(false), refused.output);
+    }
+
+    /// What the WSL link step did to the user's machine is a notice: it reaches
+    /// the default output as well as the full report.
+    #[test]
+    fn the_librocdxg_lines_are_written_to_the_report_and_to_the_notices() {
+        let (mut output, mut notices) = (String::new(), String::new());
+        write_librocdxg_notices(
+            &mut output,
+            &mut notices,
+            vec!["librocdxg: linked /a to the runtime's own copy".to_owned()],
+        );
+        let line = "  librocdxg: linked /a to the runtime's own copy\n";
+        assert_eq!(output, line);
+        assert_eq!(notices, line);
+    }
 
     /// The install report links the probe's library directories when the host is
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both

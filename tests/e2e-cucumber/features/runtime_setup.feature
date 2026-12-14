@@ -10,12 +10,24 @@ Feature: Runtime configuration
   # disagree: what the install recorded, and what the diagnostic tells the user
   # it recorded. The toolchain is now something a user can end up without, so
   # `rocm examine` staying silent about it is its own defect.
+  #
+  # ROCMAI-780. This is also the one real install that runs with no flag, so it
+  # is where a plain `rocm install sdk` is held to ending with a summary that
+  # says which version and target is now active, and to leaving the package plan
+  # out: a first-run user could not tell from 30-odd lines of metadata that the
+  # install had worked. The summary's version and target are compared with what
+  # `rocm runtimes list` shows for the active runtime, so a summary of the right
+  # shape over a runtime that was never activated fails. Scenario
+  # `runtime-install-sdk-verbose-ends-with-the-summary` holds `--verbose` to the
+  # same ending with the plan present.
   @id:runtime-install-sdk-active @requires-gpu @nightly
   Scenario: runtime-01 - Installing the SDK makes it the active runtime
     Given a machine with no CLI-managed runtimes
     When the user installs the SDK
     Then a runtime is registered
     And the runtime is set as active
+    And the install ends by naming what was installed as the active runtime and what to run next
+    And the install output leaves out the package plan
     And the runtime includes an inference engine
     And the runtime excludes the compiler toolchain
     And the inspection reports the active runtime has no compiler toolchain
@@ -933,3 +945,38 @@ Feature: Runtime configuration
     And the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up
     And the recording uv was asked to compile the package versions
     And the preview installed no runtime
+
+  # ROCMAI-780. A finished install now prints a short summary unless `--verbose`
+  # asks for the metadata, so the flag has to be findable where a user looks for
+  # it. The help also says a preview always shows its plan, which is a claim
+  # about behavior: `runtime-install-preview-verbose-prints-the-plan` proves it.
+  # No runtime state is needed, so this runs on the mock lane.
+  @id:runtime-install-sdk-help-offers-verbose
+  Scenario: runtime-42 - Stating in --help what --verbose adds to an SDK install
+    When the user asks for SDK install help
+    Then the help offers a flag that adds the install's details and says a preview always shows its plan
+
+  # ROCMAI-780. The plan is what a preview exists to show, so asking for details
+  # changes nothing about it: the same source, index and layout lines print, and
+  # nothing claims an install happened. The preview of therock-next-01 is the
+  # same request without the flag. No uv is installed on purpose: the plan is
+  # then partly unresolved, which still prints every line asserted here and
+  # needs no download.
+  @id:runtime-install-preview-verbose-prints-the-plan
+  Scenario: runtime-43 - Previewing an SDK install with --verbose still prints the whole plan
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    When the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details
+    Then the preview resolves the ROCm 10 pip index
+    And the preview reports the next source layout generation
+    And the preview is marked as a dry run and claims nothing was installed
+
+  # ROCMAI-780. The ending is the same with the flag as without it: a user who
+  # asks for the details still gets told, last, what was installed and what to do
+  # next. Reinstalls over an active runtime like runtime-12, and is on its lane
+  # for the same reason: a real second SDK install.
+  @id:runtime-install-sdk-verbose-ends-with-the-summary @requires-gpu @nightly
+  Scenario: runtime-44 - An SDK install run with --verbose prints its details and still ends with the summary
+    Given a managed runtime is active
+    When the user reinstalls the SDK with --yes and asks for its details
+    Then the install output carries the package plan and the folders it wrote
+    And the install ends by naming what was installed as the active runtime and what to run next

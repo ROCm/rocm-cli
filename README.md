@@ -1177,7 +1177,7 @@ variable it changes, it stops before changing anything, also with exit 4. Under
 rocm install sdk    [--channel release|nightly] [--format wheel|tarball]
                     [--version x.y.z | --build-date YYYY-MM-DD]
                     [--family gfx1100] [--prefix PATH] [--devel] [--dry-run]
-                    [--python-version X.Y]
+                    [--python-version X.Y] [--verbose]
                     [--approve-replacing-active-default] [--yes]
 
 rocm install driver [--dkms] [--yes] [--dry-run] [--reconcile]
@@ -1190,6 +1190,14 @@ rocm update         [--apply] [--runtime KEY] [--activate] [--dry-run]
 by ROCm CLI. Without `--version` it installs the newest stable release, ROCm 10
 or newer, and a pin installs an earlier one: a ROCm 7 release, for example. The
 steps under ROCm 10 and newer, below, say what that layout needs.
+
+When it finishes, `install sdk` ends with a short summary: the ROCm SDK version
+and GPU target it installed, that this is now the active runtime, and the next
+command to run. Anything the install did to your machine that you did not ask
+for, such as keeping a PyTorch you asked it to keep, is printed before the
+summary. Pass `--verbose` to also print the install's details: where the
+packages came from, the resolved package list, and the folders and manifest it
+wrote. `--dry-run` prints the whole plan, with or without `--verbose`.
 
 To remove ROCm CLI and what it manages, see
 [Logs and cleanup](#logs-and-cleanup).
@@ -1589,7 +1597,7 @@ without taking `--restart-services` themselves, so the note names the
 whatever was just run.
 
 On a WSL2 host, `activate`, `rollback`, `rocm update --apply --activate`,
-`rocm install sdk` and a Lemonade `rocm serve` end with a one-line `warning:` (on
+`rocm install sdk` and a Lemonade `rocm serve` print a one-line `warning:` (on
 stderr for `serve`) when the runtime is ROCm SDK 10.2.0, which loaded models far
 more slowly than 10.1.0 on the host it was measured on. It names
 `rocm install sdk --version 10.1.0` and `rocm runtimes activate <runtime-key>` as
