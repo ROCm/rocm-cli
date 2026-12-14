@@ -243,6 +243,8 @@ fn reject_overriding_global_header(
 fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
     let mut package = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     let mut members = Vec::new();
+    // Whether the last record read was a global header, with no entry after it yet.
+    let mut ends_in_global_header = false;
     for entry in package.entries()? {
         let mut entry = entry?;
         let kind = match entry.header().entry_type() {
@@ -260,17 +262,27 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
             // A global header that overrides what is judged is refused first.
             EntryType::XGlobalHeader => {
                 reject_overriding_global_header(&mut entry)?;
+                ends_in_global_header = true;
                 continue;
             }
             EntryType::XHeader => continue,
             _ => Kind::Other,
         };
+        ends_in_global_header = false;
         members.push(Member {
             name: String::from_utf8_lossy(&entry.path_bytes()).into_owned(),
             kind,
             size: entry.size(),
             mode: entry.header().mode()?,
         });
+    }
+    // `tarfile` fetches the entry a pax header precedes and fails when the archive
+    // ends first ("end of file header"), so an archive cut off there was rejected.
+    if ends_in_global_header {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "a pax global header is the last record, with no entry after it",
+        ));
     }
     Ok(members)
 }
@@ -1079,6 +1091,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_pax_global_header_with_no_entry_after_it_is_rejected() {
+        // `tarfile` failed with "end of file header" on an archive that ends in one,
+        // and accepted the same bundle without it. A header in front of the bundle,
+        // with entries after it, is the case `a_pax_global_header_is_metadata_not_a_member`
+        // accepts.
+        let dir = tempfile::tempdir().expect("scratch");
+        let build = |trailing_header: bool| {
+            tar_in(dir.path(), |builder| {
+                add_tar_directory(builder, "root");
+                for required in LINUX_REQUIRED {
+                    add_tar_file(
+                        builder,
+                        "root",
+                        required,
+                        LINUX_EXECUTABLES.contains(required),
+                    );
+                }
+                if trailing_header {
+                    add_tar_pax_global_header(builder, &[("comment", "global")]);
+                }
+            })
+        };
+        validate_archive_contents(&build(false)).expect("the bundle alone is valid");
+        let text = message(&build(true));
+        assert!(
+            text.contains(
+                "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: a pax global \
+                 header is the last record, with no entry after it"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
