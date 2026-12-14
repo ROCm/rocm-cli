@@ -73,7 +73,7 @@ use regex::Regex;
 use crate::verify_dist_archive::validate_archive_contents;
 use crate::verify_dist_trust::{
     Env, REQUIRE_PRODUCTION_TRUST_ENV, REQUIRE_SIGNATURE_ENV, Verify, env_is_truthy,
-    resolve_verification, validate_production_trust, verify_signature,
+    is_python_space, resolve_verification, validate_production_trust, verify_signature,
 };
 
 const ARCHIVE_SUFFIXES: [&str; 2] = [".tar.gz", ".zip"];
@@ -349,13 +349,6 @@ fn validate_rocm_release_asset_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether Python's `str.isspace` holds for `ch`. It is Unicode's `White_Space` and
-/// the four ASCII separators U+001C to U+001F, which Rust's `char::is_whitespace`
-/// leaves out.
-fn is_python_space(ch: char) -> bool {
-    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
-}
-
 /// Whether Python's `str.splitlines` ends a line at `ch`: more than the newline
 /// that `str::lines` ends one at.
 const fn is_python_line_break(ch: char) -> bool {
@@ -528,7 +521,7 @@ mod tests {
     use crate::verify_dist_archive::fixtures::{
         add_tar_file, create_test_tar, create_test_zip, finish_tar, new_tar,
     };
-    use crate::verify_dist_trust::fixtures::env_of;
+    use crate::verify_dist_trust::fixtures::{PYTHON_SPACE, env_of};
     use crate::verify_dist_trust::{SIGNING_PUBLIC_KEY_ENV, SIGNING_PUBLIC_KEY_PATH_ENV};
 
     /// The file name of a path a test made, which is UTF-8.
@@ -1444,6 +1437,64 @@ mod tests {
             false,
         );
         assert!(run.verified.is_empty());
+    }
+
+    #[test]
+    fn a_trigger_wrapped_in_any_python_space_still_makes_the_run_verify() {
+        // `truthy` in the script strips Python whitespace, U+001C to U+001F among it.
+        // A trigger that read false for `"\x1f1"` would let an unsigned dist pass
+        // where the script demanded verification.
+        let dir = gate_dist();
+        let key_dir = tempfile::tempdir().expect("scratch");
+        let key = key_dir.path().join("present-public-key.pem");
+        fs::write(&key, INLINE_PEM).expect("key");
+        let key_text = key.to_str().expect("utf-8 path");
+        for trigger in [REQUIRE_SIGNATURE_ENV, REQUIRE_PRODUCTION_TRUST_ENV] {
+            for space in PYTHON_SPACE {
+                let value = format!("{space}1{space}");
+                let run = run_cli(
+                    dir.path(),
+                    &[],
+                    &[(SIGNING_PUBLIC_KEY_PATH_ENV, key_text), (trigger, &value)],
+                    false,
+                );
+                assert_eq!(
+                    run.verified.len(),
+                    1,
+                    "{trigger}={value:?} did not make the run verify"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_environment_and_the_sidecar_strip_the_same_whitespace() {
+        // One function decides what space is for both: a character that separates the
+        // words of a sidecar line also strips off a flag, and no other does.
+        let dir = tempfile::tempdir().expect("scratch");
+        let sidecar = dir.path().join("a.tar.gz.sha256");
+        let digest = "a".repeat(64);
+        for code in 0..=0xffff_u32 {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            fs::write(&sidecar, format!("{digest}{ch}name.zip\n")).expect("sidecar");
+            let separates = matches!(
+                parse_sha256_sidecar(&sidecar),
+                Ok((_, Some(name))) if name == "name.zip"
+            );
+            let env = env_of(&[("X", &format!("{ch}1{ch}"))]);
+            // A line break ends the sidecar line instead of separating its words, so
+            // it is compared on the flag side alone.
+            if !is_python_line_break(ch) {
+                assert_eq!(separates, env_is_truthy(&env, "X"), "U+{code:04X}");
+            }
+            assert_eq!(
+                is_python_space(ch),
+                env_is_truthy(&env, "X"),
+                "U+{code:04X}"
+            );
+        }
     }
 
     #[test]

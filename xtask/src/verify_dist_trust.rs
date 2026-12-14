@@ -16,7 +16,7 @@
 //! to checking that a `.sig` file exists, which a signature from the wrong key,
 //! truncated or corrupted would also satisfy.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -57,8 +57,38 @@ pub(crate) struct SigningKey {
     pub(crate) source: String,
 }
 
-fn is_blank(value: &OsString) -> bool {
-    value.to_string_lossy().trim().is_empty()
+/// Whether Python's `str.isspace` holds for `ch`. It is Unicode's `White_Space` and
+/// the four ASCII separators U+001C to U+001F, which Rust's `char::is_whitespace`
+/// leaves out. Every place the gate strips or splits text the way the script did
+/// (an environment value here, a checksum sidecar in `verify_dist.rs`) uses this one
+/// function, so the two cannot disagree about which characters are space.
+pub(crate) fn is_python_space(ch: char) -> bool {
+    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
+}
+
+/// Whether `text.strip()` is empty in Python: nothing but [`is_python_space`].
+fn python_strip_is_empty(text: &str) -> bool {
+    text.chars().all(is_python_space)
+}
+
+/// The script's `truthy`: `value.strip().lower()` is `1`, `true`, `yes` or `on`.
+/// ASCII lowercasing is enough: no character outside ASCII lowercases to one of
+/// those letters or digits. This is the parsing for the two triggers; the
+/// `package` command's own [`crate::package::is_truthy`] trims with Rust's
+/// whitespace and is left as it is for its callers.
+fn python_truthy(text: &str) -> bool {
+    matches!(
+        text.trim_matches(is_python_space)
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Whether the value is blank as the script's `env_path` and `env_text` read it:
+/// `not value.strip()`. A blank value is what an unset GitHub secret expands to.
+pub(crate) fn is_blank(value: &OsStr) -> bool {
+    python_strip_is_empty(&value.to_string_lossy())
 }
 
 /// The variable as a path, or `None` when it is unset or blank. A blank value is
@@ -76,7 +106,7 @@ fn env_has_text(env: Env, name: &str) -> bool {
 
 /// Whether the variable holds a truthy value (`1`, `true`, `yes`, `on`).
 pub(crate) fn env_is_truthy(env: Env, name: &str) -> bool {
-    env(name).is_some_and(|value| crate::package::is_truthy(&value.to_string_lossy()))
+    env(name).is_some_and(|value| python_truthy(&value.to_string_lossy()))
 }
 
 /// Whether this run must cryptographically verify signatures.
@@ -271,6 +301,16 @@ pub(crate) mod fixtures {
             .collect();
         move |name: &str| map.get(name).cloned()
     }
+
+    /// Every character Python's `str.isspace` holds for (the CPython documentation's
+    /// definition, checked against `python3` over all code points when this was
+    /// written): the whitespace Rust's `trim` knows and U+001C to U+001F.
+    pub(crate) const PYTHON_SPACE: &[char] = &[
+        '\t', '\n', '\u{b}', '\u{c}', '\r', '\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}', ' ', '\u{85}',
+        '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{2028}',
+        '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}',
+    ];
 }
 
 #[cfg(test)]
@@ -278,7 +318,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::fixtures::env_of;
+    use super::fixtures::{PYTHON_SPACE, env_of};
     use super::*;
 
     const INLINE_PEM: &str = "-----BEGIN PUBLIC KEY-----\nself-test\n";
@@ -415,14 +455,74 @@ mod tests {
     }
 
     #[test]
-    fn the_truthy_vocabulary_is_the_packaging_one() {
-        for value in ["1", "true", "TRUE", " Yes ", "on"] {
+    fn python_space_is_exactly_the_characters_python_calls_whitespace() {
+        for code in 0..=0x10_ffff_u32 {
+            let Some(ch) = char::from_u32(code) else {
+                continue;
+            };
+            assert_eq!(
+                is_python_space(ch),
+                PYTHON_SPACE.contains(&ch),
+                "U+{code:04X}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_truthy_vocabulary_is_the_scripts() {
+        for value in ["1", "true", "TRUE", " Yes ", "on", "On\t", "\nTrUe\r\n"] {
             assert!(env_is_truthy(&env_of(&[("X", value)]), "X"), "{value:?}");
         }
-        for value in ["0", "false", "no", "off", "", "  "] {
+        for value in [
+            "0",
+            "false",
+            "no",
+            "off",
+            "",
+            "  ",
+            "\u{1f}",
+            "1 1",
+            "yes please",
+        ] {
             assert!(!env_is_truthy(&env_of(&[("X", value)]), "X"), "{value:?}");
         }
         assert!(!env_is_truthy(&env_of(&[]), "X"));
+        // Python's `strip()` takes every one of its whitespace characters off both
+        // ends, the four ASCII separators among them: Rust's `trim` leaves those on,
+        // which read `ROCM_CLI_REQUIRE_SIGNATURE="\x1f1"` as false.
+        for space in PYTHON_SPACE {
+            for core in ["1", "TRUE", "yes", "On"] {
+                let value = format!("{space}{core}{space}");
+                assert!(env_is_truthy(&env_of(&[("X", &value)]), "X"), "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_of_only_python_space_is_blank_and_falls_through() {
+        // The script's `env_path` and `env_text` fall through on `not value.strip()`.
+        let pem_only = |path_value: &str| {
+            env_of(&[
+                (SIGNING_PUBLIC_KEY_PATH_ENV, path_value),
+                (SIGNING_PUBLIC_KEY_ENV, INLINE_PEM),
+            ])
+        };
+        for space in PYTHON_SPACE {
+            let blank = format!("{space}{space}");
+            let key = resolve_signing_key(&pem_only(&blank), None).expect("falls through");
+            assert_eq!(key.path, None, "{blank:?} named a file");
+            assert_eq!(
+                key.source,
+                format!("${SIGNING_PUBLIC_KEY_ENV}"),
+                "{blank:?}"
+            );
+            // And a PEM that is only space is no key at all.
+            let env = env_of(&[(SIGNING_PUBLIC_KEY_ENV, &blank)]);
+            assert!(resolve_signing_key(&env, None).is_err(), "{blank:?}");
+        }
+        // Not blank: a value with anything else in it names a file.
+        let key = resolve_signing_key(&pem_only("\u{1f}k.pem"), None).expect("a path");
+        assert_eq!(key.path, Some(PathBuf::from("\u{1f}k.pem")));
     }
 
     fn trust_inputs(dir: &Path) -> Vec<(&'static str, String)> {

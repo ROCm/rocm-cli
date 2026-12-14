@@ -804,7 +804,9 @@ fn check_ci_public_key(
 ///
 /// An empty variable counts as absent; a variable naming a missing or empty file
 /// is an error. The blank case matches `verify-dist` exactly: its `env_path` and
-/// `env_has_text` both trim the value and treat what is left of nothing as unset,
+/// `env_has_text` both strip the value as Python does
+/// ([`crate::verify_dist_trust::is_blank`], which this reads too) and treat what is
+/// left of nothing as unset,
 /// which is the shape an unset GitHub secret takes when it expands to the empty
 /// string. Erroring on a whitespace-only path here while the gate fell through to
 /// the PEM would make the two disagree about which key is in use.
@@ -823,7 +825,7 @@ fn resolve_ci_public_key(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Op
         // operator meant, not silently fall through to the inline PEM. Lossy
         // replacement characters are not whitespace, so such a path still counts
         // as named.
-        if !raw.to_string_lossy().trim().is_empty() {
+        if !crate::verify_dist_trust::is_blank(&raw) {
             let path = PathBuf::from(&raw);
             let pem = std::fs::read_to_string(&path).with_context(|| {
                 format!(
@@ -844,8 +846,8 @@ fn resolve_ci_public_key(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Op
         }
     }
     Ok(lookup(CI_PUBLIC_KEY_PEM_ENV)
-        .map(|raw| raw.to_string_lossy().into_owned())
-        .filter(|value| !value.trim().is_empty()))
+        .filter(|raw| !crate::verify_dist_trust::is_blank(raw))
+        .map(|raw| raw.to_string_lossy().into_owned()))
 }
 
 #[expect(
@@ -2218,7 +2220,7 @@ mod tests {
 
         // Unset counts as absent -- the shape of an unset GitHub secret, which
         // expands to the empty string.
-        for blank in [None, Some(""), Some("   ")] {
+        for blank in [None, Some(""), Some("   "), Some("\u{1c}"), Some("\u{1f}")] {
             assert!(
                 resolve_ci_public_key(env(None, blank))
                     .expect("no key")
@@ -2227,10 +2229,18 @@ mod tests {
             );
         }
         // Same for the path variable, and whitespace counts as blank: verify-dist's
-        // `env_path` trims the value and falls through to the PEM, so erroring here
+        // `env_path` strips the value as Python does (U+001C to U+001F included)
+        // and falls through to the PEM, so erroring here
         // instead would make the two sides disagree about which key a release is
         // verified with.
-        for blank in [None, Some(""), Some("   "), Some("\t\n")] {
+        for blank in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("\t\n"),
+            Some("\u{1c}"),
+            Some("\u{1f}"),
+        ] {
             assert_eq!(
                 resolve_ci_public_key(env(blank, Some(SAMPLE)))
                     .unwrap_or_else(|e| panic!("blank path {blank:?} should not error: {e}"))
