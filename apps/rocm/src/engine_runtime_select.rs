@@ -1051,6 +1051,7 @@ mod tests {
         drop(listener);
 
         let mut checks = 0_u32;
+        let mut ticks = 0_u32;
         let started = std::time::Instant::now();
         let readiness = wait_for_service_http_ready_with_progress(
             "vllm",
@@ -1059,7 +1060,7 @@ mod tests {
             &|| "Qwen3-0.6B-GGUF".to_owned(),
             None,
             Duration::from_secs(45),
-            &mut |_elapsed| {},
+            &mut |_elapsed| ticks += 1,
             &mut || {
                 checks += 1;
                 // A fixed count, not derived from the wait's own internals:
@@ -1078,6 +1079,13 @@ mod tests {
         assert!(
             checks >= 2,
             "the liveness check must run at least until it reports the engine dead"
+        );
+        assert_eq!(
+            ticks,
+            checks - 1,
+            "still_alive must be checked before on_tick fires, so the iteration \
+             that reports the engine dead must not tick for it — a regression \
+             moving the check below on_tick would leave ticks == checks"
         );
         assert!(
             started.elapsed() < Duration::from_secs(5),
