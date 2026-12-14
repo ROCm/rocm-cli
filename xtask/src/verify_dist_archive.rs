@@ -35,6 +35,41 @@
 //! that states a size, and a GNU sparse entry. An entry's type is read as `tarfile`
 //! reads it as well: a NUL type byte with a trailing slash on the header's own name is
 //! a directory.
+//!
+//! # The invariant the reader is built on
+//!
+//! A name the gate compares, counts or joins is the same string to the script's
+//! Python reader, or the archive is refused. The gate never takes a name from the
+//! `tar` or `zip` crate's own decoding where that can differ from Python's: it
+//! builds the name from the raw bytes by rules that are `tarfile`'s and
+//! `zipfile`'s own, or a refusal. The reader can be checked against this list as a
+//! whole:
+//!
+//! - **Every member name is valid UTF-8 and holds no NUL**, in a tar and in a zip
+//!   (`utf8_member_name`, `zip_member_name`). `tarfile` reads a name with
+//!   `surrogateescape` and keeps two names that differ only in a byte that is not
+//!   UTF-8 apart, where a lossy copy gives both one `U+FFFD` (and two such roots
+//!   one directory); `zipfile` ends a name at its first NUL, where the crate keeps
+//!   it (and two names that differ after it are a repeated path).
+//! - **A tar name is built as `tarfile` builds it**: the header name, the ustar
+//!   `prefix` (whatever the magic) and a GNU long name each end at their first NUL;
+//!   the prefix is joined to the header name; a long name replaces the result; a pax
+//!   `path` replaces that only when it agrees with the long name.
+//! - **A zip name is ASCII, or flagged as UTF-8 and valid UTF-8.** `zipfile` reads
+//!   an unflagged name as cp437 and the crate reads it as UTF-8 when it can, so a
+//!   non-ASCII unflagged name is two different strings. A name does not end in a
+//!   backslash, which is a directory to `zipfile` on a Windows host and a file on a
+//!   Linux one, and its entry has no Unicode Path extra field, which the Python
+//!   versions that read it (3.13 does) apply to the name and the crate applies too.
+//! - **Type and size are read as `tarfile` reads them**, or the archive is refused,
+//!   as listed above.
+//! - **What is then compared is the normalised name** (`normalized_archive_name`, a
+//!   port of the script's): `\` is `/`, `.` and `..` components collapse, and an
+//!   empty, absolute, `..` or drive-qualified path is refused. Case, trailing dots
+//!   and spaces and Unicode normalisation are not judged, as the script did not.
+//!
+//! The names of the files around the archive (the archive itself, its sidecars and
+//! the other files in `dist`) follow the same rule in [`crate::verify_dist`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -43,7 +78,8 @@ use std::path::Path;
 use anyhow::{Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
 use tar::EntryType;
-use zip::ZipArchive;
+use zip::read::ZipFile;
+use zip::{ExtraField, ZipArchive};
 
 /// Files every Linux bundle must carry. First-party engines are built into
 /// `rocm`, so no `rocm-engine-*` binary is part of the shipped bundle.
@@ -396,6 +432,29 @@ fn plain_number(value: &[u8]) -> Option<u64> {
     std::str::from_utf8(value).ok()?.parse().ok()
 }
 
+/// A tar name as the string the gate compares, counts and joins, which must be the
+/// same string to `tarfile`.
+///
+/// A header name, a ustar prefix and a GNU long name end at their first NUL, as
+/// `tarfile` ends them, so a NUL can only remain in a pax `path`, which `tarfile`
+/// keeps whole. And `tarfile` reads a name with `surrogateescape`, which keeps the
+/// bytes of one that is not UTF-8 apart: two roots that differ only in such a byte
+/// are two roots to it, and one `U+FFFD` root to a lossy copy.
+fn utf8_member_name(bytes: Vec<u8>) -> std::io::Result<String> {
+    if bytes.contains(&0) {
+        return Err(invalid_pax(format!(
+            "the name {:?} holds a NUL byte",
+            String::from_utf8_lossy(&bytes)
+        )));
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        invalid_pax(format!(
+            "the name {:?} is not valid UTF-8",
+            String::from_utf8_lossy(error.as_bytes())
+        ))
+    })
+}
+
 /// The member a header describes, with what the extension records before it say.
 ///
 /// The name is read as `tarfile` reads it: the header's own name up to its first
@@ -481,7 +540,7 @@ fn read_member(
         )));
     }
     Ok(Member {
-        name: String::from_utf8_lossy(&name).into_owned(),
+        name: utf8_member_name(name)?,
         kind,
         size,
         mode: header.mode()?,
@@ -572,13 +631,57 @@ struct ZipMembers {
     repeats_a_name: bool,
 }
 
+/// The bit of a zip entry's flags that says its name is UTF-8.
+const ZIP_UTF8_NAME_FLAG: u16 = 1 << 11;
+
+/// The name a zip entry is judged under, taken only when it is the same string to
+/// the script's `zipfile`.
+///
+/// `zipfile` ends a name at its first NUL, reads it as UTF-8 only when the entry's
+/// UTF-8 flag is set and as cp437 otherwise (a failure when the flag is set and the
+/// name is not UTF-8), turns a backslash into a separator only on a Windows host,
+/// and, in the versions that read the Info-ZIP Unicode Path extra field (this
+/// host's does), replaces the name with it when its CRC matches. The `zip` crate
+/// decodes a name as UTF-8 when it can and as cp437 when it cannot, whatever the
+/// flag, keeps a NUL, and applies the extra field too. A name that is ASCII, or
+/// flagged and valid UTF-8, without a NUL, is one string to both. Anything else is
+/// refused, rather than judged under one of two names.
+fn zip_member_name(entry: &ZipFile<'_, File>) -> anyhow::Result<String> {
+    let raw = entry.name_raw();
+    let shown = String::from_utf8_lossy(raw);
+    if entry
+        .extra_data_fields()
+        .any(|field| matches!(field, ExtraField::UnicodePath(_)))
+    {
+        bail!(
+            "the zip entry {shown:?} carries a Unicode Path extra field, which `zipfile` may read as its name"
+        );
+    }
+    if raw.contains(&0) {
+        bail!("the zip entry {shown:?} has a NUL in its name, where `zipfile` ends the name");
+    }
+    // A name ending in a backslash is a file to `zipfile` on a Linux host and a
+    // directory on a Windows one, so it has no single reading.
+    if raw.ends_with(b"\\") {
+        bail!("the zip entry {shown:?} has a name that ends in a backslash");
+    }
+    let flagged = entry.flags().as_u16() & ZIP_UTF8_NAME_FLAG != 0;
+    if !flagged && !raw.is_ascii() {
+        bail!(
+            "the zip entry {shown:?} has a name that is not ASCII and is not flagged as UTF-8, which `zipfile` reads as cp437"
+        );
+    }
+    String::from_utf8(raw.to_vec())
+        .map_err(|_| anyhow!("the zip entry {shown:?} has a name that is not valid UTF-8"))
+}
+
 fn read_zip_members(archive: &Path) -> anyhow::Result<ZipMembers> {
     let mut package = ZipArchive::new(File::open(archive)?)?;
     let repeats_a_name = package.has_duplicate_names();
     let mut members = Vec::new();
     for index in 0..package.len() {
         let entry = package.by_index_raw(index)?;
-        let name = entry.name()?.into_owned();
+        let name = zip_member_name(&entry)?;
         // The Unix file type sits in the high half of the external attributes.
         let is_symlink = (entry.external_attributes() >> 16) & 0o170_000 == 0o120_000;
         let kind = if is_symlink {
@@ -804,6 +907,21 @@ pub(crate) mod fixtures {
         format!("{total}{body}")
     }
 
+    /// One pax record whose value is bytes, which a hostile archive may fill with
+    /// what is not text.
+    pub(crate) fn pax_record_bytes(key: &str, value: &[u8]) -> Vec<u8> {
+        let mut body = format!(" {key}=").into_bytes();
+        body.extend_from_slice(value);
+        body.push(b'\n');
+        let mut total = body.len() + 1;
+        while body.len() + total.to_string().len() != total {
+            total = body.len() + total.to_string().len();
+        }
+        let mut record = total.to_string().into_bytes();
+        record.extend_from_slice(&body);
+        record
+    }
+
     pub(crate) fn pax_data(records: &[(&str, &str)]) -> String {
         records
             .iter()
@@ -849,8 +967,8 @@ pub(crate) mod fixtures {
     /// chosen by the caller: the `tar` crate's `Header` cannot hold a NUL type byte or
     /// a prefix under GNU magic.
     pub(crate) struct RawRecord<'a> {
-        pub(crate) name: &'a str,
-        pub(crate) prefix: &'a str,
+        pub(crate) name: &'a [u8],
+        pub(crate) prefix: &'a [u8],
         pub(crate) typeflag: u8,
         pub(crate) mode: u32,
         pub(crate) magic: &'a [u8; 8],
@@ -861,9 +979,14 @@ pub(crate) mod fixtures {
     impl<'a> RawRecord<'a> {
         /// A regular file named `name`, in ustar form, with no prefix.
         pub(crate) fn file(name: &'a str, size: u64) -> Self {
+            Self::file_named(name.as_bytes(), size)
+        }
+
+        /// The same for a name that is not a `str`, which a hostile archive may hold.
+        pub(crate) fn file_named(name: &'a [u8], size: u64) -> Self {
             Self {
                 name,
-                prefix: "",
+                prefix: b"",
                 typeflag: b'0',
                 mode: 0o644,
                 magic: USTAR_MAGIC,
@@ -890,7 +1013,7 @@ pub(crate) mod fixtures {
     pub(crate) fn raw_record_bytes(record: &RawRecord<'_>, data: &[u8]) -> Vec<u8> {
         let mut block = [0_u8; 512];
         let mut put = |at: usize, bytes: &[u8]| block[at..at + bytes.len()].copy_from_slice(bytes);
-        put(0, record.name.as_bytes());
+        put(0, record.name);
         put(100, format!("{:07o}\0", record.mode).as_bytes());
         put(108, b"0000000\0");
         put(116, b"0000000\0");
@@ -899,7 +1022,7 @@ pub(crate) mod fixtures {
         put(148, b"        ");
         put(156, &[record.typeflag]);
         put(257, record.magic);
-        put(345, record.prefix.as_bytes());
+        put(345, record.prefix);
         let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
         block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
         let mut bytes = block.to_vec();
@@ -937,16 +1060,21 @@ pub(crate) mod fixtures {
 
     /// A GNU long name entry (type `L`): the entry added next is named `name`.
     pub(crate) fn add_tar_gnu_long_name(builder: &mut TarBuilder, name: &str) {
+        add_tar_gnu_long_entry(builder, EntryType::GNULongName, name.as_bytes());
+    }
+
+    /// The same for a name that is bytes.
+    pub(crate) fn add_tar_gnu_long_name_bytes(builder: &mut TarBuilder, name: &[u8]) {
         add_tar_gnu_long_entry(builder, EntryType::GNULongName, name);
     }
 
     /// A GNU long link entry (type `K`): the entry added next links to `target`.
     pub(crate) fn add_tar_gnu_long_link(builder: &mut TarBuilder, target: &str) {
-        add_tar_gnu_long_entry(builder, EntryType::GNULongLink, target);
+        add_tar_gnu_long_entry(builder, EntryType::GNULongLink, target.as_bytes());
     }
 
-    fn add_tar_gnu_long_entry(builder: &mut TarBuilder, kind: EntryType, text: &str) {
-        let mut data = text.as_bytes().to_vec();
+    fn add_tar_gnu_long_entry(builder: &mut TarBuilder, kind: EntryType, text: &[u8]) {
+        let mut data = text.to_vec();
         data.push(0);
         let mut header = Header::new_gnu();
         header.set_size(data.len() as u64);
@@ -1022,10 +1150,40 @@ pub(crate) mod fixtures {
         writer.finish().expect("finish zip");
     }
 
+    /// A record of a zip written byte by byte: the name as the bytes the file holds,
+    /// the general purpose flags, and an extra field for the central directory.
+    pub(crate) struct RawZipRecord<'a> {
+        pub(crate) name: &'a [u8],
+        pub(crate) data: &'a [u8],
+        pub(crate) flags: u16,
+        pub(crate) extra: &'a [u8],
+    }
+
+    impl<'a> RawZipRecord<'a> {
+        /// A record with no flags and no extra field.
+        pub(crate) const fn new(name: &'a [u8], data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                flags: 0,
+                extra: b"",
+            }
+        }
+    }
+
     /// A zip file written byte by byte, for what `ZipWriter` will not write: two
     /// records with one name. Entries are stored, not compressed, and the CRC is
     /// left at zero because only entry metadata is ever read.
     pub(crate) fn raw_zip(records: &[(&str, &[u8])]) -> Vec<u8> {
+        let records: Vec<RawZipRecord<'_>> = records
+            .iter()
+            .map(|(name, data)| RawZipRecord::new(name.as_bytes(), data))
+            .collect();
+        raw_zip_records(&records)
+    }
+
+    /// The same for records that choose their own flags and extra fields.
+    pub(crate) fn raw_zip_records(records: &[RawZipRecord<'_>]) -> Vec<u8> {
         fn short(value: usize) -> [u8; 2] {
             u16::try_from(value).expect("fits in 16 bits").to_le_bytes()
         }
@@ -1036,42 +1194,43 @@ pub(crate) mod fixtures {
 
         let mut out = Vec::new();
         let mut offsets = Vec::new();
-        for (name, data) in records {
+        for record in records {
             offsets.push(out.len());
             out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
             out.extend_from_slice(&short(20)); // version needed
-            out.extend_from_slice(&short(0)); // flags
+            out.extend_from_slice(&record.flags.to_le_bytes());
             out.extend_from_slice(&short(0)); // stored
             out.extend_from_slice(&short(0)); // time
             out.extend_from_slice(&DOS_DATE_1980_01_01);
             out.extend_from_slice(&long(0)); // crc
-            out.extend_from_slice(&long(data.len())); // compressed size
-            out.extend_from_slice(&long(data.len())); // uncompressed size
-            out.extend_from_slice(&short(name.len()));
+            out.extend_from_slice(&long(record.data.len())); // compressed size
+            out.extend_from_slice(&long(record.data.len())); // uncompressed size
+            out.extend_from_slice(&short(record.name.len()));
             out.extend_from_slice(&short(0)); // extra field length
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(data);
+            out.extend_from_slice(record.name);
+            out.extend_from_slice(record.data);
         }
         let central_start = out.len();
-        for ((name, data), offset) in records.iter().zip(&offsets) {
+        for (record, offset) in records.iter().zip(&offsets) {
             out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
             out.extend_from_slice(&short(20)); // version made by (DOS)
             out.extend_from_slice(&short(20)); // version needed
-            out.extend_from_slice(&short(0)); // flags
+            out.extend_from_slice(&record.flags.to_le_bytes());
             out.extend_from_slice(&short(0)); // stored
             out.extend_from_slice(&short(0)); // time
             out.extend_from_slice(&DOS_DATE_1980_01_01);
             out.extend_from_slice(&long(0)); // crc
-            out.extend_from_slice(&long(data.len()));
-            out.extend_from_slice(&long(data.len()));
-            out.extend_from_slice(&short(name.len()));
-            out.extend_from_slice(&short(0)); // extra field length
+            out.extend_from_slice(&long(record.data.len()));
+            out.extend_from_slice(&long(record.data.len()));
+            out.extend_from_slice(&short(record.name.len()));
+            out.extend_from_slice(&short(record.extra.len()));
             out.extend_from_slice(&short(0)); // comment length
             out.extend_from_slice(&short(0)); // disk number
             out.extend_from_slice(&short(0)); // internal attributes
             out.extend_from_slice(&long(0)); // external attributes
             out.extend_from_slice(&long(*offset));
-            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(record.name);
+            out.extend_from_slice(record.extra);
         }
         let central_len = out.len() - central_start;
         out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
@@ -1098,12 +1257,12 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::fixtures::{
-        GNU_MAGIC, NO_MAGIC, RawRecord, USTAR_MAGIC, add_tar_data, add_tar_directory,
+        GNU_MAGIC, NO_MAGIC, RawRecord, RawZipRecord, USTAR_MAGIC, add_tar_data, add_tar_directory,
         add_tar_extension_record, add_tar_file, add_tar_garbage_block, add_tar_global_header_data,
-        add_tar_gnu_long_link, add_tar_gnu_long_name, add_tar_pax_global_header,
-        add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record, add_tar_special,
-        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, pax_data,
-        raw_record_bytes, raw_zip,
+        add_tar_gnu_long_link, add_tar_gnu_long_name, add_tar_gnu_long_name_bytes,
+        add_tar_pax_global_header, add_tar_pax_local_header, add_tar_raw_name, add_tar_raw_record,
+        add_tar_special, add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar,
+        new_zip, pax_data, pax_record_bytes, raw_record_bytes, raw_zip, raw_zip_records,
     };
     use super::*;
 
@@ -2199,7 +2358,7 @@ mod tests {
             let path = tar_in(dir.path(), |builder| {
                 add_bundle(builder);
                 let record = RawRecord {
-                    prefix,
+                    prefix: prefix.as_bytes(),
                     magic,
                     ..RawRecord::file(name, 2)
                 };
@@ -2233,6 +2392,272 @@ mod tests {
             .expect("one name cut at its NUL is the path before it");
         let text = message(&build(&["root/dup\0a", "root/dup\0b"]));
         assert!(text.contains("contains duplicate path: root/dup"), "{text}");
+    }
+
+    /// One entry of a zip a test writes: the name's bytes, the general purpose flags
+    /// and the central directory's extra field.
+    type ZipEntry = (Vec<u8>, u16, Vec<u8>);
+
+    /// The Windows bundle's required files that `keep` accepts, under `root`.
+    fn windows_entries(root: &[u8], keep: impl Fn(&str) -> bool) -> Vec<ZipEntry> {
+        WINDOWS_REQUIRED
+            .iter()
+            .filter(|relative| keep(relative))
+            .map(|relative| ([root, b"/", relative.as_bytes()].concat(), 0, Vec::new()))
+            .collect()
+    }
+
+    /// The same entries with the UTF-8 name flag set.
+    fn flagged(entries: Vec<ZipEntry>) -> Vec<ZipEntry> {
+        entries
+            .into_iter()
+            .map(|(name, _, extra)| (name, 0x0800, extra))
+            .collect()
+    }
+
+    fn zip_of(dir: &Path, entries: &[ZipEntry]) -> std::path::PathBuf {
+        let records: Vec<RawZipRecord<'_>> = entries
+            .iter()
+            .map(|(name, flags, extra)| RawZipRecord {
+                flags: *flags,
+                extra,
+                ..RawZipRecord::new(name, b"x\n")
+            })
+            .collect();
+        let path = dir.join("rocm-cli-test-windows-amd64.zip");
+        fs::write(&path, raw_zip_records(&records)).expect("write");
+        path
+    }
+
+    /// The CRC-32 a Unicode Path extra field carries for the header's name.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// An Info-ZIP Unicode Path extra field (id `0x7075`) naming `unicode_name`.
+    fn unicode_path_extra(crc: u32, unicode_name: &[u8]) -> Vec<u8> {
+        let mut data = vec![1];
+        data.extend_from_slice(&crc.to_le_bytes());
+        data.extend_from_slice(unicode_name);
+        let mut field = 0x7075_u16.to_le_bytes().to_vec();
+        field.extend_from_slice(&u16::try_from(data.len()).expect("short").to_le_bytes());
+        field.extend_from_slice(&data);
+        field
+    }
+
+    #[test]
+    fn a_zip_name_is_one_string_to_zipfile_and_the_gate_or_it_is_refused() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926, "the CRC-32 check value");
+        let dir = tempfile::tempdir().expect("scratch");
+        let plain = || windows_entries(b"root", |_| true);
+        let with = |extra: ZipEntry| {
+            let mut entries = plain();
+            entries.push(extra);
+            entries
+        };
+        let mut split = windows_entries(b"r\xc3\xa9", |relative| relative == "bin/rocm.exe");
+        split.extend(windows_entries(b"r\x82", |relative| {
+            relative != "bin/rocm.exe"
+        }));
+        let mut split_flagged = flagged(windows_entries(b"r\xc3\xa9", |r| r == "bin/rocm.exe"));
+        split_flagged.extend(flagged(windows_entries(b"r\xc3\xa8", |r| {
+            r != "bin/rocm.exe"
+        })));
+        let mut backslash = windows_entries(b"root", |relative| relative != "bin/rocm.exe");
+        backslash.push((b"root/bin/rocm.exe\\".to_vec(), 0, Vec::new()));
+        let header_name = b"root/extra".to_vec();
+        let rows: [(&str, Vec<ZipEntry>, Option<&str>); 11] = [
+            ("a plain bundle", plain(), None),
+            (
+                "a NUL in a name, which zipfile ends the name at",
+                with((b"root/README.md\0alias".to_vec(), 0, Vec::new())),
+                Some("has a NUL in its name"),
+            ),
+            (
+                "two roots that differ in a byte neither decoding agrees on",
+                split,
+                Some("not ASCII and is not flagged as UTF-8"),
+            ),
+            (
+                "a non-ASCII name with no flag",
+                windows_entries(b"r\xc3\xa9", |_| true),
+                Some("not ASCII and is not flagged as UTF-8"),
+            ),
+            (
+                "a non-ASCII name that is flagged and valid UTF-8",
+                flagged(windows_entries(b"r\xc3\xa9", |_| true)),
+                None,
+            ),
+            (
+                "two flagged UTF-8 roots, which are two roots",
+                split_flagged,
+                Some("exactly one top-level directory"),
+            ),
+            (
+                "a flagged name that is not UTF-8, which zipfile fails on",
+                flagged(with((b"root/caf\xff".to_vec(), 0, Vec::new()))),
+                Some("not valid UTF-8"),
+            ),
+            (
+                "a name ending in a backslash",
+                backslash,
+                Some("ends in a backslash"),
+            ),
+            (
+                "a Unicode Path extra field whose CRC matches",
+                with((
+                    header_name.clone(),
+                    0,
+                    unicode_path_extra(crc32(&header_name), b"root/extra2"),
+                )),
+                Some("Unicode Path extra field"),
+            ),
+            (
+                "a Unicode Path extra field whose CRC does not",
+                with((
+                    header_name.clone(),
+                    0,
+                    unicode_path_extra(0, b"root/extra2"),
+                )),
+                Some("Unicode Path extra field"),
+            ),
+            (
+                "a Unicode Path extra field naming an unsafe path",
+                with((
+                    header_name.clone(),
+                    0,
+                    unicode_path_extra(crc32(&header_name), b"/etc/evil"),
+                )),
+                Some("Unicode Path extra field"),
+            ),
+        ];
+        for (label, entries, expected) in rows {
+            let path = zip_of(dir.path(), &entries);
+            match expected {
+                None => {
+                    validate_archive_contents(&path)
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tar_name_is_valid_utf_8_without_a_nul_or_it_is_refused() {
+        // `tarfile` reads a name with `surrogateescape`, which keeps two names that
+        // differ only in a byte that is not UTF-8 apart. A lossy copy turned both
+        // into one `U+FFFD`, and two such roots into one directory.
+        let dir = tempfile::tempdir().expect("scratch");
+        let required_under = |first: &[u8], second: &[u8]| {
+            tar_in(dir.path(), |builder| {
+                for (index, relative) in LINUX_REQUIRED.iter().enumerate() {
+                    let root = if index == 0 { first } else { second };
+                    let name = [root, b"/", relative.as_bytes()].concat();
+                    let mode = if LINUX_EXECUTABLES.contains(relative) {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    let record = RawRecord {
+                        mode,
+                        ..RawRecord::file_named(&name, 2)
+                    };
+                    add_tar_raw_record(builder, &record, b"x\n");
+                }
+            })
+        };
+        let text = message(&required_under(b"r\xff", b"r\xfe"));
+        assert!(text.contains("is not valid UTF-8"), "{text}");
+        let text = message(&required_under(b"r\xff", b"r\xff"));
+        assert!(text.contains("is not valid UTF-8"), "{text}");
+        validate_archive_contents(&required_under(b"r\xc3\xa9", b"r\xc3\xa9"))
+            .expect("a non-ASCII name that is valid UTF-8 is one string to both");
+
+        let evil_path = pax_record_bytes("path", b"root/\xff");
+        let nul_path = pax_record_bytes("path", b"root/ok\0tail");
+        let utf8_path = pax_record_bytes("path", "root/caf\u{e9}".as_bytes());
+        let pax = |builder: &mut fixtures::TarBuilder, data: &[u8]| {
+            add_tar_extension_record(builder, EntryType::XHeader, false, "pax", data);
+        };
+        let rows: [(&str, AddHeader<'_>, Option<&str>); 7] = [
+            (
+                "a header name that is not UTF-8",
+                &|builder| {
+                    let record = RawRecord::file_named(b"root/\xff", 2);
+                    add_tar_raw_record(builder, &record, b"x\n");
+                },
+                Some("is not valid UTF-8"),
+            ),
+            (
+                "a ustar prefix that is not UTF-8",
+                &|builder| {
+                    let record = RawRecord {
+                        prefix: b"\xff",
+                        ..RawRecord::file("x", 2)
+                    };
+                    add_tar_raw_record(builder, &record, b"x\n");
+                },
+                Some("is not valid UTF-8"),
+            ),
+            (
+                "a GNU long name that is not UTF-8",
+                &|builder| add_tar_gnu_long_name_bytes(builder, b"root/\xff"),
+                Some("is not valid UTF-8"),
+            ),
+            (
+                "a pax path that is not UTF-8",
+                &|builder| pax(builder, &evil_path),
+                Some("is not valid UTF-8"),
+            ),
+            (
+                "a pax path with a NUL, which tarfile keeps",
+                &|builder| pax(builder, &nul_path),
+                Some("holds a NUL byte"),
+            ),
+            (
+                "a pax path that is valid UTF-8",
+                &|builder| pax(builder, &utf8_path),
+                None,
+            ),
+            (
+                "a GNU long name cut at its NUL",
+                &|builder| add_tar_gnu_long_name_bytes(builder, b"root/ok\0\xff"),
+                None,
+            ),
+        ];
+        for (label, add_header, expected) in rows {
+            let path = tar_in(dir.path(), |builder| {
+                add_bundle(builder);
+                add_header(builder);
+                // The record the header describes, named so that only it can fail.
+                add_tar_data(builder, "root/extra", b"x\n", false);
+            });
+            match expected {
+                None => {
+                    validate_archive_contents(&path)
+                        .unwrap_or_else(|error| panic!("{label}: {error:#}"));
+                }
+                Some(needle) => {
+                    let text = message(&path);
+                    assert!(text.contains(needle), "{label}: {text}");
+                }
+            }
+        }
     }
 
     #[test]

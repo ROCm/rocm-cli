@@ -59,6 +59,15 @@
 //!   header's magic; a GNU long name ends at its first NUL; and an entry with a NUL
 //!   type byte whose own header name ends in a slash is a directory, not a regular
 //!   file.
+//! - A member name must be one string to the script's Python, or the archive is
+//!   rejected (the invariant in [`crate::verify_dist_archive`]): a tar or zip name
+//!   that is not valid UTF-8 or holds a NUL, and a zip name that is neither ASCII
+//!   nor flagged UTF-8, ends in a backslash, or belongs to an entry with a Unicode
+//!   Path extra field. The gate used to judge a lossy or differently decoded copy,
+//!   so it accepted a bundle split across two roots that differ in a non-UTF-8
+//!   byte and a zip name repeated after a NUL, which the script rejected. It now
+//!   also rejects some archives the script accepted: a bundle whose single root is
+//!   not UTF-8, an unflagged non-ASCII zip name, and a name ending in a backslash.
 
 use std::collections::BTreeSet;
 use std::fs;
