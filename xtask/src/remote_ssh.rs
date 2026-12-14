@@ -648,7 +648,8 @@ fn with_stdin_from(stdin_file: &Path, program: &str, arguments: Vec<OsString>) -
 
 /// Whether `error` is the bounded executor's timeout, as opposed to a program
 /// that would not start. Its text is the only thing that tells the two apart;
-/// `a_timeout_is_told_from_a_spawn_failure` runs a real timeout through this.
+/// `a_timeout_is_recognised` runs a real timeout through this, and
+/// `a_program_that_cannot_start_is_not_a_timeout` a spawn failure.
 fn is_timeout(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("s timeout")
 }
@@ -784,8 +785,11 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
 }
 
+/// Without an execute bit, a file on `PATH` is a candidate as it stands. `const`
+/// because it reads nothing: clippy's `missing_const_for_fn` flags the stub on the
+/// platforms that compile it, which the Unix build never sees.
 #[cfg(not(unix))]
-fn is_executable(_path: &Path) -> bool {
+const fn is_executable(_path: &Path) -> bool {
     true
 }
 
@@ -1644,13 +1648,21 @@ mod tests {
         assert_eq!(exit.status.code(), Some(3), "the program's own exit code");
     }
 
+    /// Needs a program that outlives its deadline, so it runs where `sleep` does.
+    #[cfg(unix)]
     #[test]
-    fn a_timeout_is_told_from_a_spawn_failure() {
+    fn a_timeout_is_recognised() {
         let mut sleeper = Command::new("sleep");
         sleeper.arg("30");
         let timeout =
             run_with_timeout(sleeper, Duration::from_secs(1), "sleeper").expect_err("times out");
         assert!(is_timeout(&timeout), "{timeout:#}");
+    }
+
+    /// Needs no tool at all: a program that cannot start is the other thing the
+    /// executor reports as an error, and it must not read as a timeout.
+    #[test]
+    fn a_program_that_cannot_start_is_not_a_timeout() {
         let missing = run_with_timeout(
             Command::new("no-such-program-for-remote-ssh"),
             Duration::from_secs(5),
