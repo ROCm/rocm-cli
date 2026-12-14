@@ -85,6 +85,53 @@ pub fn effective_serve_engine(gfx_target: Option<&str>, os_family: &str) -> Stri
     }
 }
 
+/// What a "serve a real model" precondition requests.
+///
+/// The model to serve, the engine to name with `--engine`, and a substring of
+/// the id the endpoint reports for that model once it is ready.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServeTarget {
+    pub model: &'static str,
+    pub engine: &'static str,
+    pub ready_substr: &'static str,
+}
+
+/// The target a precondition serves for a scenario.
+///
+/// That is the engine the scenario pins with `@requires-engine` (`pin`) if it
+/// has one, else `host_default`, the engine `rocm serve` picks on this host
+/// ([`effective_serve_engine`]), as
+/// [`crate::expectation::ScenarioDecl::effective_engine`] resolves it.
+///
+/// The pin matters when a name-selected run (`xtask e2e -- -n ...`) reaches a
+/// scenario the harness would have skipped, where the host default can name a
+/// different engine than the one the scenario's assertions are about.
+///
+/// MODEL-SIZE POLICY: GPU serve scenarios use small models that still satisfy
+/// their assertions, because real GPU serves are the long pole on serial
+/// hardware. The paths are vLLM `Qwen3.5-0.8B` and lemonade `Qwen3-0.6B-GGUF`;
+/// large-model behaviour is exercised once, in the `@nightly`
+/// `serve-large-model-inference` scenario. Do not raise a serve scenario's model
+/// unless a smaller one cannot prove its assertion.
+pub fn serve_target(pin: Option<&str>, host_default: &str) -> ServeTarget {
+    if pin.unwrap_or(host_default) == "lemonade" {
+        // GGUF via lemonade's llama.cpp backend; the endpoint reports e.g.
+        // Qwen3-0.6B-Q4_0.gguf, so "Qwen3-0.6B" is the distinctive substring.
+        ServeTarget {
+            model: "Qwen3-0.6B-GGUF",
+            engine: "lemonade",
+            ready_substr: "Qwen3-0.6B",
+        }
+    } else {
+        // Safetensors via vLLM; "Qwen3.5-0.8B" is the distinctive substring.
+        ServeTarget {
+            model: "Qwen/Qwen3.5-0.8B",
+            engine: "vllm",
+            ready_substr: "Qwen3.5-0.8B",
+        }
+    }
+}
+
 /// True when a gfx target's TheRock family is vLLM-preferred: any `*-dcgpu`
 /// data-center family, or the explicit gfx906/908/90a set. Mirrors
 /// `preferred_serve_engine_for_therock_family` + `normalize_therock_family`.
@@ -1518,6 +1565,45 @@ mod tests {
     // Drift guard (decision #1): these pin the re-implemented rule to the
     // product's known behaviour. When task #16 lands a product probe field,
     // this same table becomes the consistency check (harness rule == probe).
+
+    fn target(pin: Option<&str>, host_default: &str) -> (&'static str, &'static str) {
+        let t = serve_target(pin, host_default);
+        (t.engine, t.model)
+    }
+
+    #[test]
+    fn a_scenario_pinned_to_vllm_serves_vllm_on_a_host_that_defaults_to_lemonade() {
+        // The case a `-n` selection reaches on a Radeon or Strix Halo host: the
+        // harness's skip does not apply there, and the host default names the
+        // other engine than the one the scenario inspects.
+        assert_eq!(
+            target(Some("vllm"), "lemonade"),
+            ("vllm", "Qwen/Qwen3.5-0.8B")
+        );
+    }
+
+    #[test]
+    fn a_scenario_pinned_to_lemonade_serves_lemonade_on_a_host_that_defaults_to_vllm() {
+        assert_eq!(
+            target(Some("lemonade"), "vllm"),
+            ("lemonade", "Qwen3-0.6B-GGUF")
+        );
+    }
+
+    #[test]
+    fn a_scenario_with_no_pin_serves_the_host_default() {
+        assert_eq!(target(None, "vllm"), ("vllm", "Qwen/Qwen3.5-0.8B"));
+        assert_eq!(target(None, "lemonade"), ("lemonade", "Qwen3-0.6B-GGUF"));
+    }
+
+    #[test]
+    fn the_ready_substring_is_part_of_the_served_model_name() {
+        // The endpoint reports the served model by a name that contains it.
+        for engine in ["vllm", "lemonade"] {
+            let t = serve_target(Some(engine), "vllm");
+            assert!(t.model.contains(t.ready_substr), "{engine}: {t:?}");
+        }
+    }
 
     #[test]
     fn mi300x_dcgpu_prefers_vllm() {
