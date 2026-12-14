@@ -77,6 +77,9 @@ use crate::affected::{self, Graph, Selection};
 /// - `apps/rocm/Cargo.toml`: xtask's `e2e-test-hooks` contract in
 ///   `workflow_contract` reads `rocm`'s `e2e-test-hooks` feature list, which
 ///   must turn the feature on in every other crate with code behind it.
+/// - `tests/e2e-cucumber/expectations.toml`: xtask's `xfail_hint` test parses the
+///   committed matrix to check that the hint still reads every `bug` row the
+///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "rocm-core", "xtask"]),
@@ -94,6 +97,7 @@ pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ),
     ("apps/rocm/src/serve_cmd.rs", &["rocm-engine-lemonade"]),
     ("apps/rocm/Cargo.toml", &["xtask"]),
+    ("tests/e2e-cucumber/expectations.toml", &["xtask"]),
 ];
 
 fn read_pattern_matches(pattern: &str, file: &str) -> bool {
