@@ -271,12 +271,10 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          # The wheel builder's own checks run on every release.
-          python scripts/build_wheel.py --self-test
           # A tag PEP 440 cannot express (v0.1.0-preview.1, for one) is valid
-          # for the release but has no wheel: the script prints a notice and
+          # for the release but has no wheel: the command prints a notice and
           # writes nothing, and the steps below stand down.
-          python scripts/build_wheel.py \
+          cargo xtask wheel \
             --bin-dir target/release \
             --platform linux-amd64 \
             --tag "${VERSION}" \
@@ -299,7 +297,7 @@ jobs:
         run: |
           python -m venv "${RUNNER_TEMP}/auditwheel"
           "${RUNNER_TEMP}/auditwheel/bin/python" -m pip install --disable-pip-version-check auditwheel==6.8.2
-          python scripts/build_wheel.py \
+          cargo xtask wheel \
             --auditwheel "${RUNNER_TEMP}/auditwheel/bin/auditwheel" \
             --check-manylinux dist/wheels/*.whl
 
@@ -476,9 +474,7 @@ jobs:
           NEEDS_RELEASE_OUTPUTS_VERSION: ${{ needs.release.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          python .\scripts\build_wheel.py --self-test
-          if ($LASTEXITCODE -ne 0) { throw "wheel builder self-test failed" }
-          python .\scripts\build_wheel.py `
+          cargo xtask wheel `
             --bin-dir target\release `
             --platform windows-amd64 `
             --tag "$env:NEEDS_RELEASE_OUTPUTS_VERSION" `

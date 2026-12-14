@@ -305,7 +305,7 @@ fn to_zip_path(relative: &Path) -> String {
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
 /// `<lowercase-hex>  <archive-file-name>` (two spaces), matching both scripts so
 /// existing installers and release-readiness checks keep working.
-fn write_checksum(archive: &Path) -> Result<PathBuf> {
+pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
     let bytes =
         fs::read(archive).with_context(|| format!("failed to read {}", archive.display()))?;
     let hex = rocm_core::crypto::sha256_hex(&bytes);

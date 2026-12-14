@@ -51,6 +51,7 @@ mod testing_guide_size;
 mod tpn;
 mod verify_commits;
 mod verify_pinned_keys;
+mod wheel;
 mod workflow_contract;
 
 use std::path::PathBuf;
@@ -425,6 +426,10 @@ pub(crate) enum Command {
         #[arg(long)]
         target_dir: Option<PathBuf>,
     },
+    /// Build the `rocm-cli` PyPI wheel from already-built `rocm` and `rocmd`
+    /// binaries, or check a built Linux wheel's `manylinux` tag with
+    /// `auditwheel`. Never invokes cargo.
+    Wheel(wheel::WheelArgs),
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -551,6 +556,7 @@ fn run() -> Result<()> {
             skip_build,
             target_dir,
         } => smoke::run(profile, skip_build, target_dir)?,
+        Command::Wheel(args) => wheel::run(&args)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
     }
     Ok(())

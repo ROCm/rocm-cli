@@ -228,8 +228,8 @@ channel as detached-signature verified. What it has instead:
   that `rocm --version` reports `rocm-cli X.Y.Z (<tag>, <hash>)` for this tag,
   that `rocmd --version` runs, and that `rocm uninstall --dry-run` leaves them
   alone. The Linux wheel's `manylinux_2_17` tag is read back from the
-  binaries with a pinned `auditwheel` (`--check-manylinux` in
-  [build_wheel.py](../scripts/build_wheel.py)). The publish job re-checks each
+  binaries with a pinned `auditwheel` (`cargo xtask wheel --check-manylinux`,
+  see [wheel.rs](../xtask/src/wheel.rs)). The publish job re-checks each
   wheel against its `.sha256` sidecar before upload; the sidecar travels in the
   same artifact, so that catches a file corrupted in storage, not a compromised
   builder that wrote both consistently. The control against that is the
@@ -245,8 +245,8 @@ irreversibly from any ref.
 
 ### Version mapping
 
-[build_wheel.py](../scripts/build_wheel.py) maps the git tag onto a PEP 440
-version: `vX.Y.Z` to `X.Y.Z`, `-alpha.N` and `-experimental.N` to `X.Y.ZaN`,
+`cargo xtask wheel` ([wheel.rs](../xtask/src/wheel.rs)) maps the git tag onto a
+PEP 440 version: `vX.Y.Z` to `X.Y.Z`, `-alpha.N` and `-experimental.N` to `X.Y.ZaN`,
 `-beta.N` to `X.Y.ZbN`, `-rc.N` to `X.Y.ZrcN`. The wheel's version is the
 tag's; it is not compared with `[workspace.package] version`, which is shared by
 every crate and not bumped per release. What ties the installed binaries to the
