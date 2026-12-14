@@ -142,6 +142,12 @@ jobs:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
           persist-credentials: false
+      # The hint is `cargo xtask xfail-hint`, so this job builds xtask.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -152,7 +158,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git log --format=%B "$BASE_SHA..$HEAD_SHA" > /tmp/pr-commits.txt || true
-          python3 scripts/xfail_expectations_hint.py \
+          cargo xtask xfail-hint \
             --title "$PR_TITLE" \
             --body "$PR_BODY" \
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
