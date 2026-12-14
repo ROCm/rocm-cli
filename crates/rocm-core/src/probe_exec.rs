@@ -386,7 +386,7 @@ mod tests {
 /// program to ask about and passes without doing anything.
 #[cfg(test)]
 mod path_lookup_tests {
-    use super::{found_in, path_candidates, path_dirs, which, which_in};
+    use super::{found_in, path_candidates, path_dirs, tool_path_candidates, which, which_in};
     use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
@@ -738,15 +738,30 @@ mod path_lookup_tests {
         let second = dir_holding(scratch.path(), OsStr::new("second"), PROGRAM);
         let path = join(&[&first, &second]);
 
+        // `PROGRAM` has no extension, so on Windows it is also spelled with each
+        // `PATHEXT` entry and a directory holds several candidates; the spellings
+        // are whatever the lookup itself uses, so the expectation holds on both hosts.
+        let spellings = tool_path_candidates(PROGRAM);
+        assert_eq!(spellings.first().map(String::as_str), Some(PROGRAM));
+        assert!(
+            spellings
+                .iter()
+                .all(|spelling| !Path::new(spelling).is_absolute()),
+            "an absolute spelling would not be joined onto the directories: {spellings:?}"
+        );
+
         let asked = RefCell::new(Vec::new());
         assert!(which_in(PROGRAM, &path, |candidate| {
             asked.borrow_mut().push(candidate.to_path_buf());
             candidate.starts_with(&second)
         }));
+        let in_first = spellings.iter().map(|spelling| first.join(spelling));
+        let expected: Vec<PathBuf> = in_first.chain([second.join(&spellings[0])]).collect();
         assert_eq!(
             *asked.borrow(),
-            [first.join(PROGRAM), second.join(PROGRAM)],
-            "the candidates are asked about in PATH order, up to the first the caller accepts"
+            expected,
+            "every spelling in the first directory is rejected, then the first spelling in the \
+             second is accepted and nothing after it is asked about"
         );
         assert!(
             !which_in(PROGRAM, &path, |_| false),
