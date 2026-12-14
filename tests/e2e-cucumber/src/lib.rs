@@ -20,6 +20,7 @@ pub mod fixture_binary;
 pub mod harness_diagnostics;
 pub mod help_text;
 pub mod http_server;
+pub mod installed_sdk;
 pub mod installer_fixture;
 pub mod lane_verdict;
 pub mod lemonade_backend;

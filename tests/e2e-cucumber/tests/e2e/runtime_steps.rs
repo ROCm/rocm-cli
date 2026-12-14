@@ -1445,8 +1445,9 @@ async fn assert_runtime_has_stack(world: &mut E2eWorld) {
     );
 }
 
-#[then("the runtime excludes the compiler toolchain")]
-async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
+/// The one runtime manifest a scenario's fresh install left in its isolated
+/// state root, with its path.
+fn installed_runtime_manifest(world: &E2eWorld) -> (std::path::PathBuf, serde_json::Value) {
     let root = world
         .isolated_root
         .as_ref()
@@ -1471,12 +1472,91 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
         registry.display()
     );
 
-    let manifest_path = &manifests[0];
+    let manifest_path = manifests[0].clone();
     let manifest: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(manifest_path)
+        &std::fs::read(&manifest_path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", manifest_path.display())),
     )
     .unwrap_or_else(|error| panic!("failed to parse {}: {error}", manifest_path.display()));
+    (manifest_path, manifest)
+}
+
+/// What the runtime's own interpreter printed for `args`, failing with
+/// everything it said when it exits non-zero.
+fn runtime_python_output(manifest: &serde_json::Value, args: &[&str]) -> String {
+    let python = manifest
+        .get("python_executable")
+        .and_then(serde_json::Value::as_str)
+        .expect("wheel runtime manifest has no python_executable");
+    let output = std::process::Command::new(python)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("failed to run the runtime's interpreter {python}: {error}")
+        });
+    assert!(
+        output.status.success(),
+        "`{python} {}` failed:\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[then("the runtime's SDK reports a version and its GPU targets")]
+async fn assert_runtime_sdk_reports_version_and_targets(world: &mut E2eWorld) {
+    let (_, manifest) = installed_runtime_manifest(world);
+    for subcommand in ["version", "targets"] {
+        let output = runtime_python_output(&manifest, &["-m", "rocm_sdk", subcommand]);
+        assert!(
+            !output.trim().is_empty(),
+            "`python -m rocm_sdk {subcommand}` printed nothing in the freshly installed runtime"
+        );
+    }
+}
+
+#[then("the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk")]
+async fn assert_runtime_sdk_resolves_libraries(world: &mut E2eWorld) {
+    use e2e_cucumber::installed_sdk::{
+        SDK_LIBRARIES, library_discovery_code, library_discovery_problems,
+    };
+
+    let (_, manifest) = installed_runtime_manifest(world);
+    let output = runtime_python_output(&manifest, &["-c", &library_discovery_code(&SDK_LIBRARIES)]);
+    let problems = library_discovery_problems(&output, &SDK_LIBRARIES);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[then("the runtime's manifest records a working SDK probe and the SDK distributions it installed")]
+async fn assert_runtime_manifest_records_sdk_probe(world: &mut E2eWorld) {
+    let (manifest_path, manifest) = installed_runtime_manifest(world);
+    let problems = e2e_cucumber::installed_sdk::manifest_problems(&manifest);
+    assert!(
+        problems.is_empty(),
+        "{}:\n{}",
+        manifest_path.display(),
+        problems.join("\n")
+    );
+}
+
+#[then("the runtime holds torch, torchvision, torchaudio and the SDK distributions")]
+async fn assert_runtime_holds_torch_and_sdk_distributions(world: &mut E2eWorld) {
+    use e2e_cucumber::installed_sdk::{
+        distribution_probe_code, distribution_problems, runtime_distributions,
+    };
+
+    let names = runtime_distributions();
+    let (_, manifest) = installed_runtime_manifest(world);
+    let output = runtime_python_output(&manifest, &["-c", &distribution_probe_code(&names)]);
+    let problems = distribution_problems(&output, &names);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[then("the runtime excludes the compiler toolchain")]
+async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
+    let (manifest_path, manifest) = installed_runtime_manifest(world);
+    let manifest_path = &manifest_path;
     assert_eq!(
         manifest.get("devel").and_then(serde_json::Value::as_bool),
         Some(false),

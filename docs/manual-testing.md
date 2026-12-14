@@ -334,11 +334,11 @@ Expected result:
 Developer-only deterministic override:
 
 ```powershell
-python scripts\therock_sdk_install_test.py --dry-run --family gfx1200
+rocm install sdk --family gfx1200 --dry-run
 ```
 
 Use `--family` only when a test needs a fixed package family. Do not use it for
-normal user setup. The script checks the default install; add `--devel` to check
+normal user setup. The preview plans the default install; add `--devel` to plan
 the opt-in compiler toolchain path instead.
 
 ### 2a. A GPU target with no ROCm build
