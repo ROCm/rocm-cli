@@ -631,6 +631,10 @@ fn clones(sized: &[&Helper]) -> Vec<Group> {
         .collect()
 }
 
+/// One group for each name of a `pub` function in a shared crate that a function
+/// outside the shared crates reuses without matching any of that name's shared
+/// definitions. The group lists every shared definition of the name, including one
+/// that a different file copies, which `clones` reports as a group of its own.
 fn shadows(sized: &[&Helper]) -> Vec<Group> {
     let mut shared: BTreeMap<&str, Vec<&Helper>> = BTreeMap::new();
     for helper in sized {
@@ -798,6 +802,29 @@ mod tests {
         assert_eq!(
             outcome.new_groups,
             [group(Kind::Clone, "helper", &[CLI_A, CORE])]
+        );
+    }
+
+    #[test]
+    fn a_shadow_group_lists_every_shared_definition_even_one_that_another_file_copies() {
+        let protocol = "crates/rocm-engine-protocol/src/lib.rs";
+        let outcome = found(
+            &[
+                (CORE, function("pub ", "helper", MIN_BODY_LINES, 0)),
+                (protocol, function("pub ", "helper", MIN_BODY_LINES, 3)),
+                (CLI_A, function("", "helper", MIN_BODY_LINES, 0)),
+                (CLI_B, function("", "helper", MIN_BODY_LINES, 7)),
+            ],
+            "",
+        );
+        assert_eq!(
+            outcome.new_groups,
+            [
+                group(Kind::Clone, "helper", &[CLI_A, CORE]),
+                group(Kind::Shadow, "helper", &[CLI_B, CORE, protocol]),
+            ],
+            "the copy of the first definition is its own clone group, and the shadow still \
+             names both definitions"
         );
     }
 
