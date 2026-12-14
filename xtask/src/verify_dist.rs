@@ -46,9 +46,12 @@
 //!   accepted. So is an entry's pax header, or GNU long name, followed by a pax
 //!   global header: the `tar` crate hands the records to the global header, and
 //!   `tarfile` carried them to the entry after it. The script accepted such an
-//!   archive when the name or size the records set was harmless. A tar archive
-//!   whose last record is a pax global header is rejected too, as the script's
-//!   `tarfile` rejected it.
+//!   archive when the name or size the records set was harmless. A pax header, GNU
+//!   long name or GNU long link whose own header has no GNU or ustar magic, and a
+//!   Solaris `X` pax header, are rejected: the `tar` crate does not apply them to the
+//!   entry after them and `tarfile` does. The script accepted such an archive when
+//!   what they set was harmless. A tar archive whose last record is a pax global
+//!   header is rejected too, as the script's `tarfile` rejected it.
 
 use std::collections::BTreeSet;
 use std::fs;

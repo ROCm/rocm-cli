@@ -25,7 +25,9 @@
 //! (`reject_overriding_global_header`, `reject_ambiguous_local_pax`). So are the
 //! records written for an entry that the reader does not carry to it, because a pax
 //! global header comes between them and the entry
-//! (`reject_extension_lost_to_global_header`).
+//! (`reject_extension_lost_to_global_header`), and an extension header the crate
+//! does not apply at all, one without GNU or ustar magic or a Solaris `X` one
+//! (`unapplied_extension`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -360,6 +362,28 @@ fn reject_ambiguous_local_pax(
     Ok(())
 }
 
+/// The type byte of a Solaris pax header, which `tarfile` reads as a pax `x`
+/// header and the `tar` crate does not know.
+const SOLARIS_PAX_HEADER: u8 = b'X';
+
+/// The error for an extension header the `tar` crate handed over as an entry of its
+/// own instead of applying it to the entry after it.
+///
+/// The crate applies a pax `x` header, a GNU long name or a GNU long link only when
+/// its own header has GNU or ustar magic (`next_entry` in the crate's `archive.rs`),
+/// and has no notion of a Solaris `X` header at all. `tarfile` applies all of them
+/// whatever the magic, so the entry after one was judged under its `path` or
+/// `size`, and here it would be judged under its own header, with the extension
+/// counted as a member or dropped.
+fn unapplied_extension(entry: &tar::Entry<'_, impl std::io::Read>) -> std::io::Error {
+    invalid_pax(format!(
+        "an extension header of type `{}` was not applied to the entry after it: the `tar` \
+         crate applies one only with GNU or ustar magic, and never a Solaris `X` one, where \
+         `tarfile` applies each",
+        char::from(entry.header().entry_type().as_byte())
+    ))
+}
+
 /// Every member of a `.tar.gz`, in archive order.
 ///
 /// The stream is read through every gzip member, as Python's gzip reader reads it:
@@ -381,16 +405,23 @@ fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
             | EntryType::Link => Kind::Special,
             // Pax extended headers are metadata, not members, and `tarfile` does not
             // list them either. The reader applies GNU long names and pax local
-            // headers to the entry they precede and never yields them, so these arms
-            // see a pax global header, and a local one only in an old-format archive.
-            // A global header that overrides what is judged is refused first.
+            // headers to the entry they precede and never yields them, so the first
+            // arm sees a pax global header. A global header that overrides what is
+            // judged, or that cuts off the records before it, is refused first.
             EntryType::XGlobalHeader => {
                 reject_overriding_global_header(&mut entry)?;
                 reject_extension_lost_to_global_header(&mut entry)?;
                 ends_in_global_header = true;
                 continue;
             }
-            EntryType::XHeader => continue,
+            // An extension header that does reach here was not applied to the entry
+            // after it, which `tarfile` applies it to.
+            EntryType::XHeader | EntryType::GNULongName | EntryType::GNULongLink => {
+                return Err(unapplied_extension(&entry));
+            }
+            other if other.as_byte() == SOLARIS_PAX_HEADER => {
+                return Err(unapplied_extension(&entry));
+            }
             _ => Kind::Other,
         };
         ends_in_global_header = false;
@@ -654,7 +685,7 @@ pub(crate) mod fixtures {
         format!("{total}{body}")
     }
 
-    fn pax_data(records: &[(&str, &str)]) -> String {
+    pub(crate) fn pax_data(records: &[(&str, &str)]) -> String {
         records
             .iter()
             .map(|(key, value)| pax_record(key, value))
@@ -689,6 +720,33 @@ pub(crate) mod fixtures {
         builder
             .append_data(&mut header, "pax_local_header", data.as_bytes())
             .expect("append local header");
+    }
+
+    /// A record of `entry_type` holding `data`, written as the header bytes a hostile
+    /// archive would carry: `header_name` is the header's own name, and an
+    /// `old_format` header has no GNU or ustar magic, which makes the `tar` crate hand
+    /// an extension type over as an entry instead of applying it.
+    pub(crate) fn add_tar_extension_record(
+        builder: &mut TarBuilder,
+        entry_type: EntryType,
+        old_format: bool,
+        header_name: &str,
+        data: &[u8],
+    ) {
+        let mut header = if old_format {
+            Header::new_old()
+        } else {
+            Header::new_ustar()
+        };
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(entry_type);
+        let bytes = header_name.as_bytes();
+        header.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+        header.set_cksum();
+        builder
+            .append(&header, data)
+            .expect("append extension record");
     }
 
     /// A GNU long name entry (type `L`): the entry added next is named `name`.
@@ -854,10 +912,11 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::fixtures::{
-        add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
-        add_tar_global_header_data, add_tar_gnu_long_link, add_tar_gnu_long_name,
-        add_tar_pax_global_header, add_tar_pax_local_header, add_tar_raw_name, add_tar_special,
-        add_zip_file, create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
+        add_tar_data, add_tar_directory, add_tar_extension_record, add_tar_file,
+        add_tar_garbage_block, add_tar_global_header_data, add_tar_gnu_long_link,
+        add_tar_gnu_long_name, add_tar_pax_global_header, add_tar_pax_local_header,
+        add_tar_raw_name, add_tar_special, add_zip_file, create_test_tar, create_test_zip,
+        finish_tar, new_tar, new_zip, pax_data, raw_zip,
     };
     use super::*;
 
@@ -1623,6 +1682,76 @@ mod tests {
                     "members found describing a future member but no future member found"
                 ),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_header_the_reader_did_not_apply_is_rejected() {
+        // The header's own name sits inside `root`, so that a rejection cannot come
+        // from the extension being counted as a second top-level directory.
+        let dir = tempfile::tempdir().expect("scratch");
+        let evil_path = pax_data(&[("path", "/etc/evil")]);
+        let comment = pax_data(&[("comment", "x")]);
+        let old = |builder: &mut fixtures::TarBuilder, kind, data: &[u8]| {
+            add_tar_extension_record(builder, kind, true, "root/ghost", data);
+        };
+        let solaris = |builder: &mut fixtures::TarBuilder, data: &[u8]| {
+            let kind = EntryType::new(SOLARIS_PAX_HEADER);
+            add_tar_extension_record(builder, kind, false, "root/ghost", data);
+        };
+        let rejected: [(&str, AddHeader<'_>, char); 7] = [
+            (
+                "an old-format pax header",
+                &|builder| old(builder, EntryType::XHeader, evil_path.as_bytes()),
+                'x',
+            ),
+            (
+                "an old-format pax header that sets nothing judged",
+                &|builder| old(builder, EntryType::XHeader, comment.as_bytes()),
+                'x',
+            ),
+            (
+                "an old-format GNU long name",
+                &|builder| old(builder, EntryType::GNULongName, b"/etc/evil\0"),
+                'L',
+            ),
+            (
+                "an old-format GNU long link",
+                &|builder| old(builder, EntryType::GNULongLink, b"target\0"),
+                'K',
+            ),
+            (
+                "a Solaris pax header",
+                &|builder| solaris(builder, evil_path.as_bytes()),
+                'X',
+            ),
+            (
+                "a pax header, then an old-format one",
+                &|builder| {
+                    add_tar_pax_local_header(builder, &[("path", "/etc/evil")]);
+                    old(builder, EntryType::XHeader, comment.as_bytes());
+                },
+                'x',
+            ),
+            (
+                "a GNU long name, then a Solaris pax header",
+                &|builder| {
+                    add_tar_gnu_long_name(builder, "/etc/evil");
+                    solaris(builder, comment.as_bytes());
+                },
+                'X',
+            ),
+        ];
+        for (label, add_header, kind) in rejected {
+            let path = bundle_with_extra_entry(dir.path(), add_header, true);
+            let text = message(&path);
+            assert!(
+                text.contains(&format!(
+                    "failed to read tar archive rocm-cli-test-linux-amd64.tar.gz: an extension \
+                     header of type `{kind}` was not applied to the entry after it"
+                )),
+                "{label}: {text}"
             );
         }
     }
