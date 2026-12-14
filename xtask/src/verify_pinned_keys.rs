@@ -7,7 +7,7 @@
 //! `docs/keys/`.
 //!
 //! This closes the gap where CI verifies release artifacts against the public key
-//! configured in its environment (see `scripts/release_readiness.py`) while
+//! configured in its environment (see `cargo xtask verify-dist`) while
 //! installers and the binary trust a *separately embedded* copy. If those diverge,
 //! CI can bless a release that installers then reject, since installers verify
 //! every install against the pinned release key unless the user supplies
@@ -82,7 +82,7 @@
 //!   `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` release/nightly CI wires from the secret —
 //!   it must equal the canonical *current* release key, so the key CI verifies
 //!   against is exactly the one users pin. Both environment sources are resolved
-//!   in the same order `scripts/release_readiness.py` uses (path before PEM). An
+//!   in the same order `cargo xtask verify-dist` uses (path before PEM). An
 //!   explicit `--public-key` passed to the gate is not visible here, and this
 //!   runs as its own workflow step, so a *relative* path would resolve against
 //!   each process's own working directory. No workflow does either today.
@@ -97,9 +97,10 @@ const PEM_END: &str = "-----END PUBLIC KEY-----";
 
 const CURRENT_RELEASE_KEY: &str = "release-current";
 
-/// The key sources, in the order `scripts/release_readiness.py` resolves them.
-const CI_PUBLIC_KEY_PATH_ENV: &str = "ROCM_CLI_SIGNING_PUBLIC_KEY_PATH";
-const CI_PUBLIC_KEY_PEM_ENV: &str = "ROCM_CLI_SIGNING_PUBLIC_KEY_PEM";
+/// The key sources, in the order `cargo xtask verify-dist` resolves them. The names
+/// are `verify-dist`'s own constants, so the two cannot read different variables.
+const CI_PUBLIC_KEY_PATH_ENV: &str = crate::verify_dist_trust::SIGNING_PUBLIC_KEY_PATH_ENV;
+const CI_PUBLIC_KEY_PEM_ENV: &str = crate::verify_dist_trust::SIGNING_PUBLIC_KEY_ENV;
 
 /// How a pinned constant embeds its PEM string, so its value span can be isolated.
 #[derive(Clone, Copy)]
@@ -791,9 +792,10 @@ fn check_ci_public_key(
     ])
 }
 
-/// Resolve the CI signing public key the way `scripts/release_readiness.py`'s
-/// `resolve_signing_key` does: the file named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`
-/// first, then the inline `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM`.
+/// Resolve the CI signing public key the way `verify-dist`'s
+/// [`resolve_signing_key`](crate::verify_dist_trust::resolve_signing_key) does: the
+/// file named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH` first, then the inline
+/// `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM`.
 ///
 /// Reading only the PEM would make the cross-check skip silently whenever the key
 /// was supplied by path, while the readiness gate verified release artifacts
@@ -801,11 +803,11 @@ fn check_ci_public_key(
 /// reported in the log as "not configured".
 ///
 /// An empty variable counts as absent; a variable naming a missing or empty file
-/// is an error. The blank case matches the Python gate exactly: `env_path` and
-/// `env_text` both `strip()` the value and treat whatever is left of nothing as
-/// unset, which is the shape an unset GitHub secret takes when it expands to the
-/// empty string. Erroring on a whitespace-only path here while the gate fell
-/// through to the PEM would make the two disagree about which key is in use.
+/// is an error. The blank case matches `verify-dist` exactly: its `env_path` and
+/// `env_has_text` both trim the value and treat what is left of nothing as unset,
+/// which is the shape an unset GitHub secret takes when it expands to the empty
+/// string. Erroring on a whitespace-only path here while the gate fell through to
+/// the PEM would make the two disagree about which key is in use.
 ///
 /// Once a path *is* named, a file that cannot be read or that holds nothing is an
 /// error rather than a fall-through: the operator named a key, so reporting "not
@@ -2104,129 +2106,73 @@ mod tests {
         assert!(check_ci_public_key(Some("not a pem"), Some(&current)).is_err());
     }
 
-    /// Each variable name must be the one the release gate reads *for that role*.
+    /// This cross-check and `cargo xtask verify-dist` must resolve the same key
+    /// from the same two variables, in the same order: path before inline PEM, a
+    /// blank path falling through to the PEM.
     ///
-    /// The lookup tests below match on these same constants, so they cannot see a
-    /// wrong *value*: misspelling one leaves every case green while `run` queries
-    /// a variable nothing ever sets, and the cross-check silently skips.
-    ///
-    /// Matching the gate's assignment lines, not merely the name somewhere in the
-    /// file, is what makes this bite. The literals also appear in the gate's
-    /// self-test environments, so a name-anywhere search passed three real
-    /// regressions: swapping the two constants (release CI would read the PEM text
-    /// as a file path), and pointing either at `ROCM_CLI_METADATA_*` (the
-    /// cross-check would quietly skip). Pinning `BINDING = "NAME"` ties each name
-    /// to the role the gate gives it.
-    ///
-    /// This pins the names only. [`key_resolution_order_matches_the_release_gate`]
-    /// pins the order they are consulted in, which is a separate rule.
+    /// The variable names are `verify-dist`'s own constants, so they cannot
+    /// differ; what can still differ is which one wins. Reversing either resolver
+    /// alone would verify a release against the inline PEM while this check
+    /// compared the key named by path (or the reverse): two trust roots, with the
+    /// run reporting success and naming only one. Both resolvers are run here on
+    /// the one lookup, which also panics on any variable other than the two, so
+    /// the order is observed rather than read off source text.
     #[test]
-    fn ci_public_key_env_names_match_the_release_gate() {
-        let gate = std::fs::read_to_string(repo_root().join("scripts/release_readiness.py"))
-            .expect("read scripts/release_readiness.py");
-        for (binding, name) in [
-            ("SIGNING_PUBLIC_KEY_PATH_ENV", CI_PUBLIC_KEY_PATH_ENV),
-            ("SIGNING_PUBLIC_KEY_ENV", CI_PUBLIC_KEY_PEM_ENV),
-        ] {
-            let assignment = format!("\n{binding} = \"{name}\"\n");
-            assert!(
-                gate.contains(&assignment),
-                "release_readiness.py does not bind {binding} to {name}; this \
-                 cross-check would resolve a different key than the gate verifies \
-                 with. Expected the line {assignment:?}"
-            );
-        }
-    }
+    fn the_cross_check_and_verify_dist_resolve_the_same_key() {
+        use crate::verify_dist_trust::resolve_signing_key;
 
-    /// The source of one top-level `def`, up to the next top-level `def`.
-    ///
-    /// Slicing to the function matters: both constants appear a dozen other
-    /// places in the gate (`PRODUCTION_TRUST_ENV_NAMES`, `validate_production_trust`,
-    /// the self-test cases), so a file-wide search would order unrelated lines and
-    /// pass whatever the resolver actually did.
-    fn python_function_body<'a>(source: &'a str, name: &str) -> &'a str {
-        let header = format!("\ndef {name}(");
-        let start = source
-            .find(&header)
-            .unwrap_or_else(|| panic!("scripts/release_readiness.py has no `def {name}(`"))
-            + 1;
-        let rest = &source[start..];
-        let end = rest[1..]
-            .find("\ndef ")
-            .map_or(rest.len(), |index| index + 2);
-        &rest[..end]
-    }
-
-    /// The path-before-PEM precedence must stay in lockstep across both
-    /// implementations, not merely the variable names.
-    ///
-    /// [`ci_public_key_env_names_match_the_release_gate`] pins *which* variable
-    /// each side reads for each role, but nothing pinned the *order* they are
-    /// consulted in. Reversing either side alone left both suites green: the
-    /// lookup tests below only observe the Rust resolver, and the gate's
-    /// `--self-test` only observes the Python one. A release would then be
-    /// verified against the inline PEM while this cross-check compared the key
-    /// named by path (or the reverse) — two different trust roots, with the run
-    /// still reporting success and naming only one of them.
-    ///
-    /// So the order is established twice, independently: observed by *running*
-    /// the Rust resolver with both sources set, and read out of the gate's own
-    /// `resolve_signing_key` body. Both must say path-before-PEM.
-    #[test]
-    fn key_resolution_order_matches_the_release_gate() {
-        // The Rust order, observed rather than read off the source: with both
-        // sources set to different keys, whichever comes back is the winner.
         let dir = tempfile::tempdir().expect("tempdir");
         let key_file = dir.path().join("by-path.pem");
         std::fs::write(&key_file, SAMPLE).expect("write key");
         let inline = SAMPLE.replace("test", "diff");
 
-        let both_set = |name: &str| match name {
-            CI_PUBLIC_KEY_PATH_ENV => Some(OsString::from(key_file.as_os_str())),
-            CI_PUBLIC_KEY_PEM_ENV => Some(OsString::from(inline.as_str())),
-            other => panic!("unexpected variable queried: {other}"),
+        let lookup = |path: OsString| {
+            let inline = inline.clone();
+            move |name: &str| match name {
+                CI_PUBLIC_KEY_PATH_ENV => Some(path.clone()),
+                CI_PUBLIC_KEY_PEM_ENV => Some(OsString::from(inline.as_str())),
+                other => panic!("unexpected variable queried: {other}"),
+            }
         };
-        let resolved = resolve_ci_public_key(both_set)
+
+        // Both sources set: the file wins on both sides.
+        let both_set = lookup(OsString::from(key_file.as_os_str()));
+        let resolved = resolve_ci_public_key(&both_set)
             .expect("both sources set resolves a key")
             .expect("a key");
         assert_eq!(
             pem_body(&resolved).unwrap(),
             pem_body(SAMPLE).unwrap(),
             "resolve_ci_public_key stopped preferring {CI_PUBLIC_KEY_PATH_ENV} over \
-             {CI_PUBLIC_KEY_PEM_ENV}. The release gate still resolves the path first, so \
-             this cross-check would compare a different key than releases are verified \
+             {CI_PUBLIC_KEY_PEM_ENV}. verify-dist still resolves the path first, so this \
+             cross-check would compare a different key than releases are verified \
              against, and report a match for a key nobody verified with"
         );
-
-        // The Python order, read out of the gate's own resolver.
-        let gate = std::fs::read_to_string(repo_root().join("scripts/release_readiness.py"))
-            .expect("read scripts/release_readiness.py");
-        let body = python_function_body(&gate, "resolve_signing_key");
-        let locate = |needle: &str| {
-            body.find(needle).unwrap_or_else(|| {
-                panic!(
-                    "resolve_signing_key no longer resolves its key via `{needle}`, so the \
-                     two implementations' precedence can no longer be compared. Re-establish \
-                     the comparison rather than deleting it: the order is the security rule. \
-                     The body read was:\n{body}"
-                )
-            })
-        };
-        let path_branch = locate("env_path(SIGNING_PUBLIC_KEY_PATH_ENV)");
-        let pem_branch = locate("env_text(SIGNING_PUBLIC_KEY_ENV)");
-        assert!(
-            path_branch < pem_branch,
-            "release_readiness.py's resolve_signing_key now consults \
-             {CI_PUBLIC_KEY_PEM_ENV} before {CI_PUBLIC_KEY_PATH_ENV}, while \
-             resolve_ci_public_key above still resolves the path first. The gate would \
-             verify a release against one key and this cross-check would compare another. \
-             Change both or neither"
+        let verified_with = resolve_signing_key(&both_set, None).expect("verify-dist resolves");
+        assert_eq!(
+            verified_with.path.as_deref(),
+            Some(key_file.as_path()),
+            "verify-dist stopped preferring {CI_PUBLIC_KEY_PATH_ENV} over \
+             {CI_PUBLIC_KEY_PEM_ENV}, while resolve_ci_public_key still resolves the path \
+             first. Change both or neither"
         );
+
+        // A blank path falls through to the inline PEM on both sides.
+        for blank in ["", "   ", "\t\n"] {
+            let blank_path = lookup(OsString::from(blank));
+            let resolved = resolve_ci_public_key(&blank_path)
+                .expect("a blank path is not an error")
+                .expect("the inline pem");
+            assert_eq!(pem_body(&resolved).unwrap(), pem_body(&inline).unwrap());
+            let verified_with =
+                resolve_signing_key(&blank_path, None).expect("verify-dist resolves");
+            assert_eq!(verified_with.path, None, "blank path {blank:?}");
+        }
     }
 
     /// The cross-check must see a key supplied by path, not just the inline PEM.
     ///
-    /// `release_readiness.py` prefers `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH` and
+    /// `verify-dist` prefers `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH` and
     /// verifies artifacts against it. Resolving only the PEM here meant that key
     /// was never compared with `docs/keys/`, and the run still logged
     /// "not configured — cross-check skipped" while a key was in use.
@@ -2280,10 +2226,10 @@ mod tests {
                 "blank PEM {blank:?} should resolve to no key"
             );
         }
-        // Same for the path variable, and whitespace counts as blank: the Python
-        // gate's `env_path` strips the value and falls through to the PEM, so
-        // erroring here instead would make the two sides disagree about which key
-        // a release is verified with.
+        // Same for the path variable, and whitespace counts as blank: verify-dist's
+        // `env_path` trims the value and falls through to the PEM, so erroring here
+        // instead would make the two sides disagree about which key a release is
+        // verified with.
         for blank in [None, Some(""), Some("   "), Some("\t\n")] {
             assert_eq!(
                 resolve_ci_public_key(env(blank, Some(SAMPLE)))

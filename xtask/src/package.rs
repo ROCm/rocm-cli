@@ -303,8 +303,8 @@ fn to_zip_path(relative: &Path) -> String {
 }
 
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
-/// `<lowercase-hex>  <archive-file-name>` (two spaces), matching both scripts so
-/// existing installers and release-readiness checks keep working.
+/// `<lowercase-hex>  <archive-file-name>` (two spaces): the form the installers
+/// verify and `cargo xtask verify-dist` reads.
 fn write_checksum(archive: &Path) -> Result<PathBuf> {
     let bytes =
         fs::read(archive).with_context(|| format!("failed to read {}", archive.display()))?;
@@ -322,7 +322,7 @@ fn write_checksum(archive: &Path) -> Result<PathBuf> {
 
 /// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive),
 /// matching the old scripts' parsing.
-fn is_truthy(value: &str) -> bool {
+pub(crate) fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -413,6 +413,48 @@ fn report_created(archive: &Path, checksum: &Path, signature: Option<&Path>) {
     if let Some(signature) = signature {
         println!("  {}", signature.display());
     }
+}
+
+/// Stage, archive, checksum and sign a bundle with the functions [`run`] uses for
+/// each step (signing through `sign_archive_with`, which `sign_archive` calls once
+/// it has the key), from a scratch workspace of placeholder files, and return its
+/// archive. The `verify-dist` tests check it.
+#[cfg(test)]
+pub(crate) fn build_signed_test_bundle(
+    scratch: &Path,
+    output_root: &Path,
+    dist_name: &str,
+    private_pem: &str,
+) -> PathBuf {
+    let root = scratch.join("ws");
+    let bin_dir = root.join("target/release");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    let mut executables = Vec::new();
+    for binary in ["rocm", "rocmd"] {
+        let path = bin_dir.join(binary_name(binary));
+        fs::write(&path, format!("{binary}-bytes")).expect("write binary");
+        executables.push(path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(root.join(name), format!("{name}-content")).expect("write top-level file");
+    }
+    let installer = root.join(PLATFORM_INSTALLER);
+    fs::write(&installer, "installer-content").expect("write installer");
+    executables.push(installer);
+    #[cfg(unix)]
+    for path in &executables {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name);
+    plan.stage().expect("stage");
+    let archive = plan.archive().expect("archive");
+    write_checksum(&archive).expect("checksum");
+    sign_archive_with(&archive, Some(private_pem.to_owned()), true)
+        .expect("sign")
+        .expect("signature path");
+    archive
 }
 
 #[cfg(test)]

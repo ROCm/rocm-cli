@@ -1,0 +1,993 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! The archive-content half of `cargo xtask verify-dist`: whether a release
+//! archive holds exactly one top-level directory, no unsafe or duplicate entry,
+//! and the required bundle files, non-empty, with the executables executable.
+//!
+//! Both archive kinds are read on every host, because a Linux job verifies the
+//! Windows `.zip` it downloaded and a Windows job its own. Reading never extracts
+//! anything: only entry metadata is looked at, so a hostile name cannot reach the
+//! file system.
+//!
+//! A path is a duplicate when two entries normalise to it. For a `.zip` there is
+//! one more case: the `zip` crate keeps one record per byte-identical name, so
+//! two central-directory records with one name reach [`read_zip_members`] as a
+//! single member. The crate reports that fact through
+//! `ZipArchive::has_duplicate_names`, which is where [`ZipMembers`] takes it from;
+//! it does not say which name repeats.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::path::Path;
+
+use anyhow::{Result, anyhow, bail};
+use flate2::read::GzDecoder;
+use tar::EntryType;
+use zip::ZipArchive;
+
+/// Files every Linux bundle must carry. First-party engines are built into
+/// `rocm`, so no `rocm-engine-*` binary is part of the shipped bundle.
+const LINUX_REQUIRED: &[&str] = &[
+    "bin/rocm",
+    "bin/rocmd",
+    "README.md",
+    "LICENSE.TXT",
+    "install.sh",
+];
+/// Files every Windows bundle must carry.
+const WINDOWS_REQUIRED: &[&str] = &[
+    "bin/rocm.exe",
+    "bin/rocmd.exe",
+    "README.md",
+    "LICENSE.TXT",
+    "install.ps1",
+];
+/// The Linux files that must have an execute bit. A zip entry's mode is not
+/// checked.
+const LINUX_EXECUTABLES: &[&str] = &["bin/rocm", "bin/rocmd", "install.sh"];
+
+/// What kind of entry an archive member is, reduced to what the checks need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Directory,
+    /// A device, FIFO, symbolic link or hard link: never part of a release bundle.
+    Special,
+    /// Anything else the format can hold. It still takes part in the path checks.
+    Other,
+}
+
+/// One archive member, as read from the archive's own headers.
+struct Member {
+    name: String,
+    kind: Kind,
+    size: u64,
+    /// The permission bits. Only tar entries carry any that are checked.
+    mode: u32,
+}
+
+/// The facts about one regular file in the bundle.
+struct FileFacts {
+    size: u64,
+    mode: u32,
+}
+
+/// POSIX `normpath`, without touching the file system: repeated separators
+/// collapse, `.` components are dropped and `a/..` pairs cancel. A leading `..` is
+/// kept, exactly two leading slashes are kept, and three or more become one. What
+/// it leaves behind (a leading `..`, a leading `/`) is exactly what the checks
+/// below reject.
+fn posix_normpath(path: &str) -> String {
+    if path.is_empty() {
+        return ".".to_owned();
+    }
+    let mut initial_slashes = usize::from(path.starts_with('/'));
+    if path.starts_with("//") && !path.starts_with("///") {
+        initial_slashes = 2;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component != ".."
+            || (initial_slashes == 0 && kept.is_empty())
+            || kept.last().is_some_and(|last| *last == "..")
+        {
+            kept.push(component);
+        } else if !kept.is_empty() {
+            kept.pop();
+        }
+    }
+    let joined = kept.join("/");
+    let normalized = format!("{}{joined}", "/".repeat(initial_slashes));
+    if normalized.is_empty() {
+        ".".to_owned()
+    } else {
+        normalized
+    }
+}
+
+/// The entry name with backslashes read as separators and `.`/`..`/repeated
+/// separators collapsed, or an error for a name that is empty, absolute, escapes
+/// the archive, or names a drive.
+fn normalized_archive_name(name: &str) -> Result<String> {
+    let normalized = posix_normpath(&name.replace('\\', "/"));
+    if normalized.is_empty() || normalized == "." {
+        bail!("archive contains an empty path entry: {name:?}");
+    }
+    if normalized.starts_with('/') || name.starts_with('\\') {
+        bail!("archive contains an absolute path entry: {name:?}");
+    }
+    let parts: Vec<&str> = normalized.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        bail!("archive contains an unsafe path entry: {name:?}");
+    }
+    if parts.first().is_some_and(|first| first.contains(':')) {
+        bail!("archive contains a drive-qualified path entry: {name:?}");
+    }
+    Ok(normalized)
+}
+
+/// The path below the bundle directory, or `None` for the directory itself.
+fn relative_bundle_path<'a>(path: &'a str, top_level: &str) -> Result<Option<&'a str>> {
+    if path == top_level {
+        return Ok(None);
+    }
+    match path
+        .strip_prefix(top_level)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(relative) => Ok(Some(relative)),
+        None => bail!("archive path escaped top-level directory: {path}"),
+    }
+}
+
+/// The one top-level directory every entry sits under.
+fn validate_top_level(paths: &BTreeSet<String>, archive_name: &str) -> Result<String> {
+    let top_levels: BTreeSet<&str> = paths
+        .iter()
+        .map(|path| path.split('/').next().unwrap_or(path))
+        .collect();
+    if top_levels.len() != 1 {
+        let joined = top_levels.into_iter().collect::<Vec<_>>().join(", ");
+        bail!("{archive_name} must contain exactly one top-level directory; found {joined}");
+    }
+    Ok(top_levels
+        .into_iter()
+        .next()
+        .map(str::to_owned)
+        .unwrap_or_default())
+}
+
+/// Whether the file name ends in `.zip`, in any letter case.
+fn is_zip_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+}
+
+/// The required and executable files for an archive, by its extension.
+fn required_for_archive(name: &str) -> Result<(&'static [&'static str], &'static [&'static str])> {
+    if is_zip_name(name) {
+        Ok((WINDOWS_REQUIRED, &[]))
+    } else if name.to_lowercase().ends_with(".tar.gz") {
+        Ok((LINUX_REQUIRED, LINUX_EXECUTABLES))
+    } else {
+        bail!("unsupported archive extension: {name}")
+    }
+}
+
+fn archive_file_name(archive: &Path) -> String {
+    archive
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Every member of a `.tar.gz`, in archive order.
+fn read_tar_members(archive: &Path) -> std::io::Result<Vec<Member>> {
+    let mut package = tar::Archive::new(GzDecoder::new(File::open(archive)?));
+    let mut members = Vec::new();
+    for entry in package.entries()? {
+        let entry = entry?;
+        let kind = match entry.header().entry_type() {
+            EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => Kind::File,
+            EntryType::Directory => Kind::Directory,
+            EntryType::Char
+            | EntryType::Block
+            | EntryType::Fifo
+            | EntryType::Symlink
+            | EntryType::Link => Kind::Special,
+            // Pax extended headers are metadata, not members, and `tarfile` does not
+            // list them either. The reader applies GNU long names and pax local
+            // headers to the entry they precede and never yields them, so these arms
+            // see a pax global header, and a local one only in an old-format archive.
+            EntryType::XGlobalHeader | EntryType::XHeader => continue,
+            _ => Kind::Other,
+        };
+        members.push(Member {
+            name: String::from_utf8_lossy(&entry.path_bytes()).into_owned(),
+            kind,
+            size: entry.size(),
+            mode: entry.header().mode()?,
+        });
+    }
+    Ok(members)
+}
+
+/// The members of a `.zip`, in archive order, and whether its central directory
+/// holds two records with one name.
+struct ZipMembers {
+    members: Vec<Member>,
+    /// The crate keeps one record per byte-identical name, so a repeat is not in
+    /// `members`; this is the crate's own report of it.
+    repeats_a_name: bool,
+}
+
+fn read_zip_members(archive: &Path) -> anyhow::Result<ZipMembers> {
+    let mut package = ZipArchive::new(File::open(archive)?)?;
+    let repeats_a_name = package.has_duplicate_names();
+    let mut members = Vec::new();
+    for index in 0..package.len() {
+        let entry = package.by_index_raw(index)?;
+        let name = entry.name()?.into_owned();
+        // The Unix file type sits in the high half of the external attributes.
+        let is_symlink = (entry.external_attributes() >> 16) & 0o170_000 == 0o120_000;
+        let kind = if is_symlink {
+            Kind::Special
+        } else if name.ends_with('/') {
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        members.push(Member {
+            name,
+            kind,
+            size: entry.size(),
+            mode: 0,
+        });
+    }
+    Ok(ZipMembers {
+        members,
+        repeats_a_name,
+    })
+}
+
+/// The path checks every member goes through, in order, then the single
+/// top-level directory, collecting the regular files below it by bundle path.
+fn bundle_files(
+    members: &[Member],
+    archive_name: &str,
+    special_label: &str,
+) -> Result<BTreeMap<String, FileFacts>> {
+    let mut all_paths = BTreeSet::new();
+    let mut files: BTreeMap<String, FileFacts> = BTreeMap::new();
+    for member in members {
+        let normalized = normalized_archive_name(&member.name)?;
+        if !all_paths.insert(normalized.clone()) {
+            bail!("{archive_name} contains duplicate path: {normalized}");
+        }
+        if member.kind == Kind::Special {
+            bail!("{archive_name} contains unsupported {special_label} entry: {normalized}");
+        }
+        if member.kind == Kind::File {
+            files.insert(
+                normalized,
+                FileFacts {
+                    size: member.size,
+                    mode: member.mode,
+                },
+            );
+        }
+    }
+    let top_level = validate_top_level(&all_paths, archive_name)?;
+    let mut bundle = BTreeMap::new();
+    for (path, facts) in files {
+        if let Some(relative) = relative_bundle_path(&path, &top_level)? {
+            bundle.insert(relative.to_owned(), facts);
+        }
+    }
+    Ok(bundle)
+}
+
+/// Check the required files are present and non-empty, and, where `executables`
+/// is given, that each one present has an execute bit.
+fn check_required(
+    bundle: &BTreeMap<String, FileFacts>,
+    archive_name: &str,
+    required: &[&str],
+    executables: &[&str],
+) -> Result<()> {
+    for required_file in required {
+        let Some(facts) = bundle.get(*required_file) else {
+            bail!("{archive_name} is missing {required_file}");
+        };
+        if facts.size == 0 {
+            bail!("{archive_name} contains empty required file {required_file}");
+        }
+    }
+    for executable in executables {
+        let Some(facts) = bundle.get(*executable) else {
+            continue;
+        };
+        if facts.mode & 0o111 == 0 {
+            bail!("{archive_name} required executable is not executable: {executable}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_tar(archive: &Path) -> Result<Vec<String>> {
+    let name = archive_file_name(archive);
+    let (required, executables) = required_for_archive(&name)?;
+    let members = read_tar_members(archive)
+        .map_err(|error| anyhow!("failed to read tar archive {name}: {error}"))?;
+    let bundle = bundle_files(&members, &name, "special")?;
+    check_required(&bundle, &name, required, executables)?;
+    Ok(vec![format!("bundle contents ok: {name}")])
+}
+
+fn validate_zip(archive: &Path) -> Result<Vec<String>> {
+    let name = archive_file_name(archive);
+    let (required, _) = required_for_archive(&name)?;
+    let read = read_zip_members(archive)
+        .map_err(|error| anyhow!("failed to read zip archive {name}: {error}"))?;
+    if read.repeats_a_name {
+        bail!(
+            "{name} contains duplicate path: its central directory lists one name more than once"
+        );
+    }
+    let bundle = bundle_files(&read.members, &name, "symlink")?;
+    check_required(&bundle, &name, required, &[])?;
+    Ok(vec![format!("bundle contents ok: {name}")])
+}
+
+/// Check what is inside `archive`, by its extension.
+pub(crate) fn validate_archive_contents(archive: &Path) -> Result<Vec<String>> {
+    let name = archive_file_name(archive);
+    if name.to_lowercase().ends_with(".tar.gz") {
+        validate_tar(archive)
+    } else if is_zip_name(&name) {
+        validate_zip(archive)
+    } else {
+        bail!(
+            "unsupported archive extension: {}",
+            archive_file_name(archive)
+        )
+    }
+}
+
+/// Archives for the tests of this module and of [`crate::verify_dist`], built with
+/// the same crates that read them, with the odd entries a real one never holds.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tar::{Builder, EntryType, Header};
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::{LINUX_EXECUTABLES, LINUX_REQUIRED, WINDOWS_REQUIRED};
+
+    pub(crate) type TarBuilder = Builder<GzEncoder<File>>;
+
+    pub(crate) fn new_tar(path: &Path) -> TarBuilder {
+        Builder::new(GzEncoder::new(
+            File::create(path).expect("create tar"),
+            Compression::default(),
+        ))
+    }
+
+    pub(crate) fn finish_tar(builder: TarBuilder) {
+        builder
+            .into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip");
+    }
+
+    /// A regular file holding a line naming it, executable or not.
+    pub(crate) fn add_tar_file(
+        builder: &mut TarBuilder,
+        root: &str,
+        relative: &str,
+        executable: bool,
+    ) {
+        let data = format!("test content for {relative}\n");
+        add_tar_data(
+            builder,
+            &format!("{root}/{relative}"),
+            data.as_bytes(),
+            executable,
+        );
+    }
+
+    pub(crate) fn add_tar_data(
+        builder: &mut TarBuilder,
+        path: &str,
+        data: &[u8],
+        executable: bool,
+    ) {
+        let mut header = Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(if executable { 0o755 } else { 0o644 });
+        header.set_entry_type(EntryType::Regular);
+        builder
+            .append_data(&mut header, path, data)
+            .expect("append file");
+    }
+
+    pub(crate) fn add_tar_directory(builder: &mut TarBuilder, path: &str) {
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_entry_type(EntryType::Directory);
+        builder
+            .append_data(&mut header, path, std::io::empty())
+            .expect("append directory");
+    }
+
+    /// An entry whose name the `tar` crate would refuse to write (`..`, absolute),
+    /// put in the header bytes directly the way a hostile archive would hold it.
+    pub(crate) fn add_tar_raw_name(builder: &mut TarBuilder, raw_name: &str) {
+        let mut header = Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        header.set_entry_type(EntryType::Regular);
+        let bytes = raw_name.as_bytes();
+        let slot = &mut header.as_old_mut().name;
+        slot[..bytes.len()].copy_from_slice(bytes);
+        header.set_cksum();
+        builder.append(&header, &b"x"[..]).expect("append raw name");
+    }
+
+    /// A pax global header (type `g`): metadata that `tarfile` does not list as a
+    /// member either.
+    pub(crate) fn add_tar_pax_global_header(builder: &mut TarBuilder) {
+        let data = b"18 comment=global\n";
+        let mut header = Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(EntryType::XGlobalHeader);
+        builder
+            .append_data(&mut header, "pax_global_header", &data[..])
+            .expect("append global header");
+    }
+
+    /// A 512-byte block of text where the next member's header would be, written
+    /// straight into the stream: not a header, and not the zero blocks that end an
+    /// archive.
+    pub(crate) fn add_tar_garbage_block(builder: &mut TarBuilder) {
+        builder
+            .get_mut()
+            .write_all(&[b'A'; 512])
+            .expect("write garbage block");
+    }
+
+    pub(crate) fn add_tar_special(builder: &mut TarBuilder, path: &str, kind: EntryType) {
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_entry_type(kind);
+        if matches!(kind, EntryType::Symlink | EntryType::Link) {
+            header.set_link_name("target").expect("link name");
+        }
+        builder
+            .append_data(&mut header, path, std::io::empty())
+            .expect("append special");
+    }
+
+    /// A Linux bundle: the directory entry and every required file.
+    pub(crate) fn create_test_tar(path: &Path, root: &str) {
+        let mut builder = new_tar(path);
+        add_tar_directory(&mut builder, root);
+        for required in LINUX_REQUIRED {
+            add_tar_file(
+                &mut builder,
+                root,
+                required,
+                LINUX_EXECUTABLES.contains(required),
+            );
+        }
+        finish_tar(builder);
+    }
+
+    pub(crate) fn new_zip(path: &Path) -> ZipWriter<File> {
+        ZipWriter::new(File::create(path).expect("create zip"))
+    }
+
+    pub(crate) fn add_zip_file(writer: &mut ZipWriter<File>, name: &str, data: &[u8]) {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .expect("start file");
+        writer.write_all(data).expect("write file");
+    }
+
+    /// A Windows bundle: the directory entry and every required file.
+    pub(crate) fn create_test_zip(path: &Path, root: &str) {
+        let mut writer = new_zip(path);
+        writer
+            .add_directory(format!("{root}/"), SimpleFileOptions::default())
+            .expect("add directory");
+        for required in WINDOWS_REQUIRED {
+            add_zip_file(
+                &mut writer,
+                &format!("{root}/{required}"),
+                format!("test content for {required}\n").as_bytes(),
+            );
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    /// A zip file written byte by byte, for what `ZipWriter` will not write: two
+    /// records with one name. Entries are stored, not compressed, and the CRC is
+    /// left at zero because only entry metadata is ever read.
+    pub(crate) fn raw_zip(records: &[(&str, &[u8])]) -> Vec<u8> {
+        fn short(value: usize) -> [u8; 2] {
+            u16::try_from(value).expect("fits in 16 bits").to_le_bytes()
+        }
+        fn long(value: usize) -> [u8; 4] {
+            u32::try_from(value).expect("fits in 32 bits").to_le_bytes()
+        }
+        const DOS_DATE_1980_01_01: [u8; 2] = [0x21, 0x00];
+
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        for (name, data) in records {
+            offsets.push(out.len());
+            out.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&short(20)); // version needed
+            out.extend_from_slice(&short(0)); // flags
+            out.extend_from_slice(&short(0)); // stored
+            out.extend_from_slice(&short(0)); // time
+            out.extend_from_slice(&DOS_DATE_1980_01_01);
+            out.extend_from_slice(&long(0)); // crc
+            out.extend_from_slice(&long(data.len())); // compressed size
+            out.extend_from_slice(&long(data.len())); // uncompressed size
+            out.extend_from_slice(&short(name.len()));
+            out.extend_from_slice(&short(0)); // extra field length
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+        }
+        let central_start = out.len();
+        for ((name, data), offset) in records.iter().zip(&offsets) {
+            out.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+            out.extend_from_slice(&short(20)); // version made by (DOS)
+            out.extend_from_slice(&short(20)); // version needed
+            out.extend_from_slice(&short(0)); // flags
+            out.extend_from_slice(&short(0)); // stored
+            out.extend_from_slice(&short(0)); // time
+            out.extend_from_slice(&DOS_DATE_1980_01_01);
+            out.extend_from_slice(&long(0)); // crc
+            out.extend_from_slice(&long(data.len()));
+            out.extend_from_slice(&long(data.len()));
+            out.extend_from_slice(&short(name.len()));
+            out.extend_from_slice(&short(0)); // extra field length
+            out.extend_from_slice(&short(0)); // comment length
+            out.extend_from_slice(&short(0)); // disk number
+            out.extend_from_slice(&short(0)); // internal attributes
+            out.extend_from_slice(&long(0)); // external attributes
+            out.extend_from_slice(&long(*offset));
+            out.extend_from_slice(name.as_bytes());
+        }
+        let central_len = out.len() - central_start;
+        out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+        out.extend_from_slice(&short(0)); // this disk
+        out.extend_from_slice(&short(0)); // disk with the central directory
+        out.extend_from_slice(&short(records.len()));
+        out.extend_from_slice(&short(records.len()));
+        out.extend_from_slice(&long(central_len));
+        out.extend_from_slice(&long(central_start));
+        out.extend_from_slice(&short(0)); // comment length
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tar::EntryType;
+    use zip::write::SimpleFileOptions;
+
+    use super::fixtures::{
+        add_tar_data, add_tar_directory, add_tar_file, add_tar_garbage_block,
+        add_tar_pax_global_header, add_tar_raw_name, add_tar_special, add_zip_file,
+        create_test_tar, create_test_zip, finish_tar, new_tar, new_zip, raw_zip,
+    };
+    use super::*;
+
+    /// The names exactly as the archive's headers hold them, before any
+    /// normalisation.
+    fn tar_member_names(archive: &Path) -> Vec<String> {
+        read_tar_members(archive)
+            .expect("the archive is readable")
+            .into_iter()
+            .map(|member| member.name)
+            .collect()
+    }
+
+    fn tar_in(dir: &Path, build: impl FnOnce(&mut fixtures::TarBuilder)) -> std::path::PathBuf {
+        let path = dir.join("rocm-cli-test-linux-amd64.tar.gz");
+        let mut builder = new_tar(&path);
+        build(&mut builder);
+        finish_tar(builder);
+        path
+    }
+
+    fn message(archive: &Path) -> String {
+        format!(
+            "{:#}",
+            validate_archive_contents(archive).expect_err("the archive is rejected")
+        )
+    }
+
+    #[test]
+    fn normpath_follows_the_posix_rules() {
+        for (input, expected) in [
+            ("", "."),
+            (".", "."),
+            ("a", "a"),
+            ("a//b/./c/../d", "a/b/d"),
+            ("a/b/", "a/b"),
+            ("/a/..", "/"),
+            ("/..", "/"),
+            ("//a", "//a"),
+            ("///a", "/a"),
+            ("../a", "../a"),
+            ("a/../..", ".."),
+            ("a/..", "."),
+            ("./a", "a"),
+        ] {
+            assert_eq!(posix_normpath(input), expected, "normpath({input:?})");
+        }
+    }
+
+    #[test]
+    fn names_that_are_empty_absolute_unsafe_or_drive_qualified_are_rejected() {
+        assert_eq!(normalized_archive_name("a/./b//c").unwrap(), "a/b/c");
+        assert_eq!(normalized_archive_name("a\\b").unwrap(), "a/b");
+        assert_eq!(normalized_archive_name("dir/").unwrap(), "dir");
+        // A `..` that the normalisation cancels is not an escape.
+        assert_eq!(normalized_archive_name("a/../b").unwrap(), "b");
+        for (name, needle) in [
+            ("", "empty path entry"),
+            (".", "empty path entry"),
+            ("a/..", "empty path entry"),
+            ("/abs", "absolute path entry"),
+            ("//abs", "absolute path entry"),
+            ("\\abs", "absolute path entry"),
+            ("../escape", "unsafe path entry"),
+            ("a/../../escape", "unsafe path entry"),
+            ("C:/x", "drive-qualified path entry"),
+            ("c:\\x", "drive-qualified path entry"),
+        ] {
+            let error = normalized_archive_name(name).expect_err(name);
+            assert!(
+                format!("{error:#}").contains(needle),
+                "{name:?}: {error:#} lacks {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_complete_linux_bundle_and_a_complete_windows_bundle_pass() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let linux = dir.path().join("rocm-cli-test-linux-amd64.tar.gz");
+        let windows = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        create_test_tar(&linux, "rocm-cli-test-linux-amd64");
+        create_test_zip(&windows, "rocm-cli-test-windows-amd64");
+        assert_eq!(
+            validate_archive_contents(&linux).unwrap(),
+            ["bundle contents ok: rocm-cli-test-linux-amd64.tar.gz"]
+        );
+        assert_eq!(
+            validate_archive_contents(&windows).unwrap(),
+            ["bundle contents ok: rocm-cli-test-windows-amd64.zip"]
+        );
+    }
+
+    #[test]
+    fn two_top_level_directories_are_rejected_in_both_formats() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let linux = tar_in(dir.path(), |builder| {
+            add_tar_file(builder, "bad-a", "bin/rocm", true);
+            add_tar_file(builder, "bad-b", "bin/rocmd", true);
+        });
+        let text = message(&linux);
+        assert!(
+            text.contains("must contain exactly one top-level directory; found bad-a, bad-b"),
+            "{text}"
+        );
+
+        let windows = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let mut writer = new_zip(&windows);
+        add_zip_file(&mut writer, "bad-a/bin/rocm.exe", b"x");
+        add_zip_file(&mut writer, "bad-b/bin/rocmd.exe", b"x");
+        writer.finish().expect("finish");
+        assert!(message(&windows).contains("exactly one top-level directory"));
+    }
+
+    #[test]
+    fn an_archive_with_no_entries_has_no_top_level_directory() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let linux = tar_in(dir.path(), |_| {});
+        assert!(message(&linux).contains("exactly one top-level directory"));
+    }
+
+    #[test]
+    fn a_missing_or_empty_required_file_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let missing = tar_in(dir.path(), |builder| {
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED.iter().filter(|name| **name != "LICENSE.TXT") {
+                add_tar_file(builder, "root", required, true);
+            }
+        });
+        assert!(message(&missing).contains("is missing LICENSE.TXT"));
+
+        let empty = tar_in(dir.path(), |builder| {
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED {
+                if *required == "README.md" {
+                    add_tar_data(builder, "root/README.md", b"", false);
+                } else {
+                    add_tar_file(builder, "root", required, true);
+                }
+            }
+        });
+        assert!(message(&empty).contains("contains empty required file README.md"));
+
+        let windows = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let mut writer = new_zip(&windows);
+        for required in WINDOWS_REQUIRED
+            .iter()
+            .filter(|name| **name != "install.ps1")
+        {
+            add_zip_file(&mut writer, &format!("root/{required}"), b"x");
+        }
+        add_zip_file(&mut writer, "root/install.ps1", b"");
+        writer.finish().expect("finish");
+        assert!(message(&windows).contains("contains empty required file install.ps1"));
+    }
+
+    #[test]
+    fn a_linux_executable_without_an_execute_bit_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        for victim in LINUX_EXECUTABLES {
+            let archive = tar_in(dir.path(), |builder| {
+                add_tar_directory(builder, "root");
+                for required in LINUX_REQUIRED {
+                    add_tar_file(builder, "root", required, required != victim);
+                }
+            });
+            let text = message(&archive);
+            assert!(
+                text.contains(&format!("required executable is not executable: {victim}")),
+                "{victim}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_special_and_unsafe_members_are_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let duplicate = tar_in(dir.path(), |builder| {
+            add_tar_file(builder, "root", "README.md", false);
+            add_tar_file(builder, "root", "README.md", false);
+        });
+        assert!(message(&duplicate).contains("contains duplicate path: root/README.md"));
+
+        // The same path spelled two ways is still a duplicate once normalised. The
+        // second spelling goes in as raw header bytes: the `tar` writer collapses
+        // `//` and `.` itself, so `add_tar_data` would write the first spelling twice.
+        let respelled = tar_in(dir.path(), |builder| {
+            add_tar_file(builder, "root", "README.md", false);
+            add_tar_raw_name(builder, "root//./README.md");
+        });
+        assert_eq!(
+            tar_member_names(&respelled),
+            ["root/README.md", "root//./README.md"],
+            "the archive must hold the respelled name for this case to mean anything"
+        );
+        let text = message(&respelled);
+        assert!(
+            text.contains("contains duplicate path: root/README.md"),
+            "{text}"
+        );
+
+        for (kind, label) in [
+            (EntryType::Symlink, "link"),
+            (EntryType::Link, "hard link"),
+            (EntryType::Char, "char device"),
+            (EntryType::Block, "block device"),
+            (EntryType::Fifo, "fifo"),
+        ] {
+            let special = tar_in(dir.path(), |builder| {
+                add_tar_special(builder, "root/bin/odd", kind);
+            });
+            assert!(
+                message(&special).contains("contains unsupported special entry: root/bin/odd"),
+                "{label}"
+            );
+        }
+
+        for (raw, needle) in [
+            ("../escape", "unsafe path entry"),
+            ("/etc/passwd", "absolute path entry"),
+            ("root/../../escape", "unsafe path entry"),
+        ] {
+            let hostile = tar_in(dir.path(), |builder| add_tar_raw_name(builder, raw));
+            let text = message(&hostile);
+            assert!(text.contains(needle), "{raw}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_zip_symlink_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let linked = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let mut writer = new_zip(&linked);
+        writer
+            .add_symlink(
+                "root/bin/rocm.exe",
+                "elsewhere",
+                SimpleFileOptions::default(),
+            )
+            .expect("symlink");
+        writer.finish().expect("finish");
+        assert!(message(&linked).contains("contains unsupported symlink entry: root/bin/rocm.exe"));
+    }
+
+    /// A complete Windows bundle's records, plus `extra` after them.
+    fn windows_records<'a>(names: &'a [String], extra: &[&'a str]) -> Vec<(&'a str, &'a [u8])> {
+        let mut records: Vec<(&str, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), &b"x"[..]))
+            .collect();
+        records.extend(extra.iter().map(|name| (*name, &b"x"[..])));
+        records
+    }
+
+    fn windows_names() -> Vec<String> {
+        WINDOWS_REQUIRED
+            .iter()
+            .map(|required| format!("root/{required}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_zip_with_two_records_of_one_name_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let names = windows_names();
+
+        // The control: the same records without the repeat are a valid bundle, so
+        // what fails below is the repeated name and nothing else.
+        fs::write(&path, raw_zip(&windows_records(&names, &[]))).expect("write");
+        validate_archive_contents(&path).expect("the control bundle passes");
+
+        // `ZipWriter` refuses to write this, so the bytes are written by hand:
+        // two central-directory records whose names are byte-identical.
+        fs::write(
+            &path,
+            raw_zip(&windows_records(&names, &["root/README.md"])),
+        )
+        .expect("write");
+        let text = message(&path);
+        assert!(
+            text.contains("rocm-cli-test-windows-amd64.zip contains duplicate path: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_zip_repeating_a_name_spelled_another_way_is_rejected() {
+        // The names differ byte for byte and are one path once normalised.
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let names = windows_names();
+        fs::write(
+            &path,
+            raw_zip(&windows_records(&names, &["root//./README.md"])),
+        )
+        .expect("write");
+        let text = message(&path);
+        assert!(
+            text.contains("contains duplicate path: root/README.md"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_pax_global_header_is_metadata_not_a_member() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = tar_in(dir.path(), |builder| {
+            add_tar_pax_global_header(builder);
+            add_tar_directory(builder, "root");
+            for required in LINUX_REQUIRED {
+                add_tar_file(
+                    builder,
+                    "root",
+                    required,
+                    LINUX_EXECUTABLES.contains(required),
+                );
+            }
+        });
+        // The header is really in the archive, as an entry the reader yields.
+        let mut package = tar::Archive::new(GzDecoder::new(File::open(&path).expect("open")));
+        let first = package
+            .entries()
+            .expect("entries")
+            .next()
+            .expect("an entry")
+            .expect("readable");
+        assert_eq!(first.header().entry_type(), EntryType::XGlobalHeader);
+        // Counted as a member it would be a second top-level directory.
+        validate_archive_contents(&path).expect("the bundle is valid with the header in front");
+    }
+
+    #[test]
+    fn a_corrupt_header_block_after_the_last_member_is_rejected() {
+        // The script stopped reading at an unreadable header after the first member
+        // and accepted everything before it; this reader fails on it. The same
+        // archive without the garbage block is a valid bundle.
+        let dir = tempfile::tempdir().expect("scratch");
+        let build = |garbage: bool| {
+            tar_in(dir.path(), |builder| {
+                add_tar_directory(builder, "root");
+                for required in LINUX_REQUIRED {
+                    add_tar_file(
+                        builder,
+                        "root",
+                        required,
+                        LINUX_EXECUTABLES.contains(required),
+                    );
+                }
+                if garbage {
+                    add_tar_garbage_block(builder);
+                }
+            })
+        };
+        validate_archive_contents(&build(false)).expect("the control bundle passes");
+        let text = message(&build(true));
+        assert!(
+            text.contains("failed to read tar archive rocm-cli-test-linux-amd64.tar.gz"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_archive_names_the_reader_that_failed() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let tarball = dir.path().join("rocm-cli-test-linux-amd64.tar.gz");
+        fs::write(&tarball, b"not a gzip stream").expect("write");
+        assert!(
+            message(&tarball)
+                .contains("failed to read tar archive rocm-cli-test-linux-amd64.tar.gz")
+        );
+        let zipped = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        fs::write(&zipped, b"not a zip").expect("write");
+        assert!(
+            message(&zipped).contains("failed to read zip archive rocm-cli-test-windows-amd64.zip")
+        );
+    }
+
+    #[test]
+    fn an_unsupported_extension_is_rejected() {
+        assert!(
+            message(Path::new("rocm-cli-linux-amd64.tar.xz"))
+                .contains("unsupported archive extension")
+        );
+    }
+}

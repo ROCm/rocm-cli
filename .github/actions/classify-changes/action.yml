@@ -125,11 +125,10 @@ runs:
             # `cargo xtask lychee` reads its configuration.
             - 'lychee.toml'
             # Scripts, installers and CI configuration that xtask's contract
-            # tests read and run (the e2e lane and GPU preflight scripts, the
-            # release-readiness script, both installers, Dependabot's
-            # configuration); `rocm` and the e2e crate read the installers
-            # too. Two xtask tests keep these entries and `lychee.toml` above
-            # in place, in different ways.
+            # tests read and run (the e2e lane and GPU preflight scripts, both
+            # installers, Dependabot's configuration); `rocm` and the e2e crate
+            # read the installers too. Two xtask tests keep these entries and
+            # `lychee.toml` above in place, in different ways.
             # `every_cross_crate_read_selects_its_reader` fails when a file a
             # test reads through a path written out at the call
             # (`repo_root().join("...")`, `include_str!`) is missing from this
