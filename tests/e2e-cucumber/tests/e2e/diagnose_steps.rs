@@ -6291,18 +6291,71 @@ async fn simulated_strix_halo_with_a_managed_runtime_and_no_usable_python(world:
     // and that check looks for a Python on PATH. Only the stand-ins that exit
     // at once are left there, so a runner's own Python cannot be the one the
     // check finds, and with no managed Python to fall back on the check ends
-    // there, without reaching the network.
-    let bin = world
+    // there, without reaching the network. The check runs at most every 12
+    // hours and keeps its record in the cache, which a CI runner may share
+    // between scenarios; this one gets a cache of its own, so the check is due
+    // and its record is this scenario's to read.
+    let root = world
         .isolated_root
         .as_ref()
         .expect("no isolated root")
         .path()
-        .join("strix-halo-bin");
+        .to_owned();
     world.command_env.retain(|(key, _)| *key != "PATH");
-    world.command_env.push(("PATH", bin.into_os_string()));
+    world
+        .command_env
+        .push(("PATH", root.join("strix-halo-bin").into_os_string()));
     world
         .command_env
         .push(("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP", "1".into()));
+    world.command_env.push((
+        "ROCM_CLI_CACHE_DIR",
+        startup_check_cache_dir(&root).into_os_string(),
+    ));
+}
+
+/// The cache folder diagnose-138 gives the CLI, so that no record of an earlier
+/// startup update check is in it.
+fn startup_check_cache_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("startup-check-cache")
+}
+
+#[when("the user diagnoses this machine in machine-readable form with the startup update check on")]
+async fn user_diagnoses_with_the_startup_update_check_on(world: &mut E2eWorld) {
+    // Through the scenario env, which `run_rocm` ignores: the PATH, the managed
+    // Python setting and the cache folder planted above are what make the
+    // check say it found no Python.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the startup update check ran and found no Python it could use")]
+async fn startup_update_check_found_no_python(world: &mut E2eWorld) {
+    // Without this the scenario could pass over a run in which the check never
+    // started, which proves nothing about what the check prints.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let record = startup_check_cache_dir(&root)
+        .join("therock")
+        .join("startup-update-check.json");
+    let text = std::fs::read_to_string(&record).unwrap_or_else(|error| {
+        panic!(
+            "the startup update check left no record at {}: {error}",
+            record.display()
+        )
+    });
+    let record: serde_json::Value =
+        serde_json::from_str(&text).expect("the check's record is JSON");
+    assert_eq!(
+        record["status"], "error",
+        "with no usable Python the check ends in an error record:\n{record:#}"
+    );
 }
 
 async fn plant_strix_halo_managed_runtime(world: &mut E2eWorld) {

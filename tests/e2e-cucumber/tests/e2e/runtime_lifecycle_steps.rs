@@ -1444,7 +1444,7 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
     let out = ok_output(world);
     serde_json::from_str(&out).unwrap_or_else(|error| {
         panic!(
-            "stdout of `runtimes list --json` is not one JSON document ({error}):\n{}",
+            "stdout is not one JSON document ({error}):\n{}",
             combined(world)
         )
     })

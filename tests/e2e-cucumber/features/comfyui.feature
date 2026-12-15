@@ -99,8 +99,9 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # The fixture also switches the CLI's startup update check off. The planted
   # runtime would otherwise make the check run first, before the install
   # reaches its download: it searches for a Python on the PATH and queries the
-  # package index, and on a slow network that eats into the 30s wait for the
-  # intermediate frame.
+  # package index (each request waits up to 2s, and on the ROCm 10 layout it
+  # can also fetch `uv`), and on a slow network that eats into the 30s wait for
+  # the intermediate frame.
   # Linux-only: this scenario drives `rocm` under a real PTY, the same
   # suite-wide limitation `dash.feature`'s header comment documents
   # (portable-pty compiles on Windows via ConPTY, but that path isn't yet
