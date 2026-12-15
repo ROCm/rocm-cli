@@ -6323,11 +6323,6 @@ async fn simulated_strix_halo_with_a_managed_runtime(world: &mut E2eWorld) {
         serde_json::to_string_pretty(&manifest).expect("a manifest serializes"),
     )
     .expect("failed to write the runtime record");
-    // A registered runtime makes the CLI check for its update at start-up,
-    // which would reach the network and print its progress ahead of the JSON.
-    world
-        .command_env
-        .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
 }
 
 #[then("the architecture cause tells the user to install the SDK for that GPU's own target")]

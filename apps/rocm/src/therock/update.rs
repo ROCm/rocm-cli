@@ -673,13 +673,19 @@ fn maybe_refresh_startup_update_check_at(
         return Ok(Some(previous));
     }
 
-    let record = build_startup_update_check_record(
-        paths,
-        manifest,
-        &manifests,
-        now_unix_ms,
-        Some(STARTUP_UPDATE_CHECK_TIMEOUT_SECS),
-    );
+    // This check runs ahead of whatever command the user asked for, including
+    // ones that print a single JSON document. Python resolution during the
+    // lookup can emit progress lines, so keep them off stdout.
+    let record = {
+        let _quiet = SuppressProgressOutput::new();
+        build_startup_update_check_record(
+            paths,
+            manifest,
+            &manifests,
+            now_unix_ms,
+            Some(STARTUP_UPDATE_CHECK_TIMEOUT_SECS),
+        )
+    };
     save_startup_update_check(paths, &record)?;
     Ok(Some(record))
 }
@@ -1010,6 +1016,69 @@ mod tests {
             message.contains("managed Python bootstrap is disabled"),
             "expected the deterministic bootstrap-disabled failure, got: {message}"
         );
+
+        fs::remove_dir_all(&root).ok();
+        Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+    fn startup_update_check_installs_the_suppression_guard_around_resolution() -> Result<()> {
+        // Same fixture as the `render_update_json` guard test above: an
+        // unusable PATH python makes resolution reach a live `progress_line`
+        // call. The startup check runs before arbitrary commands (including
+        // `--json` ones), so it must never deliver that line to stdout.
+        let _env_guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        let (root, paths) = test_paths("startup-update-check-installs-guard");
+
+        let manifest = test_runtime_manifest("active", "therock-release:gfx120X-all", 1);
+        write_test_runtime_manifest(&paths, &manifest)?;
+
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        fs::write(bin_dir.join("python3"), "not an interpreter")?;
+
+        let old_bootstrap_disabled = std::env::var_os("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP");
+        let old_startup_disabled = std::env::var_os("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK");
+        unsafe {
+            std::env::set_var("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP", "1");
+            std::env::remove_var("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK");
+        }
+        let resolver_env_guard = OverridePythonResolverEnv::new(PythonResolverEnv {
+            python_override: None,
+            search_dirs: vec![bin_dir],
+            ..PythonResolverEnv::from_process_env()
+        });
+
+        PROGRESS_LINE_SINK.with(|sink| sink.borrow_mut().clear());
+        assert!(!progress_output_suppressed());
+        let result = maybe_refresh_startup_update_check_at(&paths, Some("active"), 1_000);
+
+        drop(resolver_env_guard);
+        unsafe {
+            match old_bootstrap_disabled {
+                Some(value) => {
+                    std::env::set_var("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP", value);
+                }
+                None => std::env::remove_var("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP"),
+            }
+            if let Some(value) = old_startup_disabled {
+                std::env::set_var("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", value);
+            }
+        }
+
+        assert!(
+            !progress_output_suppressed(),
+            "the guard must be dropped once the startup check returns"
+        );
+        let captured = PROGRESS_LINE_SINK.with(|sink| sink.borrow().clone());
+        assert!(
+            captured.is_empty(),
+            "the startup update check must not emit progress lines: {captured:?}"
+        );
+
+        let record = result?.expect("a runtime manifest is installed, so a check should run");
+        assert_eq!(record.status, "error");
 
         fs::remove_dir_all(&root).ok();
         Ok(())
