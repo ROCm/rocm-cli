@@ -735,6 +735,14 @@ By default it prints a short result that fits one screen: whether a GPU and a
 ROCm install were found, the driver state (with what is missing when the driver
 is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
 report instead: every host detail, the runtime state and the engine inventory.
+Both reports end with a `Next step:` line naming the command to run next for
+this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
+is not complete; `rocm install sdk` when the GPU is supported by ROCm and no
+matching SDK is installed; `rocm serve <model>` once it is, or for a GPU this
+version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
+that only the Vulkan backend can use. `<model>` stands for a model name you
+choose. The line is left out when no `rocm` command applies: when no Vulkan
+driver was found, or when the Vulkan driver could not be confirmed.
 `--json` emits the machine-readable report for diagnosis tooling. `--verbose`
 and `--json` cannot be combined, since the JSON report is always the full one.
 The keys this README names, such as `active_runtime_status` and
