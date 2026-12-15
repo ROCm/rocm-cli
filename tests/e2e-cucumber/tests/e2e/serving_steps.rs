@@ -641,22 +641,27 @@ async fn reserve_default_serve_port(world: &mut E2eWorld) {
 /// `setup_lemonade_model`), but lets a scenario tagged only `@requires-gpu` run
 /// on whichever engine the platform actually uses.
 ///
-/// MODEL-SIZE POLICY: GPU serve scenarios use small models that still satisfy
-/// their assertions — real GPU serves are the E2E wall-clock long pole on serial
-/// hardware, so weight-load time is pure overhead here. Current paths use vLLM
-/// `Qwen3.5-0.8B` and lemonade `Qwen3-0.6B-GGUF`. Large-model behaviour is
-/// exercised exactly once, in the `@nightly` `serve-large-model-inference`
-/// scenario (Qwen3.6-27B) — never on the per-PR path. Do not raise a serve
-/// scenario's model unless a smaller one genuinely cannot prove the assertion.
+/// The model-size policy is on [`e2e_cucumber::capability::serve_target`].
+///
+/// This is UNPINNED: it follows the host's default engine and ignores a
+/// scenario's `@requires-engine` pin. It must not back a step that a scenario
+/// tagged `@requires-engine` reaches, or that scenario serves the host's engine
+/// instead of the one it is about; such a precondition uses
+/// [`scenario_serve_target`].
 fn host_serve_target() -> (&'static str, &'static str, &'static str) {
-    if e2e_cucumber::capability::host_capability().effective_serve_engine == "lemonade" {
-        // GGUF via lemonade's llama.cpp backend; endpoint reports e.g.
-        // Qwen3-0.6B-Q4_0.gguf, so "Qwen3-0.6B" is the distinctive substring.
-        ("Qwen3-0.6B-GGUF", "lemonade", "Qwen3-0.6B")
-    } else {
-        // Safetensors via vLLM; "Qwen3.5-0.8B" is the distinctive substring.
-        ("Qwen/Qwen3.5-0.8B", "vllm", "Qwen3.5-0.8B")
-    }
+    serve_target_tuple(&e2e_cucumber::capability::host_capability().effective_serve_engine)
+}
+
+/// [`host_serve_target`] for the scenario now running: the engine it pins with
+/// `@requires-engine` (resolved onto the World by the `before` hook) wins over
+/// the host's default, so a vLLM scenario never serves lemonade.
+fn scenario_serve_target(world: &E2eWorld) -> (&'static str, &'static str, &'static str) {
+    serve_target_tuple(&world.serve_engine)
+}
+
+fn serve_target_tuple(engine: &str) -> (&'static str, &'static str, &'static str) {
+    let target = e2e_cucumber::capability::serve_target(engine);
+    (target.model, target.engine, target.ready_substr)
 }
 
 /// The model the default-engine (no `--engine`) serve step should request.
@@ -1119,7 +1124,8 @@ async fn serve_gpu_model(world: &mut E2eWorld) {
 /// is given (`--require-api-key`, so even this loopback bind demands it).
 async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     // Serve by the canonical HuggingFace ID (not the `qwen2.5` alias) with an
-    // explicit engine matching this host. This step is a *precondition* for
+    // explicit engine: the one the scenario pins, else the one matching this
+    // host (`scenario_serve_target`). This step is a *precondition* for
     // scenarios that test inference/chat behavior, so it must not fail for
     // reasons unrelated to what those scenarios assert. Serving the alias would
     // trip EAI-7219 (alias resolution) and sink every downstream scenario for a
@@ -1129,7 +1135,7 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     // Free the shared serve port first so a prior scenario's leaked server can't
     // linger on the GPU and oversubscribe it (which otherwise piles up serves
     // until the job times out).
-    let (model, engine, ready_substr) = host_serve_target();
+    let (model, engine, ready_substr) = scenario_serve_target(world);
     let timeout_secs = serve_timeout_for(world);
     let mut diagnostics = Vec::new();
     // A managed vLLM launch can return `status: starting` without publishing the

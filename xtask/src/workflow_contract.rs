@@ -9830,13 +9830,6 @@ fi
                 HEAVY,
             ),
             (
-                "windows-debug",
-                "Acceptance harness self-test (vLLM)",
-                &["vllm_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
                 "windows-release",
                 "Build (release)",
                 &["cargo build --release -p rocm -p rocmd"],
@@ -12297,7 +12290,7 @@ permissions:
         let merged = [
             "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
             "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\vllm_therock_gpu_test.py --self-test",
+            "python .\\scripts\\triage_issue.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
