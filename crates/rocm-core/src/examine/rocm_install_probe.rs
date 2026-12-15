@@ -111,14 +111,14 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
 
     if e.rocm_install_method.is_empty() {
         if which("dpkg") {
-            let (rc, out, _) = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
+            let capture = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
+            if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
                 e.rocm_install_method = "apt".to_owned();
             }
         }
         if e.rocm_install_method.is_empty() && which("rpm") {
-            let (rc, out, _) = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
+            let capture = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
+            if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
                 e.rocm_install_method = "dnf".to_owned();
             }
         }

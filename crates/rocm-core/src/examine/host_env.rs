@@ -49,9 +49,9 @@ pub(super) fn probe_os(e: &mut Examination) {
     // an empty field reads as "not collected", while a wrong one would be
     // reasoned over by the diagnosis catalog.
     e.os_version = if runtime_is_linux() {
-        run("uname", &["-v"], SHORT).1.trim().to_owned()
+        run("uname", &["-v"], SHORT).stdout.trim().to_owned()
     } else if runtime_is_windows() {
-        run("cmd", &["/C", "ver"], SHORT).1.trim().to_owned()
+        run("cmd", &["/C", "ver"], SHORT).stdout.trim().to_owned()
     } else {
         String::new()
     };
@@ -698,10 +698,10 @@ pub(crate) const KERNEL_LOG_UNREADABLE: &str = "Neither `journalctl -k` nor `dme
 /// verdict nothing else consults.
 pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
     let lines = DMESG_LINES_SCANNED.to_string();
-    let (status, out, _) = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
-    record_kernel_log(e, (status, out), || {
-        let (status, out, _) = run("dmesg", &[], SHORT);
-        (status, out)
+    let journalctl = run("journalctl", &["-k", "--no-pager", "-n", &lines], MEDIUM);
+    record_kernel_log(e, (journalctl.succeeded(), journalctl.stdout), || {
+        let dmesg = run("dmesg", &[], SHORT);
+        (dmesg.succeeded(), dmesg.stdout)
     });
 }
 
@@ -709,20 +709,20 @@ pub(super) fn probe_dmesg_amdgpu(e: &mut Examination) {
 /// decision between the three outcomes can be driven on any host.
 ///
 /// Split out for the reason `probe_cpu_windows_with` is: the behaviour worth
-/// pinning is which answer each pair of exit statuses produces, and reaching it
+/// pinning is which answer each pair of endings produces, and reaching it
 /// through the real commands would mean planting a fake `journalctl` and a fake
 /// `dmesg` on `PATH` for a decision that is pure. `dmesg` is taken as a closure
 /// so it still does not run when `journalctl` already answered.
 ///
-/// Each answer is the `(exit status, stdout)` pair [`run`] returns, with its
-/// stderr dropped: nothing here reads it.
+/// Each answer is the `(succeeded, stdout)` pair of a [`run`], with its stderr
+/// dropped: nothing here reads it. `succeeded` is whether the run exited `0`.
 fn record_kernel_log(
     e: &mut Examination,
-    journalctl: (i32, String),
-    dmesg: impl FnOnce() -> (i32, String),
+    journalctl: (bool, String),
+    dmesg: impl FnOnce() -> (bool, String),
 ) {
-    let (status, out) = journalctl;
-    if status == 0 && journalctl_answered(&out) {
+    let (succeeded, out) = journalctl;
+    if succeeded && journalctl_answered(&out) {
         e.dmesg_amdgpu_tail = amdgpu_log_hits(&out);
         return;
     }
@@ -732,8 +732,8 @@ fn record_kernel_log(
     // status is what separates "could not read" from "read, and empty": a
     // permission-denied `dmesg` exits non-zero, where a host that booted
     // quietly exits 0 with nothing to show.
-    let (status, out) = dmesg();
-    if status != 0 {
+    let (succeeded, out) = dmesg();
+    if !succeeded {
         // Its own field, not a `probe_failures` entry: this probe runs on every
         // Linux host and only the APU unified-memory check reads it, so a
         // failure here must not re-grade an unrelated host to `degraded`. See
@@ -865,9 +865,9 @@ mod tests {
         // journalctl answered: its text is used and dmesg never runs.
         let mut read = linux_host_with_a_gpu();
         let mut dmesg_ran = false;
-        record_kernel_log(&mut read, (0, format!("{svm}\n")), || {
+        record_kernel_log(&mut read, (true, format!("{svm}\n")), || {
             dmesg_ran = true;
-            (0, String::new())
+            (true, String::new())
         });
         assert!(!dmesg_ran, "journalctl answered; dmesg must not be asked");
         assert_eq!(read.dmesg_amdgpu_tail, vec![svm.to_owned()]);
@@ -876,7 +876,7 @@ mod tests {
 
         // journalctl silent, dmesg answered with an empty log: read, and clean.
         let mut clean = linux_host_with_a_gpu();
-        record_kernel_log(&mut clean, (1, String::new()), || (0, String::new()));
+        record_kernel_log(&mut clean, (false, String::new()), || (true, String::new()));
         assert!(clean.dmesg_amdgpu_tail.is_empty());
         assert!(
             !clean.kernel_log_unreadable,
@@ -890,7 +890,9 @@ mod tests {
 
         // Neither would answer: the same empty tail, and the flag that says so.
         let mut restricted = linux_host_with_a_gpu();
-        record_kernel_log(&mut restricted, (1, String::new()), || (1, String::new()));
+        record_kernel_log(&mut restricted, (false, String::new()), || {
+            (false, String::new())
+        });
         assert!(restricted.dmesg_amdgpu_tail.is_empty());
         assert!(
             restricted.kernel_log_unreadable,
@@ -917,7 +919,7 @@ mod tests {
         let mut host = linux_host_with_a_gpu();
         assert_eq!(host.compute_status(), "ok", "baseline");
 
-        record_kernel_log(&mut host, (1, String::new()), || (1, String::new()));
+        record_kernel_log(&mut host, (false, String::new()), || (false, String::new()));
 
         assert!(host.kernel_log_unreadable);
         assert!(
@@ -987,7 +989,7 @@ mod tests {
         assert_eq!(log.lines().count(), 600);
 
         let mut host = linux_host_with_a_gpu();
-        record_kernel_log(&mut host, (1, String::new()), || (0, log));
+        record_kernel_log(&mut host, (false, String::new()), || (true, log));
         assert_eq!(
             host.dmesg_amdgpu_tail,
             vec![recent.to_owned()],
@@ -998,8 +1000,8 @@ mod tests {
 
         // And a log shorter than the window is not truncated, nor padded.
         let mut short = linux_host_with_a_gpu();
-        record_kernel_log(&mut short, (1, String::new()), || {
-            (0, format!("{old}\n{recent}\n"))
+        record_kernel_log(&mut short, (false, String::new()), || {
+            (true, format!("{old}\n{recent}\n"))
         });
         assert_eq!(
             short.dmesg_amdgpu_tail,
@@ -1022,9 +1024,9 @@ mod tests {
         // dmesg has the log journalctl could not show.
         let mut host = linux_host_with_a_gpu();
         let mut dmesg_ran = false;
-        record_kernel_log(&mut host, (0, "-- No entries --\n".to_owned()), || {
+        record_kernel_log(&mut host, (true, "-- No entries --\n".to_owned()), || {
             dmesg_ran = true;
-            (0, format!("{svm}\n"))
+            (true, format!("{svm}\n"))
         });
         assert!(
             dmesg_ran,
@@ -1036,9 +1038,11 @@ mod tests {
         // And when dmesg is refused too, that is the unreadable case -- not a
         // clean one, which is what the old zero-exit shortcut reported.
         let mut refused = linux_host_with_a_gpu();
-        record_kernel_log(&mut refused, (0, "-- No entries --\n".to_owned()), || {
-            (1, String::new())
-        });
+        record_kernel_log(
+            &mut refused,
+            (true, "-- No entries --\n".to_owned()),
+            || (false, String::new()),
+        );
         assert!(
             refused.kernel_log_unreadable,
             "no journal and no dmesg means nothing was scanned"
@@ -1047,12 +1051,41 @@ mod tests {
         // A real line sitting beside journald's own notice is still an answer.
         let mut mixed = linux_host_with_a_gpu();
         let mut asked = false;
-        record_kernel_log(&mut mixed, (0, format!("-- Boot 0d9 --\n{svm}\n")), || {
-            asked = true;
-            (0, String::new())
-        });
+        record_kernel_log(
+            &mut mixed,
+            (true, format!("-- Boot 0d9 --\n{svm}\n")),
+            || {
+                asked = true;
+                (true, String::new())
+            },
+        );
         assert!(!asked, "journalctl answered; dmesg must not be asked");
         assert_eq!(mixed.dmesg_amdgpu_tail, vec![svm.to_owned()]);
+    }
+
+    /// A `journalctl` that did not succeed is not an answer, whatever it printed.
+    ///
+    /// The success flag is what separates a refused read from a read, so a
+    /// failing `journalctl` that still wrote a line (a partial read before the
+    /// failure) must leave the decision to `dmesg` rather than be taken as the log.
+    #[test]
+    fn a_journalctl_that_failed_is_not_an_answer_whatever_it_printed() {
+        let svm = "amdgpu: SVM mapping failed, exceeds resident system memory limit";
+
+        let mut host = linux_host_with_a_gpu();
+        let mut asked = false;
+        record_kernel_log(&mut host, (false, format!("{svm}\n")), || {
+            asked = true;
+            (true, String::new())
+        });
+
+        assert!(asked, "a failed journalctl must fall through to dmesg");
+        assert!(
+            host.dmesg_amdgpu_tail.is_empty(),
+            "{:?}",
+            host.dmesg_amdgpu_tail
+        );
+        assert!(!host.kernel_log_unreadable);
     }
 
     /// A parameter written twice resolves to its **last** value, as the kernel

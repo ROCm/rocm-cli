@@ -60,7 +60,7 @@ fn candidate_with_debug(
     let mut command = Command::new(program);
     command.args(args);
     let capture = run_bounded(command, timeout, "process");
-    if let Some(note) = incomplete_output_note(&capture) {
+    if let Some(note) = capture.incomplete_output_note() {
         debug(format!(
             "rocm debug: command capture output from {} may be incomplete: {note}",
             program.display()
@@ -75,17 +75,6 @@ fn candidate_with_debug(
             ));
             None
         }
-    }
-}
-
-/// Why the stdout of a run that exited 0 may be shorter than the program wrote:
-/// a descendant still writing when the executor stopped waiting for it, or a
-/// pipe that failed to read. [`optional_stdout`] gives the bytes that arrived
-/// either way, so this is the only place the shortfall shows.
-fn incomplete_output_note(capture: &CommandCapture) -> Option<&str> {
-    match capture.outcome {
-        CommandOutcome::Exited(0) => capture.detail.as_deref(),
-        _ => None,
     }
 }
 
@@ -129,7 +118,7 @@ fn debug_command_capture(line: String) {
 /// The subprocess-runners pair of `docs/host-probing.md`: the three runners the
 /// host probes use, which are the summary stack's
 /// `capture_optional_command_with_timeout` (this file), the examination stack's
-/// `run` over `run_raw` ([`crate::probe_exec`]), and `run_with_timeout`
+/// `run` ([`crate::probe_exec`]), and `run_with_timeout`
 /// ([`crate::process`]), with the first two now thin adapters over the
 /// executor `run_with_timeout` shares.
 ///
@@ -145,6 +134,7 @@ fn debug_command_capture(line: String) {
 #[cfg(unix)]
 mod subprocess_runners_pair {
     use super::{candidate_with_debug, capture_optional_command_with_timeout};
+    use crate::command_capture::CommandOutcome;
     use crate::fake_executable::write_fake_executable;
     use crate::probe_exec::{run, run_utf16le};
     use crate::process::run_with_timeout;
@@ -198,25 +188,25 @@ mod subprocess_runners_pair {
         NotStarted,
     }
 
-    fn ended_of(rc: i32) -> Ended {
-        match rc {
-            127 => Ended::NotStarted,
-            124 => Ended::TimedOut,
-            -1 => Ended::Signaled,
-            code => Ended::Exited(code),
+    fn ended_of(outcome: CommandOutcome) -> Ended {
+        match outcome {
+            CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => Ended::NotStarted,
+            CommandOutcome::TimedOut | CommandOutcome::WaitFailed => Ended::TimedOut,
+            CommandOutcome::Signaled(_) => Ended::Signaled,
+            CommandOutcome::Exited(code) => Ended::Exited(code),
         }
     }
 
     /// What `run` gave for one program: how it ended and both streams as text.
     fn observe(program: &str, args: &[&str], timeout: Duration) -> (Ended, String, String) {
-        let (rc, stdout, stderr) = run(program, args, timeout);
-        (ended_of(rc), stdout, stderr)
+        let capture = run(program, args, timeout);
+        (ended_of(capture.outcome), capture.stdout, capture.stderr)
     }
 
     /// What `run_utf16le` gave: how it ended and its decoded stdout.
     fn observe_utf16le(program: &str, args: &[&str], timeout: Duration) -> (Ended, String) {
-        let (rc, stdout) = run_utf16le(program, args, timeout);
-        (ended_of(rc), stdout)
+        let (outcome, stdout) = run_utf16le(program, args, timeout);
+        (ended_of(outcome), stdout)
     }
 
     #[test]
@@ -506,6 +496,20 @@ mod subprocess_runners_pair {
     }
 
     #[test]
+    fn utf16le_reports_how_the_run_ended_as_run_does() {
+        let failing = fixture("printf '\\377\\376h\\000i\\000'; exit 3");
+        assert_eq!(
+            observe_utf16le(&failing.program, &[], LONG),
+            (Ended::Exited(3), "hi".to_owned()),
+            "the output of a run that failed is still decoded"
+        );
+        assert_eq!(
+            observe_utf16le("/nonexistent-dir-for-the-runner-pair/tool", &[], LONG),
+            (Ended::NotStarted, String::new())
+        );
+    }
+
+    #[test]
     fn a_program_killed_by_a_signal_has_no_exit_code() {
         let tool = fixture("printf 'partial\\n'; kill -9 $$");
 
@@ -530,7 +534,7 @@ mod subprocess_runners_pair {
 /// the real-process cases above cannot drive there.
 #[cfg(test)]
 mod optional_stdout_tests {
-    use super::{CommandCapture, CommandOutcome, incomplete_output_note, optional_stdout};
+    use super::{CommandCapture, CommandOutcome, optional_stdout};
 
     fn capture(outcome: CommandOutcome, stdout: &[u8], detail: Option<&str>) -> CommandCapture {
         CommandCapture::from_run(
@@ -592,34 +596,6 @@ mod optional_stdout_tests {
             assert_eq!(
                 result.map_err(|(stage, _)| stage),
                 Err(stage),
-                "{outcome:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_run_that_exited_0_with_something_cutting_its_output_short_is_called_incomplete() {
-        let note = "output was still arriving when the drain grace ended";
-        assert_eq!(
-            incomplete_output_note(&capture(CommandOutcome::Exited(0), b"x", Some(note))),
-            Some(note)
-        );
-        assert_eq!(
-            incomplete_output_note(&capture(CommandOutcome::Exited(0), b"x", None)),
-            None,
-            "a whole capture has nothing to report"
-        );
-        // Every other ending already has a failure line of its own.
-        for outcome in [
-            CommandOutcome::Exited(3),
-            CommandOutcome::Signaled(Some(9)),
-            CommandOutcome::TimedOut,
-            CommandOutcome::WaitFailed,
-            CommandOutcome::NotFound,
-        ] {
-            assert_eq!(
-                incomplete_output_note(&capture(outcome, b"x", Some(note))),
-                None,
                 "{outcome:?}"
             );
         }
