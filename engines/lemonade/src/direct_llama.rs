@@ -3336,7 +3336,7 @@ mod tests {
         // `--list-devices` for the backend test run before it was ever started
         // with a model, so it is not a backend that will not run -- it ran out
         // of memory loading this one, which is what its log says and what the
-        // fix-25 recipe (reinstall the backend, update the Visual C++ runtime)
+        // fix-27 recipe (reinstall the backend, update the Visual C++ runtime)
         // cannot do anything about.
         assert!(
             !error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),

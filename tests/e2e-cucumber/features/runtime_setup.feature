@@ -28,7 +28,7 @@ Feature: Runtime configuration
   @id:runtime-path-not-nested @requires-gpu
   Scenario: runtime-02 - The managed runtime path is not nested inside another runtime
     Given a managed runtime is active
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the managed runtime folder path is not recursively nested
 
   # The SDK and the engine share one Python environment and both write torch into
@@ -477,6 +477,7 @@ Feature: Runtime configuration
     And a machine whose own ROCm install reports a newer version with a packaging build number
     When the user previews a tarball SDK install
     Then the preview explains that the host's newer ROCm is passed over for the selected SDK
+    And the preview installed no runtime
 
   # A host version the CLI cannot read is "can't tell", and "can't tell" is
   # never "newer". The regression this pins: a suffix that merely starts with a
@@ -494,6 +495,7 @@ Feature: Runtime configuration
     When the user previews a tarball SDK install
     Then the preview selects the newest SDK in the catalog
     And the preview does not claim the host's ROCm is newer
+    And the preview installed no runtime
 
   # The `tool_call:` lines `rocm <request>` prints are the command the operator
   # reviews before re-running with `--yes`, and the one that then runs. Their
@@ -558,6 +560,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release
     Then the preview says a real install would prepare a managed Python
     And the preview prepared no Python, as it says
+    And the preview installed no runtime
 
   # A preview must not announce a plan the install would refuse.
   # `ROCM_CLI_MANAGED_PYTHON_VERSION` can name a Python other than the one the
@@ -644,6 +647,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview requests the gfx1200 device extras
     And the preview resolved the versions with the uv that was present
+    And the preview installed no runtime
 
   # A preview is a promise that nothing on the machine changes, and runtime-23 held
   # the Python half of it. The other half is `uv`: a preview of a ROCm 10 or newer
@@ -674,6 +678,7 @@ Feature: Runtime configuration
     And a host with no uv and no usable Python
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview says it did not resolve the ROCm 10 package versions, as it says
+    And the preview installed no runtime
 
   # ROCm 10 installs use Python 3.14 because vLLM, flash-attn and amd-aiter for
   # ROCm 10 exist for it alone, but the SDK and PyTorch wheels are published for
@@ -785,3 +790,78 @@ Feature: Runtime configuration
     When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
     Then the install fails
     And the preview says a real install would fail for want of a GPU target, and still shows the plan
+
+  # ROCMAI-783. On a host where no AMD GPU is visible, a plain `rocm install
+  # sdk` used to open with "Re-run with an explicit package family" and 17
+  # family names, and only a second failure, after the user had picked one,
+  # showed the real cause. The first failure now says that no GPU was detected,
+  # names the likely cause, and points at `rocm diagnose` before it offers any
+  # family.
+  #
+  # The refusal names `rocm diagnose` as the way to find the cause, so the
+  # scenario also runs it and requires a ranked cause: a pointer to a command
+  # that found nothing would not clear what printed it. No `--family` is passed,
+  # so the refusal comes from host detection. `@requires-no-gpu` because a
+  # runner with a GPU resolves a family and never reaches it, and
+  # `@requires-os:linux` because the likely-cause line and `rocm diagnose`'s
+  # ranking are the Linux ones, and `@requires-bare-metal` because a WSL host
+  # with the Windows-side driver reports its gfx target even when the distro has
+  # no path to the device, so the install resolves a family there (the
+  # Strix Halo WSL2 lane did) while the harness counts that host as GPU-less.
+  # The WSL and Windows cause lines are covered by
+  # `no_detected_gpu_message_names_cause_and_diagnose_before_families` in
+  # apps/rocm/src/therock/family.rs only.
+  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-bare-metal @requires-os:linux
+  Scenario: runtime-35 - An SDK install on a host with no visible GPU says why and points at diagnose
+    When the user installs the SDK without naming a package family
+    Then the install is refused because no AMD GPU was detected
+    And the refusal names the likely cause and `rocm diagnose` before any package family
+    And running `rocm diagnose` reports a ranked cause
+
+  # ROCMAI-783. The second refusal, from a pinned install whose device target
+  # cannot be determined, said to run `rocm examine` and nothing more. When the
+  # cause is that no GPU target was detected it now also names `rocm diagnose`,
+  # and the scenario runs it for a ranked cause. Bare-metal Linux only, for the
+  # reasons runtime-35 gives: a WSL host reports a target of another family, which
+  # `rocm diagnose` does not rank, so that refusal leaves the pointer out
+  # (`the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu` in
+  # `apps/rocm/src/therock.rs`).
+  @id:runtime-install-preview-refusal-points-at-diagnose @requires-no-gpu @requires-bare-metal @requires-os:linux
+  Scenario: runtime-36 - A refused SDK install for want of a GPU target points at diagnose
+    Given a canonical release pip index fixture
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the refusal says no GPU target was detected and points at `rocm diagnose`
+    And running `rocm diagnose` reports a ranked cause
+
+  # ROCMAI-1850. runtime-35 and runtime-36 name `rocm diagnose` and leave the user
+  # to run it. The refusals now also quote the finding it ranks first, with no
+  # prompt: `rocm diagnose` only reads the machine, so there is nothing to ask
+  # consent for, and a script, CI and an agent get the same text as a terminal.
+  # The exit code is unchanged. The quoted line is "ranked first", not "the reason
+  # no GPU was found", because the catalog ranks every finding on the host. The
+  # host is simulated, an empty host root, so this runs on any Linux runner, GPU
+  # or not, and is the guard for the family refusal in
+  # `unresolved_family_message` (apps/rocm/src/therock/family.rs), which no unit
+  # test drives through a real probe. The message's wording and its order are pinned
+  # by `no_detected_gpu_message_quotes_what_diagnose_ranks_first_after_the_pointer`.
+  @id:runtime-install-sdk-without-gpu-quotes-what-diagnose-ranks-first @requires-os:linux
+  Scenario: runtime-37 - An SDK install with no visible GPU quotes the finding diagnose ranks first
+    Given a simulated Linux host that has no AMD GPU and is not WSL2
+    When the user installs the SDK without naming a package family on that host
+    Then the install is refused because no AMD GPU was detected
+    And the refusal quotes what `rocm diagnose` ranks first on that host
+    And the refusal asked no question and still failed
+
+  # ROCMAI-1850. The same for the second refusal, a pinned earlier build whose
+  # device target cannot be determined (`undetermined_target_refusal` in
+  # apps/rocm/src/therock.rs), which the preview reports and a real install makes.
+  @id:runtime-install-preview-quotes-what-diagnose-ranks-first @requires-os:linux
+  Scenario: runtime-38 - A refused SDK preview for want of a GPU target quotes the finding diagnose ranks first
+    Given a canonical release pip index fixture
+    And a simulated Linux host that has no AMD GPU and is not WSL2
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the refusal says no GPU target was detected and points at `rocm diagnose`
+    And the refusal quotes what `rocm diagnose` ranks first on that host
+    And the refusal asked no question and still failed

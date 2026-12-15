@@ -538,3 +538,54 @@ Feature: Chat and endpoint detection
     Then the chat names a shortened form of the model, not its full name
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # The dashboard's own view of what is running comes from the managed-service
+  # registry, which is blind to an endpoint it never registered — one restored
+  # from config, or an engine started outside the CLI. For those the tab kept
+  # presenting a usable chat surface after the model stopped, and only the
+  # transport error from a sent message revealed it. The model here is stopped
+  # by stopping the server itself rather than by removing its record, so the
+  # registry cannot be what notices.
+  @id:chat-stopped-model-reported-on-return @requires-os:linux
+  Scenario: chat-36 - Returning to the Chat view reports a model that stopped while the user was away
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    Then the Chat view reports that the model is no longer served
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  @id:chat-stopped-model-refuses-the-message @requires-os:linux
+  Scenario: chat-37 - A message to a stopped model is refused rather than failing against it
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # `/chat <prompt>` is a second way to send, and it dispatches from inside the
+  # slash branch — which the refusal used to sit below, so this route reached
+  # the dead endpoint and produced the raw transport error the scenario above
+  # exists to prevent. A separate scenario rather than another send appended to
+  # chat-37: the refusal from that scenario's first message is still on screen,
+  # so asserting it again there would pass whatever this route did.
+  @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
+  Scenario: chat-38 - A /chat command to a stopped model is refused like any other message
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model with the /chat command
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully

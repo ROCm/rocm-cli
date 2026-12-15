@@ -21,6 +21,7 @@ mod crate_edges;
 mod cross_crate_reads;
 mod dash_text_edit_contract;
 mod demos;
+mod duplicate_helpers;
 mod e2e;
 mod e2e_prewarm;
 mod e2e_prewarm_vision;
@@ -50,8 +51,12 @@ mod test_work_dir;
 mod testing_guide_size;
 mod tpn;
 mod verify_commits;
+mod verify_dist;
+mod verify_dist_archive;
+mod verify_dist_trust;
 mod verify_pinned_keys;
 mod workflow_contract;
+mod xfail_hint;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -109,6 +114,12 @@ pub(crate) enum Command {
     /// must also mark it `readonly`), and a slot whose canonical key is not
     /// published yet must be empty.
     VerifyPinnedKeys,
+    /// Verify release dist assets before publication: asset names, bundle
+    /// contents, `.sha256` sidecars, detached `.sig` signatures (verified, not
+    /// just present, when signatures are required) and, optionally, that no stale
+    /// publishable file sits in the directory. This is not `release-readiness`,
+    /// the nightly summary.
+    VerifyDist(verify_dist::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
     /// directory, and their transitive dependents) as `cargo`
@@ -167,6 +178,14 @@ pub(crate) enum Command {
     /// is one limit for every file and no way to exempt one; the definition is
     /// in `xtask/src/module_size.rs`.
     CheckModuleSize,
+    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
+    /// body spans at least five lines is token-identical to one in another file, or
+    /// reuses the name of a public function in `rocm-core` or
+    /// `rocm-engine-protocol`, and the group is not listed with a reason in
+    /// `duplicate-helpers.toml`; also fail on a listed group that is gone.
+    /// Methods, shorter functions, copies inside one file and near-copies are
+    /// not seen. The rules are in `xtask/src/duplicate_helpers.rs`.
+    CheckDuplicateHelpers,
     /// Fail if a production source file (a `.rs` file under `apps/*/src`,
     /// `crates/*/src` or `engines/*/src`), or a `.rs` file under `xtask/src`,
     /// `tests/e2e-cucumber/src` or `tests/e2e-cucumber/tests`, has no entry in
@@ -440,6 +459,22 @@ pub(crate) enum Command {
         /// (excluding `third_party/`) are checked.
         files: Vec<PathBuf>,
     },
+    /// Print an advisory note when a pull request references a bug that still
+    /// has an expected-failure row in `tests/e2e-cucumber/expectations.toml`.
+    /// Never fails a pull request over its content; CI appends the output to the
+    /// job summary.
+    XfailHint {
+        /// Pull request title.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        title: String,
+        /// Pull request body.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        body: String,
+        /// File holding the pull request's commit messages. Ignored when the file
+        /// does not exist.
+        #[arg(long)]
+        commits_file: Option<PathBuf>,
+    },
 }
 
 fn run() -> Result<()> {
@@ -459,10 +494,12 @@ fn run() -> Result<()> {
             signature,
         } => signing::verify(public_key.as_deref(), &input, &signature)?,
         Command::VerifyPinnedKeys => verify_pinned_keys::run()?,
+        Command::VerifyDist(args) => verify_dist::run(&args)?,
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
         Command::CheckModuleSize => module_size::run()?,
+        Command::CheckDuplicateHelpers => duplicate_helpers::run()?,
         Command::CheckArchitectureDoc => architecture_doc::run()?,
         Command::Catalog { check } => catalog::run(check)?,
         Command::EvalFixtures { check } => eval_fixtures::run(check)?,
@@ -552,6 +589,11 @@ fn run() -> Result<()> {
             target_dir,
         } => smoke::run(profile, skip_build, target_dir)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
+        Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } => xfail_hint::run(&title, &body, commits_file.as_deref())?,
     }
     Ok(())
 }
@@ -646,5 +688,52 @@ mod tests {
     fn pre_push_check_takes_rerun_and_defaults_to_off() {
         assert!(rerun(&["xtask", "pre-push-check", "test", "--rerun"]));
         assert!(!rerun(&["xtask", "pre-push-check", "test"]));
+    }
+
+    /// CI passes the pull request's own text as the values, and a body that opens
+    /// with a markdown bullet or a title that opens with `-` must be taken as the
+    /// value, not read as a flag.
+    #[test]
+    fn xfail_hint_takes_text_that_starts_with_a_hyphen_as_its_value() {
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "xfail-hint",
+            "--title",
+            "--not-a-flag",
+            "--body",
+            "- first bullet",
+            "--commits-file",
+            "/tmp/commits.txt",
+        ])
+        .expect("the arguments parse");
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = cli.command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(title, "--not-a-flag");
+        assert_eq!(body, "- first bullet");
+        assert_eq!(
+            commits_file,
+            Some(std::path::PathBuf::from("/tmp/commits.txt"))
+        );
+
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = Cli::try_parse_from(["xtask", "xfail-hint"])
+            .expect("every argument is optional")
+            .command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(
+            (title.as_str(), body.as_str(), commits_file),
+            ("", "", None)
+        );
     }
 }

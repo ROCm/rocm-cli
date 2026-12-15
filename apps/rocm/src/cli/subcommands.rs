@@ -133,14 +133,16 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// `rocm runtimes list` shows which is which.
         #[arg(long)]
         devel: bool,
-        /// Resolve the install plan without changing files. If no exact GPU
-        /// target can be determined, which a real install refuses, the plan
+        /// Resolve the install plan without installing anything. If no exact
+        /// GPU target can be determined, which a real install refuses, the plan
         /// prints with a `dry_run_refusal:` line and the command exits 1.
         ///
-        /// Downloads no uv and prepares no Python. For ROCm 10 and newer on a
-        /// host with no uv installed, the plan marks the package versions it
-        /// would need uv to choose, and everything made from them, as not
-        /// resolved.
+        /// Downloads no uv, prepares no Python, installs no packages and adds
+        /// no runtime. It does fetch the package index to resolve the plan and
+        /// keeps a copy in the cache folder, and writes ROCm CLI's log and audit
+        /// entry. For ROCm 10 and newer on a host with no uv installed, the plan
+        /// marks the package versions it would need uv to choose, and everything
+        /// made from them, as not resolved.
         #[arg(long)]
         dry_run: bool,
         /// Approve replacing the current active default ROCm runtime (and
@@ -285,6 +287,8 @@ undo more than one activation."
         /// Do not ask for interactive confirmation. Without it, the command
         /// asks `[y/N]` (default: no) in an interactive terminal; outside one
         /// it prints the plan and refuses with exit 1, removing nothing.
+        /// Answering no removes nothing and exits with code 5, the status
+        /// `rocm uninstall` and `rocm fix` use when a confirmation is declined.
         #[arg(long)]
         yes: bool,
         /// Show what would be removed without deleting anything.
@@ -350,7 +354,9 @@ pub(crate) enum StorageCommand {
         /// Do not ask for confirmation. Without it, the command asks `[y/N]`
         /// (default: no) in an interactive terminal; outside one, when there
         /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
+        /// removing nothing. Answering no removes nothing and exits with code 5,
+        /// the status `rocm uninstall` and `rocm fix` use when a confirmation
+        /// is declined.
         #[arg(long)]
         yes: bool,
     },
@@ -363,7 +369,9 @@ pub(crate) enum StorageCommand {
         /// Do not ask for confirmation. Without it, the command asks `[y/N]`
         /// (default: no) in an interactive terminal; outside one, when there
         /// is something to remove, it prints the plan and refuses with exit 1,
-        /// removing nothing.
+        /// removing nothing. Answering no removes nothing and exits with code 5,
+        /// the status `rocm uninstall` and `rocm fix` use when a confirmation
+        /// is declined.
         #[arg(long)]
         yes: bool,
     },

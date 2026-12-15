@@ -44,7 +44,7 @@ shared by `rocm` and `rocmd`; the version rule is in
 **Every envelope names its protocol.** Requests and responses carry
 `protocol_version`, the `MAJOR.MINOR.PATCH` version of the engine protocol the
 side that wrote it speaks (`ENGINE_PROTOCOL_VERSION`, `0.1.0` today; `rocm
-examine` prints it as `protocol:`). `0.1.0` is the baseline: the release that
+examine --verbose` prints it as `protocol:`). `0.1.0` is the baseline: the release that
 introduced the field speaks the same format as the messages written before it.
 So an envelope without the field is read as `0.1.0`, and an adapter or a daemon
 from an earlier release keeps working with this one.
@@ -304,7 +304,7 @@ seconds before it counts as stuck and is stopped.
 backend that is installed, whose libraries resolve, and that Lemonade is
 willing to report as installed is now refused when it will not run: the
 install stops with the binary it ran, the command, the exit code in decimal and
-hexadecimal, and `apply with: rocm fix fix-25-llamacpp-backend-crash`, which
+hexadecimal, and `apply with: rocm fix fix-27-llamacpp-backend-crash`, which
 explains the usual causes. A backend a signal killed has no exit code, and the
 refusal names the signal instead (`signal: 11 (SIGSEGV)`); everything else about
 the message is the same. A backend that runs but lists no GPU device is also

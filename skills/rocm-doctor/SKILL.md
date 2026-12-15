@@ -5,7 +5,8 @@ description: >-
   Linux, Windows, or WSL2, then applies a low-risk fix with consent or hands back
   the exact next step. Also routes Lemonade, LM Studio, and Ollama problems
   upstream. Use when ROCm or HIP "isn't working",
-  torch.cuda.is_available() is False, rocminfo / hipInfo can't see the GPU,
+  torch.cuda.is_available() is False (also with no GPU vendor named: it checks
+  the machine first), rocminfo / hipInfo can't see the GPU,
   hipErrorNoBinaryForGpu, HSA_STATUS_ERROR_INVALID_ISA, "invalid device function",
   "no kernel image is available", cannot open or permission denied on /dev/kfd,
   "ROCk module is NOT loaded", a missing libamdhip64.so / amdhip64_6.dll /
@@ -50,8 +51,9 @@ https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installry
 do not invent other URLs.
 
 If the user names no GPU vendor, treat ROCm / HIP wording as AMD and continue to
-the Workflow, whose step 1 checks what the machine has. If the user then says it is
-NVIDIA, Intel or Apple, decline as above.
+the Workflow, whose step 1 checks what the machine has. A prompt with no ROCm or
+HIP wording either, such as a bare torch GPU error, continues there too. If the
+user then says it is NVIDIA, Intel or Apple, decline as above.
 
 **WSL2 is in scope** and does not stop this gate. It is a platform family of its
 own, with its own catalog entries, and the CLI scopes entries itself, so a
@@ -336,7 +338,7 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
      changes nothing.
 
    [reference.md](reference.md)'s table marks the entries that are not print-only.
-   The other 28 are **print-only** on every host (bootloader, kernel, reinstall,
+   The other 29 are **print-only** on every host (bootloader, kernel, reinstall,
    Windows driver, …): the CLI never performs those.
 
    To apply an `auto` fix, or a `needs-argument` fix with its argument, go in this
@@ -505,10 +507,10 @@ Not every catalog entry is reached through `rocm diagnose`. Some are raised by
 the engine that met the failure, which ends its message with the entry to apply:
 
 ```
-apply with: rocm fix fix-25-llamacpp-backend-crash
+apply with: rocm fix fix-27-llamacpp-backend-crash
 ```
 
-`fix-25-llamacpp-backend-crash` is the one that works this way today. The
+`fix-27-llamacpp-backend-crash` is the one that works this way today. The
 Lemonade backend test run raises it when `rocm serve` or
 `rocm engines install lemonade` finds that the installed llama.cpp server exits
 as soon as it is run. **No `rocm diagnose` checker scores it**, so it never
@@ -532,7 +534,7 @@ When a paste carries an `apply with: rocm fix <fix-id>` line the CLI printed:
   establish about the host as step 2's last case does — worth doing anyway, never
   as the remedy. It is also what tells you the host's platform, which decides
   whether the Windows-only follow-on below applies.
-- For `fix-25` the plan is print-only on every platform: say so at the start of
+- For `fix-27` the plan is print-only on every platform: say so at the start of
   the reply, as the vLLM section asks for its entries. On Windows an access
   violation (`0xC0000005`) in the exit code points on to
   `fix-21-msvc-redist-outdated`, which the entry names and which is print-only

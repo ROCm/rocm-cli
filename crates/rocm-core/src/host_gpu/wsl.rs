@@ -61,7 +61,9 @@ pub(crate) fn detect_local_windows_host_driver() -> WslHostDriverProbe {
     // with no AMD adapter that is what makes the inventory non-empty, and an
     // empty inventory reads as "could not ask" rather than "no adapter". It is
     // not a startup path.
-    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts())
+    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts(
+        &super::WindowsVideoRead::new(),
+    ))
 }
 
 /// Map an inventory result to the host-driver answer. `None` means no source
@@ -429,7 +431,7 @@ impl WslSummary {
     }
 }
 
-/// The `driver_status` `rocm examine` reports when the WSL GPU path is usable.
+/// The `driver_status` `rocm examine --verbose` reports when the WSL GPU path is usable.
 ///
 /// One constant for the producer ([`wsl_driver_summary`]) and for the advice that
 /// tells a refused `rocm serve` user which status to look for, so the two cannot

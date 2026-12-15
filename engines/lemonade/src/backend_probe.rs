@@ -646,7 +646,7 @@ note: something: else
     fn the_fix_id_in_the_message_is_the_one_the_catalog_publishes() {
         assert_eq!(
             rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID,
-            "fix-25-llamacpp-backend-crash"
+            "fix-27-llamacpp-backend-crash"
         );
     }
 
