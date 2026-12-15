@@ -27,8 +27,9 @@
 //! the tar side. Every header is read in-house ([`plain_header`]) and is refused
 //! unless it is a GNU header (`ustar  \0`) for a regular file or a directory, with
 //! the name in the name field alone, every number as octal digits and a NUL, a
-//! checksum that is the unsigned sum, a directory of size 0, and everything else
-//! (link name, user and group names, device numbers, prefix) empty. There is no
+//! checksum that is the unsigned sum, a directory of size 0, the device numbers
+//! empty or zero (all NUL, or zero digits and a NUL), and everything else (link
+//! name, user and group names, prefix) empty. There is no
 //! allowance for a pax header, a GNU long name or link, a sparse entry, a link, a
 //! device, the ustar or the old format, or a number in the binary form, because
 //! each of those is read one way by the script's `tarfile` and another by the `tar`
@@ -213,11 +214,11 @@ fn validate_top_level(paths: &BTreeSet<String>, archive_name: &str) -> Result<St
         .unwrap_or_default())
 }
 
-/// Whether the file name ends in `.zip`, in any letter case.
+/// Whether the file name ends in `.zip`, in any letter case. A plain suffix test,
+/// as `verify_dist.rs`'s `is_archive` and the script's `endswith` use, so a file
+/// named exactly `.zip` is judged the same way by every check.
 fn is_zip_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+    name.to_lowercase().ends_with(".zip")
 }
 
 /// The required and executable files for an archive, by its extension.
@@ -313,8 +314,9 @@ fn utf8_member_name(bytes: &[u8]) -> std::io::Result<String> {
 /// one `cargo xtask package` writes: a GNU header (`ustar  \0`) for a regular file
 /// (`0`) or a directory (`5`), a name in the name field alone, numbers as octal
 /// digits and a NUL, a checksum that is the unsigned sum, a directory of size 0,
-/// and everything else, the link name, the user and group names, the device numbers
-/// and the prefix and what follows it, empty.
+/// the device numbers empty or zero (all NUL, or zero digits and a NUL), and
+/// everything else, the link name, the user and group names and the prefix and
+/// what follows it, empty.
 ///
 /// Everything this refuses is something `tarfile` reads and the `tar` crate reads
 /// differently, or reads and `package` never writes: a long name, a pax header
@@ -1181,6 +1183,36 @@ mod tests {
             .iter()
             .map(|required| format!("root/{required}"))
             .collect()
+    }
+
+    #[test]
+    fn a_file_named_exactly_dot_zip_is_read_as_a_zip() {
+        assert!(is_zip_name(".zip"));
+        assert!(is_zip_name("A.ZIP"));
+        assert!(!is_zip_name("zip"));
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join(".zip");
+        fs::write(&path, b"not a zip").expect("write");
+        let text = message(&path);
+        assert!(!text.contains("unsupported archive extension"), "{text}");
+    }
+
+    #[test]
+    fn a_zip_entry_that_escapes_the_archive_is_rejected() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("rocm-cli-test-windows-amd64.zip");
+        let names = windows_names();
+        fs::write(&path, raw_zip(&windows_records(&names, &[]))).expect("write");
+        validate_archive_contents(&path).expect("the control bundle passes");
+        for (name, needle) in [
+            ("root/../../escape", "unsafe path entry"),
+            ("../escape", "unsafe path entry"),
+            ("/abs", "absolute path entry"),
+        ] {
+            fs::write(&path, raw_zip(&windows_records(&names, &[name]))).expect("write");
+            let text = message(&path);
+            assert!(text.contains(needle), "{name:?}: {text}");
+        }
     }
 
     #[test]
