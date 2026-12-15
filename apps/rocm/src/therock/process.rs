@@ -13,15 +13,16 @@
 use super::io::{linux_temp_dir, windows_temp_dir};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, disk_space, runtime_is_windows, runtime_path_for_windows_child, uv_command_env,
+    AppPaths, CertificateClient, disk_space, runtime_is_windows, runtime_path_for_windows_child,
+    uv_command_env, with_sigpipe_ignored, with_untrusted_certificate_guidance,
 };
 use std::cell::Cell;
 use std::fs;
-use std::io::Read;
-#[cfg(not(test))]
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -280,6 +281,9 @@ fn run_progress_command(program: &Path, args: &[&str], context_text: &str) -> Re
     bail!("{context_text}: command exited with status {status}");
 }
 
+/// Runs `uv` with `env`, discarding its stdout and returning its stderr in the
+/// error. Every caller runs `uv`, which is what the certificate guidance in the
+/// error assumes.
 pub(super) fn run_command_with_env(
     program: &Path,
     args: &[&str],
@@ -291,22 +295,19 @@ pub(super) fn run_command_with_env(
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("failed to launch {}", program.display()))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let detail = if stderr.is_empty() {
-        format!("command exited with status {}", output.status)
-    } else {
-        stderr
-    };
-    bail!("{context_text}: {detail}")
+    run_uv_capturing_stderr(
+        command,
+        Stdio::null(),
+        false,
+        &format!("failed to launch {}", program.display()),
+        |status, detail| {
+            if detail.is_empty() {
+                format!("{context_text}: command exited with status {status}")
+            } else {
+                format!("{context_text}: {detail}")
+            }
+        },
+    )
 }
 
 pub(super) fn run_uv_progress_command(
@@ -320,16 +321,108 @@ pub(super) fn run_uv_progress_command(
     for (key, value) in &uv_command_env(paths) {
         command.env(key, value);
     }
-    let status = command
+    run_uv_capturing_stderr(
+        command,
+        Stdio::inherit(),
+        true,
+        "failed to launch uv",
+        |status, _| format!("{context_text}: uv exited with status {status}"),
+    )
+}
+
+/// The most of a child's stderr [`run_uv_capturing_stderr`] keeps. The cause of a
+/// `uv` failure is its last lines, so the tail is what is kept.
+const STDERR_TAIL_BYTES: usize = 64 * 1024;
+
+/// How long the stderr reader gets to finish once the child has exited, after
+/// which it is abandoned. A grandchild such as a build backend can hold the
+/// pipe's write end open, so no end of stream would ever arrive.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+/// Runs `command` (a `uv` invocation) with stdin closed and `stdout` as given,
+/// reading its stderr through a pipe so a failure carries it.
+///
+/// With `mirror` each chunk is also written to this process's stderr as it
+/// arrives, so the user still watches `uv` work; `uv` prints plain lines
+/// rather than animated bars once its stderr is not a terminal. On a non-zero
+/// exit the error is `describe_failure(status, detail)` followed by the
+/// guidance for an untrusted certificate when `uv`'s stderr reports one.
+/// `detail` is the kept stderr, or empty when it was mirrored, since it was
+/// already shown.
+pub(super) fn run_uv_capturing_stderr(
+    mut command: Command,
+    stdout: Stdio,
+    mirror: bool,
+    launch_context: &str,
+    describe_failure: impl FnOnce(ExitStatus, &str) -> String,
+) -> Result<()> {
+    let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| "failed to launch uv".to_string())?;
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| launch_context.to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("child stderr was not captured")?;
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let (finished, reader_done) = mpsc::channel();
+    let reader_tail = Arc::clone(&tail);
+    thread::spawn(move || {
+        copy_and_keep_tail(
+            stderr,
+            mirror.then(std::io::stderr),
+            STDERR_TAIL_BYTES,
+            &reader_tail,
+        );
+        let _ = finished.send(());
+    });
+    let status = child.wait().context("failed to wait for uv")?;
+    let _ = reader_done.recv_timeout(STDERR_DRAIN_GRACE);
     if status.success() {
         return Ok(());
     }
-    bail!("{context_text}: uv exited with status {status}");
+    let tail = tail.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let tail = String::from_utf8_lossy(&tail);
+    let detail = if mirror { "" } else { tail.trim() };
+    let message = describe_failure(status, detail);
+    bail!(
+        "{}",
+        with_untrusted_certificate_guidance(message, &tail, CertificateClient::Uv)
+    )
+}
+
+/// Reads `reader` to its end, writing each chunk to `mirror` as it arrives and
+/// leaving the last `cap` bytes in `tail` as it goes, so a reader that is
+/// abandoned has still published what it read. A failed mirror write stops the
+/// mirroring, not the reading: a closed terminal must not cost the failure its
+/// cause.
+fn copy_and_keep_tail<R: Read, W: Write>(
+    mut reader: R,
+    mut mirror: Option<W>,
+    cap: usize,
+    tail: &Mutex<Vec<u8>>,
+) {
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let bytes = &chunk[..read];
+        if let Some(sink) = mirror.as_mut()
+            && with_sigpipe_ignored(|| sink.write_all(bytes).and_then(|()| sink.flush())).is_err()
+        {
+            mirror = None;
+        }
+        let mut kept = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.extend_from_slice(bytes);
+        let excess = kept.len().saturating_sub(cap);
+        kept.drain(..excess);
+    }
 }
 
 /// Waits for `child` to exit, killing it and failing once `timeout` elapses.
@@ -719,6 +812,184 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    const TLS_LINE: &str = "Caused by: invalid peer certificate: UnknownIssuer\n";
+
+    fn keep_tail(reader: &[u8], cap: usize) -> String {
+        let tail = Mutex::new(Vec::new());
+        copy_and_keep_tail(reader, None::<Vec<u8>>, cap, &tail);
+        String::from_utf8(tail.into_inner().unwrap()).unwrap()
+    }
+
+    /// A sink the reader below can look into between reads.
+    struct SharedSink<'a>(&'a std::cell::RefCell<Vec<u8>>);
+
+    impl Write for SharedSink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands out one chunk per read and notes how much the mirror held before
+    /// each read.
+    struct ObservingReader<'a> {
+        chunks: Vec<&'static [u8]>,
+        mirror: &'a std::cell::RefCell<Vec<u8>>,
+        held_before_each_read: Vec<usize>,
+    }
+
+    impl Read for ObservingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.held_before_each_read.push(self.mirror.borrow().len());
+            if self.chunks.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.chunks.remove(0);
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn stderr_chunks_are_mirrored_as_they_are_read_not_after_the_stream_ends() {
+        let mirror = std::cell::RefCell::new(Vec::new());
+        let mut reader = ObservingReader {
+            chunks: vec![b"Downloading cpython\n", b"Installed Python\n"],
+            mirror: &mirror,
+            held_before_each_read: Vec::new(),
+        };
+        let tail = Mutex::new(Vec::new());
+        copy_and_keep_tail(&mut reader, Some(SharedSink(&mirror)), 1024, &tail);
+
+        assert_eq!(reader.held_before_each_read, vec![0, 20, 37]);
+        assert_eq!(
+            String::from_utf8(mirror.into_inner()).unwrap(),
+            "Downloading cpython\nInstalled Python\n"
+        );
+    }
+
+    #[test]
+    fn nothing_is_mirrored_without_a_mirror_but_the_tail_is_still_kept() {
+        assert_eq!(keep_tail(b"some output\n", 1024), "some output\n");
+    }
+
+    #[test]
+    fn only_the_last_cap_bytes_are_kept() {
+        assert_eq!(keep_tail(b"0123456789", 4), "6789");
+        assert_eq!(keep_tail(b"0123", 4), "0123");
+    }
+
+    #[test]
+    fn a_certificate_failure_after_a_large_prelude_is_still_classified() {
+        let mut stream = "Downloading cpython (download)\n"
+            .repeat(8 * 1024)
+            .into_bytes();
+        stream.extend_from_slice(TLS_LINE.as_bytes());
+        assert!(stream.len() > STDERR_TAIL_BYTES);
+
+        let kept = keep_tail(&stream, STDERR_TAIL_BYTES);
+
+        assert_eq!(kept.len(), STDERR_TAIL_BYTES);
+        assert!(rocm_core::reports_untrusted_certificate(&kept));
+    }
+
+    #[test]
+    fn a_certificate_line_followed_by_more_than_the_cap_of_other_text_is_dropped() {
+        let mut stream = TLS_LINE.as_bytes().to_vec();
+        stream.extend_from_slice(&b"unrelated output\n".repeat(STDERR_TAIL_BYTES / 16));
+
+        let kept = keep_tail(&stream, STDERR_TAIL_BYTES);
+
+        assert!(!rocm_core::reports_untrusted_certificate(&kept));
+    }
+
+    /// Runs a stand-in `uv` that prints `stderr` and exits 1, through the real helper.
+    #[cfg(unix)]
+    fn run_failing_uv(label: &str, script_body: &str, mirror: bool) -> String {
+        let (root, _paths) = test_paths(label);
+        fs::create_dir_all(&root).unwrap();
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\n{script_body}\nexit 1\n"),
+        )
+        .unwrap();
+        let error = run_uv_capturing_stderr(
+            Command::new(&uv),
+            Stdio::null(),
+            mirror,
+            "failed to launch fake uv",
+            |status, detail| {
+                if detail.is_empty() {
+                    format!("install step: uv exited with {status}")
+                } else {
+                    format!("install step: uv exited with {status}: {detail}")
+                }
+            },
+        )
+        .expect_err("a uv that exits 1 must fail");
+        let _ = fs::remove_dir_all(&root);
+        format!("{error:#}")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_certificate_from_uv_is_followed_by_the_guidance() {
+        let message = run_failing_uv(
+            "uv-untrusted-certificate",
+            "printf '%s\\n' 'error: Failed to fetch' '  Caused by: invalid peer certificate: UnknownIssuer' >&2",
+            false,
+        );
+        assert!(
+            message.starts_with("install step: uv exited with"),
+            "{message}"
+        );
+        assert!(message.contains("invalid peer certificate"), "{message}");
+        assert!(message.contains("SSL_CERT_FILE"), "{message}");
+        assert!(message.contains("UV_SYSTEM_CERTS"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mirrored_certificate_failure_is_not_repeated_in_the_error_but_has_the_guidance() {
+        let message = run_failing_uv(
+            "uv-untrusted-certificate-mirrored",
+            "printf '%s\\n' 'Caused by: invalid peer certificate: UnknownIssuer' >&2",
+            true,
+        );
+        assert!(!message.contains("invalid peer certificate"), "{message}");
+        assert!(message.contains("SSL_CERT_FILE"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_uv_failure_gets_no_certificate_guidance() {
+        let message = run_failing_uv("uv-plain-failure", "echo boom >&2", false);
+        assert!(message.ends_with(": boom"), "{message}");
+        assert!(!message.contains("SSL_CERT_FILE"), "{message}");
+    }
+
+    /// A grandchild that outlives `uv` and keeps its stderr open must not make
+    /// the failure wait for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_holding_stderr_open_does_not_hang_the_failure() {
+        let started = Instant::now();
+        let message = run_failing_uv(
+            "uv-grandchild-holds-stderr",
+            "echo boom >&2\nsleep 4 &",
+            false,
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited for the grandchild"
+        );
+        assert!(message.ends_with(": boom"), "{message}");
     }
 
     #[test]

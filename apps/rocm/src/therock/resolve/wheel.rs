@@ -57,8 +57,9 @@ use super::uv_access::{
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token, find_uv_binary,
-    normalize_therock_family, runtime_is_windows, uv_command_env,
+    AppPaths, CertificateClient, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token,
+    find_uv_binary, normalize_therock_family, reports_untrusted_certificate, runtime_is_windows,
+    uv_command_env, with_untrusted_certificate_guidance,
 };
 use std::io::Write;
 use std::path::Path;
@@ -1204,6 +1205,18 @@ fn resolve_published_pip_package_versions(
         .context("failed to wait for ROCm X metadata resolution")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if reports_untrusted_certificate(&detail) {
+            bail!(
+                "{}",
+                with_untrusted_certificate_guidance(
+                    format!(
+                        "could not read the ROCm X package metadata from the package index {index_url}: {detail}"
+                    ),
+                    &detail,
+                    CertificateClient::Uv,
+                )
+            );
+        }
         bail!("published ROCm X package metadata is not jointly installable: {detail}");
     }
     parse_uv_compiled_package_versions(&String::from_utf8_lossy(&output.stdout))
@@ -2920,5 +2933,71 @@ sdk install
                 "{name} resolves a device target by hand; use AggregateDeviceTarget::prefer_recorded"
             );
         }
+    }
+
+    /// What `resolve_published_pip_package_versions` reports when a `uv` that
+    /// reads the requirements exits 1 after printing `stderr`.
+    #[cfg(unix)]
+    fn resolve_with_failing_uv(label: &str, stderr: &str) -> String {
+        let (root, paths) = super::super::super::test_support::test_paths(label);
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{stderr}' >&2\nexit 1\n"),
+        )
+        .expect("plant the stand-in uv");
+        let compatibility = WheelCompatibility {
+            python_tag: "cp312".to_owned(),
+            platform_tags: vec!["linux_x86_64".to_owned(), "any".to_owned()],
+        };
+        let error = resolve_published_pip_package_versions(
+            &paths,
+            &uv,
+            "https://index.example/current",
+            &["rocm".to_owned()],
+            &compatibility,
+            None,
+        )
+        .expect_err("a uv that exits 1 must fail the resolution");
+        let _ = std::fs::remove_dir_all(&root);
+        format!("{error:#}")
+    }
+
+    /// A TLS failure is not a dependency conflict: it must say the metadata
+    /// could not be read, and carry the guidance for trusting the proxy's root.
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_certificate_is_not_reported_as_a_dependency_conflict() {
+        let message = resolve_with_failing_uv(
+            "metadata-untrusted-certificate",
+            "Caused by: invalid peer certificate: UnknownIssuer",
+        );
+        assert!(
+            !message.contains("jointly installable"),
+            "a TLS failure was reported as a dependency conflict: {message}"
+        );
+        assert!(
+            message.contains(
+                "could not read the ROCm X package metadata from the package index \
+                 https://index.example/current"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("SSL_CERT_FILE"), "{message}");
+        assert!(message.contains("UV_SYSTEM_CERTS"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_conflict_keeps_the_jointly_installable_message() {
+        let message = resolve_with_failing_uv(
+            "metadata-dependency-conflict",
+            "No solution found when resolving dependencies",
+        );
+        assert_eq!(
+            message,
+            "published ROCm X package metadata is not jointly installable: \
+             No solution found when resolving dependencies"
+        );
     }
 }

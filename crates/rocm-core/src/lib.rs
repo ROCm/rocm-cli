@@ -90,6 +90,7 @@ mod test_env;
 pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
+pub mod untrusted_certificate;
 pub mod uv;
 pub mod vllm_fatal;
 pub mod vllm_oom;
@@ -302,6 +303,10 @@ pub use tensorizer_override::{
     TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
+pub use untrusted_certificate::{
+    CertificateClient, reports_untrusted_certificate, untrusted_certificate_guidance,
+    with_untrusted_certificate_guidance,
+};
 pub use uv::{
     DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
     UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, find_uv_binary,

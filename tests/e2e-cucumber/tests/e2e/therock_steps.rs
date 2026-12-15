@@ -1776,6 +1776,15 @@ fn assert_no_python_prepared(world: &E2eWorld) {
 /// no file inside it.
 #[then("the preview installed no runtime")]
 async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    assert_no_runtime_files(world);
+}
+
+#[then("no runtime was installed")]
+async fn no_runtime_was_installed(world: &mut E2eWorld) {
+    assert_no_runtime_files(world);
+}
+
+fn assert_no_runtime_files(world: &E2eWorld) {
     let runtimes = world.app_paths().data_dir.join("runtimes");
     let files = e2e_cucumber::tree_files::files_under(&runtimes);
     assert!(
@@ -2866,5 +2875,193 @@ async fn preview_resolves_next_nightly_index_for_the_build_date(world: &mut E2eW
         !stdout(world).contains(&earlier) && !stdout(world).contains("multi-arch-v2"),
         "a pin to a newest-layout build date reached the earlier stream:\n{}",
         stdout(world)
+    );
+}
+
+/// A `uv` the network gives no way to trust: the recording `uv` fails every
+/// request it makes the way a real one does behind a TLS-inspecting proxy. The
+/// three variables that would let it trust the proxy are cleared from the CLI's
+/// environment so a runner that sets one cannot change the outcome.
+#[given("the network re-signs HTTPS with a certificate uv does not trust")]
+async fn network_re_signs_https(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("FAKE_UV_UNTRUSTED_CERTIFICATE", "1".into()));
+    world
+        .command_env_remove
+        .extend(["SSL_CERT_FILE", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS"]);
+}
+
+const EARLIER_RELEASE_INSTALL: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    CURRENT_ROCM_VERSION,
+    "--yes",
+];
+
+const ROCM_10_PREVIEW: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    NEXT_ROCM_VERSION,
+    "--dry-run",
+];
+
+/// Runs `args` and leaves the scenario's environment in place, which a run
+/// otherwise consumes, so the same command can be tried again.
+async fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> i32 {
+    let env = world.command_env.clone();
+    let removed = world.command_env_remove.clone();
+    let rc = preview(world, args).await;
+    world.command_env = env;
+    world.command_env_remove = removed;
+    rc
+}
+
+fn certificate_bundle(world: &E2eWorld) -> std::ffi::OsString {
+    let bundle = root(world).join("organization-root.pem");
+    write_fixture(
+        &bundle,
+        "# a bundle uv is told to trust; the recording uv never reads it\n",
+    );
+    bundle.into_os_string()
+}
+
+fn uv_log(world: &E2eWorld) -> String {
+    std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default()
+}
+
+fn output_and_errors(world: &E2eWorld) -> String {
+    format!(
+        "{}\n{}",
+        stdout(world),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    )
+}
+
+#[when(
+    "the user tries to install a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for a second try"
+)]
+async fn try_install_earlier_release_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_INSTALL).await;
+}
+
+#[when("the user installs again with SSL_CERT_FILE naming a certificate bundle")]
+async fn install_again_with_ssl_cert_file(world: &mut E2eWorld) {
+    let bundle = certificate_bundle(world);
+    world.command_env.push(("SSL_CERT_FILE", bundle));
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_INSTALL).await;
+}
+
+#[then("the failure names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do")]
+async fn failure_names_the_certificate_variables(world: &mut E2eWorld) {
+    let out = output_and_errors(world);
+    let failed = out
+        .find("uv python install")
+        .unwrap_or_else(|| panic!("the failure does not name the uv step that failed:\n{out}"));
+    for variable in ["SSL_CERT_FILE", "UV_SYSTEM_CERTS"] {
+        let named = out
+            .rfind(variable)
+            .unwrap_or_else(|| panic!("the failure does not name {variable}:\n{out}"));
+        assert!(
+            named > failed,
+            "{variable} is named before the failure it answers:\n{out}"
+        );
+    }
+}
+
+#[then("the install went no further than uv's request for a managed Python")]
+async fn install_stopped_at_the_python_request(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    assert!(
+        matches!(
+            log.lines().collect::<Vec<_>>().as_slice(),
+            [run] if run.starts_with("python install ")
+        ),
+        "uv should have been asked for a managed Python once and for nothing after it:\n{log}"
+    );
+}
+
+#[then("the second install got past the certificate check and asked uv for the next step")]
+async fn second_install_got_past_the_certificate_check(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    let asked_for_python = log
+        .lines()
+        .filter(|run| run.starts_with("python install "))
+        .count();
+    assert_eq!(
+        asked_for_python, 2,
+        "each try should ask uv for the managed Python once:\n{log}"
+    );
+    assert!(
+        log.lines().any(|run| run.starts_with("python find ")),
+        "the second install never got past `uv python install`:\n{log}\n{}",
+        output_and_errors(world)
+    );
+    let out = output_and_errors(world);
+    assert!(
+        !out.contains("UnknownIssuer"),
+        "the second install still reports the certificate failure:\n{out}"
+    );
+}
+
+#[when(
+    "the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try"
+)]
+async fn try_preview_pinned_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
+}
+
+#[when("the user previews again with UV_SYSTEM_CERTS set to true")]
+async fn preview_again_with_uv_system_certs(world: &mut E2eWorld) {
+    world.command_env.push(("UV_SYSTEM_CERTS", "true".into()));
+    let rc = run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
+    assert!(rc == 0, "{}", output_and_errors(world));
+}
+
+#[then(
+    "the failure says the ROCm package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict"
+)]
+async fn failure_is_a_certificate_failure_not_a_conflict(world: &mut E2eWorld) {
+    let out = output_and_errors(world);
+    assert!(
+        out.contains("could not read the ROCm") && out.contains("package metadata"),
+        "the failure does not say the metadata could not be read:\n{out}"
+    );
+    assert!(out.contains("SSL_CERT_FILE"), "{out}");
+    assert!(
+        !out.contains("jointly installable"),
+        "a certificate failure was reported as a version conflict:\n{out}"
+    );
+}
+
+#[then("uv was asked to resolve the versions twice and the second try completed the preview")]
+async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    assert!(
+        matches!(
+            log.lines().collect::<Vec<_>>().as_slice(),
+            [first, second]
+                if first.starts_with("pip compile ") && second.starts_with("pip compile ")
+        ),
+        "uv should have been asked to compile twice and for nothing else:\n{log}"
+    );
+    assert!(
+        !output_and_errors(world).contains("UnknownIssuer"),
+        "the second preview still reports the certificate failure:\n{}",
+        output_and_errors(world)
     );
 }

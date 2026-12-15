@@ -865,3 +865,57 @@ Feature: Runtime configuration
     And the refusal says no GPU target was detected and points at `rocm diagnose`
     And the refusal quotes what `rocm diagnose` ranks first on that host
     And the refusal asked no question and still failed
+
+  # ROCMAI-778. Behind a proxy that re-signs HTTPS, `uv` fails with `invalid peer
+  # certificate: UnknownIssuer` and the install used to end on an exit status
+  # with nothing to act on. The failure now ends with the two variables that
+  # make `uv` trust the proxy, `SSL_CERT_FILE` and `UV_SYSTEM_CERTS`.
+  #
+  # The message and the claim it makes are checked together: the same install is
+  # run again with `SSL_CERT_FILE` set, as advised, and gets past the step that
+  # failed (the log shows `python find`, which only runs once `python install`
+  # has succeeded) with no certificate failure left. The recording `uv` cannot
+  # supply a usable interpreter, so the second install still fails further on;
+  # what is asserted is that it passed the certificate check, not that it
+  # completed. The recording `uv` does not read the file `SSL_CERT_FILE` names.
+  # The Given clears `SSL_CERT_FILE`, `UV_SYSTEM_CERTS` and `UV_NATIVE_TLS` from the
+  # CLI's environment so a runner that sets one cannot make the first install
+  # pass. The terminal mirroring of `uv`'s own output is unit-tested in
+  # `apps/rocm/src/therock/process.rs`, since no scenario runs at a terminal.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-untrusted-certificate-names-the-fix @requires-os:linux
+  Scenario: runtime-39 - An SDK install that uv fails on an untrusted certificate names the variables that fix it, and they do
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to install a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for a second try
+    Then the install fails
+    And the failure names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do
+    And the install went no further than uv's request for a managed Python
+    And no runtime was installed
+    When the user installs again with SSL_CERT_FILE naming a certificate bundle
+    Then the second install got past the certificate check and asked uv for the next step
+
+  # ROCMAI-778. A ROCm 10 preview has `uv pip compile` read the package index. When
+  # that fails on the certificate the preview used to say the published metadata
+  # "is not jointly installable", a version conflict that no change to the
+  # environment clears. It now says the metadata could not be read, and names
+  # `SSL_CERT_FILE`. Run again with `UV_SYSTEM_CERTS=true`, the other variable the
+  # guidance offers, the preview completes with the success runtime-27 asserts. The
+  # recording `uv` does not read the certificates `UV_SYSTEM_CERTS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-is-not-a-conflict @requires-os:linux
+  Scenario: runtime-40 - A ROCm 10 preview that uv fails on an untrusted certificate is not reported as a version conflict
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure says the ROCm package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict
+    And the preview installed no runtime
+    When the user previews again with UV_SYSTEM_CERTS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview

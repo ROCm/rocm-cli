@@ -1,0 +1,160 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! Recognises a TLS failure caused by an untrusted issuing certificate and
+//! says how to clear it.
+//!
+//! Behind a proxy or security product that re-signs HTTPS traffic with its own
+//! root, `uv` and the CLI's own downloads fail with
+//! `invalid peer certificate: UnknownIssuer` and nothing says what to do.
+//! [`reports_untrusted_certificate`] is the one classifier; the guidance is
+//! appended to the caller's error by [`with_untrusted_certificate_guidance`],
+//! so the advice always follows the same decision the caller relied on.
+//!
+//! Only `UnknownIssuer` qualifies. An expired certificate or one issued for
+//! another name is not cleared by trusting an extra root, so advising
+//! `SSL_CERT_FILE` for those would be wrong.
+
+/// Which program's certificate verification failed, since each trusts a
+/// different set of certificates and reads different environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateClient {
+    /// A `uv` subprocess.
+    Uv,
+    /// The CLI's own downloads.
+    RocmCli,
+}
+
+/// Whether `text` (a command's diagnostic output or an error chain) reports an
+/// issuer certificate the client does not trust.
+///
+/// Matches the rustls wording that both `uv` and the CLI's HTTP client print.
+pub fn reports_untrusted_certificate(text: &str) -> bool {
+    text.to_lowercase()
+        .contains("invalid peer certificate: unknownissuer")
+}
+
+/// Instructions for trusting the organization's root certificate, for `client`.
+///
+/// `windows` selects PowerShell syntax over `export`; it is a parameter so
+/// both forms are testable on any platform.
+pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) -> String {
+    let (bundle, system_store) = if windows {
+        (
+            r#"$env:SSL_CERT_FILE = "C:\path\to\bundle.pem""#,
+            r#"$env:UV_SYSTEM_CERTS = "true""#,
+        )
+    } else {
+        (
+            "export SSL_CERT_FILE=/path/to/bundle.pem",
+            "export UV_SYSTEM_CERTS=true",
+        )
+    };
+    match client {
+        CertificateClient::Uv => format!(
+            "uv could not verify a server's certificate (UnknownIssuer). A proxy or security \
+             product on your network is probably re-signing HTTPS traffic with its own root \
+             certificate. Run the command again with one of:\n  \
+             {bundle}   # PEM file: your system's CA bundle plus your organization's root; it \
+             replaces the certificates uv trusts\n  \
+             {system_store}   # if that root is installed in the operating system's store (uv \
+             older than 0.11: UV_NATIVE_TLS=true)"
+        ),
+        CertificateClient::RocmCli => format!(
+            "The ROCm CLI could not verify the server's certificate (UnknownIssuer). A proxy or \
+             security product on your network is probably re-signing HTTPS traffic with its own \
+             root certificate. Add your organization's root certificate to the operating \
+             system's certificate store, or run the command again with:\n  \
+             {bundle}   # PEM file: your system's CA bundle plus your organization's root"
+        ),
+    }
+}
+
+/// `message` followed by a blank line and the guidance, when `text` reports an
+/// untrusted issuer; `message` unchanged otherwise.
+///
+/// The guidance goes last as flattened text rather than as an error context:
+/// `rocm` prints `Error: {e:?}`, which puts a context before its cause.
+pub fn with_untrusted_certificate_guidance(
+    message: String,
+    text: &str,
+    client: CertificateClient,
+) -> String {
+    if !reports_untrusted_certificate(text) {
+        return message;
+    }
+    format!(
+        "{message}\n\n{}",
+        untrusted_certificate_guidance(client, cfg!(windows))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UV_CHAIN: &str = "error: Failed to fetch: `https://pypi.org/simple/numpy/`\n  \
+        Caused by: error sending request for url (https://pypi.org/simple/numpy/)\n  \
+        Caused by: client error (Connect)\n  \
+        Caused by: invalid peer certificate: UnknownIssuer\n";
+
+    #[test]
+    fn classifier_accepts_only_an_unknown_issuer() {
+        for text in [
+            UV_CHAIN,
+            "tls connection init failed: invalid peer certificate: UnknownIssuer",
+            "Invalid Peer Certificate: UNKNOWNISSUER",
+        ] {
+            assert!(reports_untrusted_certificate(text), "{text}");
+        }
+        for text in [
+            "operation timed out",
+            "No solution found when resolving dependencies",
+            "HTTP status client error (404 Not Found) for url (https://example.com/x)",
+            "write error: No space left on device",
+            "invalid peer certificate: Expired",
+            "invalid peer certificate: NotValidForName",
+        ] {
+            assert!(!reports_untrusted_certificate(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn uv_guidance_uses_export_on_linux_and_powershell_on_windows() {
+        let linux = untrusted_certificate_guidance(CertificateClient::Uv, false);
+        assert!(linux.contains("export SSL_CERT_FILE"), "{linux}");
+        assert!(linux.contains("export UV_SYSTEM_CERTS=true"), "{linux}");
+
+        let windows = untrusted_certificate_guidance(CertificateClient::Uv, true);
+        assert!(windows.contains("$env:SSL_CERT_FILE"), "{windows}");
+        assert!(windows.contains("$env:UV_SYSTEM_CERTS"), "{windows}");
+        assert!(!windows.contains("export "), "{windows}");
+    }
+
+    #[test]
+    fn rocm_cli_guidance_never_names_the_uv_variable() {
+        for windows in [false, true] {
+            let text = untrusted_certificate_guidance(CertificateClient::RocmCli, windows);
+            assert!(text.contains("SSL_CERT_FILE"), "{text}");
+            assert!(!text.contains("UV_SYSTEM_CERTS"), "{text}");
+            assert_eq!(text.contains("export "), !windows, "{text}");
+        }
+    }
+
+    #[test]
+    fn guidance_follows_the_message_only_for_a_certificate_failure() {
+        let message = "uv pip install failed".to_string();
+        let guided =
+            with_untrusted_certificate_guidance(message.clone(), UV_CHAIN, CertificateClient::Uv);
+        let guidance = untrusted_certificate_guidance(CertificateClient::Uv, cfg!(windows));
+        assert_eq!(guided, format!("{message}\n\n{guidance}"));
+
+        let plain = with_untrusted_certificate_guidance(
+            message.clone(),
+            "operation timed out",
+            CertificateClient::Uv,
+        );
+        assert_eq!(plain, message);
+    }
+}

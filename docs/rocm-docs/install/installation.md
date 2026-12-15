@@ -88,6 +88,10 @@ The proxy is chosen from the URL a request starts at, so a redirect to another
 host keeps it. The `pip` and `uv` steps of an install read the same variables
 themselves. `rocmd` reads the environment it was started with.
 
+If the network re-signs HTTPS traffic with its own root certificate, the install
+fails with an untrusted-certificate (`UnknownIssuer`) error. See
+[Behind a corporate proxy](../commands.md#behind-a-corporate-proxy) for the fix.
+
 ## Uninstall ROCm CLI
 
 To remove ROCm CLI and what it manages:
