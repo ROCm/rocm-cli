@@ -438,14 +438,22 @@ impl WslSummary {
 /// drift apart.
 pub const WSL_ROCDXG_READY: &str = "wsl_rocdxg_ready";
 
+/// The `driver_status` when `/dev/dxg` and dxcore are both present but the ROCDXG
+/// library is missing or cannot be loaded.
+pub const WSL_ROCDXG_MISSING: &str = "wsl_rocdxg_missing";
+
+/// The `driver_status` when `/dev/dxg` or dxcore is absent, so the distro has no
+/// path to the Windows GPU at all.
+pub const WSL_GPU_PLUMBING_MISSING: &str = "wsl_gpu_plumbing_missing";
+
 pub(super) fn wsl_driver_summary(wsl: &WslSummary) -> DriverSummary {
     let ready = wsl.rocdxg_ready();
     let status = if ready {
         WSL_ROCDXG_READY
     } else if wsl.dxg_device && wsl.dxcore {
-        "wsl_rocdxg_missing"
+        WSL_ROCDXG_MISSING
     } else {
-        "wsl_gpu_plumbing_missing"
+        WSL_GPU_PLUMBING_MISSING
     };
     DriverSummary {
         policy: "wsl_rocdxg".to_owned(),
