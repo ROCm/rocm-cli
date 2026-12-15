@@ -2705,24 +2705,53 @@ flaky = true
         );
     }
 
-    /// runtime-33's row (ROCMAI-1318) is for the Linux Lemonade lanes only: the
-    /// scenario passes on both Strix Halo Windows lanes, which stay strict, and
-    /// a host whose engine is not lemonade is not covered. Deterministic, so not
-    /// `flaky`: an XPASS means the cause is gone and the row is stale.
+    /// runtime-33's row (ROCMAI-1318, the install after a failed Lemonade backend
+    /// alignment installing `llamacpp:rocm` again on Linux) was deleted because
+    /// the install's backend listing now names the server the engine started
+    /// (`run_lemonade_backends_list` in `engines/lemonade/src/llamacpp_backend.rs`)
+    /// instead of taking the answer of any `lemond` on the host. Only the
+    /// Strix Halo Linux nightly lane runs the scenario, so this test guards
+    /// against a silent regression: the row covered every Linux host whose
+    /// effective engine is lemonade, so the scenario is resolved from its REAL
+    /// tag line, with `@nightly` included, on each of them and must be an
+    /// expected pass, under any ticket. Re-adding a row for it has to be a
+    /// deliberate decision, not a copy-paste. WSL2 (`@requires-bare-metal`)
+    /// skips it, and native Windows runs it as a pass, as it did while the row
+    /// existed.
     #[test]
-    fn runtime_33_is_expected_to_fail_on_linux_lemonade_hosts_and_nowhere_else() {
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+    fn runtime_33_expects_pass_on_linux_lemonade_hosts() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         let id = "runtime-lemonade-backend-alignment-failure-remembered";
-        let tag = format!("id:{id}");
-        let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
-        let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-        assert!(m.is_xfail(&lemonade, &cap("strix-ubuntu")));
-        assert!(!m.is_xfail(&lemonade, &cap("strix-windows")));
-        assert!(!m.is_xfail(&vllm, &cap("strix-ubuntu")));
-        let entries = m.entries_for(id);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].bug, "ROCMAI-1318");
-        assert!(!entries[0].flaky);
+        let tags = feature_tags(include_str!("../features/runtime_setup.feature"), id);
+        // The row was scoped to a lemonade effective engine on Linux; the
+        // scenario's pin is what carries that onto the vLLM-default MI300X.
+        assert!(
+            tags.contains(&"@requires-engine:lemonade") && tags.contains(&"@requires-bare-metal"),
+            "runtime-33's tags are not what this test expects: {tags:?}",
+        );
+        let scenario = ScenarioDecl::from_tags(&tags);
+        let nightly = Included {
+            nightly: true,
+            ..Included::default()
+        };
+        for host in ["strix-ubuntu", "w7900", "mi300x", "strix-windows"] {
+            assert_eq!(
+                resolve(&scenario, &cap(host), &matrix, nightly),
+                Expectation::ExpectPass,
+                "runtime-33 on {host}",
+            );
+        }
+        assert!(
+            matches!(
+                resolve(&scenario, &cap("wsl2"), &matrix, nightly),
+                Expectation::Skip { .. }
+            ),
+            "runtime-33 is bare-metal only, so it skips under WSL2",
+        );
+        assert!(
+            matrix.entries_for(id).is_empty(),
+            "runtime-33 has no row left; a new one needs a ticket and a reason"
+        );
     }
 
     #[test]
