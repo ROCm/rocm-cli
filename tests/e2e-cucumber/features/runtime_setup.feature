@@ -338,9 +338,13 @@ Feature: Runtime configuration
   # on a real GPU -- this is the one part of that path with no other e2e
   # coverage.
   #
-  # Which route a lane takes depends on its SDK. An SDK older than Lemonade's
-  # packaged pin (ROCm 7.14 against 2026.44.1's 10.1.0) is aligned, and the CLI
-  # says so; an SDK that already is the packaged pin (ROCm 10.1) needs no
+  # Which route a lane takes depends on its SDK. A release SDK other than
+  # Lemonade's packaged pin (2026.47.1's TheRock 10.1.0) is meant to be aligned,
+  # with the CLI saying so. On Windows, the only OS this scenario runs on, that
+  # route has been seen to fail: on the 2026-11-27 nightly's 10.2.0 SDK the
+  # pinned llama.cpp build had no ROCm 10.2 archive, the newest build with one
+  # did not resolve against the SDK, and the install reverted to the packaged
+  # pin. An SDK that already is the packaged pin (ROCm 10.1) needs no
   # alignment and gets none; a nightly SDK is never aligned and keeps the
   # packaged pin. The Then accepts each route and fails a revert, or an
   # alignment the install does not report:
@@ -349,8 +353,12 @@ Feature: Runtime configuration
   # resetting `backend_versions.json` to its pinned defaults, so this does not
   # depend on what an earlier scenario left in a shared runtime tree.
   # `expectations.toml` carries a Windows xfail row for this scenario
-  # (ROCMAI-899), written for Lemonade 11.5.1, which could not fetch a 7.14.x
-  # TheRock tarball; a deterministic XPASS on that lane marks the row stale.
+  # (ROCMAI-899), first written for Lemonade 11.5.1, which could not fetch a
+  # 7.14.x TheRock tarball. It XPASSed on the 2026-11-18 nightly, when the
+  # Windows jobs ran on a 10.1.0 release SDK and a dated nightly SDK, neither of
+  # which is aligned, and failed as expected again on the 2026-11-27 nightly's
+  # 10.2.0 SDK; the comment above the row says why it stays and when to delete
+  # it.
   #
   # `@requires-engine:lemonade` because vLLM shares the SDK's own runtime
   # environment and has no llama.cpp backend to align; `@nightly` for the same
