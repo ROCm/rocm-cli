@@ -60,6 +60,7 @@ mod e2e {
     pub mod uninstall_steps;
     pub mod update_steps;
     pub mod vllm_companion_steps;
+    pub mod vllm_runtime_steps;
     pub mod vllm_tensorizer_steps;
 }
 
@@ -208,6 +209,12 @@ pub struct E2eWorld {
     /// a run whose failure is already the expected outcome — see the relaunch
     /// budget in `setup_gpu_model`.
     pub expect_xfail: bool,
+    /// The engine the scenario effectively serves with: its `@requires-engine`
+    /// pin, else the host's default (`ScenarioDecl::effective_engine`), set by
+    /// the `before` hook. The GPU serve precondition serves it rather than the
+    /// host's default engine, which a name-selected run can pair with a scenario
+    /// about the other one.
+    pub serve_engine: String,
     /// Which kind of GPU memory a `model_catalog.feature` Given step planted,
     /// so the step that checks the offered rows can require the one label that
     /// host must produce instead of accepting either. Recorded here rather than
@@ -498,6 +505,9 @@ impl Default for E2eWorld {
             legacy_rocm_path: None,
             serve_timeout_override: None,
             expect_xfail: false,
+            serve_engine: e2e_cucumber::capability::host_capability()
+                .effective_serve_engine
+                .clone(),
             listing_gpu_memory_kind: None,
             command_env: Vec::new(),
             command_env_remove: Vec::new(),
@@ -2141,6 +2151,7 @@ async fn run_suite() {
             // cold-start window (keeps the collapsed one-job-per-platform run
             // inside its time budget).
             let decl = ScenarioDecl::from_tags(&scenario.tags);
+            world.serve_engine = decl.effective_engine(cap).to_owned();
             if decl.id.is_some() {
                 // A matching xfail matrix override (fail-fast for a known-bug
                 // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag

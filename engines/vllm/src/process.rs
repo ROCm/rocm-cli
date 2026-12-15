@@ -2003,6 +2003,37 @@ mod tests {
         assert_eq!(STOP_SCOPE, rocm_core::KillScope::Tree);
     }
     #[test]
+    fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
+        // These variables are what the nightly `serve-88` scenario reads back from
+        // the running server process (`vllm_server_env::check_managed_env`).
+        let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
+        let bin = root.join("bin");
+        let runtime = VllmRuntime {
+            sdk_root: Some(root.clone()),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+
+        apply_therock_env_read_only(&mut command, &runtime)?;
+
+        let env_of = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(PathBuf::from))
+        };
+        for name in ["ROCM_SDK_ROOT", "ROCM_PATH", "ROCM_HOME", "HIP_PATH"] {
+            assert_eq!(env_of(name), Some(root.clone()), "{name}");
+        }
+        assert_eq!(env_of("ROCM_CLI_THEROCK_SDK_BIN"), Some(bin));
+        assert_eq!(
+            env_of("ROCM_CLI_THEROCK_RUNTIME_ID"),
+            Some(PathBuf::from(&runtime.runtime_id))
+        );
+        Ok(())
+    }
+    #[test]
     #[cfg(target_os = "linux")]
     fn apply_therock_env_actually_runs_the_compat_shim_step() -> Result<()> {
         // The stale-numa-shim removal `ensure_therock_compat_shims` performs

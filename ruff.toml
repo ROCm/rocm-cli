@@ -42,7 +42,6 @@ ignore = [
 # later message.
 "scripts/comfyui_therock_gpu_test.py" = ["BLE001"] # blind-except
 "scripts/therock_sdk_install_test.py" = ["BLE001"] # blind-except
-"scripts/vllm_therock_gpu_test.py" = ["BLE001"]    # blind-except
 # The skills/rocm-doctor/ entries stay waived rather than edited: a change there on
 # main opens a "Bump rocm-doctor" pull request in amd/skills through its
 # workflow (see the `skills/rocm-doctor/` part of AGENTS.md).
