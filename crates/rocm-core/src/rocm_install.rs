@@ -7,7 +7,7 @@
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
 //! Linux-siblings/Windows-children layout search, and version ranking.
 
-use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
+use crate::distro_sdk::{DistroSdk, detect_unclaimed_distro_sdk};
 use crate::runtime_is_windows;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -311,8 +311,19 @@ pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
     // is active. `discover_rocm_installs` picks the search roots and layout for
     // the host.
     // The distribution's own packages leave no `/opt/rocm` for that search to
-    // find. The same reading backs the examination, so both reports agree.
-    summarize_legacy_rocm(discover_rocm_installs(), detect_distro_sdk())
+    // find. The same reading backs the examination, so both reports agree, and it
+    // is asked only about a package that is not beside a root the search found.
+    legacy_summary_of(discover_rocm_installs(), detect_unclaimed_distro_sdk)
+}
+
+/// [`detect_legacy_rocm_summary`] given the installs found and the detector, which
+/// is told whether any were.
+fn legacy_summary_of(
+    installs: Vec<RocmInstall>,
+    detect_distro_sdk: impl FnOnce(bool) -> Option<DistroSdk>,
+) -> LegacyRocmSummary {
+    let distro_sdk = detect_distro_sdk(!installs.is_empty());
+    summarize_legacy_rocm(installs, distro_sdk)
 }
 
 /// [`detect_legacy_rocm_summary`] given what was found, so the decision can be
@@ -341,9 +352,14 @@ fn summarize_legacy_rocm(
     } else {
         None
     };
-    // An install found by path describes the machine; the package's version
-    // stands in only where there is none.
-    let version = version.or_else(|| distro_sdk.as_ref().and_then(|sdk| sdk.version.clone()));
+    // An install found by path describes the machine, and so does its version,
+    // read or not: a package's version stands in only where there is no such
+    // install, never for one whose own version could not be read.
+    let version = if paths.is_empty() {
+        distro_sdk.as_ref().and_then(|sdk| sdk.version.clone())
+    } else {
+        version
+    };
 
     LegacyRocmSummary {
         status: status.to_owned(),
@@ -707,8 +723,8 @@ mod tests {
 
     #[test]
     fn an_install_by_path_keeps_its_own_status_and_version_beside_a_distribution_sdk() {
-        // Both can be present. The install a person put at a path describes the
-        // machine, and the distribution's package is still reported next to it.
+        // The install a person put at a path describes the machine; given a
+        // package as well, the summary keeps the install's own version.
         let summary = summarize_legacy_rocm(
             vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
             Some(distro_sdk(Some("7.1.0"))),
@@ -718,6 +734,30 @@ mod tests {
         assert_eq!(summary.paths, vec![PathBuf::from("/opt/rocm-7.2.0")]);
         assert_eq!(summary.version.as_deref(), Some("7.2.0"));
         assert_eq!(summary.distro_sdk, Some(distro_sdk(Some("7.1.0"))));
+    }
+
+    #[test]
+    fn the_summary_asks_for_a_package_only_where_no_install_was_found() {
+        // A detector that answers as the real one does: nothing beside a root.
+        let detector = |has_root: bool| (!has_root).then(|| distro_sdk(Some("7.1.0")));
+
+        let with_root = legacy_summary_of(vec![install_at("/opt/rocm", "7.2.0")], detector);
+        assert_eq!(with_root.status, "detected_unmanaged");
+        assert_eq!(with_root.distro_sdk, None);
+
+        let without = legacy_summary_of(Vec::new(), detector);
+        assert_eq!(without.status, "detected_distro");
+    }
+
+    #[test]
+    fn a_package_version_is_never_given_to_an_install_by_path_without_one() {
+        let mut unversioned = install_at("/opt/rocm-7.2.0", "7.2.0");
+        unversioned.version = None;
+
+        let summary = summarize_legacy_rocm(vec![unversioned], Some(distro_sdk(Some("7.1.0"))));
+
+        assert_eq!(summary.status, "detected_unmanaged");
+        assert_eq!(summary.version, None);
     }
 
     #[test]

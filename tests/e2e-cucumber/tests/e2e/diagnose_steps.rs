@@ -9563,7 +9563,7 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
 
 #[when("the user diagnoses that machine with a DKMS build failure pasted in")]
 async fn user_diagnoses_with_a_dkms_failure(world: &mut E2eWorld) {
-    run_diagnose(world, Some("dkms: build failed for module amdgpu"), true);
+    run_diagnose(world, Some("dkms build failed for module amdgpu"), true);
 }
 
 /// Every piece of evidence of every listed cause in the JSON report.
@@ -9594,15 +9594,13 @@ async fn assert_diagnosis_names_the_sdk(world: &mut E2eWorld) {
     );
 }
 
-#[then("no cause tells this user the ROCm SDK is missing")]
-async fn assert_no_cause_says_the_sdk_is_missing(world: &mut E2eWorld) {
+#[then("the diagnosis counts the pasted DKMS failure in its evidence")]
+async fn assert_diagnosis_counts_the_dkms_failure(world: &mut E2eWorld) {
     let evidence = all_evidence(world);
-    let says_missing = |line: &String| {
-        let line = line.to_ascii_lowercase();
-        line.contains("rocm") && (line.contains("not installed") || line.contains("no rocm"))
-    };
     assert!(
-        !evidence.iter().any(says_missing),
-        "a cause reports the SDK as missing:\n{evidence:#?}"
+        evidence
+            .iter()
+            .any(|line| line.contains("DKMS build failure")),
+        "the pasted DKMS failure scored nothing:\n{evidence:#?}"
     );
 }

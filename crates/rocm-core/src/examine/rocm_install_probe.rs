@@ -6,23 +6,10 @@
 //! which live repository files configure it.
 
 use super::Examination;
+use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk, REPO_NATIVE_INSTALL_MARKERS};
 use crate::probe_exec::{MEDIUM, run, which};
+use crate::rocm_install::RocmInstall;
 use std::path::Path;
-
-/// AMD ROCm/AMDGPU repo files: `amdgpu.list` / `amdgpu.repo` are written by
-/// rocm-cli's own repo-native install flow; `rocm.list` / `radeon.list` /
-/// `rocm.repo` are names from AMD's documented manual/legacy setup steps that
-/// rocm-cli itself never creates. Either kind marks a package-manager-repo-
-/// managed ROCm.
-const REPO_NATIVE_INSTALL_MARKERS: &[&str] = &[
-    "/etc/apt/sources.list.d/amdgpu.list",
-    "/etc/apt/sources.list.d/rocm.list",
-    "/etc/apt/sources.list.d/radeon.list",
-    "/etc/yum.repos.d/amdgpu.repo",
-    "/etc/yum.repos.d/rocm.repo",
-    "/etc/zypp/repos.d/amdgpu.repo",
-    "/etc/zypp/repos.d/rocm.repo",
-];
 
 /// Pure marker-path -> install-method mapping, split out from
 /// `probe_rocm_install` so it's testable without touching the real
@@ -94,7 +81,7 @@ const fn install_method_without_a_repo(has_root: bool, distro_sdk: bool) -> &'st
     if has_root {
         "runfile-or-tarball"
     } else if distro_sdk {
-        "distro-package"
+        DISTRO_PACKAGE_METHOD
     } else {
         "none"
     }
@@ -105,28 +92,43 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
     // all three agree on which install is the active one. Handles versioned
     // roots (`/opt/rocm-6.4.1`) as well as the conventional `/opt/rocm`.
     let install = crate::discover_rocm_installs().into_iter().next();
-    let rocm_dir = install
+    let distro_sdk = record_install(e, install, crate::distro_sdk::detect_unclaimed_distro_sdk);
+    record_install_method(e, distro_sdk);
+}
+
+/// Fills the ROCm root and version, and returns whether the distribution's SDK is
+/// the one installed.
+///
+/// The distribution's own package lives under `/usr`, where the root search does
+/// not look. The same detector backs the human report's summary, so the two cannot
+/// disagree about whether an SDK is installed. It is told whether a root was
+/// found, and a root's own version is never replaced by a package's. `rocm_path`
+/// stays empty for a package: the SDK has no root of its own to name, and `/usr`
+/// as one would make the PATH fix and the library-copy scan treat the whole system
+/// as an install.
+fn record_install(
+    e: &mut Examination,
+    install: Option<RocmInstall>,
+    detect_distro_sdk: impl FnOnce(bool) -> Option<DistroSdk>,
+) -> bool {
+    let has_root = install.is_some();
+    e.rocm_path = install
         .as_ref()
         .map(|install| install.path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    e.rocm_path = rocm_dir.clone();
     e.rocm_version = install
         .and_then(|install| install.version)
         .unwrap_or_default();
-    // The distribution's own package lives under `/usr`, where the search above
-    // does not look. The same detector backs the human report's summary, so the
-    // two cannot disagree about whether an SDK is installed. `rocm_path` stays
-    // empty: the SDK has no root of its own to name, and `/usr` as one would make
-    // the PATH fix and the library-copy scan treat the whole system as an install.
-    let distro_sdk = if rocm_dir.is_empty() {
-        crate::distro_sdk::detect_distro_sdk()
-    } else {
-        None
+    let Some(sdk) = detect_distro_sdk(has_root) else {
+        return false;
     };
-    if let Some(version) = distro_sdk.as_ref().and_then(|sdk| sdk.version.clone()) {
+    if let Some(version) = sdk.version {
         e.rocm_version = version;
     }
+    true
+}
 
+fn record_install_method(e: &mut Examination, distro_sdk: bool) {
     let existing_markers: Vec<&str> = REPO_NATIVE_INSTALL_MARKERS
         .iter()
         .copied()
@@ -153,7 +155,7 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
     }
     if e.rocm_install_method.is_empty() {
         e.rocm_install_method =
-            install_method_without_a_repo(!rocm_dir.is_empty(), distro_sdk.is_some()).to_owned();
+            install_method_without_a_repo(!e.rocm_path.is_empty(), distro_sdk).to_owned();
     }
 
     merge_live_repo_paths(e, &REPO_SCAN_DIRS);
@@ -344,6 +346,45 @@ mod tests {
         );
         assert_eq!(install_method_without_a_repo(false, true), "distro-package");
         assert_eq!(install_method_without_a_repo(false, false), "none");
+    }
+
+    fn package(version: Option<&str>) -> DistroSdk {
+        DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    /// A detector that answers as the real one does: nothing beside a root.
+    fn detector(sdk: DistroSdk) -> impl FnOnce(bool) -> Option<DistroSdk> {
+        move |has_root| (!has_root).then_some(sdk)
+    }
+
+    #[test]
+    fn a_root_found_by_path_keeps_its_own_version_beside_a_package() {
+        let mut e = Examination::default();
+        let root = RocmInstall {
+            path: "/opt/rocm-7.2.0".into(),
+            version: None,
+        };
+
+        let distro = record_install(&mut e, Some(root), detector(package(Some("7.1.0"))));
+
+        assert!(!distro, "a root was found, so the package is not asked for");
+        assert_eq!(e.rocm_path, "/opt/rocm-7.2.0");
+        assert_eq!(e.rocm_version, "", "the package's version is not its own");
+    }
+
+    #[test]
+    fn a_package_alone_fills_the_version_and_no_root() {
+        let mut e = Examination::default();
+
+        let distro = record_install(&mut e, None, detector(package(Some("7.1.0"))));
+
+        assert!(distro);
+        assert_eq!(e.rocm_path, "");
+        assert_eq!(e.rocm_version, "7.1.0");
     }
 
     /// The distribution's SDK reaches the examination `rocm diagnose` reads: its

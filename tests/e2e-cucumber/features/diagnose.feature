@@ -2144,15 +2144,15 @@ Feature: Diagnosing failures and listing fixes
 
   # `rocm diagnose` and `rocm examine` read one detector for the SDK, so a machine
   # whose ROCm Core SDK came from the distribution is one machine to both. The
-  # diagnosis prints no "SDK is missing" line on Linux for either answer; what it
-  # does with the SDK is reason from it. With the amdgpu module not loaded and a
-  # DKMS failure in the pasted error, the kernel-compatibility cause names the ROCm
-  # it finds installed in its evidence, and that is what it could not do while the
-  # SDK went undetected: the cause then scored nothing from it. Linux only, and no
+  # diagnosis prints no "SDK is missing" line on Linux, so what it does with the SDK
+  # is reason from it. With the amdgpu module not loaded and a DKMS failure in the
+  # pasted error, the kernel-compatibility cause names the ROCm it finds installed
+  # in its evidence, which it could not do while the SDK went undetected, and it
+  # counts the pasted failure as well. Linux only, and no
   # GPU; the module list is a stand-in `lsmod` that names no amdgpu module.
   @id:diagnose-recognises-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
   Scenario: diagnose-139 - A diagnosis treats a distribution-packaged ROCm Core SDK as installed
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     When the user diagnoses that machine with a DKMS build failure pasted in
     Then the diagnosis names the installed ROCm version in its evidence
-    And no cause tells this user the ROCm SDK is missing
+    And the diagnosis counts the pasted DKMS failure in its evidence

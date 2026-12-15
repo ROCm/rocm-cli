@@ -526,6 +526,9 @@ fn distro(examination: &Examination) -> String {
 /// in the same way [`ReadOutcome`] keeps an unreadable report apart from an
 /// absent one.
 ///
+/// The one exception is a distribution's own package on Linux, which has no root
+/// to name: its version, or the install method that names it, shows it is there.
+///
 /// Neither path is ever published. They are read here to tell absence from
 /// unreadability, and nothing else.
 fn rocm_release(examination: &Examination) -> String {
@@ -536,7 +539,10 @@ fn rocm_release(examination: &Examination) -> String {
         // correctly reports an absence.
         _ => (&examination.rocm_path, &examination.rocm_version),
     };
-    if path.trim().is_empty() {
+    let from_distribution = examination.os_family != "windows"
+        && (!version.trim().is_empty()
+            || examination.rocm_install_method == crate::distro_sdk::DISTRO_PACKAGE_METHOD);
+    if path.trim().is_empty() && !from_distribution {
         return NONE.to_owned();
     }
     let release = major_minor(version);
@@ -1550,6 +1556,28 @@ mod tests {
             absent.rocm, unreadable.rocm,
             "a counter cannot tell an absent ROCm from an unreadable one"
         );
+    }
+
+    /// A distribution's SDK has a version and no root, and the report says so
+    /// rather than `none`, which is what an empty root alone would read as.
+    #[test]
+    fn a_distribution_sdk_without_a_root_reports_its_release_not_no_rocm() {
+        let mut distro = machine_of_sentinels("gfx1100");
+        distro.rocm_path = String::new();
+        distro.rocm_version = "7.1.0".to_owned();
+        distro.rocm_install_method = "distro-package".to_owned();
+        let report = prepare(&distro, None, false).expect("a released machine reports");
+        assert_eq!(report.rocm, "7.1");
+
+        // A package whose version cannot be read is still there.
+        distro.rocm_version = String::new();
+        let report = prepare(&distro, None, false).expect("a released machine reports");
+        assert_eq!(report.rocm, UNKNOWN);
+
+        // And nothing at all is still none.
+        distro.rocm_install_method = "none".to_owned();
+        let report = prepare(&distro, None, false).expect("a released machine reports");
+        assert_eq!(report.rocm, NONE);
     }
 
     /// A Windows machine's ROCm comes from the fields Windows actually fills.

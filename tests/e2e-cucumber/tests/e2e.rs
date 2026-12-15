@@ -198,7 +198,7 @@ pub struct E2eWorld {
     /// examine` detects unmanaged ROCm on any platform (see `plant_unmanaged_rocm`).
     pub legacy_rocm_path: Option<PathBuf>,
     /// The ROCm release a scenario's simulated distribution package carries, so
-    /// the `Then` steps can look for it in the output (see `plant_in_box_sdk`).
+    /// the `Then` steps can look for it in the output (see `setup_in_box_sdk` and `plant_package_record`).
     pub in_box_sdk_version: Option<String>,
     /// Per-scenario serve-readiness timeout override (seconds), set by the
     /// `before` hook from `expectations.toml` when this scenario is a known bug

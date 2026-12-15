@@ -18,6 +18,11 @@
 //! in `experimental`, and Ubuntu 26.04 carries ROCm 7.1; a distribution release
 //! that has no ROCm Core package has no in-box SDK to find.
 //!
+//! AMD's own repositories publish a package named `rocm-core` as well, so the
+//! name alone does not say whose it is. A host with an AMD repository configured,
+//! or with a ROCm root the `/opt` search found, has AMD's package: that is an
+//! install the other reports already describe, not the distribution's.
+//!
 //! One detector, read by both `rocm examine` (the summary and the examination) and
 //! the examination `rocm diagnose` reasons over, so the two cannot disagree about
 //! whether an SDK is there. It only reports; nothing here installs or changes a
@@ -37,6 +42,23 @@ const RPM_ROCM_CORE: &str = "rocm-core";
 
 /// `rpm -q` format that prints the name and version of each package on a line.
 const RPM_QUERY_FORMAT: &str = "%{NAME} %{VERSION}\\n";
+
+/// AMD repository files: `amdgpu.list` / `amdgpu.repo` are written by rocm-cli's
+/// own repo-native install flow; `rocm.list` / `radeon.list` / `rocm.repo` are
+/// names from AMD's documented manual/legacy setup steps that rocm-cli itself
+/// never creates. Either kind marks a package-manager-repo-managed ROCm.
+pub(crate) const REPO_NATIVE_INSTALL_MARKERS: &[&str] = &[
+    "/etc/apt/sources.list.d/amdgpu.list",
+    "/etc/apt/sources.list.d/rocm.list",
+    "/etc/apt/sources.list.d/radeon.list",
+    "/etc/yum.repos.d/amdgpu.repo",
+    "/etc/yum.repos.d/rocm.repo",
+    "/etc/zypp/repos.d/amdgpu.repo",
+    "/etc/zypp/repos.d/rocm.repo",
+];
+
+/// `rocm_install_method` of a host whose SDK is the distribution's package.
+pub(crate) const DISTRO_PACKAGE_METHOD: &str = "distro-package";
 
 /// A ROCm Core SDK a distribution installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +82,33 @@ impl DistroSdk {
             self.package,
             self.package_manager
         )
+    }
+}
+
+/// The distribution's ROCm Core SDK, unless the package is AMD's.
+///
+/// `has_path_install` is whether the `/opt` search found a ROCm root. A package
+/// beside a root, or beside a configured AMD repository, is read as AMD's own, so
+/// it is never reported as a second, distribution install of the same SDK.
+pub(crate) fn detect_unclaimed_distro_sdk(has_path_install: bool) -> Option<DistroSdk> {
+    let amd_repo = REPO_NATIVE_INSTALL_MARKERS
+        .iter()
+        .any(|marker| std::path::Path::new(marker).exists());
+    unclaimed(has_path_install, amd_repo, detect_distro_sdk)
+}
+
+/// [`detect_unclaimed_distro_sdk`] given what it observed, so the rule can be
+/// tested without a host that has an AMD repository. `detect` is not called
+/// when AMD's package is the likelier owner, so `rpm` is not asked either.
+fn unclaimed(
+    has_path_install: bool,
+    amd_repo: bool,
+    detect: impl FnOnce() -> Option<DistroSdk>,
+) -> Option<DistroSdk> {
+    if has_path_install || amd_repo {
+        None
+    } else {
+        detect()
     }
 }
 
@@ -253,6 +302,20 @@ mod tests {
     fn an_installed_package_with_an_unreadable_version_is_still_the_sdk() {
         let status = stanza("librocm-core1", "install ok installed", "garbage");
         assert_eq!(from_dpkg_status(&status).map(|sdk| sdk.version), Some(None));
+    }
+
+    #[test]
+    fn a_package_beside_a_root_or_an_amd_repository_is_not_the_distributions() {
+        let found = || Some(from_rpm_query("rocm-core 7.1.1\n").expect("sdk"));
+        assert!(unclaimed(false, false, found).is_some());
+        assert_eq!(unclaimed(true, false, found), None, "path install");
+        assert_eq!(unclaimed(false, true, found), None, "AMD repository");
+        assert_eq!(unclaimed(true, true, found), None);
+        // Not asked at all, so `rpm` is not run for a host that is AMD's.
+        assert_eq!(
+            unclaimed(true, false, || panic!("detector must not run")),
+            None
+        );
     }
 
     #[test]
