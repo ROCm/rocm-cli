@@ -225,7 +225,7 @@ channel as detached-signature verified. What it has instead:
   its `rocm` and `rocmd` are byte-identical to the copies in the signed archive
   for that tag. The release job then installs the wheel into a throwaway
   environment and checks that the installed files are native executables,
-  that `rocm --version` reports `rocm-cli X.Y.Z (<tag>, <hash>)` for this tag,
+  that `rocm --version` reports `rocm-cli X.Y.Z (tag <tag>, commit <hash>)` for this tag,
   that `rocmd --version` runs, and that `rocm uninstall --dry-run` leaves them
   alone. The Linux wheel's `manylinux_2_17` tag is read back from the
   binaries with a pinned `auditwheel` (`--check-manylinux` in

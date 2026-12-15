@@ -1602,3 +1602,18 @@ Feature: Model serving
     When the user serves a model with Lemonade
     Then serving is refused rather than run on the CPU
     And the user is told to look at the GPU rather than at the backend
+
+  # The manual vLLM GPU acceptance check also looked at the server process
+  # itself: that the environment the CLI starts it with is the managed runtime's,
+  # and that the ROCm libraries it mapped came from that runtime's own SDK wheel
+  # folders, not from a system ROCm that happens to be installed. serve-05 shows
+  # the server answers; this shows what it answers from. The server comes from
+  # `rocm services list --json` and its engine state file, and the process is read
+  # through /proc, so it is Linux and WSL only. It starts a server of its own, so
+  # it runs at night rather than on every pull request.
+  @id:serve-vllm-server-runs-in-the-managed-runtime @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-90 - A vLLM server runs inside the managed runtime it was started for
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM server process runs in the managed runtime's SDK environment
+    And the ROCm libraries the vLLM server loaded come from the managed SDK
