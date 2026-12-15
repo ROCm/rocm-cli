@@ -43,6 +43,7 @@ pub mod reader_failure;
 pub mod runtime_baseline;
 pub mod runtime_root;
 pub mod send_until;
+pub mod serve_args;
 pub mod serve_log;
 pub mod serve_plan;
 pub mod shared_runtime;

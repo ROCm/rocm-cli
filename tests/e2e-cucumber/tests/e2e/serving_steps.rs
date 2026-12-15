@@ -934,13 +934,24 @@ async fn setup_gpu_model(world: &mut E2eWorld) {
     serve_gpu_model(world).await;
 }
 
+/// [`setup_gpu_model`] for a scenario that sends the served model tool
+/// definitions. vLLM answers HTTP 400 to those unless it was launched with a
+/// tool-call parser, which `rocm serve` never picks for a model with no catalog
+/// recipe, and the host's model has none (`e2e_cucumber::serve_args` says why
+/// the flag is `--tool-call-parser hermes`). Lemonade needs no flag: these
+/// scenarios pass on its lanes without one.
+#[given("a model with tool calling enabled is being served on GPU")]
+async fn setup_gpu_model_with_tool_calling(world: &mut E2eWorld) {
+    serve_gpu_model_with_key(world, None, true).await;
+}
+
 /// The key the keyed-serve scenario protects its endpoint with. A fixed value:
 /// what that scenario checks is whether the key is enforced, not how it is minted.
 const PROTECTED_ENDPOINT_KEY: &str = "e2e-protected-endpoint-key-7f3a91c2";
 
 #[given("a model is being served on GPU behind an API key")]
 async fn setup_gpu_model_behind_key(world: &mut E2eWorld) {
-    serve_gpu_model_with_key(world, Some(PROTECTED_ENDPOINT_KEY)).await;
+    serve_gpu_model_with_key(world, Some(PROTECTED_ENDPOINT_KEY), false).await;
 }
 
 /// Server routes outside the OpenAI `/v1` API that can run the model, read its
@@ -1085,12 +1096,13 @@ async fn user_serves_gpu_model_from_installed_runtime(world: &mut E2eWorld) {
 }
 
 async fn serve_gpu_model(world: &mut E2eWorld) {
-    serve_gpu_model_with_key(world, None).await;
+    serve_gpu_model_with_key(world, None, false).await;
 }
 
 /// Serve the host's GPU model, protecting the endpoint with `api_key` when one
-/// is given (`--require-api-key`, so even this loopback bind demands it).
-async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
+/// is given (`--require-api-key`, so even this loopback bind demands it), and
+/// launching it so it accepts tool definitions when `tool_calling` is set.
+async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>, tool_calling: bool) {
     // Serve by the canonical HuggingFace ID (not the `qwen2.5` alias) with an
     // explicit engine matching this host. This step is a *precondition* for
     // scenarios that test inference/chat behavior, so it must not fail for
@@ -1130,7 +1142,7 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     for attempt in 1..=attempts {
         made = attempt;
         let device_state = ensure_serve_port_free().await;
-        let mut args = vec!["serve", model, "--engine", engine, "--managed"];
+        let mut args = e2e_cucumber::serve_args::managed_serve_args(model, engine, tool_calling);
         // The key goes through `ROCM_SERVE_API_KEY`, as `rocm serve --help`
         // advises, not `--api-key`: argv is recorded verbatim in the uploaded
         // `results/commands.jsonl`.
@@ -1687,6 +1699,18 @@ async fn setup_large_gpu_model(world: &mut E2eWorld) {
 
 #[given("a model is served in the background")]
 async fn setup_background_model(world: &mut E2eWorld) {
+    serve_background_model(world, false).await;
+}
+
+/// [`setup_background_model`] for a scenario that sends the served model tool
+/// definitions (chat-06). The mock answers them as it answers anything; a real
+/// serve is launched as [`setup_gpu_model_with_tool_calling`] launches it.
+#[given("a model with tool calling enabled is served in the background")]
+async fn setup_background_model_with_tool_calling(world: &mut E2eWorld) {
+    serve_background_model(world, true).await;
+}
+
+async fn serve_background_model(world: &mut E2eWorld, tool_calling: bool) {
     // This precondition backs behavioural chat scenarios (tool-defs accepted,
     // end-to-end reply) whose When/Then talk to the served endpoint over HTTP and
     // never assert on real generation — only that a served model answers. So it
@@ -1712,7 +1736,7 @@ async fn setup_background_model(world: &mut E2eWorld) {
         world.mock = Some(mock);
         world.register_mock_service();
     } else {
-        setup_gpu_model(world).await;
+        serve_gpu_model_with_key(world, None, tool_calling).await;
     }
 }
 

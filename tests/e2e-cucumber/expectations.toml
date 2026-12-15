@@ -173,19 +173,6 @@ bug = "ROCMAI-1023"
 reason = "After the Lemonade service is ready, `rocm services list` intermittently shows no `anthropic endpoint:` row within the 30s poll."
 flaky = true
 
-[["serve-anthropic-messages-tool-use"]]
-when = { effective_engine = "vllm" }
-bug = "EAI-7223"
-reason = "The served vLLM model is started without a tool-call parser, so it rejects a request that names a tool; the endpoint relays that refusal."
-serve_timeout_secs = 90
-
-# --- EAI-7223: chat requests with tool definitions rejected (vLLM path) ---
-[["chat-tool-definitions-accepted"]]
-when = { effective_engine = "vllm" }
-bug = "EAI-7223"
-reason = "Chat requests carrying tool definitions are not accepted by the served vLLM model."
-serve_timeout_secs = 90
-
 # chat-07 (`chat-end-to-end-local-model`) has no row on any host. EAI-7221 (TUI
 # chat sends a hardcoded 'local-model' instead of querying /v1/models) was once
 # mapped to it as a vLLM-path xfail, but that bug is TUI-only and this scenario
