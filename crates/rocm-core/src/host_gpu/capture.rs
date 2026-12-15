@@ -28,54 +28,52 @@ pub(super) fn capture_optional_command_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
-    for candidate in tool_path_candidates(program) {
-        if let Some(output) =
-            capture_optional_command_candidate_with_timeout(Path::new(&candidate), args, timeout)
-        {
-            return Some(output);
-        }
-    }
-    None
+    optional_capture_with(
+        &tool_path_candidates(program),
+        |path| run_candidate(path, args, timeout),
+        &mut debug_command_capture,
+    )
 }
 
 /// One spelling of the program, run through [`run_bounded`], the executor every
 /// host probe shares; [`optional_stdout`] says what the run is worth.
-fn capture_optional_command_candidate_with_timeout(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<String> {
-    candidate_with_debug(program, args, timeout, &mut debug_command_capture)
-}
-
-/// [`capture_optional_command_candidate_with_timeout`] with the place its debug
-/// lines go as an argument, so a test can read them. The sink is handed every
-/// line; whether it is printed is its own decision.
-fn candidate_with_debug(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-    debug: &mut impl FnMut(String),
-) -> Option<String> {
+fn run_candidate(program: &Path, args: &[&str], timeout: Duration) -> CommandCapture {
     let mut command = Command::new(program);
     command.args(args);
-    let capture = run_bounded(command, timeout, "process");
-    if let Some(note) = incomplete_output_note(&capture) {
-        debug(format!(
-            "rocm debug: command capture output from {} may be incomplete: {note}",
-            program.display()
-        ));
-    }
-    match optional_stdout(capture) {
-        Ok(stdout) => stdout,
-        Err((stage, detail)) => {
+    run_bounded(command, timeout, "process")
+}
+
+/// [`capture_optional_command_with_timeout`] with the spellings, the runner and
+/// the place the debug lines go passed in, so a test on any host can say how each
+/// run ends and read what was said about it. The sink is handed every line;
+/// whether it is printed is its own decision.
+///
+/// The first spelling that gives an answer is the answer. A spelling that gives
+/// none lets the next one be tried.
+fn optional_capture_with(
+    candidates: &[String],
+    mut run: impl FnMut(&Path) -> CommandCapture,
+    debug: &mut impl FnMut(String),
+) -> Option<String> {
+    for candidate in candidates {
+        let program = Path::new(candidate);
+        let capture = run(program);
+        if let Some(note) = incomplete_output_note(&capture) {
             debug(format!(
-                "rocm debug: command capture {stage} failed for {}: {detail}",
+                "rocm debug: command capture output from {} may be incomplete: {note}",
                 program.display()
             ));
-            None
+        }
+        match optional_stdout(capture) {
+            Ok(Some(stdout)) => return Some(stdout),
+            Ok(None) => {}
+            Err((stage, detail)) => debug(format!(
+                "rocm debug: command capture {stage} failed for {}: {detail}",
+                program.display()
+            )),
         }
     }
+    None
 }
 
 /// Why the stdout of a run that exited 0 may be shorter than the program wrote:
@@ -144,12 +142,11 @@ fn debug_command_capture(line: String) {
 #[cfg(test)]
 #[cfg(unix)]
 mod subprocess_runners_pair {
-    use super::{candidate_with_debug, capture_optional_command_with_timeout};
+    use super::{capture_optional_command_with_timeout, optional_capture_with, run_candidate};
     use crate::fake_executable::write_fake_executable;
     use crate::probe_exec::{run, run_utf16le};
     use crate::process::run_with_timeout;
     use std::os::unix::process::ExitStatusExt as _;
-    use std::path::Path;
     use std::process::{Command, Output};
     use std::time::{Duration, Instant};
 
@@ -186,6 +183,19 @@ mod subprocess_runners_pair {
     }
 
     const LONG: Duration = Duration::from_secs(20);
+
+    /// [`optional_capture_with`] over the one spelling `program`, run for real.
+    fn one_candidate_with_debug(
+        program: &str,
+        timeout: Duration,
+        debug: &mut impl FnMut(String),
+    ) -> Option<String> {
+        optional_capture_with(
+            &[program.to_owned()],
+            |path| run_candidate(path, &[], timeout),
+            debug,
+        )
+    }
 
     #[test]
     fn a_program_that_succeeds_is_read_alike_by_all_three() {
@@ -370,7 +380,7 @@ mod subprocess_runners_pair {
     fn a_short_answer_from_the_optional_capture_comes_with_a_debug_line_and_a_whole_one_does_not() {
         let late = fixture("printf 'early\\n'; (sleep 0.5; printf 'late\\n') &");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&late.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&late.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, Some("early\n".to_owned()));
@@ -385,7 +395,7 @@ mod subprocess_runners_pair {
 
         let whole = fixture("printf 'early\\n'; (sleep 0.1; printf 'late\\n') &");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&whole.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&whole.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, Some("early\nlate\n".to_owned()));
@@ -398,7 +408,7 @@ mod subprocess_runners_pair {
     fn a_failed_run_gets_its_failure_line_and_no_incomplete_line() {
         let tool = fixture("printf 'partial\\n'; (sleep 0.5; printf 'late\\n') & exit 3");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&tool.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&tool.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, None);
