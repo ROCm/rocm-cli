@@ -412,14 +412,20 @@ fn capture_with(run: &ProbeRunner, read: &FileReader) -> HostState {
 /// reported unread.
 #[must_use]
 fn capture() -> HostState {
-    #[cfg(target_os = "linux")]
-    {
-        capture_with(&run_probe, &read_proc_file)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        unread("the listing reads /proc and `ps`, which this harness runs on Linux only")
-    }
+    capture_with(&run_probe, &read_proc_file)
+}
+
+#[cfg(not(target_os = "linux"))]
+const LINUX_ONLY: &str = "the listing reads /proc and `ps`, which this harness runs on Linux only";
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_file(_path: &str) -> std::io::Result<String> {
+    Err(std::io::Error::other(LINUX_ONLY))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_probe(_program: &str, _args: &[&str]) -> Result<String, String> {
+    Err(LINUX_ONLY.to_owned())
 }
 
 /// [`capture`] off the async worker.
