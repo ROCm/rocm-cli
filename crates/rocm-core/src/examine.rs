@@ -714,7 +714,11 @@ impl Examination {
     /// release (a failed read included) instead of running `uname -r` again, so
     /// one inspection reads it once: `summary.kernel` and `kernel_release`
     /// cannot disagree on a transient failure, and a hung `uname` costs one
-    /// timeout rather than two. Probing is as [`Self::probe_with_interpreter`].
+    /// timeout rather than two. On Windows the examination's GPU list and the
+    /// summary's adapter inventory likewise share one read of the video
+    /// controller, a failed one included, so those two cannot disagree about it
+    /// (the Adrenalin probe's driver inventory still asks for itself). Probing is
+    /// as [`Self::probe_with_interpreter`].
     ///
     /// # Errors
     ///
@@ -724,8 +728,9 @@ impl Examination {
         framework: FrameworkProbe,
         interpreter: Option<&FrameworkInterpreter>,
     ) -> anyhow::Result<(Self, crate::ExamineSummary)> {
-        let examination = Self::probe_with_interpreter(framework, interpreter);
-        let summary = crate::ExamineSummary::gather_after(&examination)?;
+        let video = crate::host_gpu::WindowsVideoRead::new();
+        let examination = Self::probe_with_reads(framework, interpreter, interpreter, &video);
+        let summary = crate::ExamineSummary::gather_after(&examination, &video)?;
         Ok((examination, summary))
     }
 
@@ -756,6 +761,23 @@ impl Examination {
         framework: FrameworkProbe,
         runtime: Option<&FrameworkInterpreter>,
         framework_interpreter: Option<&FrameworkInterpreter>,
+    ) -> Self {
+        Self::probe_with_reads(
+            framework,
+            runtime,
+            framework_interpreter,
+            &crate::host_gpu::WindowsVideoRead::new(),
+        )
+    }
+
+    /// [`Self::probe_with_interpreters`], reading the Windows video controller
+    /// through `video`, which the caller may share with the host summary it
+    /// gathers next ([`Self::probe_with_summary`]).
+    fn probe_with_reads(
+        framework: FrameworkProbe,
+        runtime: Option<&FrameworkInterpreter>,
+        framework_interpreter: Option<&FrameworkInterpreter>,
+        video: &crate::host_gpu::WindowsVideoRead,
     ) -> Self {
         let interpreter = framework_interpreter;
         let mut e = Self::default();
@@ -810,7 +832,7 @@ impl Examination {
             probe_framework(&mut e, framework, interpreter);
         } else if e.os_family == "windows" {
             probe_cpu_windows(&mut e);
-            probe_gpus_windows(&mut e);
+            probe_gpus_windows(&mut e, video);
             probe_hip_sdk_windows(&mut e);
             probe_adrenalin_windows(&mut e);
             probe_msvc_redist_windows(&mut e);

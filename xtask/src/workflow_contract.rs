@@ -8060,7 +8060,7 @@ fi
         let block = "    steps:\n\
                      \x20     - uses: ./.github/actions/classify-changes\n\
                      \x20     - run: bash .github/scripts/gpu-preflight.sh\n\
-                     \x20     - run: python .\\scripts\\release_readiness.py --self-test\n\
+                     \x20     - run: python .\\scripts\\triage_issue.py --self-test\n\
                      \x20       & \"$env:GITHUB_WORKSPACE\\.github\\scripts\\Invoke-WslBash.ps1\" -Script\n\
                      \x20       bash ${{ github.workspace }}/scripts/run-e2e-lane.sh\n\
                      \x20     # bash scripts/reclaim-gpu.sh\n\
@@ -8072,8 +8072,8 @@ fi
                 ".github/actions/classify-changes/action.yml",
                 ".github/scripts/Invoke-WslBash.ps1",
                 ".github/scripts/gpu-preflight.sh",
-                "scripts/release_readiness.py",
                 "scripts/run-e2e-lane.sh",
+                "scripts/triage_issue.py",
             ]
         );
     }
@@ -9830,23 +9830,9 @@ fi
                 HEAVY,
             ),
             (
-                "windows-debug",
-                "Acceptance harness self-test (vLLM)",
-                &["vllm_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
                 "windows-release",
                 "Build (release)",
                 &["cargo build --release -p rocm -p rocmd"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
-                "Release readiness self-test",
-                &["release_readiness.py --self-test"],
                 &[],
                 HEAVY,
             ),
@@ -12297,7 +12283,7 @@ permissions:
         let merged = [
             "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
             "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\vllm_therock_gpu_test.py --self-test",
+            "python .\\scripts\\triage_issue.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
@@ -12313,7 +12299,7 @@ permissions:
             "'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY",
             "cargo xtask e2e",
             "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "python .\\scripts\\release_readiness.py `",
+            "cargo xtask verify-dist `",
             "  --dist dist",
         ];
         assert!(

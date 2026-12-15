@@ -16,6 +16,10 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 e2e-report = { path = "../crates/e2e-report" }
+# `cargo xtask package` writes `.tar.gz` on Unix and `.zip` on Windows, but
+# `cargo xtask verify-dist` reads both formats on every host: a Linux job verifies
+# the Windows archive it downloaded.
+flate2 = "1.1"
 proc-macro2.workspace = true
 quote = "1"
 regex = "1"
@@ -24,18 +28,13 @@ semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 syn.workspace = true
+tar = "0.4"
 toml = "1.1"
 # `cargo xtask wheel` writes a wheel, which is a zip, on every platform, and
 # `cargo xtask package` writes its archive as a zip on Windows. Narrow to the
 # deflate backend only; the default `zip` features pull in several extra
 # compression codecs neither needs.
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
-
-# `cargo xtask package` builds `.tar.gz` on Unix, so that archive backend is
-# pulled in only for the platforms that emit that format.
-[target.'cfg(not(windows))'.dependencies]
-flate2 = "1.1"
-tar = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

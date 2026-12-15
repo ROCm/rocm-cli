@@ -275,6 +275,28 @@ fn rocm_version_sort_key(version: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The leading `(major, minor, patch)` of a ROCm SDK version, or `None`.
+///
+/// Whatever follows the patch digits is ignored (`7.13.0a20260423` and
+/// `7.2.3.dev0+abc` are `(7, 13, 0)` and `(7, 2, 3)`); fewer than three numeric
+/// leading components give `None`.
+///
+/// This is the rule that decides which row of the vLLM engine's static build
+/// table a runtime's live `rocm_sdk.__version__` belongs to, and the one
+/// `cargo xtask vllm-route-check` judges the SDKs an unpinned install selects
+/// by, so both read it from here and cannot disagree on a suffix.
+pub fn rocm_release_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor, patch.parse().ok()?))
+}
+
 pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
     // One resolver on both platforms, so the human report, the JSON probe and
     // the fix-6 runner cannot disagree about which installs exist or which one
@@ -602,6 +624,22 @@ mod tests {
         assert_eq!(bare_version("6."), None);
         assert_eq!(bare_version(".4"), None);
         assert_eq!(bare_version(""), None);
+    }
+
+    #[test]
+    fn the_release_triple_ignores_whatever_follows_the_patch() {
+        assert_eq!(rocm_release_triple("10.0.0"), Some((10, 0, 0)));
+        assert_eq!(rocm_release_triple("7.13.0a20260423"), Some((7, 13, 0)));
+        assert_eq!(rocm_release_triple("7.2.3.dev0+abc"), Some((7, 2, 3)));
+        assert_eq!(rocm_release_triple(" 7.2.3\n"), Some((7, 2, 3)));
+        assert_eq!(rocm_release_triple("10.10.0"), Some((10, 10, 0)));
+    }
+
+    #[test]
+    fn a_version_without_three_numeric_components_has_no_release_triple() {
+        for version in ["", "garbage", "7", "7.2", "7.2.", "7.2.x", "7.x.3", "x.2.3"] {
+            assert_eq!(rocm_release_triple(version), None, "{version:?}");
+        }
     }
 
     #[test]

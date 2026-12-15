@@ -19,6 +19,7 @@ pub mod fake_uv_python;
 pub mod fixture_binary;
 pub mod harness_diagnostics;
 pub mod help_text;
+pub mod host_state;
 pub mod http_server;
 pub mod installer_fixture;
 pub mod lane_verdict;
@@ -55,6 +56,7 @@ pub mod terminal_size;
 pub mod torch_alignment_outcome;
 pub mod tree_files;
 pub mod usermod_groups;
+pub mod vllm_server_env;
 pub mod vt_transcript;
 
 use std::path::{Path, PathBuf};
@@ -332,8 +334,8 @@ pub use e2e_report as report;
 mod tests {
     use super::{
         STOP_FAILURE_SUMMARY_MAX_CHARS, chat_response_is_successful, cli_failure_report,
-        every_service_stopped, join_stop_outcomes, lifecycle_binary_dir, number_after_phrase,
-        stop_failure_summary, user_path_write_region,
+        every_service_stopped, host_state, join_stop_outcomes, lifecycle_binary_dir,
+        number_after_phrase, stop_failure_summary, user_path_write_region,
     };
     use std::path::Path;
 
@@ -395,7 +397,8 @@ mod tests {
         // Two failed stops whose details contain `"; "` themselves, as the
         // production wording does: each service still ends at a line break.
         let first = format!(
-            "aim-1: STOP FAILED (rc=1) {}",
+            "aim-1: {} (rc=1) {}",
+            host_state::STOP_FAILED,
             stop_failure_summary(
                 "Error: Local server stop not confirmed\n  \
                  not confirmed: process 7 exited; rocm does not keep this warning\n"
@@ -404,9 +407,12 @@ mod tests {
         let second = "aim-2: stopped".to_owned();
         assert_eq!(
             join_stop_outcomes(&[first, second]),
-            "aim-1: STOP FAILED (rc=1) Error: Local server stop not confirmed | \
-             not confirmed: process 7 exited; rocm does not keep this warning\n\
-             aim-2: stopped"
+            format!(
+                "aim-1: {} (rc=1) Error: Local server stop not confirmed | \
+                 not confirmed: process 7 exited; rocm does not keep this warning\n\
+                 aim-2: stopped",
+                host_state::STOP_FAILED
+            )
         );
         assert_eq!(
             join_stop_outcomes(&["aim-1: stopped".to_owned()]),
@@ -417,7 +423,8 @@ mod tests {
     #[test]
     fn every_service_stopped_rejects_a_failed_service_next_to_a_stopped_one() {
         let failed = format!(
-            "aim-1: STOP FAILED (rc=1) {}",
+            "aim-1: {} (rc=1) {}",
+            host_state::STOP_FAILED,
             stop_failure_summary(
                 "Error: Local server stop not confirmed\n  \
                  not confirmed: the engine's own stop failed: docker stop timed out\n"
@@ -447,12 +454,18 @@ mod tests {
             "an empty status is vacuously all-stopped, and is not a clean stop"
         );
         for status in [
-            "no service records: /x/data/services (No such file or directory)",
-            "no services recorded in /x/data/services",
-            "not attempted: scenario has no isolated root",
-            "aim-1: STOP NOT RUN (No such file or directory)",
+            format!(
+                "{}: /x/data/services (No such file or directory)",
+                host_state::NO_SERVICE_RECORDS
+            ),
+            format!("{} in /x/data/services", host_state::NO_SERVICES_RECORDED),
+            "not attempted: scenario has no isolated root".to_owned(),
+            format!(
+                "aim-1: {} (No such file or directory)",
+                host_state::STOP_NOT_RUN
+            ),
         ] {
-            assert!(!every_service_stopped(status), "{status}");
+            assert!(!every_service_stopped(&status), "{status}");
         }
     }
 
