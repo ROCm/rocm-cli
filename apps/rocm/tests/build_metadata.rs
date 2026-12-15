@@ -6,5 +6,5 @@
 // `format_cli_version` (tag, branch, and unknown cases) to this integration
 // test; its build entry point is intentionally unused here.
 #[allow(dead_code)]
-#[path = "../build.rs"]
+#[path = "../../../build-support/version.rs"]
 mod build_script;
