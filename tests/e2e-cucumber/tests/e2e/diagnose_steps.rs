@@ -6356,6 +6356,13 @@ async fn startup_update_check_found_no_python(world: &mut E2eWorld) {
         record["status"], "error",
         "with no usable Python the check ends in an error record:\n{record:#}"
     );
+    // Any resolution or network failure also gives an error record, so name the
+    // cause: the lookup for a Python is what must have failed.
+    let message = record["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Python"),
+        "the error record should come from the Python lookup:\n{record:#}"
+    );
 }
 
 async fn plant_strix_halo_managed_runtime(world: &mut E2eWorld) {
