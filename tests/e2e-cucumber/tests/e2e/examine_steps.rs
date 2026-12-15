@@ -2951,6 +2951,29 @@ fn push_planted_wsl_machine_env(world: &mut E2eWorld, loader_path: &str) {
     ));
 }
 
+/// The WSL machine of the ROCDXG-missing scenarios, plus a Windows host that
+/// answers the guest's display query with one AMD adapter, so the report has a
+/// GPU target while the distro has no usable path to it. The answer is a stand-in
+/// `powershell.exe` on the planted `PATH`, which is where the guest looks for the
+/// host's PowerShell.
+#[given(
+    "a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH"
+)]
+async fn wsl_machine_with_a_host_gpu_and_no_rocdxg(world: &mut E2eWorld) {
+    plant_wsl_machine_with_unregistered_rocdxg(world, "");
+    let bin = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("fake-bin");
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("powershell.exe"),
+        "#!/bin/sh\ncat <<'ROW'\nGPU\tAMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019\t2026-05-02\tAMD\nROW\n",
+    )
+    .expect("failed to write the stand-in powershell.exe");
+}
+
 #[given("a WSL machine whose ROCDXG library is on LD_LIBRARY_PATH but not in the linker cache")]
 async fn wsl_machine_with_rocdxg_on_the_loader_path(world: &mut E2eWorld) {
     plant_wsl_machine_with_unregistered_rocdxg(world, "/opt/rocm/lib");
@@ -5226,9 +5249,89 @@ async fn assert_report_says_driver_not_ready(world: &mut E2eWorld) {
         .lines()
         .find(|line| line.trim_start().starts_with("Driver:"))
         .unwrap_or_else(|| panic!("the report has no driver line:\n{report}"));
+    // The plain-words labels a WSL host with a driver that is not ready prints
+    // (`DriverSummary::plain_label`), not the status word itself: the line has to
+    // be understandable without knowing what a status word means.
     assert!(
-        line.contains("missing"),
+        line.contains("setup incomplete"),
         "the driver line does not say the driver is not ready: {line}\n{report}"
+    );
+}
+
+/// Pins the wording of the `Driver:` line for the status the scenario's machine
+/// produces. `the_wsl_driver_statuses_read_in_plain_words` in `rocm-core` proves
+/// the mapping from every WSL status; this proves that the command a user runs
+/// prints it, for a machine whose status the Given plants, so a wording that is
+/// right in the unit test but never reaches the report still fails here.
+#[then(expr = "the driver line says {string}")]
+async fn assert_driver_line_says(world: &mut E2eWorld, label: String) {
+    let report = short_report(world);
+    let line = report
+        .lines()
+        .find(|line| line.trim_start().starts_with("Driver:"))
+        .unwrap_or_else(|| panic!("the report has no driver line:\n{report}"));
+    assert_eq!(
+        line.trim(),
+        format!("Driver: {label}"),
+        "the driver line is not the plain-words one:\n{report}"
+    );
+}
+
+#[then("the report says an AMD GPU was detected")]
+async fn assert_report_says_gpu_detected(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        report.lines().any(|line| line.trim() == "AMD GPU detected"),
+        "premise: the planted machine has a GPU target:\n{report}"
+    );
+}
+
+#[then("the report does not send the user to install an SDK or serve a model")]
+async fn assert_report_does_not_send_past_diagnose(world: &mut E2eWorld) {
+    let report = short_report(world);
+    for command in ["rocm install sdk", "rocm serve"] {
+        assert!(
+            !report.contains(command),
+            "the report names `{command}` for a machine whose GPU path is not ready:\n{report}"
+        );
+    }
+}
+
+#[then("the report names no next step")]
+async fn assert_report_names_no_next_step(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        !report.contains("Next step:"),
+        "the report names a next step where there is no `rocm` command to name:\n{report}"
+    );
+}
+
+/// The last non-empty line of a report.
+fn last_line(report: &str) -> &str {
+    report
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("the report is empty"))
+}
+
+#[then(expr = "the report ends by telling the user to run {string}")]
+async fn assert_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
+    let report = short_report(world);
+    assert_eq!(
+        last_line(report),
+        format!("Next step: run `{command}`."),
+        "the report does not end on the next step:\n{report}"
+    );
+}
+
+#[then(expr = "the full report ends by telling the user to run {string}")]
+async fn assert_full_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
+    let report = full_report(world);
+    assert_eq!(
+        last_line(report),
+        format!("Next step: run `{command}`."),
+        "the full report does not end on the next step:\n{report}"
     );
 }
 

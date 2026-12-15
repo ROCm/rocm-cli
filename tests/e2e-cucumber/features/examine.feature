@@ -1257,3 +1257,48 @@ Feature: GPU detection and system inspection
   Scenario: examine-84 - The supervisor reports the same version as the CLI
     When the user asks the CLI and the supervisor for their versions
     Then the supervisor reports the version string the CLI reports
+
+  # ROCMAI-775. The report used to end on a static paragraph (on WSL) or on the
+  # pointer to the full report, whatever state the machine was in. It now ends on
+  # the command to run next, chosen from the same facts as the support sentence
+  # above it, so a machine whose GPU is out of reach is sent to `rocm diagnose`
+  # and not to an SDK install that could not work yet. A GPU with no `rocm`
+  # command to name (no Vulkan driver) gets no closing line.
+  #
+  # The out-of-reach case has two shapes, each with a scenario: no GPU target at
+  # all, and a target the Windows host reported while the distro's own GPU path
+  # is not ready. Only the second reaches the clause that lets a driver that is
+  # not ready outrank a detected target.
+  @id:examine-report-ends-on-the-install-for-a-ready-machine @requires-os:linux
+  Scenario: examine-85 - A machine that is ready but has no SDK is told to install one
+    Given a machine with a supported AMD GPU and a working driver
+    When the user checks the machine and then asks for the full report
+    Then the report ends by telling the user to run "rocm install sdk"
+    And the full report ends by telling the user to run "rocm install sdk"
+
+  @id:examine-report-ends-on-diagnose-when-the-gpu-is-out-of-reach @requires-os:linux
+  Scenario: examine-86 - A machine whose GPU is out of reach is told to diagnose it first
+    Given a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When the user checks the machine
+    Then the driver line says "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-report-ends-on-the-vulkan-engine-for-an-unsupported-gpu @requires-os:linux
+  Scenario: examine-87 - A GPU that only Vulkan can use is pointed at the Vulkan engine
+    Given a machine whose GPU has no official support but has a working Vulkan driver
+    When the user checks the machine
+    Then the report ends by telling the user to run "rocm serve <model> --engine lemonade"
+
+  @id:examine-report-ends-on-diagnose-for-a-host-gpu-the-distro-cannot-reach @requires-os:linux
+  Scenario: examine-88 - A GPU the Windows host reports but the distro cannot reach is sent to diagnose, not to an install
+    Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When the user checks the machine
+    Then the report says an AMD GPU was detected
+    And the report does not send the user to install an SDK or serve a model
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-report-names-no-next-step-without-a-rocm-command @requires-os:linux
+  Scenario: examine-89 - A GPU with no Vulkan driver and no ROCm support gets no closing command
+    Given a machine whose GPU has no official support and no Vulkan driver
+    When the user checks the machine
+    Then the report names no next step
