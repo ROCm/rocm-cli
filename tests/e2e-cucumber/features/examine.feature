@@ -1357,6 +1357,7 @@ Feature: GPU detection and system inspection
     Then the inspection reports the SDK as installed from the distribution
     And the inspection does not claim nothing is installed
     And the inspection shows it saw AMD's driver repository
+    And the inspection does not call the install AMD's repository install
 
   # A ROCm root a person put under `/opt` is its own install with its own version.
   # The distribution's package is a second one, and the inspection reports both.

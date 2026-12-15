@@ -628,6 +628,27 @@ async fn assert_saw_amd_driver_repository(world: &mut E2eWorld) {
     );
 }
 
+/// The machine-readable inspection's install method for the planted machine: the
+/// AMD driver repository was seen, yet the SDK is the distribution's package, so
+/// the method is not the one `rocm diagnose` reads as AMD's repository install.
+#[then("the inspection does not call the install AMD's repository install")]
+async fn assert_install_method_is_not_repo_native(world: &mut E2eWorld) {
+    let output = world
+        .cli_other_output
+        .as_ref()
+        .expect("no machine-readable inspection was run");
+    let json: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{output}"));
+    let method = json
+        .get("rocm_install_method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert_eq!(
+        method, "distro-package",
+        "a distribution's package beside AMD's driver repository is not a repo-native install:\n{json:#}"
+    );
+}
+
 #[then("the inspection names that install's version")]
 async fn assert_reports_legacy_version(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");

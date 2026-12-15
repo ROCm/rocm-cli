@@ -548,7 +548,8 @@ fn repo_pkg_family(e: &Examination) -> &'static str {
 /// dpkg/rpm-query fallback's `"apt"`/`"dnf"` (see `probe_rocm_install` in
 /// `examine/rocm_install_probe.rs`): a host without one of `REPO_NATIVE_INSTALL_MARKERS` present
 /// but whose package manager confirms `rocm-hip-runtime` is installed is
-/// still repo-native-managed, just detected a different way.
+/// still repo-native-managed, just detected a different way. A distribution-only
+/// SDK is `"distro-package"`, never matched, whatever repo marker is present.
 ///
 /// `"amdgpu-install"` is kept as a legacy alias of `"repo-native"`: an older
 /// `rocm remote doctor` client can still send the retired value for a while
@@ -675,7 +676,8 @@ pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Dia
     // repo-marker-file presence before dpkg/rpm is consulted (see
     // `probe_rocm_install`), so a repo file left behind by a failed
     // `install --dkms` keeps the marker true even though the package
-    // never actually installed.
+    // never actually installed. (Except where the only SDK is the
+    // distribution's package: the probe then labels it `distro-package`.)
     //
     // Must check the *targeted* package's installed status, not just that
     // some `rocm`/`amdgpu` name appears anywhere: a bare `grep -qE

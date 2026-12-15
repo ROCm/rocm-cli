@@ -157,11 +157,16 @@ fn apply_repo_markers(e: &mut Examination, existing: &[&str], distro_package_onl
     }
 }
 
+/// Decides `rocm_install_method`: a driver-repository marker means `repo-native`,
+/// checked before any package query, except where the only SDK is the
+/// distribution's package, which leaves the method unset past the marker so the
+/// package queries and then the `distro-package` label decide it. Markers are
+/// read through `host_path` so a simulated host root decides them.
 fn record_install_method(e: &mut Examination, distro_sdk: bool) {
     let existing_markers: Vec<&str> = REPO_NATIVE_INSTALL_MARKERS
         .iter()
         .copied()
-        .filter(|m| Path::new(m).exists())
+        .filter(|m| crate::host_path(m).exists())
         .collect();
     // A distribution package with no root of its own is not installed through
     // the driver repository a marker names: the marker is still recorded as a
@@ -461,6 +466,37 @@ mod tests {
             "the simulated host's repository was read: {:?}",
             e.rocm_repos_seen
         );
+        // The repository is there and is seen, yet the package is the
+        // distribution's, so the install is not labelled as AMD's.
+        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
+    }
+
+    /// The marker check reads the simulated host root, so a driver repository
+    /// file there decides the install method. Without a distribution package
+    /// the repository is AMD's install flow: `repo-native`. Together with the
+    /// test above this pins both halves of the decision at the production call
+    /// site: which markers exist, and whether a distribution's package hides them.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_rocm_install_reads_the_simulated_hosts_repository_for_the_method() {
+        use crate::hardware_root::TEST_HOST_ROOT_ENV;
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        let apt = root.path().join("etc/apt/sources.list.d");
+        std::fs::create_dir_all(&apt).expect("create apt dir");
+        std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
+            .expect("write the AMD driver repository");
+        let mut e = Examination::default();
+        {
+            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+            probe_rocm_install(&mut e);
+        }
+
+        assert_eq!(e.rocm_install_method, "repo-native");
     }
 
     #[test]
