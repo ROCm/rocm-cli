@@ -80,6 +80,7 @@ mod sigpipe;
 pub mod step_progress;
 pub mod terminal;
 pub mod user_path;
+pub mod utf8_carry;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod foreign_temp_probe;
@@ -307,6 +308,7 @@ pub use untrusted_certificate::{
     CertificateClient, reports_untrusted_certificate, untrusted_certificate_guidance,
     with_untrusted_certificate_guidance,
 };
+pub use utf8_carry::Utf8Carry;
 pub use uv::{
     DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
     UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, find_uv_binary,

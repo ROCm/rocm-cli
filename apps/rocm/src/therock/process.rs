@@ -13,14 +13,16 @@
 use super::io::{linux_temp_dir, windows_temp_dir};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, CertificateClient, disk_space, runtime_is_windows, runtime_path_for_windows_child,
-    uv_command_env, with_sigpipe_ignored, with_untrusted_certificate_guidance,
+    AppPaths, CertificateClient, Utf8Carry, disk_space, runtime_is_windows,
+    runtime_path_for_windows_child, uv_command_env, with_sigpipe_ignored,
+    with_untrusted_certificate_guidance,
 };
 use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -348,7 +350,8 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
 /// exit the error is `describe_failure(status, detail)` followed by the
 /// guidance for an untrusted certificate when `uv`'s stderr reports one.
 /// `detail` is the kept stderr, or empty when it was mirrored, since it was
-/// already shown.
+/// already shown; a mirror that stopped on a failed write leaves it the kept
+/// stderr.
 pub(super) fn run_uv_capturing_stderr(
     mut command: Command,
     stdout: Stdio,
@@ -369,12 +372,15 @@ pub(super) fn run_uv_capturing_stderr(
     let tail = Arc::new(Mutex::new(Vec::new()));
     let (finished, reader_done) = mpsc::channel();
     let reader_tail = Arc::clone(&tail);
+    let mirror_failed = Arc::new(AtomicBool::new(false));
+    let reader_mirror_failed = Arc::clone(&mirror_failed);
     thread::spawn(move || {
         copy_and_keep_tail(
             stderr,
             mirror.then(std::io::stderr),
             STDERR_TAIL_BYTES,
             &reader_tail,
+            &reader_mirror_failed,
         );
         let _ = finished.send(());
     });
@@ -385,7 +391,7 @@ pub(super) fn run_uv_capturing_stderr(
     }
     let tail = tail.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let tail = String::from_utf8_lossy(&tail);
-    let detail = if mirror { "" } else { tail.trim() };
+    let detail = failure_detail(mirror, mirror_failed.load(Ordering::SeqCst), &tail);
     let message = describe_failure(status, detail);
     bail!(
         "{}",
@@ -393,35 +399,58 @@ pub(super) fn run_uv_capturing_stderr(
     )
 }
 
+/// What a failure message shows of the kept stderr: nothing when it was mirrored
+/// in full, since the user already saw it.
+fn failure_detail(mirrored: bool, mirror_failed: bool, tail: &str) -> &str {
+    if mirrored && !mirror_failed {
+        ""
+    } else {
+        tail.trim()
+    }
+}
+
 /// Reads `reader` to its end, writing each chunk to `mirror` as it arrives and
 /// leaving the last `cap` bytes in `tail` as it goes, so a reader that is
-/// abandoned has still published what it read. A failed mirror write stops the
-/// mirroring, not the reading: a closed terminal must not cost the failure its
-/// cause.
+/// abandoned has still published what it read. The mirror gets whole UTF-8
+/// characters only, since a Windows console refuses anything else. A failed
+/// mirror write stops the mirroring, not the reading, and sets `mirror_failed`:
+/// a closed terminal must not cost the failure its cause.
 fn copy_and_keep_tail<R: Read, W: Write>(
     mut reader: R,
     mut mirror: Option<W>,
     cap: usize,
     tail: &Mutex<Vec<u8>>,
+    mirror_failed: &AtomicBool,
 ) {
+    let write_mirror = |sink: &mut W, bytes: &[u8]| {
+        !bytes.is_empty()
+            && with_sigpipe_ignored(|| sink.write_all(bytes).and_then(|()| sink.flush())).is_err()
+    };
+    let mut carry = Utf8Carry::default();
     let mut chunk = [0_u8; 8192];
     loop {
         let read = match reader.read(&mut chunk) {
-            Ok(0) => return,
+            Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(_) => break,
         };
         let bytes = &chunk[..read];
         if let Some(sink) = mirror.as_mut()
-            && with_sigpipe_ignored(|| sink.write_all(bytes).and_then(|()| sink.flush())).is_err()
+            && write_mirror(sink, &carry.push(bytes))
         {
             mirror = None;
+            mirror_failed.store(true, Ordering::SeqCst);
         }
         let mut kept = tail.lock().unwrap_or_else(PoisonError::into_inner);
         kept.extend_from_slice(bytes);
         let excess = kept.len().saturating_sub(cap);
         kept.drain(..excess);
+    }
+    if let Some(sink) = mirror.as_mut()
+        && write_mirror(sink, &carry.finish())
+    {
+        mirror_failed.store(true, Ordering::SeqCst);
     }
 }
 
@@ -818,7 +847,7 @@ mod tests {
 
     fn keep_tail(reader: &[u8], cap: usize) -> String {
         let tail = Mutex::new(Vec::new());
-        copy_and_keep_tail(reader, None::<Vec<u8>>, cap, &tail);
+        copy_and_keep_tail(reader, None::<Vec<u8>>, cap, &tail, &AtomicBool::new(false));
         String::from_utf8(tail.into_inner().unwrap()).unwrap()
     }
 
@@ -864,13 +893,128 @@ mod tests {
             held_before_each_read: Vec::new(),
         };
         let tail = Mutex::new(Vec::new());
-        copy_and_keep_tail(&mut reader, Some(SharedSink(&mirror)), 1024, &tail);
+        copy_and_keep_tail(
+            &mut reader,
+            Some(SharedSink(&mirror)),
+            1024,
+            &tail,
+            &AtomicBool::new(false),
+        );
 
         assert_eq!(reader.held_before_each_read, vec![0, 20, 37]);
         assert_eq!(
             String::from_utf8(mirror.into_inner()).unwrap(),
             "Downloading cpython\nInstalled Python\n"
         );
+    }
+
+    /// A sink that refuses what is not valid UTF-8, as Rust's stderr does on a
+    /// Windows console.
+    struct Utf8OnlySink<'a>(&'a std::cell::RefCell<Vec<u8>>);
+
+    impl Write for Utf8OnlySink<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingSink;
+
+    impl Write for FailingSink {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands out the given pieces, one per read.
+    struct PieceReader(std::vec::IntoIter<Vec<u8>>);
+
+    impl Read for PieceReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(piece) = self.0.next() else {
+                return Ok(0);
+            };
+            buf[..piece.len()].copy_from_slice(&piece);
+            Ok(piece.len())
+        }
+    }
+
+    fn mirror_pieces(pieces: &[&[u8]]) -> (Vec<u8>, Vec<u8>, bool) {
+        let mirror = std::cell::RefCell::new(Vec::new());
+        let tail = Mutex::new(Vec::new());
+        let failed = AtomicBool::new(false);
+        let reader = PieceReader(
+            pieces
+                .iter()
+                .map(|piece| piece.to_vec())
+                .collect::<Vec<_>>()
+                .into_iter(),
+        );
+        copy_and_keep_tail(reader, Some(Utf8OnlySink(&mirror)), 1024, &tail, &failed);
+        (
+            mirror.into_inner(),
+            tail.into_inner().unwrap(),
+            failed.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn a_character_split_across_reads_reaches_a_utf8_only_mirror_whole() {
+        let text = "error: certificate \u{2013} untrusted \u{4e2d}\n";
+        let bytes = text.as_bytes();
+        let first_cut = text.find('\u{2013}').unwrap() + 1;
+        let (head, rest) = bytes.split_at(first_cut);
+        let (middle, last) = rest.split_at(1);
+        let (mirror, tail, failed) = mirror_pieces(&[head, middle, last]);
+
+        assert_eq!(String::from_utf8(mirror).unwrap(), text);
+        assert_eq!(tail, bytes, "the tail keeps the raw bytes");
+        assert!(!failed);
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_are_mirrored_as_replacement_characters() {
+        let (mirror, tail, failed) = mirror_pieces(&[b"ok \xff done\n", b"cut \xe2\x86"]);
+
+        assert_eq!(
+            String::from_utf8(mirror).unwrap(),
+            "ok \u{fffd} done\ncut \u{fffd}"
+        );
+        assert_eq!(tail, b"ok \xff done\ncut \xe2\x86");
+        assert!(!failed);
+    }
+
+    #[test]
+    fn a_failing_mirror_keeps_the_whole_tail_and_is_reported() {
+        let tail = Mutex::new(Vec::new());
+        let failed = AtomicBool::new(false);
+        copy_and_keep_tail(
+            &b"first\nsecond\n"[..],
+            Some(FailingSink),
+            1024,
+            &tail,
+            &failed,
+        );
+
+        assert_eq!(tail.into_inner().unwrap(), b"first\nsecond\n");
+        assert!(failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_failure_detail_is_empty_only_when_the_mirror_showed_everything() {
+        assert_eq!(failure_detail(true, false, " seen \n"), "");
+        assert_eq!(failure_detail(true, true, " lost \n"), "lost");
+        assert_eq!(failure_detail(false, false, " kept \n"), "kept");
     }
 
     #[test]
