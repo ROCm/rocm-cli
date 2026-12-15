@@ -12,6 +12,8 @@ belong to one field.
   object), `rocm fix`
 - Closed catalog — every failure mode, the platforms it applies to, and what
   `rocm fix` does with it
+- A fix the CLI already named — entries no checker scores, because the engine
+  that met the failure prints the id itself
 - Framework routing — what `route_when_no_match` returns
 
 ## CLI commands
@@ -246,6 +248,50 @@ the number `fix-20` is simply not used here: slot 20 belongs to
 `info-20-gpu-no-rocm-support`, which is in the table above but under an `info-`
 prefix because it has no fix to offer. A gap is not an error, and a retired
 entry would leave a hole rather than renumber the ones after it.
+
+## A fix the CLI already named
+
+Not every catalog entry is reached through `rocm diagnose`. Some are raised by
+the engine that met the failure, which ends its message with the entry to apply:
+
+```
+apply with: rocm fix fix-27-llamacpp-backend-crash
+```
+
+`fix-27-llamacpp-backend-crash` is the one that works this way today. The
+Lemonade backend test run raises it when `rocm serve` or
+`rocm engines install lemonade` finds that the installed llama.cpp server exits
+as soon as it is run. **No `rocm diagnose` checker scores it**, so it never
+appears in `matched[]`, however exactly the refusal is pasted. Usually that
+leaves `has_match` false; where some other entry scores from the host's state,
+`has_match` is true and the match is about something else, which is
+[SKILL.md](SKILL.md) step 2's "no match that plausibly explains it" case. Either
+way the diagnosis is not where this cause comes from: it is already in the text
+the user is holding.
+
+When a paste carries an `apply with: rocm fix <fix-id>` line the CLI printed:
+
+- **Do not route it upstream, and do not ask for an issue.** In particular it is
+  not "a failure of `rocm serve` itself" for this project's tracker: `rocm serve`
+  is reporting a broken backend, which is the job it was given. Filing it sends
+  the user away from a remedy they already have.
+- **Take the `fix_id` from that line** and relay the entry as step 3 relays any
+  other: `rocm fix <fix-id> --dry-run` prints the plan and changes nothing.
+  Consent still gates applying, and the catalog table above still says which
+  platforms the id applies to and what its class is.
+- **Still run `rocm diagnose`** with the pasted text, and relay anything it did
+  establish about the host as step 2's last case does — worth doing anyway, never
+  as the remedy. It is also what tells you the host's platform, which decides
+  whether the Windows-only follow-on below applies.
+- For `fix-27` the plan is print-only on every platform: say so at the start of
+  the reply, as the vLLM section asks for its entries. On Windows an access
+  violation (`0xC0000005`) in the exit code points on to
+  `fix-21-msvc-redist-outdated`, which the entry names and which is print-only
+  too. Do not offer that second step on Linux or WSL, where there is no MSVC
+  runtime to update.
+- A backend that *started* and listed no GPU device is a different refusal, with
+  no fix id in it and nothing here to apply: it points at `rocm examine` and
+  `rocm diagnose`, which is step 1 as written.
 
 ## Framework routing
 
