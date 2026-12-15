@@ -629,10 +629,11 @@ async fn assert_saw_amd_driver_repository(world: &mut E2eWorld) {
 }
 
 /// The machine-readable inspection's install method for the planted machine: the
-/// AMD driver repository was seen, yet the SDK is the distribution's package, so
-/// the method is not the one `rocm diagnose` reads as AMD's repository install.
-#[then("the inspection does not call the install AMD's repository install")]
-async fn assert_install_method_is_not_repo_native(world: &mut E2eWorld) {
+/// AMD driver repository was seen, so the method is the repository's, as it was
+/// before distribution SDKs were detected, which keeps what `rocm diagnose` does
+/// on such a host unchanged.
+#[then("the inspection labels the install as AMD's repository install, as it always has")]
+async fn assert_install_method_is_repo_native(world: &mut E2eWorld) {
     let output = world
         .cli_other_output
         .as_ref()
@@ -644,8 +645,8 @@ async fn assert_install_method_is_not_repo_native(world: &mut E2eWorld) {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     assert_eq!(
-        method, "distro-package",
-        "a distribution's package beside AMD's driver repository is not a repo-native install:\n{json:#}"
+        method, "repo-native",
+        "a host with AMD's driver repository keeps its repo-native label:\n{json:#}"
     );
 }
 
@@ -949,6 +950,30 @@ async fn assert_reports_nothing_installed(world: &mut E2eWorld) {
             .lines()
             .any(|line| line.trim() == "No ROCm installs saved yet"),
         "a machine with no SDK must still be told so:\n{output}"
+    );
+}
+
+/// `rocm version` on the planted machine, with the same fixture the examination
+/// scenarios use.
+#[when("the user asks that machine for its versions")]
+async fn user_asks_planted_machine_for_versions(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["version"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the version output names the SDK and its version as installed from the distribution")]
+async fn assert_version_names_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    assert_eq!(
+        output.lines().find(|line| line.starts_with("ROCm SDK:")),
+        Some(format!("ROCm SDK: {version} (installed from the distribution)").as_str()),
+        "`rocm version` must report the distribution's SDK:\n{output}"
     );
 }
 

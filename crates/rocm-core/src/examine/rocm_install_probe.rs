@@ -90,8 +90,15 @@ fn live_rocm_repo_paths_in_dir(dir: &str) -> Vec<String> {
 /// `rocm_install_method` for a host with no AMD repository marker and no AMD
 /// package: a root on disk is an installer's, and a distribution's package is its
 /// own kind. Not `apt`/`dnf`: those say AMD's package installed it, which fix-12
-/// reads as a repo-native install to repair, and `is_repo_native_installed` must
-/// stay false for a distribution's.
+/// reads as a repo-native install to repair, so a distribution's package must not
+/// be fed to it.
+///
+/// A host that has a distribution package and an AMD repository marker never
+/// reaches this: the marker decides first and labels it `repo-native`, as it did
+/// before distribution SDKs were detected. That is a deliberate choice, not an
+/// oversight: it keeps fix-12 (repo-native repair) exactly as it was on every host
+/// with a repository marker. The package is still detected there (`rocm_version`,
+/// the summary's `distro_sdk`); only the install-method label stays as before.
 const fn install_method_without_a_repo(has_root: bool, distro_sdk: bool) -> &'static str {
     if has_root {
         "runfile-or-tarball"
@@ -177,24 +184,10 @@ fn record_install(
     true
 }
 
-/// Records the driver-repository markers found as repositories seen, and as a
-/// `repo-native` install unless the only SDK is the distribution's package.
-/// Diagnosis reads `repo-native` as AMD's package flow to repair, and advises
-/// quarantining the repository files: a distribution's package is outside that.
-fn apply_repo_markers(e: &mut Examination, existing: &[&str], distro_package_only: bool) {
-    if let Some((method, seen)) = repo_native_method_from_markers(existing) {
-        if !distro_package_only {
-            e.rocm_install_method = method.to_owned();
-        }
-        e.rocm_repos_seen.extend(seen);
-    }
-}
-
 /// Decides `rocm_install_method`: a driver-repository marker means `repo-native`,
-/// checked before any package query, except where the only SDK is the
-/// distribution's package, which leaves the method unset past the marker so the
-/// package queries and then the `distro-package` label decide it. Markers are
-/// read through `host_path` so a simulated host root decides them.
+/// checked before any package query, whether or not a distribution's SDK is also
+/// installed (see [`install_method_without_a_repo`] for why that is deliberate).
+/// Markers are read through `host_path` so a simulated host root decides them.
 fn record_install_method(
     e: &mut Examination,
     distro_sdk: bool,
@@ -205,10 +198,10 @@ fn record_install_method(
         .copied()
         .filter(|m| crate::host_path(m).exists())
         .collect();
-    // A distribution package with no root of its own is not installed through
-    // the driver repository a marker names: the marker is still recorded as a
-    // repository seen, but only a package query may call the install AMD's.
-    apply_repo_markers(e, &existing_markers, distro_sdk && e.rocm_path.is_empty());
+    if let Some((method, seen)) = repo_native_method_from_markers(&existing_markers) {
+        e.rocm_install_method = method.to_owned();
+        e.rocm_repos_seen.extend(seen);
+    }
 
     if e.rocm_install_method.is_empty()
         && let Some(method) = runtime_package_method()
@@ -452,42 +445,64 @@ mod tests {
         assert_eq!(e.rocm_version, "7.1.0");
     }
 
-    /// The distribution's SDK reaches the examination `rocm diagnose` reads: its
-    /// version fills `rocm_version` and `rocm_path` stays empty because the SDK has
-    /// no root of its own. An AMD driver repository file in the simulated host root
-    /// does not hide it: the repository says nothing about whose package
-    /// `librocm-core1` is. The root search and the runtime-package query are answered by the
-    /// test, so the machine running it cannot change the outcome.
+    /// What the probe records for a simulated host root whose dpkg record holds the
+    /// distribution's SDK (or not) and which has an AMD driver repository file (or
+    /// not). The root search and the runtime-package query are answered here, so the
+    /// machine running the test cannot change the outcome.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
-    #[test]
-    fn probe_rocm_install_reports_a_distribution_sdk_beside_an_amd_repository() {
+    fn probe_simulated_host(distro_package: bool, amd_repository: bool) -> Examination {
         use crate::hardware_root::TEST_HOST_ROOT_ENV;
         use crate::test_env::RestoredEnvVar;
 
         let root = tempfile::tempdir().expect("create host root");
-        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
-        std::fs::write(
-            root.path().join("var/lib/dpkg/status"),
-            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
-        )
-        .expect("write dpkg status");
-        let apt = root.path().join("etc/apt/sources.list.d");
-        std::fs::create_dir_all(&apt).expect("create apt dir");
-        std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
-            .expect("write the AMD driver repository");
-        let mut e = Examination::default();
-        {
-            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-            // The package query is the simulated host's dpkg record; the root
-            // search and the runtime-package query are answered here so the
-            // machine running the test cannot change the outcome.
-            probe_rocm_install_from(&mut e, None, crate::distro_sdk::detect_distro_sdk(), || {
-                None
-            });
+        if distro_package {
+            std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+            std::fs::write(
+                root.path().join("var/lib/dpkg/status"),
+                "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+            )
+            .expect("write dpkg status");
         }
+        if amd_repository {
+            let apt = root.path().join("etc/apt/sources.list.d");
+            std::fs::create_dir_all(&apt).expect("create apt dir");
+            std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
+                .expect("write the AMD driver repository");
+        }
+        let mut e = Examination::default();
+        let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        probe_rocm_install_from(&mut e, None, crate::distro_sdk::detect_distro_sdk(), || {
+            None
+        });
+        e
+    }
+
+    /// The distribution's SDK reaches the examination `rocm diagnose` reads: its
+    /// version fills `rocm_version` and `rocm_path` stays empty because the SDK has
+    /// no root of its own. With no AMD repository on the host the install method is
+    /// the distribution's own, which fix-12 does not read as a repo-native install.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_rocm_install_labels_a_distribution_sdk_with_no_repository_distro_package() {
+        let e = probe_simulated_host(true, false);
+
+        assert_eq!(e.rocm_version, "7.1.0");
+        assert_eq!(e.rocm_path, "");
+        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
+        assert!(e.rocm_repos_seen.is_empty(), "{:?}", e.rocm_repos_seen);
+    }
+
+    /// The deliberate choice: a distribution's SDK beside an AMD repository marker
+    /// is still detected (version recorded, repository seen) and the install method
+    /// is `repo-native`, the label the marker gave before distribution SDKs were
+    /// detected, so fix-12 behaves on this host exactly as it always did.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn a_distribution_sdk_beside_an_amd_repository_is_detected_and_labelled_repo_native() {
+        let e = probe_simulated_host(true, true);
 
         assert_eq!(e.rocm_version, "7.1.0");
         assert_eq!(e.rocm_path, "");
@@ -496,112 +511,15 @@ mod tests {
             "the simulated host's repository was read: {:?}",
             e.rocm_repos_seen
         );
-        // The repository is there and is seen, yet the package is the
-        // distribution's, so the install is not labelled as AMD's.
-        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
-    }
-
-    /// What the probe records for a host whose package record has the distribution's
-    /// SDK, with or without an AMD driver repository file, then what the diagnosis
-    /// makes of it. The probe reads a simulated host root and the diagnosis runs on
-    /// its output unedited, so neither half is labelled by hand.
-    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
-    fn fix_12_for_a_distribution_sdk_host(amd_repository: bool) -> crate::diagnose::Diagnosis {
-        use crate::hardware_root::TEST_HOST_ROOT_ENV;
-        use crate::test_env::RestoredEnvVar;
-
-        let root = tempfile::tempdir().expect("create host root");
-        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
-        std::fs::write(
-            root.path().join("var/lib/dpkg/status"),
-            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
-        )
-        .expect("write dpkg status");
-        if amd_repository {
-            let apt = root.path().join("etc/apt/sources.list.d");
-            std::fs::create_dir_all(&apt).expect("create apt dir");
-            std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
-                .expect("write the AMD driver repository");
-        }
-        let mut e = Examination {
-            os_family: "linux".to_owned(),
-            ..Examination::default()
-        };
-        {
-            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-            probe_rocm_install_from(&mut e, None, crate::distro_sdk::detect_distro_sdk(), || {
-                None
-            });
-        }
-        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
-
-        crate::diagnose::diagnose(&e, "dkms build failed")
-            .matched
-            .into_iter()
-            .find(|d| d.id == "fix-12-installer")
-            .expect("the pasted DKMS failure matches the driver-repair diagnosis")
-    }
-
-    /// The driver-repair diagnosis concerns `amdgpu-dkms` and the AMD repository, not
-    /// who packaged the SDK, so the repository still scores it beside a distribution
-    /// SDK, and a distribution SDK with no such repository does not.
-    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
-    #[test]
-    fn a_distribution_sdk_beside_an_amd_repository_keeps_the_driver_repair_diagnosis() {
-        let mixed = fix_12_for_a_distribution_sdk_host(true);
-        let distro_only = fix_12_for_a_distribution_sdk_host(false);
-
-        assert!(
-            mixed
-                .evidence
-                .iter()
-                .any(|l| l.contains("AMD driver repository")),
-            "{:?}",
-            mixed.evidence
-        );
-        assert!(
-            !distro_only
-                .evidence
-                .iter()
-                .any(|l| l.contains("repository") || l.contains("repo-native")),
-            "{:?}",
-            distro_only.evidence
-        );
-        assert_eq!(
-            mixed.score,
-            distro_only.score + 20,
-            "the repository adds the repo-native weight"
-        );
+        assert_eq!(e.rocm_install_method, "repo-native");
     }
 
     /// The marker check reads the simulated host root, so a driver repository
-    /// file there decides the install method. Without a distribution package
-    /// the repository is AMD's install flow: `repo-native`. Together with the
-    /// test above this pins both halves of the decision at the production call
-    /// site: which markers exist, and whether a distribution's package hides them.
+    /// file there decides the install method with no distribution package too.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
     fn probe_rocm_install_reads_the_simulated_hosts_repository_for_the_method() {
-        use crate::hardware_root::TEST_HOST_ROOT_ENV;
-        use crate::test_env::RestoredEnvVar;
-
-        let root = tempfile::tempdir().expect("create host root");
-        let apt = root.path().join("etc/apt/sources.list.d");
-        std::fs::create_dir_all(&apt).expect("create apt dir");
-        std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
-            .expect("write the AMD driver repository");
-        let mut e = Examination::default();
-        {
-            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-            // No distribution package, whatever the machine running the test has.
-            probe_rocm_install_from(&mut e, None, None, || None);
-        }
+        let e = probe_simulated_host(false, true);
 
         assert_eq!(e.rocm_install_method, "repo-native");
     }
@@ -634,24 +552,6 @@ mod tests {
             "an already-recorded path must not be duplicated: {:?}",
             e.rocm_repos_seen
         );
-    }
-
-    #[test]
-    fn a_driver_repository_beside_only_a_distribution_package_is_seen_but_not_repo_native() {
-        let markers = ["/etc/apt/sources.list.d/amdgpu.list"];
-
-        let mut e = Examination::default();
-        apply_repo_markers(&mut e, &markers, true);
-        assert_eq!(
-            e.rocm_install_method, "",
-            "the package is not AMD's install"
-        );
-        assert_eq!(e.rocm_repos_seen, markers, "the repository is still seen");
-
-        let mut e = Examination::default();
-        apply_repo_markers(&mut e, &markers, false);
-        assert_eq!(e.rocm_install_method, "repo-native");
-        assert_eq!(e.rocm_repos_seen, markers);
     }
 
     #[test]

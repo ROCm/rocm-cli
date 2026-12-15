@@ -653,7 +653,12 @@ version, without the package name), and `rocm diagnose` and `rocm version` read 
 same install. A machine with both reports both: the install under `/opt`
 keeps `detected_unmanaged` and its own version, and the package still appears on
 the `distro_rocm` line. An rpm `rocm-core` package whose vendor is AMD is AMD's
-install, not the distribution's, and is not reported this way. To
+install, not the distribution's, and is not reported this way. A machine with
+a distribution SDK next to an AMD driver repository (such as the `amdgpu.list`
+that `rocm install driver` writes) still has its SDK detected and its version
+reported, but `rocm_install_method` in `rocm examine --json` stays `repo-native`
+there, as it always was for a machine with that repository, so `rocm diagnose`
+treats it as before. This is deliberate, and a known limitation. To
 install a runtime, or to get a different version or configuration, run:
 
 ```

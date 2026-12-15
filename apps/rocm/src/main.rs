@@ -496,11 +496,15 @@ fn sdk_version_line(
         return format!("ROCm SDK: {managed}");
     }
     let legacy = detect_legacy();
+    // An install found by path is reported whether or not its version could be
+    // read: the path is what was found, and the version is only what it says.
     let by_path = legacy
         .paths
         .first()
-        .zip(legacy.version.as_deref())
-        .map(|(path, version)| format!("{version} (unmanaged install at {})", path.display()));
+        .map(|path| match legacy.version.as_deref() {
+            Some(version) => format!("{version} (unmanaged install at {})", path.display()),
+            None => format!("unmanaged install at {} (version unknown)", path.display()),
+        });
     let from_distro = legacy.distro_sdk.as_ref().map(|sdk| {
         sdk.version.as_deref().map_or_else(
             || "installed from the distribution (version unknown)".to_owned(),
@@ -1339,6 +1343,20 @@ pub(crate) mod tests {
                 distro_sdk(Some("7.1.0"))
             )),
             "ROCm SDK: 7.2.0 (unmanaged install at /opt/rocm-7.2.0); 7.1.0 (installed from the distribution)"
+        );
+        // A path install whose version cannot be read is still reported, alone and
+        // beside a distribution package.
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(&["/opt/rocm"], None, None)),
+            "ROCm SDK: unmanaged install at /opt/rocm (version unknown)"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm"],
+                None,
+                distro_sdk(Some("7.1.0"))
+            )),
+            "ROCm SDK: unmanaged install at /opt/rocm (version unknown); 7.1.0 (installed from the distribution)"
         );
         // A managed runtime wins and the host is not even probed.
         assert_eq!(

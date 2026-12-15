@@ -1348,7 +1348,10 @@ Feature: GPU detection and system inspection
   # An AMD driver repository (`rocm install driver` writes `amdgpu.list`) does not
   # say whose ROCm Core package is installed: Debian and Ubuntu name the
   # distribution's `librocm-core1` where AMD's is `rocm-core`, so the
-  # distribution's SDK is still reported beside it.
+  # distribution's SDK is still reported beside it. The install-method label is a
+  # deliberate, known limitation: a repository marker has always labelled the host
+  # `repo-native`, and it still does, so `rocm diagnose` treats such a host exactly
+  # as before.
   @id:examine-reports-a-distribution-sdk-beside-an-amd-driver-repository @requires-os:linux @requires-no-gpu
   Scenario: examine-91 - A distribution SDK is still reported on a machine with AMD's driver repository
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
@@ -1357,7 +1360,7 @@ Feature: GPU detection and system inspection
     Then the inspection reports the SDK as installed from the distribution
     And the inspection does not claim nothing is installed
     And the inspection shows it saw AMD's driver repository
-    And the inspection does not call the install AMD's repository install
+    And the inspection labels the install as AMD's repository install, as it always has
 
   # A ROCm root a person put under `/opt` is its own install with its own version.
   # The distribution's package is a second one, and the inspection reports both.
@@ -1379,3 +1382,11 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in full detail
     Then the inspection reports no SDK
     And the inspection reports that nothing is installed
+
+  # `rocm version` reads the same detection as `rocm examine`, so a machine whose
+  # only SDK is the distribution's package is not told it has none.
+  @id:examine-version-reports-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-94 - The version command reports a ROCm Core SDK installed from the distribution's packages
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user asks that machine for its versions
+    Then the version output names the SDK and its version as installed from the distribution

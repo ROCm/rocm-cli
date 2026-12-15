@@ -15,37 +15,6 @@ use super::{Diagnosis, Fix};
 use crate::examine::Examination;
 use regex::Regex;
 
-/// Whether `rocm_install_method` indicates a package-manager-driven install,
-/// covering both the marker-file-based `"repo-native"` value and the
-/// dpkg/rpm-query fallback's `"apt"`/`"dnf"` (see `probe_rocm_install` in
-/// `examine/rocm_install_probe.rs`): a host without one of `REPO_NATIVE_INSTALL_MARKERS` present
-/// but whose package manager confirms `rocm-hip-runtime` is installed is
-/// still repo-native-managed, just detected a different way.
-///
-/// `"amdgpu-install"` is kept as a legacy alias of `"repo-native"`: an older
-/// `rocm remote doctor` client can still send the retired value for a while
-/// after this rename, and dropping it here would silently lose fix-12
-/// evidence for that machine rather than just serving a stale label.
-fn is_repo_native_installed(method: &str) -> bool {
-    matches!(method, "repo-native" | "amdgpu-install" | "apt" | "dnf")
-}
-
-/// What puts the AMD driver repository in play for fix-12, whoever packaged the
-/// SDK. An install by AMD's package flow does. So does a repository seen beside an
-/// SDK the distribution packaged: that install method says nothing about the
-/// driver, the repository does.
-pub(super) fn driver_repository_evidence(e: &Examination) -> Option<&'static str> {
-    if is_repo_native_installed(&e.rocm_install_method) {
-        Some("ROCm was installed via the repo-native package-manager flow")
-    } else if e.rocm_install_method == crate::distro_sdk::DISTRO_PACKAGE_METHOD
-        && !e.rocm_repos_seen.is_empty()
-    {
-        Some("An AMD driver repository is configured on this host")
-    } else {
-        None
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Symptom keyword tables: (regex, weight, evidence-label). Patterns are
 // lowercase and matched against the lowercased symptom.
@@ -927,18 +896,6 @@ pub(super) const KEYWORDS_WSL_LOADER: KeywordTable = &[
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn is_repo_native_installed_still_accepts_the_retired_amdgpu_install_value() {
-        // An older `rocm remote doctor` client can report the pre-rename
-        // value for a while after this PR; it must still count as
-        // repo-native-managed, not silently fall through to "not a
-        // package-manager install" and lose fix-12 evidence.
-        assert!(is_repo_native_installed("amdgpu-install"));
-        assert!(is_repo_native_installed("repo-native"));
-        assert!(!is_repo_native_installed("runfile-or-tarball"));
-        assert!(!is_repo_native_installed(""));
-    }
-
     use super::*;
     use crate::diagnose::{HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH};
 
