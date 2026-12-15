@@ -187,13 +187,45 @@ mod subprocess_runners_pair {
 
     const LONG: Duration = Duration::from_secs(20);
 
+    /// How a `run` ended, in terms that do not depend on how `run` reports it:
+    /// the cases below assert on this, so they stay the same when only
+    /// [`observe`] changes.
+    #[derive(Debug, PartialEq)]
+    enum Ended {
+        Exited(i32),
+        Signaled,
+        TimedOut,
+        NotStarted,
+    }
+
+    fn ended_of(rc: i32) -> Ended {
+        match rc {
+            127 => Ended::NotStarted,
+            124 => Ended::TimedOut,
+            -1 => Ended::Signaled,
+            code => Ended::Exited(code),
+        }
+    }
+
+    /// What `run` gave for one program: how it ended and both streams as text.
+    fn observe(program: &str, args: &[&str], timeout: Duration) -> (Ended, String, String) {
+        let (rc, stdout, stderr) = run(program, args, timeout);
+        (ended_of(rc), stdout, stderr)
+    }
+
+    /// What `run_utf16le` gave: how it ended and its decoded stdout.
+    fn observe_utf16le(program: &str, args: &[&str], timeout: Duration) -> (Ended, String) {
+        let (rc, stdout) = run_utf16le(program, args, timeout);
+        (ended_of(rc), stdout)
+    }
+
     #[test]
     fn a_program_that_succeeds_is_read_alike_by_all_three() {
         let tool = fixture("printf 'out\\n'; printf 'err\\n' >&2; exit 0");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (0, "out\n".to_owned(), "err\n".to_owned())
+            observe(&tool.program, &[], LONG),
+            (Ended::Exited(0), "out\n".to_owned(), "err\n".to_owned())
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
@@ -211,8 +243,8 @@ mod subprocess_runners_pair {
         let tool = fixture("printf 'partial\\n'; printf 'bad\\n' >&2; exit 3");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (3, "partial\n".to_owned(), "bad\n".to_owned())
+            observe(&tool.program, &[], LONG),
+            (Ended::Exited(3), "partial\n".to_owned(), "bad\n".to_owned())
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
@@ -229,7 +261,10 @@ mod subprocess_runners_pair {
     fn a_program_that_cannot_be_started_is_127_empty_none_or_an_error() {
         let missing = "/nonexistent-dir-for-the-runner-pair/tool";
 
-        assert_eq!(run(missing, &[], LONG), (127, String::new(), String::new()));
+        assert_eq!(
+            observe(missing, &[], LONG),
+            (Ended::NotStarted, String::new(), String::new())
+        );
         assert_eq!(
             capture_optional_command_with_timeout(missing, &[], LONG),
             None
@@ -251,8 +286,8 @@ mod subprocess_runners_pair {
         let timeout = Duration::from_secs(3);
 
         assert_eq!(
-            run(&tool.program, &[], timeout),
-            (124, "before\n".to_owned(), String::new())
+            observe(&tool.program, &[], timeout),
+            (Ended::TimedOut, "before\n".to_owned(), String::new())
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], timeout),
@@ -274,8 +309,8 @@ mod subprocess_runners_pair {
         let tool = fixture("printf 'early\\n'; (sleep 0.5; printf 'late\\n') &");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (0, "early\n".to_owned(), String::new())
+            observe(&tool.program, &[], LONG),
+            (Ended::Exited(0), "early\n".to_owned(), String::new())
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
@@ -294,8 +329,8 @@ mod subprocess_runners_pair {
         let tool = fixture("printf 'early\\n'; (sleep 0.1; printf 'late\\n') &");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (0, "early\nlate\n".to_owned(), String::new())
+            observe(&tool.program, &[], LONG),
+            (Ended::Exited(0), "early\nlate\n".to_owned(), String::new())
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
@@ -313,8 +348,11 @@ mod subprocess_runners_pair {
     fn a_descendant_holding_the_pipe_no_longer_extends_run_or_the_optional_capture() {
         let tool = fixture(&format!("printf 'ready\\n'; sleep {DESCENDANT_LIFE} &"));
 
-        let (answer, elapsed) = timed(|| run(&tool.program, &[], LONG));
-        assert_eq!(answer, (0, "ready\n".to_owned(), String::new()));
+        let (answer, elapsed) = timed(|| observe(&tool.program, &[], LONG));
+        assert_eq!(
+            answer,
+            (Ended::Exited(0), "ready\n".to_owned(), String::new())
+        );
         assert!(elapsed < WAITED, "run returned after {elapsed:?}");
 
         let (answer, elapsed) =
@@ -341,11 +379,11 @@ mod subprocess_runners_pair {
         ));
         let timeout = Duration::from_millis(500);
 
-        let (answer, elapsed) = timed(|| run(&tool.program, &[], timeout));
+        let (answer, elapsed) = timed(|| observe(&tool.program, &[], timeout));
         // The rc and the time are the point here; what was printed before the
         // deadline is `a_timeout_keeps_partial_output_for_run_...`'s, with room
         // for a loaded host that this short deadline does not leave.
-        assert_eq!(answer.0, 124);
+        assert_eq!(answer.0, Ended::TimedOut);
         assert!(elapsed < WAITED, "run returned after {elapsed:?}");
 
         let (answer, elapsed) =
@@ -429,8 +467,8 @@ mod subprocess_runners_pair {
         assert_eq!(answer, Some("x\n".to_owned()));
         assert!(elapsed < WAITED, "returned after {elapsed:?}");
 
-        let (answer, elapsed) = timed(|| run(&tool.program, &[], LONG));
-        assert_eq!(answer, (0, "x\n".to_owned(), String::new()));
+        let (answer, elapsed) = timed(|| observe(&tool.program, &[], LONG));
+        assert_eq!(answer, (Ended::Exited(0), "x\n".to_owned(), String::new()));
         assert!(elapsed < WAITED, "run returned after {elapsed:?}");
     }
 
@@ -440,8 +478,12 @@ mod subprocess_runners_pair {
         let tool = fixture("printf 'ok\\377done\\n'");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (0, "ok\u{FFFD}done\n".to_owned(), String::new())
+            observe(&tool.program, &[], LONG),
+            (
+                Ended::Exited(0),
+                "ok\u{FFFD}done\n".to_owned(),
+                String::new()
+            )
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
@@ -457,7 +499,10 @@ mod subprocess_runners_pair {
         // `h` `i` as UTF-16LE, preceded by the byte order mark.
         let tool = fixture("printf '\\377\\376h\\000i\\000'");
 
-        assert_eq!(run_utf16le(&tool.program, &[], LONG), (0, "hi".to_owned()));
+        assert_eq!(
+            observe_utf16le(&tool.program, &[], LONG),
+            (Ended::Exited(0), "hi".to_owned())
+        );
     }
 
     #[test]
@@ -465,9 +510,9 @@ mod subprocess_runners_pair {
         let tool = fixture("printf 'partial\\n'; kill -9 $$");
 
         assert_eq!(
-            run(&tool.program, &[], LONG),
-            (-1, "partial\n".to_owned(), String::new()),
-            "run reports -1 where the status has no code"
+            observe(&tool.program, &[], LONG),
+            (Ended::Signaled, "partial\n".to_owned(), String::new()),
+            "a status with no code is a signal"
         );
         assert_eq!(
             capture_optional_command_with_timeout(&tool.program, &[], LONG),
