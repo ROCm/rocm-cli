@@ -4,7 +4,7 @@ name: vLLM route check
 # `rocm install sdk` picks on the release and the nightly channel, and warns
 # when the vLLM engine has no install route for it (see
 # scripts/vllm_route_check.py). It reads the live indexes, so it can warn on a
-# PR that changed nothing: an index moved on to an SDK vLLM has no wheels for.
+# PR that changed nothing: an index moved on to an SDK vLLM has no route for.
 # Required, that would block unrelated merges, so a missing route only reports.
 #
 # Runs on a PR only when it touches what decides the answer: the resolver that

@@ -147,14 +147,13 @@ pub fn reverse_closure(
 ///   `pinned_tool_versions_match_across_docs_and_workflows` (xtask) reads.
 /// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
 ///   test reads.
-/// - `docs/ci-hardware-testing.md` and `tests/e2e-cucumber/README.md`: both
-///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask),
-///   and the README also by
-///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`.
+/// - `tests/e2e-cucumber/README.md`: read by
+///   `e2e_readme_lane_lists_match_the_workflows` and
+///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
+///   (both xtask).
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
-    "docs/ci-hardware-testing.md",
     "tests/e2e-cucumber/README.md",
 ];
 
@@ -617,25 +616,12 @@ mod tests {
     }
 
     #[test]
-    fn select_hardware_testing_docs_forces_workspace() {
-        // docs/ci-hardware-testing.md is read by
-        // hardware_testing_docs_cover_all_self_hosted_platforms; unlike
-        // ordinary docs/ Markdown (see select_docs_only_is_empty) it must
-        // force a full run, not resolve to `Selection::Empty`.
-        let g = graph();
-        assert_eq!(
-            select(&["docs/ci-hardware-testing.md".to_string()], &g),
-            Selection::Workspace
-        );
-    }
-
-    #[test]
     fn select_e2e_cucumber_readme_forces_workspace() {
-        // tests/e2e-cucumber/README.md is read by the same
-        // hardware_testing_docs_cover_all_self_hosted_platforms test as
-        // docs/ci-hardware-testing.md above, for its lane lists, and by
+        // tests/e2e-cucumber/README.md is read by
+        // e2e_readme_lane_lists_match_the_workflows for its lane lists and by
         // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
-        // it must get the same treatment, not resolve to `Selection::Empty`.
+        // unlike ordinary Markdown (see select_docs_only_is_empty) it must
+        // force a full run, not resolve to `Selection::Empty`.
         let g = graph();
         assert_eq!(
             select(&["tests/e2e-cucumber/README.md".to_string()], &g),
@@ -676,11 +662,17 @@ mod tests {
         assert_eq!(sel, Selection::Packages(want));
     }
 
-    /// A graph with the two crates whose tests read docs and skills from outside
-    /// their own directory, and a leaf that reads nothing.
+    /// A graph with the crates whose tests read docs and skills from outside
+    /// their own directory, and a leaf that reads nothing. `rocm-core` is one of
+    /// them, for `README.md` alone, and has to exist here: a declared reader the
+    /// graph does not know widens the selection to the whole workspace, so
+    /// leaving it out would fail these tests against `Selection::Workspace`
+    /// instead of the package set they name -- a confusing failure about this
+    /// fixture rather than about the behaviour under test.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),
+            ("rocm-core".to_string(), "crates/rocm-core".to_string()),
             ("xtask".to_string(), "xtask".to_string()),
             ("leaf".to_string(), "crates/leaf".to_string()),
         ];
@@ -705,7 +697,6 @@ mod tests {
         for path in [
             "docs/nightly-on-the-queue.md",
             "docs/testing.md",
-            "README.md",
             "skills/rocm-cli-assistant/SKILL.md",
         ] {
             assert_eq!(
@@ -714,6 +705,14 @@ mod tests {
                 "{path}"
             );
         }
+        // The README has a third reader: `rocm-core` holds the quantization cap
+        // the README prints. Asserted apart from the others so that the extra
+        // crate is this file's claim about the README specifically, rather than
+        // something every doc quietly drags in.
+        assert_eq!(
+            select_with_readers(&["README.md".to_string()], &reader_graph()),
+            Selection::Packages(names(&["rocm", "rocm-core", "xtask"]))
+        );
     }
 
     /// The widening adds to the directory-based selection and keeps its other

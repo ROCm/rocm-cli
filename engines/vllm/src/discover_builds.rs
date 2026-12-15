@@ -183,7 +183,9 @@ pub(crate) const VLLM_ROCM_DISCOVER_BUILD_TABLE: &[VllmRocmDiscoverBuild] = &[
         rocm_sdk_version: "10.2.0",
         python_tag: "cp314",
         // Same staging host as 10.1: it publishes the `.rocm102` vLLM builds
-        // (`0.32.1.dev0+g<sha>.d<date>.rocm102`) next to the 10.1 ones.
+        // (`0.32.1.dev0+g<sha>.d<date>.rocm102`) next to the 10.1 ones, and
+        // `.rocm103` builds in the same `0.32` series, which discovery steps
+        // past (`discover_vllm_pin_for_line` in `install.rs`).
         vllm_index_url: "https://rocm.frameworks-prereleases.amd.com/whl-multi-arch-staging/vllm/",
         // The torch stack is the SDK's own, fetched again from the index its
         // runtime manifest records (see `TorchStack::FromInstalledSdk`); the

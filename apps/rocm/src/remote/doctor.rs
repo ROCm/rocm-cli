@@ -377,6 +377,7 @@ mod tests {
             // to say about one.
             model: None,
             provenance: None,
+            python_environment: None,
         }
     }
 

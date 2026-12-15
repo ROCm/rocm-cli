@@ -25,11 +25,25 @@ serving is Linux or WSL2 only (see
 
 ```{include} ../../../README.md
 :start-after: "only (see [docs/vllm.md](docs/vllm.md))."
-:end-before: "> [!IMPORTANT]"
+:end-before: "## Manifesto"
 ```
 
 ```{include} ../../../README.md
 :start-after: "## Installation"
+:end-before: "- `rocm`: the CLI and interactive interfaces"
+```
+
+<!-- The list below is a deliberate copy of the README list of the two binaries
+     that `cargo build --release` produces, with the MCP tools link retargeted
+     to this site. The includes around it are anchored on its first line and on
+     the end of its last line; edit it and the README together. -->
+- `rocm`: the CLI and interactive interfaces
+- `rocmd`: the background daemon: it runs the watchers and the managed-service
+  supervisor, and serves the [MCP tools](../agent-interfaces.md#connect-an-mcp-client) (the dashboard's telemetry daemon runs
+  inside `rocm dash` itself, not in `rocmd`)
+
+```{include} ../../../README.md
+:start-after: "inside `rocm dash` itself, not in `rocmd`)"
 :end-before: "See [CONTRIBUTING.md]"
 ```
 

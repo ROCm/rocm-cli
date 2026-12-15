@@ -3,12 +3,31 @@
 // SPDX-License-Identifier: MIT
 
 //! Which AMD GPUs this process may use: the usable-index probe and the
-//! `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask arithmetic behind it.
+//! `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask arithmetic behind it, and
+//! [`DEVICE_VISIBILITY_VARIABLES`], the device-mask variables both diagnose
+//! paths read (a test in `apps/rocm/src/diagnose_model.rs` holds the
+//! `--model` caveat text to it).
 
 #[cfg(target_os = "linux")]
 use super::linux::{linux_drm_amdgpu_card_count, linux_kfd_gpu_node_count};
 #[cfg(target_os = "linux")]
 use super::wsl::{detect_wsl_summary, is_wsl_host};
+
+/// The variables that pick which GPUs the HIP runtime sees, as far as this
+/// repository models them (`GPU_DEVICE_ORDINAL`, which `examine` records too,
+/// is not among them).
+///
+/// Set even to nothing, each can hide GPUs; the runtime also honours
+/// `CUDA_VISIBLE_DEVICES`, which the ordinal arithmetic below does not apply.
+/// `rocm diagnose` and `rocm diagnose --model` both read this list. `rocm
+/// diagnose` leaves `ROCR_VISIBLE_DEVICES` out on native Windows, where HIP has
+/// no ROCr layer; `--model`'s caveat counts it there too, as it only says a
+/// figure is open to doubt.
+pub const DEVICE_VISIBILITY_VARIABLES: [&str; 3] = [
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+];
 
 /// AMD GPU device ordinals usable for a GPU-required launch on this host, after
 /// applying the runtime visibility mask (`HIP_VISIBLE_DEVICES`, then

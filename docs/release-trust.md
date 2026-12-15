@@ -43,7 +43,7 @@ jobs name both the versioned archive and the generic installer-facing archive,
 so CI fails if an installer asset alias is missing:
 
 ```bash
-python scripts/release_readiness.py \
+cargo xtask verify-dist \
   --dist dist \
   --require-signatures \
   --require-rocm-asset-names \
@@ -53,14 +53,14 @@ python scripts/release_readiness.py \
 ```
 
 The verifier confirms each named archive has the required rocm-cli bundle
-files, and confirms the `.sha256` sidecar matches the archive bytes and names
-the archive being published.
+files, and confirms the `.sha256` sidecar matches the archive bytes and, when
+the sidecar records a file name, that the name is the archive being published.
 
 `--require-signatures` requires signatures that *verify*, not merely exist: each
 archive must have a non-empty `.sig` sidecar, and that signature must check out
-against the release signing public key via `cargo xtask verify`. The key is
-taken from `--public-key` when given, then from the key file named by
-`ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, then from the inline
+against the release signing public key, with the same check `cargo xtask verify`
+makes. The key is taken from `--public-key` when given, then from the key file
+named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, then from the inline
 `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` that release and nightly CI wire from the
 signing-key secret — the same path-before-PEM precedence `install.sh` applies to
 the public key, and `cargo xtask package` to the private one. If none resolves,
@@ -491,7 +491,7 @@ under `/sys/class/drm`, the amdgpu PCI driver directory
 `/proc/modules`, `/proc/1/cgroup`, the
 container markers `/.dockerenv` and `/run/.containerenv`, the `/etc/os-release`
 (falling back to `/usr/lib/os-release` when absent, per `os-release(5)`) behind
-the distro fields and name `rocm examine` reports, the modprobe
+the distro fields and name `rocm examine --verbose` reports, the modprobe
 configuration directories `/etc/modprobe.d`, `/usr/lib/modprobe.d` and
 `/run/modprobe.d`, the WSL plumbing under `/usr/lib/wsl` (the `lib` directory and
 `lib/libdxcore.so`), and the WSL ROCDXG capability check, which looks for
@@ -519,7 +519,7 @@ exist in a shipped build.
 Some reads stay on the real machine even in a hook build:
 
 - ROCm install discovery itself. Which installs exist, and the paths and
-  versions `rocm examine` reports for them, always come from the real host: the
+  versions `rocm examine --verbose` reports for them, always come from the real host: the
   CLI prints those paths and can write them into a shell rc file. The one
   re-rooted read under them is the ROCDXG file check above, which looks for its
   two files under each discovered install's path inside the simulated root.

@@ -1604,13 +1604,11 @@ jobs:
         }
     }
 
-    /// Each nightly DevLab Dispatch lane's `runs-on` must track its per-PR
-    /// counterpart's, byte for byte: both jobs in each pair claim to run on
-    /// the same pool host (the nightly job's header comment,
-    /// docs/ci-hardware-testing.md), and nothing else pins that claim --
-    /// reverting a nightly job to its old static `native`/`wsl` labels would
-    /// leave every other assertion in this file green while the doc and the
-    /// comment both quietly went false again.
+    /// In each pair below, the nightly lane's `runs-on` must equal its
+    /// e2e-selfhosted.yml counterpart's, which must name the `devlab-dispatch`
+    /// pool. Nothing else ties the two together: reverting a nightly job to its
+    /// old static `native`/`wsl` labels would leave every other assertion in
+    /// this file green.
     #[test]
     fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -1633,8 +1631,8 @@ jobs:
             );
             assert_eq!(
                 per_pr, nightly_values,
-                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly -- both are \
-                 documented as the same DevLab Dispatch pool"
+                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
+                 target the same DevLab Dispatch pool"
             );
         }
     }
@@ -1933,8 +1931,8 @@ jobs:
 
     const REPORT_CHECK_STEP: &str = "- name: Check every lane that ran uploaded its report";
 
-    /// The per-PR workflow's gfx942 lane: the queue lane, decided by its own gate.
-    const GFX942_LANES: &[&str] = &["e2e-gpu-queue"];
+    /// The per-PR workflow's Instinct lane: the queue lane, decided by its own gate.
+    const INSTINCT_LANES: &[&str] = &["e2e-gpu-queue"];
 
     /// A step block, found by its exact `- name:` line, including that line.
     fn named_step(block: &str, name_line: &str) -> String {
@@ -2066,19 +2064,19 @@ jobs:
             // The gate is found by what it dispatches; a gate that stopped
             // dispatching would otherwise drop out of this check unseen.
             if workflow == "e2e-selfhosted.yml" {
-                for lane in GFX942_LANES {
+                for lane in INSTINCT_LANES {
                     assert!(
                         lanes.iter().any(|(job, _)| job == lane),
                         "{workflow}: `{lane}` must be found as a lane"
                     );
                 }
             }
-            // The per-PR workflow's gfx942 lane is decided by
-            // `.github/scripts/gfx942-gate.sh`, which also reads a lane that
+            // The per-PR workflow's Instinct lane is decided by
+            // `.github/scripts/instinct-gate.sh`, which also reads a lane that
             // skipped itself on purpose, so it is not in LANE_REPORTS (see
-            // `gfx942_requirement_is_met_by_the_queue_lane`).
+            // `instinct_requirement_is_met_by_the_queue_lane`).
             let gated: &[&str] = if workflow == "e2e-selfhosted.yml" {
-                GFX942_LANES
+                INSTINCT_LANES
             } else {
                 &[]
             };
@@ -2994,12 +2992,12 @@ jobs:
             .to_owned()
     }
 
-    const GFX942_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue lane)";
+    const INSTINCT_GATE_STEP: &str = "- name: Check the Instinct GPU requirement (queue lane)";
 
     #[test]
-    fn gfx942_requirement_is_met_by_the_queue_lane() {
-        // A pull request's gfx942 requirement is its queue lane, the only gfx942
-        // lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
+    fn instinct_requirement_is_met_by_the_queue_lane() {
+        // A pull request's Instinct GPU requirement is its queue lane, the only
+        // Instinct lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
         let sh = read_workflow("e2e-selfhosted.yml");
         let report = job_block(&sh, "e2e-report");
         let needs = job_needs(report);
@@ -3025,19 +3023,21 @@ jobs:
         );
 
         // The gate step reads the lane and runs even when it failed.
-        let step = named_step(report, GFX942_GATE_STEP);
+        let step = named_step(report, INSTINCT_GATE_STEP);
         let lines: Vec<&str> = step.lines().map(str::trim).collect();
         for required in [
             "if: ${{ !cancelled() }}",
             "QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}",
             "QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}",
-            "bash .github/scripts/gfx942-gate.sh",
+            "QUEUE_MODEL: ${{ needs.e2e-gpu-queue.outputs.model }}",
+            "QUEUE_GFX: ${{ needs.e2e-gpu-queue.outputs.gfx }}",
+            "bash .github/scripts/instinct-gate.sh",
             "export ARTIFACTS",
             "GH_TOKEN: ${{ github.token }}",
         ] {
             assert!(
                 lines.contains(&required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // A failed artifact listing fails the check, rather than reading as a run
@@ -3045,7 +3045,7 @@ jobs:
         for required in ["--paginate \\", "exit 1"] {
             assert!(
                 step.contains(required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // The artifact name is the lane's own upload step's.
@@ -3055,7 +3055,7 @@ jobs:
         );
         // Required only of a pull request the queue lane takes: the pull request
         // half of its own `if`.
-        let required = env_value(&step, "GFX942_REQUIRED");
+        let required = env_value(&step, "INSTINCT_REQUIRED");
         for part in [
             "github.event_name == 'pull_request'",
             "needs.changes.outputs.serve == 'true'",
@@ -3064,7 +3064,7 @@ jobs:
         ] {
             assert!(
                 required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
-                "GFX942_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
+                "INSTINCT_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
             );
         }
         assert_eq!(
@@ -3072,22 +3072,37 @@ jobs:
             "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
              && github.event.pull_request.head.repo.full_name == github.repository \
              && github.actor != 'dependabot[bot]' }}",
-            "GFX942_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
+            "INSTINCT_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
         );
     }
 
-    /// Run `gfx942-gate.sh` and return its exit code, log and step summary.
-    /// `queue` is the lane's `result`, or `success+skipped` for a lane that
-    /// skipped itself on purpose; `uploaded` names the artifacts the run holds.
+    /// Run `instinct-gate.sh` on an MI325X (gfx942) and return its exit code, log
+    /// and step summary. `queue` is the lane's `result`, or `success+skipped` for
+    /// a lane that skipped itself on purpose; `uploaded` names the artifacts the
+    /// run holds.
     #[cfg(unix)]
-    fn run_gfx942_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+    fn run_instinct_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+        run_instinct_gate_on(required, queue, uploaded, "mi325x", "gfx942")
+    }
+
+    /// `run_instinct_gate` for the GPU `model` and `gfx` target the lane recorded.
+    #[cfg(unix)]
+    fn run_instinct_gate_on(
+        required: bool,
+        queue: &str,
+        uploaded: &[&str],
+        model: &str,
+        gfx: &str,
+    ) -> (i32, String, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let summary = dir.path().join("summary.md");
         std::fs::write(&summary, "").expect("write summary");
         let (queue, queue_skipped) = queue.split_once('+').unwrap_or((queue, ""));
         let out = std::process::Command::new("bash")
-            .arg(repo_root().join(".github/scripts/gfx942-gate.sh"))
-            .env("GFX942_REQUIRED", required.to_string())
+            .arg(repo_root().join(".github/scripts/instinct-gate.sh"))
+            .env("INSTINCT_REQUIRED", required.to_string())
+            .env("QUEUE_MODEL", model)
+            .env("QUEUE_GFX", gfx)
             .env("QUEUE_RESULT", queue)
             .env(
                 "QUEUE_SKIPPED",
@@ -3097,7 +3112,7 @@ jobs:
             .env("ARTIFACTS", uploaded.join("\n") + "\n")
             .env("GITHUB_STEP_SUMMARY", &summary)
             .output()
-            .expect("running the gfx942 gate");
+            .expect("running the Instinct gate");
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         (
@@ -3111,7 +3126,7 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_passes_only_on_a_queue_lane_with_a_report() {
+    fn instinct_gate_passes_only_on_a_queue_lane_with_a_report() {
         const Q: &str = "e2e-gpu-report";
         // (queue, artifacts, expected exit, why)
         let cases: &[(&str, &[&str], i32, &str)] = &[
@@ -3149,7 +3164,7 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(true, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(true, queue, uploaded);
             assert_eq!(code, *want, "{why} (required):\n{log}");
             let mark = if *want == 0 {
                 ":white_check_mark:"
@@ -3157,7 +3172,7 @@ jobs:
                 ":x:"
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark}")),
+                summary.contains(&format!("Instinct GPU: {mark}")),
                 "{why}: the verdict mark is said in the summary: {summary}"
             );
             // The reason the log and summary give is the true one: a lane that ran
@@ -3183,9 +3198,12 @@ jobs:
         }
         // `::error::` is emitted when the requirement is not met, and the summary
         // says a skipped lane is never a pass.
-        let (code, log, summary) = run_gfx942_gate(true, "skipped", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "skipped", &[]);
         assert_eq!(code, 1);
-        assert!(log.contains("::error::gfx942 requirement not met"), "{log}");
+        assert!(
+            log.contains("::error::Instinct GPU requirement not met"),
+            "{log}"
+        );
         assert!(
             summary.contains("a skipped lane is never a pass"),
             "{summary}"
@@ -3194,9 +3212,132 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
+    fn instinct_gate_accepts_a_green_report_from_any_instinct_gpu_and_names_it() {
+        const Q: &str = "e2e-gpu-report";
+        // Every Instinct target the queue's GPUs carry passes, and the gate says
+        // which model and gfx target it got, in its log and its summary.
+        for (model, gfx) in [
+            ("mi325x", "gfx942"),
+            ("mi300x", "gfx942"),
+            ("mi350x", "gfx950"),
+            ("mi355x", "gfx950"),
+            ("mi350p", "gfx950"),
+            ("mi250x", "gfx90a"),
+            ("mi250", "gfx90a"),
+            ("mi210", "gfx90a"),
+            ("mi300a", "gfx942"),
+            ("mi100", "gfx908"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 0, "{model} ({gfx}) must pass:\n{log}");
+            let gpu = format!("{model} ({gfx})");
+            assert!(
+                log.contains(&gpu) && summary.contains(&gpu),
+                "{model}: the log and summary must name the GPU `{gpu}`:\n{log}\n{summary}"
+            );
+            assert!(
+                summary.contains(&format!("GPU model: `{model}` · gfx target: `{gfx}`")),
+                "{model}: the summary must carry the model and gfx target:\n{summary}"
+            );
+            assert!(
+                !log.contains("gfx942 requirement") && !summary.contains("MI325X"),
+                "nothing may claim gfx942 or an MI325X for {gpu}:\n{log}\n{summary}"
+            );
+        }
+        // A green report from a GPU that is not an Instinct one, or whose target
+        // the report did not say, is not what is required.
+        for (model, gfx) in [
+            ("w7900", "gfx1100"),
+            ("strix", "gfx1151"),
+            ("mi325x", "unknown"),
+            ("mi325x", ""),
+            // A TheRock family name, not a target the probe writes.
+            ("mi350x", "gfx950-dcgpu"),
+            // The gfx target is the lane's own report's, which the pull request's
+            // code writes: it decides nothing alone. A model the queue does not
+            // carry as an Instinct one fails whatever its report says...
+            ("w7900", "gfx942"),
+            ("strix", "gfx950"),
+            // ...and a report that names another Instinct target than the one the
+            // queue's model has disagrees with the queue.
+            ("mi325x", "gfx950"),
+            ("mi350x", "gfx942"),
+            ("mi325x", "gfx1100"),
+            ("unknown", "unknown"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 1, "{model} ({gfx}) must not pass:\n{log}");
+            assert!(
+                log.contains("::error::Instinct GPU requirement not met")
+                    && summary.contains("Instinct GPU: :x:"),
+                "{model} ({gfx}): a refusal is an error and a red summary:\n{log}\n{summary}"
+            );
+        }
+        // A report with no readable target says so, rather than naming a target
+        // it does not have; an unknown model says where to add it.
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi325x", "unknown");
+        assert!(log.contains("names no gfx target"), "{log}");
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi999x", "gfx942");
+        assert!(log.contains("instinct_target"), "{log}");
+        // A lane that ran and failed names the GPU it failed on.
+        let (code, log, summary) = run_instinct_gate_on(true, "failure", &[Q], "mi355x", "gfx950");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            log.contains("the queue lane ran and failed on mi355x (gfx950)")
+                && summary.contains("GPU model: `mi355x` · gfx target: `gfx950`"),
+            "{log}\n{summary}"
+        );
+        // Not required (a push, a dispatch): the gate does not judge the target.
+        let (code, log, _) = run_instinct_gate_on(false, "success", &[Q], "w7900", "gfx1100");
+        assert_eq!(code, 0, "{log}");
+        // Odd text from the queue side is read as unknown, never printed as is,
+        // and a model that is unknown is not an Instinct one.
+        let (code, log, summary) =
+            run_instinct_gate_on(true, "success", &[Q], "MI325X`; echo hi", "gfx942");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            summary.contains("GPU model: `unknown`") && !summary.contains("echo hi"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn the_queue_lane_is_not_named_for_one_gpu_and_hands_its_model_to_the_gate() {
+        let sh = read_workflow("e2e-selfhosted.yml");
+        let lane = job_block(&sh, "e2e-gpu-queue");
+        assert!(
+            lane.contains("name: E2E tests (Instinct, queue)"),
+            "the lane's name must not say one GPU model: any Instinct GPU may take it"
+        );
+        for output in [
+            "model: ${{ steps.queue.outputs.model }}",
+            "gfx: ${{ steps.queue.outputs.gfx }}",
+        ] {
+            assert!(
+                lane.contains(output),
+                "the queue lane must expose `{output}` for the gate"
+            );
+        }
+        for written in [
+            "echo \"model=${model_label}\" >> \"$GITHUB_OUTPUT\"",
+            "echo \"gfx=${gfx}\" >> \"$GITHUB_OUTPUT\"",
+        ] {
+            assert!(
+                lane.contains(written),
+                "the queue step must write `{written}`"
+            );
+        }
+        assert!(
+            !job_block(&sh, "e2e-report").contains("gfx942-gate"),
+            "the gate script is `instinct-gate.sh`"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn instinct_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
         // A push or a dispatch (and a fork's pull request, which has no queue lane)
-        // does not require gfx942. A lane that ran fails if it exported no report,
+        // does not require an Instinct GPU. A lane that ran fails if it exported no report,
         // whatever its result (a lane cut off by its timeout reports `cancelled`),
         // and a lane that did not run is not an error.
         const Q: &str = "e2e-gpu-report";
@@ -3239,31 +3380,34 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(false, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(false, queue, uploaded);
             assert_eq!(code, *want, "{why} (not required):\n{log}");
             // Not required: an informational mark when it passes, a red one only
             // when a lane ran without a report, and the reason says which.
             let (mark, reason) = if *want == 0 {
-                (":information_source:", "gfx942 is not required of this run")
+                (
+                    ":information_source:",
+                    "an Instinct GPU is not required of this run",
+                )
             } else {
                 (":x:", "the queue lane ran and exported no report")
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark} {reason}")),
+                summary.contains(&format!("Instinct GPU: {mark} {reason}")),
                 "{why}: the summary must say `{mark} {reason}`: {summary}"
             );
         }
         // A lane cut off with no report is named as that, not as an absent one,
-        // whether or not gfx942 is required of the run (the exit code is the same
-        // either way: `gfx942_gate_passes_only_on_a_queue_lane_with_a_report`).
-        let (code, log, summary) = run_gfx942_gate(false, "cancelled", &[]);
+        // whether or not an Instinct GPU is required of the run (the exit code is the same
+        // either way: `instinct_gate_passes_only_on_a_queue_lane_with_a_report`).
+        let (code, log, summary) = run_instinct_gate(false, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)"),
             "{summary}"
         );
         assert!(log.contains("queue: cut off, no report"), "{log}");
-        let (code, log, summary) = run_gfx942_gate(true, "cancelled", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)")
@@ -3273,7 +3417,7 @@ jobs:
         assert!(log.contains("queue: cut off, no report"), "{log}");
         // A lane that did not run at all stays absent, required or not.
         for required in [true, false] {
-            let (_, _, summary) = run_gfx942_gate(required, "skipped", &[]);
+            let (_, _, summary) = run_instinct_gate(required, "skipped", &[]);
             assert!(
                 summary.contains("(`e2e-gpu-queue`): absent (result: skipped)"),
                 "{summary}"
@@ -7088,97 +7232,8 @@ fi
         );
     }
 
-    /// The hardware-testing doc is a map of the self-hosted lanes, so every
-    /// expectation here is DERIVED from the workflows rather than restated in
-    /// the test source. A list copied into the test only proves the test and the
-    /// doc agree with each other; it says nothing about the YAML they describe,
-    /// and both can go stale together while the guard stays green.
     #[test]
-    fn hardware_testing_docs_cover_all_self_hosted_platforms() {
-        let self_hosted = read_workflow("e2e-selfhosted.yml");
-        let lanes = self_hosted_e2e_jobs(&self_hosted);
-        assert!(
-            !lanes.is_empty(),
-            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
-        );
-
-        let docs = std::fs::read_to_string(repo_root().join("docs/ci-hardware-testing.md"))
-            .expect("read hardware testing docs");
-        let documented: Vec<Vec<String>> = markdown_table_rows(
-            &docs,
-            "| Job | Workflow | Platform | Runner labels | GPU declared (`E2E_EXPECT_GPU`) |",
-        )
-        .into_iter()
-        .filter(|row| {
-            row.get(1)
-                .is_some_and(|workflow| workflow == "`e2e-selfhosted.yml`")
-        })
-        .collect();
-
-        let documented_jobs: Vec<String> = documented.iter().map(|row| row[0].clone()).collect();
-        let declared_jobs: Vec<String> = lanes.iter().map(|(job, _)| format!("`{job}`")).collect();
-        assert_eq!(
-            documented_jobs, declared_jobs,
-            "the hardware testing table must have one row per self-hosted job in \
-             e2e-selfhosted.yml, in workflow order"
-        );
-
-        for (row, (job, runs_on)) in documented.iter().zip(&lanes) {
-            assert!(
-                !row[2].is_empty(),
-                "the Platform cell for `{job}` describes the hardware in prose (it is not \
-                 derivable from the workflow), so it must at least be non-empty"
-            );
-            let cell = &row[3];
-            let quoted = backticked_items(cell);
-            assert_eq!(
-                quoted.len(),
-                1,
-                "the Runner labels cell for `{job}` must quote exactly one label list: `{cell}`"
-            );
-            assert_eq!(
-                flattened_list_items(&quoted[0]),
-                flattened_list_items(runs_on),
-                "the documented runner labels for `{job}` must match its actual runs-on"
-            );
-            let declared = job_mapping(job_block(&self_hosted, job), "env")
-                .get(e2e_report::EXPECT_GPU_ENV)
-                .map(|value| format!("`{value}`"));
-            assert_eq!(
-                row.get(4),
-                declared.as_ref(),
-                "the GPU declared cell for `{job}` must match its job-level {}",
-                e2e_report::EXPECT_GPU_ENV
-            );
-        }
-
-        // Derived from the same scan `every_uploaded_e2e_artifact_has_a_name_the_report_can_label`
-        // asserts on, so a new lane's artifact has to reach the doc too. The
-        // consolidated artifacts are report outputs, not per-platform inputs.
-        let mut declared_artifacts: Vec<String> = ["ci.yml", "e2e-selfhosted.yml", "nightly.yml"]
-            .into_iter()
-            .flat_map(|workflow| {
-                crate::e2e_report::uploaded_e2e_artifacts(
-                    &repo_root().join(".github/workflows").join(workflow),
-                )
-            })
-            .filter(|name| !name.starts_with("e2e-consolidated-report"))
-            .map(|name| crate::e2e_report::without_channel_matrix_segment(&name))
-            .collect();
-        declared_artifacts.sort();
-        declared_artifacts.dedup();
-        let mut documented_artifacts = backticked_list_between(
-            &docs,
-            "The lane artifacts are named canonically (",
-            ") in `ci.yml` and",
-        );
-        // Sorted, not deduplicated: a name listed twice must still fail.
-        documented_artifacts.sort();
-        assert_eq!(
-            documented_artifacts, declared_artifacts,
-            "the canonical artifact list must enumerate every uploaded report artifact exactly once"
-        );
-
+    fn nightly_channel_matrix_names_the_suffixes_the_report_strips() {
         // ponytail: brittle literal-text match, not a YAML matrix parse — it exists only
         // to keep this hardcoded literal in sync with
         // `consolidated::descriptor::parse_descriptor`'s hardcoded "release"/"nightly"
@@ -7192,54 +7247,25 @@ fi
              `consolidated::descriptor::parse_descriptor` strips as artifact-name suffixes; \
              if this literal ever changes, `parse_descriptor` must change with it"
         );
+    }
 
-        let platform_input = nested_block(
-            &top_level_block(&self_hosted, "on"),
-            "      platform:", // workflow_dispatch.inputs.platform
+    /// The E2E README's lane lists (its nightly lane sentence and its CI job
+    /// table) are checked against the lanes the workflows declare, not against
+    /// a copy in the test source that could go stale together with the README.
+    /// Whitespace is normalized first so a reflow of the sentence does not fail
+    /// it.
+    #[test]
+    fn e2e_readme_lane_lists_match_the_workflows() {
+        let lanes = self_hosted_e2e_jobs(&read_workflow("e2e-selfhosted.yml"));
+        assert!(
+            !lanes.is_empty(),
+            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
         );
-        let mut options = flattened_values(&platform_input, "options");
-        assert_eq!(
-            options.len(),
-            1,
-            "the dispatch `platform` input declares exactly one options list"
-        );
-        let declared_options = flattened_list_items(&options.pop().expect("length just asserted"));
-        assert_eq!(
-            backticked_list_between(&docs, "- `platform` (choice: ", ") — which job(s) to run",),
-            declared_options,
-            "the documented dispatch choices must match workflow_dispatch.inputs.platform.options"
-        );
-
-        // Prose enumerations of the lanes. Nothing read these before, so adding
-        // a lane and updating only the table left them quietly wrong.
-        let declared_ids: Vec<String> = lanes.iter().map(|(job, _)| job.clone()).collect();
-        for (prefix, suffix) in [
-            ("The self-hosted jobs (", ") run on AMD GPU systems"),
-            ("The self-hosted jobs — ", " — all run with"),
-        ] {
-            assert_eq!(
-                backticked_list_between(&docs, prefix, suffix),
-                declared_ids,
-                "the `{prefix}…{suffix}` sentence must name every self-hosted lane, in \
-                 workflow order"
-            );
-        }
-
-        // The README's own lane lists were the one hand-copied hole in this
-        // otherwise derived net: the nightly sentence was asserted by literal
-        // string match against a copy in this test source, so both could go
-        // stale together while the guard stayed green — which is exactly what
-        // happened when the R9700 lane landed. Derive both from the YAML.
-        //
-        // Whitespace is normalized first because these are prose sentences and
-        // a table, wrapped for readability; the lane lists must survive a
-        // reflow that does not change what the doc says.
         let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
             .expect("read E2E README");
         let readme_flat = normalized_whitespace(&readme);
 
-        let nightly = read_workflow("nightly.yml");
-        let nightly_lanes = self_hosted_e2e_jobs(&nightly);
+        let nightly_lanes = self_hosted_e2e_jobs(&read_workflow("nightly.yml"));
         assert!(
             !nightly_lanes.is_empty(),
             "expected at least one self-hosted job in nightly.yml (extractor sanity check)"
@@ -7751,6 +7777,7 @@ fi
                 "MANIFEST.md",
                 "CONTRIBUTING.md",
                 "coverage-floors.toml",
+                "duplicate-helpers.toml",
                 "runtime-deps.toml",
                 "doctor-catalog.json",
                 "lychee.toml",
@@ -7872,6 +7899,7 @@ fi
                 ".github/CODEOWNERS",
                 ".github/ISSUE_TEMPLATE/bug_report.md",
                 ".github/pull_request_template.md",
+                ".github/copilot-instructions.md",
                 ".github/prompts/release-readiness-narrative.txt",
                 ".github/triage-maintainers.txt",
                 ".github/scan_tools_configs/zizmor.yml",
@@ -8032,7 +8060,7 @@ fi
         let block = "    steps:\n\
                      \x20     - uses: ./.github/actions/classify-changes\n\
                      \x20     - run: bash .github/scripts/gpu-preflight.sh\n\
-                     \x20     - run: python .\\scripts\\release_readiness.py --self-test\n\
+                     \x20     - run: python .\\scripts\\triage_issue.py --self-test\n\
                      \x20       & \"$env:GITHUB_WORKSPACE\\.github\\scripts\\Invoke-WslBash.ps1\" -Script\n\
                      \x20       bash ${{ github.workspace }}/scripts/run-e2e-lane.sh\n\
                      \x20     # bash scripts/reclaim-gpu.sh\n\
@@ -8044,8 +8072,8 @@ fi
                 ".github/actions/classify-changes/action.yml",
                 ".github/scripts/Invoke-WslBash.ps1",
                 ".github/scripts/gpu-preflight.sh",
-                "scripts/release_readiness.py",
                 "scripts/run-e2e-lane.sh",
+                "scripts/triage_issue.py",
             ]
         );
     }
@@ -9817,13 +9845,6 @@ fi
             ),
             (
                 "windows-release",
-                "Release readiness self-test",
-                &["release_readiness.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
                 "Wheel builder self-test",
                 &["build_wheel.py --self-test"],
                 &[],
@@ -10433,6 +10454,116 @@ fi
         );
     }
 
+    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
+    /// hook and the `clippy` job's step both run the strict command. The check
+    /// takes no file arguments, so the hook sets `pass_filenames: false`, and
+    /// `files:` alone decides when it fires: the Rust sources, and the baseline
+    /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
+    /// too. The CI step is gated on the `rust` category like the other xtask
+    /// checks in that job and must not swallow the exit status.
+    #[test]
+    fn duplicate_helpers_check_runs_in_the_hook_and_in_ci() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-duplicate-helpers");
+        assert!(
+            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+             which exits non-zero on a new or stale group:\n{block}"
+        );
+        for (flag, why) in [
+            (
+                "stages: [pre-commit]",
+                "it is the commit-time mirror of a CI step",
+            ),
+            (
+                "pass_filenames: false",
+                "the check takes no file arguments, so appending the staged filenames would \
+                 make it fail on every commit",
+            ),
+            ("language: system", "it runs the local cargo"),
+            (
+                "groups: [local-tools]",
+                "it compiles xtask, and the CI job that runs prek with `--no-group local-tools` \
+                 would otherwise compile it too (see the header of .pre-commit-config.yaml)",
+            ),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-duplicate-helpers hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
+            assert!(
+                !hook_block_mentions(block, filter_key),
+                "cargo-duplicate-helpers hook must not set `{filter_key}`: `files:` alone \
+                 decides when it fires, and the samples below check only `files:`:\n{block}"
+            );
+        }
+        let files = strip_quotes(
+            block
+                .lines()
+                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
+                .unwrap_or_else(|| {
+                    panic!("cargo-duplicate-helpers hook must set a `files:` filter:\n{block}")
+                }),
+        );
+        let filter = regex::Regex::new(&files)
+            .unwrap_or_else(|e| panic!("cargo-duplicate-helpers `files:` is not a regex: {e}"));
+        for path in [
+            "apps/rocm/src/main.rs",
+            "crates/rocm-core/src/lib.rs",
+            "engines/vllm/src/state.rs",
+            "xtask/src/duplicate_helpers.rs",
+            "duplicate-helpers.toml",
+        ] {
+            assert!(
+                filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must match {path}"
+            );
+        }
+        for path in [
+            "README.md",
+            "docs/architecture.md",
+            "vendor/duplicate-helpers.toml",
+            "duplicate-helpers.toml.orig",
+        ] {
+            assert!(
+                !filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must not match {path}, or \
+                 the hook compiles xtask on commits it has nothing to say about"
+            );
+        }
+
+        let ci = read_workflow("ci.yml");
+        let step = named_step(
+            job_block(&ci, "clippy"),
+            "- name: Helper functions are not duplicated beyond duplicate-helpers.toml",
+        );
+        let code: Vec<&str> = step.lines().map(strip_comment).map(str::trim).collect();
+        assert!(
+            code.contains(&"run: cargo xtask check-duplicate-helpers"),
+            "the clippy job's duplicate-helpers step must run the strict check:\n{step}"
+        );
+        assert!(
+            code.contains(&"if: needs.changes.outputs.rust == 'true'"),
+            "the duplicate-helpers step must be gated on `needs.changes.outputs.rust == \
+             'true'`, like the other xtask checks in the clippy job:\n{step}"
+        );
+        assert!(
+            !code.iter().any(|line| line.contains("continue-on-error")),
+            "the duplicate-helpers step must not swallow the exit status:\n{step}"
+        );
+
+        let filters = paths_filters(&read_classify_action());
+        assert!(
+            filter_matches(paths_filter(&filters, "rust"), "duplicate-helpers.toml"),
+            "the `rust` path filter must include duplicate-helpers.toml, so a pull request that \
+             edits only the baseline re-runs the check"
+        );
+    }
+
     /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
     /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
     /// it instead of a CI run. Its entry names a test target by file name, so the
@@ -11021,7 +11152,7 @@ jobs:
             matrix_lane: true,
         };
         let expected = vec![
-            // The gfx942 queue lane: a `pull_request` from this repository (never
+            // The Instinct queue lane: a `pull_request` from this repository (never
             // on `closed`, which skips `changes` and so it), a push to a branch,
             // or a dispatch from a branch that selects it; never merge_group.
             PinnedIf {
@@ -11038,7 +11169,7 @@ jobs:
                             || (github.event_name == 'workflow_dispatch' \
                             && github.ref_type == 'branch' \
                             && (inputs.platform == 'all' \
-                            || inputs.platform == 'gfx942-queue')) )"
+                            || inputs.platform == 'instinct-queue')) )"
                     .to_owned(),
                 matrix_lane: false,
             },
@@ -11104,7 +11235,7 @@ jobs:
 
     #[test]
     fn the_queue_lane_is_skipped_in_the_merge_queue() {
-        // The gfx942 queue check is not required for merging, so a merge_group
+        // The Instinct queue check is not required for merging, so a merge_group
         // run's job is never waited for and, behind the queue's limited lanes,
         // outlives the PR it was queued for. The other lanes are unaffected.
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -11157,9 +11288,8 @@ jobs:
                 !gate.contains("merge_group") && !gate.contains("'pull_request'"),
                 "`{job}` must keep running in the merge queue (gate: `{gate}`)"
             );
-            // And it must opt into the heavy serves there, for merge_group only,
-            // so the docs' "Windows Strix Halo and WSL2 run the merge-queue
-            // serves" stays true of the workflow.
+            // And its job-level `E2E_MERGE_QUEUE` env must opt into the
+            // @merge-queue scenarios for merge_group only.
             assert_eq!(
                 job_mapping(job_block(&sh, job), "env")
                     .get("E2E_MERGE_QUEUE")
@@ -11168,7 +11298,7 @@ jobs:
                 "`{job}` must set E2E_MERGE_QUEUE for merge_group events only"
             );
         }
-        // A pull request runs one Linux node (the gfx942 queue lane) and one Windows
+        // A pull request runs one Linux node (the Instinct queue lane) and one Windows
         // pool (the Strix Halo pool). Strix Ubuntu is off pull_request AND merge_group (35%
         // of its merge-queue jobs hit the 45 min cap; the check is not required
         // and the queue does not wait for it) but still runs on push and dispatch.
@@ -12183,7 +12313,7 @@ permissions:
             "'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY",
             "cargo xtask e2e",
             "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "python .\\scripts\\release_readiness.py `",
+            "cargo xtask verify-dist `",
             "  --dist dist",
         ];
         assert!(
@@ -12818,7 +12948,7 @@ permissions:
 
     /// What the pull request's gate job may and may not do: it holds no queue
     /// credential, dispatches the step workflow as it is on main, and publishes
-    /// only the queue run's release report as the gfx942 one.
+    /// only the queue run's release report as the Instinct one.
     #[test]
     fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
@@ -12880,7 +13010,7 @@ permissions:
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
-            "the gate must expose `skipped` for the gfx942 check in gfx942-gate.sh"
+            "the gate must expose `skipped` for the Instinct check in instinct-gate.sh"
         );
         // Only a pull request from this repository: a fork cannot dispatch.
         for needed in [
@@ -12901,7 +13031,7 @@ permissions:
             "github.event_name == 'push'",
             "github.event_name == 'workflow_dispatch'",
             "github.ref_type == 'branch'",
-            "inputs.platform == 'all' || inputs.platform == 'gfx942-queue'",
+            "inputs.platform == 'all' || inputs.platform == 'instinct-queue'",
         ] {
             assert!(
                 gate.contains(needed),
@@ -12921,6 +13051,7 @@ permissions:
             "HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}",
             "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}",
             "PR_NUMBER: ${{ github.event.pull_request.number }}",
+            "BASE_REF: ${{ github.event.pull_request.base.ref }}",
         ] {
             assert!(
                 gate.contains(needed),
@@ -12966,7 +13097,7 @@ permissions:
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
         );
-        // Its one report, the gfx942 cell the queue's run stands for.
+        // Its one report, the Instinct cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
@@ -12984,8 +13115,9 @@ permissions:
     }
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// MI325X lane's release report sits at this path of the finish step's
-    /// `queue-pr-run-results` artifact. The queue side is not in this
+    /// lane's release report sits at `<model>/release/results/report.json` of
+    /// the finish step's `queue-pr-run-results` artifact, the model being the
+    /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
     /// repository: these are the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
@@ -13004,6 +13136,13 @@ permissions:
         head_ref: &'a str,
         /// `PR_NUMBER`: empty for a push or a dispatch.
         pr_number: &'a str,
+        /// `BASE_REF`: empty for a push or a dispatch.
+        base_ref: &'a str,
+        /// What the compare of the branch with its base answers for `behind_by`:
+        /// a number, or "error" for a failed call. Any answer that is empty or
+        /// not a plain non-negative integer ("null", "-1") is not read as a
+        /// distance, and the gate says nothing about the branch.
+        behind: &'a str,
         /// `STARTED_FOR_SHA`: empty for a pull request, else the commit a push or
         /// dispatch run was started for; `tip` is what the branch's ref answers
         /// ("error" is a failed call).
@@ -13066,6 +13205,8 @@ permissions:
                 head: "present",
                 head_ref: "ci/some-branch",
                 pr_number: "42",
+                base_ref: "main",
+                behind: "0",
                 started_for: "",
                 tip: "",
                 dispatch_fail: 0,
@@ -13238,6 +13379,9 @@ api)
     *"/git/ref/heads/"*)
       if [ "$TIP" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
       echo "$TIP" ;;
+    *"/compare/"*)
+      if [ "$BEHIND" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
+      echo "$BEHIND" ;;
     *"?ref=main")
       case "$MAIN" in
         present) echo queue-pr-step.yml ;;
@@ -13373,6 +13517,8 @@ esac
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
             .env("PR_NUMBER", gate.pr_number)
+            .env("BASE_REF", gate.base_ref)
+            .env("BEHIND", gate.behind)
             .env("STARTED_FOR_SHA", gate.started_for)
             .env("TIP", gate.tip)
             .env("QUEUE_PR_GATE", gate.switch)
@@ -13463,8 +13609,7 @@ esac
             results: vec![
                 (QUEUE_REPORT_PATH, "{}"),
                 ("mi325x/release/results/platform.json", "{}"),
-                // Another lane's and another channel's files are not this job's.
-                ("w7900/release/results/report.json", "{}"),
+                // Another channel's files are not this job's.
                 ("mi325x/nightly/results/report.json", "{}"),
             ],
             ..Gate::default()
@@ -13472,6 +13617,12 @@ esac
         assert_eq!(run.code, 0, "{}", run.log);
         assert_eq!(run.report, ["platform.json", "report.json"], "{}", run.log);
         assert!(!run.output.contains("skipped"), "{}", run.output);
+        // The job says which model took the lane, first in its summary.
+        assert!(
+            run.summary.starts_with("## E2E on mi325x (unknown)\n"),
+            "{}",
+            run.summary
+        );
         // Three steps, each dispatched from main with a caller of its own: the
         // start with the branch and the pull request's number, then the status
         // and the finish with the request id the start left.
@@ -13561,17 +13712,35 @@ esac
         });
         assert_eq!(failed.code, 1, "{}", failed.log);
         assert_eq!(failed.report, ["report.json"], "{}", failed.log);
-        // A run with no MI325X release report is red, whatever else it published.
+        // A run with no release report is red, whatever else it published.
         let none = run_gate_script(&Gate {
-            results: vec![("w7900/release/results/report.json", "{}")],
+            results: vec![("mi325x/nightly/results/report.json", "{}")],
             ..Gate::default()
         });
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log.contains("left no MI325X release report"),
+            none.log.contains("left no single release report"),
             "{}",
             none.log
+        );
+        // So is one with a report in more than one lane's directory: which
+        // is this job's cannot be told.
+        let two = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/release/results/report.json", "{}"),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(two.code, 1, "{}", two.log);
+        assert!(two.report.is_empty());
+        assert!(two.log.contains("2 found"), "{}", two.log);
+        // With no single owner the run names no GPU, not the last directory's.
+        assert!(
+            two.summary.starts_with("## E2E on unknown (unknown)\n"),
+            "{}",
+            two.summary
         );
         // A start that left no request id is red, and nothing is followed.
         let lost = run_gate_script(&Gate {
@@ -13594,6 +13763,175 @@ esac
         });
         assert_eq!(odd.code, 1, "{}", odd.log);
         assert_eq!(odd.calls_starting("workflow run"), 1, "{:?}", odd.calls);
+    }
+
+    /// A run with no release report is red whatever else is said; what
+    /// else is said depends on how far the branch is behind its base, because the
+    /// queue tests the branch without merging the base.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_says_how_far_behind_its_base_a_branch_with_no_report_is() {
+        if !jq_available() {
+            return;
+        }
+        let no_report = || vec![("mi325x/nightly/results/report.json", "{}")];
+        let compare = "api repos/owner/repo/compare/main...ci/some-branch --jq .behind_by";
+        // Behind: red as before, and the hint names the distance, that the base is
+        // not merged in, and that a push (not a re-run) is what picks up a fix.
+        let behind = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            ..Gate::default()
+        });
+        assert_eq!(behind.code, 1, "{}", behind.log);
+        assert!(
+            behind.log.contains("left no single release report"),
+            "{}",
+            behind.log
+        );
+        assert!(
+            behind.calls.contains(&compare.to_owned()),
+            "{:?}",
+            behind.calls
+        );
+        for said in [
+            "ci/some-branch is 3 commit(s) behind main",
+            "not its merge with main",
+            "bring the branch up to date with main (merge or rebase) and push",
+            "re-running this job tests the same branch again",
+        ] {
+            assert!(behind.log.contains(said), "{said}: {}", behind.log);
+            assert!(behind.summary.contains(said), "{said}: {}", behind.summary);
+        }
+        // A pull request stacked on another branch is compared with that branch,
+        // slashes and all, and the hint names it.
+        let stacked = run_gate_script(&Gate {
+            results: no_report(),
+            base_ref: "release/1.2",
+            behind: "5",
+            ..Gate::default()
+        });
+        assert_eq!(stacked.code, 1, "{}", stacked.log);
+        assert!(
+            stacked.calls.contains(
+                &"api repos/owner/repo/compare/release/1.2...ci/some-branch --jq .behind_by"
+                    .to_owned()
+            ),
+            "{:?}",
+            stacked.calls
+        );
+        for said in [
+            "ci/some-branch is 5 commit(s) behind release/1.2",
+            "not its merge with release/1.2",
+        ] {
+            assert!(stacked.log.contains(said), "{said}: {}", stacked.log);
+            assert!(
+                stacked.summary.contains(said),
+                "{said}: {}",
+                stacked.summary
+            );
+        }
+        // Not behind: nothing is claimed about the branch.
+        let level = run_gate_script(&Gate {
+            results: no_report(),
+            ..Gate::default()
+        });
+        assert_eq!(level.code, 1, "{}", level.log);
+        assert!(
+            level.calls.contains(&compare.to_owned()),
+            "{:?}",
+            level.calls
+        );
+        assert!(!level.log.contains("behind"), "{}", level.log);
+        assert!(!level.summary.contains("behind"), "{}", level.summary);
+        // A compare that fails, or answers with something that is not a number,
+        // says nothing and does not change the verdict.
+        for answer in ["error", "null", "-1", ""] {
+            let unread = run_gate_script(&Gate {
+                results: no_report(),
+                behind: answer,
+                ..Gate::default()
+            });
+            assert_eq!(unread.code, 1, "{answer}: {}", unread.log);
+            assert!(
+                unread.log.contains("left no single release report"),
+                "{answer}: {}",
+                unread.log
+            );
+            assert!(!unread.log.contains("behind"), "{answer}: {}", unread.log);
+            assert!(
+                !unread.summary.contains("behind"),
+                "{answer}: {}",
+                unread.summary
+            );
+        }
+        // A push has no base to be behind: no compare is asked for.
+        let push = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            pr_number: "",
+            base_ref: "",
+            started_for: "1111111111111111111111111111111111111111",
+            tip: "1111111111111111111111111111111111111111",
+            ..Gate::default()
+        });
+        assert_eq!(push.code, 1, "{}", push.log);
+        assert!(
+            push.log.contains("left no single release report"),
+            "{}",
+            push.log
+        );
+        assert!(
+            !push.calls.iter().any(|c| c.contains("/compare/")),
+            "{:?}",
+            push.calls
+        );
+        assert!(!push.log.contains("behind"), "{}", push.log);
+        // Either half missing is enough to leave the lookup out.
+        for (pr_number, base_ref) in [("", "main"), ("42", "")] {
+            let half = run_gate_script(&Gate {
+                results: no_report(),
+                behind: "3",
+                pr_number,
+                base_ref,
+                ..Gate::default()
+            });
+            assert_eq!(half.code, 1, "{pr_number:?}/{base_ref:?}: {}", half.log);
+            assert!(
+                half.log.contains("left no single release report"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+            assert!(
+                !half.calls.iter().any(|c| c.contains("/compare/")),
+                "{pr_number:?}/{base_ref:?}: {:?}",
+                half.calls
+            );
+            assert!(
+                !half.log.contains("behind"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+        }
+        // A run that has its report is not a missing one: no compare is asked for,
+        // whatever the verdict, since its failures are what the report shows.
+        for conclusion in ["success", "failure"] {
+            let reported = run_gate_script(&Gate {
+                behind: "3",
+                conclusion,
+                ..Gate::default()
+            });
+            assert!(
+                !reported.calls.iter().any(|c| c.contains("/compare/")),
+                "{conclusion}: {:?}",
+                reported.calls
+            );
+            assert!(
+                !reported.log.contains("behind"),
+                "{conclusion}: {}",
+                reported.log
+            );
+        }
     }
 
     #[test]
@@ -14469,6 +14807,320 @@ esac
         assert_eq!(apart.code, 0, "{}", apart.log);
     }
 
+    /// The lane is claimed by GPU family, so its directory is named for whichever
+    /// model took it, and the gate follows that model rather than one it was
+    /// written for.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_reads_the_directory_of_the_model_that_took_the_lane() {
+        if !jq_available() {
+            return;
+        }
+        for model in ["mi300x", "mi350x", "mi355x", "mi350p"] {
+            let report = format!("{model}/release/results/report.json");
+            let platform = format!("{model}/release/results/platform.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}"), (platform.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{model}: {}", run.log);
+            assert_eq!(run.report, ["platform.json", "report.json"], "{model}");
+            assert!(
+                run.summary
+                    .starts_with(&format!("## E2E on {model} (unknown)\n")),
+                "{model}: {}",
+                run.summary
+            );
+        }
+        // A lane no worker took keeps the claim's own name and has no report.
+        let unclaimed = run_gate_script(&Gate {
+            results: vec![("instinct/release/results/lane.log", "x")],
+            ..Gate::default()
+        });
+        assert_eq!(unclaimed.code, 1, "{}", unclaimed.log);
+        assert!(unclaimed.report.is_empty());
+    }
+
+    /// The lane's directory name and the gfx target are the lane's own text, so
+    /// they are checked before they are printed, output or used for a path.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_does_not_take_a_directory_or_target_that_is_not_plain() {
+        if !jq_available() {
+            return;
+        }
+        // A directory that is not a plain model name is not taken, though it has
+        // a release report: nothing is copied, and the output says `unknown`.
+        for dir in [
+            "MI300X",
+            "a_b",
+            "mi300x-",
+            "-mi300x",
+            // 21 characters: one over the limit.
+            "m12345678901234567890",
+        ] {
+            let report = format!("{dir}/release/results/report.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 1, "{dir}: {}", run.log);
+            assert!(run.report.is_empty(), "{dir}: {:?}", run.report);
+            assert!(
+                run.log.contains("not named for a plain model name"),
+                "{dir}: {}",
+                run.log
+            );
+            assert!(
+                run.output.contains("model=unknown"),
+                "{dir}: {}",
+                run.output
+            );
+            assert!(!run.output.contains(dir), "{dir}: {}", run.output);
+        }
+        // The limit is 20 characters: 20 is a plain name, 21 is not (above).
+        let at_limit = run_gate_script(&Gate {
+            results: vec![("m1234567890123456789/release/results/report.json", "{}")],
+            ..Gate::default()
+        });
+        assert_eq!(at_limit.code, 0, "{}", at_limit.log);
+        assert_eq!(at_limit.report, ["report.json"], "{}", at_limit.log);
+        // The target is read from where the lane's probe writes it, and falls
+        // back to the runtime's.
+        for (platform, printed) in [
+            (r#"{"capability":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (r#"{"versions":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (
+                r#"{"capability":{"gfx_target":"gfx950"},"versions":{"gfx_target":"gfx942"}}"#,
+                "gfx950",
+            ),
+            (
+                r#"{"capability":{},"versions":{"channel":"release"}}"#,
+                "unknown",
+            ),
+            // Present but not plain: not printed, not output.
+            (
+                r#"{"capability":{"gfx_target":"gfx942; echo bad"}}"#,
+                "unknown",
+            ),
+            (r#"{"capability":{"gfx_target":"-gfx942"}}"#, "unknown"),
+        ] {
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/release/results/platform.json", platform),
+                ],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{platform}: {}", run.log);
+            assert!(
+                run.summary
+                    .starts_with(&format!("## E2E on mi300x ({printed})\n")),
+                "{platform}: {}",
+                run.summary
+            );
+            assert!(
+                run.output.contains(&format!("gfx={printed}\n")),
+                "{platform}: {}",
+                run.output
+            );
+            assert!(!run.summary.contains("echo bad"), "{}", run.summary);
+        }
+    }
+
+    /// What a reader debugging a pull request needs first is where it ran: the
+    /// GPU model, the gfx target the lane probed, and what the queue recorded of
+    /// the worker, at the top of the job summary, with the record carried into the
+    /// report for the consolidated grid.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_puts_the_hardware_first_in_the_summary() {
+        if !jq_available() {
+            return;
+        }
+        let record = r#"{"model":"mi300x","worker":"1a2b3c4d","driver_version":"6.14.14","rocm_version":"7.1.0"}"#;
+        let platform = r#"{"versions":{"gfx_target":"gfx942"}}"#;
+        let run = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/release/results/platform.json", platform),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        let mut lines = run.summary.lines();
+        assert_eq!(lines.next(), Some("## E2E on mi300x (gfx942)"));
+        assert_eq!(
+            lines.next(),
+            Some(
+                "GPU model: `mi300x` · gfx target: `gfx942` · worker: `1a2b3c4d` · host driver: `6.14.14` · host ROCm: `7.1.0`"
+            )
+        );
+        // What the steps wrote before it follows, in its order.
+        assert!(
+            run.summary.contains("### Instinct GPU on the queue"),
+            "{}",
+            run.summary
+        );
+        // The record goes with the report, for the grid to name the GPU from.
+        assert!(
+            run.report.contains(&"queue-hardware.json".to_string()),
+            "{:?}",
+            run.report
+        );
+        // A run with no report still says where it ran.
+        let none = run_gate_script(&Gate {
+            results: vec![("mi300x/queue-hardware.json", record)],
+            ..Gate::default()
+        });
+        assert_eq!(none.code, 1, "{}", none.log);
+        assert!(
+            none.summary.starts_with("## E2E on mi300x (unknown)\n"),
+            "{}",
+            none.summary
+        );
+        // The lane's own results are the pull request's code's: a record in them
+        // is not the queue's, and does not go with the report.
+        let forged = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/release/results/queue-hardware.json",
+                    r#"{"model":"mi355x"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(forged.code, 0, "{}", forged.log);
+        assert_eq!(forged.report, ["report.json"], "{}", forged.log);
+        assert!(
+            forged.summary.starts_with("## E2E on mi300x ("),
+            "{}",
+            forged.summary
+        );
+        // The queue's record goes with the report only from the directory of the
+        // model that took the lane: one of another model's directory (here the
+        // report is the mi325x one) is not attached, and a record beside the
+        // report that names another model is not either. Both sit at the depth
+        // the discovery glob reads, so they reach the checks, not the glob.
+        let other_dir = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(other_dir.code, 0, "{}", other_dir.log);
+        assert_eq!(other_dir.report, ["report.json"], "{}", other_dir.log);
+        // It says so, and its text is not in the summary either.
+        assert!(
+            other_dir.log.contains("queue-hardware.json not taken"),
+            "{}",
+            other_dir.log
+        );
+        assert!(
+            !other_dir.summary.contains("1a2b3c4d") && !other_dir.summary.contains("6.14.14"),
+            "{}",
+            other_dir.summary
+        );
+        // ...even when what it says is the report's model: it is the directory
+        // that says whose record it is, so only that check stops this one.
+        let other_dir_same_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi325x"}"#),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(
+            other_dir_same_model.report,
+            ["report.json"],
+            "{}",
+            other_dir_same_model.log
+        );
+        let other_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi355x"}"#),
+            ],
+            ..Gate::default()
+        });
+        // What a rejected record names is printed only if it is a plain model name.
+        let odd_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"x\n::error::forged"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd_model.report, ["report.json"], "{}", odd_model.log);
+        assert!(
+            odd_model.log.contains("queue-hardware.json not taken")
+                && !odd_model.log.contains("forged"),
+            "{}",
+            odd_model.log
+        );
+        assert_eq!(other_model.code, 0, "{}", other_model.log);
+        assert_eq!(other_model.report, ["report.json"], "{}", other_model.log);
+        // A value that is not a plain one is not printed.
+        let odd = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","worker":"x`; echo bad","driver_version":"6.14.14"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd.code, 0, "{}", odd.log);
+        assert!(!odd.summary.contains("echo bad"), "{}", odd.summary);
+        assert!(odd.summary.contains("worker: `unknown`"), "{}", odd.summary);
+        // A worker id is hex digits, so one that starts with a letter is a real id,
+        // not `unknown`; a longer one, or a non-hex one, is not printed.
+        for (worker, printed) in [
+            ("a1b2c3d4", "a1b2c3d4"),
+            ("FFEEDDCC", "FFEEDDCC"),
+            ("1a2b3c4d5", "unknown"),
+            ("ghijklmn", "unknown"),
+        ] {
+            let record = format!(r#"{{"model":"mi300x","worker":"{worker}"}}"#);
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/queue-hardware.json", record.as_str()),
+                ],
+                ..Gate::default()
+            });
+            assert!(
+                run.summary.contains(&format!("worker: `{printed}`")),
+                "worker {worker} must read as {printed}: {}",
+                run.summary
+            );
+        }
+        // Nor is a version that names the queue's own parts.
+        let named = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","driver_version":"6.14.14-nodename"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert!(!named.summary.contains("nodename"), "{}", named.summary);
+        assert!(
+            named.summary.contains("host driver: `unknown`"),
+            "{}",
+            named.summary
+        );
+    }
+
     /// The gate's half of the queue contract is in the script and in the doc
     /// that tells the queue side's owners what the gate reads: the mock runs above
     /// use the same report path, so a changed path moves them all; the step files
@@ -14484,11 +15136,8 @@ esac
             );
         }
         assert!(
-            gate.contains(&format!(
-                "results=step-results/{}",
-                QUEUE_REPORT_PATH.trim_end_matches("/report.json")
-            )),
-            "the gate must read the MI325X release results directory"
+            gate.contains("for dir in step-results/*/release/results; do"),
+            "the gate must read the release results directory of whichever model took the lane"
         );
         let doc = docs_nightly_on_the_queue();
         for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
@@ -15872,44 +16521,32 @@ esac
         assert!(log.contains("no pinned rustup-init for riscv64"), "{log}");
     }
 
+    /// A failed `apt-get update` (a mirror mid-sync, a pocket without a Release
+    /// file) is no failure: the lists that did load carry the packages, so the
+    /// install decides, and only a failed install is run again.
     #[cfg(unix)]
     #[test]
-    fn a_lane_rides_out_a_mirror_mid_sync() {
-        let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
-            apt_failures: 3,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 0, "{log}");
-        let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
-        assert_eq!(calls.matches("apt-get update").count(), 4, "{calls}");
-        assert!(calls.contains("install"), "{calls}");
-        // Spaced out: a mirror's sync takes minutes.
-        assert_eq!(log.matches("sleep 60\n").count(), 3, "{log}");
-
-        let LaneRun {
-            rc,
-            log,
-            out,
-            dir: _dir,
-        } = run_lane(&LaneCase {
-            apt_failures: 4,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 1, "{log}");
-        assert!(
-            log.contains("apt_get_update_and_install failed after 4 attempts"),
-            "{log}"
-        );
-        assert!(
-            !log.contains("cargo"),
-            "nothing is built after apt-get gave up:\n{log}"
-        );
-        assert!(!out.join("release").exists());
+    fn a_lane_goes_on_to_the_install_when_the_apt_update_fails() {
+        for apt_failures in [1, 4] {
+            let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
+                apt_failures,
+                ..LaneCase::default()
+            });
+            assert_eq!(rc, 0, "{log}");
+            let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
+            assert_eq!(calls.matches("apt-get update").count(), 1, "{calls}");
+            assert_eq!(calls.matches("apt-get install").count(), 1, "{calls}");
+            assert!(
+                log.contains("apt-get update failed; trying the install"),
+                "{log}"
+            );
+            assert_eq!(log.matches("sleep 60\n").count(), 0, "{log}");
+        }
     }
 
     /// `apt-get install` fails on a dropped connection or a pool that moved
-    /// since the update, as the update does on a mirror mid-sync. Each attempt
-    /// starts from fresh lists.
+    /// since the update, which is what a mirror mid-sync does to it. Only a
+    /// failed install is run again, and each attempt starts from fresh lists.
     #[cfg(unix)]
     #[test]
     fn a_lane_rides_out_an_apt_install_that_fails() {

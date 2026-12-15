@@ -67,7 +67,7 @@ listener, and local webhook events still dispatch through the configured
 Automation actions never receive arbitrary shell access. Reviewed requests and
 contained watcher work can only call this restricted tool surface:
 
-- `check_updates`: run a read-only `rocm update` check.
+- `check_updates`: run a `rocm update` check, which applies no update and prepares no Python (on a ROCm 10 or newer wheel runtime it can download the managed `uv` where the run has network access).
 - `examine_snapshot`: capture a read-only examine summary.
 - `list_servers`: list rocm-cli managed servers.
 - `restart_server`: restart one explicit managed server.
@@ -77,8 +77,8 @@ contained watcher work can only call this restricted tool surface:
 - `notify_user`: record a local notification/audit message.
 - `driver_plan`: show a read-only Linux driver plan; no driver install runs.
 
-For `therock-update` in contained mode, `check_updates` runs `rocm update`
-read-only. If that report says a ROCm runtime update is available, rocm-cli
+For `therock-update` in contained mode, `check_updates` runs the `rocm update`
+check. If that report says a ROCm runtime update is available, rocm-cli
 records a local `notify_if_newer` notification/audit event. It does not apply
 the update.
 

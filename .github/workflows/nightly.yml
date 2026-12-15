@@ -48,8 +48,8 @@ env:
   ROCM_CLI_SIGNING_PUBLIC_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PUBLIC_KEY_PEM }}
   # Production trust gate — dormant until the owner sets the repository variable
   # ROCM_CLI_REQUIRE_PRODUCTION_TRUST (e.g. "1") and provides the trust inputs
-  # below. While the variable is unset/falsy, release_readiness.py skips
-  # validate_production_trust() and behavior is unchanged. The values are public
+  # below. While the variable is unset/falsy, `cargo xtask verify-dist` skips
+  # the production trust check and behavior is unchanged. The values are public
   # keys and paths (not the private signing key, which stays step-scoped). When
   # enabling the gate, the recipe-index inputs also require a step that
   # materializes the hosted index + its .sig into the workspace.
@@ -208,7 +208,7 @@ jobs:
             echo "nightly signature was not produced" >&2
             exit 1
           fi
-          python scripts/release_readiness.py \
+          cargo xtask verify-dist \
             --dist dist \
             --require-signatures \
             --require-rocm-asset-names \
@@ -308,7 +308,7 @@ jobs:
           } else {
             throw "nightly signature was not produced"
           }
-          python .\scripts\release_readiness.py `
+          cargo xtask verify-dist `
             --dist dist `
             --require-signatures `
             --require-rocm-asset-names `
@@ -365,7 +365,7 @@ jobs:
           fi
 
           gh release download "${STAGING_TAG}" --dir "${ASSET_DIR}"
-          python scripts/release_readiness.py \
+          cargo xtask verify-dist \
             --dist "${ASSET_DIR}" \
             --require-signatures \
             --require-rocm-asset-names \
@@ -872,12 +872,8 @@ jobs:
       - name: Install Ubuntu-24.04 distro
         shell: powershell
         run: |
-          # See e2e-wsl in e2e-selfhosted.yml: --shutdown first avoids
-          # wsl.exe's "the file cannot be accessed by the system" against a
-          # VM that is still mid-startup. It also tears down every WSL VM on
-          # the host, not just this job's -- safe only because the pool hands
-          # out one fresh, exclusive host per job; see that job's comment for
-          # the scoped fallback if the pool ever starts packing jobs.
+          # See the same step in e2e-wsl (e2e-selfhosted.yml), which says why
+          # --shutdown runs first and what that assumes about the host.
           wsl --shutdown
           wsl --unregister Ubuntu-24.04 2>$null | Out-Null
           wsl --install Ubuntu-24.04 --web-download --no-launch

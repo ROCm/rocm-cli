@@ -36,5 +36,38 @@ tab breakdown.
 
 ```{include} ../../README.md
 :start-after: "for the tab breakdown."
+:end-before: "A request in plain words, such as"
+```
+
+<!-- The paragraph below is a deliberate copy of the README paragraph that
+     follows the `rocm chat` synopsis, with the link retargeted to this site.
+     The includes around it are anchored on its first words and on the end of
+     its last line; edit it and the README together. -->
+A request in plain words, such as `rocm "what is the comfyui status"`, is [answered or planned](agent-interfaces.md#plain-language-requests) without starting a chat.
+
+```{include} ../../README.md
+:start-after: "without starting a chat."
+:end-before: "Show or change ROCm CLI's saved settings"
+```
+
+<!-- The paragraph below is a deliberate copy of the opening paragraph of the
+     README "Configuration" section, with its two links retargeted to this
+     site. The includes around it are anchored on its first words and on the end
+     of its last line; edit it and the README together. -->
+Show or change ROCm CLI's saved settings: the default engine and runtime,
+which runtime each engine prefers, [the local GPU telemetry mode](agent-interfaces.md#telemetry), and the
+provider used for chat, automations, and ambiguous natural-language plans
+(including enabling providers and storing their API keys). The settings you
+change with environment variables instead are listed, with their defaults, in
+[Environment variables](environment-variables.md).
+
+```{include} ../../README.md
+:start-after: "blob/main/docs/rocm-docs/environment-variables.md)."
 :end-before: "## Contributing"
 ```
+
+## Command pages
+
+Some commands have a page of their own:
+
+- [ComfyUI](commands/comfyui.md)

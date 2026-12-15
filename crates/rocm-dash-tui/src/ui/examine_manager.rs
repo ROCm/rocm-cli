@@ -327,10 +327,12 @@ pub fn open_running(jobs: &mut State) -> (ExamineManagerState, Vec<SideEffect>) 
     (d, fx)
 }
 
-/// The `rocm` argv (after the binary) this screen runs.
-pub(crate) const EXAMINE_ARGS: &[&str] = &["examine"];
+/// The `rocm` argv (after the binary) this screen runs. `--verbose` because the
+/// screen streams the output into a console where the short report's pointer to
+/// the full one cannot be followed.
+pub(crate) const EXAMINE_ARGS: &[&str] = &["examine", "--verbose"];
 
-/// Spawn `rocm examine` (read-only). A stable id replaces any prior console.
+/// Spawn `rocm examine --verbose` (read-only). A stable id replaces any prior console.
 fn run_examine(d: &mut ExamineManagerState, jobs: &mut State) -> Vec<SideEffect> {
     let cmd = resolve_exe();
     let id = EXAMINE_JOB.to_string();
@@ -416,7 +418,7 @@ pub fn draw_examine_manager(
         card.push(Line::from(""));
     }
     card.push(Line::from(Span::styled(
-        "  [ Enter: run `rocm examine` ]  ",
+        "  [ Enter: run `rocm examine --verbose` ]  ",
         Style::default()
             .bg(theme.accent)
             .fg(theme.bg)
@@ -589,6 +591,13 @@ mod tests {
             .collect();
         assert!(out.contains("Examine"));
         assert!(out.contains("rocm examine"));
+    }
+
+    #[test]
+    fn the_screen_runs_the_full_report() {
+        // The console streams the output, so the short report's pointer to the
+        // full one cannot be followed from it.
+        assert_eq!(EXAMINE_ARGS, &["examine", "--verbose"]);
     }
 
     // ── The Doctor report: review first, send only on an approve ─────────────

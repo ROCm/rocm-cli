@@ -12,11 +12,12 @@ use super::engine::{
 use super::host::{
     check_1_arch_not_in_wheel, check_2_hsa_override_unneeded, check_6_path_missing,
     check_8_wheel_rocm_mismatch, check_9_igpu_dgpu_collision, check_20_gpu_unsupported_by_rocm,
+    check_26_mixed_vendor_gpus,
 };
 use super::linux::{
     check_3_rocm_kernel_unsupported, check_4_render_group, check_5_amdgpu_blacklisted,
     check_7_stale_repos, check_10_container_devices, check_11_iommu_hang,
-    check_12_repo_native_broken,
+    check_12_repo_native_broken, check_25_apu_unified_memory,
 };
 use super::windows::{
     check_13_hip_sdk_missing, check_14_adrenalin_too_old, check_15_msvc_redist,
@@ -263,6 +264,25 @@ const CHECKERS: &[Checker] = &[
         &["linux", "wsl"],
         OTHER,
     ),
+    // Linux only: `amdgpu.gttsize` and `ttm.pages_limit` are amdgpu/TTM kernel
+    // module parameters read off `/proc/cmdline`. Windows has no equivalent --
+    // the WDDM shared budget is the driver's own policy and is not set from a
+    // boot command line -- and a WSL distro reaches the GPU through `/dev/dxg`
+    // and the Windows host driver, so its own kernel command line does not
+    // govern the aperture either.
+    //
+    // `OTHER`, not `GPU_PATH`: an aperture that is too small is a finding about
+    // what the GPU can be asked to hold, not about whether the process can
+    // reach it at all. The GPU is working here, so this must not outrank a
+    // finding that says it is unreachable.
+    (Check::Text(check_25_apu_unified_memory), &["linux"], OTHER),
+    // Not "wsl": `Examination::probe_with_interpreter` returns before the GPU
+    // probes on WSL2, so `gpus` is empty and there is no AMD GPU to find.
+    (
+        Check::Text(check_26_mixed_vendor_gpus),
+        &["linux", "windows"],
+        OTHER,
+    ),
 ];
 
 const WSL_ONLY: &[&str] = &["wsl"];
@@ -399,9 +419,10 @@ pub(super) fn uncovered_platform_message(e: &Examination) -> Option<String> {
 mod tests {
     use super::*;
     use crate::diagnose::engine::VLLM_OOM_CANONICAL_SYMPTOM;
+    use crate::diagnose::host::MIXED_VENDOR_FIX_ID;
     use crate::diagnose::test_support::{
         NON_ASCII_PASTE, every_engine, host_of_family, igpu_dgpu_host, linux_base,
-        windows_driver_exam, wsl_base,
+        mixed_vendor_host, windows_driver_exam, wsl_base,
     };
     use crate::diagnose::windows::DISPLAY_DRIVER_OLD_SCORE;
     use crate::diagnose::{
@@ -591,6 +612,19 @@ mod tests {
     /// path, a box-drawing character and an emoji. `provenance.symptom` repeats
     /// it verbatim, so the JSON is ASCII only because the CLI escapes it, and
     /// the text report is ASCII only because nothing in it echoes the paste.
+    ///
+    /// Two rows read torch from a project environment (`--python`,
+    /// ROCMAI-915): one at ASCII paths, so the wording only that source reaches
+    /// is held to the strict checks below, and one whose interpreter and HIP
+    /// library sit under an accented folder, as an accented user name puts
+    /// them. The report opens with both and `fix-8-wheel-rocm` cites the
+    /// library. The accented row's findings hold the real path, so their
+    /// own JSON is not ASCII; what is printed is, the text escaped where it is
+    /// rendered and the JSON on the wire, which still decodes to the path. On
+    /// every other row the host values that reach the text (paths such as
+    /// ROCM_PATH) are ASCII and the paste reaches none of it, so an escape
+    /// there would be catalog or report wording that is not ASCII, and the
+    /// text must hold none.
     #[test]
     fn every_message_the_diagnose_catalog_can_emit_is_ascii() {
         let no_engine = None;
@@ -598,6 +632,30 @@ mod tests {
         let windows = Examination {
             os_family: "windows".to_owned(),
             ..Examination::default()
+        };
+        let accented_project_env = Examination {
+            framework: "pytorch".to_owned(),
+            framework_version: "2.9.0+cpu".to_owned(),
+            framework_source: crate::InterpreterOrigin::PythonFlag
+                .framework_source()
+                .to_owned(),
+            framework_hip_library: "/home/jos\u{e9}/venv/lib/libamdhip64.so.7".to_owned(),
+            has_amd_gpu: true,
+            gpus: vec![Gpu {
+                gfx_target: "gfx1100".to_owned(),
+                is_amd: true,
+                ..Gpu::default()
+            }],
+            ..linux_base()
+        };
+        let ascii_project_env = Examination {
+            framework_hip_library: "/home/jose/venv/lib/libamdhip64.so.7".to_owned(),
+            ..accented_project_env.clone()
+        };
+        let project_interpreter = |library: &str| crate::FrameworkInterpreter {
+            python: library.replace("lib/libamdhip64.so.7", "bin/python").into(),
+            library_paths: Vec::new(),
+            origin: crate::InterpreterOrigin::PythonFlag,
         };
         let corpus: Vec<(&str, Examination, &str, Option<SymptomEngine>)> = vec![
             ("linux, no symptom", linux_base(), "", no_engine),
@@ -612,6 +670,27 @@ mod tests {
                 "windows apu+dgpu, crash",
                 igpu_dgpu_host("windows"),
                 "torch crashes with a segfault",
+                no_engine,
+            ),
+            (
+                "linux amd+nvidia, CUDA list read by HIP",
+                mixed_vendor_host("linux", &[("CUDA_VISIBLE_DEVICES", "1")]),
+                "",
+                no_engine,
+            ),
+            (
+                "linux amd+nvidia, HIP and CUDA lists differ",
+                mixed_vendor_host(
+                    "linux",
+                    &[("HIP_VISIBLE_DEVICES", "0"), ("CUDA_VISIBLE_DEVICES", "1")],
+                ),
+                "",
+                no_engine,
+            ),
+            (
+                "windows amd+nvidia, CUDA list read by HIP",
+                mixed_vendor_host("windows", &[("CUDA_VISIBLE_DEVICES", "1")]),
+                "",
                 no_engine,
             ),
             (
@@ -644,10 +723,23 @@ mod tests {
                 NON_ASCII_PASTE,
                 vllm,
             ),
+            (
+                "linux, project environment at an ASCII path",
+                ascii_project_env,
+                "",
+                no_engine,
+            ),
+            (
+                "linux, project environment at a non-ASCII path",
+                accented_project_env,
+                "",
+                no_engine,
+            ),
         ];
 
         let mut everything_seen = String::new();
         for (label, examination, symptom, engine) in &corpus {
+            let hip_library_is_ascii = examination.framework_hip_library.is_ascii();
             // Every catalog entry, not only the ones that scored high enough to
             // be reported on this host: a message is still shipped text when the
             // host it describes is not the one under test.
@@ -655,7 +747,8 @@ mod tests {
                 let diagnosis = check.run(examination, symptom, *engine);
                 let json = serde_json::to_string(&diagnosis).expect("a Diagnosis serializes");
                 assert!(
-                    json.is_ascii(),
+                    json.is_ascii()
+                        || (!hip_library_is_ascii && diagnosis.id == "fix-8-wheel-rocm"),
                     "{label}: diagnosis `{}` carries non-ASCII text, which renders as \
                      mojibake on a Windows console using the OEM code page (ROCMAI-543): {json}",
                     diagnosis.id
@@ -663,17 +756,44 @@ mod tests {
                 everything_seen.push_str(&json);
             }
 
-            let report = diagnose_with_engine(examination, symptom, *engine);
+            let mut report = diagnose_with_engine(examination, symptom, *engine);
+            report.python_environment = crate::diagnose::PythonEnvironment::from_examination(
+                &project_interpreter(&examination.framework_hip_library),
+                examination,
+            )
+            .filter(|_| {
+                examination.framework_source
+                    == crate::InterpreterOrigin::PythonFlag.framework_source()
+            });
             let text = render_report_text(&report, report.matched.len());
             assert!(
                 text.is_ascii(),
                 "{label}: `rocm diagnose` text output must be ASCII-only (ROCMAI-543):\n{text}"
+            );
+            assert!(
+                !hip_library_is_ascii || !text.contains("\\u{"),
+                "{label}: report or catalog wording is not ASCII, and was escaped:\n{text}"
             );
             let json = render_report_json(&report).expect("the report renders");
             assert!(
                 json.is_ascii(),
                 "{label}: `rocm diagnose --json` output must be ASCII-only (ROCMAI-543): {json}"
             );
+            if !hip_library_is_ascii {
+                let library = &examination.framework_hip_library;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&json).expect("the --json is valid JSON");
+                let evidence_cites_it = parsed["matched"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|d| d["evidence"].as_array().into_iter().flatten())
+                    .any(|ev| ev.as_str().is_some_and(|ev| ev.contains(library.as_str())));
+                assert!(
+                    evidence_cites_it,
+                    "{label}: --json must decode to the library path as read: {json}"
+                );
+            }
             everything_seen.push_str(&text);
         }
         assert!(
@@ -693,6 +813,23 @@ mod tests {
             everything_seen.contains("reservation will not help"),
             "the corpus no longer reaches check_16's does-not-fit wording, so it is unguarded"
         );
+        assert!(
+            everything_seen.contains("Python environment: /home/jos\\u{e9}/venv/bin/python")
+                && everything_seen.contains("Python environment: /home/jose/venv/bin/python")
+                && everything_seen
+                    .contains("torch loads the HIP runtime library /home/jos\\u{e9}/venv/lib"),
+            "the corpus no longer reaches a project environment's header and library \
+             evidence, so the paths they echo are unguarded"
+        );
+        for marker in [
+            "reads it as its own list of AMD GPUs",
+            "are both set and differ",
+        ] {
+            assert!(
+                everything_seen.contains(marker),
+                "the corpus no longer reaches check_26's {marker:?} branch, so it is unguarded"
+            );
+        }
     }
 
     /// A docker container on WSL2 started without `/dev/dxg`, with the
@@ -925,7 +1062,7 @@ mod tests {
         let mut e = wsl_base();
         e.framework = "pytorch".to_owned();
         e.framework_version = "2.6.0".to_owned();
-        e.framework_rocm_version = "6.4".to_owned();
+        e.framework_rocm_version = "hip=6.4.43482".to_owned();
         e.rocm_version = "6.4.1".to_owned();
         e.framework_arch_list = vec!["gfx1100".to_owned(), "gfx1151".to_owned()];
         e.rocm_path = "/opt/rocm".to_owned();
@@ -1069,6 +1206,7 @@ mod tests {
         crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID,
         "fix-23-vllm-extension-load",
         "fix-24-vllm-gpu-memory-fault",
+        MIXED_VENDOR_FIX_ID,
     ];
 
     /// The entries whose plan depends on the host, so their diagnosis cannot
@@ -1126,7 +1264,7 @@ mod tests {
 
     #[test]
     fn diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids() {
-        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22, fix-23 and fix-24 live in two places: the `rocm fix`
+        // fix-13, fix-14, fix-15, fix-16, fix-21, info-20, fix-22, fix-23, fix-24 and fix-26 live in two places: the `rocm fix`
         // catalog (crate::fix::RECIPES) and the Fix these checks embed in a
         // Diagnosis. The prose *framing* legitimately differs by surface (a
         // catalog rationale vs a diagnosis summary), but the actionable
@@ -1215,6 +1353,10 @@ mod tests {
             "vllm: HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION",
             None,
         );
+        let mixed_vendor = check_26_mixed_vendor_gpus(
+            &mixed_vendor_host("linux", &[("CUDA_VISIBLE_DEVICES", "1")]),
+            "",
+        );
         let diagnoses = [
             vllm_oom,
             msvc,
@@ -1225,6 +1367,7 @@ mod tests {
             display_driver_old,
             extension_load,
             gpu_memory_fault,
+            mixed_vendor,
         ];
         assert_eq!(
             diagnoses.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
@@ -1234,6 +1377,13 @@ mod tests {
         for diag in diagnoses {
             if diag.id == crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID {
                 assert_eq!(diag.score, DISPLAY_DRIVER_OLD_SCORE);
+            } else if diag.id == MIXED_VENDOR_FIX_ID {
+                // Advice too on host state alone: below the threshold.
+                assert!(
+                    0 < diag.score && diag.score < MIN_SCORE_FOR_MATCH,
+                    "fix-26 on host state alone is advice, got {}",
+                    diag.score
+                );
             } else {
                 assert!(
                     diag.score >= MIN_SCORE_FOR_MATCH,
@@ -1282,7 +1432,8 @@ mod tests {
     fn windows_diagnosis_remediation_passes_the_powershell_text_rule() {
         // Host state that wakes the checkers which answer from the machine and
         // not from the symptom: an override set, a HIP SDK with no `hipInfo`,
-        // an APU beside a discrete GPU, and a runtime that is missing.
+        // an APU beside a discrete GPU, an NVIDIA GPU beside them with a CUDA
+        // device list set, and a runtime that is missing.
         let e = Examination {
             os_family: "windows".to_owned(),
             msvc_redist_present: Some(false),
@@ -1290,9 +1441,21 @@ mod tests {
             hipinfo_present: false,
             has_apu: true,
             has_discrete_amd: true,
+            has_nvidia_gpu: true,
+            gpus: igpu_dgpu_host("windows")
+                .gpus
+                .into_iter()
+                .chain(
+                    mixed_vendor_host("windows", &[])
+                        .gpus
+                        .into_iter()
+                        .filter(|g| !g.is_amd),
+                )
+                .collect(),
             env: [
                 ("HSA_OVERRIDE_GFX_VERSION".to_owned(), "11.0.0".to_owned()),
                 ("PATH".to_owned(), r"C:\Windows".to_owned()),
+                ("CUDA_VISIBLE_DEVICES".to_owned(), "1".to_owned()),
             ]
             .into_iter()
             .collect(),
@@ -1333,6 +1496,7 @@ mod tests {
             "fix-13-hip-sdk-missing",
             "fix-14-adrenalin-too-old",
             "fix-15-msvc-redist",
+            MIXED_VENDOR_FIX_ID,
         ] {
             assert!(
                 seen.iter().any(|id| id == expected),

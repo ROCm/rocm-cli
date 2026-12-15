@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Steps for stopping a managed service: `rocm services stop <id> --yes`
-//! (confirmed, and unconfirmed through the `ROCM_E2E_STOP_OUTCOME` seam), and
+//! (confirmed, and unconfirmed through the `ROCM_E2E_STOP_OUTCOME` seam), the
+//! `[y/N]` question a stop or restart asks at a terminal and the refusal it
+//! gives without a terminal or `--yes`, and
 //! `rocmd sandbox-tool stop_server`; `rocm services restart --yes` of a server
 //! whose endpoint key is gone, with the refusal it prints, the commands that
 //! refusal names, and the server it leaves as it was; and for
@@ -23,6 +25,7 @@ use cucumber::{given, then, when};
 use rocm_engine_protocol::ENGINE_PROTOCOL_VERSION;
 
 use crate::E2eWorld;
+use crate::e2e::tui_driver::TuiSession;
 
 /// Id of the record this scenario plants.
 const SERVICE_ID: &str = "vllm-e2e-stop";
@@ -614,6 +617,72 @@ async fn restart_with_yes(world: &mut E2eWorld) {
     record(world, stdout, stderr, rc);
 }
 
+/// Run `rocm services <action> <id>` without `--yes` under a real terminal, wait
+/// for the question and send `keys` as the answer.
+///
+/// The piped harness can never reach the question (it has no terminal, so the
+/// command is refused first); a pseudo-terminal is the only way to answer it.
+/// The screen the user would be looking at is kept as the scenario's output.
+async fn answer_service_question(world: &mut E2eWorld, action: &str, question: &str, keys: &str) {
+    let mut session = TuiSession::spawn(world, &["services", action, SERVICE_ID])
+        .unwrap_or_else(|e| panic!("failed to run `services {action}` at a terminal: {e}"));
+    let rc = session
+        .answer(question, keys)
+        .await
+        .unwrap_or_else(|e| panic!("`services {action}`: {e}"));
+    world.cli_output = Some(session.screen_text());
+    world.cli_stderr = None;
+    world.cli_rc = Some(rc);
+    world.tui = Some(session);
+}
+
+/// What the question names: the action, the planted server's id, engine and
+/// model, and the `[y/N]` that says no is the default.
+fn service_question(action: &str) -> String {
+    format!("{action} local server `{SERVICE_ID}` ({ENGINE}, qwen)? [y/N]:")
+}
+
+#[when("the user stops it at a terminal and answers yes")]
+async fn stop_at_terminal_answering_yes(world: &mut E2eWorld) {
+    answer_service_question(world, "stop", &service_question("Stop"), "y\r").await;
+}
+
+#[when("the user stops it at a terminal and accepts the default answer")]
+async fn stop_at_terminal_accepting_default(world: &mut E2eWorld) {
+    answer_service_question(world, "stop", &service_question("Stop"), "\r").await;
+}
+
+#[when("the user restarts it at a terminal and accepts the default answer")]
+async fn restart_at_terminal_accepting_default(world: &mut E2eWorld) {
+    answer_service_question(world, "restart", &service_question("Restart"), "\r").await;
+}
+
+#[when("the user stops it with no terminal and without approval in advance")]
+async fn stop_without_terminal_or_approval(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["services", "stop", SERVICE_ID]);
+    record(world, stdout, stderr, rc);
+}
+
+#[when("the user restarts it with no terminal and without approval in advance")]
+async fn restart_without_terminal_or_approval(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["services", "restart", SERVICE_ID]);
+    record(world, stdout, stderr, rc);
+}
+
+/// Run the command a refusal's `Try:` line gives, as printed.
+#[when("the user runs the command the refusal named")]
+async fn run_the_command_the_refusal_named(world: &mut E2eWorld) {
+    let refusal = combined_output(world);
+    let command = rocm_core::recovery_hint::try_command(&refusal)
+        .unwrap_or_else(|| panic!("the refusal ended with no `Try:` command:\n{refusal}"))
+        .to_owned();
+    let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &words);
+    record(world, stdout, stderr, rc);
+}
+
 /// Run the stop the refusal printed, as printed. The refusal is the output of
 /// the restart that came before, so this reads it back before the stop replaces
 /// it.
@@ -685,6 +754,126 @@ async fn reports_stopped(world: &mut E2eWorld) {
     assert!(
         has_line("status: stopped".to_owned()),
         "the stop report must give the status the service ended in, got:\n{combined}"
+    );
+}
+
+#[then("the CLI asks before stopping, naming the server")]
+async fn asks_before_stopping(world: &mut E2eWorld) {
+    assert_asked(world, &service_question("Stop"));
+}
+
+#[then("the CLI asks before restarting, naming the server")]
+async fn asks_before_restarting(world: &mut E2eWorld) {
+    assert_asked(world, &service_question("Restart"));
+}
+
+fn assert_asked(world: &E2eWorld, question: &str) {
+    let screen = combined_output(world);
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim_start().starts_with(question)),
+        "expected the question `{question}` on the terminal:\n{screen}"
+    );
+}
+
+/// The message is only worth having with the state it describes, so each
+/// scenario that checks it also checks the record and the listing.
+#[then("the CLI says nothing was stopped")]
+async fn says_nothing_was_stopped(world: &mut E2eWorld) {
+    assert_declined_with(world, "nothing was stopped");
+}
+
+#[then("the CLI says nothing was restarted")]
+async fn says_nothing_was_restarted(world: &mut E2eWorld) {
+    assert_declined_with(world, "nothing was restarted");
+}
+
+fn assert_declined_with(world: &E2eWorld, message: &str) {
+    let rc = world.cli_rc.expect("no command rc recorded");
+    assert_eq!(
+        rc,
+        0,
+        "declining is not a failure, got rc={rc}:\n{}",
+        combined_output(world)
+    );
+    let screen = combined_output(world);
+    assert!(
+        screen.lines().any(|line| line.trim() == message),
+        "expected a `{message}` line:\n{screen}"
+    );
+}
+
+#[then("the service record on disk is not marked stopped")]
+async fn record_not_marked_stopped(world: &mut E2eWorld) {
+    let record = read_record(world);
+    assert_ne!(record["status"], "stopped", "{record}");
+    assert!(
+        record["stop_requested_unix_ms"].is_null(),
+        "nothing was stopped, so no stop request is recorded: {record}"
+    );
+}
+
+/// The values `plant_running_service` wrote. A stop or restart that went ahead
+/// would move `status` off `starting`, so each fails this check.
+#[then("the service record on disk is as it was planted")]
+async fn record_as_planted(world: &mut E2eWorld) {
+    let record = read_record(world);
+    assert_eq!(record["status"], "starting", "{record}");
+    assert_eq!(record["supervisor_pid"], 0, "{record}");
+    assert!(record["engine_pid"].is_null(), "{record}");
+    assert!(record["stop_requested_unix_ms"].is_null(), "{record}");
+}
+
+#[then("the server is still listed as running")]
+async fn server_still_listed_as_running(world: &mut E2eWorld) {
+    let listed = crate::run_rocm_ok(world, &["services", "list"]);
+    assert!(
+        lists_live_server_row(&listed),
+        "the server must still be listed as running:\n{listed}"
+    );
+}
+
+#[then("the CLI refuses the stop because approval in advance is required outside a terminal")]
+async fn refuses_stop_without_approval(world: &mut E2eWorld) {
+    assert_refused_for_approval(world, "Stopping");
+}
+
+#[then("the CLI refuses the restart because approval in advance is required outside a terminal")]
+async fn refuses_restart_without_approval(world: &mut E2eWorld) {
+    assert_refused_for_approval(world, "Restarting");
+}
+
+fn assert_refused_for_approval(world: &E2eWorld, verb: &str) {
+    let combined = combined_output(world);
+    let rc = world.cli_rc.expect("no command rc recorded");
+    assert_eq!(rc, 1, "a refusal exits 1:\n{combined}");
+    let wanted = format!(
+        "{verb} local server `{SERVICE_ID}` requires --yes outside an interactive terminal"
+    );
+    assert!(
+        combined.contains(&wanted),
+        "expected `{wanted}`, got:\n{combined}"
+    );
+}
+
+#[then("the refusal names the command that stops it with approval given")]
+async fn refusal_names_the_stop(world: &mut E2eWorld) {
+    assert_refusal_names(world, "stop");
+}
+
+#[then("the refusal names the command that restarts it with approval given")]
+async fn refusal_names_the_restart(world: &mut E2eWorld) {
+    assert_refusal_names(world, "restart");
+}
+
+fn assert_refusal_names(world: &E2eWorld, action: &str) {
+    let combined = combined_output(world);
+    let wanted = format!("rocm services {action} {SERVICE_ID} --yes");
+    assert_eq!(
+        rocm_core::recovery_hint::try_command(&combined),
+        Some(wanted.as_str()),
+        "{combined}"
     );
 }
 

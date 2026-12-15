@@ -258,7 +258,7 @@ pub(crate) fn provider_stream_chat_with_callback(
 /// How well each call site is guarded against that differs, and it is worth
 /// knowing which is which:
 ///
-/// - `provider_chat` is guarded end to end. chat-36 runs the real `rocm chat
+/// - `provider_chat` is guarded end to end. chat-39 runs the real `rocm chat
 ///   --prompt` against `MockServer::start_refusing_as_context_overflow` and
 ///   asserts the plain-language sentence, so a `.context(...)` added there
 ///   turns it red. Verified by making that exact edit (ROCMAI-1407).

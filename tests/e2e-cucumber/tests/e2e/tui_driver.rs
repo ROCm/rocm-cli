@@ -21,6 +21,7 @@
 //! It stays black-box: it drives the compiled binary and reads its terminal
 //! output, importing nothing from the product crates.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -33,6 +34,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 
 use e2e_cucumber::paced_download::is_intermediate_download_progress_frame;
 use e2e_cucumber::panic_capture::panic_message;
+use e2e_cucumber::pty_parent_env::apply_terminal_env;
 use e2e_cucumber::quit_and_wait::{ExitPoll, QuitError, quit_and_wait as retry_quit_and_wait};
 use e2e_cucumber::reader_failure::{ReaderFailure, ReaderFailureObservation};
 use e2e_cucumber::send_until::{RetryTiming, TerminalState, send_until as retry_send_until};
@@ -87,6 +89,28 @@ const NARROW_CHAT_ROWS: u16 = ROWS;
 /// stay `u16` because `PtySize` takes that. A zero here fails the build.
 const VT_ROWS: NonZeroU16 = NonZeroU16::new(ROWS).expect("ROWS must be non-zero");
 const VT_COLS: NonZeroU16 = NonZeroU16::new(COLS).expect("COLS must be non-zero");
+
+/// Lines of scrollback the emulated screen retains behind the visible grid.
+///
+/// This does **not** change what [`TuiSession::screen_text`] returns. `vt100`
+/// keeps the scrollback offset at 0 — the live view — unless something moves
+/// it, and [`TuiSession::transcript_text`] is the only reader here that ever
+/// does, restoring the offset before it releases the lock. So every existing
+/// assertion still sees exactly the visible screen a user would.
+///
+/// What it buys is that a row scrolling off the top is *retained* rather than
+/// discarded. With 0 lines of it a scrolled-off row read as absent whether or
+/// not it was ever actually cleared, which silently turned a positive assertion
+/// into a timeout and a negative one into a tautology — see
+/// [`TuiSession::grow_rows`], which exists to work around exactly that for
+/// journeys that can afford a taller screen.
+///
+/// `serve-74` and its `serve-6x`/`serve-7x` siblings cannot afford it: they
+/// assert on a failure headline whose distance from the bottom of the screen
+/// depends on how long the engine's log excerpt happens to be, which is not
+/// fixed. 2000 lines is far more than any scenario here emits, and costs only
+/// retained rows.
+const VT_SCROLLBACK: usize = 2000;
 
 /// `(rows, cols)` of `screen` as plain `u16`s. Read the size through this, not
 /// `Screen::size`, which returns `NonZeroU16`s.
@@ -244,6 +268,25 @@ impl TuiSession {
         Self::spawn_binary_with_env(world, crate::rocm_binary(), args, extra_env, None)
     }
 
+    /// Wait for `question` on the screen, send `keys` as the answer and wait for
+    /// the process to exit, returning its exit code. The screen is then what the
+    /// user was left looking at.
+    ///
+    /// For a command that asks `[y/N]`: the piped harness can never reach the
+    /// question, because with no terminal the command is refused before asking.
+    /// The caller spawns the session first, so no `&E2eWorld` is held across an
+    /// await here: `E2eWorld` is not `Sync`, and that future would not be `Send`.
+    pub async fn answer(&mut self, question: &str, keys: &str) -> Result<i32, String> {
+        self.wait_for_screen(question, default_timeout())
+            .await
+            .map_err(|e| format!("the question never appeared: {e}"))?;
+        self.send(keys)
+            .map_err(|e| format!("failed to answer the question: {e}"))?;
+        self.wait_for_exit_code(default_timeout())
+            .await
+            .map_err(|e| format!("the CLI never exited after the answer: {e}"))
+    }
+
     /// Like [`spawn`](Self::spawn), but spawned with `dir` as the child's
     /// working directory. Without this, portable-pty's `CommandBuilder`
     /// never inherits the harness's own cwd on Unix — it falls back to
@@ -309,53 +352,37 @@ impl TuiSession {
             }
             cmd.cwd(dir);
         }
-        // Inherit the parent environment first, then overlay the isolation and
-        // deterministic-terminal vars — mirroring how the piped `run_rocm` path
-        // (`std::process::Command`, which inherits by default) resolves PATH and
-        // shared libraries. One deliberate difference: this path drops the
-        // caller's `RUST_LOG`, which piped runs still inherit.
-        for (key, value) in std::env::vars_os() {
-            cmd.env(key, value);
-        }
-        // Steps read the client log and count the info-level lines `rocm`
-        // writes under its default filter, which a `RUST_LOG` in the shell
-        // running the suite would replace (e.g. `warn` drops every such line).
-        // Removed before the overlays below, so a scenario that sets its own
-        // filter still can.
-        cmd.env_remove("RUST_LOG");
-        for (key, value) in world.isolate_env().into_iter().chain(world.pty_env()) {
-            cmd.env(key, value);
-        }
-        // Behavioural fixtures attached by Given steps apply to PTY commands too,
-        // just as they do to the piped `run_rocm_with_scenario_env` path.
-        for (key, value) in &world.command_env {
-            cmd.env(key, value);
-        }
-        // Caller-supplied overrides win over the scenario's own isolation
-        // (e.g. a `Given` step's HOME/SHELL for state it planted itself), but
-        // deliberately stay *above* the provider-credential strip below, so no
-        // `extra_env` entry can reinstate a credential and select a cloud
-        // backend for a journey that is meant to be deterministic local chat.
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-        // Provider configuration changes product startup semantics: a host API
-        // key or endpoint suppresses local managed-service detection. These PTY
-        // journeys exercise deterministic local/mock chat, so do not let the
-        // developer's shell or CI credential environment select a cloud backend.
-        for key in [
-            "ROCMDASH_CHAT_API_KEY",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "ANTHROPIC_API_KEY",
-        ] {
+        // The child's environment is `apply_terminal_env`'s: the order of its
+        // layers and what a PTY must not inherit are decided there, where a
+        // plain `#[test]` can cover them. The scenario layer is assembled here:
+        // the world's isolation, the PTY-only isolation, then the `Given`
+        // fixtures (which apply to PTY commands as they do to the piped
+        // `run_rocm_with_scenario_env` path). `extra_env` is the caller's own
+        // overrides, e.g. a `Given` step's HOME/SHELL for state it planted.
+        let scenario = world
+            .isolate_env()
+            .into_iter()
+            .chain(world.pty_env())
+            .map(|(key, value)| (OsString::from(key), value))
+            .chain(
+                world
+                    .command_env
+                    .iter()
+                    .map(|(key, value)| (OsString::from(key), value.clone())),
+            );
+        let step_overrides = extra_env
+            .iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        // As `isolate_cmd` does for piped runs, the shell's own values of
+        // `AMBIENT_ENV_TO_CLEAR` are not inherited; a scenario can still set one.
+        // `CommandBuilder::new` has already copied the process environment, so
+        // the copy is removed as well as left out of `inherited`.
+        for key in crate::AMBIENT_ENV_TO_CLEAR {
             cmd.env_remove(key);
         }
-        // Deterministic terminal type; the PTY ioctl size above is authoritative
-        // for crossterm, with COLUMNS/LINES as a belt-and-braces fallback.
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLUMNS", COLS.to_string());
-        cmd.env("LINES", ROWS.to_string());
+        let inherited = std::env::vars_os()
+            .filter(|(key, _)| !crate::AMBIENT_ENV_TO_CLEAR.iter().any(|k| key == *k));
+        apply_terminal_env(&mut cmd, inherited, scenario, step_overrides, ROWS, COLS);
 
         let mut child = pair
             .slave
@@ -381,7 +408,11 @@ impl TuiSession {
             .take_writer()
             .map_err(|e| reap_orphan(format!("failed to take pty writer: {e}")))?;
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(VT_ROWS, VT_COLS, 0)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+            VT_ROWS,
+            VT_COLS,
+            VT_SCROLLBACK,
+        )));
         let reader_stop = Arc::new(AtomicBool::new(false));
         let reader_failure = Arc::new(ReaderFailure::default());
         let reader = spawn_reader(
@@ -418,6 +449,40 @@ impl TuiSession {
     /// exactly what a user sees — color/attribute independent.
     pub fn screen_text(&self) -> String {
         self.screen_snapshot().0
+    }
+
+    /// Everything the child has painted that the emulator still holds: the
+    /// retained scrollback, oldest first, then the visible screen.
+    ///
+    /// Use this instead of [`Self::screen_text`] when the row an assertion
+    /// needs may have scrolled off the top, and the scenario cannot simply
+    /// [`Self::grow_rows`] to keep it on screen — because how far the row sits
+    /// from the bottom is not fixed. `rocm serve`'s failure report is the case:
+    /// it quotes a slice of the engine's own log, so a long excerpt pushes the
+    /// headline above the top of a 24-row screen and a short one does not. That
+    /// is why `serve-74` passed locally and failed in CI on the same commit.
+    ///
+    /// Reading this is worth more than a wider screen for *negative*
+    /// assertions too: on the visible screen alone, text that scrolled away
+    /// reads as absent, so "the failure does not say X" passes for the wrong
+    /// reason. Here it has to actually not have been written.
+    ///
+    /// Takes `&self` — the parser is behind the session's mutex, and the
+    /// scrollback offset this moves is put back to the live view before the
+    /// lock is released, so no other reader can observe it shifted.
+    ///
+    /// The walk itself is
+    /// [`e2e_cucumber::vt_transcript::transcript_of`], split out so it can be
+    /// driven by a bare parser with no PTY and its ordering and
+    /// no-duplication guarantees pinned directly: every caller here only
+    /// substring-matches the result, which catches a dropped line but not a
+    /// repeated one. All that is added here is the lock the walk runs under.
+    pub fn transcript_text(&self) -> String {
+        let mut p = self
+            .parser
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        e2e_cucumber::vt_transcript::transcript_of(&mut p)
     }
 
     /// Whether the top-left cell carries the dimmed-backdrop wash a popup
@@ -659,11 +724,15 @@ impl TuiSession {
     ///
     /// For a journey whose later output (e.g. a multi-line install summary)
     /// would otherwise scroll an earlier row off the visible 24-row screen
-    /// before an assertion can read it — with no scrollback (`vt100::Parser`
-    /// is constructed with 0 lines of it), a scrolled-off row reads as absent
-    /// whether or not it was ever actually cleared, silently turning a
-    /// negative assertion (e.g. "this spinner line is gone") into a
-    /// tautology. Widening to `DETAIL_COLS` would also change how much of a
+    /// before an assertion can read it. [`Self::screen_text`] reads only the
+    /// visible grid, so a scrolled-off row reads as absent there whether or not
+    /// it was ever actually cleared, silently turning a negative assertion
+    /// (e.g. "this spinner line is gone") into a tautology. The screen does
+    /// retain [`VT_SCROLLBACK`] lines behind it, but only
+    /// [`Self::transcript_text`] reads them — growing the screen is the better
+    /// answer whenever the content has a known, bounded height, because it also
+    /// keeps the assertion looking at what a user would actually see.
+    /// Widening to `DETAIL_COLS` would also change how much of a
     /// long label fits before truncation, which is exactly what some of
     /// these journeys are testing — so only rows grow here.
     pub fn grow_rows(&mut self, rows: u16) -> Result<(), String> {

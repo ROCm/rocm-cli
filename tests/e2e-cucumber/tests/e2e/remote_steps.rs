@@ -152,6 +152,33 @@ async fn when_status(world: &mut E2eWorld) {
     run_remote(world, &["remote", "status"], &env);
 }
 
+#[when("the assistant asks to check the health of a remote machine")]
+async fn when_assistant_doctor(world: &mut E2eWorld) {
+    // Called without approval, as the assistant's `rocm_command` tool is until
+    // the user approves: the same entry point the chat and the dashboard use.
+    let env = world.remote_env.clone();
+    let borrowed = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect::<Vec<_>>();
+    let (printed, said_by_the_call, rc) =
+        crate::run_assistant_rocm_command(world, &["remote", "doctor", "gpu-box"], &borrowed);
+    world.cli_output = Some(printed);
+    world.cli_stderr = Some(said_by_the_call);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the call is refused as needing approval")]
+async fn then_assistant_doctor_needs_approval(world: &mut E2eWorld) {
+    let said = said(world);
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "the call went through without approval:\n{said}"
+    );
+    assert!(said.contains("explicit user approval"), "{said}");
+}
+
 #[when("the user asks to stop a remote session that does not exist")]
 async fn when_stop_unknown(world: &mut E2eWorld) {
     let env = world.remote_env.clone();

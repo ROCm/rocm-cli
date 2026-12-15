@@ -40,6 +40,65 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// fix-25's verify line, shared verbatim by this recipe and the `Fix` that
+/// `diagnose/linux.rs`'s `check_25_apu_unified_memory` builds, for the reason
+/// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
+/// two different things. `fix-25` is print-only, so the automated same-plan
+/// gate never looks at it, and its `commands` legitimately differ by host RAM
+/// -- sharing this constant is what keeps the one host-independent part of the
+/// plan equal, and nothing else would.
+///
+/// What its exit status checks: that **both** parameters are on the booted
+/// kernel's command line. Two greps joined by `&&`, deliberately not one
+/// `grep -o` with a `\|` alternation -- that form exits 0 when either one is
+/// present, so a GRUB edit that landed only `amdgpu.gttsize` passed a check
+/// whose whole purpose is to prove the pair took. The plan sets both together,
+/// and `check_25_apu_unified_memory` reports "only one of them set" as a fault
+/// of its own, so this has to mean both. `-o` is kept on each so the figures
+/// are printed for the user to read back against what they set.
+/// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
+/// amdgpu-dkms packages use.
+pub(crate) const APU_UNIFIED_MEMORY_VERIFY: &str = r"grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline";
+
+/// fix-25's three explanatory notes, shared verbatim by this recipe and the
+/// GRUB-editing plan `check_25_apu_unified_memory` builds, for the same reason
+/// [`APU_UNIFIED_MEMORY_VERIFY`] is shared.
+///
+/// Why these three and not the rest of the plan: `summary` and `commands` are
+/// sized against the examined host's usable RAM, so the two copies are
+/// *supposed* to differ there and byte-equality would be the wrong gate for
+/// them. These three carry no host-specific figure -- they explain the BIOS
+/// carve-out, what the kernel's host-memory ceiling is derived from, and the
+/// `amdttm` spelling -- so there is no reason for them to differ and every
+/// reason for a correction to one to reach both. Left as two literals they were
+/// already byte-identical, with nothing in the suite that would have noticed an
+/// edit to one that did not reach the other.
+///
+/// The no-recommendation plan deliberately does **not** read these: a host too
+/// small to be given a figure gets two notes written for a machine with nothing
+/// to set, and those genuinely say something different. They stay literals
+/// there because they have one call site.
+pub(crate) const APU_UNIFIED_MEMORY_NOTES: &[&str] = &[
+    "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
+    "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
+    "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
+];
+
+/// fix-1's verify line where the torch to check is the one `python` runs.
+pub(crate) const ARCH_TORCH_VERIFY: &str =
+    "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"";
+/// fix-1's verify line where the torch to check is a managed runtime's:
+/// `rocm examine` probes the active runtime's interpreter, not `PATH`'s.
+pub(crate) const ARCH_SDK_VERIFY: &str = "rocm examine --json";
+/// What `rocm install sdk` does to the torch fix-1 judged, shared by this
+/// recipe and the `Fix` `diagnose/host.rs`'s `check_1_arch_not_in_wheel` builds.
+pub(crate) const ARCH_SDK_INSTALL_NOTE: &str = "`rocm install sdk` installs into a new managed runtime, which becomes the active default. When another runtime already is, it asks first in a terminal, and outside one it needs --approve-replacing-active-default. It does not change a Python environment of your own, such as a venv, a conda environment or the torch on `PATH`, which keeps the build it has. `rocm examine --json` reads the managed runtime's torch: its framework_arch_list should name the GPU.";
+
+/// The caution on the recipes whose `pip` and `python` lines may change the wrong
+/// environment (fix-1 and fix-8), where the diagnosis read a torch that is not
+/// the one on `PATH`.
+const RUN_AS_INTERPRETER_NOTE: &str = "The commands here show a bare `pip` and `python`. Run each as the interpreter of the environment the diagnosis read (`<interpreter> -m pip ...`) instead: a bare `pip` changes whichever environment is on PATH. When `--python` pointed the diagnosis at an environment, `rocm diagnose --json` names its interpreter under python_environment.";
+
 /// The placeholder fix-9's lines carry for the discrete GPU's index, which only
 /// the user can name (`--device-index`).
 pub(crate) const DGPU_INDEX: &str = "<dGPU-index>";
@@ -157,6 +216,12 @@ const DIAGNOSE_ONLY_ON_LINUX_AND_WINDOWS: &[Platform] = &[
     on("linux", FixClass::DiagnoseOnly),
     on("windows", FixClass::DiagnoseOnly),
 ];
+/// `fix-26-mixed-vendor-gpus`. Not "wsl": its checker reads the GPU list,
+/// which `Examination::probe_with_interpreter` leaves empty on WSL2.
+const PRINT_ON_LINUX_AND_WINDOWS: &[Platform] = &[
+    on("linux", FixClass::PrintOnly),
+    on("windows", FixClass::PrintOnly),
+];
 
 /// A remediation recipe keyed by the stable `fix-id`.
 pub(super) struct FixRecipe {
@@ -226,7 +291,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-1-arch",
         title: "GPU gfx target not in framework arch list",
-        rationale: "Your GPU's gfx target is not in the framework wheel's compiled kernel list. Re-install the framework from an index that includes this gfx, OR rebuild llama.cpp with AMDGPU_TARGETS=<gfx>.",
+        rationale: "Your GPU's gfx target is not in the framework wheel's compiled kernel list. Re-install the framework from an index that includes this gfx, or install PyTorch built for it into a managed runtime (`rocm install sdk --family <gfx_target>`), OR rebuild llama.cpp with AMDGPU_TARGETS=<gfx_target>.",
         commands: &[
             "# PyTorch (Linux): a nightly often carries kernels a release has not shipped yet.",
             "# Pick the nightly for the ROCm X.Y release you have, not an older one.",
@@ -234,17 +299,22 @@ pub(super) const RECIPES: &[FixRecipe] = &[
             "pip install --pre torch torchvision torchaudio \\",
             "  --index-url https://download.pytorch.org/whl/nightly/rocm7.14",
             "# PyTorch (Windows): use TheRock's per-gfx wheels (https://github.com/ROCm/TheRock).",
+            "# Or PyTorch built for the GPU, in a managed runtime, with the gfx target `rocm examine` reports for it:",
+            "#   rocm install sdk --family <gfx_target>",
+            "# Where `rocm diagnose` says no ROCm build exists for the GPU, no install adds its kernels.",
             "# llama.cpp:",
-            "# cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=<your_gfx_target>",
+            "# cmake -B build -DGGML_HIP=ON \"-DAMDGPU_TARGETS=<gfx_target>\"",
             "# cmake --build build -j",
         ],
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"",
+        verify: ARCH_TORCH_VERIFY,
         verify_linux: None,
         notes: &[
             "TheRock per-gfx wheels are the recommended fallback when the official pytorch index does not yet cover your gfx (and the only first-party option on Windows AMD).",
+            ARCH_SDK_INSTALL_NOTE,
+            RUN_AS_INTERPRETER_NOTE,
             "HSA_OVERRIDE_GFX_VERSION is NOT the right fix here -- it papers over the mismatch and risks page faults at runtime.",
         ],
         doc_url: Some(
@@ -418,7 +488,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-8-wheel-rocm",
         title: "Reinstall the framework against the system ROCm/HIP X.Y release",
-        rationale: "The framework's bundled HIP version doesn't match the system ROCm (Linux) or HIP SDK (Windows). libamdhip64.so.X / amdhip64_X.dll load failures are the usual signal.",
+        rationale: "The framework's HIP version doesn't match the system ROCm (Linux) or HIP SDK (Windows), or the framework has no ROCm build at all (a CPU-only, DirectML or CUDA torch). libamdhip64.so.X / amdhip64_X.dll load failures are the usual signal.",
         commands: &[
             "pip uninstall -y torch torchvision torchaudio",
             "# Linux: install the index for the ROCm X.Y release `rocm examine` reports:",
@@ -433,7 +503,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         needs_relogin: false,
         verify: "python -c \"import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available())\"",
         verify_linux: None,
-        notes: &[],
+        notes: &[RUN_AS_INTERPRETER_NOTE],
         doc_url: Some(
             "https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html",
         ),
@@ -568,7 +638,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         verify: "powershell -NoProfile -Command \"& (Join-Path ([Environment]::GetEnvironmentVariable('HIP_PATH')) 'bin\\hipInfo.exe') | Select-Object -First 5\"",
         verify_linux: None,
         notes: &[
-            "If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install.",
+            "If you only need PyTorch on Windows AMD and don't need the C/C++ HIP toolchain, the TheRock wheels bundle their own HIP runtime and may not require a system HIP SDK install. A torch that `rocm diagnose --python` read from a project environment and that loads a HIP library of its own needs no system SDK either.",
         ],
         doc_url: Some("https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html"),
         applies_on: PRINT_ON_WINDOWS,
@@ -621,12 +691,19 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-16-vllm-oom",
         title: "vLLM ran the GPU out of memory at startup",
-        rationale: "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs).",
+        rationale: concat!(
+            "vLLM reserves a fixed fraction (~90%) of each GPU's TOTAL VRAM for its KV cache by default, regardless of the model size or how much is currently free. Two different faults surface the same OOM, and they need opposite responses. If the GPU is shared or already busy, that reservation collides with memory in use and lowering it (or moving to a less-busy GPU) is the fix. If the model genuinely does not fit in this GPU's VRAM, lowering the reservation only trades an earlier OOM for a later one -- use a smaller or quantized model instead (rocm-cli serves one model on a single GPU; it does not shard a model across GPUs). ",
+            shared_memory_default_caveat!()
+        ),
         commands: &[
             "# Case 1 -- shared/busy GPU (tenancy collision): lower the reservation,",
             "# or steer vLLM onto a less-busy device:",
             "rocm serve <model> --gpu-memory-utilization 0.5",
             "rocm serve <model> --gpu <index>",
+            "# A GPU that shares system memory is already reserved at 0.3 by `rocm serve`",
+            "# when you chose no value. There, try a smaller fraction instead, or free memory",
+            "# other applications hold:",
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>",
             "# Case 2 -- the model genuinely does not fit: the reservation is not the",
             "# problem; pick a smaller or quantized model (single-GPU serving only).",
         ],
@@ -1053,15 +1130,18 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-24-vllm-gpu-memory-fault",
         title: "Work around a GPU memory fault while vLLM initialises its KV cache",
-        rationale: "vLLM faulted on the GPU (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, `possible device memory fault` or `illegal memory access`) while filling its KV cache. On a unified-memory GPU the default reservation is a large share of the machine's memory, and a smaller one has avoided the fault. That is a workaround: the fault itself is below vLLM, in the GPU runtime, driver stack or torch build.",
+        rationale: "vLLM faulted on the GPU (`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`, `possible device memory fault` or `illegal memory access`) while filling its KV cache. On a unified-memory GPU the default reservation is a large share of the machine's memory, and a smaller one has avoided the fault. That is a workaround: the fault itself is below vLLM, in the GPU runtime, driver stack or torch build. `rocm serve` already reserves 0.3 on a GPU that shares system memory when you chose no value, so if the fault happened there, try a smaller fraction or free memory other applications hold.",
         commands: &[
             "# Reserve a smaller share of GPU memory for the KV cache:",
             "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3",
+            "# `rocm serve` already reserves 0.3 on a GPU that shares system memory, when you",
+            "# chose no value. If the fault persists there, try a smaller fraction:",
+            "rocm serve <model> --engine vllm --gpu-memory-utilization <fraction below 0.3>",
         ],
         needs_sudo: false,
         needs_reboot: false,
         needs_relogin: false,
-        verify: "rocm serve <model> --engine vllm --gpu-memory-utilization 0.3   # re-run and watch for a clean startup",
+        verify: "rocm serve <model> --engine vllm <case-appropriate options above>   # re-run and watch for a clean startup",
         verify_linux: None,
         notes: &[
             "This lowers how much memory vLLM asks for; it does not repair the fault. If it still fails at a small value, or you need the larger cache, the fault is in the GPU runtime or driver stack underneath vLLM (on WSL2, ROCDXG and the host driver), so report it with the runtime version and the full log.",
@@ -1070,6 +1150,74 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         doc_url: None,
         // Matches `check_24_vllm_gpu_memory_fault`'s `["linux", "wsl"]`.
         applies_on: PRINT_ON_LINUX_AND_WSL,
+        runner: None,
+    },
+    // Print-only: the change is a kernel command line and a firmware setting,
+    // and neither is something the CLI edits for the user.
+    //
+    // The generic plan below is what `rocm fix` prints when asked for this id
+    // directly, with no host to size it against. `check_25_apu_unified_memory`
+    // in diagnose/linux.rs builds its own copy with the figures filled in from
+    // the examined machine's usable RAM, the way fix-7 and fix-12 build
+    // theirs per package-manager family, so the two are deliberately not
+    // byte-identical and this id is not in
+    // `diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids`.
+    FixRecipe {
+        fix_id: crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
+        title: "Size the GTT aperture and the TTM page limit to usable RAM",
+        rationale: "An integrated GPU has no VRAM of its own: it allocates from system memory through a GTT aperture whose ceiling is set by amdgpu.gttsize, by ttm.pages_limit and by the BIOS carve-out. The two kernel parameters are in different units -- gttsize counts MiB, pages_limit counts 4 KiB pages -- so a pages_limit below gttsize x 256 silently caps the aperture however large gttsize is, and a model that should fit fails to load.",
+        commands: &[
+            "cat /proc/cmdline",
+            "free -g                                # usable RAM, to size the pair against",
+            "# Edit /etc/default/grub and put BOTH parameters on GRUB_CMDLINE_LINUX_DEFAULT,",
+            "# sized to about three quarters of usable RAM and consistent with each other:",
+            "# (usable RAM, not the RAM on the board: MemTotal is already net of the carve-out.)",
+            "#   amdgpu.gttsize=<MiB> ttm.pages_limit=<MiB x 256>",
+            "sudo $EDITOR /etc/default/grub",
+            "sudo update-grub                       # Debian/Ubuntu",
+            "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL",
+            "# Reboot, then retry the model load.",
+        ],
+        needs_sudo: true,
+        needs_reboot: true,
+        needs_relogin: false,
+        // Reads the parameters back off the live command line: only a kernel
+        // booted with BOTH of them proves the edit took. Shared with the
+        // diagnose-side copy; see `APU_UNIFIED_MEMORY_VERIFY`.
+        verify: APU_UNIFIED_MEMORY_VERIFY,
+        verify_linux: None,
+        // One list, not a second copy; see `APU_UNIFIED_MEMORY_NOTES`.
+        notes: APU_UNIFIED_MEMORY_NOTES,
+        doc_url: None,
+        // Matches `check_25_apu_unified_memory`'s `["linux"]`.
+        applies_on: PRINT_ON_LINUX,
+        runner: None,
+    },
+    // Print-only: the variable is the user's, set where they chose to set it,
+    // and the NVIDIA programs that read it are theirs to start with it.
+    FixRecipe {
+        fix_id: "fix-26-mixed-vendor-gpus",
+        title: "Keep CUDA_VISIBLE_DEVICES away from ROCm programs on a machine that also has an NVIDIA GPU",
+        rationale: "On a machine with an AMD GPU and an NVIDIA GPU, a CUDA_VISIBLE_DEVICES set for the NVIDIA GPU also reaches ROCm programs. HIP reads it as its own list of AMD GPUs whenever HIP_VISIBLE_DEVICES is unset, so it picks AMD GPUs by an index that counts different cards and can hide them all, and vLLM refuses to start when HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES are both non-empty and differ.",
+        commands: &[
+            "# Linux, in the shell you start ROCm programs from:",
+            "unset CUDA_VISIBLE_DEVICES",
+            "# Windows PowerShell, in the window you start ROCm programs from:",
+            "Remove-Item Env:CUDA_VISIBLE_DEVICES",
+        ],
+        needs_sudo: false,
+        needs_reboot: false,
+        needs_relogin: false,
+        verify: "rocm diagnose",
+        verify_linux: None,
+        notes: &[
+            "If a shell profile or the user environment sets CUDA_VISIBLE_DEVICES, remove it there and set it on the NVIDIA programs' own command lines instead, so ROCm programs never inherit it.",
+            "To choose among AMD GPUs, set HIP_VISIBLE_DEVICES. HIP numbers only the AMD GPUs, from 0, in the order rocminfo (Linux) or hipInfo (Windows) lists them; rocminfo also lists CPU agents, which HIP does not count.",
+            "Run the verify line in a shell that no longer has CUDA_VISIBLE_DEVICES: there rocm diagnose stops listing this entry.",
+        ],
+        doc_url: None,
+        // Matches `check_26_mixed_vendor_gpus`'s `["linux", "windows"]`.
+        applies_on: PRINT_ON_LINUX_AND_WINDOWS,
         runner: None,
     },
 ];
@@ -1237,6 +1385,12 @@ pub(crate) fn recipe_verify_notes_and_run_commands(
             .collect::<Vec<_>>();
         (recipe.verify, recipe.notes, run_commands)
     })
+}
+
+/// Test-only: every command line of `fix_id`'s recipe, comments included.
+#[cfg(test)]
+pub(crate) fn recipe_commands(fix_id: &str) -> Option<&'static [&'static str]> {
+    find_recipe(fix_id).map(|recipe| recipe.commands)
 }
 
 /// Test-only: the ids of the recipes that act on the machine somewhere, that
@@ -1746,13 +1900,32 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 24 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 26 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
-        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault and the
+        // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
+        // fix-25-apu-unified-memory, fix-26-mixed-vendor-gpus and the
         // informational info-20-gpu-no-rocm-support among them) plus the 7 WSL
         // ones.
-        assert_eq!(count, 31, "expected 31 catalog entries");
+        assert_eq!(count, 33, "expected 33 catalog entries");
+    }
+
+    #[test]
+    fn the_mixed_vendor_recipe_is_print_only_where_gpus_are_listed() {
+        // Where CUDA_VISIBLE_DEVICES is set, and which programs should keep it,
+        // is the user's, so there is no runner. Not WSL2, whose examination
+        // lists no GPUs.
+        let recipe = find_recipe("fix-26-mixed-vendor-gpus")
+            .expect("fix-26-mixed-vendor-gpus must be in the catalog");
+        assert!(recipe.runner.is_none());
+        assert_eq!(recipe.os_scope(), vec!["linux", "windows"]);
+        for os in recipe.os_scope() {
+            assert_eq!(
+                recipe.platform(os).map(|p| p.class),
+                Some(FixClass::PrintOnly),
+                "{os}: fix-26 must stay print-only"
+            );
+        }
     }
 
     #[test]
@@ -1870,6 +2043,48 @@ mod tests {
             "the shared hint recommends `{FLAG} {example}` while `rocm fix fix-16-vllm-oom` \
              commands `{FLAG} {commanded}`; both can print in a single `rocm diagnose` report"
         );
+    }
+
+    #[test]
+    fn the_fix_16_rationale_carries_the_shared_caveat() {
+        // The sentence is spliced in from the same literal the `diagnose` summary
+        // reads (`VLLM_SHARED_MEMORY_DEFAULT_CAVEAT`), so the two cannot word the
+        // same fact differently.
+        let recipe = find_recipe("fix-16-vllm-oom").expect("in the catalog");
+        assert!(
+            recipe
+                .rationale
+                .ends_with(crate::VLLM_SHARED_MEMORY_DEFAULT_CAVEAT),
+            "{}",
+            recipe.rationale
+        );
+    }
+
+    #[test]
+    fn the_static_recipes_name_the_fraction_rocm_serve_applies() {
+        // `fix-16` and `fix-24` are print-only text, so the figure `rocm serve`
+        // applies on a GPU that shares system memory is a literal in them. It is
+        // tied here to the constant the serve recipe transform and the
+        // out-of-memory advice use, so changing the default cannot leave these
+        // recipes (and the `rocm diagnose` copies of their plans, held equal to
+        // them by the plan tests) advising against a number nobody applies.
+        let value = crate::VLLM_SHARED_MEMORY_GPU_MEMORY_UTILIZATION;
+        let figure = format!("already reserves {value}");
+        for fix_id in ["fix-16-vllm-oom", "fix-24-vllm-gpu-memory-fault"] {
+            let recipe = find_recipe(fix_id).expect("in the catalog");
+            assert!(
+                recipe.rationale.contains(&figure),
+                "{fix_id}: the rationale must say what `rocm serve` already reserves ({figure})"
+            );
+            assert!(
+                recipe
+                    .commands
+                    .iter()
+                    .any(|line| line.contains(&format!("{value}"))),
+                "{fix_id}: the plan must name {value}: {:#?}",
+                recipe.commands
+            );
+        }
     }
 
     #[test]
@@ -2533,6 +2748,40 @@ mod tests {
         }
     }
 
+    /// `fix-8-wheel-rocm` also answers a torch with no ROCm build at all, and
+    /// its note tells the user which interpreter to run `pip` as. The note names
+    /// `python_environment`, the `diagnose --json` field that holds it.
+    #[test]
+    fn the_fix_8_recipe_covers_a_torch_with_no_rocm_build_and_names_the_interpreter() {
+        let recipe = find_recipe("fix-8-wheel-rocm").expect("the recipe is registered");
+        assert!(
+            recipe.rationale.contains("no ROCm build at all")
+                && recipe
+                    .rationale
+                    .contains("CPU-only, DirectML or CUDA torch"),
+            "{}",
+            recipe.rationale
+        );
+        let [note] = recipe.notes else {
+            panic!("expected the one interpreter note, got {:?}", recipe.notes);
+        };
+        assert!(note.contains("`<interpreter> -m pip ...`"), "{note}");
+        assert!(note.contains("python_environment"), "{note}");
+    }
+
+    /// `fix-1-arch` is what `rocm fix fix-1-arch` prints for a diagnosis read
+    /// from `--python`, and its `pip` lines are as bare as fix-8's: it carries
+    /// the same interpreter note.
+    #[test]
+    fn the_fix_1_recipe_names_the_interpreter_its_pip_lines_run_as() {
+        let recipe = find_recipe("fix-1-arch").expect("the recipe is registered");
+        assert!(
+            recipe.notes.contains(&RUN_AS_INTERPRETER_NOTE),
+            "{:?}",
+            recipe.notes
+        );
+    }
+
     #[test]
     fn the_old_display_driver_recipe_is_print_only_advice_on_windows() {
         let recipe = RECIPES
@@ -2581,6 +2830,7 @@ mod tests {
             "fix-12-installer",
             "fix-14-adrenalin-too-old",
             "fix-22-display-driver-old",
+            crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
         ]
         .into_iter()
         .collect();
