@@ -4,6 +4,8 @@
 
 //! Which `torch_alignment:` outcomes the runtime scenarios accept as settled.
 
+use crate::capability::ProbeError;
+
 /// Verdicts that mean the runtime was settled and its torch left in a state the
 /// CLI produces on purpose.
 ///
@@ -63,21 +65,26 @@ pub fn is_settled(verdict_line: &str, engine: EngineTorchRequirement) -> bool {
 /// together, or a torch the engine's compiled extensions were not built against,
 /// pass both while every `rocm serve` on the runtime fails on import. The last
 /// line of the failure is returned, because that is the line that names the cause.
+/// The probe runs under a deadline, so a hang, an output a child still holds open
+/// and a missing interpreter come back as the reason they are, not as an import
+/// failure.
 ///
 /// # Errors
 ///
-/// The last non-empty stderr line when the import did not succeed.
-pub fn engine_import_verdict(succeeded: bool, stderr: &str) -> Result<(), String> {
-    if succeeded {
-        return Ok(());
+/// The last non-empty stderr line when the interpreter exited non-zero, and the
+/// probe's own description of any other way it failed to answer.
+pub fn engine_import_verdict(probe: &Result<String, ProbeError>) -> Result<(), String> {
+    match probe {
+        Ok(_) => Ok(()),
+        Err(ProbeError::Exit { stderr_tail, .. }) => Err(stderr_tail
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("the import failed with no error output")
+            .to_owned()),
+        Err(other) => Err(other.to_string()),
     }
-    Err(stderr
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("the import failed with no error output")
-        .to_owned())
 }
 
 #[cfg(test)]
@@ -115,9 +122,22 @@ mod tests {
         }
     }
 
+    /// A probe that exited non-zero with `stderr` as its last lines.
+    fn failed_import(stderr: &str) -> Result<String, ProbeError> {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(1);
+        Err(ProbeError::Exit {
+            command: "python -c import".to_owned(),
+            status,
+            stderr_tail: stderr.to_owned(),
+        })
+    }
+
     #[test]
-    fn a_successful_import_is_accepted_whatever_stderr_holds() {
-        assert_eq!(engine_import_verdict(true, "UserWarning: noise\n"), Ok(()));
+    fn a_successful_import_is_accepted_whatever_it_printed() {
+        assert_eq!(engine_import_verdict(&Ok("imported\n".to_owned())), Ok(()));
     }
 
     #[test]
@@ -125,13 +145,31 @@ mod tests {
         let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1\n\
                       RuntimeError: operator torchvision::nms does not exist\n\n";
         assert_eq!(
-            engine_import_verdict(false, stderr),
+            engine_import_verdict(&failed_import(stderr)),
             Err("RuntimeError: operator torchvision::nms does not exist".to_owned())
         );
         assert_eq!(
-            engine_import_verdict(false, ""),
+            engine_import_verdict(&failed_import("")),
             Err("the import failed with no error output".to_owned())
         );
+    }
+
+    #[test]
+    fn a_probe_that_never_answered_is_not_called_an_import_failure() {
+        let hung = Err(ProbeError::Timeout {
+            command: "python -c import".to_owned(),
+            after: std::time::Duration::from_secs(120),
+            stderr_tail: "importing torch".to_owned(),
+        });
+        let cause = engine_import_verdict(&hung).expect_err("a hang is not a success");
+        assert!(cause.contains("still running"), "{cause}");
+        assert!(cause.contains("importing torch"), "{cause}");
+
+        let silent = Err(ProbeError::EmptyOutput {
+            command: "python -c import".to_owned(),
+        });
+        let cause = engine_import_verdict(&silent).expect_err("no marker is no import");
+        assert!(cause.contains("no output"), "{cause}");
     }
 
     #[test]

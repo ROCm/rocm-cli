@@ -392,6 +392,24 @@ fn engine_requirement_for(lines: &[&str], output: &str) -> EngineTorchRequiremen
     }
 }
 
+/// What the runtime's interpreter printed for `args`, where `output` is an install's
+/// output naming its `python_executable`.
+///
+/// Runs under the probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2 minutes by default)
+/// through `interpreter_output`, so a hung interpreter fails the step with a named
+/// reason instead of stalling every later scenario on the GPU lane, which runs one
+/// at a time. A probe that prints nothing is an error, so one that only imports
+/// prints a marker. The steps that find the interpreter in a runtime's manifest
+/// instead of an install's output use `runtime_python_output`.
+fn install_python_output(
+    output: &str,
+    args: &[&str],
+) -> Result<String, e2e_cucumber::capability::ProbeError> {
+    let python = super::examine_steps::field_value(output, "python_executable")
+        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
+    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+}
+
 /// Whether the vLLM installed in the runtime that `output` describes requires
 /// torch in its own package metadata.
 ///
@@ -401,23 +419,17 @@ fn engine_requirement_for(lines: &[&str], output: &str) -> EngineTorchRequiremen
 /// itself, which is the case where this is `Absent` and `not_applicable` is the
 /// right verdict.
 fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let requirement = install_python_output(
+        output,
+        &[
             "-c",
             "import importlib.metadata as m, re\n\
              names = [re.match(r'[A-Za-z0-9._-]+', r.split(';')[0].strip()) for r in (m.requires('vllm') or [])]\n\
              print(any(n and n.group(0).lower().replace('_', '-') == 'torch' for n in names))",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to ask {python} for vllm's requirements: {error}"));
-    assert!(
-        probe.status.success(),
-        "asking {python} for vllm's requirements failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    if String::from_utf8_lossy(&probe.stdout).trim() == "True" {
+        ],
+    )
+    .unwrap_or_else(|error| panic!("asking the runtime for vllm's requirements failed: {error}"));
+    if requirement.trim() == "True" {
         EngineTorchRequirement::Declared
     } else {
         EngineTorchRequirement::Absent
@@ -435,19 +447,14 @@ fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
 /// torch symbol. The CLI installs only ROCm builds, so both are always present.
 /// The verdict itself is `engine_import_verdict`.
 fn assert_engine_stack_imports(output: &str) {
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let imported = install_python_output(
+        output,
+        &[
             "-c",
-            "import torch, torchvision, vllm, vllm._C, vllm._rocm_C",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to run {python}: {error}"));
-    if let Err(cause) = engine_import_verdict(
-        probe.status.success(),
-        &String::from_utf8_lossy(&probe.stderr),
-    ) {
+            "import torch, torchvision, vllm, vllm._C, vllm._rocm_C; print('imported')",
+        ],
+    );
+    if let Err(cause) = engine_import_verdict(&imported) {
         panic!("the reinstalled runtime cannot import the stack vLLM needs ({cause}):\n{output}");
     }
 }
@@ -568,21 +575,16 @@ async fn assert_sdk_install_kept_torch(world: &mut E2eWorld) {
         !kept_version.is_empty(),
         "`torch_kept:` names no torch version: {kept_line}"
     );
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let installed_version = install_python_output(
+        output,
+        &[
             "-c",
             "import importlib.metadata as m; print(m.version('torch'))",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to ask {python} for its torch: {error}"));
-    assert!(
-        probe.status.success(),
-        "asking {python} for its torch failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let installed_version = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        ],
+    )
+    .unwrap_or_else(|error| panic!("asking the runtime for its torch failed: {error}"))
+    .trim()
+    .to_owned();
     assert_eq!(
         installed_version, kept_version,
         "the SDK install replaced the torch it said it kept:\n{output}"

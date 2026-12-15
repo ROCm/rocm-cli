@@ -123,7 +123,7 @@ A green run does not show that every scenario ran: a scenario that resolves to s
 | `ROCM_CLI_CONFIG_DIR` | (temp dir) | Isolated config directory per scenario |
 | `ROCM_CLI_DATA_DIR` | (temp dir) | Isolated data directory per scenario |
 | `ROCM_CLI_CACHE_DIR` | (temp dir) | Isolated cache directory per scenario |
-| `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine --verbose`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run |
+| `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine --verbose`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run. The SDK and engine steps that run an installed runtime's own Python (`python -m rocm_sdk`, the metadata and import probes) use it too, and one that exceeds it fails that step, not the run |
 | `E2E_EXPECT_GPU` | unset (undeclared) | Whether the lane has a GPU: `1` = GPU expected, `0` = deliberately none, unset or empty = no claim; any other value fails the run. Set on every self-hosted CI lane; see "Lane verdict" below |
 
 ### Lane verdict
