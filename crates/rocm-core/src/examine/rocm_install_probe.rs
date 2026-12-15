@@ -447,7 +447,7 @@ mod tests {
 
     /// What the probe records for a simulated host root whose dpkg record holds the
     /// distribution's SDK (or not) and which has an AMD driver repository file (or
-    /// not). The root search and the runtime-package query are answered here, so the
+    /// not). The root search, the rpm query and the runtime-package query are answered here, so the
     /// machine running the test cannot change the outcome.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     fn probe_simulated_host(distro_package: bool, amd_repository: bool) -> Examination {
@@ -474,9 +474,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-        probe_rocm_install_from(&mut e, None, crate::distro_sdk::detect_distro_sdk(), || {
-            None
-        });
+        // No rpm database either: a runner's own `rocm-core` is not the simulated
+        // host's.
+        let sdk = crate::distro_sdk::detect_distro_sdk_with(|| None);
+        probe_rocm_install_from(&mut e, None, sdk, || None);
         e
     }
 
@@ -522,6 +523,9 @@ mod tests {
         let e = probe_simulated_host(false, true);
 
         assert_eq!(e.rocm_install_method, "repo-native");
+        // The simulated host has no ROCm Core package, whatever the runner's own
+        // package database holds.
+        assert_eq!(e.rocm_version, "");
     }
 
     #[test]

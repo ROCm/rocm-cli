@@ -792,6 +792,14 @@ fn plant_package_record(
                 status.push_str(&dpkg_stanza(package, version));
             }
             std::fs::write(dir.join("status"), status).expect("failed to write dpkg status");
+            // A dpkg host's `rpm`, where the runner has one, is not this host's: the
+            // detector asks `rpm` when the dpkg record names no SDK, and a runner
+            // with a distribution `rocm-core` would otherwise give this machine one.
+            executables.push((
+                "rpm",
+                "#!/bin/sh\nfor last; do :; done\necho \"package $last is not installed\"\nexit 1\n"
+                    .to_owned(),
+            ));
         }
         PackageFamily::Rpm => {
             // The query the CLI makes: `rpm -q --qf '%{NAME} %{VERSION} %{VENDOR}\n'
@@ -2077,6 +2085,13 @@ fn plant_gpu_fixtures(world: &mut E2eWorld) {
     )
     .expect("failed to write planted KFD node properties");
     put_fake_executables_on_path(world, &[("lspci", "#!/bin/sh\nexit 0\n")]);
+}
+
+/// On top of whatever host root the scenario already planted: one GPU the
+/// compatibility matrix lists, so a report is prepared for the machine.
+#[given("the machine has a GPU the compatibility matrix lists")]
+async fn machine_has_a_released_gpu(world: &mut E2eWorld) {
+    plant_gpu_fixtures(world);
 }
 
 #[given("a GPU machine whose release file runs a command on line 3")]

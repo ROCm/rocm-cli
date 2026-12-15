@@ -2143,15 +2143,15 @@ Feature: Diagnosing failures and listing fixes
     And the output is a single JSON document and nothing else
 
   # `rocm diagnose` and `rocm examine` read one detector for the SDK, so a machine
-  # whose ROCm Core SDK came from the distribution is one machine to both. The
-  # diagnosis prints no "SDK is missing" line on Linux; what it does with the SDK
-  # is reason from it. With the amdgpu module not loaded and a DKMS failure in the
-  # pasted error, the kernel-compatibility cause (`fix-3-rocm-kernel`) scores 30
-  # for the installed ROCm it finds and 30 for the pasted failure. While the SDK
-  # went undetected it scored the failure alone, 30. Linux only, and no GPU; the
-  # module list is a stand-in `lsmod` that names no amdgpu module.
+  # whose ROCm Core SDK came from the distribution is one machine to both. What
+  # `rocm diagnose --report` says about the installed ROCm is its `rocm` field: the
+  # release, or `none` where no SDK was found, which is what it said of such a
+  # machine before the distribution's package was read. The report needs a GPU the
+  # compatibility matrix lists, planted through the host-root seam; the runner's
+  # own `/opt/rocm` would still be read, hence no usable GPU. Linux only.
   @id:diagnose-recognises-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
-  Scenario: diagnose-139 - A diagnosis treats a distribution-packaged ROCm Core SDK as installed
+  Scenario: diagnose-139 - A diagnosis report names a distribution-packaged ROCm Core SDK instead of reporting none
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
-    When the user diagnoses that machine with a DKMS build failure pasted in
-    Then the kernel-compatibility cause counts both the installed ROCm version and the pasted failure
+    And the machine has a GPU the compatibility matrix lists
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report names the distribution's ROCm release and does not say none

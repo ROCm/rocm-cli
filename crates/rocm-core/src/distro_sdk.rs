@@ -84,22 +84,34 @@ impl DistroSdk {
 /// distribution's. Debian family first: a host with both has `rpm` only as a
 /// tool, and `dpkg` is its package manager.
 pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
+    detect_distro_sdk_with(query_rpm)
+}
+
+/// [`detect_distro_sdk`] with the `rpm` answer supplied, so a test can say what the
+/// host's rpm database holds instead of asking the machine running it.
+pub(crate) fn detect_distro_sdk_with(
+    rpm_query: impl FnOnce() -> Option<String>,
+) -> Option<DistroSdk> {
     if let Ok(status) = std::fs::read_to_string(crate::host_path(DPKG_STATUS))
         && let Some(sdk) = from_dpkg_status(&status)
     {
         return Some(sdk);
     }
-    if which("rpm") {
-        let (rc, out, _) = run(
-            "rpm",
-            &["-q", "--qf", RPM_QUERY_FORMAT, RPM_ROCM_CORE],
-            MEDIUM,
-        );
-        if rc == 0 {
-            return from_rpm_query(&out);
-        }
+    from_rpm_query(&rpm_query()?)
+}
+
+/// What `rpm` prints for the ROCm Core package, or `None` where there is no `rpm`
+/// or it does not have the package.
+fn query_rpm() -> Option<String> {
+    if !which("rpm") {
+        return None;
     }
-    None
+    let (rc, out, _) = run(
+        "rpm",
+        &["-q", "--qf", RPM_QUERY_FORMAT, RPM_ROCM_CORE],
+        MEDIUM,
+    );
+    (rc == 0).then_some(out)
 }
 
 /// The SDK named by the text of a dpkg `status` file.
@@ -324,6 +336,27 @@ mod tests {
     fn describe_names_the_version_package_and_manager() {
         let sdk = from_rpm_query("rocm-core 7.1.1 Fedora Project\n").expect("sdk");
         assert_eq!(sdk.describe(), "7.1.1 (rocm-core via rpm)");
+    }
+
+    /// With no dpkg record the detector falls to the rpm answer, and only that
+    /// answer: the machine running the test is never asked.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn detect_takes_the_rpm_answer_it_is_given_when_dpkg_names_no_sdk() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+
+        let sdk = detect_distro_sdk_with(|| Some("rocm-core 7.1.1 Fedora Project\n".to_owned()))
+            .expect("the rpm answer's SDK");
+        assert_eq!(sdk.package_manager, "rpm");
+        assert_eq!(sdk.version.as_deref(), Some("7.1.1"));
+        assert_eq!(detect_distro_sdk_with(|| None), None);
     }
 
     /// The detector reads the dpkg record under a simulated host root, not the

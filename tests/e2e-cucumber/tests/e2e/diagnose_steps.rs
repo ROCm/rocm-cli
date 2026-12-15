@@ -9561,51 +9561,23 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
 
 // ── A ROCm Core SDK installed from the distribution's packages ─────
 
-#[when("the user diagnoses that machine with a DKMS build failure pasted in")]
-async fn user_diagnoses_with_a_dkms_failure(world: &mut E2eWorld) {
-    run_diagnose(world, Some("dkms build failed for module amdgpu"), true);
-}
-
-/// The cause with `id` in the JSON report: its score and its evidence.
-fn cause_evidence(world: &E2eWorld, id: &str) -> (i64, Vec<String>) {
-    let stdout = world.cli_output.as_deref().expect("no diagnose output");
-    let report: serde_json::Value = serde_json::from_str(stdout)
-        .unwrap_or_else(|e| panic!("`diagnose --json` was not JSON ({e}):\n{stdout}"));
-    let cause = report["matched"]
-        .as_array()
-        .expect("`matched` is a list")
-        .iter()
-        .find(|cause| cause["id"] == id)
-        .unwrap_or_else(|| panic!("no `{id}` cause was reported:\n{stdout}"));
-    let evidence = cause["evidence"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|line| line.as_str().map(str::to_owned))
-        .collect();
-    (cause["score"].as_i64().expect("a score"), evidence)
-}
-
-#[then(
-    "the kernel-compatibility cause counts both the installed ROCm version and the pasted failure"
-)]
-async fn assert_kernel_cause_counts_sdk_and_failure(world: &mut E2eWorld) {
+#[then("the report names the distribution's ROCm release and does not say none")]
+async fn assert_report_names_the_distribution_sdk_release(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
     let version = world
         .in_box_sdk_version
         .as_deref()
         .expect("no distribution SDK was planted");
-    let (score, evidence) = cause_evidence(world, "fix-3-rocm-kernel");
-    let want = format!("ROCm {version} is installed");
-    assert!(
-        evidence.iter().any(|line| line.contains(&want)),
-        "the cause does not name the installed SDK (`{want}`):\n{evidence:#?}"
+    // The report carries the release as major.minor.
+    let release = version.split('.').take(2).collect::<Vec<_>>().join(".");
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some(release.as_str()),
+        "the report must name the installed SDK's release, not `none`:\n{report:#}"
     );
-    assert!(
-        evidence
-            .iter()
-            .any(|line| line.contains("DKMS build failure")),
-        "the cause does not count the pasted failure:\n{evidence:#?}"
-    );
-    // The SDK and the pasted failure score 30 each; the failure alone is 30.
-    assert_eq!(score, 60, "both signals must count:\n{evidence:#?}");
 }
