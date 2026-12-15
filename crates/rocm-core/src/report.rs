@@ -1712,7 +1712,7 @@ mod tests {
         let too_long = format!("1.{}", "0".repeat(CLI_VERSION_MAX_LEN - 1));
         assert_eq!(too_long.len(), CLI_VERSION_MAX_LEN + 1);
         for candidate in [
-            "0.0.0-dev (SENTINEL-BRANCH, abcdef1)",
+            "0.0.0-dev (branch SENTINEL-BRANCH, commit abcdef1)",
             "SENTINEL-USER",
             "v0.2.1",
             "",
