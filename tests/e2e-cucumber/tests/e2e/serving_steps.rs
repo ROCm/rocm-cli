@@ -614,25 +614,26 @@ async fn reserve_default_serve_port(world: &mut E2eWorld) {
 /// `setup_lemonade_model`), but lets a scenario tagged only `@requires-gpu` run
 /// on whichever engine the platform actually uses.
 ///
-/// The model-size policy is on [`e2e_cucumber::capability::serve_target`]. A
-/// precondition that serves for a scenario pinning an engine uses
-/// [`scenario_serve_target`] instead.
+/// The model-size policy is on [`e2e_cucumber::capability::serve_target`].
+///
+/// This is UNPINNED: it follows the host's default engine and ignores a
+/// scenario's `@requires-engine` pin. It must not back a step that a scenario
+/// tagged `@requires-engine` reaches, or that scenario serves the host's engine
+/// instead of the one it is about; such a precondition uses
+/// [`scenario_serve_target`].
 fn host_serve_target() -> (&'static str, &'static str, &'static str) {
-    serve_target_tuple(None)
+    serve_target_tuple(&e2e_cucumber::capability::host_capability().effective_serve_engine)
 }
 
 /// [`host_serve_target`] for the scenario now running: the engine it pins with
-/// `@requires-engine` (recorded on the World by the `before` hook) wins over the
-/// host's default, so a vLLM scenario never serves lemonade.
+/// `@requires-engine` (resolved onto the World by the `before` hook) wins over
+/// the host's default, so a vLLM scenario never serves lemonade.
 fn scenario_serve_target(world: &E2eWorld) -> (&'static str, &'static str, &'static str) {
-    serve_target_tuple(world.requires_engine.as_deref())
+    serve_target_tuple(&world.serve_engine)
 }
 
-fn serve_target_tuple(pin: Option<&str>) -> (&'static str, &'static str, &'static str) {
-    let target = e2e_cucumber::capability::serve_target(
-        pin,
-        &e2e_cucumber::capability::host_capability().effective_serve_engine,
-    );
+fn serve_target_tuple(engine: &str) -> (&'static str, &'static str, &'static str) {
+    let target = e2e_cucumber::capability::serve_target(engine);
     (target.model, target.engine, target.ready_substr)
 }
 

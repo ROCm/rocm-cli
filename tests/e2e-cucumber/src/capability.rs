@@ -96,16 +96,20 @@ pub struct ServeTarget {
     pub ready_substr: &'static str,
 }
 
-/// The target a precondition serves for a scenario.
+/// The target a precondition serves for `engine`.
 ///
-/// That is the engine the scenario pins with `@requires-engine` (`pin`) if it
-/// has one, else `host_default`, the engine `rocm serve` picks on this host
-/// ([`effective_serve_engine`]), as
-/// [`crate::expectation::ScenarioDecl::effective_engine`] resolves it.
+/// `engine` is the engine the scenario effectively serves with, already
+/// resolved: the one it pins with `@requires-engine`, else the host's default
+/// ([`crate::expectation::ScenarioDecl::effective_engine`], which owns that
+/// precedence so this function does not repeat it). A name-selected run
+/// (`xtask e2e -- -n ...`) can reach a scenario the harness would have skipped,
+/// where the host default names a different engine than the one the scenario's
+/// assertions are about; resolving the pin first is what keeps those aligned.
 ///
-/// The pin matters when a name-selected run (`xtask e2e -- -n ...`) reaches a
-/// scenario the harness would have skipped, where the host default can name a
-/// different engine than the one the scenario's assertions are about.
+/// Only `lemonade` and `vllm` have a serve target here. Any other engine name
+/// (`aim`, whose scenarios serve through their own steps, or a misspelt pin)
+/// panics rather than silently serving vLLM, so a scenario that reaches this
+/// with an engine it has no target for fails on that.
 ///
 /// MODEL-SIZE POLICY: GPU serve scenarios use small models that still satisfy
 /// their assertions, because real GPU serves are the long pole on serial
@@ -113,22 +117,24 @@ pub struct ServeTarget {
 /// large-model behaviour is exercised once, in the `@nightly`
 /// `serve-large-model-inference` scenario. Do not raise a serve scenario's model
 /// unless a smaller one cannot prove its assertion.
-pub fn serve_target(pin: Option<&str>, host_default: &str) -> ServeTarget {
-    if pin.unwrap_or(host_default) == "lemonade" {
+pub fn serve_target(engine: &str) -> ServeTarget {
+    match engine {
         // GGUF via lemonade's llama.cpp backend; the endpoint reports e.g.
         // Qwen3-0.6B-Q4_0.gguf, so "Qwen3-0.6B" is the distinctive substring.
-        ServeTarget {
+        "lemonade" => ServeTarget {
             model: "Qwen3-0.6B-GGUF",
             engine: "lemonade",
             ready_substr: "Qwen3-0.6B",
-        }
-    } else {
+        },
         // Safetensors via vLLM; "Qwen3.5-0.8B" is the distinctive substring.
-        ServeTarget {
+        "vllm" => ServeTarget {
             model: "Qwen/Qwen3.5-0.8B",
             engine: "vllm",
             ready_substr: "Qwen3.5-0.8B",
-        }
+        },
+        other => panic!(
+            "no GPU serve target for engine {other:?}; serve_target covers \"lemonade\" and \"vllm\""
+        ),
     }
 }
 
@@ -1566,41 +1572,67 @@ mod tests {
     // product's known behaviour. When task #16 lands a product probe field,
     // this same table becomes the consistency check (harness rule == probe).
 
-    fn target(pin: Option<&str>, host_default: &str) -> (&'static str, &'static str) {
-        let t = serve_target(pin, host_default);
+    fn target(engine: &str) -> (&'static str, &'static str) {
+        let t = serve_target(engine);
         (t.engine, t.model)
     }
 
     #[test]
-    fn a_scenario_pinned_to_vllm_serves_vllm_on_a_host_that_defaults_to_lemonade() {
-        // The case a `-n` selection reaches on a Radeon or Strix Halo host: the
-        // harness's skip does not apply there, and the host default names the
-        // other engine than the one the scenario inspects.
+    fn each_recognised_engine_serves_its_own_model() {
+        assert_eq!(target("vllm"), ("vllm", "Qwen/Qwen3.5-0.8B"));
+        assert_eq!(target("lemonade"), ("lemonade", "Qwen3-0.6B-GGUF"));
+    }
+
+    #[test]
+    #[should_panic(expected = "no GPU serve target for engine \"aim\"")]
+    fn an_engine_without_a_serve_target_is_refused_not_served_as_vllm() {
+        serve_target("aim");
+    }
+
+    #[test]
+    #[should_panic(expected = "no GPU serve target for engine \"vlm\"")]
+    fn a_misspelt_engine_is_refused_not_served_as_vllm() {
+        serve_target("vlm");
+    }
+
+    #[test]
+    fn a_pin_resolves_ahead_of_the_host_default_before_it_reaches_serve_target() {
+        // The precedence is `ScenarioDecl::effective_engine`'s; this ties it to
+        // the target a precondition serves, on the case a `-n` selection
+        // reaches: a vLLM scenario on a host whose default is lemonade.
+        let host = HostCapability {
+            os_family: "linux".to_owned(),
+            is_wsl: false,
+            gfx_target: Some("gfx1151".to_owned()),
+            has_amd_gpu: true,
+            amd_gpu_count: Some(1),
+            available_engines: vec!["lemonade".to_owned()],
+            effective_serve_engine: "lemonade".to_owned(),
+            platform_slug: "strix-halo".to_owned(),
+            oom_fault_injection: false,
+            case_sensitive_fs: true,
+            dir_permissions_bind: true,
+            driver_status: String::new(),
+            probe_error: None,
+            engine_not_applicable: None,
+        };
+        let pinned = crate::expectation::ScenarioDecl::from_tags(&["requires-engine:vllm"]);
+        let unpinned = crate::expectation::ScenarioDecl::from_tags::<&str>(&[]);
         assert_eq!(
-            target(Some("vllm"), "lemonade"),
+            target(pinned.effective_engine(&host)),
             ("vllm", "Qwen/Qwen3.5-0.8B")
         );
-    }
-
-    #[test]
-    fn a_scenario_pinned_to_lemonade_serves_lemonade_on_a_host_that_defaults_to_vllm() {
         assert_eq!(
-            target(Some("lemonade"), "vllm"),
+            target(unpinned.effective_engine(&host)),
             ("lemonade", "Qwen3-0.6B-GGUF")
         );
-    }
-
-    #[test]
-    fn a_scenario_with_no_pin_serves_the_host_default() {
-        assert_eq!(target(None, "vllm"), ("vllm", "Qwen/Qwen3.5-0.8B"));
-        assert_eq!(target(None, "lemonade"), ("lemonade", "Qwen3-0.6B-GGUF"));
     }
 
     #[test]
     fn the_ready_substring_is_part_of_the_served_model_name() {
         // The endpoint reports the served model by a name that contains it.
         for engine in ["vllm", "lemonade"] {
-            let t = serve_target(Some(engine), "vllm");
+            let t = serve_target(engine);
             assert!(t.model.contains(t.ready_substr), "{engine}: {t:?}");
         }
     }

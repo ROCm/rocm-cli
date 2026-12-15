@@ -21,10 +21,11 @@
 //!   process, and every one of them was loaded from the runtime's SDK wheel
 //!   folders ([`check_loaded_modules`]).
 //!
-//! The library check is a lower-case string prefix of the mapped path, as the
-//! script made it, so it is as loose as that: a folder whose name merely begins
-//! with a root's name would pass. The sibling folders a root may load from are
-//! named by [`managed_module_roots`].
+//! The library check is a lower-case prefix of the mapped path that ends at a
+//! folder boundary: a folder whose name merely begins with a root's name (a
+//! `_rocm_sdk_core_unofficial` beside `_rocm_sdk_core`) does not pass. The
+//! mapped paths come from `/proc/<pid>/maps`, so the separator is `/`. The
+//! sibling folders a root may load from are named by [`managed_module_roots`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -172,8 +173,9 @@ pub fn loaded_modules(maps: &str, math_modules: &[&str]) -> BTreeMap<String, Str
 /// Holds the loaded modules to the runtime's SDK folders.
 ///
 /// The HIP runtime and at least one of `math_modules` must be loaded, and every
-/// loaded module's path must begin with one of `roots` (lower-case, see
-/// [`managed_module_roots`]).
+/// loaded module's path must lie inside one of `roots` (lower-case, see
+/// [`managed_module_roots`]): begin with the root and continue at a `/`, so a
+/// sibling folder that only shares the root's leading characters is outside.
 pub fn check_loaded_modules(
     modules: &BTreeMap<String, String>,
     math_modules: &[&str],
@@ -192,13 +194,21 @@ pub fn check_loaded_modules(
     }
     for (module, path) in modules {
         let lower = path.to_lowercase();
-        if !roots.iter().any(|root| lower.starts_with(root.as_str())) {
+        if !roots.iter().any(|root| is_within(&lower, root)) {
             return Err(format!(
                 "{module} did not load from managed TheRock SDK wheel directories: {path}"
             ));
         }
     }
     Ok(())
+}
+
+/// Whether lower-case `path` is `root` or lies beneath it: it starts with `root`
+/// and what follows is nothing or begins at a `/`. A trailing `/` on `root` is
+/// not part of its name.
+fn is_within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The lower-case folders a runtime's libraries may load from.
@@ -550,6 +560,44 @@ mod tests {
         ]);
         let error = check_loaded_modules(&loaded, &MATH_MODULES, &roots()).expect_err("embedded");
         assert!(error.starts_with("libhipblas did not load from"), "{error}");
+    }
+
+    #[test]
+    fn a_library_from_a_sibling_folder_that_extends_a_root_name_is_refused() {
+        // `lower.starts_with(root)` alone accepts both: the folder name only
+        // begins with the root's name.
+        for outside in [
+            format!("{ROOT}_unofficial/lib/libhipblas.so.3"),
+            format!("{LIBS}2/lib/libhipblas.so.3"),
+        ] {
+            let loaded = modules(&[
+                ("libamdhip64", &format!("{ROOT}/lib/libamdhip64.so.7")),
+                ("libhipblas", &outside),
+            ]);
+            let error = check_loaded_modules(&loaded, &MATH_MODULES, &roots()).expect_err(&outside);
+            assert!(
+                error.starts_with("libhipblas did not load from") && error.ends_with(&outside),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_with_a_trailing_slash_still_admits_what_lies_beneath_it() {
+        let roots = BTreeSet::from([format!("{ROOT}/").to_lowercase()]);
+        let loaded = modules(&[
+            ("libamdhip64", &format!("{ROOT}/lib/libamdhip64.so.7")),
+            ("libhipblas", &format!("{ROOT}/lib/libhipblas.so.3")),
+        ]);
+        assert_eq!(check_loaded_modules(&loaded, &MATH_MODULES, &roots), Ok(()));
+        let sibling = modules(&[
+            ("libamdhip64", &format!("{ROOT}/lib/libamdhip64.so.7")),
+            (
+                "libhipblas",
+                &format!("{ROOT}_unofficial/lib/libhipblas.so.3"),
+            ),
+        ]);
+        assert!(check_loaded_modules(&sibling, &MATH_MODULES, &roots).is_err());
     }
 
     #[test]
