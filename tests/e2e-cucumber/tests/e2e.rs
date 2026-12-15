@@ -86,6 +86,15 @@ pub struct E2eWorld {
     /// Listener that deliberately occupies the default serve port while a real
     /// `rocm serve` invocation proves automatic allocation advances past it.
     pub automatic_port_guard: Option<std::net::TcpListener>,
+    /// The device, listener and process state recorded around a launch or a
+    /// restart that failed, for the step that asserts on the outcome to quote.
+    /// Only the low-VRAM plan step (`user_previews_vllm_low_vram_serve_plan`) and
+    /// the runtime restart step (`activate_current_restart_services`) set it, and
+    /// each clears it when its command succeeds, so a later failure never quotes
+    /// an earlier command's state: a
+    /// `serve_and_wait` launch puts the same evidence in its own report, and the
+    /// other launches that do not go through it are left as they were.
+    pub serve_host_state: Option<String>,
     /// How many requests a stand-in Hugging Face endpoint has answered, for
     /// scenarios that must show the CLI did or did not reach out.
     /// The serving thread stops once the World drops its handle.
@@ -460,6 +469,7 @@ impl Default for E2eWorld {
             fake_lemond: None,
             comfyui_port_listener: None,
             automatic_port_guard: None,
+            serve_host_state: None,
             hub_requests: None,
             artifact_marker_path: None,
             endpoint: None,
@@ -521,6 +531,22 @@ impl Default for E2eWorld {
 }
 
 impl E2eWorld {
+    /// The scenario's managed-service directory and its name: the two values
+    /// [`chat_failure_report`] needs from the world. The directory is empty when
+    /// the scenario has no isolated root.
+    pub fn chat_evidence_inputs(&self) -> (PathBuf, String) {
+        let services_dir = self
+            .isolated_root
+            .as_ref()
+            .map(|root| root.path().join("data").join("services"))
+            .unwrap_or_default();
+        let scenario = self
+            .current_scenario
+            .clone()
+            .unwrap_or_else(|| "scenario".to_owned());
+        (services_dir, scenario)
+    }
+
     /// The `AppPaths` the CLI under test resolves for this scenario: the same
     /// roots [`isolate_env`] hands it as `ROCM_CLI_*_DIR`. Shared by any step
     /// that needs to read or write fixtures exactly where the spawned `rocm`
@@ -974,13 +1000,15 @@ impl Drop for E2eWorld {
         // TempDir drop below removes the on-disk record but never kills those
         // processes, so on a persistent runner they accumulate and hold the GPU.
         // Stop every managed service recorded in this scenario's isolated root
-        // before the directory is removed. Best-effort: this is teardown, so any
-        // failure is ignored rather than panicking (which would abort the run) —
-        // hence the returned status is discarded here. The serve retry, where a
-        // failed stop changes the next attempt's meaning, does read it.
+        // before the directory is removed. Best-effort: this is teardown, so a
+        // failed stop does not panic (which would abort the run); `audit_teardown`
+        // records it, and what is still running, to `host-state.log` instead. The
+        // serve retry, where a failed stop changes the next attempt's meaning,
+        // reads the same status.
         if let Some(root) = &self.isolated_root {
             let env = self.isolate_env();
-            stop_managed_services(root.path(), &env);
+            let stops = stop_managed_services(root.path(), &env);
+            audit_teardown(self.current_scenario.as_deref(), &stops);
         }
         // A scenario that made the audit directory read-only must give it back
         // before the TempDir below tries to remove it, even if a step panicked.
@@ -1008,11 +1036,13 @@ impl Drop for E2eWorld {
 /// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
 /// why.
 ///
-/// Teardown discards the account — there, a failure to stop is unfortunate but
-/// has no reader. The serve retry quotes it, because there this is the
-/// load-bearing step: if no record existed yet, or the stop failed, the next
-/// attempt runs against a device the previous one still owns, and the run must
-/// say so rather than let it look like a genuinely broken serve.
+/// Teardown does not fail on it — a failure to stop is unfortunate there — but
+/// passes it to `audit_teardown`, which records a stop that left a service
+/// running (the markers are `e2e_cucumber::host_state`'s). The serve retry quotes
+/// it, because there this is the load-bearing step: if no record existed yet, or
+/// the stop failed, the next attempt runs against a device the previous one still
+/// owns, and the run must say so rather than let it look like a genuinely broken
+/// serve.
 fn stop_managed_services(
     root: &std::path::Path,
     env: &[(&'static str, std::ffi::OsString)],
@@ -1021,7 +1051,11 @@ fn stop_managed_services(
     let entries = match std::fs::read_dir(&services_dir) {
         Ok(entries) => entries,
         Err(error) => {
-            return format!("no service records: {} ({error})", services_dir.display());
+            return format!(
+                "{}: {} ({error})",
+                e2e_cucumber::host_state::NO_SERVICE_RECORDS,
+                services_dir.display()
+            );
         }
     };
     let mut outcomes = Vec::new();
@@ -1031,15 +1065,27 @@ fn stop_managed_services(
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
-            outcomes.push(format!("{}: UNREADABLE record", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_UNREADABLE
+            ));
             continue;
         };
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            outcomes.push(format!("{}: UNPARSABLE record", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_UNPARSABLE
+            ));
             continue;
         };
         let Some(service_id) = record.get("service_id").and_then(|v| v.as_str()) else {
-            outcomes.push(format!("{}: record has no service_id", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_NO_SERVICE_ID
+            ));
             continue;
         };
         // The planted mock record has no real process to stop; skip it.
@@ -1062,17 +1108,51 @@ fn stop_managed_services(
         outcomes.push(match cmd.output() {
             Ok(out) if out.status.success() => format!("{service_id}: stopped"),
             Ok(out) => format!(
-                "{service_id}: STOP FAILED (rc={}) {}",
+                "{service_id}: {} (rc={}) {}",
+                e2e_cucumber::host_state::STOP_FAILED,
                 out.status.code().unwrap_or(-1),
                 e2e_cucumber::stop_failure_summary(&String::from_utf8_lossy(&out.stderr))
             ),
-            Err(error) => format!("{service_id}: STOP NOT RUN ({error})"),
+            Err(error) => format!(
+                "{service_id}: {} ({error})",
+                e2e_cucumber::host_state::STOP_NOT_RUN
+            ),
         });
     }
     if outcomes.is_empty() {
-        return format!("no services recorded in {}", services_dir.display());
+        return format!(
+            "{} in {}",
+            e2e_cucumber::host_state::NO_SERVICES_RECORDED,
+            services_dir.display()
+        );
     }
     e2e_cucumber::join_stop_outcomes(&outcomes)
+}
+
+/// Record, without failing anything, what a scenario's teardown left running.
+///
+/// A serve that cannot get a port or the device usually meets what a previous
+/// scenario's engine left behind, and nothing else says which scenario that was:
+/// the stop result is otherwise unread, and the leaked-engine scan
+/// (`.github/scripts/gpu-preflight.sh` calling `scripts/reclaim-gpu.sh
+/// --assert-clear`) runs once before the suite starts. Entries land in
+/// `host-state.log` in the results directory, which CI uploads, so the engine
+/// that outlived a scenario is named next to the scenario. The host is read once,
+/// right after the stops, so an engine that is still exiting shows up; the next
+/// serve step's own listing (`ensure_serve_port_free`) says whether it was gone
+/// by then. A scenario that launched nothing is skipped before the host is read,
+/// which is most of them.
+///
+/// The read happens on a thread of its own (see
+/// `e2e_cucumber::host_state::audit_teardown_in_background`): this runs in a
+/// `Drop`, on the thread the whole suite is polled on. `run_suite` waits for
+/// the threads still running once the run is over.
+fn audit_teardown(scenario: Option<&str>, stop_outcomes: &str) {
+    e2e_cucumber::host_state::audit_teardown_in_background(
+        results_path(),
+        scenario.unwrap_or("scenario").to_owned(),
+        stop_outcomes.to_owned(),
+    );
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
@@ -1820,19 +1900,40 @@ pub async fn request_chat_completion(
         Ok(response) => return response,
         Err(failure) => failure,
     };
-    let services_dir = world
-        .isolated_root
-        .as_ref()
-        .map(|root| root.path().join("data").join("services"))
-        .unwrap_or_default();
+    let (services_dir, scenario) = world.chat_evidence_inputs();
+    let evidence = chat_failure_report(&services_dir, &scenario, &endpoint).await;
+    panic!("{failure}\n{evidence}");
+}
+
+/// What a failed chat step quotes besides its own message.
+///
+/// That is the service's log, the router's health and the listeners and engine
+/// processes at that moment ([`e2e_cucumber::serve_log::chat_failure_evidence`],
+/// [`e2e_cucumber::host_state`]).
+///
+/// A server that answers with an error body is a failure the request helper
+/// does not raise, so the steps that assert on the body call this as well.
+///
+/// Takes the two values it reads from the world (see
+/// [`E2eWorld::chat_evidence_inputs`]) rather than the world itself: the world
+/// holds handles that are not `Sync`, so an `async fn` borrowing it across an
+/// await is not `Send`, which `clippy::future_not_send` rejects here.
+pub async fn chat_failure_report(
+    services_dir: &std::path::Path,
+    scenario: &str,
+    endpoint: &str,
+) -> String {
     let evidence = e2e_cucumber::serve_log::chat_failure_evidence(
-        &endpoint,
-        &services_dir,
+        endpoint,
+        services_dir,
         &results_path(),
-        world.current_scenario.as_deref().unwrap_or("scenario"),
+        scenario,
     )
     .await;
-    panic!("{failure}\n{evidence}");
+    let host_state = e2e_cucumber::host_state::capture_async()
+        .await
+        .render("at failure");
+    format!("{evidence}\n{host_state}")
 }
 
 /// The chat of the scenarios that only assert a reply from the right model.
@@ -2116,6 +2217,9 @@ async fn run_suite() {
             }
         });
     let summary = e2e_cucumber::harness_diagnostics::run_or_record(&dir, cucumber_run).await;
+    // The last scenarios' teardown audits may still be reading the host; the
+    // artifact upload must not miss their entries.
+    e2e_cucumber::host_state::finish_background_audits();
 
     // Generate the HTML report before exiting so the artifact still uploads on
     // failure.

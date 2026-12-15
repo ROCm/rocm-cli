@@ -204,6 +204,11 @@ async fn serve_failure_evidence(
     stdout: &str,
     stderr: &str,
 ) -> String {
+    // First, before the stop below changes what is running: a port or device the
+    // engine could not get is held by something that is gone once it is stopped.
+    let host_state_at_failure = e2e_cucumber::host_state::capture_async()
+        .await
+        .render("at failure");
     let log_tail = service_log_tail(stdout);
     // Copy the whole log into the results directory before the scenario's
     // TempDir takes it: the tail below is enough to triage most stalls, but not
@@ -235,6 +240,7 @@ async fn serve_failure_evidence(
     serve_attempt_report(&ServeAttempt {
         headline,
         device_state,
+        host_state_at_failure: &host_state_at_failure,
         stdout,
         stderr,
         log_tail: &log_tail,
@@ -242,6 +248,19 @@ async fn serve_failure_evidence(
         stop_status: &stop_status,
         backend_evidence: backend_evidence.as_deref(),
     })
+}
+
+/// The service log, router health and process state for a step that fails after
+/// the serve was already launched (see [`crate::chat_failure_report`]), or a
+/// note saying why there is none when the scenario recorded no endpoint.
+async fn service_evidence(
+    endpoint: Option<String>,
+    (services_dir, scenario): (std::path::PathBuf, String),
+) -> String {
+    match endpoint {
+        Some(endpoint) => crate::chat_failure_report(&services_dir, &scenario, &endpoint).await,
+        None => "(no endpoint recorded, so no service evidence)".to_owned(),
+    }
 }
 
 /// Launch a managed serve and wait until the endpoint really serves it, failing
@@ -391,11 +410,13 @@ async fn kill_listeners(ports: &[u16]) {
 /// Polls until nothing answers on the port and a loopback `bind` on it succeeds
 /// (bounded), killing any listener.
 ///
-/// Returns a one-line description of the device state the next serve starts on
-/// (see [`wait_for_free_vram`]), followed by a note naming the port's holder when
-/// the port never became usable. Callers that only need the reset can ignore it;
-/// a serve that then fails to become ready reports it, because "the previous
-/// engine had not released the GPU yet" is otherwise invisible in the log.
+/// Returns a description of what the next serve starts on: a line on the device
+/// state (see [`wait_for_free_vram`]), a note naming the port's holder when the
+/// port never became usable, and the listeners and engine processes still present
+/// once the port is free ([`e2e_cucumber::host_state`]). Callers that only need
+/// the reset can ignore it; a serve that then fails to become ready reports it,
+/// because "the previous engine had not released the GPU yet" is otherwise
+/// invisible in the log.
 async fn ensure_serve_port_free() -> String {
     // Always kill any listener on the shared port — NOT just one that already
     // answers /v1/models. A prior scenario's vLLM that is still LOADING holds the
@@ -422,9 +443,15 @@ async fn ensure_serve_port_free() -> String {
     // memory utilization" (engine core init failed). Wait for the device to
     // actually drain before returning.
     let device_state = wait_for_free_vram().await;
+    // Taken last, so it shows what is still there after the kills and the waits
+    // above. A serve that fails for a port or a device it did not get reports
+    // this next to the same listing taken at the failure.
+    let host_state = e2e_cucumber::host_state::capture_async()
+        .await
+        .render("before launch");
     match port_note {
-        None => device_state,
-        Some(note) => format!("{device_state}\n{note}"),
+        None => format!("{device_state}\n{host_state}"),
+        Some(note) => format!("{device_state}\n{note}\n{host_state}"),
     }
 }
 
@@ -2016,7 +2043,7 @@ async fn selected_gpu_nearly_out_of_vram(world: &mut E2eWorld) {
 /// inspects. The engine still launches against the real, free device.
 #[when("the user previews a vLLM serve plan pinned to that GPU")]
 async fn user_previews_vllm_low_vram_serve_plan(world: &mut E2eWorld) {
-    ensure_serve_port_free().await;
+    let before_launch = ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
@@ -2029,6 +2056,17 @@ async fn user_previews_vllm_low_vram_serve_plan(world: &mut E2eWorld) {
             "--managed",
         ],
     );
+    // A launch that failed leaves the reason in the CLI's output, but not who
+    // held the port the engine could not bind: read that now, while the engine
+    // that failed is only just gone, and keep it for the assertion to quote.
+    if rc != 0 {
+        let at_failure = e2e_cucumber::host_state::capture_async()
+            .await
+            .render("after the failed launch");
+        world.serve_host_state = Some(format!("{before_launch}\n{at_failure}"));
+    } else {
+        world.serve_host_state = None;
+    }
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2050,7 +2088,7 @@ async fn assert_serve_plan_low_vram_warning(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no serve rc recorded");
     assert!(
         rc == 0,
-        "{}",
+        "{}\n{}",
         e2e_cucumber::cli_failure_report(
             &[
                 "serve",
@@ -2064,7 +2102,11 @@ async fn assert_serve_plan_low_vram_warning(world: &mut E2eWorld) {
             rc,
             output,
             world.cli_stderr.as_deref().unwrap_or(""),
-        )
+        ),
+        world
+            .serve_host_state
+            .as_deref()
+            .unwrap_or("(no host state recorded)"),
     );
     assert!(
         output.contains("serving may fail on VRAM"),
@@ -3259,7 +3301,10 @@ async fn assert_service_lists_anthropic_endpoint(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(endpoint) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+        // The service log, router health and host state say whether the engine was
+        // still there when the listing was read.
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
     };
     assert!(
         endpoint.starts_with("http://") && !endpoint.contains("/v1"),
@@ -3284,7 +3329,8 @@ async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) 
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     let reply = tokio::spawn(async move {
@@ -3435,7 +3481,8 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     // Same budget and model name as the non-streaming request above.
@@ -3574,7 +3621,8 @@ async fn assert_both_endpoints_healthy(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     if listed.is_none() {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}");
+        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
     }
     let output = world.cli_output.clone().unwrap_or_default();
     assert!(
@@ -5034,13 +5082,18 @@ async fn assert_services_list_reports_device(world: &mut E2eWorld) {
             }
             None => last_seen = stdout,
         }
-        assert!(
-            Instant::now() < deadline,
-            "after {}s `rocm services list` still reports no `device:` line for \
-             {model} - the engine's Healthcheck RPC should report the backend it \
-             actually selected once the service is serving:\n{last_seen}",
-            DEVICE_ROW_DEADLINE.as_secs()
-        );
+        if Instant::now() >= deadline {
+            // The service log and router health say whether the engine was
+            // serving while its record stayed `starting`.
+            let evidence =
+                service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+            panic!(
+                "after {}s `rocm services list` still reports no `device:` line for \
+                 {model} - the engine's Healthcheck RPC should report the backend it \
+                 actually selected once the service is serving:\n{last_seen}\n{evidence}",
+                DEVICE_ROW_DEADLINE.as_secs()
+            );
+        }
         tokio::time::sleep(Duration::from_secs(3)).await;
     };
     let block = last_seen.as_str();
@@ -5348,12 +5401,13 @@ async fn assert_endpoint_responds(world: &mut E2eWorld) {
 
 #[then("the response contains a model reply")]
 async fn assert_response_has_reply(world: &mut E2eWorld) {
-    let resp = world.chat_response.as_ref().expect("no chat response");
-    let choices = resp["choices"].as_array();
-    assert!(
-        choices.is_some_and(|c| !c.is_empty()),
-        "no choices in chat response: {resp}"
-    );
+    let resp = world.chat_response.clone().expect("no chat response");
+    // A server that answers with an error body returns normally from the request
+    // helper, so its service log, health and the process state are read here.
+    if resp["choices"].as_array().is_none_or(Vec::is_empty) {
+        let evidence = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
+        panic!("no choices in chat response: {resp}\n{evidence}");
+    }
     let content = resp["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");
