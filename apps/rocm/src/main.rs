@@ -685,8 +685,8 @@ pub(crate) struct ChatInferenceParams {
 
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
-    // reports and reclaims disk, and the startup update check can provision a
-    // managed Python, which downloads instead of freeing.
+    // reports and reclaims disk, and the startup update check writes its own
+    // record to the cache and asks the network, which a disk report should not.
     if !matches!(
         cli.command,
         Some(

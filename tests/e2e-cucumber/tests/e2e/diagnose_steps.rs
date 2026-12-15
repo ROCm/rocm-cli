@@ -6273,6 +6273,39 @@ async fn simulated_machine_with_a_strix_halo(world: &mut E2eWorld) {
     "a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it"
 )]
 async fn simulated_strix_halo_with_a_managed_runtime(world: &mut E2eWorld) {
+    plant_strix_halo_managed_runtime(world).await;
+    // A registered runtime makes the CLI check for its update at start-up,
+    // which would reach the network. This scenario is about the diagnosis, and
+    // diagnose-138 is the one about that check.
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
+}
+
+#[given(
+    "a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime and no Python it can use"
+)]
+async fn simulated_strix_halo_with_a_managed_runtime_and_no_usable_python(world: &mut E2eWorld) {
+    plant_strix_halo_managed_runtime(world).await;
+    // The registered runtime makes the CLI check for its update at start-up,
+    // and that check looks for a Python on PATH. Only the stand-ins that exit
+    // at once are left there, so a runner's own Python cannot be the one the
+    // check finds, and with no managed Python to fall back on the check ends
+    // there, without reaching the network.
+    let bin = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("strix-halo-bin");
+    world.command_env.retain(|(key, _)| *key != "PATH");
+    world.command_env.push(("PATH", bin.into_os_string()));
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP", "1".into()));
+}
+
+async fn plant_strix_halo_managed_runtime(world: &mut E2eWorld) {
     simulated_machine_with_a_strix_halo(world).await;
     // A runtime record as `rocm install sdk` writes one, whose interpreter is a
     // stand-in answering the torch probe with an arch list without gfx1151.

@@ -675,7 +675,8 @@ fn maybe_refresh_startup_update_check_at(
 
     // This check runs ahead of whatever command the user asked for, including
     // ones that print a single JSON document. Python resolution during the
-    // lookup can emit progress lines, so keep them off stdout.
+    // lookup can emit progress lines, so keep them off stdout. The guard is
+    // per thread and the lookup runs on this one.
     let record = {
         let _quiet = SuppressProgressOutput::new();
         build_startup_update_check_record(
