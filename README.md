@@ -2127,9 +2127,10 @@ only ever shows the final resolved endpoint.
 
 Where several runs share one machine's network, set
 `ROCM_CLI_SERVE_PORT_RANGE=<first>-<last>` (for example `12000-12019`) to make
-the automatic choice scan that window instead of `11435`-`11535`. A value that
-is not two ports in that form, with the first not above the last, makes an automatic `rocm serve` fail rather than
-fall back to the default window; an explicit `--port` ignores it.
+the automatic choice scan that window instead of `11435`-`11535`. An empty value
+counts as not set. A value that is not two ports in that form, with the first
+not above the last, makes an automatic `rocm serve` fail rather than fall back
+to the default window; an explicit `--port` ignores it.
 
 Pass `--port` explicitly to pin one; on `127.0.0.1`, an explicit loopback port
 already reserved by another managed service is rejected up front, naming that

@@ -416,13 +416,17 @@ async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<S
 
 /// Kill the listeners on each of `ports` (bounded and off the async worker, see
 /// [`e2e_cucumber::serve_log::kill_listeners_on_port_async`]), printing a note
-/// for any kill that could not run or had to be cut off.
+/// for any kill that could not run or had to be cut off. The kills run
+/// concurrently, so the whole call stays within one kill's bound however many
+/// ports a block holds; `wait_for_port_usable` checks its budget only between
+/// retries, so a sequential loop over a 20-port block could overrun it.
 async fn kill_listeners(ports: &[u16]) {
-    for &port in ports {
+    futures::future::join_all(ports.iter().map(|&port| async move {
         if let Some(note) = e2e_cucumber::serve_log::kill_listeners_on_port_async(port).await {
             eprintln!("listener kill for port {port}: {note}");
         }
-    }
+    }))
+    .await;
 }
 
 /// Best-effort: ensure the shared serve port is free before starting a new
@@ -3362,7 +3366,9 @@ async fn assert_vllm_native_windows_refusal(world: &mut E2eWorld, action: String
 
 /// The refused serve left nothing behind: a launch always writes a
 /// managed-service record under `<data>/services/`, and `services list --all`
-/// reads exactly those records.
+/// reads exactly those records. `launch.lock` is not a record: a serve that got
+/// as far as picking a GPU has taken the managed-launch lock, which creates the
+/// file and never deletes it, so it is ignored by name.
 #[then("no local server was recorded")]
 async fn assert_no_service_recorded(world: &mut E2eWorld) {
     let services = world
@@ -3373,7 +3379,13 @@ async fn assert_no_service_recorded(world: &mut E2eWorld) {
         .join("data")
         .join("services");
     let records: Vec<_> = std::fs::read_dir(&services)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().is_none_or(|name| name != "launch.lock"))
+                .collect()
+        })
         .unwrap_or_default();
     assert!(
         records.is_empty(),

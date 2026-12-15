@@ -77,7 +77,7 @@ impl AutoPortRange {
         let invalid = || {
             format!(
                 "{AUTO_PORT_RANGE_ENV} must be FIRST-LAST, two ports between 1 and 65535 with \
-                 FIRST not above LAST, got '{value}'"
+                 FIRST not above LAST (for example 12000-12019), got '{value}'"
             )
         };
         let (first, last) = value.split_once('-').ok_or_else(invalid)?;
@@ -368,8 +368,15 @@ fn resolve_serve_port_in(
                     ),
                 }
             }
+            // Name the variable only when it chose the window, so someone who set
+            // it sees where the narrow window came from.
+            let window_source = if range_env.is_some_and(|value| !value.trim().is_empty()) {
+                format!(" (window set by {AUTO_PORT_RANGE_ENV})")
+            } else {
+                String::new()
+            };
             bail!(
-                "no free TCP port for {DEFAULT_LOCAL_HOST} in {}-{}; \
+                "no free TCP port for {DEFAULT_LOCAL_HOST} in {}-{}{window_source}; \
                  every candidate is reserved by a live managed service or already in use. Stop an \
                  unused server with `{}`, or pass an explicit `--port`.",
                 range.first,
@@ -869,6 +876,33 @@ mod tests {
         assert!(message.contains("12000-12019"), "{message}");
         assert!(!message.contains("11435"), "{message}");
         assert_eq!(probed, (12_000..=12_019).collect::<Vec<u16>>());
+    }
+
+    #[test]
+    fn exhaustion_names_the_variable_only_when_it_set_the_window() {
+        let exhausted = |range_env| {
+            let mut occupied = |_: u16| {
+                Err::<LoopbackPortLease, _>(io::Error::new(io::ErrorKind::AddrInUse, "occupied"))
+            };
+            let error = resolve_serve_port_in(
+                DEFAULT_LOCAL_HOST,
+                PortRequest::Auto,
+                &[],
+                &mut occupied,
+                range_env,
+            )
+            .expect_err("an exhausted window must fail");
+            format!("{error:#}")
+        };
+        let set = exhausted(Some("12000-12000"));
+        assert!(
+            set.contains(&format!("(window set by {AUTO_PORT_RANGE_ENV})")),
+            "{set}"
+        );
+        for unset in [None, Some("  ")] {
+            let message = exhausted(unset);
+            assert!(!message.contains(AUTO_PORT_RANGE_ENV), "{message}");
+        }
     }
 
     #[test]

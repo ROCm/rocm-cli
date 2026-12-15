@@ -13,7 +13,8 @@
 //! The base comes from `E2E_PORT_BASE`, when set and not empty. A block is never
 //! inferred from any other variable: a single port a runner hands a workload says
 //! nothing about the 19 after it, and freeing listeners there could kill another
-//! lane's. With no base, [`DEFAULT_BASE`], `rocm serve`'s own first automatic
+//! lane's. [`PortBlock::parse_below`] is where that holds, and
+//! `only_the_runner_base_claims_a_block` is the test that shows it. With no base, [`DEFAULT_BASE`], `rocm serve`'s own first automatic
 //! port, is used with nothing claimed: the harness names the ports it always did,
 //! frees only those, and hands every `rocm` the CLI's own scan window, stated
 //! outright so that a `ROCM_CLI_SERVE_PORT_RANGE` left in the runner's

@@ -134,7 +134,9 @@ networking), so two runs that each bind a fixed port collide. A runner that
 shares a host between lanes gives each run a block of 20 consecutive ports
 (`E2E_PORT_BASE` to `E2E_PORT_BASE + 19`), with the bases spaced at least 20
 apart, and the harness stays inside it. No other variable names a block: a lane
-that only knows a single port is not thereby given the 19 after it. With
+that only knows a single port is not thereby given the 19 after it
+(`PortBlock::parse_below` makes that true; `only_the_runner_base_claims_a_block`
+tests it). With
 `E2E_PORT_BASE` unset the harness uses the ports it always did and frees only
 those (11435 and 8001), so on a host shared between lanes without a block it can
 still collide with another run.

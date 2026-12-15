@@ -1633,6 +1633,7 @@ Feature: Model serving
     When the user serves a model with automatic port selection and a malformed port window
     Then serving is refused before any engine starts
     And the user is told the port window must be a first and a last port
+    And no local server was recorded
 
   # The window is the whole scan: with it narrowed to the one port a listener
   # holds, an automatic serve has nowhere else to go and must say so instead of
