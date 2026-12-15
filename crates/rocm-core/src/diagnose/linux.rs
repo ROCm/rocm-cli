@@ -1979,6 +1979,27 @@ mod tests {
     }
 
     #[test]
+    fn a_distribution_sdk_beside_an_amd_repository_is_not_diagnosed_as_a_repo_native_install() {
+        let mut e = linux_base();
+        e.rocm_version = "7.1.0".to_owned();
+        e.rocm_repos_seen = vec!["/etc/apt/sources.list.d/amdgpu.list".to_owned()];
+        let symptom = "dkms build failed";
+
+        e.rocm_install_method = "distro-package".to_owned();
+        let distro = check_12_repo_native_broken(&e, symptom);
+        assert!(
+            !distro.evidence.iter().any(|l| l.contains("repo-native")),
+            "{:?}",
+            distro.evidence
+        );
+
+        // The same host labelled as AMD's package flow does score it higher.
+        e.rocm_install_method = "repo-native".to_owned();
+        let repo_native = check_12_repo_native_broken(&e, symptom);
+        assert!(repo_native.score > distro.score);
+    }
+
+    #[test]
     fn repo_pkg_family_prefers_seen_repos_over_distro_id() {
         let mut e = linux_base();
         e.distro_id = "sles".to_owned();

@@ -577,9 +577,54 @@ async fn assert_driver_available(world: &mut E2eWorld) {
 #[then("the inspection reports the install as pre-existing")]
 async fn assert_rocm_unmanaged(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
-    assert!(
-        output.contains("detected_unmanaged") || output.contains("legacy"),
+    assert_eq!(
+        field_value(output, "legacy_rocm_status"),
+        Some("detected_unmanaged"),
         "expected unmanaged ROCm status:\n{output}"
+    );
+}
+
+/// Both forms of one inspection of the planted machine. The scenario's fixture is
+/// handed to one `rocm` run only, so it is handed to the second again: the full
+/// detail stays in `cli_output` for the usual steps, the machine-readable form
+/// goes in `cli_other_output`.
+#[when("the user inspects that machine both in full detail and for scripting")]
+async fn user_inspects_planted_machine_both_ways(world: &mut E2eWorld) {
+    let env = world.command_env.clone();
+    let env_remove = world.command_env_remove.clone();
+    let dir = world.command_dir.clone();
+    let (text, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    world.command_env = env;
+    world.command_env_remove = env_remove;
+    world.command_dir = dir;
+    let (json, _, _) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+    world.cli_output = Some(text);
+    world.cli_other_output = Some(json);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The machine-readable inspection lists the repository files it read under the
+/// simulated host root, so this shows the probe saw the planted repository
+/// rather than assuming it did.
+#[then("the inspection shows it saw AMD's driver repository")]
+async fn assert_saw_amd_driver_repository(world: &mut E2eWorld) {
+    let output = world
+        .cli_other_output
+        .as_ref()
+        .expect("no machine-readable inspection was run");
+    let json: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{output}"));
+    let seen: Vec<&str> = json
+        .get("rocm_repos_seen")
+        .and_then(serde_json::Value::as_array)
+        .map(|files| files.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        seen.contains(&"/etc/apt/sources.list.d/amdgpu.list"),
+        "the planted driver repository was not seen: {seen:?}\n{json:#}"
     );
 }
 

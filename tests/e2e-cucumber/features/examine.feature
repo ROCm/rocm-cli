@@ -1353,9 +1353,10 @@ Feature: GPU detection and system inspection
   Scenario: examine-91 - A distribution SDK is still reported on a machine with AMD's driver repository
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     And the machine has AMD's driver repository configured
-    When the user inspects that machine in full detail
+    When the user inspects that machine both in full detail and for scripting
     Then the inspection reports the SDK as installed from the distribution
     And the inspection does not claim nothing is installed
+    And the inspection shows it saw AMD's driver repository
 
   # A ROCm root a person put under `/opt` is its own install with its own version.
   # The distribution's package is a second one, and the inspection reports both.

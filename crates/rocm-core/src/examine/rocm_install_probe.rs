@@ -144,16 +144,29 @@ fn record_install(
     true
 }
 
+/// Records the driver-repository markers found as repositories seen, and as a
+/// `repo-native` install unless the only SDK is the distribution's package.
+/// Diagnosis reads `repo-native` as AMD's package flow to repair, and advises
+/// quarantining the repository files: a distribution's package is outside that.
+fn apply_repo_markers(e: &mut Examination, existing: &[&str], distro_package_only: bool) {
+    if let Some((method, seen)) = repo_native_method_from_markers(existing) {
+        if !distro_package_only {
+            e.rocm_install_method = method.to_owned();
+        }
+        e.rocm_repos_seen.extend(seen);
+    }
+}
+
 fn record_install_method(e: &mut Examination, distro_sdk: bool) {
     let existing_markers: Vec<&str> = REPO_NATIVE_INSTALL_MARKERS
         .iter()
         .copied()
         .filter(|m| Path::new(m).exists())
         .collect();
-    if let Some((method, seen)) = repo_native_method_from_markers(&existing_markers) {
-        e.rocm_install_method = method.to_owned();
-        e.rocm_repos_seen.extend(seen);
-    }
+    // A distribution package with no root of its own is not installed through
+    // the driver repository a marker names: the marker is still recorded as a
+    // repository seen, but only a package query may call the install AMD's.
+    apply_repo_markers(e, &existing_markers, distro_sdk && e.rocm_path.is_empty());
 
     if e.rocm_install_method.is_empty() {
         if which("dpkg") {
@@ -478,6 +491,24 @@ mod tests {
             "an already-recorded path must not be duplicated: {:?}",
             e.rocm_repos_seen
         );
+    }
+
+    #[test]
+    fn a_driver_repository_beside_only_a_distribution_package_is_seen_but_not_repo_native() {
+        let markers = ["/etc/apt/sources.list.d/amdgpu.list"];
+
+        let mut e = Examination::default();
+        apply_repo_markers(&mut e, &markers, true);
+        assert_eq!(
+            e.rocm_install_method, "",
+            "the package is not AMD's install"
+        );
+        assert_eq!(e.rocm_repos_seen, markers, "the repository is still seen");
+
+        let mut e = Examination::default();
+        apply_repo_markers(&mut e, &markers, false);
+        assert_eq!(e.rocm_install_method, "repo-native");
+        assert_eq!(e.rocm_repos_seen, markers);
     }
 
     #[test]

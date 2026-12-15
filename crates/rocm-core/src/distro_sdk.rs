@@ -124,7 +124,8 @@ fn from_dpkg_status(status: &str) -> Option<DistroSdk> {
 
 /// The SDK named by `rpm -q --qf '%{NAME} %{VERSION} %{VENDOR}\n'` output, unless
 /// the package's vendor is AMD: that package is AMD's install, not the
-/// distribution's.
+/// distribution's. A vendor that is empty or not recognised is taken for the
+/// distribution's too; narrowing that is a follow-up, not decided here.
 fn from_rpm_query(output: &str) -> Option<DistroSdk> {
     output.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
