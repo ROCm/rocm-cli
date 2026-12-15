@@ -252,12 +252,16 @@ rocm version
 The output shows the ROCm CLI version with its release tag or branch and commit
 hash, the ROCm SDK that ROCm CLI would use on this computer, and the GPU driver
 version. A build from a release tag `vX.Y.Z` (optionally with a suffix such as
-`-rc.1`) leads with the tag without its `v`, such as `0.3.0 (v0.3.0, 07f72bb)`;
-a build from any other branch or ref, `main` and feature branches included,
-leads with `0.0.0-dev`; a build whose ref cannot be determined shows `unknown`
-in place of the ref. A successful install prints the CLI version line. The SDK
-and driver lines read `not detected` when none is found, which is expected on a
-computer where you haven't installed ROCm or a driver yet.
+`-rc.1`) leads with the tag without its `v`, such as
+`0.3.0 (tag v0.3.0, commit 07f72bb)`; a build from any other branch or ref,
+`main` and feature branches included, leads with `0.0.0-dev` and reads
+`(branch main, commit <hash>)`; a nightly leads with the next minor version,
+such as `0.4.0-nightly.20261203`; a build whose ref cannot be determined shows
+`(ref unknown, commit <hash>)`. `rocmd --version` prints that same line, and the
+dashboard header shows its leading version. A successful install prints the CLI
+version line. The SDK and driver lines read `not detected` when none is found,
+which is expected on a computer where you haven't installed ROCm or a driver
+yet.
 
 If your shell can't find the `rocm` command, for example with
 `rocm: command not found`, confirm that the install directory is on your `PATH`.

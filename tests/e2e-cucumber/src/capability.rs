@@ -85,6 +85,59 @@ pub fn effective_serve_engine(gfx_target: Option<&str>, os_family: &str) -> Stri
     }
 }
 
+/// What a "serve a real model" precondition requests.
+///
+/// The model to serve, the engine to name with `--engine`, and a substring of
+/// the id the endpoint reports for that model once it is ready.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServeTarget {
+    pub model: &'static str,
+    pub engine: &'static str,
+    pub ready_substr: &'static str,
+}
+
+/// The target a precondition serves for `engine`.
+///
+/// `engine` is the engine the scenario effectively serves with, already
+/// resolved: the one it pins with `@requires-engine`, else the host's default
+/// ([`crate::expectation::ScenarioDecl::effective_engine`], which owns that
+/// precedence so this function does not repeat it). A name-selected run
+/// (`xtask e2e -- -n ...`) can reach a scenario the harness would have skipped,
+/// where the host default names a different engine than the one the scenario's
+/// assertions are about; resolving the pin first is what keeps those aligned.
+///
+/// Only `lemonade` and `vllm` have a serve target here. Any other engine name
+/// (`aim`, whose scenarios serve through their own steps, or a misspelt pin)
+/// panics rather than silently serving vLLM, so a scenario that reaches this
+/// with an engine it has no target for fails on that.
+///
+/// MODEL-SIZE POLICY: GPU serve scenarios use small models that still satisfy
+/// their assertions, because real GPU serves are the long pole on serial
+/// hardware. The paths are vLLM `Qwen3.5-0.8B` and lemonade `Qwen3-0.6B-GGUF`;
+/// large-model behaviour is exercised once, in the `@nightly`
+/// `serve-large-model-inference` scenario. Do not raise a serve scenario's model
+/// unless a smaller one cannot prove its assertion.
+pub fn serve_target(engine: &str) -> ServeTarget {
+    match engine {
+        // GGUF via lemonade's llama.cpp backend; the endpoint reports e.g.
+        // Qwen3-0.6B-Q4_0.gguf, so "Qwen3-0.6B" is the distinctive substring.
+        "lemonade" => ServeTarget {
+            model: "Qwen3-0.6B-GGUF",
+            engine: "lemonade",
+            ready_substr: "Qwen3-0.6B",
+        },
+        // Safetensors via vLLM; "Qwen3.5-0.8B" is the distinctive substring.
+        "vllm" => ServeTarget {
+            model: "Qwen/Qwen3.5-0.8B",
+            engine: "vllm",
+            ready_substr: "Qwen3.5-0.8B",
+        },
+        other => panic!(
+            "no GPU serve target for engine {other:?}; serve_target covers \"lemonade\" and \"vllm\""
+        ),
+    }
+}
+
 /// True when a gfx target's TheRock family is vLLM-preferred: any `*-dcgpu`
 /// data-center family, or the explicit gfx906/908/90a set. Mirrors
 /// `preferred_serve_engine_for_therock_family` + `normalize_therock_family`.
@@ -1037,22 +1090,28 @@ impl PipeReader {
 /// - it drains after a kill too, where `bounded_stdout` gives up at once,
 ///   because the stderr written before the deadline is the only evidence of
 ///   why `rocm examine` hung;
-/// - its grace is 5 s (`PROBE_DRAIN_GRACE`) rather than 2 s, because it runs
-///   a handful of times per suite: each probe runs once (the capability
-///   probes in `probe_host_capability`, cached by `host_capability`, and the
-///   version probe in `collect_versions`, whose `rocm examine` repeats the
-///   capability probe's), not once per sample, so a generous wait for a
-///   loaded runner to hand over the bytes costs little.
+/// - the grace is the caller's to choose, where `bounded_stdout` always waits
+///   2 s. The capability probes pass `PROBE_DRAIN_GRACE` (5 s), because each
+///   of them runs once per suite (`probe_host_capability`, cached by
+///   `host_capability`, and the version probe in `collect_versions`, whose
+///   `rocm examine` repeats the capability probe's), so a generous wait for a
+///   loaded runner to hand over the bytes costs little. The callers that run
+///   per serve step or per teardown pass 1 s.
 ///
 /// Only the direct child is killed: a process it started that inherited a pipe
 /// can keep that pipe open past the grace. The reader thread for that pipe is
 /// then left detached until the pipe closes, and the bytes it had read are
-/// used as they are. A leaked thread per stuck probe is accepted in a test
-/// harness that runs a handful of probes, each once, and exits.
+/// used as they are. A leaked thread per stuck probe is cheap for a harness
+/// that exits when the run ends, and it is bounded by how often a probe sticks
+/// rather than by how often one runs: a healthy tool closes its pipes at once
+/// and leaks nothing, so the callers that run per step do not multiply it.
 ///
 /// Public because `serve_log::probe_text` runs the `ss`/`fuser` holder probes
 /// through it: those need the stderr (`fuser -v` prints there) and the exit
-/// status that `device_memory::bounded_stdout` discards.
+/// status that `device_memory::bounded_stdout` discards. `host_state` runs `ps`
+/// through it as well, on every serve step and on the teardown of every scenario
+/// that launched a service; it is bounded by the probe deadline and answers in
+/// milliseconds, so the grace is only spent when the tool is stuck.
 pub fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,
@@ -1538,6 +1597,71 @@ mod tests {
     // Drift guard (decision #1): these pin the re-implemented rule to the
     // product's known behaviour. When task #16 lands a product probe field,
     // this same table becomes the consistency check (harness rule == probe).
+
+    fn target(engine: &str) -> (&'static str, &'static str) {
+        let t = serve_target(engine);
+        (t.engine, t.model)
+    }
+
+    #[test]
+    fn each_recognised_engine_serves_its_own_model() {
+        assert_eq!(target("vllm"), ("vllm", "Qwen/Qwen3.5-0.8B"));
+        assert_eq!(target("lemonade"), ("lemonade", "Qwen3-0.6B-GGUF"));
+    }
+
+    #[test]
+    #[should_panic(expected = "no GPU serve target for engine \"aim\"")]
+    fn an_engine_without_a_serve_target_is_refused_not_served_as_vllm() {
+        serve_target("aim");
+    }
+
+    #[test]
+    #[should_panic(expected = "no GPU serve target for engine \"vlm\"")]
+    fn a_misspelt_engine_is_refused_not_served_as_vllm() {
+        serve_target("vlm");
+    }
+
+    #[test]
+    fn a_pin_resolves_ahead_of_the_host_default_before_it_reaches_serve_target() {
+        // The precedence is `ScenarioDecl::effective_engine`'s; this ties it to
+        // the target a precondition serves, on the case a `-n` selection
+        // reaches: a vLLM scenario on a host whose default is lemonade.
+        let host = HostCapability {
+            os_family: "linux".to_owned(),
+            is_wsl: false,
+            gfx_target: Some("gfx1151".to_owned()),
+            has_amd_gpu: true,
+            amd_gpu_count: Some(1),
+            available_engines: vec!["lemonade".to_owned()],
+            effective_serve_engine: "lemonade".to_owned(),
+            platform_slug: "strix-halo".to_owned(),
+            oom_fault_injection: false,
+            case_sensitive_fs: true,
+            dir_permissions_bind: true,
+            driver_status: String::new(),
+            probe_error: None,
+            engine_not_applicable: None,
+        };
+        let pinned = crate::expectation::ScenarioDecl::from_tags(&["requires-engine:vllm"]);
+        let unpinned = crate::expectation::ScenarioDecl::from_tags::<&str>(&[]);
+        assert_eq!(
+            target(pinned.effective_engine(&host)),
+            ("vllm", "Qwen/Qwen3.5-0.8B")
+        );
+        assert_eq!(
+            target(unpinned.effective_engine(&host)),
+            ("lemonade", "Qwen3-0.6B-GGUF")
+        );
+    }
+
+    #[test]
+    fn the_ready_substring_is_part_of_the_served_model_name() {
+        // The endpoint reports the served model by a name that contains it.
+        for engine in ["vllm", "lemonade"] {
+            let t = serve_target(engine);
+            assert!(t.model.contains(t.ready_substr), "{engine}: {t:?}");
+        }
+    }
 
     #[test]
     fn mi300x_dcgpu_prefers_vllm() {

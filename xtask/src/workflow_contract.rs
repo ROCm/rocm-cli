@@ -7777,6 +7777,7 @@ fi
                 "MANIFEST.md",
                 "CONTRIBUTING.md",
                 "coverage-floors.toml",
+                "duplicate-helpers.toml",
                 "runtime-deps.toml",
                 "doctor-catalog.json",
                 "lychee.toml",
@@ -7898,6 +7899,7 @@ fi
                 ".github/CODEOWNERS",
                 ".github/ISSUE_TEMPLATE/bug_report.md",
                 ".github/pull_request_template.md",
+                ".github/copilot-instructions.md",
                 ".github/prompts/release-readiness-narrative.txt",
                 ".github/triage-maintainers.txt",
                 ".github/scan_tools_configs/zizmor.yml",
@@ -8058,7 +8060,7 @@ fi
         let block = "    steps:\n\
                      \x20     - uses: ./.github/actions/classify-changes\n\
                      \x20     - run: bash .github/scripts/gpu-preflight.sh\n\
-                     \x20     - run: python .\\scripts\\release_readiness.py --self-test\n\
+                     \x20     - run: python .\\scripts\\triage_issue.py --self-test\n\
                      \x20       & \"$env:GITHUB_WORKSPACE\\.github\\scripts\\Invoke-WslBash.ps1\" -Script\n\
                      \x20       bash ${{ github.workspace }}/scripts/run-e2e-lane.sh\n\
                      \x20     # bash scripts/reclaim-gpu.sh\n\
@@ -8070,8 +8072,8 @@ fi
                 ".github/actions/classify-changes/action.yml",
                 ".github/scripts/Invoke-WslBash.ps1",
                 ".github/scripts/gpu-preflight.sh",
-                "scripts/release_readiness.py",
                 "scripts/run-e2e-lane.sh",
+                "scripts/triage_issue.py",
             ]
         );
     }
@@ -9828,23 +9830,9 @@ fi
                 HEAVY,
             ),
             (
-                "windows-debug",
-                "Acceptance harness self-test (vLLM)",
-                &["vllm_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
                 "windows-release",
                 "Build (release)",
                 &["cargo build --release -p rocm -p rocmd"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
-                "Release readiness self-test",
-                &["release_readiness.py --self-test"],
                 &[],
                 HEAVY,
             ),
@@ -10456,6 +10444,116 @@ fi
                 .lines()
                 .any(|line| strip_comment(line).contains("advisory")),
             "the cargo-module-size hook's name and entry must not say advisory:\n{block}"
+        );
+    }
+
+    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
+    /// hook and the `clippy` job's step both run the strict command. The check
+    /// takes no file arguments, so the hook sets `pass_filenames: false`, and
+    /// `files:` alone decides when it fires: the Rust sources, and the baseline
+    /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
+    /// too. The CI step is gated on the `rust` category like the other xtask
+    /// checks in that job and must not swallow the exit status.
+    #[test]
+    fn duplicate_helpers_check_runs_in_the_hook_and_in_ci() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-duplicate-helpers");
+        assert!(
+            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+             which exits non-zero on a new or stale group:\n{block}"
+        );
+        for (flag, why) in [
+            (
+                "stages: [pre-commit]",
+                "it is the commit-time mirror of a CI step",
+            ),
+            (
+                "pass_filenames: false",
+                "the check takes no file arguments, so appending the staged filenames would \
+                 make it fail on every commit",
+            ),
+            ("language: system", "it runs the local cargo"),
+            (
+                "groups: [local-tools]",
+                "it compiles xtask, and the CI job that runs prek with `--no-group local-tools` \
+                 would otherwise compile it too (see the header of .pre-commit-config.yaml)",
+            ),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-duplicate-helpers hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
+            assert!(
+                !hook_block_mentions(block, filter_key),
+                "cargo-duplicate-helpers hook must not set `{filter_key}`: `files:` alone \
+                 decides when it fires, and the samples below check only `files:`:\n{block}"
+            );
+        }
+        let files = strip_quotes(
+            block
+                .lines()
+                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
+                .unwrap_or_else(|| {
+                    panic!("cargo-duplicate-helpers hook must set a `files:` filter:\n{block}")
+                }),
+        );
+        let filter = regex::Regex::new(&files)
+            .unwrap_or_else(|e| panic!("cargo-duplicate-helpers `files:` is not a regex: {e}"));
+        for path in [
+            "apps/rocm/src/main.rs",
+            "crates/rocm-core/src/lib.rs",
+            "engines/vllm/src/state.rs",
+            "xtask/src/duplicate_helpers.rs",
+            "duplicate-helpers.toml",
+        ] {
+            assert!(
+                filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must match {path}"
+            );
+        }
+        for path in [
+            "README.md",
+            "docs/architecture.md",
+            "vendor/duplicate-helpers.toml",
+            "duplicate-helpers.toml.orig",
+        ] {
+            assert!(
+                !filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must not match {path}, or \
+                 the hook compiles xtask on commits it has nothing to say about"
+            );
+        }
+
+        let ci = read_workflow("ci.yml");
+        let step = named_step(
+            job_block(&ci, "clippy"),
+            "- name: Helper functions are not duplicated beyond duplicate-helpers.toml",
+        );
+        let code: Vec<&str> = step.lines().map(strip_comment).map(str::trim).collect();
+        assert!(
+            code.contains(&"run: cargo xtask check-duplicate-helpers"),
+            "the clippy job's duplicate-helpers step must run the strict check:\n{step}"
+        );
+        assert!(
+            code.contains(&"if: needs.changes.outputs.rust == 'true'"),
+            "the duplicate-helpers step must be gated on `needs.changes.outputs.rust == \
+             'true'`, like the other xtask checks in the clippy job:\n{step}"
+        );
+        assert!(
+            !code.iter().any(|line| line.contains("continue-on-error")),
+            "the duplicate-helpers step must not swallow the exit status:\n{step}"
+        );
+
+        let filters = paths_filters(&read_classify_action());
+        assert!(
+            filter_matches(paths_filter(&filters, "rust"), "duplicate-helpers.toml"),
+            "the `rust` path filter must include duplicate-helpers.toml, so a pull request that \
+             edits only the baseline re-runs the check"
         );
     }
 
@@ -12192,7 +12290,7 @@ permissions:
         let merged = [
             "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
             "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\vllm_therock_gpu_test.py --self-test",
+            "python .\\scripts\\triage_issue.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
@@ -12208,7 +12306,7 @@ permissions:
             "'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY",
             "cargo xtask e2e",
             "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "python .\\scripts\\release_readiness.py `",
+            "cargo xtask verify-dist `",
             "  --dist dist",
         ];
         assert!(

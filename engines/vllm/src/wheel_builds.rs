@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Result, anyhow, bail};
+use rocm_core::rocm_install::rocm_release_triple;
 
 use crate::discover_builds::{
     DiscoverVersion, VLLM_ROCM_DISCOVER_BUILD_TABLE, vllm_rocm_discover_build,
@@ -86,18 +87,8 @@ fn rocm_sdk_major_matches(recorded: &str, table_key: &str) -> bool {
 /// would reject a matching release. Comparing by leading `major.minor.patch`
 /// instead matches the release the table row actually covers.
 fn rocm_sdk_version_matches(recorded: &str, table_key: &str) -> bool {
-    fn release_triple(version: &str) -> Option<(u64, u64, u64)> {
-        let mut parts = version.trim().split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        let patch: String = parts
-            .next()?
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        Some((major, minor, patch.parse().ok()?))
-    }
-    release_triple(recorded).is_some_and(|version| Some(version) == release_triple(table_key))
+    rocm_release_triple(recorded)
+        .is_some_and(|version| Some(version) == rocm_release_triple(table_key))
 }
 
 /// How `install.rs`'s `install_vllm_with_uv` should install vLLM for a given target.
