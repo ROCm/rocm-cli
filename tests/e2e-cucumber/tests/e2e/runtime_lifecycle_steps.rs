@@ -981,6 +981,8 @@ async fn activate_current_restart_services(world: &mut E2eWorld) {
                 .await
                 .render("after the failed restart"),
         );
+    } else {
+        world.serve_host_state = None;
     }
     record(world, stdout, stderr, rc);
 }

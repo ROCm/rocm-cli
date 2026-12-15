@@ -2064,6 +2064,8 @@ async fn user_previews_vllm_low_vram_serve_plan(world: &mut E2eWorld) {
             .await
             .render("after the failed launch");
         world.serve_host_state = Some(format!("{before_launch}\n{at_failure}"));
+    } else {
+        world.serve_host_state = None;
     }
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);

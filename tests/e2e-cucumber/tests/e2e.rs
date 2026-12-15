@@ -89,7 +89,9 @@ pub struct E2eWorld {
     /// The device, listener and process state recorded around a launch or a
     /// restart that failed, for the step that asserts on the outcome to quote.
     /// Only the low-VRAM plan step (`user_previews_vllm_low_vram_serve_plan`) and
-    /// the runtime restart step (`activate_current_restart_services`) set it: a
+    /// the runtime restart step (`activate_current_restart_services`) set it, and
+    /// each clears it when its command succeeds, so a later failure never quotes
+    /// an earlier command's state: a
     /// `serve_and_wait` launch puts the same evidence in its own report, and the
     /// other launches that do not go through it are left as they were.
     pub serve_host_state: Option<String>,

@@ -531,11 +531,33 @@ pub fn audit_teardown_in_background(results_dir: PathBuf, scenario: String, stop
     let Some(handle) = spawn_audit(capture, results_dir, scenario, stop_outcomes) else {
         return;
     };
-    let mut pending = BACKGROUND_AUDITS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    pending.retain(|running| !running.is_finished());
+    register_audit(&BACKGROUND_AUDITS, handle);
+}
+
+/// Add `handle` to `registry`, first joining the threads in it that have already
+/// finished so a panic one of them ended with is reported rather than dropped.
+/// Returns how many of those had panicked.
+fn register_audit(registry: &Mutex<Vec<JoinHandle<()>>>, handle: JoinHandle<()>) -> usize {
+    let mut pending = registry.lock().unwrap_or_else(PoisonError::into_inner);
+    let (finished, running): (Vec<_>, Vec<_>) = std::mem::take(&mut *pending)
+        .into_iter()
+        .partition(JoinHandle::is_finished);
+    *pending = running;
     pending.push(handle);
+    finished
+        .into_iter()
+        .map(join_audit)
+        .filter(|clean| !clean)
+        .count()
+}
+
+/// Join an audit thread, saying so when it panicked. Whether it ended cleanly.
+fn join_audit(handle: JoinHandle<()>) -> bool {
+    let clean = handle.join().is_ok();
+    if !clean {
+        eprintln!("a teardown audit thread panicked");
+    }
+    clean
 }
 
 /// The thread [`audit_teardown_in_background`] starts, or `None` for a scenario
@@ -566,6 +588,10 @@ fn spawn_audit(
 
 /// Wait for every audit [`audit_teardown_in_background`] started, so the last
 /// scenarios' entries are in the log before the run ends.
+///
+/// Call it once, after every scenario's teardown has run (`run_suite` in
+/// `tests/e2e.rs` does, once the cucumber run returns): an audit started after
+/// it is not waited for.
 pub fn finish_background_audits() {
     let pending = std::mem::take(
         &mut *BACKGROUND_AUDITS
@@ -573,12 +599,9 @@ pub fn finish_background_audits() {
             .unwrap_or_else(PoisonError::into_inner),
     );
     for handle in pending {
-        if handle.join().is_err() {
-            eprintln!("a teardown audit thread panicked");
-        }
+        join_audit(handle);
     }
 }
-
 /// The file in the results directory that [`append_audit_entry`] writes.
 const AUDIT_LOG_NAME: &str = "host-state.log";
 
@@ -1221,6 +1244,36 @@ mod tests {
         finish_background_audits();
         let text = log_of(&results).expect("the stop failure is recorded");
         assert!(text.contains(STOP_FAILED), "{text}");
+    }
+
+    #[test]
+    fn a_panicked_audit_is_reported_when_the_next_one_registers_not_dropped() {
+        let registry = Mutex::new(Vec::new());
+        let panicked = spawn_audit(
+            || panic!("the snapshot panicked"),
+            std::env::temp_dir(),
+            "s".to_owned(),
+            format!("vllm-x: {STOP_FAILED} (rc=1)"),
+        )
+        .expect("a thread");
+        while !panicked.is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(register_audit(&registry, panicked), 0);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let still_running = std::thread::spawn(move || {
+            let _ = hold.recv();
+        });
+        assert_eq!(
+            register_audit(&registry, still_running),
+            1,
+            "the earlier panic is counted once, when its handle is reaped"
+        );
+        release.send(()).expect("thread is waiting");
+        let remaining = std::mem::take(&mut *registry.lock().expect("registry"));
+        for handle in remaining {
+            let _ = handle.join();
+        }
     }
 
     /// A probe that exits 0 while a process it started still holds its stdout
