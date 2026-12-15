@@ -357,7 +357,9 @@ fn open_service_log(log_path: &Path, log_mode: LogMode) -> Result<fs::File> {
 ///
 /// Shared by both waits -- the `lemonade status` poll here and the `/v1/models`
 /// poll in [`crate::direct_llama`] -- because the question is the same one and
-/// the answer has to read the same way in both failures.
+/// the answer has to read the same way in both failures: both report an exited
+/// server's log tail through [`quoted_startup_log_tail`], so the untrusted
+/// child log is sanitized identically whichever wait caught the failure.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ServerProcess {
     Running,
@@ -772,12 +774,12 @@ pub(crate) fn wait_for_lemonade_cli_status_with_parent(
                 "Lemonade server did not become ready: the server exited ({status}) before it \
                  answered (last readiness check: {}); {}",
                 last_status.unwrap_or_else(|| "not checked".to_owned()),
-                summarize_startup_log_tail(log_path, STARTUP_FAILURE_LOG_TAIL_LINES)
+                quoted_startup_log_tail(log_path, STARTUP_FAILURE_LOG_TAIL_LINES)
             );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let startup_log_summary = summarize_startup_log_tail(log_path, STARTUP_FAILURE_LOG_TAIL_LINES);
+    let startup_log_summary = quoted_startup_log_tail(log_path, STARTUP_FAILURE_LOG_TAIL_LINES);
     bail!(
         "Lemonade server did not become ready: {}; {}",
         last_status.unwrap_or_else(|| "not checked".to_owned()),
@@ -806,6 +808,37 @@ pub(crate) fn summarize_startup_log_tail(log_path: Option<&Path>, limit: usize) 
             log_path.display()
         ),
     }
+}
+
+/// [`summarize_startup_log_tail`], sanitized for a failure message exactly as
+/// [`backend_probe`](crate::backend_probe)'s `quoted_output` sanitizes a probe
+/// run's output, and for the same reason: the log is the child's own and
+/// therefore untrusted (a server prints model-file metadata, and a progress
+/// bar, at load). Each line is reduced to its last non-blank `\r`-delimited
+/// frame, stripped of whole terminal escape sequences via
+/// [`rocm_core::strip_terminal_control_sequences`], and capped at
+/// [`QUOTED_CHILD_OUTPUT_LINE_CHARS`].
+///
+/// Both of this crate's readiness waits read a startup log this way -- this
+/// one, for the `lemonade status` poll, and
+/// [`crate::direct_llama::quoted_log_tail`], for the `/v1/models` poll, which
+/// calls this with its own line limit rather than re-implementing the
+/// sanitizing.
+pub(crate) fn quoted_startup_log_tail(log_path: Option<&Path>, limit: usize) -> String {
+    summarize_startup_log_tail(log_path, limit)
+        .lines()
+        .map(|line| {
+            let frame = line
+                .rsplit('\r')
+                .find(|part| !part.trim().is_empty())
+                .unwrap_or(line);
+            rocm_core::strip_terminal_control_sequences(frame)
+                .chars()
+                .take(QUOTED_CHILD_OUTPUT_LINE_CHARS)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn lemonade_pull_args(host: &str, port: u16, checkpoint_ref: &str) -> Vec<String> {
@@ -2249,6 +2282,81 @@ helper line
             "a running server must not be reported as gone: {error}"
         );
         assert!(error.contains("did not become ready"), "{error}");
+    }
+
+    /// The log tail this wait's early-exit `bail!` shows is the child's own and
+    /// therefore untrusted, exactly like the `/v1/models` wait's is
+    /// (`direct_llama::quoted_log_tail`, which this sanitizing now lives
+    /// alongside as `quoted_startup_log_tail`): whole escape sequences and an
+    /// earlier `\r`-redrawn progress frame must not reach the failure message.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_servers_log_tail_is_sanitized_before_it_reaches_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = never_ready_runtime(dir.path());
+        let log_path = dir.path().join("lemond.log");
+        std::fs::write(
+            &log_path,
+            "\x1b[2Jevil\x1b]0;title\x07\nDownloading: 10%\rDownloading: 100%\x1b[0m\n",
+        )
+        .unwrap();
+
+        let error = wait_for_lemonade_cli_status_with_parent(
+            &manifest,
+            "127.0.0.1",
+            1,
+            Duration::from_mins(2),
+            Some(&log_path),
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+            &mut || ServerProcess::Exited(describe_exit_code(134)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("evil"), "{error}");
+        assert!(error.contains("Downloading: 100%"), "{error}");
+        assert!(
+            !error.contains("Downloading: 10%"),
+            "{error}: an earlier \\r-redrawn frame leaked into the failure"
+        );
+        assert!(
+            !error.contains('\u{1b}'),
+            "{error}: a raw escape byte reached the failure message"
+        );
+    }
+
+    /// The other `bail!` site -- the pre-existing timeout, reached when the
+    /// server never reports itself exited -- gets the same sanitizing. Without
+    /// it this wait's doc comment's claim that both waits "read the same way in
+    /// both failures" is false for this branch too, not only the early exit
+    /// above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_timeout_bail_sanitizes_its_log_tail_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = never_ready_runtime(dir.path());
+        let log_path = dir.path().join("lemond.log");
+        std::fs::write(&log_path, "\x1b[2Jevil\x1b]0;title\x07\n").unwrap();
+
+        let error = wait_for_lemonade_cli_status_with_parent(
+            &manifest,
+            "127.0.0.1",
+            1,
+            Duration::from_millis(700),
+            Some(&log_path),
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+            &mut || ServerProcess::Running,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("evil"), "{error}");
+        assert!(
+            !error.contains('\u{1b}'),
+            "{error}: a raw escape byte reached the failure message"
+        );
     }
 
     /// A child this process spawned and reaped reads as exited, with the code

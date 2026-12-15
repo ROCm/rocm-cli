@@ -394,10 +394,21 @@ fn quoted_output(output: &str) -> String {
 /// devices only, so this should never fire -- but "should never" is how the CPU
 /// fallback this refusal exists to prevent would get through, and the cost of
 /// excluding it is one comparison.
+///
+/// The output is the same untrusted child process's as [`quoted_output`]
+/// renders, so it gets the same treatment before anything in it is compared
+/// literally: stripped of escape sequences via
+/// [`rocm_core::strip_terminal_control_sequences`] line by line. Without it, a
+/// backend whose output inherits a `FORCE_COLOR`/`CLICOLOR_FORCE` from the
+/// parent environment can wrap the heading or a device line in ANSI codes that
+/// break `ends_with("Available devices:")` or the `name:rest` split below --
+/// which reads as "started but listed no GPU device" and refuses a backend
+/// whose GPU is actually fine.
 pub(crate) fn parse_listed_gpu_devices(output: &str) -> Vec<String> {
     let mut devices = Vec::new();
     let mut in_listing = false;
-    for line in output.lines() {
+    for raw_line in output.lines() {
+        let line = rocm_core::strip_terminal_control_sequences(raw_line);
         if line.trim_end().ends_with("Available devices:") {
             in_listing = true;
             continue;
@@ -590,6 +601,22 @@ Available devices:
             parse_listed_gpu_devices(listing).is_empty(),
             "a CPU device must never satisfy the GPU-required policy"
         );
+    }
+
+    /// The reported bug: a backend whose output inherits `FORCE_COLOR` (or
+    /// similar) from the parent environment wraps the heading and device line
+    /// in ANSI SGR codes. A literal `ends_with("Available devices:")` match
+    /// on that raw line actually ends with the colour-reset escape, so the
+    /// listing would never be recognised at all without stripping first --
+    /// which fails closed into the exact false "no GPU device" refusal B1
+    /// describes, worse than the crash this probe exists to catch.
+    #[test]
+    fn a_colour_wrapped_heading_and_device_line_are_still_recognised() {
+        let listing = "\
+\u{1b}[32mAvailable devices:\u{1b}[0m
+  \u{1b}[1mVulkan0\u{1b}[0m: AMD Radeon(TM) Graphics (16384 MiB, 15360 MiB free)
+";
+        assert_eq!(parse_listed_gpu_devices(listing), vec!["Vulkan0"]);
     }
 
     #[test]

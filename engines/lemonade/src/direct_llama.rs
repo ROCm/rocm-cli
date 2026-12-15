@@ -14,10 +14,10 @@ use std::time::Duration;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
 use crate::llamacpp_backend::{backend_server_dirs, find_llama_server_binary_for_backend};
 use crate::process::{
-    LemonadeProcessEnvironment, LogMode, QUOTED_CHILD_OUTPUT_LINE_CHARS, ServerProcess,
-    apply_environment_vars, describe_exit_status, hide_child_console_window,
-    lemonade_process_environment_vars, query_chat_smoke_endpoint, run_lemonade_pull_with_parent,
-    spawn_lemond_with_parent, summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
+    LemonadeProcessEnvironment, LogMode, ServerProcess, apply_environment_vars,
+    describe_exit_status, hide_child_console_window, lemonade_process_environment_vars,
+    query_chat_smoke_endpoint, quoted_startup_log_tail, run_lemonade_pull_with_parent,
+    spawn_lemond_with_parent, wait_for_lemonade_cli_status_with_parent,
 };
 use crate::runtime_dir::ParentRuntimeEnvironment;
 use crate::state::{
@@ -751,30 +751,16 @@ fn wait_for_openai_models_ready(
     }
 }
 
-/// The server log's tail for a readiness failure. The log is untrusted (a server
-/// prints model-file metadata at load), so each line is reduced to its last
-/// non-blank `\r`-delimited frame (a progress bar redraws one line that way),
-/// stripped of whole terminal escape sequences by
-/// `rocm_core::terminal::strip_terminal_control_sequences`, and capped at
-/// [`QUOTED_CHILD_OUTPUT_LINE_CHARS`], before it reaches a terminal or the
-/// service log. Credential redaction (`redact_log_line` in
-/// `apps/rocm/src/serve_progress.rs`) is done where the CLI shows a log, not
-/// here.
+/// The server log's tail for a readiness failure: [`quoted_startup_log_tail`]
+/// at this wait's own line limit. The sanitizing itself -- stripping whole
+/// terminal escape sequences, collapsing `\r`-redrawn progress frames, capping
+/// line length -- lives there now, alongside `summarize_startup_log_tail`, so
+/// the `lemonade status` poll's own readiness failure in [`crate::process`]
+/// gets the same untrusted-log treatment rather than reimplementing it.
+/// Credential redaction (`redact_log_line` in `apps/rocm/src/serve_progress.rs`)
+/// is done where the CLI shows a log, not here.
 pub(crate) fn quoted_log_tail(log_path: Option<&Path>) -> String {
-    summarize_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
-        .lines()
-        .map(|line| {
-            let frame = line
-                .rsplit('\r')
-                .find(|part| !part.trim().is_empty())
-                .unwrap_or(line);
-            rocm_core::terminal::strip_terminal_control_sequences(frame)
-                .chars()
-                .take(QUOTED_CHILD_OUTPUT_LINE_CHARS)
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    quoted_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
 }
 
 /// Size of the file at `path`: the only progress signal a server writing to a log
@@ -1322,7 +1308,7 @@ fn filter_ggufs_by_variant(mut ggufs: Vec<PathBuf>, variant: Option<&str>) -> Ve
 mod tests {
     use super::*;
     use crate::install::platform_binary_name;
-    use crate::process::models_payload_has_ready_model;
+    use crate::process::{QUOTED_CHILD_OUTPUT_LINE_CHARS, models_payload_has_ready_model};
     use crate::test_support::scratch_dir;
     use crate::{DEFAULT_MODEL, LLAMACPP_RECIPE};
     use rocm_engine_protocol::EngineRecipeHint;
