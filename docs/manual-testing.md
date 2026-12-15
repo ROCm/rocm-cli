@@ -878,7 +878,7 @@ Expected result:
 
 - The command picks the first free port in `11435`-`11535` instead of failing
   or always landing on `11435`. On a machine where other runs share the network,
-  `ROCM_CLI_SERVE_PORT_RANGE=<first>-<last>` makes it scan that window instead.
+  `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` makes it scan that window instead.
 - `rocm services` shows the launched service bound to the port it picked, and
   the deployment summary's endpoint matches it.
 

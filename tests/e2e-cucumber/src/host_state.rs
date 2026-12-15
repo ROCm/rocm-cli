@@ -25,6 +25,7 @@
 //! missing tool is not read as "nothing is running"; other platforms report both
 //! probes unread.
 
+use crate::port_block::PortBlock;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -37,7 +38,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// `DEFAULT_BASE` and `UNCLAIMED_SCAN_LAST` in `port_block.rs` mirror.
 ///
 /// Only a diagnostic filter: a value that drifted from the product would narrow
-/// the listing, not change any scenario's outcome.
+/// the listing, not change any scenario's outcome. A lane that claims a port
+/// block (`E2E_PORT_BASE`, see [`PortBlock`]) has its block watched as well, since
+/// its serves do not use these ports.
 const SERVE_PORTS: std::ops::RangeInclusive<u16> = 11435..=11535;
 
 /// Other ports a scenario's engine or the CLI's built-in assistant can hold:
@@ -147,11 +150,12 @@ impl HostState {
     #[must_use]
     pub fn render(&self, label: &str) -> String {
         format!(
-            "host state {label} (unix {}s)\n  listeners on {}-{} and {}:\n{}\n  engine processes \
+            "host state {label} (unix {}s)\n  listeners on {}-{}{} and {}:\n{}\n  engine processes \
              (pid ppid state age_s command):\n{}",
             self.taken_at_unix_secs,
             SERVE_PORTS.start(),
             SERVE_PORTS.end(),
+            claimed_block_note(),
             OTHER_ENGINE_PORTS.map(|port| port.to_string()).join(", "),
             self.listeners.render(),
             self.processes.render(),
@@ -173,7 +177,20 @@ fn unread(reason: &str) -> HostState {
 /// an engine or the built-in assistant holds.
 #[must_use]
 fn is_watched_port(port: u16) -> bool {
-    SERVE_PORTS.contains(&port) || OTHER_ENGINE_PORTS.contains(&port)
+    SERVE_PORTS.contains(&port)
+        || OTHER_ENGINE_PORTS.contains(&port)
+        || PortBlock::current().contains(port)
+}
+
+/// `, <first>-<last>` naming the lane's block when it lies outside
+/// [`SERVE_PORTS`], else nothing, so the report says which ports were watched.
+fn claimed_block_note() -> String {
+    let block = PortBlock::current();
+    if SERVE_PORTS.contains(&block.base()) && SERVE_PORTS.contains(&block.last()) {
+        String::new()
+    } else {
+        format!(", {}-{}", block.base(), block.last())
+    }
 }
 
 /// The state name of a socket that lingers after its owner closed it. It holds

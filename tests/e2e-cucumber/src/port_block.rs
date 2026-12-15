@@ -179,6 +179,12 @@ impl PortBlock {
         self.base + (BLOCK_LEN - 1)
     }
 
+    /// Whether `port` is one of the block's ports.
+    #[must_use]
+    pub const fn contains(self, port: u16) -> bool {
+        port >= self.base && port <= self.last()
+    }
+
     /// The port every GPU serve scenario pins, which an automatic serve tries first.
     #[must_use]
     pub const fn serve_port(self) -> u16 {
@@ -267,6 +273,14 @@ mod tests {
                 "the CLI's own window, stated so an ambient value cannot move it"
             );
         }
+    }
+
+    #[test]
+    fn contains_is_exactly_the_blocks_ports() {
+        let claimed = block(Some("12040"));
+        assert!(!claimed.contains(12_039));
+        assert!(claimed.contains(12_040) && claimed.contains(12_059));
+        assert!(!claimed.contains(12_060));
     }
 
     #[test]
