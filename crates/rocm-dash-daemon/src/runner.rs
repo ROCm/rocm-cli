@@ -1223,7 +1223,8 @@ pub(crate) fn instance_from_discovered(svc: &DiscoveredService) -> Instance {
 /// preserving live collector-owned fields from the existing state when the
 /// identity is unchanged.
 ///
-/// **Discovery metadata wins** (model name, GPU ids, port, status, launch args).
+/// **Discovery metadata wins** (model name, GPU ids, port, status, launch args, the
+/// backend's ROCm version).
 /// **Collector-owned fields survive** (KV/running/waiting, gen_tps, observation
 /// metadata, tokens_per_watt, TTFT/TPOT). Passing `existing = None` — on a new
 /// identity or after an endpoint change — starts the instance with all-None live

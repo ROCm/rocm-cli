@@ -33,6 +33,14 @@ use crate::{normalize_runtime_path_for_host, normalize_runtime_path_for_storage}
 /// re-probe what an engine already verified.
 pub const INFERENCE_VERIFIED_STATE_KEY: &str = "inference_verified_at_unix_ms";
 
+/// Engine state-file key naming the ROCm version the engine pinned for its GPU backend.
+///
+/// Written by the engine when it reports the server ready and adopted by
+/// [`ManagedServiceRecord::refresh_from_engine_state`] into
+/// [`ManagedServiceRecord::backend_rocm_version`]. A `null` says the backend has no
+/// such version, which clears what an earlier run of the same service published.
+pub const BACKEND_ROCM_VERSION_STATE_KEY: &str = "backend_rocm_version";
+
 /// Engine state-file key recording the last inference probe attempt.
 pub const INFERENCE_PROBE_ATTEMPTED_STATE_KEY: &str = "inference_probe_attempted_at_unix_ms";
 
@@ -58,6 +66,19 @@ pub struct ManagedServiceRecord {
     /// [`Self::served_model_name`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model_id: Option<String>,
+    /// The ROCm version Lemonade pinned for its GPU backend, adopted from the
+    /// engine state file ([`BACKEND_ROCM_VERSION_STATE_KEY`]) when the engine
+    /// reports its server ready, the active runtime's version or not. Each start of
+    /// the service publishes its own, and [`Self::reset_for_restart`] clears the old
+    /// one when a restart is recorded. What adopts it is any `rocm` command that
+    /// loads the record (`rocm serve`, `rocm services`), not the `rocmd` supervisor,
+    /// so after a restart or recovery the record, and so the dashboard, has none
+    /// until the next such load. A stopped or failed record keeps what its last run
+    /// published. Shown by `rocm serve`, `rocm services list` and the dashboard,
+    /// which all read it from here. `None` until the engine has reported, on records
+    /// written before this field existed, and for engines that report none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_rocm_version: Option<String>,
     pub host: String,
     pub port: u16,
     pub endpoint_url: String,
@@ -280,6 +301,7 @@ impl ManagedServiceRecord {
             model_ref: model_ref.into(),
             canonical_model_id: canonical_model_id.into(),
             served_model_id: None,
+            backend_rocm_version: None,
             host,
             port,
             mode: mode.into(),
@@ -345,6 +367,10 @@ impl ManagedServiceRecord {
         // died with the previous run.
         self.anthropic_endpoint_url = None;
         self.anthropic_endpoint_mode = None;
+        // Likewise the backend the old process reported: the new one publishes its own
+        // when it is ready, and a record that is being restarted names none until a
+        // `rocm` load adopts it, which is better than naming the old process's.
+        self.backend_rocm_version = None;
         // A relaunch is no longer the stop that was settled under it, and it is
         // published now, so it is no longer waiting to be.
         self.settled_stop_unix_ms = None;
@@ -481,6 +507,14 @@ impl ManagedServiceRecord {
         self.engine_state_path = normalize_runtime_path_for_host(&self.engine_state_path);
     }
 
+    /// Adopt what the engine's state file reports onto this record, and say whether
+    /// the caller should write the record back: the status moved, or the engine
+    /// published a different `backend_rocm_version`. The latter counts because the
+    /// dashboard daemon reads the manifest file alone, and a launch's own `ready`
+    /// write lands before any refresh sees the version, so without it the version
+    /// would reach `rocm serve` and `rocm services list` (which refresh in memory on
+    /// every load) and never the dashboard. The other adopted fields are not
+    /// written back on their own.
     pub fn refresh_from_engine_state(&mut self) -> Result<bool> {
         if !matches!(
             self.status.as_str(),
@@ -544,6 +578,16 @@ impl ManagedServiceRecord {
         {
             self.served_model_id = Some(served.to_owned());
         }
+        // Present-but-null is an answer ("this backend has no ROCm version") that
+        // replaces whatever an earlier run published; absent is no answer, so the
+        // value is kept.
+        let version_before = self.backend_rocm_version.clone();
+        if let Some(reported) = state.get(BACKEND_ROCM_VERSION_STATE_KEY) {
+            self.backend_rocm_version = reported
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned);
+        }
         // Adopt the engine server PID together with ITS OWN start-time token so
         // a later stop verifies the server process, not the launcher. The ticks
         // key must match the PID key: `server_pid`↔`server_start_ticks`,
@@ -599,7 +643,7 @@ impl ManagedServiceRecord {
             self.anthropic_endpoint_url = Some(url);
             self.anthropic_endpoint_mode = published(ANTHROPIC_ENDPOINT_MODE_STATE_KEY);
         }
-        Ok(self.status != previous)
+        Ok(self.status != previous || self.backend_rocm_version != version_before)
     }
 
     /// Whether this record still reserves its port: the sole definition of
@@ -847,6 +891,128 @@ mod tests {
 
         let record = refresh_from_state("no-anthropic", &serde_json::json!({ "status": "ready" }));
         assert_eq!(record.anthropic_endpoint_url, None);
+    }
+
+    /// The engine publishes the ROCm version of its backend in its state file, and the
+    /// record follows it: a later publication replaces an earlier one, a `null`
+    /// clears it (the service came back on a backend with no such version), a state
+    /// that says nothing keeps what was there, and a restart clears it until the
+    /// new process publishes its own.
+    #[test]
+    fn the_backend_rocm_version_follows_what_the_engine_publishes() {
+        let published = |version: serde_json::Value| {
+            refresh_from_state(
+                "backend-rocm-version",
+                &serde_json::json!({ "status": "ready", BACKEND_ROCM_VERSION_STATE_KEY: version }),
+            )
+        };
+        let record = published(serde_json::json!("7.13.0"));
+        assert_eq!(record.backend_rocm_version.as_deref(), Some("7.13.0"));
+
+        // Blank is no version.
+        assert_eq!(
+            published(serde_json::json!("  ")).backend_rocm_version,
+            None
+        );
+
+        let mut record = probe_test_record(11441);
+        record.status = "running".to_owned();
+        record.backend_rocm_version = Some("7.13.0".to_owned());
+        let dir = std::env::temp_dir().join(format!(
+            "rocm-core-backend-rocm-{}-{}",
+            std::process::id(),
+            crate::unix_time_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+        record.engine_state_path = state_path.clone();
+        let write_state = |state: serde_json::Value| {
+            fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        };
+        write_state(serde_json::json!({ "status": "ready" }));
+        record.refresh_from_engine_state().unwrap();
+        assert_eq!(
+            record.backend_rocm_version.as_deref(),
+            Some("7.13.0"),
+            "a state file that says nothing keeps the recorded version"
+        );
+        write_state(serde_json::json!({ "status": "ready", BACKEND_ROCM_VERSION_STATE_KEY: null }));
+        record.refresh_from_engine_state().unwrap();
+        assert_eq!(
+            record.backend_rocm_version, None,
+            "a null clears what an earlier run published"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut restarted = probe_test_record(11442);
+        restarted.backend_rocm_version = Some("7.13.0".to_owned());
+        restarted.reset_for_restart();
+        assert_eq!(restarted.backend_rocm_version, None);
+    }
+
+    /// The launch's own `ready` write lands before the engine's state file names the
+    /// version, so by the time it is adopted the status has not moved. The adoption
+    /// has to ask for a write-back on its own, or the manifest the dashboard daemon
+    /// reads never carries it.
+    #[test]
+    fn adopting_a_new_backend_rocm_version_asks_for_the_record_to_be_written() {
+        let mut record = probe_test_record(11443);
+        record.status = "ready".to_owned();
+        let dir = std::env::temp_dir().join(format!(
+            "rocm-core-backend-rocm-write-{}-{}",
+            std::process::id(),
+            crate::unix_time_millis()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        record.engine_state_path = dir.join("state.json");
+        fs::write(
+            &record.engine_state_path,
+            serde_json::to_vec(&serde_json::json!({
+                "status": "ready",
+                BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            record.refresh_from_engine_state().unwrap(),
+            "a ready record that adopts a version is to be written back"
+        );
+        assert_eq!(record.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert!(
+            !record.refresh_from_engine_state().unwrap(),
+            "adopting the same version again changes nothing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A record carries the version it was given across a write, and a record written
+    /// before the field existed (or by an engine that reports none) reads back as
+    /// naming none, so an upgrade never invents a version for a service it did not
+    /// record one for.
+    #[test]
+    fn the_backend_rocm_version_survives_a_write_and_older_records_name_none() {
+        let mut record = probe_test_record(11439);
+        record.backend_rocm_version = Some("7.13.0".to_owned());
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["backend_rocm_version"], "7.13.0");
+        let read: ManagedServiceRecord = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(read.backend_rocm_version.as_deref(), Some("7.13.0"));
+
+        let mut older = json;
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("backend_rocm_version");
+        let read: ManagedServiceRecord = serde_json::from_value(older).unwrap();
+        assert_eq!(read.backend_rocm_version, None);
+
+        let unreported = serde_json::to_value(probe_test_record(11440)).unwrap();
+        assert!(
+            unreported.get("backend_rocm_version").is_none(),
+            "{unreported}"
+        );
     }
 
     /// A container engine serves under a different name than the image it pulls;
