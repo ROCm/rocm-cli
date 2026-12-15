@@ -353,8 +353,8 @@ pub fn archive_service_log(serve_stdout: &str, results_dir: &Path, scenario: &st
 /// reader needs it.
 ///
 /// Collected as a struct rather than passed positionally because the fields are
-/// six interchangeable strings, and getting two of them the wrong way round
-/// would silently mislabel the evidence in a report nobody can cross-check.
+/// interchangeable strings, and getting two of them the wrong way round would
+/// silently mislabel the evidence in a report nobody can cross-check.
 #[derive(Debug, Clone, Copy)]
 pub struct ServeAttempt<'a> {
     /// One line saying what went wrong, including the invocation and exit code.

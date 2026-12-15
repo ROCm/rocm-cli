@@ -1135,26 +1135,22 @@ fn stop_managed_services(
 /// (`.github/scripts/gpu-preflight.sh` calling `scripts/reclaim-gpu.sh
 /// --assert-clear`) runs once before the suite starts. Entries land in
 /// `host-state.log` in the results directory, which CI uploads, so the engine
-/// that outlived a scenario is named next to the scenario. It reads the host
-/// once, right after the stops, so an engine that is still exiting shows up; the
-/// next serve step's own listing (`ensure_serve_port_free`) says whether it was
-/// gone by then. A scenario that launched nothing is skipped before the host is
-/// read, which is most of them.
+/// that outlived a scenario is named next to the scenario. The host is read once,
+/// right after the stops, so an engine that is still exiting shows up; the next
+/// serve step's own listing (`ensure_serve_port_free`) says whether it was gone
+/// by then. A scenario that launched nothing is skipped before the host is read,
+/// which is most of them.
+///
+/// The read happens on a thread of its own (see
+/// `e2e_cucumber::host_state::audit_teardown_in_background`): this runs in a
+/// `Drop`, on the thread the whole suite is polled on. `run_suite` waits for
+/// the threads still running once the run is over.
 fn audit_teardown(scenario: Option<&str>, stop_outcomes: &str) {
-    if e2e_cucumber::host_state::launched_nothing(stop_outcomes) {
-        return;
-    }
-    let state = e2e_cucumber::host_state::capture();
-    let Some(entry) = e2e_cucumber::host_state::teardown_audit_entry(
-        scenario.unwrap_or("scenario"),
-        stop_outcomes,
-        &state,
-    ) else {
-        return;
-    };
-    if let Err(error) = e2e_cucumber::host_state::append_audit_entry(&results_path(), &entry) {
-        eprintln!("teardown audit could not be written: {error}");
-    }
+    e2e_cucumber::host_state::audit_teardown_in_background(
+        results_path(),
+        scenario.unwrap_or("scenario").to_owned(),
+        stop_outcomes.to_owned(),
+    );
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
@@ -2219,6 +2215,9 @@ async fn run_suite() {
             }
         });
     let summary = e2e_cucumber::harness_diagnostics::run_or_record(&dir, cucumber_run).await;
+    // The last scenarios' teardown audits may still be reading the host; the
+    // artifact upload must not miss their entries.
+    e2e_cucumber::host_state::finish_background_audits();
 
     // Generate the HTML report before exiting so the artifact still uploads on
     // failure.

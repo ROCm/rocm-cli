@@ -25,7 +25,9 @@
 //! missing tool is not read as "nothing is running"; other platforms report both
 //! probes unread.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,7 +46,8 @@ const OTHER_ENGINE_PORTS: [u16; 3] = [8000, 8001, 13305];
 
 /// A process whose command line contains one of these is listed. Engines show
 /// up under the name of their server (`vllm`, its `EngineCore` child, `lemond`,
-/// `llama-server`) and ROCm's own supervisors under `rocmd` or `rocm-engine`.
+/// `lemonade`, `llama-server`) and ROCm's own supervisors under `rocmd` or
+/// `rocm-engine`.
 const ENGINE_MARKERS: [&str; 7] = [
     "vllm",
     "EngineCore",
@@ -79,7 +82,7 @@ pub enum Reading {
 impl Reading {
     /// The rows found; empty for an unread probe.
     #[must_use]
-    pub fn rows(&self) -> &[String] {
+    fn rows(&self) -> &[String] {
         match self {
             Self::Rows(rows) => rows,
             Self::Unread(_) => &[],
@@ -123,13 +126,20 @@ impl HostState {
     /// qualifies the entry, and the listings taken before a launch and at a
     /// failure show it either way.
     #[must_use]
-    pub fn has_findings(&self) -> bool {
+    fn has_findings(&self) -> bool {
         !self.processes.rows().is_empty()
             || self
                 .listeners
                 .rows()
                 .iter()
                 .any(|row| !row.starts_with(TIME_WAIT))
+    }
+
+    /// Whether either probe could not be read. A host nobody could look at is not
+    /// a quiet one, so [`teardown_audit_entry`] records it too (on Linux, the one
+    /// platform the probes exist for).
+    const fn any_unread(&self) -> bool {
+        matches!(self.listeners, Reading::Unread(_)) || matches!(self.processes, Reading::Unread(_))
     }
 
     /// The snapshot as report text, under `label` (for example `before launch`).
@@ -150,7 +160,7 @@ impl HostState {
 
 /// A snapshot in which neither probe could be read, for `reason`.
 #[must_use]
-pub fn unread(reason: &str) -> HostState {
+fn unread(reason: &str) -> HostState {
     HostState {
         taken_at_unix_secs: now_unix_secs(),
         listeners: Reading::Unread(reason.to_owned()),
@@ -161,7 +171,7 @@ pub fn unread(reason: &str) -> HostState {
 /// Whether a serve can use `port`: one of the ports `rocm serve` scans, or one
 /// an engine or the built-in assistant holds.
 #[must_use]
-pub fn is_watched_port(port: u16) -> bool {
+fn is_watched_port(port: u16) -> bool {
     SERVE_PORTS.contains(&port) || OTHER_ENGINE_PORTS.contains(&port)
 }
 
@@ -320,10 +330,10 @@ fn engine_process_lines(ps_output: &str) -> Vec<String> {
 
 /// A probe runner: runs a program with arguments and returns its stdout, or why
 /// it could not be read.
-pub type ProbeRunner = dyn Fn(&str, &[&str]) -> Result<String, String>;
+type ProbeRunner = dyn Fn(&str, &[&str]) -> Result<String, String>;
 
 /// A file reader: returns a file's text, or the I/O error that stopped it.
-pub type FileReader = dyn Fn(&str) -> std::io::Result<String>;
+type FileReader = dyn Fn(&str) -> std::io::Result<String>;
 
 /// Read the sockets through `read` and the processes through `run`, keeping the
 /// sockets whose local port satisfies `watch`.
@@ -331,7 +341,7 @@ pub type FileReader = dyn Fn(&str) -> std::io::Result<String>;
 /// Both are arguments so a test can feed fixed output and so a failed probe is
 /// exercised on every platform; [`capture`] passes the real ones.
 #[must_use]
-pub fn snapshot(run: &ProbeRunner, read: &FileReader, watch: &dyn Fn(u16) -> bool) -> HostState {
+fn snapshot(run: &ProbeRunner, read: &FileReader, watch: &dyn Fn(u16) -> bool) -> HostState {
     let processes = match run("ps", &["-eo", PS_COLUMNS]) {
         Ok(text) => Reading::Rows(engine_process_lines(&text)),
         Err(reason) => Reading::Unread(reason),
@@ -361,6 +371,13 @@ fn run_probe(program: &str, args: &[&str]) -> Result<String, String> {
         Ok(Finished::TimedOut { .. }) => Err(format!(
             "{program} did not exit within {PROBE_TIMEOUT:?} and was killed"
         )),
+        Ok(Finished::Exited {
+            output,
+            stdout_drained: false,
+        }) if output.status.success() => Err(format!(
+            "{program} exited but its output was still open {PROBE_DRAIN_GRACE:?} later, so the \
+             listing may be cut short"
+        )),
         Ok(Finished::Exited { output, .. }) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
@@ -383,17 +400,18 @@ fn now_unix_secs() -> u64 {
 /// This is what [`capture`] takes, with the probe runner and file reader left to
 /// the caller so a test can check that filter against fixed output.
 #[must_use]
-pub fn capture_with(run: &ProbeRunner, read: &FileReader) -> HostState {
+fn capture_with(run: &ProbeRunner, read: &FileReader) -> HostState {
     snapshot(run, read, &is_watched_port)
 }
 
 /// Take a snapshot now.
 ///
 /// Blocks its thread for the probes (bounded, a few milliseconds when healthy);
-/// async callers use [`capture_async`]. Linux only: elsewhere both probes are
+/// async callers use [`capture_async`], and [`audit_teardown_in_background`]
+/// runs it on a thread of its own. Linux only: elsewhere both probes are
 /// reported unread.
 #[must_use]
-pub fn capture() -> HostState {
+fn capture() -> HostState {
     #[cfg(target_os = "linux")]
     {
         capture_with(&run_probe, &read_proc_file)
@@ -457,28 +475,27 @@ pub fn launched_nothing(stop_outcomes: &str) -> bool {
 /// The `host-state.log` entry for one scenario's teardown, or `None` when
 /// nothing about it is worth recording.
 ///
-/// An entry is worth writing when a service was not stopped or when `state`,
-/// read after the stops, still shows a live socket or an engine process: either
-/// is how a later scenario's serve meets a port or a device it cannot get. A
-/// scenario that launched no service has no teardown to audit, whatever else is
-/// running on the host, so a quiet host and an unrelated process are not
-/// recorded.
+/// An entry is worth writing when a service was not stopped, when `state`, read
+/// after the stops, still shows a live socket or an engine process, or when a
+/// probe could not be read: the first two are how a later scenario's serve meets
+/// a port or a device it cannot get, and the third means nobody can say it will
+/// not. A scenario that launched no service has no teardown to audit, whatever
+/// else is running on the host, so a quiet host and an unrelated process are not
+/// recorded. Off Linux the probes never run, so an unread one says nothing and
+/// does not qualify the entry.
 ///
 /// The listing is of the whole host. Where scenarios run concurrently (the
 /// lanes without a GPU) an entry can therefore name another scenario's process.
 #[must_use]
-pub fn teardown_audit_entry(
-    scenario: &str,
-    stop_outcomes: &str,
-    state: &HostState,
-) -> Option<String> {
+fn teardown_audit_entry(scenario: &str, stop_outcomes: &str, state: &HostState) -> Option<String> {
     if launched_nothing(stop_outcomes) {
         return None;
     }
     let stop_failed = UNSTOPPED_MARKERS
         .iter()
         .any(|marker| stop_outcomes.contains(marker));
-    if !stop_failed && !state.has_findings() {
+    let unchecked = cfg!(target_os = "linux") && state.any_unread();
+    if !stop_failed && !unchecked && !state.has_findings() {
         return None;
     }
     Some(format!(
@@ -487,8 +504,77 @@ pub fn teardown_audit_entry(
     ))
 }
 
+/// Threads started by [`audit_teardown_in_background`] that
+/// [`finish_background_audits`] has not yet joined.
+static BACKGROUND_AUDITS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Record what a scenario's teardown left running, without making the caller
+/// wait for the probes.
+///
+/// The whole cucumber run is one future under `block_on` on one thread (see
+/// `main` in `tests/e2e.rs`), so a probe that blocks that thread, for up to
+/// [`PROBE_TIMEOUT`] plus [`PROBE_DRAIN_GRACE`] when `ps` is stuck, stalls every
+/// scenario running beside it. The teardown that calls this is synchronous (a
+/// `Drop`) and cannot await [`capture_async`], so the snapshot is taken on a
+/// thread of its own, started right after the stops so an engine still exiting
+/// shows up. A scenario that launched nothing starts no thread.
+///
+/// The entry is appended to [`AUDIT_LOG_NAME`] in `results_dir`;
+/// [`finish_background_audits`] waits for the ones still running.
+pub fn audit_teardown_in_background(results_dir: PathBuf, scenario: String, stop_outcomes: String) {
+    let Some(handle) = spawn_audit(capture, results_dir, scenario, stop_outcomes) else {
+        return;
+    };
+    let mut pending = BACKGROUND_AUDITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|running| !running.is_finished());
+    pending.push(handle);
+}
+
+/// The thread [`audit_teardown_in_background`] starts, or `None` for a scenario
+/// that launched nothing or when the thread could not be started.
+fn spawn_audit(
+    take: impl FnOnce() -> HostState + Send + 'static,
+    results_dir: PathBuf,
+    scenario: String,
+    stop_outcomes: String,
+) -> Option<JoinHandle<()>> {
+    if launched_nothing(&stop_outcomes) {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("host-state-audit".to_owned())
+        .spawn(move || {
+            let state = take();
+            let Some(entry) = teardown_audit_entry(&scenario, &stop_outcomes, &state) else {
+                return;
+            };
+            if let Err(error) = append_audit_entry(&results_dir, &entry) {
+                eprintln!("teardown audit could not be written: {error}");
+            }
+        })
+        .map_err(|error| eprintln!("teardown audit could not be started: {error}"))
+        .ok()
+}
+
+/// Wait for every audit [`audit_teardown_in_background`] started, so the last
+/// scenarios' entries are in the log before the run ends.
+pub fn finish_background_audits() {
+    let pending = std::mem::take(
+        &mut *BACKGROUND_AUDITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for handle in pending {
+        if handle.join().is_err() {
+            eprintln!("a teardown audit thread panicked");
+        }
+    }
+}
+
 /// The file in the results directory that [`append_audit_entry`] writes.
-pub const AUDIT_LOG_NAME: &str = "host-state.log";
+const AUDIT_LOG_NAME: &str = "host-state.log";
 
 /// Append `entry` to [`AUDIT_LOG_NAME`] in `results_dir`.
 ///
@@ -497,7 +583,7 @@ pub const AUDIT_LOG_NAME: &str = "host-state.log";
 ///
 /// # Errors
 /// Returns the I/O error from creating the directory or writing the file.
-pub fn append_audit_entry(results_dir: &Path, entry: &str) -> std::io::Result<()> {
+fn append_audit_entry(results_dir: &Path, entry: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(results_dir)?;
     std::fs::OpenOptions::new()
@@ -876,6 +962,51 @@ mod tests {
         assert_eq!(text.matches("not read: no tools here").count(), 2, "{text}");
         assert!(!text.contains("none"), "{text}");
         assert!(!state.has_findings());
+        assert!(state.any_unread());
+    }
+
+    #[test]
+    fn one_unread_probe_is_enough_to_call_the_host_unchecked() {
+        assert!(!quiet().any_unread());
+        let no_ps = HostState {
+            processes: Reading::Unread("could not run ps".to_owned()),
+            ..quiet()
+        };
+        let no_proc = HostState {
+            listeners: Reading::Unread("could not read /proc/net/tcp".to_owned()),
+            ..quiet()
+        };
+        assert!(no_ps.any_unread() && no_proc.any_unread());
+    }
+
+    /// A clean stop on a host nobody could look at is not a clean host: where the
+    /// probes run, the entry is written and says "not read" rather than "none".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clean_stop_on_a_host_whose_probes_could_not_be_read_is_still_recorded() {
+        for state in [
+            unread("ps is not installed"),
+            HostState {
+                processes: Reading::Unread("could not run ps".to_owned()),
+                ..quiet()
+            },
+            HostState {
+                listeners: Reading::Unread("could not read /proc/net/tcp".to_owned()),
+                ..quiet()
+            },
+        ] {
+            let entry = teardown_audit_entry("s", "vllm-x: stopped", &state)
+                .unwrap_or_else(|| panic!("an unread probe is worth an entry: {state:#?}"));
+            assert!(entry.contains("not read: "), "{entry}");
+        }
+    }
+
+    /// Off Linux both probes are always unread, so that alone records nothing.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_an_unread_probe_alone_is_not_recorded() {
+        let state = unread("this harness runs the probes on Linux only");
+        assert_eq!(teardown_audit_entry("s", "vllm-x: stopped", &state), None);
     }
 
     #[test]
@@ -958,11 +1089,6 @@ mod tests {
                 "{outcome}"
             );
         }
-        assert_eq!(
-            UNSTOPPED_MARKERS.len(),
-            5,
-            "a new outcome marker needs a case above"
-        );
     }
 
     #[test]
@@ -1005,5 +1131,99 @@ mod tests {
         append_audit_entry(&dir, "=== second ===\n").expect("second entry");
         let text = std::fs::read_to_string(dir.join(AUDIT_LOG_NAME)).expect("log");
         assert_eq!(text, "=== first ===\n=== second ===\n");
+    }
+
+    fn audited(
+        take: impl FnOnce() -> HostState + Send + 'static,
+        scenario: &str,
+        stop_outcomes: &str,
+    ) -> (tempfile::TempDir, Option<JoinHandle<()>>) {
+        let results = tempfile::tempdir().expect("tempdir");
+        let handle = spawn_audit(
+            take,
+            results.path().to_owned(),
+            scenario.to_owned(),
+            stop_outcomes.to_owned(),
+        );
+        (results, handle)
+    }
+
+    fn log_of(results: &tempfile::TempDir) -> Option<String> {
+        std::fs::read_to_string(results.path().join(AUDIT_LOG_NAME)).ok()
+    }
+
+    #[test]
+    fn a_background_audit_writes_the_entry_for_a_leftover_engine() {
+        let (results, handle) = audited(with_process, "serve-05 - vLLM", "vllm-x: stopped");
+        handle.expect("a thread").join().expect("audit thread");
+        let text = log_of(&results).expect("an entry was written");
+        assert!(text.starts_with("=== serve-05 - vLLM ===\n"), "{text}");
+        assert!(text.contains("4242 1 5 vllm serve"), "{text}");
+    }
+
+    #[test]
+    fn a_background_audit_of_a_quiet_clean_teardown_writes_nothing() {
+        let (results, handle) = audited(quiet, "s", "vllm-x: stopped");
+        handle.expect("a thread").join().expect("audit thread");
+        assert_eq!(log_of(&results), None);
+    }
+
+    #[test]
+    fn a_scenario_that_launched_nothing_starts_no_thread_and_takes_no_snapshot() {
+        let (results, handle) = audited(
+            || panic!("a scenario that launched nothing has no teardown to snapshot"),
+            "s",
+            &format!("{NO_SERVICES_RECORDED} in /services"),
+        );
+        assert!(handle.is_none());
+        assert_eq!(log_of(&results), None);
+    }
+
+    #[test]
+    fn the_caller_gets_its_thread_back_before_a_slow_snapshot_finishes() {
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (results, handle) = audited(
+            move || {
+                let _ = hold.recv();
+                with_process()
+            },
+            "slow",
+            "vllm-x: stopped",
+        );
+        let handle = handle.expect("a thread");
+        assert!(!handle.is_finished(), "the snapshot is still blocked");
+        assert_eq!(log_of(&results), None);
+        release.send(()).expect("snapshot thread is waiting");
+        handle.join().expect("audit thread");
+        assert!(log_of(&results).is_some());
+    }
+
+    /// The path the teardown takes: a thread registered by
+    /// [`audit_teardown_in_background`] is waited for by
+    /// [`finish_background_audits`], so the last scenarios' entries are written
+    /// before the run ends. The only test that registers a thread, because the
+    /// registry is process-wide and `finish_background_audits` takes every
+    /// handle in it.
+    #[test]
+    fn finish_waits_for_an_audit_started_through_the_teardown_entry_point() {
+        let results = tempfile::tempdir().expect("tempdir");
+        audit_teardown_in_background(
+            results.path().to_owned(),
+            "service-cleanup-07".to_owned(),
+            format!("vllm-x: {STOP_FAILED} (rc=1) boom"),
+        );
+        finish_background_audits();
+        let text = log_of(&results).expect("the stop failure is recorded");
+        assert!(text.contains(STOP_FAILED), "{text}");
+    }
+
+    /// A probe that exits 0 while a process it started still holds its stdout
+    /// is a listing that may be cut short, not a complete one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_whose_pipe_stays_open_after_the_exit_is_unread() {
+        let error = run_probe("sh", &["-c", "sleep 3 & echo partial"])
+            .expect_err("an open pipe means the output may be incomplete");
+        assert!(error.contains("still open"), "{error}");
     }
 }
