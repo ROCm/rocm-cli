@@ -644,7 +644,12 @@ rocm examine --verbose
 When `active_runtime_status` reports `ready`, you can serve a model now. A
 machine can also have an existing ROCm install that `rocm examine --verbose`
 reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
-runtime. To
+runtime. On Linux, a ROCm Core SDK that your distribution installed from its own
+packages (Debian, Ubuntu, Fedora or RHEL) is found too. It lives under `/usr`,
+so it has no path to list: `rocm examine` reports it as `legacy_rocm_status:
+detected_distro`, names its version and package on the `distro_rocm` line and in
+the opening summary as installed from the distribution, and `rocm diagnose` reads
+the same install. To
 install a runtime, or to get a different version or configuration, run:
 
 ```

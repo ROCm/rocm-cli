@@ -197,6 +197,9 @@ pub struct E2eWorld {
     /// holds its path; `isolate_cmd` then exports it as `ROCM_PATH` so `rocm
     /// examine` detects unmanaged ROCm on any platform (see `plant_unmanaged_rocm`).
     pub legacy_rocm_path: Option<PathBuf>,
+    /// The ROCm release a scenario's simulated distribution package carries, so
+    /// the `Then` steps can look for it in the output (see `plant_in_box_sdk`).
+    pub in_box_sdk_version: Option<String>,
     /// Per-scenario serve-readiness timeout override (seconds), set by the
     /// `before` hook from `expectations.toml` when this scenario is a known bug
     /// with a `serve_timeout_secs` (which wins over a `@serve-timeout` tag), else
@@ -503,6 +506,7 @@ impl Default for E2eWorld {
             current_scenario: None,
             isolated_root: Some(root),
             legacy_rocm_path: None,
+            in_box_sdk_version: None,
             serve_timeout_override: None,
             expect_xfail: false,
             serve_engine: e2e_cucumber::capability::host_capability()

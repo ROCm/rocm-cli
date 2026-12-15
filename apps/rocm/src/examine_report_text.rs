@@ -182,12 +182,30 @@ fn examine_summary_lines(summary: &ExamineSummary) -> [String; 3] {
         1 => Some("1 ROCm install saved".to_owned()),
         count => Some(format!("{count} ROCm installs saved")),
     };
-    let existing = (summary.legacy_rocm.status != "not_detected").then(|| {
+    // An install the resolver found by path, and the distribution's own package,
+    // which has no path to find: either, or both, is on the machine.
+    let found_by_path = !matches!(
+        summary.legacy_rocm.status.as_str(),
+        "not_detected" | "detected_distro"
+    );
+    let by_path = found_by_path.then(|| {
         summary.legacy_rocm.version.as_deref().map_or_else(
             || "existing ROCm install found, left unmanaged by design".to_owned(),
             |version| format!("existing ROCm {version} found, left unmanaged by design"),
         )
     });
+    let from_distro = summary.legacy_rocm.distro_sdk.as_ref().map(|sdk| {
+        sdk.version.as_deref().map_or_else(
+            || "ROCm installed from the distribution, left unmanaged by design".to_owned(),
+            |version| {
+                format!("ROCm {version} installed from the distribution, left unmanaged by design")
+            },
+        )
+    });
+    let existing = match (by_path, from_distro) {
+        (Some(by_path), Some(from_distro)) => Some(format!("{by_path}; {from_distro}")),
+        (found, None) | (None, found) => found,
+    };
     let runtime = match (managed, existing) {
         (Some(managed), Some(existing)) => format!("{managed}; {existing}"),
         (Some(managed), None) => managed,
@@ -1030,6 +1048,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: legacy_version.map(str::to_owned),
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count,
@@ -1318,6 +1337,62 @@ mod tests {
         assert!(
             header.contains("existing ROCm 6.4.1 found"),
             "the unmanaged install must be reported alongside it:\n{header}"
+        );
+    }
+
+    fn with_distro_sdk(mut summary: ExamineSummary, version: Option<&str>) -> ExamineSummary {
+        summary.legacy_rocm.distro_sdk = Some(rocm_core::DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        });
+        summary
+    }
+
+    #[test]
+    fn header_says_a_distribution_sdk_came_from_the_distribution() {
+        // Installed under /usr by the distribution's packages, so there is no path
+        // for the resolver to find: it used to read as "No ROCm installs saved yet".
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, "detected_distro", Some("7.1.0")),
+            Some("7.1.0"),
+        ));
+        assert!(
+            header.contains("ROCm 7.1.0 installed from the distribution"),
+            "the SDK, its version and where it came from must appear:\n{header}"
+        );
+        assert!(
+            !header
+                .lines()
+                .any(|line| line.trim() == "No ROCm installs saved yet"),
+            "an SDK was found, so the summary must not say there is none:\n{header}"
+        );
+    }
+
+    #[test]
+    fn header_reports_a_distribution_sdk_whose_version_is_unknown() {
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, "detected_distro", None),
+            None,
+        ));
+        assert!(
+            header.contains("ROCm installed from the distribution"),
+            "{header}"
+        );
+        assert!(!header.contains("<unknown>"), "{header}");
+    }
+
+    #[test]
+    fn header_reports_an_install_by_path_beside_a_distribution_sdk() {
+        // The two can coexist, and each is reported with its own version.
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, "detected_unmanaged", Some("7.2.0")),
+            Some("7.1.0"),
+        ));
+        assert!(header.contains("existing ROCm 7.2.0 found"), "{header}");
+        assert!(
+            header.contains("ROCm 7.1.0 installed from the distribution"),
+            "{header}"
         );
     }
 

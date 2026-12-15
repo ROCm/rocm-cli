@@ -1280,3 +1280,67 @@ Feature: GPU detection and system inspection
     Given a machine whose modprobe configuration has a real blacklist and a malformed one
     When the user inspects that machine in machine-readable form
     Then the inspection reports amdgpu as blacklisted only in the file with the real blacklist
+
+  # A ROCm Core SDK installed from the distribution's own packages lives under
+  # `/usr`, not under the `/opt/rocm` roots the unmanaged-install search walks, so
+  # `examine` used to report no SDK on it at all and greet the user with "No ROCm
+  # installs saved yet". The fixture is a simulated host root per distribution: its
+  # `os-release`, and the installed-package record its package manager keeps. dpkg's
+  # is a text file under the host root; rpm's is a database, so the fixture puts a
+  # stand-in `rpm` first on PATH that answers the one query the CLI makes. Linux
+  # only, and `@requires-no-gpu` (the mock lane): a GPU host can carry a real
+  # `/opt/rocm`, which the unmanaged-install search still reads from the real
+  # filesystem and which would change the version these scenarios expect. One
+  # scenario per distribution because each family records the package differently.
+  @id:examine-recognises-a-distribution-packaged-sdk-on-ubuntu @requires-os:linux @requires-no-gpu
+  Scenario: examine-86 - A ROCm Core SDK installed from Ubuntu's packages is recognised
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-debian @requires-os:linux @requires-no-gpu
+  Scenario: examine-87 - A ROCm Core SDK installed from Debian's packages is recognised
+    Given a Debian machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-rhel @requires-os:linux @requires-no-gpu
+  Scenario: examine-88 - A ROCm Core SDK installed from RHEL's packages is recognised
+    Given a RHEL machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-fedora @requires-os:linux @requires-no-gpu
+  Scenario: examine-89 - A ROCm Core SDK installed from Fedora's packages is recognised
+    Given a Fedora machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  # The distribution's SDK is reported, and the CLI's own runtime stays on offer:
+  # the two live side by side, as a pre-existing `/opt/rocm` does (examine-06).
+  @id:examine-offers-a-managed-install-beside-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-90 - A CLI-managed install is still offered beside a distribution-packaged SDK
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection suggests setting up a CLI-managed install
+
+  # The other side of examine-86..89: a host root with a package record that holds
+  # no ROCm Core package must not be reported as having one. Skipped where a GPU is
+  # usable: those hosts can carry a real `/opt/rocm`, which the unmanaged-install
+  # search still reads from the real filesystem, and that would be a ROCm install
+  # this scenario's premise denies.
+  @id:examine-still-reports-no-sdk-where-none-is-installed @requires-os:linux @requires-no-gpu
+  Scenario: examine-91 - A machine with no ROCm Core SDK is still reported as having none
+    Given a machine with no ROCm Core SDK installed
+    When the user inspects that machine in full detail
+    Then the inspection reports no SDK
+    And the inspection reports that nothing is installed

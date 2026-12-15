@@ -85,6 +85,21 @@ fn live_rocm_repo_paths_in_dir(dir: &str) -> Vec<String> {
         .collect()
 }
 
+/// `rocm_install_method` for a host with no AMD repository marker and no AMD
+/// package: a root on disk is an installer's, and a distribution's package is its
+/// own kind. Not `apt`/`dnf`: those say AMD's package installed it, which fix-12
+/// reads as a repo-native install to repair, and `is_repo_native_installed` must
+/// stay false for a distribution's.
+const fn install_method_without_a_repo(has_root: bool, distro_sdk: bool) -> &'static str {
+    if has_root {
+        "runfile-or-tarball"
+    } else if distro_sdk {
+        "distro-package"
+    } else {
+        "none"
+    }
+}
+
 pub(super) fn probe_rocm_install(e: &mut Examination) {
     // Shared with the human `rocm examine` report and the fix-6 PATH runner so
     // all three agree on which install is the active one. Handles versioned
@@ -98,6 +113,19 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
     e.rocm_version = install
         .and_then(|install| install.version)
         .unwrap_or_default();
+    // The distribution's own package lives under `/usr`, where the search above
+    // does not look. The same detector backs the human report's summary, so the
+    // two cannot disagree about whether an SDK is installed. `rocm_path` stays
+    // empty: the SDK has no root of its own to name, and `/usr` as one would make
+    // the PATH fix and the library-copy scan treat the whole system as an install.
+    let distro_sdk = if rocm_dir.is_empty() {
+        crate::distro_sdk::detect_distro_sdk()
+    } else {
+        None
+    };
+    if let Some(version) = distro_sdk.as_ref().and_then(|sdk| sdk.version.clone()) {
+        e.rocm_version = version;
+    }
 
     let existing_markers: Vec<&str> = REPO_NATIVE_INSTALL_MARKERS
         .iter()
@@ -124,11 +152,8 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
         }
     }
     if e.rocm_install_method.is_empty() {
-        e.rocm_install_method = if rocm_dir.is_empty() {
-            "none".to_owned()
-        } else {
-            "runfile-or-tarball".to_owned()
-        };
+        e.rocm_install_method =
+            install_method_without_a_repo(!rocm_dir.is_empty(), distro_sdk.is_some()).to_owned();
     }
 
     merge_live_repo_paths(e, &REPO_SCAN_DIRS);
@@ -304,6 +329,60 @@ mod tests {
                 e.rocm_repos_seen
             );
         }
+    }
+
+    #[test]
+    fn install_method_names_where_an_sdk_without_a_repo_came_from() {
+        assert_eq!(
+            install_method_without_a_repo(true, false),
+            "runfile-or-tarball"
+        );
+        // A root on disk is the installer's, whatever else is installed.
+        assert_eq!(
+            install_method_without_a_repo(true, true),
+            "runfile-or-tarball"
+        );
+        assert_eq!(install_method_without_a_repo(false, true), "distro-package");
+        assert_eq!(install_method_without_a_repo(false, false), "none");
+    }
+
+    /// The distribution's SDK reaches the examination `rocm diagnose` reads: its
+    /// version fills `rocm_version`, the method names it, and `rocm_path` stays
+    /// empty because the SDK has no root of its own. Skipped where the machine
+    /// running the test has a ROCm root or an AMD repository of its own, which the
+    /// probe reads from the real filesystem.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_rocm_install_reports_a_distribution_sdk_without_a_root() {
+        use crate::hardware_root::TEST_HOST_ROOT_ENV;
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+        std::fs::write(
+            root.path().join("var/lib/dpkg/status"),
+            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+        )
+        .expect("write dpkg status");
+        let mut e = Examination::default();
+        {
+            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !crate::discover_rocm_installs().is_empty()
+                || REPO_NATIVE_INSTALL_MARKERS
+                    .iter()
+                    .any(|marker| Path::new(marker).exists())
+            {
+                return;
+            }
+            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+            probe_rocm_install(&mut e);
+        }
+
+        assert_eq!(e.rocm_version, "7.1.0");
+        assert_eq!(e.rocm_path, "");
+        assert_eq!(e.rocm_install_method, "distro-package");
     }
 
     #[test]

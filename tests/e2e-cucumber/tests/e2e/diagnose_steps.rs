@@ -9558,3 +9558,51 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
     // Established on the examination alone: no symptom was given.
     assert!(!block[0].contains("WEAK"), "{text}");
 }
+
+// ── A ROCm Core SDK installed from the distribution's packages ─────
+
+#[when("the user diagnoses that machine with a DKMS build failure pasted in")]
+async fn user_diagnoses_with_a_dkms_failure(world: &mut E2eWorld) {
+    run_diagnose(world, Some("dkms: build failed for module amdgpu"), true);
+}
+
+/// Every piece of evidence of every listed cause in the JSON report.
+fn all_evidence(world: &E2eWorld) -> Vec<String> {
+    let stdout = world.cli_output.as_deref().expect("no diagnose output");
+    let report: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("`diagnose --json` was not JSON ({e}):\n{stdout}"));
+    report["matched"]
+        .as_array()
+        .expect("`matched` is a list")
+        .iter()
+        .flat_map(|cause| cause["evidence"].as_array().into_iter().flatten())
+        .filter_map(|line| line.as_str().map(str::to_owned))
+        .collect()
+}
+
+#[then("the diagnosis names the installed ROCm version in its evidence")]
+async fn assert_diagnosis_names_the_sdk(world: &mut E2eWorld) {
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    let want = format!("ROCm {version} is installed");
+    let evidence = all_evidence(world);
+    assert!(
+        evidence.iter().any(|line| line.contains(&want)),
+        "no evidence says `{want}`:\n{evidence:#?}"
+    );
+}
+
+#[then("no cause tells this user the ROCm SDK is missing")]
+async fn assert_no_cause_says_the_sdk_is_missing(world: &mut E2eWorld) {
+    let evidence = all_evidence(world);
+    let says_missing = |line: &String| {
+        let line = line.to_ascii_lowercase();
+        line.contains("rocm") && (line.contains("not installed") || line.contains("no rocm"))
+    };
+    assert!(
+        !evidence.iter().any(says_missing),
+        "a cause reports the SDK as missing:\n{evidence:#?}"
+    );
+}

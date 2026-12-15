@@ -2141,3 +2141,18 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses this machine in machine-readable form with the startup update check on
     Then the startup update check ran and found no Python it could use
     And the output is a single JSON document and nothing else
+
+  # `rocm diagnose` and `rocm examine` read one detector for the SDK, so a machine
+  # whose ROCm Core SDK came from the distribution is one machine to both. The
+  # diagnosis prints no "SDK is missing" line on Linux for either answer; what it
+  # does with the SDK is reason from it. With the amdgpu module not loaded and a
+  # DKMS failure in the pasted error, the kernel-compatibility cause names the ROCm
+  # it finds installed in its evidence, and that is what it could not do while the
+  # SDK went undetected: the cause then scored nothing from it. Linux only, and no
+  # GPU; the module list is a stand-in `lsmod` that names no amdgpu module.
+  @id:diagnose-recognises-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
+  Scenario: diagnose-139 - A diagnosis treats a distribution-packaged ROCm Core SDK as installed
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user diagnoses that machine with a DKMS build failure pasted in
+    Then the diagnosis names the installed ROCm version in its evidence
+    And no cause tells this user the ROCm SDK is missing
