@@ -9,7 +9,8 @@ name: vLLM route check
 #
 # Runs on a PR only when it touches what decides the answer: the resolver that
 # picks the default SDK (therock.rs and therock/), the engine's two build
-# tables, or this check. CPU only: a dry run, no install.
+# tables, the SDK version parser both the engine and this check read
+# (rocm_install.rs), or this check. CPU only: a dry run, no install.
 #
 # A finding is reported as a warning plus a job summary and the job stays green
 # (the step swallows exit code 1), so a known gap does not leave a permanent red
@@ -23,6 +24,7 @@ on:
       - apps/rocm/src/therock/**
       - engines/vllm/src/wheel_builds.rs
       - engines/vllm/src/discover_builds.rs
+      - crates/rocm-core/src/rocm_install.rs
       - xtask/src/vllm_route_check.rs
       - xtask/src/sdk_dry_run.rs
       - .github/workflows/vllm-route-check.yml

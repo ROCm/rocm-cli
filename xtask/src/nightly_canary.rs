@@ -17,8 +17,9 @@
 //! * the dry run itself failing or timing out (unknown layout, redirect, no
 //!   complete build), or `rocm` not starting;
 //! * a channel or source layout generation other than the current nightly ones, or
-//!   a `canonical_source` or `index_url` that does not start with the current
-//!   nightly base ([`check_plan`] tests the prefix only), which covers the earlier
+//!   a `canonical_source` or `index_url` that is not under the current nightly
+//!   base ([`check_plan`] tests the base as a whole path prefix: the base itself
+//!   or anything below it, not a sibling that shares its characters), which covers the earlier
 //!   multi-arch endpoint or the stable stream taking part in nightly resolution,
 //!   or a plan with no `canonical_source` or `index_url` line;
 //! * a selected version that is not a dated nightly (`X.Y.ZaYYYYMMDD`), or whose
@@ -138,6 +139,16 @@ fn date_part(version: &str) -> &str {
     version.rsplit('a').next().unwrap_or(version)
 }
 
+/// Whether `value`, ignoring trailing slashes, is `base` or a path below it.
+/// `base` carries no trailing slash (`read_constants` trims it).
+fn is_under_base(value: &str, base: &str) -> bool {
+    let value = value.trim_end_matches('/');
+    value == base
+        || value
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Why this plan is not the current nightly one; empty when it is.
 fn check_plan(
     plan: &BTreeMap<String, String>,
@@ -167,7 +178,7 @@ fn check_plan(
     for key in ["canonical_source", "index_url"] {
         match plan.get(key) {
             None => failures.push(format!("the plan has no {key} line")),
-            Some(value) if !value.trim_end_matches('/').starts_with(&constants.base) => {
+            Some(value) if !is_under_base(value, &constants.base) => {
                 failures.push(format!(
                     "{key} is '{value}', which is not under the current nightly stream '{}'",
                     constants.base
@@ -618,17 +629,33 @@ const THEROCK_NEXT_LAYOUT_GENERATION: &str = "next-v1";
 
     #[test]
     fn the_stream_prefix_and_the_age_limit_are_checked_at_their_edges() {
-        // The prefix is the whole check: a longer path under the base passes, a
-        // trailing slash on the plan's value does not matter.
-        for under_the_base in [
-            "https://nightly.repo.amd.com/rocm/whl-next/",
-            "https://nightly.repo.amd.com/rocm/whl-next/gfx1200",
-        ] {
-            assert_eq!(
-                failures(&[("index_url", Some(under_the_base))]),
-                Vec::<String>::new(),
-                "{under_the_base}"
-            );
+        // The base as a whole path prefix is the check: the base itself and a
+        // longer path under it pass, a trailing slash on the plan's value does
+        // not matter, and a sibling that merely shares the base's characters
+        // fails.
+        for key in ["canonical_source", "index_url"] {
+            for under_the_base in [
+                "https://nightly.repo.amd.com/rocm/whl-next",
+                "https://nightly.repo.amd.com/rocm/whl-next/",
+                "https://nightly.repo.amd.com/rocm/whl-next/gfx1200",
+            ] {
+                assert_eq!(
+                    failures(&[(key, Some(under_the_base))]),
+                    Vec::<String>::new(),
+                    "{key}: {under_the_base}"
+                );
+            }
+            for sibling in [
+                "https://nightly.repo.amd.com/rocm/whl-next-rc",
+                "https://nightly.repo.amd.com/rocm/whl-next-rc/gfx1200",
+                "https://nightly.repo.amd.com/rocm/whl-nextnext",
+                "https://nightly.repo.amd.com/rocm/whl-next.evil.example",
+            ] {
+                assert!(
+                    any_contains(&failures(&[(key, Some(sibling))]), key),
+                    "{key}: {sibling}"
+                );
+            }
         }
         // Exactly the limit passes, one day over fails: 2026-10-30 is 3 days
         // before the 2nd, 2026-10-29 is 4.
