@@ -22,12 +22,14 @@
 //! Its `--self-test` is this module's unit tests. Where it differs from that
 //! script, the difference is deliberate:
 //!
-//! * The platform is a closed set of values the argument parser refuses outside,
-//!   where the script refused an unknown platform name in its own code.
+//! * The platform is a `clap` value enum, so one type holds the closed set; the
+//!   script checked a string against its platform table twice, in its argument
+//!   parser (`choices=`) and again in `wheel_platform_tag`.
 //! * `--check-manylinux` cannot be combined with the build arguments; the script
 //!   ignored them.
-//! * Digits in a tag and a version are ASCII only. The script's `\d` also took
-//!   other Unicode digits, which no release tag spells.
+//! * Digits in a tag, a version and the `manylinux` tag `auditwheel` reports are
+//!   ASCII only. The script's `\d` also took other Unicode digits, which no
+//!   release tag spells and `auditwheel` never emits.
 //! * The `auditwheel` run goes through `rocm_core::process::run_with_timeout`
 //!   with the script's ten-minute deadline.
 //! * The wheel's zip entries are deflated by the `zip` crate, not Python's zlib,
@@ -516,7 +518,7 @@ fn check_manylinux(wheel: &Path, auditwheel: &str, deadline: Duration) -> Result
             output
                 .status
                 .code()
-                .map_or_else(|| "no exit code".to_string(), |code| code.to_string()),
+                .map_or_else(|| output.status.to_string(), |code| code.to_string()),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -1107,6 +1109,26 @@ mod tests {
         assert!(
             format!("{error:#}").contains("manylinux_2_38_x86_64"),
             "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_auditwheel_killed_by_a_signal_fails_the_check_naming_the_signal() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let stub = dir.path().join("auditwheel");
+        rocm_core::fake_executable::write_fake_executable(&stub, "#!/bin/sh\nkill -9 $$\n")
+            .expect("write the stub");
+        let error = check_manylinux(
+            Path::new("x.whl"),
+            &stub.to_string_lossy(),
+            Duration::from_mins(1),
+        )
+        .expect_err("a killed auditwheel is a failed check");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("auditwheel show failed (signal: 9"),
+            "a signal has no exit code, so the status names it: {text}"
         );
     }
 
