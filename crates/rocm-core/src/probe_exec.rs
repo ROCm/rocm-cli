@@ -7,8 +7,14 @@
 //! [`run`]/[`run_with_env`] run a command under a timeout and never panic, `which`
 //! resolves a program on `PATH` without executing it, and [`read_text`]/
 //! [`read_host_text`] read a file as a possibly-empty string. They sit apart from
-//! [`crate::examine`] so `fix`, `process` and `host_gpu` can reach them without
-//! importing the module that owns the `Examination` document.
+//! [`crate::examine`] so `fix` and `host_gpu` can reach them without importing
+//! the module that owns the `Examination` document.
+//!
+//! The subprocess modules import in one direction: [`crate::command_capture`]
+//! (the carrier) imports neither of the others, [`crate::process`] imports the
+//! carrier, and this module imports both. Nothing in `process` or
+//! `command_capture` imports this module; `xtask`'s `module_import_contract.rs`
+//! keeps it so.
 
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::process::run_bounded;
@@ -244,27 +250,6 @@ fn windows_absolute_tool_candidates(program: &str, system_root: &str) -> Vec<Str
 pub(crate) const SHORT: Duration = Duration::from_secs(5);
 pub(crate) const MEDIUM: Duration = Duration::from_secs(8);
 
-/// Truncate `value` to at most `max_chars` characters, appending a marker when
-/// truncated. Slices on char boundaries (matching Python's `value[:n]`); a byte
-/// slice would panic when the cut lands inside a multibyte character.
-///
-/// `pub(crate)` because two other places bound a quote with the same marker and
-/// a second copy here would be free to drift from them: [`crate::process`] for
-/// its timeout quote, and [`crate::amd_smi`] for the `amd-smi` failure quote,
-/// which bounds raw child output for the same reason the examination bounds
-/// captured text. Those two also share one character budget, declared once in
-/// [`crate::process`].
-/// (`host_gpu/diagnostics.rs`'s `truncate_diagnostic_line` is a different function with a
-/// different marker — plain `...` — not a third copy of this one.)
-pub(crate) fn truncate_to_chars(value: String, max_chars: usize) -> String {
-    if value.chars().count() > max_chars {
-        let truncated: String = value.chars().take(max_chars).collect();
-        format!("{truncated}...[truncated]")
-    } else {
-        value
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,21 +319,6 @@ mod tests {
             )),
             (0, b"out".to_vec(), b"err".to_vec())
         );
-    }
-
-    #[test]
-    fn env_truncation_is_char_safe_across_multibyte_boundary() {
-        // 5000 'é' chars = 10000 bytes; byte 4000 lands inside a char, which a
-        // byte slice would panic on. Must truncate cleanly to 4000 chars.
-        let value = "é".repeat(5000);
-        let out = truncate_to_chars(value, 4000);
-        assert!(out.ends_with("...[truncated]"));
-        assert_eq!(out.chars().filter(|&c| c == 'é').count(), 4000);
-    }
-
-    #[test]
-    fn env_truncation_leaves_short_values_untouched() {
-        assert_eq!(truncate_to_chars("short".to_owned(), 4000), "short");
     }
 }
 

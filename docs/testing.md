@@ -125,7 +125,7 @@ holds more). Each file's module comment says what it sees and what it cannot:
 | Rule | Test file | Run it alone |
 | --- | --- | --- |
 | A test that changes the environment takes a `*_TEST_LOCK` first ([details](testing/rust-tests.md#tests-that-touch-the-environment)) | [env_mutation_contract.rs](../xtask/src/env_mutation_contract.rs) | `cargo test -p xtask a_test_mutating_the_environment_serializes_itself` |
-| The freeform planner and its leaf modules never import `chat` | [chat_import_contract.rs](../xtask/src/chat_import_contract.rs) | `cargo test -p xtask chat_import_contract` |
+| No import cycles in the planner and subprocess modules | [module_import_contract.rs](../xtask/src/module_import_contract.rs) | `cargo test -p xtask module_import_contract` |
 | A dash-TUI text field edits through `apply_char_key`; a new exception is a reviewed `ALLOWED` entry | [dash_text_edit_contract.rs](../xtask/src/dash_text_edit_contract.rs) | `cargo test -p xtask dash_text_edit_contract` |
 | `rocm` and `rocmd` reach an engine only through `run_engine_stdio`; no second stdio client | [engine_stdio_client_contract.rs](../xtask/src/engine_stdio_client_contract.rs), tests in [stdio_client.rs](../crates/rocm-engine-protocol/src/stdio_client.rs) | `cargo test -p xtask engine_stdio_client_contract` |
 | Every saved proptest case file belongs to a property test that reads it | [proptest_regressions_contract.rs](../xtask/src/proptest_regressions_contract.rs) | `cargo test -p xtask every_proptest_regression_file` |

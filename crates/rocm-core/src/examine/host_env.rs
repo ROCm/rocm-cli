@@ -10,7 +10,8 @@ use super::library_copies::libraries_on_ld_path;
 use crate::host_gpu::{
     CpuFacts, read_linux_cpu_facts, run_windows_system_query, windows_cpu_facts_with,
 };
-use crate::probe_exec::{MEDIUM, SHORT, read_host_text, run, truncate_to_chars};
+use crate::probe_exec::{MEDIUM, SHORT, read_host_text, run};
+use crate::process::truncate_to_chars;
 use crate::{runtime_is_linux, runtime_is_windows};
 
 /// Environment variables that commonly steer (or break) ROCm/HIP runtime

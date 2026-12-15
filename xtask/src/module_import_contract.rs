@@ -2,24 +2,34 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Static contract test: the freeform planner and the leaf modules it shares
-//! with `chat.rs` must not import `chat` in production code.
+//! Static contract test: some modules must not import others in production code.
 //!
-//! `chat.rs` calls the freeform planner (`plan_freeform_request_with_context`),
-//! so a planner that also imported `chat` would be a module cycle. The cycle was
-//! broken by moving what the planner used from `chat.rs` into leaf modules
-//! (`prompt_text.rs`, `rocm_argv.rs`, `tool_policy.rs`) that import nothing from
-//! either side. `cargo xtask check-crate-edges` cannot see that rule, because it
-//! compares crates, not modules inside `apps/rocm`, so without this test a later
-//! change can put the import back and nothing fails.
+//! Each rule in `RULES` names files and the modules they must not reach, and why.
+//! A rule exists where an import in one direction closes a module cycle that was
+//! broken on purpose, and `cargo xtask check-crate-edges` cannot see it because
+//! it compares crates, not modules inside one crate:
+//!
+//! * `chat.rs` calls the freeform planner (`plan_freeform_request_with_context`),
+//!   so a planner that also imported `chat` would be a cycle. It was broken by
+//!   moving what the planner used from `chat.rs` into leaf modules
+//!   (`prompt_text.rs`, `rocm_argv.rs`, `tool_policy.rs`) that import nothing from
+//!   either side.
+//! * In `rocm-core` the subprocess runners import in one direction only: the
+//!   carrier `command_capture.rs` imports neither `process` nor `probe_exec`, and
+//!   `process` imports `command_capture` but not `probe_exec`. The order was
+//!   restored by moving `truncate_to_chars` into `process/bounded.rs` and
+//!   `run_rocm_capture_with_env` into `rocm_capture.rs`.
+//!
+//! Without this test a later change can put an import back and nothing fails.
 //!
 //! The scan is on `use` paths, not on the word `chat`: modules in this crate are
 //! full of identifiers such as `chat_cli_arg_value` and of prose about the chat
-//! assistant, and neither is an import. What it flags in production code is
-//! `chat` reached as a module: `crate::chat`, `super::chat` or `self::chat` as a
-//! path (a `use`, or an inline call such as `crate::chat::f()`), `chat` as a
-//! member of a `use crate::{..}` group, and `mod chat`. A raw identifier
-//! (`r#chat`) is the same name and is flagged the same way.
+//! assistant, and neither is an import. What it flags in production code is a
+//! forbidden module (`chat` below) reached as a module: `crate::chat`,
+//! `super::chat` or `self::chat` as a path (a `use`, or an inline call such as
+//! `crate::chat::f()`), `chat` as a member of a `use crate::{..}` group, and
+//! `mod chat`. A raw identifier (`r#chat`) is the same name and is flagged the
+//! same way.
 //!
 //! Test code is exempt, one way only: a `#[cfg(test)] mod name { .. }` block
 //! (or `mod name;`, with any attributes and a visibility between the gate and
@@ -29,41 +39,91 @@
 //! the block appears to end. A `#[cfg(test)]` on anything else (a `use`, a
 //! function, a field, a variant, an expression) exempts nothing: what it covers
 //! is scanned like production code, which fails toward a false alarm rather
-//! than a missed import. A test that needs `chat` goes in the test module.
+//! than a missed import. A test that needs a forbidden module goes in the test
+//! module.
 //!
 //! Known limits, stated rather than hidden:
 //!
 //! * Only `#[cfg(test)]` exactly is recognised as a test gate. `#[cfg(all(test,
 //!   ..))]` reads as production code, which fails toward a false alarm.
-//! * The scan covers the files in `GUARDED`, not the modules they import. A
-//!   module the planner depends on that imports `chat` would re-form the cycle
-//!   one step away; add it to `GUARDED` if that ever needs pinning.
-//! * `chat` is found only as a path segment after `crate::`, `super::` or
-//!   `self::`, as a member of a group opened by one of those, or as `mod chat`.
+//! * The scan covers the files a rule lists, not the modules they import. A
+//!   module a listed file depends on that imports the forbidden module would
+//!   re-form the cycle one step away; add it to the rule if that ever needs
+//!   pinning. A rule that lists a directory covers every `.rs` file under it.
+//! * A module is found only as a path segment after `crate::`, `super::` or
+//!   `self::`, as a member of a group opened by one of those, or as `mod name`.
 //!   A route that never writes that path is not seen: an alias (`use crate as
 //!   root; root::chat::f()`), a glob (`use crate::*;` then `chat::f()`) or a
-//!   `#[path = ".."] mod` that points at `chat.rs`. None is used in these files.
+//!   `#[path = ".."] mod` that points at the file. None is used in the listed
+//!   files. `super::` is treated like `crate::` whatever the file's depth, so a
+//!   file under a directory that writes `super::probe_exec` is flagged even
+//!   though that path names a child of its parent module and not the crate-level
+//!   `probe_exec`: a false alarm, not a miss.
 //!
-//! When the planner needs something that lives in `chat.rs`, move it into a
-//! leaf module and import it from there.
+//! When a listed file needs something that lives in a module it must not import,
+//! move it to the lower module or a leaf module and import it from there.
 
 #[cfg(test)]
 mod tests {
     use crate::rust_source::strip_literals_and_comments;
     use std::path::Path;
 
-    /// The files that must not import `chat` in production code, relative to
-    /// the repository root.
+    /// One rule: modules that a set of files must not reach in production code.
+    struct Rule {
+        /// The cycle the rule keeps from re-forming, for the failure message.
+        cycle: &'static str,
+        /// Paths relative to the repository root. One ending in `/` is a
+        /// directory: every `.rs` file under it is covered, so a file added
+        /// there later is guarded without an edit here.
+        paths: &'static [&'static str],
+        /// The modules the files must not reach, by their name in the crate.
+        forbidden: &'static [&'static str],
+        /// What to do instead, for the failure message.
+        advice: &'static str,
+    }
+
+    /// The rules. The real-tree test fails if a listed path no longer exists, so
+    /// a rename has to update this table rather than quietly dropping the file
+    /// out of the guard.
     ///
-    /// The planner itself, then the leaf modules it reaches the shared tool
-    /// policy, argv helpers and prompt text through. The test below fails if
-    /// one of these no longer exists, so a rename has to update this list
-    /// rather than quietly dropping the file out of the guard.
-    const GUARDED: &[&str] = &[
-        "apps/rocm/src/freeform_planner.rs",
-        "apps/rocm/src/prompt_text.rs",
-        "apps/rocm/src/rocm_argv.rs",
-        "apps/rocm/src/tool_policy.rs",
+    /// The first rule lists the freeform planner, then the leaf modules it
+    /// reaches the shared tool policy, argv helpers and prompt text through. The
+    /// other two are the `rocm-core` subprocess runners, whose order is
+    /// `command_capture` (the carrier), then `process`, then `probe_exec`.
+    const RULES: &[Rule] = &[
+        Rule {
+            cycle: "`chat` -> freeform planner -> `chat`",
+            paths: &[
+                "apps/rocm/src/freeform_planner.rs",
+                "apps/rocm/src/prompt_text.rs",
+                "apps/rocm/src/rocm_argv.rs",
+                "apps/rocm/src/tool_policy.rs",
+            ],
+            forbidden: &["chat"],
+            advice: "Move whatever the module needs from `chat.rs` into a leaf module \
+                     (`prompt_text.rs`, `rocm_argv.rs` or `tool_policy.rs`, or a new one \
+                     that does not import `chat`) and import it from there.",
+        },
+        Rule {
+            cycle: "`command_capture` -> `process` or `probe_exec` -> `command_capture`",
+            paths: &["crates/rocm-core/src/command_capture.rs"],
+            forbidden: &["process", "probe_exec"],
+            advice: "`command_capture.rs` is the carrier every runner returns, so it \
+                     imports no runner. Code that runs a child belongs in a module above \
+                     it, as `rocm_capture.rs` does.",
+        },
+        Rule {
+            cycle: "`process` -> `probe_exec` -> `process`",
+            paths: &[
+                "crates/rocm-core/src/process.rs",
+                "crates/rocm-core/src/process/",
+            ],
+            forbidden: &["probe_exec"],
+            advice: "`probe_exec.rs` imports `process::run_bounded`, so `process` and \
+                     what is under it import nothing from `probe_exec.rs`. Move the \
+                     helper to the lower module, as `truncate_to_chars` was moved into \
+                     `process/bounded.rs`.",
+        },
     ];
 
     /// The reserved words, strict and future. Only these keep their `r#` in
@@ -90,12 +150,12 @@ mod tests {
         line: usize,
     }
 
-    /// A production-code import of `chat`.
+    /// A production-code import of a forbidden module.
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Offense {
         line: usize,
         /// What was found, for the failure message.
-        what: &'static str,
+        what: String,
     }
 
     /// Split already-stripped source into identifiers, `::` and single
@@ -267,11 +327,17 @@ mod tests {
             .any(|root| is_ident(tokens, index, root))
     }
 
-    /// Every place `source` reaches the `chat` module outside test code.
+    /// [`module_imports_in_production_code`] for the `chat` module, which most
+    /// of the fixtures below are written around.
+    fn chat_imports_in_production_code(source: &str) -> Vec<Offense> {
+        module_imports_in_production_code(source, "chat")
+    }
+
+    /// Every place `source` reaches the module `module` outside test code.
     ///
     /// Takes the raw file text, so a caller (the real-tree test, the fixtures)
     /// cannot forget to strip comments and literals first.
-    fn chat_imports_in_production_code(source: &str) -> Vec<Offense> {
+    fn module_imports_in_production_code(source: &str, module: &str) -> Vec<Offense> {
         let tokens = without_test_modules(&tokenize(&strip_literals_and_comments(source)));
         let mut offenses = Vec::new();
         // One entry per open `{`: whether it directly follows `crate::`,
@@ -287,18 +353,22 @@ mod tests {
                 Tok::Punct('}') => {
                     groups.pop();
                 }
-                Tok::Ident(name) if name == "chat" => {
+                Tok::Ident(name) if name == module => {
                     let after_root_path =
                         i >= 2 && tokens[i - 1].tok == Tok::PathSep && is_path_root(&tokens, i - 2);
                     let group_member = groups.last() == Some(&true)
                         && (is_punct(&tokens, i - 1, '{') || is_punct(&tokens, i - 1, ','));
                     let module_decl = i >= 1 && is_ident(&tokens, i - 1, "mod");
                     let what = if after_root_path {
-                        Some("a path through `crate::chat` (or `super::`/`self::`)")
+                        Some(format!(
+                            "a path through `crate::{module}` (or `super::`/`self::`)"
+                        ))
                     } else if group_member {
-                        Some("`chat` as a member of a `use crate::{..}` group")
+                        Some(format!(
+                            "`{module}` as a member of a `use crate::{{..}}` group"
+                        ))
                     } else if module_decl {
-                        Some("a `mod chat` declaration")
+                        Some(format!("a `mod {module}` declaration"))
                     } else {
                         None
                     };
@@ -323,56 +393,192 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_freeform_planner_and_its_leaf_modules_never_import_chat() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    fn repository_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .expect("xtask crate has a parent directory");
-        let mut failures = Vec::new();
-        for relative in GUARDED {
-            let source = std::fs::read_to_string(root.join(relative)).unwrap_or_else(|err| {
-                panic!(
-                    "cannot read {relative}: {err}. If the module moved or was renamed, \
-                     update GUARDED in xtask/src/chat_import_contract.rs so it stays guarded."
-                )
-            });
-            failures.extend(report(relative, &chat_imports_in_production_code(&source)));
+            .expect("xtask crate has a parent directory")
+    }
+
+    /// Every `.rs` file under `dir`, as paths from `root` with `/` separators.
+    fn collect_rust_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rust_files(root, &path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                found.push(relative.to_string_lossy().replace('\\', "/"));
+            }
         }
-        assert!(
-            failures.is_empty(),
-            "these modules import `chat` in non-test code, which closes the cycle \
-             `chat` -> freeform planner -> `chat` again:\n  {}\n\
-             Move whatever the module needs from `chat.rs` into a leaf module \
-             (`prompt_text.rs`, `rocm_argv.rs` or `tool_policy.rs`, or a new one that \
-             does not import `chat`) and import it from there. `chat` may be \
-             referenced from a `#[cfg(test)]` item.",
-            failures.join("\n  ")
-        );
+    }
+
+    /// The files a rule covers, relative to the repository root, sorted: its
+    /// listed files, and every `.rs` file under each directory it lists.
+    ///
+    /// Fails when a listed path is missing or a listed directory holds no
+    /// source, so a rename updates `RULES` rather than dropping the file out of
+    /// the guard.
+    fn files_of(rule: &Rule) -> Vec<String> {
+        let root = repository_root();
+        let mut files = Vec::new();
+        for path in rule.paths {
+            if let Some(dir) = path.strip_suffix('/') {
+                let before = files.len();
+                collect_rust_files(root, &root.join(dir), &mut files);
+                assert!(
+                    files.len() > before,
+                    "{path} holds no Rust source. If the directory moved or was renamed, \
+                     update RULES in xtask/src/module_import_contract.rs so it stays guarded."
+                );
+            } else {
+                assert!(
+                    root.join(path).is_file(),
+                    "cannot find {path}. If the module moved or was renamed, update RULES \
+                     in xtask/src/module_import_contract.rs so it stays guarded."
+                );
+                files.push((*path).to_owned());
+            }
+        }
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    fn read(relative: &str) -> String {
+        std::fs::read_to_string(repository_root().join(relative))
+            .unwrap_or_else(|err| panic!("cannot read {relative}: {err}"))
     }
 
     #[test]
-    fn the_guard_finds_an_import_in_the_real_planner_source() {
+    fn the_guarded_modules_never_import_what_closes_a_cycle() {
+        // Every rule is checked before the test fails, so one run names every
+        // broken edge and not only the first rule's.
+        let mut messages = Vec::new();
+        for rule in RULES {
+            let mut failures = Vec::new();
+            for relative in files_of(rule) {
+                let source = read(&relative);
+                for module in rule.forbidden {
+                    failures.extend(report(
+                        &relative,
+                        &module_imports_in_production_code(&source, module),
+                    ));
+                }
+            }
+            if !failures.is_empty() {
+                messages.push(format!(
+                    "these files import {} in non-test code, which closes the cycle {} \
+                     again:\n  {}\n{} A forbidden module may be referenced from a \
+                     `#[cfg(test)]` item.",
+                    rule.forbidden
+                        .iter()
+                        .map(|module| format!("`{module}`"))
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                    rule.cycle,
+                    failures.join("\n  "),
+                    rule.advice,
+                ));
+            }
+        }
+        assert!(messages.is_empty(), "{}", messages.join("\n\n"));
+    }
+
+    #[test]
+    fn the_guard_finds_an_import_in_every_real_guarded_source() {
         // Liveness: the fixtures below prove the scan on small strings; this
-        // proves it on the real file, whose test items and braces it has to
-        // get past before it reaches the production code.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("xtask crate has a parent directory");
-        let source = std::fs::read_to_string(root.join(GUARDED[0])).expect("planner source");
-        // Counted against the file's own result, so this stays a statement
-        // about the scanner when the real-tree test above is red.
-        let baseline = chat_imports_in_production_code(&source).len();
-        let with_import = format!("use crate::chat;\n{source}");
-        let hits = chat_imports_in_production_code(&with_import);
-        assert_eq!(hits.len(), baseline + 1, "{hits:?}");
-        assert_eq!(hits[0].line, 1, "{hits:?}");
-        let at_the_end = format!("{source}\nfn late() {{ crate::chat::f(); }}\n");
-        let hits = chat_imports_in_production_code(&at_the_end);
-        assert_eq!(
-            hits.len(),
-            baseline + 1,
-            "a call appended after the file's `mod tests` is production code: {hits:?}"
-        );
+        // proves it on each real file a rule covers (the planner, the carrier
+        // `command_capture.rs`, `process/bounded.rs`), whose test items and
+        // braces it has to get past before it reaches the production code.
+        for rule in RULES {
+            for relative in files_of(rule) {
+                let source = read(&relative);
+                for module in rule.forbidden {
+                    // Counted against the file's own result, so this stays a
+                    // statement about the scanner when the real-tree test above
+                    // is red.
+                    let baseline = module_imports_in_production_code(&source, module).len();
+                    let with_import = format!("use crate::{module};\n{source}");
+                    let hits = module_imports_in_production_code(&with_import, module);
+                    assert_eq!(hits.len(), baseline + 1, "{relative}: {hits:?}");
+                    assert_eq!(hits[0].line, 1, "{relative}: {hits:?}");
+                    let at_the_end = format!("{source}\nfn late() {{ crate::{module}::f(); }}\n");
+                    let hits = module_imports_in_production_code(&at_the_end, module);
+                    assert_eq!(
+                        hits.len(),
+                        baseline + 1,
+                        "{relative}: a call appended after the file's `mod tests` is \
+                         production code: {hits:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_runner_rules_cover_the_files_that_hold_the_old_back_edges() {
+        // The two imports that made `command_capture`, `process` and `probe_exec`
+        // a cycle lived in these files, so a rule that stopped listing them would
+        // guard nothing.
+        let covered = |name: &str| RULES.iter().flat_map(files_of).any(|file| file == name);
+        assert!(covered("crates/rocm-core/src/command_capture.rs"));
+        assert!(covered("crates/rocm-core/src/process.rs"));
+        assert!(covered("crates/rocm-core/src/process/bounded.rs"));
+    }
+
+    #[test]
+    fn the_runner_modules_are_matched_by_name_not_by_a_std_path() {
+        let forbids = |source: &str, module: &str| {
+            !module_imports_in_production_code(source, module).is_empty()
+        };
+        for (source, module, expected) in [
+            ("use crate::process::run_with_timeout;\n", "process", true),
+            (
+                "use crate::{binary_paths::p, process::run};\n",
+                "process",
+                true,
+            ),
+            (
+                "use crate::probe_exec::truncate_to_chars;\n",
+                "probe_exec",
+                true,
+            ),
+            ("use crate::{probe_exec, host_path};\n", "probe_exec", true),
+            (
+                "fn f() { crate::probe_exec::which(\"x\"); }\n",
+                "probe_exec",
+                true,
+            ),
+            // `std::process` is the standard library's, not this crate's.
+            (
+                "use std::process::{Command, ExitStatus};\n",
+                "process",
+                false,
+            ),
+            (
+                "use std::{io, process};\nfn f() { process::exit(1); }\n",
+                "process",
+                false,
+            ),
+            ("// use crate::probe_exec::which;\n", "probe_exec", false),
+            (
+                "/// [`crate::process::run_with_timeout`]\nfn f() {}\n",
+                "process",
+                false,
+            ),
+            // The other direction is allowed: `process` may import the carrier.
+            (
+                "use crate::command_capture::{self, CommandCapture};\n",
+                "probe_exec",
+                false,
+            ),
+            ("use crate::process::run_bounded;\n", "probe_exec", false),
+        ] {
+            assert_eq!(forbids(source, module), expected, "{source:?} / {module}");
+        }
     }
 
     fn lines_of(source: &str) -> Vec<usize> {
