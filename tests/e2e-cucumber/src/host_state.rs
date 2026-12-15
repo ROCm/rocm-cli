@@ -33,7 +33,8 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The ports `rocm serve` scans when `--port` is omitted: `AUTO_PORT_FIRST`
-/// through `AUTO_PORT_LAST` in `apps/rocm/src/serve_port.rs`.
+/// through `AUTO_PORT_LAST` in `apps/rocm/src/serve_port.rs`, which the harness's
+/// `DEFAULT_BASE` and `UNCLAIMED_SCAN_LAST` in `port_block.rs` mirror.
 ///
 /// Only a diagnostic filter: a value that drifted from the product would narrow
 /// the listing, not change any scenario's outcome.

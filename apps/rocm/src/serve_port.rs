@@ -310,7 +310,7 @@ fn resolve_serve_port_in(
         // or failure stays engine-owned. Automatic is refused here as well as in
         // `serve()`, because this is the shared choke point every caller reaches
         // — and it is refused by returning an error, never by panicking.
-        validate_port_request(host, request)?;
+        validate_port_request_in(host, request, range_env)?;
         let Some(port) = request.explicit() else {
             bail!("automatic port selection is not available on host {host}");
         };

@@ -3368,7 +3368,9 @@ async fn assert_vllm_native_windows_refusal(world: &mut E2eWorld, action: String
 /// managed-service record under `<data>/services/`, and `services list --all`
 /// reads exactly those records. `launch.lock` is not a record: a serve that got
 /// as far as picking a GPU has taken the managed-launch lock, which creates the
-/// file and never deletes it, so it is ignored by name.
+/// file and never deletes it (`FileLock::drop` in `rocm-core`'s `process.rs` only
+/// unlocks; `managed_launch_lock_path` in `paths.rs` names it), so it is ignored
+/// by name.
 #[then("no local server was recorded")]
 async fn assert_no_service_recorded(world: &mut E2eWorld) {
     let services = world
