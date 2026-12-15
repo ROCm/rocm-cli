@@ -270,7 +270,7 @@ pub use report_trend::{
     RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
     Week as ReportWeek,
 };
-pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
+pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{

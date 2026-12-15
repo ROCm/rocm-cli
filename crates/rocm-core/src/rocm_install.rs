@@ -44,6 +44,16 @@ pub struct LegacyRocmSummary {
     pub distro_sdk: Option<DistroSdk>,
 }
 
+impl LegacyRocmSummary {
+    /// Whether an install was found at a path, as opposed to the distribution's
+    /// package alone. Read from the paths themselves, so no consumer matches on
+    /// how [`Self::status`] is spelled.
+    #[must_use]
+    pub const fn found_by_path(&self) -> bool {
+        !self.paths.is_empty()
+    }
+}
+
 /// Directories that hold conventional unmanaged ROCm install roots on Linux.
 ///
 /// Each is searched for both the unversioned `rocm` root and the versioned
@@ -362,18 +372,6 @@ fn summarize_legacy_rocm(
         version,
         distro_sdk,
     }
-}
-
-/// The best unmanaged ("legacy") ROCm install on this host, if any.
-///
-/// [`detect_legacy_rocm_summary`] resolves the same thing but as part of the
-/// full [`ExamineSummary`] probe; this is the standalone version+path for a
-/// caller like `rocm version` that wants just the SDK identity as a fallback
-/// once it's already established no managed TheRock runtime is active.
-pub fn detect_legacy_rocm_sdk() -> Option<(String, PathBuf)> {
-    let install = discover_rocm_installs().into_iter().next()?;
-    let version = install.version?;
-    Some((version, install.path))
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)] // ROCm installs the runtime DLL as lowercase `amdhip64.dll`
@@ -739,6 +737,22 @@ mod tests {
 
         assert_eq!(summary.status, "detected_unmanaged");
         assert_eq!(summary.version, None);
+    }
+
+    #[test]
+    fn found_by_path_follows_what_the_summary_produced() {
+        let by_path = summarize_legacy_rocm(vec![install_at("/opt/rocm-7.2.0", "7.2.0")], None);
+        let both = summarize_legacy_rocm(
+            vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
+            Some(distro_sdk(Some("7.1.0"))),
+        );
+        let distro_only = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(Some("7.1.0"))));
+        let none = summarize_legacy_rocm(Vec::new(), None);
+
+        assert!(by_path.found_by_path());
+        assert!(both.found_by_path());
+        assert!(!distro_only.found_by_path());
+        assert!(!none.found_by_path());
     }
 
     #[test]

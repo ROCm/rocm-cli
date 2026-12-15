@@ -11,7 +11,7 @@
 use super::scoring::{
     KEYWORDS_CONTAINER, KEYWORDS_DPKG_BROKEN, KEYWORDS_IOMMU_HANG, KEYWORDS_KFD_PERMISSION,
     KEYWORDS_MODULE_NOT_LOADED, KEYWORDS_REPO_BROKEN, amd_gpu_count, apu_unified_memory_keywords,
-    finalize, keyword_score, symptom_matches, zero,
+    driver_repository_evidence, finalize, keyword_score, symptom_matches, zero,
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
@@ -543,22 +543,6 @@ fn repo_pkg_family(e: &Examination) -> &'static str {
     .map_or("unknown", crate::openmpi::PackageManager::as_str)
 }
 
-/// Whether `rocm_install_method` indicates a package-manager-driven install,
-/// covering both the marker-file-based `"repo-native"` value and the
-/// dpkg/rpm-query fallback's `"apt"`/`"dnf"` (see `probe_rocm_install` in
-/// `examine/rocm_install_probe.rs`): a host without one of `REPO_NATIVE_INSTALL_MARKERS` present
-/// but whose package manager confirms `rocm-hip-runtime` is installed is
-/// still repo-native-managed, just detected a different way. A distribution-only
-/// SDK is `"distro-package"`, never matched, whatever repo marker is present.
-///
-/// `"amdgpu-install"` is kept as a legacy alias of `"repo-native"`: an older
-/// `rocm remote doctor` client can still send the retired value for a while
-/// after this rename, and dropping it here would silently lose fix-12
-/// evidence for that machine rather than just serving a stale label.
-fn is_repo_native_installed(method: &str) -> bool {
-    matches!(method, "repo-native" | "amdgpu-install" | "apt" | "dnf")
-}
-
 /// Whether `rocm install driver --dkms` plans any commands for this host.
 ///
 /// Mirrors the full `(os_id, version_id)` / `ID_LIKE`-derivative
@@ -594,14 +578,12 @@ pub fn dkms_driver_plan_is_supported(e: &Examination) -> bool {
 pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Diagnosis {
     let mut score = 0;
     let mut evidence = Vec::new();
-    let method = &e.rocm_install_method;
-    if is_repo_native_installed(method) {
-        evidence.push("ROCm was installed via the repo-native package-manager flow".to_owned());
-    }
+    let driver_repo = driver_repository_evidence(e);
+    evidence.extend(driver_repo.map(str::to_owned));
     let (kw_score, kw_ev) = keyword_score(symptom, KEYWORDS_DPKG_BROKEN);
     score += kw_score;
     evidence.extend(kw_ev);
-    if is_repo_native_installed(method) && kw_score > 0 {
+    if driver_repo.is_some() && kw_score > 0 {
         score += 20;
     }
 
@@ -676,8 +658,7 @@ pub(super) fn check_12_repo_native_broken(e: &Examination, symptom: &str) -> Dia
     // repo-marker-file presence before dpkg/rpm is consulted (see
     // `probe_rocm_install`), so a repo file left behind by a failed
     // `install --dkms` keeps the marker true even though the package
-    // never actually installed. (Except where the only SDK is the
-    // distribution's package: the probe then labels it `distro-package`.)
+    // never actually installed.
     //
     // Must check the *targeted* package's installed status, not just that
     // some `rocm`/`amdgpu` name appears anywhere: a bare `grep -qE
@@ -1981,27 +1962,6 @@ mod tests {
     }
 
     #[test]
-    fn a_distribution_sdk_beside_an_amd_repository_is_not_diagnosed_as_a_repo_native_install() {
-        let mut e = linux_base();
-        e.rocm_version = "7.1.0".to_owned();
-        e.rocm_repos_seen = vec!["/etc/apt/sources.list.d/amdgpu.list".to_owned()];
-        let symptom = "dkms build failed";
-
-        e.rocm_install_method = "distro-package".to_owned();
-        let distro = check_12_repo_native_broken(&e, symptom);
-        assert!(
-            !distro.evidence.iter().any(|l| l.contains("repo-native")),
-            "{:?}",
-            distro.evidence
-        );
-
-        // The same host labelled as AMD's package flow does score it higher.
-        e.rocm_install_method = "repo-native".to_owned();
-        let repo_native = check_12_repo_native_broken(&e, symptom);
-        assert!(repo_native.score > distro.score);
-    }
-
-    #[test]
     fn repo_pkg_family_prefers_seen_repos_over_distro_id() {
         let mut e = linux_base();
         e.distro_id = "sles".to_owned();
@@ -2323,18 +2283,6 @@ mod tests {
                 && !c.contains("zypper")),
             "must not print a foreign package manager's commands on an unresolved/pacman host: {commands:?}"
         );
-    }
-
-    #[test]
-    fn is_repo_native_installed_still_accepts_the_retired_amdgpu_install_value() {
-        // An older `rocm remote doctor` client can report the pre-rename
-        // value for a while after this PR; it must still count as
-        // repo-native-managed, not silently fall through to "not a
-        // package-manager install" and lose fix-12 evidence.
-        assert!(is_repo_native_installed("amdgpu-install"));
-        assert!(is_repo_native_installed("repo-native"));
-        assert!(!is_repo_native_installed("runfile-or-tarball"));
-        assert!(!is_repo_native_installed(""));
     }
 
     #[test]

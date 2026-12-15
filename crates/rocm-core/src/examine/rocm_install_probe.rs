@@ -501,6 +501,82 @@ mod tests {
         assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
     }
 
+    /// What the probe records for a host whose package record has the distribution's
+    /// SDK, with or without an AMD driver repository file, then what the diagnosis
+    /// makes of it. The probe reads a simulated host root and the diagnosis runs on
+    /// its output unedited, so neither half is labelled by hand.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    fn fix_12_for_a_distribution_sdk_host(amd_repository: bool) -> crate::diagnose::Diagnosis {
+        use crate::hardware_root::TEST_HOST_ROOT_ENV;
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+        std::fs::write(
+            root.path().join("var/lib/dpkg/status"),
+            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+        )
+        .expect("write dpkg status");
+        if amd_repository {
+            let apt = root.path().join("etc/apt/sources.list.d");
+            std::fs::create_dir_all(&apt).expect("create apt dir");
+            std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
+                .expect("write the AMD driver repository");
+        }
+        let mut e = Examination {
+            os_family: "linux".to_owned(),
+            ..Examination::default()
+        };
+        {
+            let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+            probe_rocm_install_from(&mut e, None, crate::distro_sdk::detect_distro_sdk(), || {
+                None
+            });
+        }
+        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
+
+        crate::diagnose::diagnose(&e, "dkms build failed")
+            .matched
+            .into_iter()
+            .find(|d| d.id == "fix-12-installer")
+            .expect("the pasted DKMS failure matches the driver-repair diagnosis")
+    }
+
+    /// The driver-repair diagnosis concerns `amdgpu-dkms` and the AMD repository, not
+    /// who packaged the SDK, so the repository still scores it beside a distribution
+    /// SDK, and a distribution SDK with no such repository does not.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn a_distribution_sdk_beside_an_amd_repository_keeps_the_driver_repair_diagnosis() {
+        let mixed = fix_12_for_a_distribution_sdk_host(true);
+        let distro_only = fix_12_for_a_distribution_sdk_host(false);
+
+        assert!(
+            mixed
+                .evidence
+                .iter()
+                .any(|l| l.contains("AMD driver repository")),
+            "{:?}",
+            mixed.evidence
+        );
+        assert!(
+            !distro_only
+                .evidence
+                .iter()
+                .any(|l| l.contains("repository") || l.contains("repo-native")),
+            "{:?}",
+            distro_only.evidence
+        );
+        assert_eq!(
+            mixed.score,
+            distro_only.score + 20,
+            "the repository adds the repo-native weight"
+        );
+    }
+
     /// The marker check reads the simulated host root, so a driver repository
     /// file there decides the install method. Without a distribution package
     /// the repository is AMD's install flow: `repo-native`. Together with the

@@ -455,8 +455,8 @@ fn cli_version_number() -> String {
 /// callers.
 ///
 /// "The ROCm SDK" prefers the active managed TheRock runtime (what `rocm`
-/// itself runs engines against), falling back to a detected but unmanaged
-/// system ROCm install -- the same precedence `rocm`'s freeform "ROCm status"
+/// itself runs engines against), falling back to a detected but unmanaged (or
+/// distribution-installed) system ROCm install -- the same precedence `rocm`'s freeform "ROCm status"
 /// answer already uses, just without its other, heavier probing.
 fn version() -> Result<()> {
     println!("rocm-cli {}", cli_version_string());
@@ -464,22 +464,18 @@ fn version() -> Result<()> {
     let paths = AppPaths::discover()?;
     let config = RocmCliConfig::load(&paths).unwrap_or_default();
     let manifests = therock::load_runtime_manifests(&paths).unwrap_or_default();
-    match current_runtime_manifest(&config, &manifests) {
-        Some(manifest) => println!(
-            "ROCm SDK: {} ({})",
+    let managed = current_runtime_manifest(&config, &manifests).map(|manifest| {
+        format!(
+            "{} ({})",
             therock::runtime_version_display(&manifest.version),
             manifest.install_root.display()
-        ),
-        None => match rocm_core::detect_legacy_rocm_sdk() {
-            Some((version, path)) => {
-                println!(
-                    "ROCm SDK: {version} (unmanaged install at {})",
-                    path.display()
-                );
-            }
-            None => println!("ROCm SDK: not detected"),
-        },
-    }
+        )
+    });
+    // The same detection `rocm examine` reports, so the two cannot disagree.
+    println!(
+        "{}",
+        sdk_version_line(managed, rocm_core::detect_legacy_rocm_summary)
+    );
 
     match rocm_core::detect_gpu_driver_version() {
         Some(version) => println!("GPU driver: {version}"),
@@ -487,6 +483,35 @@ fn version() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `ROCm SDK:` line of `rocm version`: the managed runtime where there is
+/// one, otherwise what the machine's own detection found, which is an install by
+/// path, the distribution's package, or both.
+fn sdk_version_line(
+    managed: Option<String>,
+    detect_legacy: impl FnOnce() -> rocm_core::LegacyRocmSummary,
+) -> String {
+    if let Some(managed) = managed {
+        return format!("ROCm SDK: {managed}");
+    }
+    let legacy = detect_legacy();
+    let by_path = legacy
+        .paths
+        .first()
+        .zip(legacy.version.as_deref())
+        .map(|(path, version)| format!("{version} (unmanaged install at {})", path.display()));
+    let from_distro = legacy.distro_sdk.as_ref().map(|sdk| {
+        sdk.version.as_deref().map_or_else(
+            || "installed from the distribution (version unknown)".to_owned(),
+            |version| format!("{version} (installed from the distribution)"),
+        )
+    });
+    match (by_path, from_distro) {
+        (Some(by_path), Some(from_distro)) => format!("ROCm SDK: {by_path}; {from_distro}"),
+        (Some(found), None) | (None, Some(found)) => format!("ROCm SDK: {found}"),
+        (None, None) => "ROCm SDK: not detected".to_owned(),
+    }
 }
 
 /// Legacy `uv` cache location, used before the cache was colocated with the managed
@@ -1252,6 +1277,73 @@ pub(crate) mod tests {
         assert_eq!(
             rocm_dash_tui::ui::examine_manager::REPORT_SENDER_NOTICE,
             rocm_core::report_delivery::SENDER_NOTICE
+        );
+    }
+
+    fn legacy_summary(
+        paths: &[&str],
+        version: Option<&str>,
+        distro: Option<rocm_core::DistroSdk>,
+    ) -> rocm_core::LegacyRocmSummary {
+        rocm_core::LegacyRocmSummary {
+            status: String::new(),
+            paths: paths.iter().map(std::path::PathBuf::from).collect(),
+            detail: None,
+            version: version.map(str::to_owned),
+            distro_sdk: distro,
+        }
+    }
+
+    fn distro_sdk(version: Option<&str>) -> Option<rocm_core::DistroSdk> {
+        Some(rocm_core::DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        })
+    }
+
+    /// `rocm version` and `rocm examine` read one detection, so a host whose only
+    /// SDK is the distribution's package is not reported as having none.
+    #[test]
+    fn the_version_line_names_a_distribution_sdk() {
+        let line = super::sdk_version_line(None, || {
+            legacy_summary(&[], Some("7.1.0"), distro_sdk(Some("7.1.0")))
+        });
+        assert_eq!(line, "ROCm SDK: 7.1.0 (installed from the distribution)");
+
+        let line = super::sdk_version_line(None, || legacy_summary(&[], None, distro_sdk(None)));
+        assert_eq!(
+            line,
+            "ROCm SDK: installed from the distribution (version unknown)"
+        );
+    }
+
+    #[test]
+    fn the_version_line_keeps_the_other_sources() {
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(&[], None, None)),
+            "ROCm SDK: not detected"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm-7.2.0"],
+                Some("7.2.0"),
+                None
+            )),
+            "ROCm SDK: 7.2.0 (unmanaged install at /opt/rocm-7.2.0)"
+        );
+        assert_eq!(
+            super::sdk_version_line(None, || legacy_summary(
+                &["/opt/rocm-7.2.0"],
+                Some("7.2.0"),
+                distro_sdk(Some("7.1.0"))
+            )),
+            "ROCm SDK: 7.2.0 (unmanaged install at /opt/rocm-7.2.0); 7.1.0 (installed from the distribution)"
+        );
+        // A managed runtime wins and the host is not even probed.
+        assert_eq!(
+            super::sdk_version_line(Some("0.9 (/m)".to_owned()), || unreachable!()),
+            "ROCm SDK: 0.9 (/m)"
         );
     }
 

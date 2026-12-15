@@ -647,9 +647,10 @@ reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
 runtime. On Linux, a ROCm Core SDK that your distribution installed from its own
 packages (Debian, Ubuntu, Fedora or RHEL) is found too. It lives under `/usr`,
 so it has no path to list: `rocm examine` reports it as `legacy_rocm_status:
-detected_distro`, names its version and package on the `distro_rocm` line and in
-the opening summary as installed from the distribution, and `rocm diagnose` reads
-the same install. A machine with both reports both: the install under `/opt`
+detected_distro`, names its version and package on the `distro_rocm` line, says in
+the opening summary that ROCm is installed from the distribution (with its
+version, without the package name), and `rocm diagnose` and `rocm version` read the
+same install. A machine with both reports both: the install under `/opt`
 keeps `detected_unmanaged` and its own version, and the package still appears on
 the `distro_rocm` line. An rpm `rocm-core` package whose vendor is AMD is AMD's
 install, not the distribution's, and is not reported this way. To
