@@ -9566,41 +9566,46 @@ async fn user_diagnoses_with_a_dkms_failure(world: &mut E2eWorld) {
     run_diagnose(world, Some("dkms build failed for module amdgpu"), true);
 }
 
-/// Every piece of evidence of every listed cause in the JSON report.
-fn all_evidence(world: &E2eWorld) -> Vec<String> {
+/// The cause with `id` in the JSON report: its score and its evidence.
+fn cause_evidence(world: &E2eWorld, id: &str) -> (i64, Vec<String>) {
     let stdout = world.cli_output.as_deref().expect("no diagnose output");
     let report: serde_json::Value = serde_json::from_str(stdout)
         .unwrap_or_else(|e| panic!("`diagnose --json` was not JSON ({e}):\n{stdout}"));
-    report["matched"]
+    let cause = report["matched"]
         .as_array()
         .expect("`matched` is a list")
         .iter()
-        .flat_map(|cause| cause["evidence"].as_array().into_iter().flatten())
+        .find(|cause| cause["id"] == id)
+        .unwrap_or_else(|| panic!("no `{id}` cause was reported:\n{stdout}"));
+    let evidence = cause["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|line| line.as_str().map(str::to_owned))
-        .collect()
+        .collect();
+    (cause["score"].as_i64().expect("a score"), evidence)
 }
 
-#[then("the diagnosis names the installed ROCm version in its evidence")]
-async fn assert_diagnosis_names_the_sdk(world: &mut E2eWorld) {
+#[then(
+    "the kernel-compatibility cause counts both the installed ROCm version and the pasted failure"
+)]
+async fn assert_kernel_cause_counts_sdk_and_failure(world: &mut E2eWorld) {
     let version = world
         .in_box_sdk_version
         .as_deref()
         .expect("no distribution SDK was planted");
+    let (score, evidence) = cause_evidence(world, "fix-3-rocm-kernel");
     let want = format!("ROCm {version} is installed");
-    let evidence = all_evidence(world);
     assert!(
         evidence.iter().any(|line| line.contains(&want)),
-        "no evidence says `{want}`:\n{evidence:#?}"
+        "the cause does not name the installed SDK (`{want}`):\n{evidence:#?}"
     );
-}
-
-#[then("the diagnosis counts the pasted DKMS failure in its evidence")]
-async fn assert_diagnosis_counts_the_dkms_failure(world: &mut E2eWorld) {
-    let evidence = all_evidence(world);
     assert!(
         evidence
             .iter()
             .any(|line| line.contains("DKMS build failure")),
-        "the pasted DKMS failure scored nothing:\n{evidence:#?}"
+        "the cause does not count the pasted failure:\n{evidence:#?}"
     );
+    // The SDK and the pasted failure score 30 each; the failure alone is 30.
+    assert_eq!(score, 60, "both signals must count:\n{evidence:#?}");
 }

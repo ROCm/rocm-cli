@@ -1344,3 +1344,36 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in full detail
     Then the inspection reports no SDK
     And the inspection reports that nothing is installed
+
+  # An AMD driver repository (`rocm install driver` writes `amdgpu.list`) does not
+  # say whose ROCm Core package is installed: Debian and Ubuntu name the
+  # distribution's `librocm-core1` where AMD's is `rocm-core`, so the
+  # distribution's SDK is still reported beside it.
+  @id:examine-reports-a-distribution-sdk-beside-an-amd-driver-repository @requires-os:linux @requires-no-gpu
+  Scenario: examine-91 - A distribution SDK is still reported on a machine with AMD's driver repository
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine has AMD's driver repository configured
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection does not claim nothing is installed
+
+  # A ROCm root a person put under `/opt` is its own install with its own version.
+  # The distribution's package is a second one, and the inspection reports both.
+  @id:examine-reports-a-distribution-sdk-beside-a-path-install @requires-os:linux @requires-no-gpu
+  Scenario: examine-92 - A distribution SDK and a pre-existing install are both reported
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine also has a ROCm install that was not set up by the CLI
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection reports the install as pre-existing
+    And the inspection names that install's version
+
+  # On an rpm host the package name is shared with AMD's own `rocm-core`, so the
+  # package's vendor says whose it is: AMD's is AMD's install, which the CLI
+  # reports through the other probes, and not one the distribution installed.
+  @id:examine-does-not-take-amds-rocm-core-for-the-distributions @requires-os:linux @requires-no-gpu
+  Scenario: examine-93 - A ROCm Core package from AMD's repository is not reported as the distribution's
+    Given a RHEL machine with the ROCm Core package installed from AMD's repository
+    When the user inspects that machine in full detail
+    Then the inspection reports no SDK
+    And the inspection reports that nothing is installed

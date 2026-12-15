@@ -7,7 +7,7 @@
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
 //! Linux-siblings/Windows-children layout search, and version ranking.
 
-use crate::distro_sdk::{DistroSdk, detect_unclaimed_distro_sdk};
+use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
 use crate::runtime_is_windows;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,7 +35,11 @@ pub struct LegacyRocmSummary {
     /// lives under `/usr` and so is in none of [`Self::paths`].
     ///
     /// Read from the package record, not the filesystem search, and independent of
-    /// it: a machine can have both. Defaulted for the same reason as `version`.
+    /// it, so a machine reports one of three states: a path install only (`paths`
+    /// set, this `None`), the distribution's package only (`paths` empty, this
+    /// set), or both, each with its own version. An rpm package whose vendor is AMD
+    /// is AMD's install and not this one. Defaulted for the same reason as
+    /// `version`.
     #[serde(default)]
     pub distro_sdk: Option<DistroSdk>,
 }
@@ -311,19 +315,9 @@ pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
     // is active. `discover_rocm_installs` picks the search roots and layout for
     // the host.
     // The distribution's own packages leave no `/opt/rocm` for that search to
-    // find. The same reading backs the examination, so both reports agree, and it
-    // is asked only about a package that is not beside a root the search found.
-    legacy_summary_of(discover_rocm_installs(), detect_unclaimed_distro_sdk)
-}
-
-/// [`detect_legacy_rocm_summary`] given the installs found and the detector, which
-/// is told whether any were.
-fn legacy_summary_of(
-    installs: Vec<RocmInstall>,
-    detect_distro_sdk: impl FnOnce(bool) -> Option<DistroSdk>,
-) -> LegacyRocmSummary {
-    let distro_sdk = detect_distro_sdk(!installs.is_empty());
-    summarize_legacy_rocm(installs, distro_sdk)
+    // find. The same reading backs the examination, so both reports agree. It is
+    // read whether or not a root was found: the two can be on one machine.
+    summarize_legacy_rocm(discover_rocm_installs(), detect_distro_sdk())
 }
 
 /// [`detect_legacy_rocm_summary`] given what was found, so the decision can be
@@ -734,19 +728,6 @@ mod tests {
         assert_eq!(summary.paths, vec![PathBuf::from("/opt/rocm-7.2.0")]);
         assert_eq!(summary.version.as_deref(), Some("7.2.0"));
         assert_eq!(summary.distro_sdk, Some(distro_sdk(Some("7.1.0"))));
-    }
-
-    #[test]
-    fn the_summary_asks_for_a_package_only_where_no_install_was_found() {
-        // A detector that answers as the real one does: nothing beside a root.
-        let detector = |has_root: bool| (!has_root).then(|| distro_sdk(Some("7.1.0")));
-
-        let with_root = legacy_summary_of(vec![install_at("/opt/rocm", "7.2.0")], detector);
-        assert_eq!(with_root.status, "detected_unmanaged");
-        assert_eq!(with_root.distro_sdk, None);
-
-        let without = legacy_summary_of(Vec::new(), detector);
-        assert_eq!(without.status, "detected_distro");
     }
 
     #[test]

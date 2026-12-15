@@ -649,7 +649,10 @@ packages (Debian, Ubuntu, Fedora or RHEL) is found too. It lives under `/usr`,
 so it has no path to list: `rocm examine` reports it as `legacy_rocm_status:
 detected_distro`, names its version and package on the `distro_rocm` line and in
 the opening summary as installed from the distribution, and `rocm diagnose` reads
-the same install. To
+the same install. A machine with both reports both: the install under `/opt`
+keeps `detected_unmanaged` and its own version, and the package still appears on
+the `distro_rocm` line. An rpm `rocm-core` package whose vendor is AMD is AMD's
+install, not the distribution's, and is not reported this way. To
 install a runtime, or to get a different version or configuration, run:
 
 ```

@@ -698,7 +698,7 @@ fn plant_package_record(
     os_id: &str,
     os_version: &str,
     family: PackageFamily,
-    rocm_core: Option<(&str, &str)>,
+    rocm_core: Option<(&str, &str, &str)>,
 ) {
     let root = world
         .isolated_root
@@ -721,25 +721,32 @@ fn plant_package_record(
             let dir = root.join("var/lib/dpkg");
             std::fs::create_dir_all(&dir).expect("failed to create planted dpkg dir");
             let mut status = dpkg_stanza("coreutils", "9.4-3ubuntu6");
-            if let Some((package, version)) = rocm_core {
+            if let Some((package, version, _vendor)) = rocm_core {
                 status.push_str(&dpkg_stanza(package, version));
             }
             std::fs::write(dir.join("status"), status).expect("failed to write dpkg status");
         }
         PackageFamily::Rpm => {
-            // The one query the CLI makes: `rpm -q --qf '%{NAME} %{VERSION}\n' <package>`.
+            // The query the CLI makes: `rpm -q --qf '%{NAME} %{VERSION} %{VENDOR}\n'
+            // <package>`. The stand-in names the vendor only where the format asks for
+            // it, as the real `rpm` does.
             let answer = rocm_core.map_or_else(
                 || "echo \"package $last is not installed\"; exit 1".to_owned(),
-                |(package, version)| {
+                |(package, version, vendor)| {
                     format!(
-                        "if [ \"$last\" = \"{package}\" ]; then echo \"{package} {version}\"; exit 0; fi\n\
+                        "if [ \"$last\" = \"{package}\" ]; then\n\
+                         case \"$fmt\" in *'%{{VENDOR}}'*) echo \"{package} {version} {vendor}\";; *) echo \"{package} {version}\";; esac\n\
+                         exit 0\nfi\n\
                          echo \"package $last is not installed\"; exit 1"
                     )
                 },
             );
             executables.push((
                 "rpm",
-                format!("#!/bin/sh\nfor last; do :; done\n{answer}\n"),
+                format!(
+                    "#!/bin/sh\nfmt=''; prev=''\nfor last; do\n  \
+                     if [ \"$prev\" = \"--qf\" ]; then fmt=\"$last\"; fi\n  prev=\"$last\"\ndone\n{answer}\n"
+                ),
             ));
         }
     }
@@ -769,9 +776,51 @@ pub(crate) async fn setup_in_box_sdk(world: &mut E2eWorld, distro: String) {
         sdk.os_id,
         sdk.os_version,
         sdk.family,
-        Some((package, sdk.package_version)),
+        // Fedora's own packages, and EPEL's, carry the Fedora Project as vendor.
+        Some((package, sdk.package_version, "Fedora Project")),
     );
     world.in_box_sdk_version = Some(sdk.rocm_version.to_owned());
+}
+
+/// AMD's own `rocm-core` on an rpm host: the package name is the distribution's,
+/// the vendor is not.
+#[given("a RHEL machine with the ROCm Core package installed from AMD's repository")]
+async fn setup_amd_rocm_core_package(world: &mut E2eWorld) {
+    let sdk = in_box_sdk_for("RHEL");
+    plant_package_record(
+        world,
+        sdk.os_id,
+        sdk.os_version,
+        sdk.family,
+        Some((
+            "rocm-core",
+            sdk.package_version,
+            "Advanced Micro Devices, Inc.",
+        )),
+    );
+}
+
+/// A driver repository file in the simulated host's `/etc`. It says AMD's driver
+/// repository is configured; it does not say whose ROCm Core package is installed.
+#[given("the machine has AMD's driver repository configured")]
+async fn setup_amd_driver_repository(world: &mut E2eWorld) {
+    let dir = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root/etc/apt/sources.list.d");
+    std::fs::create_dir_all(&dir).expect("failed to create planted apt dir");
+    std::fs::write(
+        dir.join("amdgpu.list"),
+        "deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/amdgpu/latest/ubuntu noble main\n",
+    )
+    .expect("failed to write planted amdgpu.list");
+}
+
+#[given("the machine also has a ROCm install that was not set up by the CLI")]
+async fn setup_path_install_beside_package(world: &mut E2eWorld) {
+    world.plant_unmanaged_rocm();
 }
 
 #[given("a machine with no ROCm Core SDK installed")]

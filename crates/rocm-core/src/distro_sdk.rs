@@ -18,10 +18,14 @@
 //! in `experimental`, and Ubuntu 26.04 carries ROCm 7.1; a distribution release
 //! that has no ROCm Core package has no in-box SDK to find.
 //!
-//! AMD's own repositories publish a package named `rocm-core` as well, so the
-//! name alone does not say whose it is. A host with an AMD repository configured,
-//! or with a ROCm root the `/opt` search found, has AMD's package: that is an
-//! install the other reports already describe, not the distribution's.
+//! AMD's own repositories publish a package named `rocm-core` as well, so on an
+//! rpm host the name alone does not say whose it is, and the package's own vendor
+//! settles it: one whose vendor is AMD is AMD's install, which the other reports
+//! already describe, and is not the distribution's. On a Debian host the name
+//! does say: AMD's package is `rocm-core`, the distribution's is `librocm-core1`,
+//! so the latter is always the distribution's. Neither a configured AMD
+//! repository nor a ROCm root under `/opt` is a reason to doubt it: a machine can
+//! have the distribution's SDK beside either, and both are reported.
 //!
 //! One detector, read by both `rocm examine` (the summary and the examination) and
 //! the examination `rocm diagnose` reasons over, so the two cannot disagree about
@@ -40,22 +44,9 @@ const DPKG_ROCM_CORE: &str = "librocm-core1";
 /// The ROCm Core package of Fedora and EPEL.
 const RPM_ROCM_CORE: &str = "rocm-core";
 
-/// `rpm -q` format that prints the name and version of each package on a line.
-const RPM_QUERY_FORMAT: &str = "%{NAME} %{VERSION}\\n";
-
-/// AMD repository files: `amdgpu.list` / `amdgpu.repo` are written by rocm-cli's
-/// own repo-native install flow; `rocm.list` / `radeon.list` / `rocm.repo` are
-/// names from AMD's documented manual/legacy setup steps that rocm-cli itself
-/// never creates. Either kind marks a package-manager-repo-managed ROCm.
-pub(crate) const REPO_NATIVE_INSTALL_MARKERS: &[&str] = &[
-    "/etc/apt/sources.list.d/amdgpu.list",
-    "/etc/apt/sources.list.d/rocm.list",
-    "/etc/apt/sources.list.d/radeon.list",
-    "/etc/yum.repos.d/amdgpu.repo",
-    "/etc/yum.repos.d/rocm.repo",
-    "/etc/zypp/repos.d/amdgpu.repo",
-    "/etc/zypp/repos.d/rocm.repo",
-];
+/// `rpm -q` format that prints the name, version and vendor of each package on a
+/// line. The vendor is last because it may hold spaces.
+const RPM_QUERY_FORMAT: &str = "%{NAME} %{VERSION} %{VENDOR}\\n";
 
 /// `rocm_install_method` of a host whose SDK is the distribution's package.
 pub(crate) const DISTRO_PACKAGE_METHOD: &str = "distro-package";
@@ -85,39 +76,13 @@ impl DistroSdk {
     }
 }
 
-/// The distribution's ROCm Core SDK, unless the package is AMD's.
-///
-/// `has_path_install` is whether the `/opt` search found a ROCm root. A package
-/// beside a root, or beside a configured AMD repository, is read as AMD's own, so
-/// it is never reported as a second, distribution install of the same SDK.
-pub(crate) fn detect_unclaimed_distro_sdk(has_path_install: bool) -> Option<DistroSdk> {
-    let amd_repo = REPO_NATIVE_INSTALL_MARKERS
-        .iter()
-        .any(|marker| std::path::Path::new(marker).exists());
-    unclaimed(has_path_install, amd_repo, detect_distro_sdk)
-}
-
-/// [`detect_unclaimed_distro_sdk`] given what it observed, so the rule can be
-/// tested without a host that has an AMD repository. `detect` is not called
-/// when AMD's package is the likelier owner, so `rpm` is not asked either.
-fn unclaimed(
-    has_path_install: bool,
-    amd_repo: bool,
-    detect: impl FnOnce() -> Option<DistroSdk>,
-) -> Option<DistroSdk> {
-    if has_path_install || amd_repo {
-        None
-    } else {
-        detect()
-    }
-}
-
 /// The ROCm Core SDK this host's distribution installed, if any.
 ///
 /// The dpkg record is read through [`crate::host_path`], so a simulated host root
-/// carries it; `rpm` is asked, because its database is not a file to read. Debian
-/// family first: a host with both has `rpm` only as a tool, and `dpkg` is its
-/// package manager.
+/// carries it; `rpm` is asked, because its database is not a file to read, and it
+/// names the package's vendor, so AMD's own `rocm-core` is not taken for the
+/// distribution's. Debian family first: a host with both has `rpm` only as a
+/// tool, and `dpkg` is its package manager.
 pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
     if let Ok(status) = std::fs::read_to_string(crate::host_path(DPKG_STATUS))
         && let Some(sdk) = from_dpkg_status(&status)
@@ -157,16 +122,34 @@ fn from_dpkg_status(status: &str) -> Option<DistroSdk> {
     })
 }
 
-/// The SDK named by `rpm -q --qf '%{NAME} %{VERSION}\n'` output.
+/// The SDK named by `rpm -q --qf '%{NAME} %{VERSION} %{VENDOR}\n'` output, unless
+/// the package's vendor is AMD: that package is AMD's install, not the
+/// distribution's.
 fn from_rpm_query(output: &str) -> Option<DistroSdk> {
     output.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
-        (parts.next()? == RPM_ROCM_CORE).then(|| DistroSdk {
+        if parts.next()? != RPM_ROCM_CORE {
+            return None;
+        }
+        let version = parts.next();
+        let vendor = parts.collect::<Vec<_>>().join(" ");
+        (!vendor_is_amd(&vendor)).then(|| DistroSdk {
             package_manager: "rpm".to_owned(),
             package: RPM_ROCM_CORE.to_owned(),
-            version: parts.next().and_then(rocm_release_of_package_version),
+            version: version.and_then(rocm_release_of_package_version),
         })
     })
+}
+
+/// Whether an rpm vendor names AMD: `Advanced Micro Devices, Inc.`, or `AMD` as a
+/// word of its own. `Fedora Project`, `(none)` and an empty vendor are not AMD,
+/// and neither is `Amdahl`.
+fn vendor_is_amd(vendor: &str) -> bool {
+    let vendor = vendor.to_ascii_lowercase();
+    vendor.contains("advanced micro devices")
+        || vendor
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "amd")
 }
 
 /// The ROCm release a package version carries: its upstream part, without a
@@ -260,7 +243,7 @@ mod tests {
     #[test]
     fn rpm_query_answer_is_the_sdk() {
         assert_eq!(
-            from_rpm_query("rocm-core 7.1.1\n"),
+            from_rpm_query("rocm-core 7.1.1 Fedora Project\n"),
             Some(DistroSdk {
                 package_manager: "rpm".to_owned(),
                 package: "rocm-core".to_owned(),
@@ -305,22 +288,40 @@ mod tests {
     }
 
     #[test]
-    fn a_package_beside_a_root_or_an_amd_repository_is_not_the_distributions() {
-        let found = || Some(from_rpm_query("rocm-core 7.1.1\n").expect("sdk"));
-        assert!(unclaimed(false, false, found).is_some());
-        assert_eq!(unclaimed(true, false, found), None, "path install");
-        assert_eq!(unclaimed(false, true, found), None, "AMD repository");
-        assert_eq!(unclaimed(true, true, found), None);
-        // Not asked at all, so `rpm` is not run for a host that is AMD's.
-        assert_eq!(
-            unclaimed(true, false, || panic!("detector must not run")),
-            None
-        );
+    fn an_rpm_package_whose_vendor_is_amd_is_not_the_distributions() {
+        for vendor in [
+            "Advanced Micro Devices, Inc.",
+            "advanced micro devices",
+            "AMD",
+            "AMD ROCm",
+            "ROCm by AMD, Inc.",
+        ] {
+            assert_eq!(
+                from_rpm_query(&format!("rocm-core 7.1.1 {vendor}\n")),
+                None,
+                "{vendor}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_rpm_package_from_a_distribution_vendor_is_the_distributions() {
+        for vendor in [
+            "Fedora Project",
+            "Red Hat, Inc.",
+            "(none)",
+            "",
+            "Amdahl Corp",
+        ] {
+            let sdk = from_rpm_query(&format!("rocm-core 7.1.1 {vendor}\n"))
+                .unwrap_or_else(|| panic!("{vendor:?} is not AMD"));
+            assert_eq!(sdk.version.as_deref(), Some("7.1.1"), "{vendor:?}");
+        }
     }
 
     #[test]
     fn describe_names_the_version_package_and_manager() {
-        let sdk = from_rpm_query("rocm-core 7.1.1\n").expect("sdk");
+        let sdk = from_rpm_query("rocm-core 7.1.1 Fedora Project\n").expect("sdk");
         assert_eq!(sdk.describe(), "7.1.1 (rocm-core via rpm)");
     }
 

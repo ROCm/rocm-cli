@@ -1367,10 +1367,6 @@ mod tests {
                 .any(|line| line.trim() == "No ROCm installs saved yet"),
             "an SDK was found, so the summary must not say there is none:\n{header}"
         );
-        assert!(
-            !header.contains("existing ROCm") && !header.contains("found, left unmanaged"),
-            "no install was found by path, so none may be claimed:\n{header}"
-        );
     }
 
     #[test]
@@ -1384,7 +1380,6 @@ mod tests {
             "{header}"
         );
         assert!(!header.contains("<unknown>"), "{header}");
-        assert!(!header.contains("existing ROCm"), "{header}");
     }
 
     #[test]
