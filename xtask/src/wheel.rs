@@ -251,7 +251,7 @@ fn resolve_version(tag: Option<&str>, version: Option<&str>) -> Result<String> {
     // bypasses the tag mapper, so it is held to the same shape rather than
     // trusted. The wheel's version is the tag's: it is deliberately not compared
     // with `[workspace.package] version`, which every crate shares and which is
-    // not bumped per release (see `apps/rocm/build.rs`), and `rocm --version`
+    // not bumped per release (see `build-support/version.rs`), and `rocm --version`
     // reports the tag, so the release job's smoke test is what ties the installed
     // binaries to the tag.
     let (resolved, source) = match (tag, version) {
