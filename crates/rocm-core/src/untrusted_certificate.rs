@@ -123,22 +123,22 @@ mod tests {
     #[test]
     fn uv_guidance_uses_export_on_linux_and_powershell_on_windows() {
         let linux = untrusted_certificate_guidance(CertificateClient::Uv, false);
-        assert!(linux.contains("export SSL_CERT_FILE"), "{linux}");
-        assert!(linux.contains("export UV_SYSTEM_CERTS=true"), "{linux}");
+        assert!(linux.contains("export SSL_CERT_FILE"));
+        assert!(linux.contains("export UV_SYSTEM_CERTS=true"));
 
         let windows = untrusted_certificate_guidance(CertificateClient::Uv, true);
-        assert!(windows.contains("$env:SSL_CERT_FILE"), "{windows}");
-        assert!(windows.contains("$env:UV_SYSTEM_CERTS"), "{windows}");
-        assert!(!windows.contains("export "), "{windows}");
+        assert!(windows.contains("$env:SSL_CERT_FILE"));
+        assert!(windows.contains("$env:UV_SYSTEM_CERTS"));
+        assert!(!windows.contains("export "));
     }
 
     #[test]
     fn rocm_cli_guidance_never_names_the_uv_variable() {
         for windows in [false, true] {
             let text = untrusted_certificate_guidance(CertificateClient::RocmCli, windows);
-            assert!(text.contains("SSL_CERT_FILE"), "{text}");
-            assert!(!text.contains("UV_SYSTEM_CERTS"), "{text}");
-            assert_eq!(text.contains("export "), !windows, "{text}");
+            assert!(text.contains("SSL_CERT_FILE"), "windows={windows}");
+            assert!(!text.contains("UV_SYSTEM_CERTS"), "windows={windows}");
+            assert_eq!(text.contains("export "), !windows, "windows={windows}");
         }
     }
 

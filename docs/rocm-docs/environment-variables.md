@@ -152,7 +152,7 @@ For what is covered and what `NO_PROXY` accepts, see
 |---|---|---|
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | not set | The proxy for `https://` URLs, for `http://` URLs, and for either when the specific one is not set. Only an `http://` proxy address works: an `https://` address is reported once on stderr and the request goes direct, and a `socks5://` address makes the request fail. A blank value counts as unset. |
 | `NO_PROXY` | not set | Comma-separated hosts that skip the proxy. |
-| `SSL_CERT_FILE` | not set | A PEM file of trusted root certificates, for networks that re-sign HTTPS traffic. Read by ROCm CLI's downloads and by `uv`. It replaces the certificates they trust, so it must hold the system bundle plus your organization's root. See [Behind a corporate proxy](commands.md#behind-a-corporate-proxy). |
+| `SSL_CERT_FILE` | not set | A PEM file of trusted root certificates, for networks that re-sign HTTPS traffic. Read by ROCm CLI's downloads and by `uv`. It replaces the certificates they trust, so it must hold the system bundle plus your organization's root. See "Behind a corporate proxy" in [ROCm installation](commands.md#rocm-installation). |
 | `UV_SYSTEM_CERTS` | not set | Set to `true` to make `uv` trust the operating system's certificate store. Read by `uv` only (`uv` 0.11 or newer; older versions read `UV_NATIVE_TLS`). |
 
 ## Installer variables
