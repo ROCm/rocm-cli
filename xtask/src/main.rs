@@ -51,6 +51,9 @@ mod test_work_dir;
 mod testing_guide_size;
 mod tpn;
 mod verify_commits;
+mod verify_dist;
+mod verify_dist_archive;
+mod verify_dist_trust;
 mod verify_pinned_keys;
 mod workflow_contract;
 mod xfail_hint;
@@ -111,6 +114,12 @@ pub(crate) enum Command {
     /// must also mark it `readonly`), and a slot whose canonical key is not
     /// published yet must be empty.
     VerifyPinnedKeys,
+    /// Verify release dist assets before publication: asset names, bundle
+    /// contents, `.sha256` sidecars, detached `.sig` signatures (verified, not
+    /// just present, when signatures are required) and, optionally, that no stale
+    /// publishable file sits in the directory. This is not `release-readiness`,
+    /// the nightly summary.
+    VerifyDist(verify_dist::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
     /// directory, and their transitive dependents) as `cargo`
@@ -485,6 +494,7 @@ fn run() -> Result<()> {
             signature,
         } => signing::verify(public_key.as_deref(), &input, &signature)?,
         Command::VerifyPinnedKeys => verify_pinned_keys::run()?,
+        Command::VerifyDist(args) => verify_dist::run(&args)?,
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
