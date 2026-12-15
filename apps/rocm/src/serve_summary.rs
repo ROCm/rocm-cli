@@ -150,6 +150,14 @@ const SMOKE_FAILURE_MAX_CHARS: usize = 200;
 /// apostrophes (the note quotes its own command in backticks, and the reason
 /// must not add a second one), and the result is length-capped — which is what
 /// makes a refusal body read straight off the socket safe to show here.
+///
+/// The one thing reaching here that is *not* engine-controlled is the
+/// plain-language context-overflow rewrite `explain_chat_error` puts in place
+/// of the refusal before this path ever sees the error (ROCMAI-1407). With
+/// real token counts that sentence is 247 characters, so the cap cut it
+/// mid-word and took the whole remedy clause with it — the half a reader acts
+/// on. It is our own text and bounded by construction, so it is kept whole;
+/// everything else is still capped.
 fn one_line_reason(raw: &str) -> String {
     // The escape scanner, not this function, decides where a line break falls:
     // turning breaks into spaces first would let a cut-off escape sequence take
@@ -160,6 +168,9 @@ fn one_line_reason(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .replace('`', "'");
+    if rocm_dash_core::chat_error::is_context_overflow_message(&collapsed) {
+        return collapsed;
+    }
     if collapsed.chars().count() > SMOKE_FAILURE_MAX_CHARS {
         let mut cut: String = collapsed.chars().take(SMOKE_FAILURE_MAX_CHARS).collect();
         cut.push_str("...");
@@ -2046,6 +2057,55 @@ mod tests {
             one_line_reason(&over) == format!("{at_cap}..."),
             "a reason one character over the cap must be cut to the cap plus an ellipsis"
         );
+    }
+
+    /// The plain-language overflow rewrite is longer than the cap, and the cap
+    /// used to cut it mid-word: `…Try a more specific questio...`, with the
+    /// remedy gone. Driven from `context_overflow_message`'s real output on a
+    /// real refusal body, so a change to either the sentence or the cap is
+    /// caught, and asserted against literal text rather than against the
+    /// sentence recomputed here, which would agree with itself however it was
+    /// cut.
+    #[test]
+    fn a_context_overflow_rewrite_reaches_the_summary_whole() {
+        let rewritten = rocm_dash_core::chat_error::context_overflow_message(
+            "local provider returned HTTP/1.1 400 Bad Request: \
+             {\"error\":{\"type\":\"exceed_context_size_error\",\
+             \"n_prompt_tokens\":53820,\"n_ctx\":32768}}",
+        )
+        .expect("the body names the overflow type");
+        assert!(
+            rewritten.chars().count() > SMOKE_FAILURE_MAX_CHARS,
+            "the premise of this test is that the sentence is over the cap, \
+             and it is {} characters",
+            rewritten.chars().count()
+        );
+        let reason = one_line_reason(&rewritten);
+        assert!(
+            reason.ends_with("use a model served with a larger context."),
+            "the remedy is the half a reader acts on and must survive:\n{reason}"
+        );
+        assert!(
+            !reason.contains("..."),
+            "the rewrite is our own bounded text and must not be marked cut:\n{reason}"
+        );
+        assert!(
+            reason.contains("(53,820 of 32,768 tokens)"),
+            "the counts the engine refused with must still be there:\n{reason}"
+        );
+    }
+
+    /// The exemption is for that sentence, not for length: an engine body that
+    /// merely opens the same way is still untrusted and still capped.
+    #[test]
+    fn a_body_that_only_opens_like_the_rewrite_is_still_capped() {
+        let imposter = format!(
+            "This request is larger than the model's context window{}",
+            "!".repeat(500)
+        );
+        let reason = one_line_reason(&imposter);
+        assert_eq!(reason.chars().count(), SMOKE_FAILURE_MAX_CHARS + 3);
+        assert!(reason.ends_with("..."));
     }
 
     #[test]

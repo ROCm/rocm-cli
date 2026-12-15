@@ -605,7 +605,12 @@ Feature: Chat and endpoint detection
   # second copy of the sentence — two copies could agree with themselves while
   # the front ends disagreed. Runs on mock (no GPU); run it alone with
   # `cargo xtask e2e -- -n 'chat-39 '`.
-  @id:chat-one-shot-context-overflow-is-explained-in-plain-language @requires-os:linux
+  #
+  # Untagged, unlike chat-24: that scenario drives a pty and so is Linux-only,
+  # but this one runs the CLI as a plain subprocess against an axum mock and a
+  # planted JSON service record, with nothing platform-specific in either — the
+  # same mechanism the untagged chat-26..30 use.
+  @id:chat-one-shot-context-overflow-is-explained-in-plain-language
   Scenario: chat-39 - A one-shot request larger than the model's context window is explained in plain language
     Given a running managed model that refuses a request larger than its context window
     When the user sends a one-shot chat prompt through the CLI to the refusing model

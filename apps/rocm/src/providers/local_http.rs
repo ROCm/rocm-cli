@@ -113,6 +113,18 @@ fn post_json_to_local_endpoint_body(
         let refusal = local_endpoint_refusal(status_line, &refusal_body);
         bail!("{refusal}");
     }
+    // The 200 branch is deliberately left on the lossy whole-buffer decode the
+    // refusal branch above just moved off, and it is the same latent defect:
+    // a chunked 200 would carry its size lines into this string. It is not
+    // taken here because a success body is a completion, which
+    // `read_refusal_body`'s 4 KiB cap would truncate, so de-framing it needs a
+    // reader this change does not add — and the behaviour is unchanged by
+    // ROCMAI-1407 rather than introduced by it. Nothing is known to reach it:
+    // every engine this funnel talks to answers a 200 with `Content-Length`,
+    // and a chunked one would fail the caller's JSON parse rather than
+    // mis-render. `net.rs`'s `http_get_with_auth`/`http_post_json_with_auth`
+    // are the same shape; the hazard is written up on
+    // `read_http_response_bounded` there for whoever takes them.
     Ok(String::from_utf8_lossy(body).into_owned())
 }
 

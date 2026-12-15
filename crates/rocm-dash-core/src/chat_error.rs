@@ -17,6 +17,39 @@
 /// the model was loaded with, as it appears in the refusal body's `"type"`.
 const CONTEXT_OVERFLOW_TYPE: &str = "exceed_context_size_error";
 
+/// The clause [`context_overflow_message`] opens with, before the optional
+/// token counts.
+///
+/// Public because a caller that length-caps untrusted provider text has to be
+/// able to tell this rewrite apart from the engine's own body — see
+/// [`is_context_overflow_message`].
+pub const CONTEXT_OVERFLOW_OPENING: &str = "This request is larger than the model's context window";
+
+/// Whether `text` is a whole message [`context_overflow_message`] produced.
+///
+/// For one caller only: `rocm serve`'s smoke-test summary caps the failure
+/// reason it shows, because everything else that reaches it is engine-written
+/// and untrusted. This rewrite is neither — the only parts of it that vary are
+/// two thousands-grouped token counts — and at 247 characters with real counts
+/// it was over that 200-character cap, so the cut landed mid-word and took the
+/// whole remedy clause with it. Recognising it is what lets the cap keep
+/// applying to the text it was written for.
+///
+/// Anchored on both ends of the sentence rather than on the opening alone: an
+/// engine body reaches that caller prefixed by `local provider returned …`, so
+/// it cannot open with this clause, but a message that opens with it and was
+/// then truncated or appended to by something between here and there is not
+/// this rewrite either, and must still be capped.
+#[must_use]
+pub fn is_context_overflow_message(text: &str) -> bool {
+    text.starts_with(CONTEXT_OVERFLOW_OPENING) && text.ends_with(CONTEXT_OVERFLOW_CLOSING)
+}
+
+/// The clause [`context_overflow_message`] ends with. Fixed: nothing after the
+/// token counts varies.
+const CONTEXT_OVERFLOW_CLOSING: &str =
+    "Try a more specific question, or use a model served with a larger context.";
+
 /// The plain-language form of a provider context-overflow error, or `None`
 /// when `raw` is some other failure.
 ///
@@ -47,10 +80,9 @@ pub fn context_overflow_message(raw: &str) -> Option<String> {
         })
         .unwrap_or_default();
     Some(format!(
-        "This request is larger than the model's context window{counts}. \
+        "{CONTEXT_OVERFLOW_OPENING}{counts}. \
          The assistant's built-in instructions and any long ROCm check result \
-         both count toward it. Try a more specific question, or use a model \
-         served with a larger context."
+         both count toward it. {CONTEXT_OVERFLOW_CLOSING}"
     ))
 }
 
@@ -118,7 +150,7 @@ fn group_thousands(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::context_overflow_message;
+    use super::{context_overflow_message, is_context_overflow_message};
 
     /// The body a local llama.cpp-style server answers a too-large request
     /// with, wrapped in the backend prose the Chat tab used to show verbatim.
@@ -169,6 +201,41 @@ mod tests {
             !message.contains('('),
             "with no counts in the body the sentence carries no numbers: {message}"
         );
+    }
+
+    /// Both forms of the sentence are recognised, and nothing that merely
+    /// borrows one end of it is. The negatives are written out rather than
+    /// derived, so a predicate loosened to a bare `starts_with` fails here.
+    #[test]
+    fn only_a_whole_rewritten_sentence_is_recognised_as_one() {
+        for raw in [
+            CONTEXT_OVERFLOW_ERROR,
+            "{\"error\":{\"type\":\"exceed_context_size_error\"}}",
+        ] {
+            let message = context_overflow_message(raw).expect("rewritten");
+            assert!(
+                is_context_overflow_message(&message),
+                "the rewrite must recognise its own output: {message}"
+            );
+        }
+        for impostor in [
+            // What the 200-character cap used to make of it.
+            "This request is larger than the model's context window (53,820 of \
+             32,768 tokens). The assistant's built-in instructions and any long \
+             ROCm check result both count toward it. Try a more specific questio...",
+            // The opening alone, with an engine's own text after it.
+            "This request is larger than the model's context window: \
+             {\"error\":{\"type\":\"exceed_context_size_error\"}}",
+            // The closing alone, with a transport refusal in front of it.
+            "local provider returned HTTP/1.1 400 Bad Request. Try a more \
+             specific question, or use a model served with a larger context.",
+            "local provider returned HTTP/1.1 400 Bad Request",
+        ] {
+            assert!(
+                !is_context_overflow_message(impostor),
+                "only a whole rewritten sentence is one: {impostor}"
+            );
+        }
     }
 
     #[test]
