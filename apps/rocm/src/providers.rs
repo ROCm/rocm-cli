@@ -262,10 +262,15 @@ pub(crate) fn provider_stream_chat_with_callback(
 ///   --prompt` against `MockServer::start_refusing_as_context_overflow` and
 ///   asserts the plain-language sentence, so a `.context(...)` added there
 ///   turns it red. Verified by making that exact edit (ROCMAI-1407).
-/// - `provider_stream_chat_with_callback` is **not**. Its only production
-///   caller is `rocm serve`'s post-launch smoke test in `serve_summary.rs`,
-///   and no scenario drives that path to a context overflow. A wrap added at
-///   that call site would reach CI silently.
+/// - `provider_stream_chat_with_callback` is **not** guarded by any Gherkin
+///   scenario. Its only production caller is `rocm serve`'s post-launch smoke
+///   test in `serve_summary.rs`, and no e2e scenario drives that path to a
+///   context overflow. It is guarded by the unit test
+///   `a_streamed_refusal_carries_the_engines_body_and_an_overflow_is_explained`
+///   below, which calls this function directly against a mocked overflow
+///   refusal and asserts the rewritten sentence via `error.to_string()`: a
+///   `.context(...)` wrap added at that call site would turn that test red,
+///   not reach CI silently.
 ///
 /// chat-24 is no help to either: it drives the dashboard, which reaches
 /// `context_overflow_message` through `chat_runtime.rs`'s own
