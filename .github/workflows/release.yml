@@ -42,8 +42,8 @@ env:
   ROCM_CLI_SIGNING_PUBLIC_KEY_PEM: ${{ secrets.ROCM_CLI_SIGNING_PUBLIC_KEY_PEM }}
   # Production trust gate — dormant until the owner sets the repository variable
   # ROCM_CLI_REQUIRE_PRODUCTION_TRUST (e.g. "1") and provides the trust inputs
-  # below. While the variable is unset/falsy, release_readiness.py skips
-  # validate_production_trust() and behavior is unchanged. The values are public
+  # below. While the variable is unset/falsy, `cargo xtask verify-dist` skips
+  # the production trust check and behavior is unchanged. The values are public
   # keys and paths (not the private signing key, which stays step-scoped). When
   # enabling the gate, the recipe-index inputs also require a step that
   # materializes the hosted index + its .sig into the workspace.
@@ -202,7 +202,7 @@ jobs:
             echo "release signature was not produced" >&2
             exit 1
           fi
-          python scripts/release_readiness.py \
+          cargo xtask verify-dist \
             --dist dist \
             --require-signatures \
             --require-rocm-asset-names \
@@ -444,7 +444,7 @@ jobs:
           } else {
             throw "release signature was not produced"
           }
-          python .\scripts\release_readiness.py `
+          cargo xtask verify-dist `
             --dist dist `
             --require-signatures `
             --require-rocm-asset-names `
