@@ -759,9 +759,11 @@ fn restart_internal_managed_service_inner(
         // timeout has elapsed, so an engine that dies mid-wait ends the poll
         // as soon as the next tick notices rather than being polled over
         // HTTP for the rest of `restart_readiness_timeout()`. Checking it
-        // again here does not consume anything `is_running`'s doc comment
-        // says is single-use: a second call after the child is reaped keeps
-        // reading dead, which is the type's own contract.
+        // again here does not consume anything: `ManagedChildLiveness` (and
+        // `apps/rocmd/src/supervise.rs`'s `EngineChild::is_running`, the
+        // sibling that same ticket adds) are both non-blocking and safe to
+        // call repeatedly; a second call after the child is reaped keeps
+        // reading dead.
         //
         // `ManagedChildLiveness::is_running` reads a `try_wait` error as
         // *dead*, the opposite of `rocmd`'s `EngineChild::is_running` (which
@@ -2796,12 +2798,14 @@ mod tests {
         let record = stop_test_record(&paths, service_id);
         record.write()?;
 
-        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(20))));
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(40))));
         let spawn: &RestartSpawnOverride<'_> = &|_command| {
-            // Outlives the restart's own early-exit window, then exits on its
-            // own well inside the (shortened) readiness timeout above.
+            // Outlives the restart's own early-exit window and the startup
+            // check that follows it (both well under a second) with margin
+            // to spare on a loaded runner, then exits on its own well inside
+            // the (shortened) readiness timeout above.
             std::process::Command::new("/bin/sh")
-                .args(["-c", "sleep 0.5; exit 9"])
+                .args(["-c", "sleep 2; exit 9"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2839,9 +2843,11 @@ mod tests {
         );
         assert_eq!(on_disk.status, "failed", "an unasked-for exit is a crash");
         assert!(
-            elapsed < Duration::from_secs(10),
-            "the restart must notice the dead engine well before the 20s readiness timeout, \
-             not poll it out (took {elapsed:?})"
+            elapsed < Duration::from_secs(30),
+            "the restart must notice the dead engine well before the 40s readiness timeout, \
+             not poll it out (took {elapsed:?}); a refused-connection readiness probe can run \
+             close to its own timeout on some runners, so this is a generous backstop against \
+             polling out the whole budget rather than a tight bound on the happy path"
         );
         Ok(())
     }

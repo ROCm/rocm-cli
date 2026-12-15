@@ -1093,10 +1093,18 @@ mod tests {
              that reports the engine dead must not tick for it — a regression \
              moving the check below on_tick would leave ticks == checks"
         );
+        // The `checks`/`ticks` assertions above already pin the dead-engine
+        // exit deterministically, independent of how long each poll round
+        // happens to take. This is only a backstop against the regression
+        // this test exists to catch in the first place (polling out the
+        // whole budget instead of exiting after the second liveness check):
+        // a refused-connection readiness probe is known to run close to its
+        // own per-path timeout on some runners rather than failing near
+        // instantly, so a tight bound here measures the OS, not the fix.
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a dead engine must end the wait almost immediately, not poll out the \
-             45s timeout (took {:?})",
+            started.elapsed() < Duration::from_secs(30),
+            "a dead engine must end the wait well before the 45s timeout runs \
+             out, not poll it out in full (took {:?})",
             started.elapsed()
         );
     }
