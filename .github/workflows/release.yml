@@ -75,8 +75,14 @@ jobs:
           # so it builds from a clean tree rather than a restorable cache.
           cache: false
 
+      # Every cargo command in this workflow passes --locked: the `xtask`
+      # alias (.cargo/config.toml) does not, and a host-side cargo that
+      # rewrote an out-of-date Cargo.lock here would let the container's
+      # `cargo build --locked` below build the rewritten file. The test
+      # `release_cargo_commands_are_locked` in xtask/src/workflow_contract.rs
+      # fails on one that does not.
       - name: Verify pinned keys match the signing key
-        run: cargo xtask verify-pinned-keys
+        run: cargo --locked xtask verify-pinned-keys
 
       - name: Determine version
         id: version
@@ -127,7 +133,7 @@ jobs:
           docker run --rm \
             -v "$PWD":/work \
             -w /work \
-            quay.io/pypa/manylinux2014_x86_64 \
+            quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551 \
             /bin/bash -lc '
               set -euo pipefail
               yum install -y pkgconfig libcap-devel
@@ -144,23 +150,55 @@ jobs:
           # release version; every version-reporting surface must embed that
           # same value, not re-derive it from ambient context this container
           # doesn't have.
+          #
+          # Reproducibility inputs. The reproducible-build workflow builds the
+          # same command twice and fails if the binaries differ, and its
+          # parity test in xtask/src/workflow_contract.rs
+          # (`reproducible_build_matches_the_release_build`) fails if this
+          # invocation and that workflow's drift apart. Pass every variable
+          # but CARGO_HOME, RUSTUP_HOME and ROCM_CLI_RELEASE_REF bare
+          # (`-e NAME`); the test compares their values:
+          # - the image is pinned by digest, so a rebuild of a past tag gets the
+          #   same toolchain environment. To move it, pull the `latest` tag and
+          #   copy the digest `docker inspect --format '{{index .RepoDigests 0}}'`
+          #   prints into both `docker run` lines here and into
+          #   reproducible-build.yml;
+          # - `--locked` builds Cargo.lock exactly as committed;
+          # - RUSTFLAGS (the workflow's `-D warnings`) is forwarded, and the
+          #   container appends `--remap-path-prefix` for CARGO_HOME and
+          #   RUSTUP_HOME, so dependency and toolchain source paths embedded in
+          #   the binaries (panic locations, debug info) do not depend on where
+          #   those directories are. RUSTUP_HOME is remapped last because it
+          #   sits inside CARGO_HOME here and rustc applies the last matching
+          #   prefix;
+          # - SOURCE_DATE_EPOCH is the commit time, for any build script that
+          #   embeds a date.
+          # - the checkout is mounted at /work and built there, so the source
+          #   path the compiler sees does not depend on the runner's checkout
+          #   directory. The check keeps it at /work too rather than varying
+          #   it.
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           docker run --rm \
             -u "$(id -u):$(id -g)" \
             -e CARGO_HOME=/host-cargo \
             -e RUSTUP_HOME=/host-cargo/rustup \
             -e ROCM_CLI_RELEASE_REF="${STEPS_VERSION_OUTPUTS_VALUE}" \
             -e AWS_LC_SYS_USE_SYSTEM \
+            -e RUSTFLAGS \
+            -e SOURCE_DATE_EPOCH \
             -v "$HOME/.cargo":/host-cargo \
             -v "$PWD":/work \
             -w /work \
-            quay.io/pypa/manylinux2014_x86_64 \
+            quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551 \
             /bin/bash -lc '
               set -euo pipefail
-              if [ ! -f /host-cargo/bin/cargo ]; then
+              if [ ! -f "$CARGO_HOME/bin/cargo" ]; then
                 curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
               fi
-              export PATH="/host-cargo/bin:$PATH"
-              cargo build --release -p rocm -p rocmd -p xtask
+              export PATH="$CARGO_HOME/bin:$PATH"
+              export RUSTFLAGS="${RUSTFLAGS} --remap-path-prefix=${CARGO_HOME}=/cargo-home --remap-path-prefix=${RUSTUP_HOME}=/rustup-home"
+              cargo build --locked --release -p rocm -p rocmd -p xtask
             '
         env:
           STEPS_VERSION_OUTPUTS_VALUE: ${{ steps.version.outputs.value }}
@@ -192,7 +230,7 @@ jobs:
           DIST="rocm-cli-${VERSION}-linux-amd64"
 
           chmod +x install.sh
-          cargo xtask package "${DIST}"
+          cargo --locked xtask package "${DIST}"
 
           cp "dist/${DIST}.tar.gz" dist/rocm-cli-linux-amd64.tar.gz
           (cd dist && sha256sum rocm-cli-linux-amd64.tar.gz > rocm-cli-linux-amd64.tar.gz.sha256)
@@ -400,7 +438,7 @@ jobs:
 
       - name: Verify pinned keys match the signing key
         shell: pwsh
-        run: cargo xtask verify-pinned-keys
+        run: cargo --locked xtask verify-pinned-keys
 
       - name: Build release binaries
         shell: pwsh
@@ -410,7 +448,7 @@ jobs:
         # the tag is an input there, not a ref) or local git state.
         env:
           ROCM_CLI_RELEASE_REF: ${{ needs.release.outputs.version }}
-        run: cargo build --release -p rocm -p rocmd -p xtask
+        run: cargo build --locked --release -p rocm -p rocmd -p xtask
 
       # See the Linux job's "Check the release binary's version" step.
       - name: Check the release binary's version
@@ -435,7 +473,7 @@ jobs:
         run: |
           $version = "$env:NEEDS_RELEASE_OUTPUTS_VERSION"
           $dist = "rocm-cli-$version-windows-amd64"
-          cargo xtask package $dist
+          cargo --locked xtask package $dist
           Copy-Item "dist\$dist.zip" "dist\rocm-cli-windows-amd64.zip"
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "dist\rocm-cli-windows-amd64.zip").Hash.ToLowerInvariant()
           Set-Content -LiteralPath "dist\rocm-cli-windows-amd64.zip.sha256" -Value "$hash  rocm-cli-windows-amd64.zip" -Encoding ascii
