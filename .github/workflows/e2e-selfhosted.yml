@@ -218,17 +218,19 @@ jobs:
   # commit has a run of its own, and a dispatch from a branch without one simply
   # ends skipped. The lane runs the queue's release channel once: no
   # `sdk_version` n-1/n-2 legs, unlike the Strix lanes on a release-branch push.
-  # A run the queue does not take (too many going, no healthy worker, or any
-  # other reason it gives) fails this job, with the queue's reason, rather than
-  # passing: a missing report is never green.
+  # A run the queue does not take (no healthy worker, or any other reason it
+  # gives) fails this job, with the queue's reason, rather than passing: a
+  # missing report is never green. Too many going is waited out for 10 min
+  # first, and then fails it the same way.
   e2e-gpu-queue:
     name: E2E tests (Instinct, queue)
     runs-on: ubuntu-24.04 # one LTS: only calls the GitHub API and copies files
-    # Followed by its steps, a run takes at most 308 min from the start step to
+    # Followed by its steps, a run takes at most 318 min from the start step to
     # the finish step's files, where its finish is done within one bound
-    # (docs/nightly-on-the-queue.md has the sum). 42 min are margin for looks
-    # that get no answer and the upload: 350. A GitHub-hosted job ends at 360
-    # min whatever is set here.
+    # (`steps_bound_secs` in xtask/src/workflow_contract.rs has the sum and
+    # checks the margin). 32 min are margin for looks that get no answer and the
+    # upload: 350. A GitHub-hosted job ends at 360 min whatever is set here. The
+    # 318 holds the 10 min that a start the queue refuses as busy is sent again.
     timeout-minutes: 350
     needs: [changes]
     permissions:
@@ -315,8 +317,10 @@ jobs:
           # branch as it is when its run starts: a branch that has moved on since
           # is a skip, said so, because the queue would test the newer commit
           # (which has a run of its own where this is a push). A tip that cannot
-          # be read is not a skip.
-          if [ -n "${STARTED_FOR_SHA:-}" ]; then
+          # be read is not a skip. A start sent again after a busy refusal checks
+          # it again.
+          check_tip() {
+            [ -n "${STARTED_FOR_SHA:-}" ] || return 0
             tip=$(gh api "repos/${GH_REPO}/git/ref/heads/${HEAD_REF}" --jq .object.sha) || {
               echo "::error::could not read the tip of ${HEAD_REF}"
               exit 1
@@ -327,7 +331,8 @@ jobs:
               echo "The queue lane did not run: ${HEAD_REF} moved on from ${STARTED_FOR_SHA}, and the queue tests the branch as it is when its run starts." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-          fi
+          }
+          check_tip
           # A dispatch runs the workflow as it is on main. The pull request that
           # adds queue-pr-step.yml cannot dispatch it until it is merged: that is a
           # skip, said so, not a failure. It is a skip only when the branch itself
@@ -465,16 +470,35 @@ jobs:
           }
 
           # The start. A pull request's number goes with it; a push's run has none.
-          if [ -n "${PR_NUMBER:-}" ]; then
-            step -f step=start -f "branch=${HEAD_REF}" -f "pr=${PR_NUMBER}"
-          else
-            step -f step=start -f "branch=${HEAD_REF}"
-          fi
+          # A refusal whose reason begins `busy:` (the queue's cap on pull request
+          # runs that have not finished, HTTP 409) is a wait for a slot, not an
+          # answer: the start is sent again after 60 s, and no new start begins
+          # 10 min or more after the first one, then the refusal ends the job as
+          # any other does. That wait is the most this adds to the job's longest
+          # run, which holds it (`steps_bound_secs` in xtask/src/workflow_contract.rs).
+          busy_until=$(($(date +%s) + 600))
+          while true; do
+            if [ -n "${PR_NUMBER:-}" ]; then
+              step -f step=start -f "branch=${HEAD_REF}" -f "pr=${PR_NUMBER}"
+            else
+              step -f step=start -f "branch=${HEAD_REF}"
+            fi
+            if [ -f step-results/refused.txt ] &&
+              [[ "$(head -n 1 step-results/refused.txt)" == busy:* ]] &&
+              [ $(($(date +%s) + 60)) -lt "$busy_until" ]; then
+              echo "::notice::the queue is busy, asking again in 60 s: $(head -n 1 step-results/refused.txt)"
+              sleep 60
+              check_tip
+              continue
+            fi
+            break
+          done
           echo "queue start: $(url "$step_run") (${step_conclusion})"
           echo "### Instinct GPU on the queue" >> "$GITHUB_STEP_SUMMARY"
           echo "Start: $(url "$step_run")" >> "$GITHUB_STEP_SUMMARY"
-          # Every refusal fails the job, whatever its reason: a lane the queue did
-          # not take is never a silent green.
+          # Every refusal fails the job, whatever its reason (a `busy:` one once the
+          # wait above has run out): a lane the queue did not take is never a
+          # silent green.
           if [ -f step-results/refused.txt ]; then
             echo "::error::the queue did not take the run: $(head -n 1 step-results/refused.txt)"
             echo "The queue did not take the run: $(head -n 1 step-results/refused.txt)" >> "$GITHUB_STEP_SUMMARY"
