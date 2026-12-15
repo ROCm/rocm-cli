@@ -1017,22 +1017,28 @@ impl PipeReader {
 /// - it drains after a kill too, where `bounded_stdout` gives up at once,
 ///   because the stderr written before the deadline is the only evidence of
 ///   why `rocm examine` hung;
-/// - its grace is 5 s (`PROBE_DRAIN_GRACE`) rather than 2 s, because it runs
-///   a handful of times per suite: each probe runs once (the capability
-///   probes in `probe_host_capability`, cached by `host_capability`, and the
-///   version probe in `collect_versions`, whose `rocm examine` repeats the
-///   capability probe's), not once per sample, so a generous wait for a
-///   loaded runner to hand over the bytes costs little.
+/// - the grace is the caller's to choose, where `bounded_stdout` always waits
+///   2 s. The capability probes pass `PROBE_DRAIN_GRACE` (5 s), because each
+///   of them runs once per suite (`probe_host_capability`, cached by
+///   `host_capability`, and the version probe in `collect_versions`, whose
+///   `rocm examine` repeats the capability probe's), so a generous wait for a
+///   loaded runner to hand over the bytes costs little. The callers that run
+///   per serve step or per teardown pass 1 s.
 ///
 /// Only the direct child is killed: a process it started that inherited a pipe
 /// can keep that pipe open past the grace. The reader thread for that pipe is
 /// then left detached until the pipe closes, and the bytes it had read are
-/// used as they are. A leaked thread per stuck probe is accepted in a test
-/// harness that runs a handful of probes, each once, and exits.
+/// used as they are. A leaked thread per stuck probe is cheap for a harness
+/// that exits when the run ends, and it is bounded by how often a probe sticks
+/// rather than by how often one runs: a healthy tool closes its pipes at once
+/// and leaks nothing, so the callers that run per step do not multiply it.
 ///
 /// Public because `serve_log::probe_text` runs the `ss`/`fuser` holder probes
 /// through it: those need the stderr (`fuser -v` prints there) and the exit
-/// status that `device_memory::bounded_stdout` discards.
+/// status that `device_memory::bounded_stdout` discards. `host_state` runs `ps`
+/// through it as well, on every serve step and on the teardown of every scenario
+/// that launched a service; it is bounded by the probe deadline and answers in
+/// milliseconds, so the grace is only spent when the tool is stuck.
 pub fn output_within(
     mut command: std::process::Command,
     timeout: std::time::Duration,
