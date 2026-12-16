@@ -2661,10 +2661,11 @@ After the stop confirms, `restart` takes the same launch lock `rocm serve` uses
 and re-checks the port before it respawns: if another live managed service is
 now recorded on that port, or (on the default `127.0.0.1` host only) the port is
 bound by another process, it refuses and the service stays stopped
-(`rocm services list` shows it). A port that nothing listens on but that still
-cannot be bound, because the stopped server's last connection is closing, is
-waited for first, for up to 75 seconds, with a line on stderr saying so; a
-port something does listen on is refused at once. The lock wait is bounded (5 seconds), unlike
+(`rocm services list` shows it). On that same `127.0.0.1` host, a port that
+nothing listens on but that still cannot be bound, because the stopped server's
+last connection is closing, is waited for first, for up to 75 seconds, with a
+line on stderr saying so; a port something does listen on is refused at once.
+The lock wait is bounded (5 seconds), unlike
 `rocm serve`'s: if a launch still holds the lock,
 `restart` fails saying the server was stopped but not restarted and names
 `rocm services restart <id> --yes` to run once that launch finishes.

@@ -1002,34 +1002,37 @@ fn loopback_port_accepts(port: u16) -> bool {
 /// with a Lemonade server. A server that does set the option never leaves it, and
 /// there this returns at once.
 ///
-/// It returns as soon as the port can be bound (the probe socket is dropped
-/// again), something accepts connections on it, the bind fails for any other
-/// reason, or `wait` has run out. It never fails: the caller binds the port itself
-/// next and reports what it finds, with its own message. `on_wait` is called once,
-/// with the port and `wait`, when the first retry starts, so the caller can say why
-/// it is not returning yet.
+/// It returns as soon as `try_bind` succeeds, something accepts connections on the
+/// port, `try_bind` fails for any other reason, or `wait` has run out. It never
+/// fails: the caller binds the port itself next and reports what it finds, with
+/// its own message. `on_wait` is called once, with the port and `wait`, when the
+/// first retry starts, so the caller can say why it is not returning yet.
+///
+/// `try_bind` makes one attempt to bind the port and drops the socket again, and
+/// reports `AddrInUse` for the collision this waits out. The caller supplies it
+/// because a bind here takes the port for a moment, and a caller that must not
+/// take it from a launch in flight makes the attempt under that launch's lock; the
+/// wait itself sleeps between attempts, so a lock taken inside `try_bind` is not
+/// held while it does.
 pub fn wait_for_lingering_socket(
     port: u16,
     wait: Duration,
     mut on_wait: impl FnMut(u16, Duration),
+    mut try_bind: impl FnMut() -> std::io::Result<()>,
 ) {
     let deadline = Instant::now() + wait;
     let mut announced = false;
-    wait_until_bindable(
-        &mut || lease_loopback_port(port).map(drop),
-        &|| loopback_port_accepts(port),
-        &mut || {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            if !announced {
-                announced = true;
-                on_wait(port, wait);
-            }
-            std::thread::sleep(LINGERING_SOCKET_POLL);
-            true
-        },
-    );
+    wait_until_bindable(&mut try_bind, &|| loopback_port_accepts(port), &mut || {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if !announced {
+            announced = true;
+            on_wait(port, wait);
+        }
+        std::thread::sleep(LINGERING_SOCKET_POLL);
+        true
+    });
 }
 
 /// The decision half of [`wait_for_lingering_socket`], with the bind, the connect
@@ -1790,9 +1793,12 @@ mod tests {
         let ephemeral = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
         let port = ephemeral.local_addr().expect("local addr").port();
         drop(ephemeral);
-        wait_for_lingering_socket(port, Duration::from_secs(30), |_, _| {
-            panic!("a free port is not waited for")
-        });
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(30),
+            |_, _| panic!("a free port is not waited for"),
+            || lease_loopback_port(port).map(drop),
+        );
     }
 
     #[test]
@@ -1800,9 +1806,12 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let started = Instant::now();
-        wait_for_lingering_socket(port, Duration::from_secs(30), |_, _| {
-            panic!("a held port is not waited for")
-        });
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(30),
+            |_, _| panic!("a held port is not waited for"),
+            || lease_loopback_port(port).map(drop),
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         drop(listener);
     }
@@ -1839,9 +1848,17 @@ mod tests {
 
         let mut announced = Vec::new();
         let started = Instant::now();
-        wait_for_lingering_socket(port, Duration::from_secs(2), |p, wait| {
-            announced.push((p, wait));
-        });
+        let mut attempts = 0;
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(2),
+            |p, wait| announced.push((p, wait)),
+            || {
+                attempts += 1;
+                lease_loopback_port(port).map(drop)
+            },
+        );
+        assert!(attempts >= 2, "the wait retried the bind: {attempts}");
         assert_eq!(announced, [(port, Duration::from_secs(2))]);
         assert!(
             started.elapsed() >= Duration::from_secs(2),
