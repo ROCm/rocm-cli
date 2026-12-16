@@ -3281,3 +3281,55 @@ async fn then_pr_nothing_downloaded(world: &mut E2eWorld) {
         "a build was downloaded:\n{calls}"
     );
 }
+
+/// The file the `..` record entry of `lifecycle-64` points at: the install
+/// directory's sibling, one level above it.
+fn file_outside_install_dir(install_dir: &Path) -> PathBuf {
+    install_dir
+        .parent()
+        .expect("install dir has a parent")
+        .join("outside-install-dir.txt")
+}
+
+/// The record entry spelled with `..`, as a corrupted or hand-edited record
+/// would carry it: it names the sibling file by climbing out of the install
+/// directory.
+fn dotdot_record_entry(install_dir: &Path) -> String {
+    format!("{}/../outside-install-dir.txt", install_dir.display())
+}
+
+#[when("a recorded entry climbs out of the install directory with .. to a file beside it")]
+async fn when_record_dotdot_entry(world: &mut E2eWorld) {
+    let install_dir = state(world).install_dir.clone();
+    let victim = file_outside_install_dir(&install_dir);
+    std::fs::write(&victim, b"keep").expect("failed to write the file outside the install dir");
+    let manifest = install_dir.join(".rocm-cli-manifest");
+    let mut contents = std::fs::read_to_string(&manifest).unwrap_or_default();
+    let _ = writeln!(contents, "{}", dotdot_record_entry(&install_dir));
+    std::fs::write(&manifest, contents).expect("failed to append to manifest");
+}
+
+#[then("the installer reports skipping the recorded entry outside the install directory")]
+async fn then_skipped_outside_entry(world: &mut E2eWorld) {
+    let st = state(world);
+    let expected = format!(
+        "skipping manifest entry outside install dir: {}",
+        dotdot_record_entry(&st.install_dir)
+    );
+    assert!(
+        st.last_output.contains(&expected),
+        "installer did not report skipping the entry:\n{}",
+        st.last_output
+    );
+}
+
+#[then("the file outside the install directory is still there")]
+async fn then_outside_file_kept(world: &mut E2eWorld) {
+    let victim = file_outside_install_dir(&state(world).install_dir);
+    assert_eq!(
+        std::fs::read(&victim).unwrap_or_default(),
+        b"keep",
+        "the reinstall deleted or changed a file outside the install dir: {}",
+        victim.display()
+    );
+}

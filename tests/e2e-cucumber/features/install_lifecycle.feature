@@ -793,3 +793,20 @@ Feature: Release install lifecycle
     And the signed bundle is installed with a zero-padded COLUMNS and no way to measure
     Then every download progress frame stays within the terminal
     And the installed rocm binary is present
+
+  # A reinstall deletes the files the previous install recorded. The record is a
+  # plain file a user can edit or a crash can corrupt, so an entry that climbs out
+  # of the install directory must not take a file outside it along. install.ps1
+  # refuses the same entry (lifecycle-16 covers its reinstall purge).
+  @id:lifecycle-linux-reinstall-refuses-record-entry-outside-install-dir @lifecycle @requires-os:linux
+  Scenario: lifecycle-64 - Linux - a reinstall does not delete a file outside the install directory named by a recorded entry with ..
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the shell profile updated
+    When a recorded entry climbs out of the install directory with .. to a file beside it
+    And a stale engine entry is recorded in the prior install
+    And the signed bundle is reinstalled with the shell profile updated
+    Then the installer reports skipping the recorded entry outside the install directory
+    And the file outside the install directory is still there
+    And the stale engine entry is gone
+    And the installed rocm binary is present

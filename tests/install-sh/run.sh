@@ -12,6 +12,10 @@
 # print completions, or a fish config that cannot be written, must not stop the
 # install or be reported as done.
 #
+# A reinstall must also delete only what lies inside the install folder: a
+# record entry with `..`, or one reaching out through a symlinked folder, is
+# skipped with a warning and its target is left alone.
+#
 # Usage: tests/install-sh/run.sh
 # Set INSTALL_SH to test another copy of the installer (mutation checks).
 # Requires: openssl, tar, sha256sum, and a POSIX sh. No network and no GPU.
@@ -579,6 +583,56 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 else
   echo "skip: read-only fish config case needs a non-root user"
+fi
+
+# A reinstall deletes what the previous install recorded, and only inside the
+# install folder. An entry that climbs out with `..`, or reaches outside through
+# a symlinked folder, is skipped with a warning and its target is left alone,
+# while an ordinary stale entry is still removed.
+rec_home="${WORK}/homes/record"
+rec_bin="${rec_home}/.local/bin"
+install_case "${WORK}/record-first.log" "${rec_home}" /bin/bash "${BASE_PATH}" 0
+rec_outside="${rec_home}/outside"
+mkdir -p "${rec_outside}" "${rec_bin}/sub"
+for victim in dotdot.txt dotdot-deep.txt nested.txt linked.txt; do
+  printf '%s\n' "keep ${victim}" > "${rec_outside}/${victim}"
+done
+printf '%s\n' 'keep sibling' > "${rec_home}/.local/sibling.txt"
+ln -s "${rec_outside}" "${rec_bin}/escape"
+# A folder named like the install folder plus a newline resolves to the same
+# text as the install folder once command substitution strips the newline.
+rec_nl_outside="$(printf '%s\nx' "${rec_bin}")"
+rec_nl_outside="${rec_nl_outside%x}"
+mkdir -p "${rec_nl_outside}"
+printf '%s\n' 'keep newline' > "${rec_nl_outside}/newline.txt"
+ln -s "${rec_nl_outside}" "${rec_bin}/escape-newline"
+printf '%s\n' stale > "${rec_bin}/rocm-engine-stale"
+{
+  printf '%s\n' "${rec_bin}/../sibling.txt"
+  printf '%s\n' "${rec_bin}/../../outside/dotdot-deep.txt"
+  printf '%s\n' "${rec_bin}/sub/../../../outside/nested.txt"
+  printf '%s\n' "${rec_bin}/escape/linked.txt"
+  printf '%s\n' "${rec_bin}/escape-newline/newline.txt"
+  printf '%s\n' "${rec_bin}/.."
+  printf '%s\n' "${rec_bin}/."
+  printf '%s\n' "${rec_bin}/sub/"
+  printf '%s\n' relative/path.txt
+  printf '%s\n' "${rec_bin}/rocm-engine-stale"
+} >> "${rec_bin}/.rocm-cli-manifest"
+install_case "${WORK}/record-second.log" "${rec_home}" /bin/bash "${BASE_PATH}" 0
+assert_file_eq "entry with .. left alone" "${rec_home}/.local/sibling.txt" 'keep sibling'
+assert_file_eq "entry with .. several levels up left alone" "${rec_outside}/dotdot-deep.txt" 'keep dotdot-deep.txt'
+assert_file_eq "entry that dips into a folder before .. left alone" "${rec_outside}/nested.txt" 'keep nested.txt'
+assert_file_eq "entry through a symlinked folder left alone" "${rec_outside}/linked.txt" 'keep linked.txt'
+assert_file_eq "entry through a symlink to a folder named like the install folder plus a newline left alone" "${rec_nl_outside}/newline.txt" 'keep newline'
+assert_absent_file "${rec_bin}/rocm-engine-stale" "a stale entry inside the install folder was not removed"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry outside install dir: ${rec_bin}/../sibling.txt" "an entry with .. was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry outside install dir: ${rec_bin}/escape/linked.txt" "an entry through a symlinked folder was not reported as skipped"
+if [ ! -d "${rec_home}/.local" ] || [ ! -x "${rec_bin}/rocm" ]; then
+  fail "the reinstall after a refused entry did not finish"
+fi
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "a reinstall removes nothing outside the install folder"
 fi
 
 if [ "${FAILURES}" -ne 0 ]; then
