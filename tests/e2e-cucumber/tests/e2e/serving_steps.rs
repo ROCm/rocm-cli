@@ -6802,7 +6802,15 @@ impl Drop for SupervisedEngine {
 /// copy written without holding a write handle on `dest` (see
 /// `rocm_core::fake_executable`), so the first run of it cannot fail with
 /// `ETXTBSY`.
+///
+/// `source` is resolved first. A `PATH` lookup can return a symlink, and
+/// `hard_link` links the symlink itself, not the file it names: a relative target
+/// would then resolve against the new directory, the link would succeed, and the
+/// binary beside `rocmd` would not be there.
 fn place_binary(source: &std::path::Path, dest: &std::path::Path) {
+    let source = std::fs::canonicalize(source)
+        .unwrap_or_else(|error| panic!("failed to resolve {}: {error}", source.display()));
+    let source = source.as_path();
     if std::fs::hard_link(source, dest).is_ok() {
         return;
     }
@@ -6865,14 +6873,22 @@ async fn supervised_scripted_engine(world: &mut E2eWorld) {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log("supervisor.out")))
         .stderr(Stdio::from(log("supervisor.err")));
-    let mut supervisor = command.spawn().expect("failed to start `rocmd supervise`");
+    // Registered with the world the moment it exists, as the attached scripted
+    // serve step does, so teardown ends it when the wait below panics before both
+    // identities are known; it moves into `SupervisedEngine` once they are.
+    world.recorded_process = Some(command.spawn().expect("failed to start `rocmd supervise`"));
 
     let manifest = world.app_paths().service_manifest_path(&service_id);
+    let supervisor = &mut world.recorded_process;
     let mut identities = None;
     wait_until(
         "the supervised engine and its process to be recorded",
         || {
-            if let Ok(Some(status)) = supervisor.try_wait() {
+            if let Ok(Some(status)) = supervisor
+                .as_mut()
+                .expect("the supervisor is registered")
+                .try_wait()
+            {
                 panic!(
                     "`rocmd supervise` exited with {status} before its engine was up:\n{}\n{}",
                     std::fs::read_to_string(root.join("supervisor.out")).unwrap_or_default(),
@@ -6889,16 +6905,30 @@ async fn supervised_scripted_engine(world: &mut E2eWorld) {
                 .ok()
                 .and_then(|pid| pid.trim().parse::<u32>().ok());
             if let (Some(host_pid), Some(own_pid)) = (host_pid, own_pid) {
-                identities = Some((
+                // A start-time is part of the identity: with none, nothing could
+                // tell the process from a stranger that later takes its PID, and
+                // the teardown below ends the engine's process by this identity.
+                let (host, own) = (
                     rocm_core::ProcessIdentity::capture(host_pid),
                     rocm_core::ProcessIdentity::capture(own_pid),
-                ));
+                );
+                if host.start_ticks.is_some() && own.start_ticks.is_some() {
+                    identities = Some((host, own));
+                }
             }
             identities.is_some()
         },
     )
     .await;
     let (host, engine_process) = identities.expect("the wait returned without the identities");
+    let supervisor = world
+        .recorded_process
+        .take()
+        .expect("the supervisor is registered");
+    // The process the engine started is not in the service manifest, so a host
+    // that left it running could not be found through it: teardown ends it by the
+    // identity captured here, if it is still that process.
+    world.recorded_descendant = Some(engine_process);
     world.supervised_engine = Some(SupervisedEngine {
         supervisor,
         service_id,
@@ -6948,6 +6978,33 @@ async fn engine_and_its_process_end(world: &mut E2eWorld) {
         || rocm_core::identity_state(&engine_process) == rocm_core::IdentityState::Gone,
     )
     .await;
+}
+
+#[then("the service is recorded as failed so that it is restarted, not as a clean stop")]
+async fn service_recorded_failed_not_stopped(world: &mut E2eWorld) {
+    let service_id = world
+        .supervised_engine
+        .as_ref()
+        .expect("no supervised service was started")
+        .service_id
+        .clone();
+    // After the listing the previous step ran: a listing is what demotes a record
+    // whose processes are gone to `stopped`, which the daemon's recovery skips.
+    let manifest = world.app_paths().service_manifest_path(&service_id);
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&manifest)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", manifest.display())),
+    )
+    .expect("the service manifest is JSON");
+    assert_eq!(
+        record["status"], "failed",
+        "a service whose supervisor was killed must read `failed` (restarted by the \
+         daemon), not `stopped`: {record}"
+    );
+    assert!(
+        record["stop_requested_unix_ms"].is_null(),
+        "nobody asked for this stop: {record}"
+    );
 }
 
 #[then("the service is no longer listed as running")]
