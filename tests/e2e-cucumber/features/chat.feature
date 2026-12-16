@@ -649,3 +649,15 @@ Feature: Chat and endpoint detection
     And the lemonade server reports the built-in assistant's model loaded on a GPU backend
     When the user sends a one-shot chat prompt with ROCm tools through the CLI to the built-in assistant on the GPU
     Then the reply comes from the local provider with ROCm tools enabled and names no CPU path
+
+  # chat-40 waits for the assistant's service record. A service that failed or died
+  # after serving is not live, and the plain services listing leaves out every
+  # record that is not, so only the full listing (`--all`) lets the wait name the
+  # failure at once instead of reading the service as missing for its whole two
+  # minutes. This holds the wait to the full listing on every lane, with a record
+  # and no server: the reading chat-40 takes must sort the failed record as failed.
+  # Runs on mock (no GPU).
+  @id:chat-live-assistant-check-sees-a-failed-service
+  Scenario: chat-41 - The check on the live assistant's service sees a failed service instead of a missing one
+    Given the built-in assistant's service has failed
+    Then the live assistant check finds that service failed, not missing

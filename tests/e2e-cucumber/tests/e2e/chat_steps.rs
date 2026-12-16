@@ -11,6 +11,7 @@ use e2e_cucumber::local_assistant::{
 };
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
+    write_service_record_with,
 };
 use serde_json::Value;
 
@@ -937,26 +938,15 @@ const LOCAL_ASSISTANT_SETTLE: Duration = Duration::from_mins(2);
 async fn built_in_assistant_record(world: &mut E2eWorld) -> Value {
     let deadline = Instant::now() + LOCAL_ASSISTANT_SETTLE;
     loop {
-        let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--json"]);
-        assert_eq!(rc, 0, "`rocm services list --json` failed:\n{stderr}");
-        let records: Value = serde_json::from_str(&stdout)
-            .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
-        let record = records.as_array().into_iter().flatten().find(|record| {
-            record.get("engine").and_then(Value::as_str) == Some("lemonade")
-                && record
-                    .get("canonical_model_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|model| model.eq_ignore_ascii_case(BUILTIN_ASSISTANT_MODEL_ID))
-        });
-        let seen = match record {
-            Some(record) => match record_status(record) {
-                RecordStatus::Ready => return record.clone(),
-                RecordStatus::Failed(status) => {
-                    panic!("the assistant's service reached `{status}`:\n{record}")
-                }
-                RecordStatus::Waiting(status) => format!("status `{status}`:\n{record}"),
-            },
-            None => format!("no lemonade service for {BUILTIN_ASSISTANT_MODEL_ID} in:\n{stdout}"),
+        let seen = match read_built_in_assistant_service(world) {
+            AssistantService::Ready(record) => return record,
+            AssistantService::Failed(status, record) => {
+                panic!("the assistant's service reached `{status}`:\n{record}")
+            }
+            AssistantService::Waiting(status, record) => format!("status `{status}`:\n{record}"),
+            AssistantService::Missing(listing) => {
+                format!("no lemonade service for {BUILTIN_ASSISTANT_MODEL_ID} in:\n{listing}")
+            }
         };
         assert!(
             Instant::now() < deadline,
@@ -964,6 +954,46 @@ async fn built_in_assistant_record(world: &mut E2eWorld) -> Value {
             LOCAL_ASSISTANT_SETTLE.as_secs()
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What one reading of the services listing says about the built-in assistant's
+/// service.
+enum AssistantService {
+    Ready(Value),
+    /// The record's status, which will not recover, and the record.
+    Failed(String, Value),
+    Waiting(String, Value),
+    /// No record for the assistant: the listing that held none.
+    Missing(String),
+}
+
+/// Read the services listing once and sort the assistant's record.
+///
+/// `--all` is what lets a service that is no longer live be seen: the plain
+/// listing leaves out every record that is not `ready`, `running`, `starting` or
+/// `recovering` (`render_services_json` in `apps/rocm/src/services_text.rs`), so
+/// a server that died after serving would read as missing, not as failed. The
+/// listing is newest first, so the first match is the service this scenario
+/// started.
+fn read_built_in_assistant_service(world: &E2eWorld) -> AssistantService {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--all", "--json"]);
+    assert_eq!(rc, 0, "`rocm services list --all --json` failed:\n{stderr}");
+    let records: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
+    let Some(record) = records.as_array().into_iter().flatten().find(|record| {
+        record.get("engine").and_then(Value::as_str) == Some("lemonade")
+            && record
+                .get("canonical_model_id")
+                .and_then(Value::as_str)
+                .is_some_and(|model| model.eq_ignore_ascii_case(BUILTIN_ASSISTANT_MODEL_ID))
+    }) else {
+        return AssistantService::Missing(stdout);
+    };
+    match record_status(record) {
+        RecordStatus::Ready => AssistantService::Ready(record.clone()),
+        RecordStatus::Failed(status) => AssistantService::Failed(status, record.clone()),
+        RecordStatus::Waiting(status) => AssistantService::Waiting(status, record.clone()),
     }
 }
 
@@ -1100,6 +1130,36 @@ async fn user_sends_a_tools_chat_to_the_built_in_assistant(world: &mut E2eWorld)
     world.cli_stderr = Some(stderr.clone());
     world.cli_rc = Some(rc);
     assert_eq!(rc, 0, "rocm chat failed (rc={rc}):\n{stdout}\n{stderr}");
+}
+
+#[given("the built-in assistant's service has failed")]
+async fn the_built_in_assistants_service_has_failed(world: &mut E2eWorld) {
+    // A record and nothing behind it: the check reads the listing only, so no
+    // server is started and the port is never opened.
+    write_service_record_with(
+        &world.app_paths().services_dir(),
+        BUILTIN_ASSISTANT_MODEL_ID,
+        11442,
+        ServiceRecordOptions {
+            engine: "lemonade",
+            status: "failed",
+            ..ServiceRecordOptions::default()
+        },
+    );
+}
+
+#[then("the live assistant check finds that service failed, not missing")]
+async fn the_live_assistant_check_finds_the_failed_service(world: &mut E2eWorld) {
+    match read_built_in_assistant_service(world) {
+        AssistantService::Failed(status, _) => assert_eq!(status, "failed"),
+        AssistantService::Missing(listing) => panic!(
+            "the check read the failed service as missing, which would make a service that died \
+             after serving cost the whole wait:\n{listing}"
+        ),
+        AssistantService::Ready(record) | AssistantService::Waiting(_, record) => {
+            panic!("the check did not read the failed service as failed:\n{record}")
+        }
+    }
 }
 
 #[then("the reply comes from the local provider with ROCm tools enabled and names no CPU path")]

@@ -36,7 +36,10 @@ const TOOL_RESULTS_HEADING: &str = "ROCm checks used";
 const NO_TOOL_REQUESTED: &str = "none requested";
 
 /// A service record status that will not become ready by itself.
-const FAILED_STATUSES: [&str; 3] = ["failed", "exited", "unreachable"];
+///
+/// `stopped` is what the CLI reads a record as once the process behind a `ready`
+/// one has gone, so it is how a server that died after serving shows up.
+const FAILED_STATUSES: [&str; 4] = ["failed", "exited", "unreachable", "stopped"];
 
 /// Whether a chat reply is the one a working local assistant gives.
 ///
@@ -338,6 +341,7 @@ mod tests {
                 "unreachable",
                 RecordStatus::Failed("unreachable".to_owned()),
             ),
+            ("stopped", RecordStatus::Failed("stopped".to_owned())),
         ] {
             let mut record = record();
             record["status"] = json!(status);

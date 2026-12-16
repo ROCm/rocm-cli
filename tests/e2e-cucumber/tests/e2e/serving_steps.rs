@@ -3565,10 +3565,11 @@ async fn listed_anthropic_endpoint(world: &mut E2eWorld) -> Option<String> {
 /// GPU lane per guess while ROCMAI-550's regression was being chased, so the
 /// file goes in the failure message. `--json` is the records verbatim, so it
 /// carries `engine_state_path`; it also asks no device probe, so reading it
-/// costs nothing a failing step cannot afford.
+/// costs nothing a failing step cannot afford. `--all` keeps the record of a
+/// server that has stopped or failed, which is the one whose state file says why.
 fn missing_anthropic_endpoint_evidence(world: &mut E2eWorld) -> String {
     let listing = world.cli_output.clone().unwrap_or_default();
-    let (records, _, _) = crate::run_rocm(world, &["services", "list", "--json"]);
+    let (records, _, _) = crate::run_rocm(world, &["services", "list", "--all", "--json"]);
     let states = serde_json::from_str::<serde_json::Value>(&records)
         .ok()
         .and_then(|records| records.as_array().cloned())
