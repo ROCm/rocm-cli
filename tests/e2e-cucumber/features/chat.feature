@@ -58,16 +58,20 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: `a model is served in the background` does a real
-  # `rocm serve` on a GPU host, and is backed by MockServer where
-  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
-  # lane's engine not applicable). The
+  # Runs on every lane: `a model with tool calling enabled is served in the
+  # background` does a real `rocm serve` on a GPU host, and is backed by
+  # MockServer where `HostCapability::backs_background_model_with_mock` holds
+  # (no GPU, or the lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
   # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
+  # "Tool calling enabled" is what makes a real vLLM serve able to accept the
+  # request at all: vLLM answers HTTP 400 to tools unless it was launched with a
+  # tool-call parser, and the host's model has no catalog recipe to supply one,
+  # so the step passes `--tool-call-parser` (docs/vllm.md, "Tool calling").
   @id:chat-tool-definitions-accepted
   Scenario: chat-06 - Chat requests that include tool definitions are accepted
     Given a managed runtime is active
-    And a model is served in the background
+    And a model with tool calling enabled is served in the background
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
