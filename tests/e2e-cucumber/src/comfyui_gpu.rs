@@ -1,0 +1,875 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! What the nightly ComfyUI scenario (`comfyui-24` in `comfyui.feature`) judges,
+//! as plain functions over text and JSON so each rule has a test that runs
+//! without a GPU.
+//!
+//! The scenario installs ComfyUI into a managed ROCm runtime, starts it with
+//! `rocm comfyui start`, asks its own HTTP API which device it runs on, and
+//! has it draw one picture. The steps do the running and waiting; this module
+//! holds the verdicts: whether the install, start, status and log text say the
+//! AMD GPU is ready and never speak of a CPU fallback, whether the devices
+//! ComfyUI reports include an AMD GPU rather than only a CPU, and how a
+//! workflow's progress and output images are read from ComfyUI's JSON.
+//!
+//! Every verdict returns the reason as text for the step to panic with. None
+//! reads the environment, so a failure shows what was judged.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+/// Checkpoint the picture workflow loads: a small Stable Diffusion 1.5 model.
+pub const CHECKPOINT_NAME: &str = "sd-v1-5-tiny.safetensors";
+/// Where the checkpoint is downloaded from when it is not in the models folder.
+pub const CHECKPOINT_URL: &str = "https://huggingface.co/ehristoforu/stable-diffusion-v1-5-tiny/resolve/main/sd-v1-5-tiny.safetensors";
+/// Size the downloaded checkpoint must have, in bytes.
+pub const CHECKPOINT_SIZE_BYTES: u64 = 2_132_625_894;
+/// Subfolder of ComfyUI's folder the checkpoint belongs in.
+pub const CHECKPOINT_SUBFOLDER: [&str; 2] = ["models", "checkpoints"];
+
+/// Words that mean a command's output describes running without the GPU. The
+/// product's GPU-required policy never prints them; any output that does is a
+/// failure.
+const FORBIDDEN_CPU_WORDING: [&str; 5] = [
+    "CPU fallback",
+    "cpu fallback",
+    "falling back to CPU",
+    "Running on CPU",
+    "cpu_only",
+];
+
+/// The first word of [`FORBIDDEN_CPU_WORDING`] that `output` contains.
+#[must_use]
+pub fn forbidden_cpu_wording(output: &str) -> Option<&'static str> {
+    FORBIDDEN_CPU_WORDING
+        .iter()
+        .copied()
+        .find(|needle| output.contains(needle))
+}
+
+fn require_contains(output: &str, needle: &str, label: &str) -> Result<(), String> {
+    if output.contains(needle) {
+        Ok(())
+    } else {
+        Err(format!("{label} did not contain `{needle}`:\n{output}"))
+    }
+}
+
+fn require_any_contains(output: &str, needles: &[&str], label: &str) -> Result<(), String> {
+    if needles.iter().any(|needle| output.contains(needle)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label} did not contain one of `{}`:\n{output}",
+            needles.join("`, `")
+        ))
+    }
+}
+
+fn reject_cpu_fallback(output: &str, label: &str) -> Result<(), String> {
+    match forbidden_cpu_wording(output) {
+        Some(needle) => Err(format!("{label} contained forbidden `{needle}`:\n{output}")),
+        None => Ok(()),
+    }
+}
+
+/// `rocm comfyui install` ended on a ready AMD GPU and named the start command.
+///
+/// The install prints its GPU line as `AMD GPU: ready`; the start and status
+/// text use `AMD GPU check: ready`, and either is accepted.
+///
+/// # Errors
+/// What the output lacked, or the forbidden wording it held.
+pub fn check_install_output(output: &str) -> Result<(), String> {
+    require_any_contains(
+        output,
+        &["AMD GPU check: ready", "AMD GPU: ready"],
+        "install output",
+    )?;
+    require_contains(output, "next step: rocm comfyui start", "install output")?;
+    reject_cpu_fallback(output, "install output")
+}
+
+/// `rocm comfyui start` reported ComfyUI running (or still loading) with a
+/// ready AMD GPU, at the address it was given, with no browser opened.
+///
+/// # Errors
+/// What the output lacked, or the forbidden wording it held.
+pub fn check_start_output(output: &str, host: &str, port: u16) -> Result<(), String> {
+    if !output.contains("status: running") {
+        require_contains(output, "status: starting", "start output")?;
+    }
+    require_contains(output, "AMD GPU check: ready", "start output")?;
+    require_any_contains(
+        output,
+        &[
+            &format!("url: http://{host}:{port}"),
+            &format!("URL: http://{host}:{port}"),
+        ],
+        "start output",
+    )?;
+    require_contains(output, "browser: not opened", "start output")?;
+    reject_cpu_fallback(output, "start output")
+}
+
+/// `rocm comfyui status` reported ComfyUI running at the address it was
+/// started on, and not stopped.
+///
+/// # Errors
+/// What the output lacked, or the forbidden wording it held.
+pub fn check_status_output(output: &str, host: &str, port: u16) -> Result<(), String> {
+    require_contains(output, "status: running", "status output")?;
+    require_contains(
+        output,
+        &format!("url: http://{host}:{port}"),
+        "status output",
+    )?;
+    if output.contains("status: stopped") {
+        return Err(format!("ComfyUI status reports stopped:\n{output}"));
+    }
+    reject_cpu_fallback(output, "status output")
+}
+
+/// `rocm comfyui logs` showed a saved app log (the run's, or the install's).
+///
+/// # Errors
+/// What the output lacked, or the forbidden wording it held.
+pub fn check_logs_output(output: &str) -> Result<(), String> {
+    require_contains(output, "ComfyUI logs", "logs output")?;
+    if !output.contains("Run log") && !output.contains("Install log") {
+        return Err(format!(
+            "ComfyUI logs did not include saved app logs:\n{output}"
+        ));
+    }
+    reject_cpu_fallback(output, "logs output")
+}
+
+/// The arguments of the `rocm` command that starts ComfyUI on `host:port`
+/// without opening a browser.
+#[must_use]
+pub fn start_args(host: &str, port: u16) -> Vec<String> {
+    ["comfyui", "start", "--host", host, "--port"]
+        .iter()
+        .map(ToString::to_string)
+        .chain([port.to_string(), "--no-open-browser".to_owned()])
+        .collect()
+}
+
+/// The ComfyUI folder a `rocm comfyui status` text names on its `folder:` line.
+#[must_use]
+pub fn folder_from_status(output: &str) -> Option<PathBuf> {
+    output.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("folder:")?.trim();
+        (!value.is_empty()).then(|| PathBuf::from(value))
+    })
+}
+
+/// Whether `/system_stats` answered with the document ComfyUI serves there,
+/// as opposed to some other server on the port.
+#[must_use]
+pub fn endpoint_ready(stats: &Value) -> bool {
+    stats.get("system").is_some() || stats.get("devices").is_some()
+}
+
+/// ComfyUI reports an AMD GPU among its devices, and not only a CPU.
+///
+/// A device counts as a GPU when its name, type or device text names AMD, HIP,
+/// CUDA or ROCm (ROCm builds of torch report the `cuda` device type), and as a
+/// CPU when it says `cpu`. No GPU is a failure; so are devices that are all
+/// CPUs.
+///
+/// # Errors
+/// The devices ComfyUI reported, and which rule they broke.
+pub fn device_verdict(stats: &Value) -> Result<(), String> {
+    let Some(devices) = stats
+        .get("devices")
+        .and_then(Value::as_array)
+        .filter(|devices| !devices.is_empty())
+    else {
+        return Err(format!(
+            "ComfyUI did not report any devices:\n{}",
+            pretty(stats)
+        ));
+    };
+    let (mut gpus, mut cpus) = (0_usize, 0_usize);
+    for device in devices.iter().filter(|device| device.is_object()) {
+        let label = ["name", "type", "device"]
+            .iter()
+            .map(|key| text_of(device.get(*key), ""))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if label.contains("cpu") {
+            cpus += 1;
+        }
+        if ["amd", "hip", "cuda", "rocm"]
+            .iter()
+            .any(|needle| label.contains(needle))
+        {
+            gpus += 1;
+        }
+    }
+    if gpus == 0 {
+        return Err(format!(
+            "ComfyUI did not report an AMD/ROCm GPU device; CPU fallback is not allowed:\n{}",
+            pretty(&Value::Array(devices.clone()))
+        ));
+    }
+    if cpus == devices.len() {
+        return Err(format!(
+            "ComfyUI reported only CPU devices; CPU fallback is not allowed:\n{}",
+            pretty(&Value::Array(devices.clone()))
+        ));
+    }
+    Ok(())
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// A JSON value as the text a user sees: a string as it is, a missing value as
+/// `default`, anything else as its JSON.
+fn text_of(value: Option<&Value>, default: &str) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => default.to_owned(),
+    }
+}
+
+/// A downloaded or existing checkpoint is exactly the size the model has.
+///
+/// # Errors
+/// The path and both sizes.
+pub fn check_checkpoint_size(
+    label: &str,
+    path: &Path,
+    actual: u64,
+    expected: u64,
+) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label} size mismatch for {}: expected {expected} bytes, got {actual} bytes",
+            path.display()
+        ))
+    }
+}
+
+/// The parameters of the text-to-image workflow the scenario submits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatWorkflow<'a> {
+    pub checkpoint_name: &'a str,
+    pub prompt: &'a str,
+    pub negative_prompt: &'a str,
+    pub seed: u64,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg: f64,
+    pub sampler: &'a str,
+    pub scheduler: &'a str,
+}
+
+impl<'a> CatWorkflow<'a> {
+    /// The workflow the scenario submits: one cat, 512 by 512, 18 steps.
+    #[must_use]
+    pub const fn standard(checkpoint_name: &'a str) -> Self {
+        Self {
+            checkpoint_name,
+            prompt: "a cute orange tabby cat sitting on a sunny windowsill",
+            negative_prompt: "blurry, distorted, low quality, extra limbs, text, watermark",
+            seed: 20_260_605,
+            width: 512,
+            height: 512,
+            steps: 18,
+            cfg: 7.0,
+            sampler: "euler",
+            scheduler: "normal",
+        }
+    }
+
+    /// The node graph ComfyUI's `/prompt` takes: load the checkpoint, encode
+    /// both prompts, sample, decode and save.
+    ///
+    /// # Errors
+    /// A width or height that is not a multiple of 8, which ComfyUI's latent
+    /// image cannot take.
+    pub fn nodes(&self) -> Result<Value, String> {
+        if !self.width.is_multiple_of(8) || !self.height.is_multiple_of(8) {
+            return Err("ComfyUI latent image width and height must be divisible by 8".to_owned());
+        }
+        Ok(json!({
+            "3": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": self.seed,
+                    "steps": self.steps,
+                    "cfg": self.cfg,
+                    "sampler_name": self.sampler,
+                    "scheduler": self.scheduler,
+                    "denoise": 1.0,
+                    "model": ["4", 0],
+                    "positive": ["6", 0],
+                    "negative": ["7", 0],
+                    "latent_image": ["5", 0],
+                },
+            },
+            "4": {
+                "class_type": "CheckpointLoaderSimple",
+                "inputs": {"ckpt_name": self.checkpoint_name},
+            },
+            "5": {
+                "class_type": "EmptyLatentImage",
+                "inputs": {"width": self.width, "height": self.height, "batch_size": 1},
+            },
+            "6": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": self.prompt, "clip": ["4", 1]},
+            },
+            "7": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"text": self.negative_prompt, "clip": ["4", 1]},
+            },
+            "8": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["3", 0], "vae": ["4", 2]},
+            },
+            "9": {
+                "class_type": "SaveImage",
+                "inputs": {"filename_prefix": "rocm_cli_cat", "images": ["8", 0]},
+            },
+        }))
+    }
+}
+
+/// The checkpoint names `/object_info/CheckpointLoaderSimple` lists, in the
+/// order ComfyUI gives them. A document of any other shape lists none.
+#[must_use]
+pub fn checkpoint_choices(info: &Value) -> Vec<String> {
+    info.pointer("/CheckpointLoaderSimple/input/required/ckpt_name/0")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| text_of(Some(name), ""))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+/// The prompt id a `/prompt` answer carries, or why the workflow was not
+/// queued: ComfyUI lists a node it rejected under `node_errors`.
+///
+/// # Errors
+/// The answer, when it names node errors or no prompt id.
+pub fn queued_prompt_id(response: &Value) -> Result<String, String> {
+    let has_node_errors = match response.get("node_errors") {
+        Some(Value::Object(errors)) => !errors.is_empty(),
+        Some(Value::Array(errors)) => !errors.is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    };
+    if has_node_errors {
+        return Err(format!(
+            "ComfyUI rejected the workflow:\n{}",
+            pretty(response)
+        ));
+    }
+    match response.get("prompt_id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => Ok(id.to_owned()),
+        _ => Err(format!(
+            "ComfyUI /prompt did not return a prompt_id:\n{response}"
+        )),
+    }
+}
+
+/// Where a queued workflow stands in ComfyUI's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptProgress {
+    /// No entry yet, or one with no outputs and no failure.
+    Pending,
+    /// The entry holds outputs and no failure.
+    Finished,
+    /// The entry says the run failed, with or without outputs.
+    Failed,
+}
+
+/// The history entry of `prompt_id`, or `None` while ComfyUI has none.
+#[must_use]
+pub fn history_entry<'a>(history: &'a Value, prompt_id: &str) -> Option<&'a Value> {
+    history.get(prompt_id).filter(|entry| entry.is_object())
+}
+
+/// Where the workflow stands, from its history entry (or none).
+#[must_use]
+pub fn prompt_progress(entry: Option<&Value>) -> PromptProgress {
+    let Some(entry) = entry else {
+        return PromptProgress::Pending;
+    };
+    let failed = entry.get("status").is_some_and(prompt_failed);
+    let has_outputs = entry
+        .get("outputs")
+        .and_then(Value::as_object)
+        .is_some_and(|outputs| !outputs.is_empty());
+    match (failed, has_outputs) {
+        (true, _) => PromptProgress::Failed,
+        (false, true) => PromptProgress::Finished,
+        (false, false) => PromptProgress::Pending,
+    }
+}
+
+/// A `status` object that says the run ended in error: `status_str` of `error`
+/// or `failed`, or an incomplete run whose `status_str` mentions an error.
+fn prompt_failed(status: &Value) -> bool {
+    if !status.is_object() {
+        return false;
+    }
+    let text = text_of(status.get("status_str"), "").to_lowercase();
+    let incomplete = status.get("completed") == Some(&Value::Bool(false));
+    text == "error" || text == "failed" || (incomplete && text.contains("error"))
+}
+
+/// One image a finished workflow saved, as ComfyUI's `/view` addresses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputImage {
+    pub filename: String,
+    pub subfolder: String,
+    pub kind: String,
+}
+
+/// Every image the history entry's outputs list, in output order. An entry
+/// without a file name is skipped.
+#[must_use]
+pub fn output_images(entry: &Value) -> Vec<OutputImage> {
+    let Some(outputs) = entry.get("outputs").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    outputs
+        .values()
+        .filter_map(|output| output.get("images").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|image| {
+            let filename = image.get("filename").and_then(Value::as_str)?;
+            (!filename.is_empty()).then(|| OutputImage {
+                filename: filename.to_owned(),
+                subfolder: text_of(image.get("subfolder"), ""),
+                kind: text_of(image.get("type"), "output"),
+            })
+        })
+        .collect()
+}
+
+/// The query string of the `/view` request that returns `image`.
+#[must_use]
+pub fn view_query(image: &OutputImage) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("filename", &image.filename)
+        .append_pair("subfolder", &image.subfolder)
+        .append_pair("type", &image.kind)
+        .finish()
+}
+
+/// Whether `bytes` start like a PNG or a JPEG file.
+#[must_use]
+pub fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"\xff\xd8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INSTALL: &str = "ComfyUI\n  installed: yes\n  AMD GPU: ready (1 device)\n  \
+                           next step: rocm comfyui start\n";
+    const START: &str = "ComfyUI\n  status: starting\n  AMD GPU check: ready (1 device)\n  \
+                         URL: http://127.0.0.1:18188\n  browser: not opened (--no-open-browser)\n";
+    const STATUS: &str = "ComfyUI\n\nRunning\n  status: running\n  url: http://127.0.0.1:18188\n";
+
+    #[test]
+    fn an_install_that_says_the_gpu_is_ready_and_names_the_start_command_passes() {
+        assert_eq!(check_install_output(INSTALL), Ok(()));
+        let check_spelling = INSTALL.replace("AMD GPU: ready", "AMD GPU check: ready");
+        assert_eq!(check_install_output(&check_spelling), Ok(()));
+    }
+
+    #[test]
+    fn an_install_without_a_ready_gpu_or_the_next_step_is_refused() {
+        let no_gpu = INSTALL.replace("AMD GPU: ready (1 device)", "AMD GPU: failed");
+        assert!(
+            check_install_output(&no_gpu)
+                .unwrap_err()
+                .contains("did not contain one of")
+        );
+        let no_next_step = INSTALL.replace("next step: rocm comfyui start", "");
+        assert!(
+            check_install_output(&no_next_step)
+                .unwrap_err()
+                .contains("next step: rocm comfyui start")
+        );
+    }
+
+    #[test]
+    fn every_output_is_refused_for_cpu_fallback_wording() {
+        for needle in FORBIDDEN_CPU_WORDING {
+            let tainted = format!("{needle} enabled\n");
+            assert_eq!(forbidden_cpu_wording(&tainted), Some(needle));
+            for verdict in [
+                check_install_output(&format!("{INSTALL}{tainted}")),
+                check_start_output(&format!("{START}{tainted}"), "127.0.0.1", 18188),
+                check_status_output(&format!("{STATUS}{tainted}"), "127.0.0.1", 18188),
+                check_logs_output(&format!("ComfyUI logs\n\nRun log\n{tainted}")),
+            ] {
+                assert!(
+                    verdict.unwrap_err().contains("forbidden"),
+                    "`{needle}` was accepted"
+                );
+            }
+        }
+        assert_eq!(forbidden_cpu_wording(INSTALL), None);
+    }
+
+    #[test]
+    fn a_start_in_either_state_at_the_asked_address_passes() {
+        assert_eq!(check_start_output(START, "127.0.0.1", 18188), Ok(()));
+        let running = START.replace("status: starting", "status: running");
+        assert_eq!(check_start_output(&running, "127.0.0.1", 18188), Ok(()));
+        let lowercase = START.replace("URL:", "url:");
+        assert_eq!(check_start_output(&lowercase, "127.0.0.1", 18188), Ok(()));
+    }
+
+    #[test]
+    fn a_start_that_differs_in_state_address_or_browser_is_refused() {
+        let stopped = START.replace("status: starting", "status: stopped");
+        assert!(check_start_output(&stopped, "127.0.0.1", 18188).is_err());
+        assert!(
+            check_start_output(START, "127.0.0.1", 18189).is_err(),
+            "another port was accepted"
+        );
+        let opened = START.replace("not opened (--no-open-browser)", "opened");
+        assert!(check_start_output(&opened, "127.0.0.1", 18188).is_err());
+        let no_gpu = START.replace("AMD GPU check: ready (1 device)", "AMD GPU check: failed");
+        assert!(check_start_output(&no_gpu, "127.0.0.1", 18188).is_err());
+    }
+
+    #[test]
+    fn status_must_say_running_at_the_address_and_never_stopped() {
+        assert_eq!(check_status_output(STATUS, "127.0.0.1", 18188), Ok(()));
+        let stopped = STATUS.replace("status: running", "status: stopped");
+        assert!(check_status_output(&stopped, "127.0.0.1", 18188).is_err());
+        assert!(check_status_output(STATUS, "127.0.0.1", 18189).is_err());
+        // Both words in one text: running is present, but so is stopped.
+        let both = format!("{STATUS}  status: stopped\n");
+        assert!(
+            check_status_output(&both, "127.0.0.1", 18188)
+                .unwrap_err()
+                .contains("reports stopped")
+        );
+    }
+
+    #[test]
+    fn logs_need_the_heading_and_a_saved_app_log() {
+        assert_eq!(
+            check_logs_output("ComfyUI logs\n\nRun log\n  latest output:\n    started\n"),
+            Ok(())
+        );
+        assert_eq!(
+            check_logs_output("ComfyUI logs\n\nInstall log\n  saved file: x\n"),
+            Ok(())
+        );
+        assert!(
+            check_logs_output("ComfyUI logs\n\nNo ComfyUI logs yet.\n")
+                .unwrap_err()
+                .contains("saved app logs")
+        );
+        assert!(check_logs_output("Run log\n").is_err());
+    }
+
+    #[test]
+    fn the_start_command_gets_the_host_port_and_no_browser() {
+        assert_eq!(
+            start_args("127.0.0.1", 18188),
+            [
+                "comfyui",
+                "start",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18188",
+                "--no-open-browser"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_folder_is_read_from_its_own_line_only() {
+        let status = "ComfyUI\n\n  installed: yes\n  folder: /tmp/ComfyUI\n  \
+                      models path: /tmp/models\n";
+        assert_eq!(
+            folder_from_status(status),
+            Some(PathBuf::from("/tmp/ComfyUI"))
+        );
+        assert_eq!(folder_from_status("  models path: /tmp/models\n"), None);
+        assert_eq!(folder_from_status("  folder:   \n"), None);
+    }
+
+    #[test]
+    fn the_endpoint_is_ready_when_it_serves_stats() {
+        assert!(endpoint_ready(&json!({"system": {}})));
+        assert!(endpoint_ready(&json!({"devices": []})));
+        assert!(!endpoint_ready(&json!({"status": "ok"})));
+    }
+
+    #[test]
+    fn an_amd_gpu_among_the_devices_passes_and_cpu_alone_does_not() {
+        assert_eq!(
+            device_verdict(
+                &json!({"devices": [{"name": "AMD Radeon RX 9070 XT", "type": "cuda"}]})
+            ),
+            Ok(())
+        );
+        let only_cpu = device_verdict(&json!({"devices": [{"name": "CPU", "type": "cpu"}]}));
+        assert!(only_cpu.unwrap_err().contains("CPU fallback"));
+    }
+
+    #[test]
+    fn a_cpu_beside_a_gpu_is_fine_but_a_gpu_the_report_does_not_name_is_not() {
+        assert_eq!(
+            device_verdict(
+                &json!({"devices": [{"name": "cpu", "type": "cpu"}, {"name": "gfx1201", "type": "hip"}]})
+            ),
+            Ok(())
+        );
+        // A device that is neither CPU nor recognisably AMD is not a GPU.
+        let unknown = device_verdict(&json!({"devices": [{"name": "mystery", "type": "xpu"}]}));
+        assert!(
+            unknown
+                .unwrap_err()
+                .contains("did not report an AMD/ROCm GPU")
+        );
+        // Only the `device` key names the GPU here.
+        assert_eq!(
+            device_verdict(&json!({"devices": [{"name": "", "device": "cuda:0 AMD"}]})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_device_that_names_amd_but_is_a_cpu_is_not_a_gpu_report() {
+        // A CPU whose name carries the vendor matches the GPU words, so only
+        // the all-CPU rule refuses it.
+        let verdict =
+            device_verdict(&json!({"devices": [{"name": "AMD EPYC 9575F", "type": "cpu"}]}));
+        assert!(verdict.unwrap_err().contains("only CPU devices"));
+    }
+
+    #[test]
+    fn a_report_without_devices_is_refused() {
+        for stats in [json!({}), json!({"devices": []}), json!({"devices": "AMD"})] {
+            assert!(
+                device_verdict(&stats)
+                    .unwrap_err()
+                    .contains("did not report any devices")
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_of_the_wrong_size_names_the_path_and_both_sizes() {
+        let path = Path::new("/models/checkpoints/m.safetensors");
+        assert_eq!(check_checkpoint_size("existing", path, 10, 10), Ok(()));
+        let error = check_checkpoint_size("downloaded checkpoint", path, 9, 10).unwrap_err();
+        assert!(
+            error.contains("downloaded checkpoint size mismatch")
+                && error.contains("/models/checkpoints/m.safetensors")
+                && error.contains("expected 10 bytes, got 9 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_pinned_checkpoint_is_the_tiny_model_in_the_models_folder() {
+        assert!(CHECKPOINT_URL.ends_with(&format!("/{CHECKPOINT_NAME}")));
+        assert_eq!(CHECKPOINT_SUBFOLDER, ["models", "checkpoints"]);
+    }
+
+    #[test]
+    fn the_standard_workflow_loads_the_checkpoint_and_saves_an_image() {
+        let nodes = CatWorkflow::standard(CHECKPOINT_NAME).nodes().unwrap();
+        assert_eq!(nodes["4"]["class_type"], "CheckpointLoaderSimple");
+        assert_eq!(nodes["4"]["inputs"]["ckpt_name"], CHECKPOINT_NAME);
+        assert_eq!(nodes["9"]["class_type"], "SaveImage");
+        assert_eq!(nodes["5"]["inputs"]["width"], 512);
+        assert_eq!(nodes["3"]["inputs"]["steps"], 18);
+        // The sampler's inputs are wired to the nodes that feed them.
+        assert_eq!(nodes["3"]["inputs"]["model"], json!(["4", 0]));
+        assert_eq!(nodes["3"]["inputs"]["latent_image"], json!(["5", 0]));
+        assert_eq!(nodes["8"]["inputs"]["vae"], json!(["4", 2]));
+    }
+
+    #[test]
+    fn a_latent_size_that_is_not_a_multiple_of_eight_is_refused() {
+        for (width, height) in [(513, 512), (512, 510), (7, 8)] {
+            let workflow = CatWorkflow {
+                width,
+                height,
+                ..CatWorkflow::standard(CHECKPOINT_NAME)
+            };
+            assert!(
+                workflow.nodes().unwrap_err().contains("divisible by 8"),
+                "{width}x{height} was accepted"
+            );
+        }
+        let small = CatWorkflow {
+            width: 8,
+            height: 8,
+            ..CatWorkflow::standard(CHECKPOINT_NAME)
+        };
+        assert!(small.nodes().is_ok());
+    }
+
+    #[test]
+    fn the_checkpoint_choices_come_from_the_loader_node_in_order() {
+        let info = json!({
+            "CheckpointLoaderSimple": {
+                "input": {"required": {"ckpt_name": [[CHECKPOINT_NAME, "other.ckpt"], {}]}},
+            },
+        });
+        assert_eq!(checkpoint_choices(&info), [CHECKPOINT_NAME, "other.ckpt"]);
+        for other in [
+            json!({}),
+            json!({"CheckpointLoaderSimple": {}}),
+            json!({"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": "x"}}}}),
+        ] {
+            assert!(checkpoint_choices(&other).is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_queued_workflow_gives_its_prompt_id() {
+        assert_eq!(
+            queued_prompt_id(&json!({"prompt_id": "abc", "node_errors": {}})),
+            Ok("abc".to_owned())
+        );
+        assert_eq!(
+            queued_prompt_id(&json!({"prompt_id": "abc"})),
+            Ok("abc".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_rejected_workflow_or_an_answer_without_an_id_is_refused() {
+        let rejected = json!({"prompt_id": "abc", "node_errors": {"4": {"errors": []}}});
+        assert!(
+            queued_prompt_id(&rejected)
+                .unwrap_err()
+                .contains("rejected the workflow")
+        );
+        for answer in [json!({}), json!({"prompt_id": ""}), json!({"prompt_id": 7})] {
+            assert!(
+                queued_prompt_id(&answer)
+                    .unwrap_err()
+                    .contains("did not return a prompt_id"),
+                "{answer}"
+            );
+        }
+    }
+
+    fn finished_entry() -> Value {
+        json!({
+            "status": {"completed": true, "status_str": "success"},
+            "outputs": {"9": {"images": [
+                {"filename": "rocm_cli_cat_00001_.png", "subfolder": "", "type": "output"}
+            ]}},
+        })
+    }
+
+    #[test]
+    fn progress_is_pending_until_outputs_appear() {
+        assert_eq!(prompt_progress(None), PromptProgress::Pending);
+        assert_eq!(prompt_progress(Some(&json!({}))), PromptProgress::Pending);
+        let running =
+            json!({"status": {"completed": false, "status_str": "running"}, "outputs": {}});
+        assert_eq!(prompt_progress(Some(&running)), PromptProgress::Pending);
+        assert_eq!(
+            prompt_progress(Some(&finished_entry())),
+            PromptProgress::Finished
+        );
+    }
+
+    #[test]
+    fn progress_is_failed_for_an_error_with_or_without_outputs() {
+        let failed = json!({"status": {"completed": false, "status_str": "error"}, "outputs": {}});
+        assert_eq!(prompt_progress(Some(&failed)), PromptProgress::Failed);
+        let mut with_outputs = finished_entry();
+        with_outputs["status"]["status_str"] = json!("failed");
+        assert_eq!(prompt_progress(Some(&with_outputs)), PromptProgress::Failed);
+        // An incomplete run that mentions an error is failed whatever it says first.
+        let incomplete = json!({"status": {"completed": false, "status_str": "Some error"}});
+        assert_eq!(prompt_progress(Some(&incomplete)), PromptProgress::Failed);
+        // The same words in a completed run are not a failure.
+        let completed = json!({"status": {"completed": true, "status_str": "Some error"}});
+        assert_eq!(prompt_progress(Some(&completed)), PromptProgress::Pending);
+    }
+
+    #[test]
+    fn the_history_entry_is_the_one_under_the_prompt_id() {
+        let history = json!({"p1": finished_entry(), "p2": 3});
+        assert_eq!(history_entry(&history, "p1"), Some(&finished_entry()));
+        assert_eq!(history_entry(&history, "p2"), None);
+        assert_eq!(history_entry(&history, "missing"), None);
+        assert_eq!(history_entry(&json!({}), "p1"), None);
+    }
+
+    #[test]
+    fn the_output_images_come_from_every_output_that_lists_a_file() {
+        assert_eq!(
+            output_images(&finished_entry()),
+            [OutputImage {
+                filename: "rocm_cli_cat_00001_.png".to_owned(),
+                subfolder: String::new(),
+                kind: "output".to_owned(),
+            }]
+        );
+        let sparse = json!({"outputs": {
+            "1": {"images": [{"filename": ""}, {"subfolder": "x"}, {"filename": "a.png"}]},
+            "2": {"text": ["no images here"]},
+            "3": "not an object",
+        }});
+        assert_eq!(
+            output_images(&sparse),
+            [OutputImage {
+                filename: "a.png".to_owned(),
+                subfolder: String::new(),
+                kind: "output".to_owned(),
+            }]
+        );
+        assert!(output_images(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_view_request_names_the_file_folder_and_kind_escaped() {
+        let image = OutputImage {
+            filename: "my cat.png".to_owned(),
+            subfolder: "a/b".to_owned(),
+            kind: "output".to_owned(),
+        };
+        assert_eq!(
+            view_query(&image),
+            "filename=my+cat.png&subfolder=a%2Fb&type=output"
+        );
+    }
+
+    #[test]
+    fn only_png_and_jpeg_bytes_look_like_an_image() {
+        assert!(looks_like_image(b"\x89PNG\r\n\x1a\n rest"));
+        assert!(looks_like_image(b"\xff\xd8\xff\xe0 rest"));
+        assert!(!looks_like_image(b"<html>error</html>"));
+        assert!(!looks_like_image(b""));
+    }
+}

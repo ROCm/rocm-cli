@@ -28,6 +28,7 @@ mod e2e {
     pub mod bench_steps;
     pub mod bootstrap_steps;
     pub mod chat_steps;
+    pub mod comfyui_gpu_steps;
     pub mod comfyui_steps;
     pub mod config_steps;
     pub mod dash_steps;
@@ -265,6 +266,12 @@ pub struct E2eWorld {
     /// whole `uv` step on an empty requirement list and still exits 0 — would pass
     /// every runtime-preservation assertion having exercised nothing.
     pub comfyui_baseline_distributions: Option<Vec<String>>,
+    /// The loopback port `rocm comfyui start` was asked to serve on in
+    /// `comfyui-24`, so its later steps ask the same address.
+    pub comfyui_gpu_port: Option<u16>,
+    /// The picture ComfyUI drew in `comfyui-24`, saved under the results
+    /// folder, for the step that checks it is an image.
+    pub comfyui_generated_image: Option<PathBuf>,
     /// Per-scenario release-lifecycle state (packaging dirs, signing keys, install
     /// dir, captured logs). `Some` only for `@lifecycle` scenarios; all its paths
     /// are rooted in `isolated_root` so teardown removes them with the temp dir.
@@ -519,6 +526,8 @@ impl Default for E2eWorld {
             chat_use_mock: false,
             comfyui_baseline_torch_stack: None,
             comfyui_baseline_distributions: None,
+            comfyui_gpu_port: None,
+            comfyui_generated_image: None,
             lifecycle: None,
             side_by_side: None,
             skill_reference: None,

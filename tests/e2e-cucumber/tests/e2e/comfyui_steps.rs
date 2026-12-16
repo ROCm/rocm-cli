@@ -1678,7 +1678,7 @@ fn spawn_stand_in() -> u32 {
 }
 
 /// Where `rocm comfyui start` records the ComfyUI it started.
-fn running_state_path(world: &E2eWorld) -> PathBuf {
+pub fn running_state_path(world: &E2eWorld) -> PathBuf {
     data_dir(world)
         .join("apps")
         .join("comfyui")

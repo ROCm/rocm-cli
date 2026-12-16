@@ -520,3 +520,53 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Then the CLI succeeds
     And uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement
     And the install log records the requirement the override replaced
+
+  # What the manual ComfyUI GPU acceptance script checked, run for real: a
+  # ComfyUI installed into the machine's managed ROCm runtime starts through
+  # `rocm comfyui start`, runs on the AMD GPU and never on the CPU, and draws a
+  # picture. In order, it checks that the install, start, status and log text
+  # say the AMD GPU is ready and never speak of a CPU fallback, that ComfyUI's
+  # own `/system_stats` lists an AMD GPU and not only a CPU, that its
+  # `/object_info` lists the checkpoint, and that `/prompt` turns a
+  # text-to-image workflow into a PNG or JPEG file (saved under the results
+  # folder), then that `rocm comfyui stop` leaves nothing answering.
+  # comfyui-14 checks the install alone; the stand-in scenarios above cannot
+  # show what a real ComfyUI reports about its device.
+  #
+  # Genuinely expensive: a real managed runtime (the SDK install the Given step
+  # runs), ComfyUI's dependencies, a download of the small Stable Diffusion
+  # checkpoint of about 2 GiB into this scenario's own ComfyUI folder, and a
+  # real start that loads torch on the GPU. It runs ONLY on a GPU host, behind
+  # @nightly, against this scenario's own isolated runtime prefix, because the
+  # install writes into the runtime (comfyui-14 is why that matters). Like
+  # comfyui-14 it spends the SDK install once for all its checks, so the picture
+  # and the device checks are one scenario and not two.
+  #
+  # Not pinned to an operating system: the manual script handled Linux, WSL and
+  # Windows, so the lanes of all three take it. It has not run on any lane yet;
+  # a host where it fails for a reason of its own gets a row in
+  # `expectations.toml`, not a tag that hides it.
+  #
+  # Select it by name or tag only on a GPU host. `-n`/`--name`, `--tags` and the
+  # self-hosted dispatch's `name_filter` each bypass the gates above, so
+  # elsewhere it fails at the SDK install (there is no GPU to choose a package
+  # family for) instead of skipping, and on a GPU host outside the nightly lanes
+  # it runs the whole install and download. Run it through the nightly opt-in
+  # (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n comfyui-24`) on a GPU host.
+  @id:comfyui-runs-on-the-amd-gpu-and-draws-a-picture @requires-gpu @nightly
+  Scenario: comfyui-24 - ComfyUI started on the managed ROCm runtime runs on the AMD GPU and draws a picture
+    Given a machine with a managed ROCm runtime
+    When the user installs ComfyUI without choosing a runtime
+    Then the ComfyUI install succeeds
+    And the install output reports a ready AMD GPU and names rocm comfyui start as the next step
+    When the checkpoint for the picture workflow is placed in ComfyUI's models folder
+    And the user starts ComfyUI on a free local port without opening a browser
+    Then the start output reports a ready AMD GPU, the address asked for and no browser opened
+    And ComfyUI's HTTP endpoint answers and reports an AMD GPU rather than only a CPU
+    And ComfyUI status says it is running at that address
+    And ComfyUI's logs show a saved app log
+    And ComfyUI lists the checkpoint the picture workflow loads
+    When the user has ComfyUI draw the picture through its HTTP API
+    Then ComfyUI returned a picture
+    When the user stops ComfyUI
+    Then ComfyUI no longer answers and rocm-cli reports it stopped
