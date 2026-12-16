@@ -237,6 +237,7 @@ pub use paths::{
     DATA_DIR_ENV, ENGINE_ENVS_ROOT_ENV, ForwardedAppPathSources, PinnedAppPathSource,
     engine_plugin_dirs,
 };
+pub use probe_exec::which_in;
 pub use proc_lifecycle::{
     IdentityState, KillScope, MANAGED_STOP_GRACE, ProcessIdentity, RecordedPidOutcome,
     RecordedPidStop, TerminationOutcome, identity_state, process_start_ticks,
