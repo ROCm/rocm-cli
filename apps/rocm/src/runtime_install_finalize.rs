@@ -660,12 +660,17 @@ fn engine_auto_install_failure_is_fatal(error: &anyhow::Error) -> bool {
 /// runtime this install left unable to open a device must not — reporting success
 /// for that is the defect being fixed. The SDK's own audit event is recorded
 /// either way, before the command fails, because the SDK install did complete.
+///
+/// `report_success` prints the summary that ends the command. It runs last, after
+/// the engine step and the audit record, and not at all when the install fails, so
+/// a run that exits non-zero never prints that it installed the SDK.
 pub(crate) fn finish_sdk_install(
     paths: &AppPaths,
     finalized: Option<&SdkInstallFinalization>,
     audit_action: &str,
     audit_detail: String,
     auto_install: impl FnOnce(&AppPaths, &SdkInstallFinalization) -> Result<()>,
+    report_success: impl FnOnce(&SdkInstallFinalization),
 ) -> Result<()> {
     let mut unusable_runtime = None;
     if let Some(finalized) = finalized
@@ -695,6 +700,9 @@ pub(crate) fn finish_sdk_install(
     record_cli_audit_event(paths, "runtime", audit_action, "info", audit_detail, None);
     if let Some(error) = unusable_runtime {
         return Err(error);
+    }
+    if let Some(finalized) = finalized {
+        report_success(finalized);
     }
     Ok(())
 }
@@ -1620,8 +1628,31 @@ pub(crate) mod tests {
             "install_sdk",
             "sdk install completed".to_owned(),
             |_, _| outcome,
+            |_| {},
         );
         (result, finalized)
+    }
+
+    /// The same completion path, recording the order in which the engine step and
+    /// the summary ran.
+    fn finish_sdk_install_logging(
+        paths: &AppPaths,
+        outcome: Result<()>,
+    ) -> (Result<()>, Vec<&'static str>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let finalized = sdk_install_finalization();
+        let result = finish_sdk_install(
+            paths,
+            Some(&finalized),
+            "install_sdk",
+            "sdk install completed".to_owned(),
+            |_, _| {
+                log.borrow_mut().push("engine step");
+                outcome
+            },
+            |_| log.borrow_mut().push("summary"),
+        );
+        (result, log.into_inner())
     }
 
     /// vLLM is the one engine with a Python of its own: for ROCm 10 it exists for 3.14
@@ -1830,6 +1861,46 @@ pub(crate) mod tests {
             "the successful SDK install was not recorded before failing: {actions:?}"
         );
         Ok(())
+    }
+
+    /// The summary tells the user the install worked, so it is the last thing a
+    /// successful install prints: after the engine step, never before it.
+    #[test]
+    fn the_install_summary_prints_after_the_engine_step() {
+        let (_root, paths) = test_paths("install-sdk-summary-order");
+
+        let (result, log) = finish_sdk_install_logging(&paths, Ok(()));
+
+        result.expect("a clean install succeeds");
+        assert_eq!(log, ["engine step", "summary"]);
+    }
+
+    /// An install that exits non-zero must not also say it installed the SDK:
+    /// the one failure that reaches here is a runtime unable to open a device.
+    #[test]
+    fn a_failed_install_prints_no_summary() {
+        let (_root, paths) = test_paths("install-sdk-no-summary-on-failure");
+
+        let (result, log) = finish_sdk_install_logging(
+            &paths,
+            Err(unusable_runtime_error("vllm", "wheel-gfx942-7.13.0")),
+        );
+
+        result.expect_err("an unusable runtime must fail `install sdk`");
+        assert_eq!(log, ["engine step"], "the summary printed before a failure");
+    }
+
+    /// A failed engine install that leaves the SDK usable is only a warning, so
+    /// the install succeeded and still ends with its summary.
+    #[test]
+    fn a_failed_engine_install_that_leaves_the_sdk_usable_still_ends_with_the_summary() {
+        let (_root, paths) = test_paths("install-sdk-summary-after-engine-warning");
+
+        let (result, log) =
+            finish_sdk_install_logging(&paths, Err(anyhow::anyhow!("uv exited with status 1")));
+
+        result.expect("a retryable engine failure keeps the install successful");
+        assert_eq!(log, ["engine step", "summary"]);
     }
 
     #[test]

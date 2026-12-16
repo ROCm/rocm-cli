@@ -330,11 +330,24 @@ async fn assert_install_ends_with_the_summary(world: &mut E2eWorld) {
 #[then("the install output leaves out the package plan")]
 async fn assert_install_output_leaves_out_the_plan(world: &mut E2eWorld) {
     let output = world.cli_output.as_deref().expect("no install output");
+    // The plan block opens with this line, so a plan line that is none of the
+    // fields below still shows up as the block itself.
+    assert!(
+        !output.lines().any(|line| line.trim() == "sdk install"),
+        "a default install printed the plan block:\n{output}"
+    );
     for detail in [
         "canonical_source:",
+        "target_family:",
+        "device_target:",
+        "index_url:",
+        "runtime_key:",
+        "python_launcher:",
+        "python_wheel_tag:",
         "package_specs:",
         "package_policy:",
         "site_packages:",
+        "manifest:",
     ] {
         assert!(
             !output.contains(detail),
