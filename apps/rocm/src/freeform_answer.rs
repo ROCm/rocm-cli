@@ -136,11 +136,21 @@ fn render_freeform_examine_answer(
         }
     }
 
-    if examine.legacy_rocm.status == "not_detected" && active.is_some() {
-        let _ = writeln!(
-            output,
-            "Note: ROCm CLI is using its managed TheRock runtime, not a global ROCm install."
-        );
+    if active.is_some() {
+        if examine.legacy_rocm.status == "not_detected" {
+            let _ = writeln!(
+                output,
+                "Note: ROCm CLI is using its managed TheRock runtime, not a global ROCm install."
+            );
+        } else if active.is_some_and(|manifest| runtime_usability_status(manifest) == "ready")
+            && examine.legacy_rocm.distro_sdk.is_some()
+            && !examine.legacy_rocm.found_by_path()
+        {
+            let _ = writeln!(
+                output,
+                "Note: ROCm CLI is using its managed TheRock runtime, not the distribution-packaged ROCm SDK on this host."
+            );
+        }
     }
     let _ = writeln!(output);
     let _ = writeln!(output, "Nothing was changed.");

@@ -1285,6 +1285,27 @@ mod tests {
     }
 
     #[test]
+    fn examine_render_names_a_distribution_sdk_with_an_unreadable_version() {
+        let rendered = linux_summary_with_legacy(LegacyRocmSummary {
+            status: "detected_distro".to_owned(),
+            paths: Vec::new(),
+            detail: None,
+            version: None,
+            distro_sdk: Some(crate::DistroSdk {
+                package_manager: "rpm".to_owned(),
+                package: "rocm-core".to_owned(),
+                version: None,
+            }),
+        })
+        .render_text();
+
+        assert!(
+            rendered.contains("distro_rocm: <unknown> (rocm-core via rpm)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn examine_render_reports_no_distribution_sdk_when_there_is_none() {
         let rendered = linux_summary_with_legacy(LegacyRocmSummary {
             status: "not_detected".to_owned(),
