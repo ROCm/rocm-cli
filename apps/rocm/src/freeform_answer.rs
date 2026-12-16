@@ -155,7 +155,7 @@ fn managed_runtime_note(
     runtime_ready: Option<bool>,
 ) -> Option<&'static str> {
     runtime_ready?;
-    if legacy.status == "not_detected" {
+    if !legacy.found_by_path() && legacy.distro_sdk.is_none() {
         Some("Note: ROCm CLI is using its managed TheRock runtime, not a global ROCm install.")
     } else if runtime_ready == Some(true) && legacy.distro_sdk.is_some() && !legacy.found_by_path()
     {
