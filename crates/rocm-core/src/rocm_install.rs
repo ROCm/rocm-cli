@@ -38,8 +38,9 @@ pub struct LegacyRocmSummary {
     /// it, so a machine reports one of three states: a path install only (`paths`
     /// set, this `None`), the distribution's package only (`paths` empty, this
     /// set), or both, each with its own version. An rpm package whose vendor is AMD
-    /// is AMD's install and not this one. A snapshot saved before this field
-    /// existed reads it as `None`, as serde does for any absent `Option`.
+    /// is AMD's install and not this one. No `#[serde(default)]`: serde reads an
+    /// absent `Option` as `None`, so a snapshot saved before this field existed
+    /// loads without one (the `version` field above carries it from habit).
     pub distro_sdk: Option<DistroSdk>,
 }
 

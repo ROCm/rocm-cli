@@ -857,6 +857,19 @@ pub(crate) async fn setup_in_box_sdk(world: &mut E2eWorld, distro: String) {
     world.in_box_sdk_version = Some(sdk.rocm_version.to_owned());
 }
 
+/// The distribution's package is installed but its version does not read as a ROCm
+/// release.
+#[given("an Ubuntu machine with a ROCm Core package whose version cannot be read")]
+async fn setup_in_box_sdk_with_unreadable_version(world: &mut E2eWorld) {
+    plant_package_record(
+        world,
+        "ubuntu",
+        "26.04",
+        PackageFamily::Dpkg,
+        Some(("librocm-core1", "unreleased", "Fedora Project")),
+    );
+}
+
 /// AMD's own `rocm-core` on an rpm host: the package name is the distribution's,
 /// the vendor is not.
 #[given("a RHEL machine with the ROCm Core package installed from AMD's repository")]
@@ -989,6 +1002,13 @@ async fn assert_version_names_distro_sdk(world: &mut E2eWorld) {
 async fn setup_path_install_with_no_version(world: &mut E2eWorld) {
     world.plant_unmanaged_rocm();
     let root = world.legacy_rocm_path.clone().expect("no install planted");
+    // The directory name must carry no `rocm-X.Y` version, or the resolver would
+    // read one from it and the install would not be unversioned.
+    assert!(
+        !root
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("rocm-"))
+    );
     std::fs::write(root.join(".info").join("version"), "").expect("empty the version marker");
 }
 

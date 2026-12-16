@@ -1350,8 +1350,8 @@ Feature: GPU detection and system inspection
   # distribution's `librocm-core1` where AMD's is `rocm-core`, so the
   # distribution's SDK is still reported beside it. The install-method label is a
   # deliberate, known limitation: a repository marker has always labelled the host
-  # `repo-native`, and it still does, so `rocm diagnose` treats such a host exactly
-  # as before.
+  # `repo-native`, and it still does, so the repository repair in `rocm diagnose` is
+  # unchanged.
   @id:examine-reports-a-distribution-sdk-beside-an-amd-driver-repository @requires-os:linux @requires-no-gpu
   Scenario: examine-91 - A distribution SDK is still reported on a machine with AMD's driver repository
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages

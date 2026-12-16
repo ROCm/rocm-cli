@@ -9561,6 +9561,21 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
 
 // ── A ROCm Core SDK installed from the distribution's packages ─────
 
+#[then("the report says a ROCm release is installed without naming it, rather than none")]
+async fn assert_report_says_sdk_present_but_unknown(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some("unknown"),
+        "an installed SDK of unreadable version is `unknown`, not `none`:\n{report:#}"
+    );
+}
+
 #[then("the report names the distribution's ROCm release and does not say none")]
 async fn assert_report_names_the_distribution_sdk_release(world: &mut E2eWorld) {
     let out = world.cli_output.clone().expect("no CLI output");

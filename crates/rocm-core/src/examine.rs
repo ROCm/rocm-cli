@@ -419,7 +419,7 @@ pub struct Examination {
     pub rocminfo_status: String,
     pub hip_libs_on_ld_path: Option<bool>,
     pub rocm_repos_seen: Vec<String>,
-    /// The ROCm Core SDK package a distribution installed is present, whatever
+    /// A ROCm Core SDK package a distribution installed is present, whatever
     /// `rocm_install_method` says: an AMD repository marker decides that label
     /// first, so it cannot carry this. `#[serde(default)]` keeps an examination
     /// from a CLI that predates the field readable for `rocm remote doctor`.

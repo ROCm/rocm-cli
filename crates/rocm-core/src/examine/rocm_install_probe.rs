@@ -436,6 +436,21 @@ mod tests {
     }
 
     #[test]
+    fn a_package_with_an_unreadable_version_is_still_recorded_as_installed() {
+        let mut e = Examination::default();
+
+        probe_rocm_install_from(&mut e, None, Some(package(None)), || None);
+
+        assert!(e.distro_sdk_installed);
+        assert_eq!(e.rocm_version, "");
+        assert_eq!(e.rocm_path, "");
+
+        let mut e = Examination::default();
+        probe_rocm_install_from(&mut e, None, None, || None);
+        assert!(!e.distro_sdk_installed);
+    }
+
+    #[test]
     fn a_package_alone_fills_the_version_and_no_root() {
         let mut e = Examination::default();
 
@@ -494,6 +509,7 @@ mod tests {
         assert_eq!(e.rocm_version, "7.1.0");
         assert_eq!(e.rocm_path, "");
         assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
+        assert!(e.distro_sdk_installed);
         assert!(e.rocm_repos_seen.is_empty(), "{:?}", e.rocm_repos_seen);
     }
 
@@ -508,6 +524,10 @@ mod tests {
 
         assert_eq!(e.rocm_version, "7.1.0");
         assert_eq!(e.rocm_path, "");
+        assert!(
+            e.distro_sdk_installed,
+            "the package is recorded beside the marker that labels the host repo-native"
+        );
         assert!(
             e.rocm_repos_seen.iter().any(|p| p.ends_with("amdgpu.list")),
             "the simulated host's repository was read: {:?}",
@@ -527,6 +547,7 @@ mod tests {
         // The simulated host has no ROCm Core package, whatever the runner's own
         // package database holds.
         assert_eq!(e.rocm_version, "");
+        assert!(!e.distro_sdk_installed);
     }
 
     #[test]

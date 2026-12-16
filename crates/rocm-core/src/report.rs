@@ -527,8 +527,8 @@ fn distro(examination: &Examination) -> String {
 /// absent one.
 ///
 /// The one exception is a distribution's own package on Linux, which has no root
-/// to name: `distro_sdk_installed` (or a version, for an examination from a CLI
-/// that predates it) shows it is there, whatever the install-method label says.
+/// to name: `distro_sdk_installed` shows it is there, whatever the install-method
+/// label says.
 ///
 /// Neither path is ever published. They are read here to tell absence from
 /// unreadability, and nothing else.
@@ -540,8 +540,7 @@ fn rocm_release(examination: &Examination) -> String {
         // correctly reports an absence.
         _ => (&examination.rocm_path, &examination.rocm_version),
     };
-    let from_distribution = examination.os_family != "windows"
-        && (examination.distro_sdk_installed || !version.trim().is_empty());
+    let from_distribution = examination.os_family != "windows" && examination.distro_sdk_installed;
     if path.trim().is_empty() && !from_distribution {
         return NONE.to_owned();
     }
@@ -1569,16 +1568,13 @@ mod tests {
         let report = prepare(&distro, None, false).expect("a released machine reports");
         assert_eq!(report.rocm, "7.1");
 
-        // A package whose version cannot be read is still there, and so is one
-        // beside an AMD repository marker, which labels the method `repo-native`.
+        // A package whose version cannot be read is still there.
         distro.rocm_version = String::new();
-        distro.rocm_install_method = "repo-native".to_owned();
         let report = prepare(&distro, None, false).expect("a released machine reports");
         assert_eq!(report.rocm, UNKNOWN);
 
         // And nothing at all is still none.
         distro.distro_sdk_installed = false;
-        distro.rocm_install_method = "none".to_owned();
         let report = prepare(&distro, None, false).expect("a released machine reports");
         assert_eq!(report.rocm, NONE);
     }

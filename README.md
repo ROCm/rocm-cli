@@ -658,8 +658,9 @@ a distribution SDK next to an AMD driver repository (such as the `amdgpu.list`
 that `rocm install driver` writes) still has its SDK detected and its version
 reported, but `rocm_install_method` in `rocm examine --json` stays `repo-native`
 there, as it always was for a machine with that repository, so the repository
-repair in `rocm diagnose` is unchanged. `rocm diagnose` also reads the package's
-ROCm version there, which it did not before. This is deliberate, and a known limitation. To
+repair in `rocm diagnose` is unchanged. This is deliberate, and a known
+limitation. `rocm diagnose` reports the SDK as installed there, with its release
+when the package's version can be read. To
 install a runtime, or to get a different version or configuration, run:
 
 ```

@@ -2157,11 +2157,12 @@ Feature: Diagnosing failures and listing fixes
     Then the report names the distribution's ROCm release and does not say none
 
   # An AMD driver repository labels the install method `repo-native` whatever else
-  # is installed, so the report cannot read the distribution's SDK from the label.
+  # is installed, so the report cannot tell the distribution's SDK from that label.
+  # A package whose version cannot be read leaves nothing else to tell it by.
   @id:diagnose-recognises-a-distribution-packaged-sdk-beside-an-amd-repository @requires-os:linux @requires-no-gpu
-  Scenario: diagnose-139 - A diagnosis report names a distribution-packaged ROCm Core SDK beside AMD's driver repository
-    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+  Scenario: diagnose-139 - A diagnosis report counts an unversioned distribution-packaged ROCm Core SDK beside AMD's driver repository
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
     And the machine has AMD's driver repository configured
     And the machine has a GPU the compatibility matrix lists
     When the user asks the CLI what that machine's report would carry in machine-readable form
-    Then the report names the distribution's ROCm release and does not say none
+    Then the report says a ROCm release is installed without naming it, rather than none
