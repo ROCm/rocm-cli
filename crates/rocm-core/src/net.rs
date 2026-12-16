@@ -11,11 +11,23 @@
 
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LOCAL_PORT: u16 = 11_435;
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
+
+/// A loopback port that was free a moment ago.
+///
+/// Only a candidate: the listener that proved it free is closed before this
+/// returns, so another process can take the port before the caller uses it. A
+/// caller that starts something on it retries with a fresh candidate when that
+/// fails and never assumes it can bind the port.
+pub fn free_loopback_port() -> std::io::Result<u16> {
+    Ok(TcpListener::bind((DEFAULT_LOCAL_HOST, 0))?
+        .local_addr()?
+        .port())
+}
 
 pub fn format_host_for_url(host: &str) -> String {
     let trimmed = host.trim();
@@ -297,6 +309,44 @@ fn http_response_is_complete(response: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `free_loopback_port` guarantees without racing anything: a port no
+    /// listener of ours holds right now. The listeners held here stay open for the
+    /// whole call, so the answer cannot be one of them whatever else binds ports
+    /// meanwhile.
+    #[test]
+    fn a_free_loopback_port_is_not_one_that_is_held() {
+        let held: Vec<TcpListener> = (0..8)
+            .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("a held port"))
+            .collect();
+        let held_ports: Vec<u16> = held
+            .iter()
+            .map(|listener| listener.local_addr().expect("local address").port())
+            .collect();
+
+        let port = free_loopback_port().expect("a port");
+
+        assert!(port > 0);
+        assert!(
+            !held_ports.contains(&port),
+            "{port} is held by a listener that is still open: {held_ports:?}"
+        );
+    }
+
+    /// The port is only a candidate (another process may take it between the close
+    /// and the next bind), so a test that binds it again has to allow for a miss
+    /// in the same way: it passes when any of several fresh candidates binds, and
+    /// a `free_loopback_port` that answered a port nobody can bind fails every
+    /// attempt.
+    #[test]
+    fn a_free_loopback_port_can_be_bound_again_within_a_few_attempts() {
+        const ATTEMPTS: u32 = 10;
+        let bound = (0..ATTEMPTS).any(|_| {
+            let port = free_loopback_port().expect("a port");
+            TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(bound, "no free port could be bound in {ATTEMPTS} attempts");
+    }
 
     #[test]
     fn connect_first_with_no_addresses_is_an_error_not_a_panic() {

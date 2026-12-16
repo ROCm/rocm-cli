@@ -14,8 +14,8 @@
 //! the same container image is checked by the `@requires-docker` scenarios in
 //! `tests/e2e-cucumber/features/remote.feature`.
 //!
-//! Requires `docker`, `ssh`, `scp` and `ssh-keygen`; `script` is used for one
-//! check that is skipped without it. No GPU, no ROCm, no tailnet.
+//! Requires `docker`, `ssh`, `scp`, `ssh-keygen` and a POSIX `sh`; `script` is
+//! used for one check that is skipped without it. No GPU, no ROCm, no tailnet.
 //!
 //! The checks take a [`Machine`], so their pass and fail wiring is unit-tested
 //! against an in-memory stand-in (`tests::StandIn`); [`SshMachine`] is the real
@@ -24,12 +24,12 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rocm_core::net::free_loopback_port;
 use rocm_core::process::run_with_timeout;
 use serde_json::Value;
 
@@ -46,8 +46,9 @@ const REMOTE_USER: &str = "root";
 const PASSWORD_USER: &str = "prompt-only";
 /// That account's password, as the Dockerfile sets it.
 const PASSWORD_USER_SECRET: &str = "correct-horse";
-/// Tools the run cannot start without.
-const REQUIRED_TOOLS: [&str; 4] = ["docker", "ssh", "scp", "ssh-keygen"];
+/// Tools the run cannot start without. `sh` is here because `with_stdin_from` starts
+/// one on the host for every call that feeds a file to a program's stdin.
+const REQUIRED_TOOLS: [&str; 5] = ["docker", "ssh", "scp", "ssh-keygen", "sh"];
 
 /// Where the stand-in `rocm` records the arguments it was run with.
 const LAST_ARGV: &str = "/var/lib/fake-rocm/last-argv";
@@ -825,17 +826,6 @@ fn docker_checked(args: &[&str], deadline: Duration, label: &str) -> Result<Outp
     }
 }
 
-/// A port that was free a moment ago. Only a candidate: the listener is closed
-/// before docker uses the port, so another process can take it in between, which
-/// is why [`start_on_a_free_port`] retries and why a caller never assumes it can
-/// bind the port.
-fn free_port() -> Result<u16> {
-    Ok(TcpListener::bind(("127.0.0.1", 0))
-        .context("failed to find a free port")?
-        .local_addr()?
-        .port())
-}
-
 /// The running container, removed when dropped so a failed run leaves none behind.
 struct Container(String);
 
@@ -854,10 +844,17 @@ impl Drop for Container {
 /// `prompt-only`) so the batch-mode check has something real to refuse, and
 /// falling back to an all-interfaces publish on a failed loopback bind would put
 /// that guessable-password shell on the LAN instead of just failing.
+///
+/// The port is only a candidate (`rocm_core::net::free_loopback_port` closes its
+/// listener before docker publishes it), which is why this retries. The
+/// end-to-end `start_on_a_free_port` in
+/// `tests/e2e-cucumber/tests/e2e/remote_steps.rs` retries the same way but is its
+/// own function: it names the container per port and panics, where this returns
+/// an error and hands back a guard that removes the container.
 fn start_on_a_free_port(name: &str) -> Result<(Container, u16)> {
     let mut last_error = String::new();
     for _ in 0..PORT_ATTEMPTS {
-        let port = free_port()?;
+        let port = free_loopback_port().context("failed to find a free port")?;
         match docker_checked(
             &[
                 "run",
@@ -1748,6 +1745,11 @@ mod tests {
         let present = |name: &str| name == "docker" || name == "ssh-keygen";
         assert_eq!(first_missing(&REQUIRED_TOOLS, present), Some("ssh"));
         assert_eq!(first_missing(&["docker"], present), None);
+        assert_eq!(
+            first_missing(&REQUIRED_TOOLS, |name| name != "sh"),
+            Some("sh"),
+            "the shell `with_stdin_from` starts is a required tool"
+        );
     }
 
     #[test]
@@ -1778,45 +1780,6 @@ mod tests {
             (calls, *slept.borrow()),
             (4, 3),
             "no sleep after the last attempt"
-        );
-    }
-
-    /// What `free_port` guarantees without racing anything: a port no listener of
-    /// ours holds right now. The listeners held here stay open for the whole call,
-    /// so the answer cannot be one of them whatever else binds ports meanwhile.
-    #[test]
-    fn a_free_port_is_not_one_that_is_held() {
-        let held: Vec<TcpListener> = (0..8)
-            .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("a held port"))
-            .collect();
-        let held_ports: Vec<u16> = held
-            .iter()
-            .map(|listener| listener.local_addr().expect("local address").port())
-            .collect();
-
-        let port = free_port().expect("a port");
-
-        assert!(port > 0);
-        assert!(
-            !held_ports.contains(&port),
-            "{port} is held by a listener that is still open: {held_ports:?}"
-        );
-    }
-
-    /// The port is only a candidate (another process may take it between the close
-    /// and the next bind, which is why [`start_on_a_free_port`] retries), so a
-    /// test that binds it again has to allow for a miss in the same way: it passes
-    /// when any of `PORT_ATTEMPTS` fresh candidates binds, and a `free_port` that
-    /// answered a port nobody can bind fails every attempt.
-    #[test]
-    fn a_free_port_can_be_bound_again_within_the_attempts_the_harness_allows() {
-        let bound = (0..PORT_ATTEMPTS).any(|_| {
-            let port = free_port().expect("a port");
-            TcpListener::bind(("127.0.0.1", port)).is_ok()
-        });
-        assert!(
-            bound,
-            "no free port could be bound in {PORT_ATTEMPTS} attempts"
         );
     }
 

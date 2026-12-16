@@ -400,27 +400,17 @@ fn docker(args: &[&str]) -> std::process::Output {
         .expect("docker")
 }
 
-/// A port that was free a moment ago.
-///
-/// Only a candidate: the listener is closed before the caller uses the port, so
-/// something else can take it in between. [`start_on_a_free_port`] is what makes
-/// that survivable.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
-}
-
 /// Start the stand-in machine on a loopback port, retrying if the port was
 /// taken between picking it and publishing it.
 ///
-/// Returns the container name and the port it is reachable on.
+/// Returns the container name and the port it is reachable on. The same retry
+/// is `start_on_a_free_port` in `xtask/src/remote_ssh.rs`, a separate function
+/// because that one returns an error and a guard that removes the container,
+/// where this one names the container per port and panics.
 fn start_on_a_free_port(tag: &str) -> (String, u16) {
     let mut last_error = String::new();
     for _ in 0..10 {
-        let port = free_port();
+        let port = rocm_core::net::free_loopback_port().expect("a free loopback port");
         let container = format!("rocm-e2e-remote-{}-{port}", std::process::id());
         let run = docker(&[
             "run",
@@ -489,13 +479,13 @@ fn start_remote_machine_variant(world: &E2eWorld, include_rocm_cli: bool) -> Rem
         .expect("scenario root")
         .path()
         .to_path_buf();
-    // Retried rather than assumed: `free_port` closes its listener before
-    // docker binds, and this lane runs scenarios 64-way concurrent, so the
-    // port can be taken in between. Letting docker pick (`-p 127.0.0.1:0:22`)
+    // Retried rather than assumed: `free_loopback_port` closes its listener
+    // before docker binds, and this lane runs scenarios 64-way concurrent, so
+    // the port can be taken in between. Letting docker pick (`-p 127.0.0.1:0:22`)
     // would close the gap outright, but `start_on_a_free_port` in
     // `xtask/src/remote_ssh.rs` documents that some Docker setups do not forward
-    // ephemeral publications to the host at all — so the explicit port stays and the race is handled by
-    // trying again with a different one.
+    // ephemeral publications to the host at all — so the explicit port stays and
+    // the race is handled by trying again with a different one.
     let (container, port) = start_on_a_free_port(tag);
     let mut machine = RemoteMachine {
         container: container.clone(),

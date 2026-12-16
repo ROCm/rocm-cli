@@ -5,8 +5,10 @@
 //! Subprocess and file-read helpers for the host probes.
 //!
 //! [`run`]/[`run_with_env`] run a command under a timeout and never panic, `which`
-//! resolves a program on `PATH` without executing it, and [`read_text`]/
-//! [`read_host_text`] read a file as a possibly-empty string. They sit apart from
+//! resolves a program on `PATH` without executing it (`which_in` is the same
+//! lookup over a `PATH` the caller gives, and the one item here that the crate
+//! root re-exports), and [`read_text`]/[`read_host_text`] read a file as a
+//! possibly-empty string. They sit apart from
 //! [`crate::examine`] so `fix`, `process` and `host_gpu` can reach them without
 //! importing the module that owns the `Examination` document.
 

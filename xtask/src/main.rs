@@ -278,7 +278,7 @@ pub(crate) enum Command {
     },
     /// Check the assumptions `rocm remote` makes about ssh, scp and the remote's
     /// service and serve tooling, against a real OpenSSH server in a container.
-    /// Needs `docker`, `ssh`, `scp` and `ssh-keygen`; no GPU, ROCm or tailnet.
+    /// Needs `docker`, `ssh`, `scp`, `ssh-keygen` and `sh`; no GPU, ROCm or tailnet.
     RemoteSsh,
     /// Package the built release binaries into a distribution archive
     /// (`.tar.gz` on Unix, `.zip` on Windows) with a SHA-256 sidecar and, when a
