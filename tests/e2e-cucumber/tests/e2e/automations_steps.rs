@@ -911,7 +911,7 @@ impl Drop for AutomationDaemon {
 
 /// Re-check `ready` every [`DAEMON_POLL`] until it holds, counting only the time
 /// this step was actually polled (see `polled_deadline`).
-async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+pub(crate) async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let mut deadline = PolledDeadline::start(RetryTiming {
         timeout: DAEMON_WAIT,
         resend_interval: DAEMON_POLL,

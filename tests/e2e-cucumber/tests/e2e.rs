@@ -335,6 +335,10 @@ pub struct E2eWorld {
     /// local webhook it listens on. Held here so `Drop` can kill and reap it
     /// whatever the scenario's outcome.
     pub automation_daemon: Option<e2e::automations_steps::AutomationDaemon>,
+    /// The `rocmd supervise` a supervisor-kill scenario started, with its engine
+    /// host and the process that engine started. Held here so `Drop` can kill and
+    /// reap the supervisor whatever the scenario's outcome.
+    pub supervised_engine: Option<e2e::serving_steps::SupervisedEngine>,
     /// Every file of a tree, with its bytes, recorded before a command runs so
     /// a Then can show the command left that tree exactly as it was: a planted
     /// Lemonade tree a refused install must not touch, or the CLI's settings
@@ -534,6 +538,7 @@ impl Default for E2eWorld {
             recorded_descendant: None,
             dash_report_refused: None,
             automation_daemon: None,
+            supervised_engine: None,
             planted_tree_snapshot: None,
             shm_allowance_before: None,
         }
@@ -965,6 +970,11 @@ impl Drop for E2eWorld {
         // state and logs into is removed, so it never outlives the scenario.
         if let Some(daemon) = self.automation_daemon.take() {
             drop(daemon);
+        }
+        // The same for a supervisor a scenario started and did not kill: the
+        // services stop below then ends the engine it left.
+        if let Some(supervised) = self.supervised_engine.take() {
+            drop(supervised);
         }
         // Let `service-cleanup-07`'s staged launch finish and join it, so its last
         // write lands while the isolated root still exists rather than panicking

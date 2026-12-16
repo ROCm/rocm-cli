@@ -683,6 +683,10 @@ pub(crate) fn run_builtin_engine_serve_http(
     log_path: Option<PathBuf>,
     engine_recipe: Option<EngineRecipeHint>,
 ) -> Result<()> {
+    // A host that `rocmd supervise` started ends its engine and itself when that
+    // supervisor is gone; any other host is left alone. Before every branch
+    // below, the scripted engine included, so none of them runs unwatched.
+    rocm_core::supervisor_watch::watch_supervisor_from_env();
     // ROCMAI-541: short-circuit every real engine entirely when the
     // scripted-engine E2E hook is armed, so a scenario can exercise a managed
     // child that survives its early-startup liveness checks and then dies (or
@@ -925,6 +929,20 @@ fn run_scripted_e2e_engine_serve_http(
     ));
     let _ =
         rocm_core::merge_json_state_file(state_path, &serde_json::json!({ "status": "running" }));
+    // A process of the engine's own, as a real engine has: the watch on a killed
+    // supervisor has to end this one with the engine, and the scenario reads its
+    // PID from the file `ROCM_E2E_SCRIPTED_ENGINE_CHILD_PID_FILE` names. Held
+    // until the function returns; a `Child` does not kill on drop.
+    #[cfg(unix)]
+    let _own_process =
+        std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE_CHILD_PID_FILE").and_then(|pid_file| {
+            let child = std::process::Command::new("sleep")
+                .arg("120")
+                .spawn()
+                .ok()?;
+            fs::write(pid_file, child.id().to_string()).ok()?;
+            Some(child)
+        });
     let death_after_ms = std::env::var("ROCM_E2E_SCRIPTED_ENGINE_DEATH_MS")
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok());

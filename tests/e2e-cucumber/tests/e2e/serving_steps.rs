@@ -6777,3 +6777,195 @@ async fn assert_no_policy_refused(world: &mut E2eWorld) {
             .join("\n")
     );
 }
+
+// ── A supervised engine ends with its supervisor (#1280) ───────────────────
+
+/// A `rocmd supervise` the scenario started, with the engine host it runs and
+/// the process that engine started. The supervisor is killed and reaped on
+/// drop, so it never outlives the scenario.
+#[derive(Debug)]
+pub struct SupervisedEngine {
+    supervisor: std::process::Child,
+    service_id: String,
+    host: rocm_core::ProcessIdentity,
+    engine_process: rocm_core::ProcessIdentity,
+}
+
+impl Drop for SupervisedEngine {
+    fn drop(&mut self) {
+        let _ = self.supervisor.kill();
+        let _ = self.supervisor.wait();
+    }
+}
+
+/// `source` at `dest`: a hard link where the filesystem allows one, otherwise a
+/// copy written without holding a write handle on `dest` (see
+/// `rocm_core::fake_executable`), so the first run of it cannot fail with
+/// `ETXTBSY`.
+fn place_binary(source: &std::path::Path, dest: &std::path::Path) {
+    if std::fs::hard_link(source, dest).is_ok() {
+        return;
+    }
+    let contents = std::fs::read(source)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", source.display()));
+    rocm_core::fake_executable::write_fake_executable(dest, contents)
+        .unwrap_or_else(|error| panic!("failed to place {}: {error}", dest.display()));
+}
+
+#[given("a supervised service running a scripted engine that has started a process of its own")]
+async fn supervised_scripted_engine(world: &mut E2eWorld) {
+    use super::automations_steps::wait_until;
+
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .to_path_buf();
+    // `rocmd` runs the engine through the `rocm` installed beside it, so the two
+    // builds under test have to sit in one directory.
+    let bin = root.join("supervised-bin");
+    std::fs::create_dir_all(&bin).expect("failed to create the supervised bin directory");
+    let rocm_name = crate::rocm_binary();
+    let rocm = if e2e_cucumber::binary_path::names_a_path(&rocm_name) {
+        std::fs::canonicalize(&rocm_name)
+            .unwrap_or_else(|error| panic!("failed to resolve {rocm_name}: {error}"))
+    } else {
+        super::lifecycle_steps::which_on_path(&rocm_name)
+            .unwrap_or_else(|| panic!("`{rocm_name}` is not on PATH"))
+    };
+    place_binary(&rocm, &bin.join("rocm"));
+    place_binary(&crate::rocmd_binary(), &bin.join("rocmd"));
+
+    let service_id = "supervised-scripted-engine".to_owned();
+    let port = scripted_engine_free_port();
+    let child_pid_file = root.join("scripted-engine-child.pid");
+    let log = |name: &str| {
+        std::fs::File::create(root.join(name)).expect("failed to create a supervisor log")
+    };
+    let mut command = Command::new(bin.join("rocmd"));
+    command.args([
+        "supervise",
+        service_id.as_str(),
+        "--engine",
+        SCRIPTED_ENGINE,
+        "--model-ref",
+        SCRIPTED_ENGINE_MODEL,
+        "--canonical-model-id",
+        SCRIPTED_ENGINE_MODEL,
+        "--port",
+        port.as_str(),
+        "--device-policy",
+        "cpu_allowed",
+    ]);
+    world.isolate_cmd(&mut command);
+    command
+        .env("ROCM_E2E_SCRIPTED_ENGINE", "1")
+        .env("ROCM_E2E_SCRIPTED_ENGINE_CHILD_PID_FILE", &child_pid_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log("supervisor.out")))
+        .stderr(Stdio::from(log("supervisor.err")));
+    let mut supervisor = command.spawn().expect("failed to start `rocmd supervise`");
+
+    let manifest = world.app_paths().service_manifest_path(&service_id);
+    let mut identities = None;
+    wait_until(
+        "the supervised engine and its process to be recorded",
+        || {
+            if let Ok(Some(status)) = supervisor.try_wait() {
+                panic!(
+                    "`rocmd supervise` exited with {status} before its engine was up:\n{}\n{}",
+                    std::fs::read_to_string(root.join("supervisor.out")).unwrap_or_default(),
+                    std::fs::read_to_string(root.join("supervisor.err")).unwrap_or_default()
+                );
+            }
+            let host_pid = std::fs::read(&manifest)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|record| record["engine_pid"].as_u64())
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|pid| *pid != 0);
+            let own_pid = std::fs::read_to_string(&child_pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok());
+            if let (Some(host_pid), Some(own_pid)) = (host_pid, own_pid) {
+                identities = Some((
+                    rocm_core::ProcessIdentity::capture(host_pid),
+                    rocm_core::ProcessIdentity::capture(own_pid),
+                ));
+            }
+            identities.is_some()
+        },
+    )
+    .await;
+    let (host, engine_process) = identities.expect("the wait returned without the identities");
+    world.supervised_engine = Some(SupervisedEngine {
+        supervisor,
+        service_id,
+        host,
+        engine_process,
+    });
+}
+
+#[when("the supervising process is killed without warning")]
+async fn supervising_process_killed(world: &mut E2eWorld) {
+    let engine = world
+        .supervised_engine
+        .as_mut()
+        .expect("no supervised service was started");
+    // `Child::kill` is `SIGKILL` on Unix, which runs nothing in the supervisor.
+    engine
+        .supervisor
+        .kill()
+        .expect("failed to kill the supervisor");
+    let status = engine
+        .supervisor
+        .wait()
+        .expect("failed to reap the supervisor");
+    assert!(
+        !status.success(),
+        "the supervisor was meant to be killed, not to exit cleanly: {status}"
+    );
+}
+
+#[then("the engine and the process it started both end")]
+async fn engine_and_its_process_end(world: &mut E2eWorld) {
+    use super::automations_steps::wait_until;
+
+    let engine = world
+        .supervised_engine
+        .as_ref()
+        .expect("no supervised service was started");
+    let (host, engine_process) = (engine.host, engine.engine_process);
+    // The host looks at its supervisor once a second and gives what it ends a
+    // short grace; `wait_until` leaves room for a loaded lane.
+    wait_until("the engine to end after its supervisor was killed", || {
+        rocm_core::identity_state(&host) == rocm_core::IdentityState::Gone
+    })
+    .await;
+    wait_until(
+        "the process the engine started to end after its supervisor was killed",
+        || rocm_core::identity_state(&engine_process) == rocm_core::IdentityState::Gone,
+    )
+    .await;
+}
+
+#[then("the service is no longer listed as running")]
+async fn service_no_longer_listed_running(world: &mut E2eWorld) {
+    let service_id = world
+        .supervised_engine
+        .as_ref()
+        .expect("no supervised service was started")
+        .service_id
+        .clone();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list"]);
+    assert_eq!(rc, 0, "`rocm services list` failed:\n{stdout}\n{stderr}");
+    // A live server row is `- <id>` on its own line; the "Past attempts" footer
+    // also names a hidden record, so a substring search would read that as listed.
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.trim_end().strip_prefix("- ") == Some(service_id.as_str())),
+        "the killed supervisor's service is still listed as running:\n{stdout}"
+    );
+}
