@@ -33,6 +33,7 @@ mod eval_fixtures;
 mod host_baseline_contract;
 mod lychee;
 mod manifest;
+mod manifest_downloads_contract;
 mod module_size;
 mod nightly_canary;
 mod package;

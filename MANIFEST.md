@@ -9,7 +9,9 @@ SPDX-License-Identifier: MIT
 ## Application
 
 - **Name**: rocm-cli
-- **Version**: 0.1.0
+- **Version**: the version of the release tag this file is published with (the
+  workspace version in `Cargo.toml` is a shared placeholder that no release
+  bumps)
 - **License**: MIT
 - **Copyright**: Copyright Advanced Micro Devices, Inc.
 - **Repository**: https://github.com/ROCm/rocm-cli
@@ -663,8 +665,11 @@ toolchain (see `rust-toolchain.toml` for the pinned toolchain version).
 
 ## Runtime-Downloaded Assets
 
-rocm-cli downloads two categories of assets at runtime, on demand, not bundled
-in the repository:
+rocm-cli downloads the assets below at runtime, on demand, not bundled in the
+repository. Every host the shipped code fetches from is named in this section;
+`cargo test -p xtask` fails when production code names a host that is neither
+named here nor listed with its reason in
+[`manifest_downloads_contract.rs`](xtask/src/manifest_downloads_contract.rs).
 
 ### TheRock ROCm SDK
 
@@ -738,14 +743,73 @@ runs on from AMD's ROCm package repository (as Python wheels into a virtual
 environment of Lemonade's own, or as a TheRock tarball); those downloads are
 Lemonade's, not rocm-cli's.
 
+### ComfyUI
+
+When `rocm comfyui install` is run, the CLI downloads the ComfyUI source as a
+tarball of the upstream `master` branch from
+`https://github.com/comfyanonymous/ComfyUI/archive/refs/heads/master.tar.gz`
+and extracts it into the rocm-cli managed data directory. The archive is not
+pinned to a tag or commit, so its content changes whenever upstream's `master`
+does, and rocm-cli checks no digest or signature of it. A copy already
+downloaded into the managed `downloads` directory is reused instead of fetched
+again.
+
+### AIM Engine Container Images
+
+The AIM engine runs each model in a container image that Docker pulls on first
+use (`docker pull`) when the image is not already present. A bare image name
+resolves to the `amdenterpriseai` organization on Docker Hub; a full reference
+names its own registry. rocm-cli passes the reference to Docker and does not
+verify the image itself: integrity is whatever Docker verifies, which is the
+content digest of the layers, and a reference that carries an `@sha256:` digest
+pins the image. Before a pull, the engine may also read the image's metadata
+from Docker Hub's registry API (`https://registry-1.docker.io`, with an
+anonymous pull token from `https://auth.docker.io`) as a best-effort hint, and
+ignores a failure to do so.
+
 ### Engine-Specific Python Dependencies
 
 The vLLM engine manages Python packages through the `uv` binary described
 above, installed from the TheRock PyPI index and, where applicable, from public
-PyPI (`https://pypi.org`). No Python packages are bundled in the repository. The
-vLLM engine can also record an externally-provided runtime supplied by the user
-instead of installing one. Lemonade ships as a self-contained embeddable
-distribution and installs no Python packages through rocm-cli.
+PyPI (`https://pypi.org`). The vLLM wheels themselves are resolved from
+`https://wheels.vllm.ai/rocm`, and, for the ROCm lines that use live wheel
+discovery, from AMD's framework indexes at `https://rocm.frameworks.amd.com`
+and `https://rocm.frameworks-prereleases.amd.com`. No Python packages are
+bundled in the repository. The vLLM engine can also record an
+externally-provided runtime supplied by the user instead of installing one.
+Lemonade ships as a self-contained embeddable distribution and installs no
+Python packages through rocm-cli.
+
+### Model Files
+
+Models come from Hugging Face (`https://huggingface.co`, or the mirror named in
+`HF_ENDPOINT`). When a model reference names a GGUF file, the CLI reads only the
+file's header, with HTTP range requests, to estimate whether it fits the host;
+it does not download the weights for that. The `prefetch_artifact` tool of the
+daemon downloads a model artifact only with approval, and refuses one whose
+recipe carries no sha256, which the download then checks.
+
+### Driver Packages
+
+`rocm install driver` prints a plan and runs it only with `--yes`. On Linux the
+plan adds AMD's driver package repository at `https://repo.radeon.com`, with its
+signing key from the same host, to the system's package manager. On WSL it
+downloads the `librocdxg` package from the `ROCm/librocdxg` GitHub releases
+(`https://github.com/ROCm/librocdxg/releases/`) and installs it only after its
+sha256 matches the digest pinned in the CLI or supplied through
+`ROCM_CLI_ROCDXG_SHA256`; `ROCM_CLI_ROCDXG_ALLOW_UNVERIFIED` opts out of that
+check.
+
+### Remote Provisioning
+
+When `rocm remote` puts the CLI on another machine, that machine fetches the
+project's installer script,
+`https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.sh`, with `curl`
+and runs it. The script is the one in this repository's `main` branch, not one
+pinned to the running CLI's release; it checks the checksum and signature of
+what it installs on the remote, with the remote's own trust roots. Only when
+the remote cannot reach the release host does the CLI fetch a release artifact
+itself and push it, with the installer copy embedded in the binary.
 
 ## Repository Structure Notes
 
