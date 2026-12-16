@@ -728,9 +728,9 @@ pub(in crate::therock) fn resolve_pip_runtime_with_timeout(
     }
 }
 
-/// [`resolve_pip_runtime_with_timeout`] for a check that runs unasked, ahead of
-/// another command: it never downloads `uv`. A `uv` that is already there is
-/// used; with none, a ROCm 10 request comes back as [`PipRuntimePlan::NeedsUv`].
+/// [`resolve_pip_runtime_with_timeout`] for a preview or the startup update
+/// check: it never downloads `uv`. A `uv` that is already there is used; with
+/// none, a ROCm 10 request comes back as [`PipRuntimePlan::NeedsUv`].
 #[allow(clippy::too_many_arguments)]
 pub(in crate::therock) fn resolve_pip_runtime_present_uv_with_timeout(
     paths: &AppPaths,
