@@ -3,7 +3,7 @@ name: Nightly stream canary
 # Metadata only: resolves the current TheRock nightly stream with
 # `rocm install sdk --channel nightly --dry-run` and fails when the plan no
 # longer comes from that stream, or the newest build it can offer is stale.
-# No GPU and no install; see scripts/nightly_canary.py for what it checks.
+# No GPU and no install; see xtask/src/nightly_canary.rs for what it checks.
 
 on:
   schedule:
@@ -43,9 +43,6 @@ jobs:
       - name: Build rocm
         run: cargo build --release -p rocm
 
-      - name: Canary self-test
-        run: python scripts/nightly_canary.py --self-test
-
       - name: Resolve the current nightly stream
         shell: bash
-        run: python scripts/nightly_canary.py --rocm target/release/rocm
+        run: cargo xtask nightly-canary --rocm target/release/rocm

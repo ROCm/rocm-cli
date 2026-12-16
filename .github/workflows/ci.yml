@@ -142,6 +142,12 @@ jobs:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
           persist-credentials: false
+      # The hint is `cargo xtask xfail-hint`, so this job builds xtask.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -152,7 +158,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git log --format=%B "$BASE_SHA..$HEAD_SHA" > /tmp/pr-commits.txt || true
-          python3 scripts/xfail_expectations_hint.py \
+          cargo xtask xfail-hint \
             --title "$PR_TITLE" \
             --body "$PR_BODY" \
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
@@ -345,7 +351,6 @@ jobs:
         run: |
           python scripts/comfyui_therock_gpu_test.py --self-test
           python scripts/local_assistant_therock_gpu_test.py --self-test
-          python scripts/vllm_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -366,18 +371,6 @@ jobs:
           bash scripts/reclaim-gpu.sh --self-test
           mkdir -p "${RUNNER_TEMP}/redirected-tmp"
           TMPDIR="${RUNNER_TEMP}/redirected-tmp" bash scripts/reclaim-gpu.sh --self-test
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/build_wheel.py --self-test
-
-      - name: Nightly canary self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/nightly_canary.py --self-test
 
       - name: Issue triage self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -760,18 +753,13 @@ jobs:
         shell: pwsh
         run: python .\scripts\local_assistant_therock_gpu_test.py --self-test
 
-      - name: Acceptance harness self-test (vLLM)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\vllm_therock_gpu_test.py --self-test
-
   # Release side of the Windows lane. It builds the optimised binaries, and the
-  # install lifecycle and the PR bundle consume them. The release-readiness
-  # self-test and the installer syntax check need no binaries and sit here to even
-  # out the two jobs' length (cold, this side is still the longer one). The
-  # pinned-key check runs through the `cargo xtask` alias, which runs the
-  # release-profile xtask that `Build (release)` also builds; it sits here next to
-  # that build, though on a cold cache it took minutes, so it may still compile. See
+  # install lifecycle and the PR bundle consume them. The installer syntax check
+  # needs no binaries and sits here to even out the two jobs' length (cold, this
+  # side is still the longer one). The pinned-key check runs through the `cargo
+  # xtask` alias, which runs the release-profile xtask that `Build (release)` also
+  # builds; it sits here next to that build, though on a cold cache it took
+  # minutes, so it may still compile. See
   # `windows-debug` for why the lane is split. The sccache key prefix below is
   # deliberately the same as that job's (and the pre-split job's), which keeps the
   # entries written before the split valid for both. Debug and release builds pass
@@ -889,16 +877,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true' && steps.sccache_probe.outputs.active == 'true'
         shell: pwsh
         run: sccache --show-stats
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'

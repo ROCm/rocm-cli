@@ -10,7 +10,8 @@
 //! runtime library it can see and whose version file, when there is one, names
 //! the same `major.minor` ROCm version as the one its backend is pinned to
 //! (`BackendUtils::resolve_rocm_root`, `validate_rocm_root` and
-//! `has_matching_system_rocm_runtime` in Lemonade 2026.44.1's `src/cpp/server`).
+//! `has_matching_system_rocm_runtime` in Lemonade 2026.44.1 and 2026.47.1's
+//! `src/cpp/server`, unchanged between the two).
 //! rocm-cli already points `ROCM_PATH` at the managed SDK
 //! ([`crate::process::lemonade_process_environment_vars`]) and sets the ROCm
 //! version Lemonade's backend is pinned to to the active SDK's
@@ -182,8 +183,8 @@ pub(crate) fn offer_sdk(
 /// Whether Lemonade's `validate_rocm_root` takes `root`: a Linux root needs an
 /// unversioned `libamdhip64.so` in `lib` or `lib64`; a Windows root needs
 /// `amdhip64.dll` or `amdhip64_<digits>.dll` as a regular file in `bin` or
-/// `lib`. Mirrors Lemonade 2026.44.1, which does not accept other names, such as
-/// `amdhip64_backup.dll`.
+/// `lib`. Mirrors Lemonade at 2026.44.1 and at 2026.47.1, which does not accept
+/// other names, such as `amdhip64_backup.dll`.
 pub(crate) fn lemonade_accepts_rocm_root(root: &Path, windows: bool) -> bool {
     if windows {
         return ["bin", "lib"].iter().any(|subdir| {
