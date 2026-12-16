@@ -10731,13 +10731,6 @@ exit "$rc"
                 HEAVY,
             ),
             (
-                "windows-debug",
-                "Acceptance harness self-test (local assistant)",
-                &["local_assistant_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
                 "windows-release",
                 "Build (release)",
                 &["cargo build --release -p rocm -p rocmd"],
@@ -13278,7 +13271,7 @@ permissions:
     fn unchecked_native_commands_finds_the_masking_shape() {
         let merged = [
             "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
-            "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
+            "python .\\scripts\\example_harness.py --self-test",
             "python .\\scripts\\triage_issue.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());

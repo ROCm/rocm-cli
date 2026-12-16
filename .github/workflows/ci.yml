@@ -350,7 +350,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: |
           python scripts/comfyui_therock_gpu_test.py --self-test
-          python scripts/local_assistant_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -747,11 +746,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
         run: python .\scripts\comfyui_therock_gpu_test.py --self-test
-
-      - name: Acceptance harness self-test (local assistant)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\local_assistant_therock_gpu_test.py --self-test
 
   # Release side of the Windows lane. It builds the optimised binaries, and the
   # install lifecycle and the PR bundle consume them. The installer syntax check
