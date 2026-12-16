@@ -454,9 +454,9 @@ Feature: Runtime lifecycle state machine
   # `runtime-lifecycle-22` are planted, and the text listing of the same state
   # is compared fact by fact, so the two forms are shown to agree. The startup
   # update check is off: with wheel runtimes registered it looks for a Python
-  # and the network, and can print ahead of the document, which is not what
-  # this scenario is about. The planted manifests need no SDK download or GPU,
-  # so this runs on the mock lane.
+  # and asks the package index, and the lookups would make the outcome depend on
+  # the runner, which is not what this scenario is about. The planted manifests
+  # need no SDK download or GPU, so this runs on the mock lane.
   @id:runtime-lifecycle-list-json-names-runtime-provenance
   Scenario: runtime-lifecycle-31 - A script reads from the JSON runtime list which stream, source and GPU each runtime was installed from
     Given a registered nightly runtime installed for one exact GPU

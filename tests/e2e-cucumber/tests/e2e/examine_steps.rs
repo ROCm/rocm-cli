@@ -4175,10 +4175,10 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
 const PLANTED_RUNTIME_ROCDXG: &str = "the runtime's own librocdxg";
 
 /// A planted managed runtime makes every `rocm` start run the startup update
-/// check, which needs a PATH Python and the network and prints progress ahead of a
-/// `--json` document. The scenarios that plant one are about the host, not
-/// updates. Like every scenario env it is consumed by one run, so a step that runs
-/// `rocm` again re-plants it.
+/// check, which looks for a PATH Python and asks the package index. The
+/// scenarios that plant one are about the host, not updates, and the check's
+/// lookups would make their outcome depend on the runner. Like every scenario env
+/// it is consumed by one run, so a step that runs `rocm` again re-plants it.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
