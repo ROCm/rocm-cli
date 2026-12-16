@@ -119,7 +119,8 @@ Feature: Update report
   # release index is served from a loopback fixture, so no network is needed.
   # The canonical layout also needs no `uv`: on a ROCm 10 or newer runtime this
   # check still resolves versions with `uv pip compile` and can fetch the
-  # managed `uv`, though never a Python. That ROCm 10 or newer behaviour is
+  # managed `uv`, and `uv` downloads a Python to run the compile when the machine
+  # has none. That ROCm 10 or newer behaviour is
   # documented in `docs/manual-testing.md`, not asserted by a scenario. The code
   # that allows it is `resolve_pip_runtime_with_timeout` in
   # `apps/rocm/src/therock/resolve/wheel.rs`, which asks for `UvAccess::Acquire`,
