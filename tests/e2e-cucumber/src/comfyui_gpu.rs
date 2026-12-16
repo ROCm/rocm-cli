@@ -83,22 +83,22 @@ pub fn forbidden_cpu_wording(output: &str) -> Option<&'static str> {
         .find(|needle| output.contains(needle))
 }
 
-fn require_contains(output: &str, needle: &str, label: &str) -> Result<(), String> {
-    if output.contains(needle) {
-        Ok(())
-    } else {
-        Err(format!("{label} did not contain `{needle}`:\n{output}"))
-    }
+/// The lines of `output`, each with its indentation and trailing space removed.
+/// The verdicts below compare whole lines, so a value that merely starts with
+/// the one asked for (port `18188` against `1818`) is not taken for it.
+fn lines(output: &str) -> impl Iterator<Item = &str> {
+    output.lines().map(str::trim)
 }
 
-fn require_any_contains(output: &str, needles: &[&str], label: &str) -> Result<(), String> {
-    if needles.iter().any(|needle| output.contains(needle)) {
+fn has_line(output: &str, wanted: &str) -> bool {
+    lines(output).any(|line| line == wanted)
+}
+
+fn require_line(output: &str, wanted: &str, label: &str) -> Result<(), String> {
+    if has_line(output, wanted) {
         Ok(())
     } else {
-        Err(format!(
-            "{label} did not contain one of `{}`:\n{output}",
-            needles.join("`, `")
-        ))
+        Err(format!("{label} had no line `{wanted}`:\n{output}"))
     }
 }
 
@@ -109,20 +109,46 @@ fn reject_cpu_fallback(output: &str, label: &str) -> Result<(), String> {
     }
 }
 
-/// `rocm comfyui install` ended on a ready AMD GPU and named the start command.
+/// The device count of the line that says the AMD GPU is ready:
+/// `AMD GPU: ready (1 device)` in the install output, `AMD GPU check: ready
+/// (2 devices)` in the start output. A ready line without a count, or with
+/// another word after it, is not one.
+fn ready_gpu_devices(output: &str) -> Option<u32> {
+    lines(output).find_map(|line| {
+        let rest = ["AMD GPU check: ready", "AMD GPU: ready"]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))?;
+        let counted = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        let (count, unit) = counted.split_once(' ')?;
+        matches!(unit, "device" | "devices")
+            .then(|| count.parse().ok())
+            .flatten()
+    })
+}
+
+fn require_ready_gpu(output: &str, label: &str) -> Result<(), String> {
+    match ready_gpu_devices(output) {
+        Some(count) if count > 0 => Ok(()),
+        Some(_) => Err(format!(
+            "{label} says the AMD GPU is ready with no device:\n{output}"
+        )),
+        None => Err(format!(
+            "{label} had no ready AMD GPU line with a device count:\n{output}"
+        )),
+    }
+}
+
+/// `rocm comfyui install` ended on a ready AMD GPU with at least one device,
+/// and named the start command.
 ///
-/// The install prints its GPU line as `AMD GPU: ready`; the start and status
-/// text use `AMD GPU check: ready`, and either is accepted.
+/// The install prints its GPU line as `AMD GPU: ready (1 device)`; the start
+/// text uses `AMD GPU check: ready (1 device)`, and either is accepted.
 ///
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_install_output(output: &str) -> Result<(), String> {
-    require_any_contains(
-        output,
-        &["AMD GPU check: ready", "AMD GPU: ready"],
-        "install output",
-    )?;
-    require_contains(output, "next step: rocm comfyui start", "install output")?;
+    require_ready_gpu(output, "install output")?;
+    require_line(output, "next step: rocm comfyui start", "install output")?;
     reject_cpu_fallback(output, "install output")
 }
 
@@ -132,19 +158,23 @@ pub fn check_install_output(output: &str) -> Result<(), String> {
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_start_output(output: &str, host: &str, port: u16) -> Result<(), String> {
-    if !output.contains("status: running") {
-        require_contains(output, "status: starting", "start output")?;
+    if !has_line(output, "status: running") {
+        require_line(output, "status: starting", "start output")?;
     }
-    require_contains(output, "AMD GPU check: ready", "start output")?;
-    require_any_contains(
-        output,
-        &[
-            &format!("url: http://{host}:{port}"),
-            &format!("URL: http://{host}:{port}"),
-        ],
-        "start output",
-    )?;
-    require_contains(output, "browser: not opened", "start output")?;
+    require_ready_gpu(output, "start output")?;
+    let address = format!("http://{host}:{port}");
+    if !has_line(output, &format!("url: {address}"))
+        && !has_line(output, &format!("URL: {address}"))
+    {
+        return Err(format!(
+            "start output had no line `URL: {address}`:\n{output}"
+        ));
+    }
+    if !lines(output).any(|line| line.starts_with("browser: not opened")) {
+        return Err(format!(
+            "start output had no line `browser: not opened`:\n{output}"
+        ));
+    }
     reject_cpu_fallback(output, "start output")
 }
 
@@ -154,8 +184,8 @@ pub fn check_start_output(output: &str, host: &str, port: u16) -> Result<(), Str
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_status_output(output: &str, host: &str, port: u16) -> Result<(), String> {
-    require_contains(output, "status: running", "status output")?;
-    require_contains(
+    require_line(output, "status: running", "status output")?;
+    require_line(
         output,
         &format!("url: http://{host}:{port}"),
         "status output",
@@ -166,15 +196,19 @@ pub fn check_status_output(output: &str, host: &str, port: u16) -> Result<(), St
     reject_cpu_fallback(output, "status output")
 }
 
-/// `rocm comfyui logs` showed a saved app log (the run's, or the install's).
+/// `rocm comfyui logs` showed the log of the run it started.
+///
+/// The script accepted the install's log too. The scenario has started
+/// ComfyUI by then, and `start` creates its run log before it launches, so
+/// output with no `Run log` heading shows the run was not logged.
 ///
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_logs_output(output: &str) -> Result<(), String> {
-    require_contains(output, "ComfyUI logs", "logs output")?;
-    if !output.contains("Run log") && !output.contains("Install log") {
+    require_line(output, "ComfyUI logs", "logs output")?;
+    if !has_line(output, "Run log") {
         return Err(format!(
-            "ComfyUI logs did not include saved app logs:\n{output}"
+            "ComfyUI logs had no `Run log` for the run that was started:\n{output}"
         ));
     }
     reject_cpu_fallback(output, "logs output")
@@ -574,7 +608,7 @@ mod tests {
         assert!(
             check_install_output(&no_gpu)
                 .unwrap_err()
-                .contains("did not contain one of")
+                .contains("no ready AMD GPU line")
         );
         let no_next_step = INSTALL.replace("next step: rocm comfyui start", "");
         assert!(
@@ -643,21 +677,74 @@ mod tests {
     }
 
     #[test]
-    fn logs_need_the_heading_and_a_saved_app_log() {
+    fn logs_need_the_heading_and_the_log_of_the_run() {
         assert_eq!(
             check_logs_output("ComfyUI logs\n\nRun log\n  latest output:\n    started\n"),
             Ok(())
         );
+        // The install's log beside the run's is fine; alone it is not.
         assert_eq!(
-            check_logs_output("ComfyUI logs\n\nInstall log\n  saved file: x\n"),
+            check_logs_output("ComfyUI logs\n\nRun log\n  x\n\nInstall log\n  y\n"),
             Ok(())
         );
-        assert!(
-            check_logs_output("ComfyUI logs\n\nNo ComfyUI logs yet.\n")
-                .unwrap_err()
-                .contains("saved app logs")
-        );
+        for output in [
+            "ComfyUI logs\n\nInstall log\n  saved file: x\n",
+            "ComfyUI logs\n\nNo ComfyUI logs yet.\n",
+            // The words in a sentence are not the heading.
+            "ComfyUI logs\n\nInstall log\n    no Run log was written\n",
+        ] {
+            let error = check_logs_output(output).unwrap_err();
+            assert!(error.contains("`Run log`"), "{output}: {error}");
+        }
         assert!(check_logs_output("Run log\n").is_err());
+    }
+
+    #[test]
+    fn a_ready_gpu_with_no_device_is_not_ready() {
+        let none = INSTALL.replace("(1 device)", "(0 devices)");
+        assert!(
+            check_install_output(&none)
+                .unwrap_err()
+                .contains("ready with no device")
+        );
+        let none = START.replace("(1 device)", "(0 devices)");
+        assert!(
+            check_start_output(&none, "127.0.0.1", 18188)
+                .unwrap_err()
+                .contains("ready with no device")
+        );
+        // Without the count there is nothing to read, whatever else is printed.
+        for text in [
+            "AMD GPU: ready",
+            "AMD GPU: ready (many devices)",
+            "AMD GPU: ready (2 gpus)",
+        ] {
+            let output = INSTALL.replace("AMD GPU: ready (1 device)", text);
+            assert!(check_install_output(&output).is_err(), "{text}");
+        }
+        let several = INSTALL.replace("(1 device)", "(2 devices)");
+        assert_eq!(check_install_output(&several), Ok(()));
+    }
+
+    #[test]
+    fn an_address_that_only_starts_like_the_one_asked_for_is_not_it() {
+        // Port 18188 starts with 1818.
+        assert!(check_start_output(START, "127.0.0.1", 1818).is_err());
+        assert!(check_status_output(STATUS, "127.0.0.1", 1818).is_err());
+        // And the path of another URL on the same line is not the address.
+        let longer = STATUS.replace("18188", "18188/other");
+        assert!(check_status_output(&longer, "127.0.0.1", 18188).is_err());
+    }
+
+    #[test]
+    fn a_line_must_be_the_line_not_part_of_another() {
+        let embedded = INSTALL.replace(
+            "next step: rocm comfyui start",
+            "do not take the next step: rocm comfyui start",
+        );
+        assert!(check_install_output(&embedded).is_err());
+        let embedded = STATUS.replace("status: running", "was status: running");
+        assert!(check_status_output(&embedded, "127.0.0.1", 18188).is_err());
     }
 
     #[test]
