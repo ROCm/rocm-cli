@@ -158,7 +158,7 @@ mod tests {
     fn a_probe_that_never_answered_is_not_called_an_import_failure() {
         let hung = Err(ProbeError::Timeout {
             command: "python -c import".to_owned(),
-            after: std::time::Duration::from_secs(120),
+            after: std::time::Duration::from_mins(2),
             stderr_tail: "importing torch".to_owned(),
         });
         let cause = engine_import_verdict(&hung).expect_err("a hang is not a success");
