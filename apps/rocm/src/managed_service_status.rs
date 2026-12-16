@@ -592,6 +592,47 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_service_whose_endpoint_went_silent_is_demoted_to_starting_while_its_process_lives()
+    -> Result<()> {
+        // The endpoint is gone (a port nothing listens on) but the recorded
+        // supervisor is this process, so the record reads as an engine that is
+        // still coming up rather than one that stopped. The dashboard's chat
+        // tab defers to that `starting` (`chat_endpoint_health` in
+        // `crates/rocm-dash-tui/src/app/chat_state.rs`), which is why the
+        // stopped-model chat scenarios use `a local model server started
+        // outside the CLI` rather than a planted record.
+        let port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            listener.local_addr()?.port()
+        };
+        let (root, paths) = test_paths("liveness-silent-ready-service");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-silent",
+            "vllm",
+            "Qwen3-0.6B-GGUF",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            port,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        record.status = "ready".to_owned();
+        record.write()?;
+
+        let changed = refresh_managed_service_runtime_liveness(&paths, &mut record);
+
+        assert!(changed, "a demotion is reported so the caller persists it");
+        assert_eq!(record.status, "starting");
+        fs::remove_dir_all(root).ok();
+        Ok(())
+    }
+
+    #[test]
     fn load_managed_services_promotes_running_to_ready_once_probe_passes() -> Result<()> {
         use std::io::{Read, Write};
         use std::net::TcpListener;
