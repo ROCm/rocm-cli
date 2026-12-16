@@ -753,6 +753,18 @@ struct RouteDoc {
     description: &'static str,
     /// An example request body, built for the server's real model id.
     example_body: Option<fn(&str) -> Value>,
+    /// True for the one route the real endpoint-key middleware
+    /// (`rocm_engine_protocol::endpoint_auth`) answers without the key
+    /// regardless of the document's `security`: `GET`/`HEAD /health` on a
+    /// vLLM or AIM server. `service_openapi` gives that operation its own
+    /// empty `security` override so the padlock Swagger UI draws on every
+    /// other operation does not also appear on the route a monitoring script
+    /// is most likely to call unauthenticated. Lemonade's health route is not
+    /// marked: its server is not behind this middleware, and its own
+    /// `LEMONADE_API_KEY` check gates `/v1` -- which `/v1/health` is under --
+    /// like the rest of it, so the document-level requirement is accurate
+    /// there.
+    unauthenticated: bool,
 }
 
 /// The paths the docs describe for a server of `engine`, in order. `rocm`'s
@@ -776,6 +788,9 @@ fn routes_for(engine: &str) -> Vec<RouteDoc> {
         summary: "Check the server is up",
         description: "Answers 200 once the server accepts requests.",
         example_body: None,
+        // Only vLLM and AIM run behind the shared endpoint-key middleware
+        // that exempts `GET`/`HEAD /health`; see `RouteDoc::unauthenticated`.
+        unauthenticated: matches!(engine, "vllm" | "aim"),
     });
     health.into_iter().chain(chat_routes()).collect()
 }
@@ -796,6 +811,7 @@ fn chat_routes() -> [RouteDoc; 3] {
             description: "OpenAI-compatible model list. The `id` of each entry is the \
                           `model` value requests use.",
             example_body: None,
+            unauthenticated: false,
         },
         RouteDoc {
             method: HttpMethod::Post,
@@ -804,6 +820,7 @@ fn chat_routes() -> [RouteDoc; 3] {
             description: "OpenAI-compatible chat completion. Set `stream` to `true` to \
                           receive server-sent events as tokens are generated.",
             example_body: Some(chat_completion_example),
+            unauthenticated: false,
         },
         RouteDoc {
             method: HttpMethod::Post,
@@ -811,6 +828,7 @@ fn chat_routes() -> [RouteDoc; 3] {
             summary: "Text completion",
             description: "OpenAI-compatible text completion of a raw prompt.",
             example_body: Some(completion_example),
+            unauthenticated: false,
         },
     ]
 }
@@ -879,6 +897,17 @@ fn service_openapi(record: &ManagedServiceRecord) -> OpenApi {
                     )
                     .build(),
             ));
+        }
+        if route.unauthenticated {
+            // `OperationBuilder::security` appends a `SecurityRequirement` to
+            // the operation (`Vec<SecurityRequirement>` starting `None`), so
+            // this is the operation's only entry: one explicit empty
+            // requirement, utoipa's documented way to mark an operation as
+            // not needing the document-level `security` set below. Swagger UI
+            // then draws no padlock on this operation: the real middleware
+            // answers it without the key regardless of the document's
+            // requirement (see `RouteDoc::unauthenticated`).
+            operation = operation.security(SecurityRequirement::default());
         }
         paths = paths.path(route.path, PathItem::new(route.method, operation));
     }
@@ -1309,6 +1338,62 @@ mod tests {
             "bearer"
         );
         assert!(openapi["security"][0].get(ENDPOINT_KEY_SCHEME).is_some());
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// ROCMAI-671 review: a document-level `security` applies to every
+    /// operation that does not override it, even an empty override -- so
+    /// without one, the health operation inherited the key requirement too,
+    /// and Swagger UI drew a padlock on the one route a monitoring script is
+    /// most likely to call unauthenticated. vLLM and AIM really do answer
+    /// `GET`/`HEAD /health` without the key regardless (the shared middleware
+    /// `rocm_engine_protocol::endpoint_auth` exempts it), so their health
+    /// operation must carry an explicit *empty* `security` array: present and
+    /// empty, not merely absent, since an absent field inherits the
+    /// document's requirement right back. Lemonade's own server is not
+    /// behind that middleware -- its `/v1/health` is gated by
+    /// `LEMONADE_API_KEY` like the rest of `/v1` -- so its health operation
+    /// gets no override and correctly keeps the document-level requirement.
+    #[test]
+    fn keyed_server_docs_exempt_only_the_vllm_and_aim_health_route() {
+        let (root, paths) = temp_app_paths("api-docs-keyed-health");
+        for (engine, health) in [
+            ("vllm", "/health"),
+            ("aim", "/health"),
+            ("lemonade", "/v1/health"),
+        ] {
+            let mut keyed = record(&paths, "svc-1", engine, 9);
+            keyed.requires_api_key = true;
+            let openapi = serde_json::to_value(service_openapi(&keyed)).unwrap();
+            let health_security = &openapi["paths"][health]["get"]["security"];
+            if engine == "lemonade" {
+                assert!(
+                    health_security.is_null(),
+                    "{engine}: no per-operation override; the health route inherits \
+                     the document's security like the rest of /v1"
+                );
+            } else {
+                assert_eq!(
+                    *health_security,
+                    serde_json::json!([{}]),
+                    "{engine}: the health operation must carry an explicit empty \
+                     security override, not merely omit the field"
+                );
+            }
+            // No other operation gets a per-operation override: the document-level
+            // requirement is accurate everywhere but the exempted health route.
+            for path in operation_paths(&openapi) {
+                if path == health {
+                    continue;
+                }
+                for method in openapi["paths"][&path].as_object().unwrap().keys() {
+                    assert!(
+                        openapi["paths"][&path][method].get("security").is_none(),
+                        "{engine} {method} {path}: only the health route is exempted"
+                    );
+                }
+            }
+        }
         fs::remove_dir_all(root).ok();
     }
 
