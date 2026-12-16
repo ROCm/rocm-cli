@@ -289,10 +289,10 @@ pub fn link_runtime_copy(copy: &Path) -> io::Result<Linked> {
 /// and the rename is replaced. If the rename fails, or the name is refused, the
 /// temporary is removed, and a failure to remove it is part of the returned error.
 ///
-/// The temporary's name carries the process id and a process-wide counter, so two
-/// replacements in one process never share one. A leftover from a crashed process
-/// could only collide after the pid is reused, and then `symlink` fails with
-/// `File exists`, which is reported, not acted on.
+/// The swap itself, the temporary's name and its cleanup are
+/// `replace_symlink_with`'s in [`crate::atomic_write`] (the core of
+/// `replace_symlink_atomically_if`); the re-check is the hook passed to it. `dir`
+/// is the directory `link` is in.
 #[cfg(unix)]
 fn replace_with_link(dir: &Path, link: &Path) -> io::Result<bool> {
     replace_with_link_using(
@@ -312,39 +312,26 @@ fn replace_with_link_using(
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
     remove: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<bool> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let temporary = dir.join(format!(
-        ".{OPENED_NAME}.tmp-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::os::unix::fs::symlink(SHIPPED_NAME, &temporary)?;
+    debug_assert_eq!(link.parent(), Some(dir), "the link is in `dir`");
     // Whether the name dangled at the final check: only then was a link replaced.
     let mut replaced_dangling = false;
-    let outcome = match state(link) {
-        NameState::Dangling => {
-            replaced_dangling = true;
-            rename(&temporary, link)
-        }
-        NameState::Absent => rename(&temporary, link),
-        NameState::Resolves => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "File exists (it resolves now)",
-        )),
-    };
-    if let Err(error) = outcome {
-        return Err(match remove(&temporary) {
-            Ok(()) => error,
-            Err(cleanup) => io::Error::new(
-                error.kind(),
-                format!(
-                    "{error}; and the temporary link {} could not be removed: {cleanup}",
-                    temporary.display()
-                ),
-            ),
-        });
-    }
+    crate::atomic_write::replace_symlink_with(
+        Path::new(SHIPPED_NAME),
+        link,
+        || match state(link) {
+            NameState::Dangling => {
+                replaced_dangling = true;
+                Ok(())
+            }
+            NameState::Absent => Ok(()),
+            NameState::Resolves => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "File exists (it resolves now)",
+            )),
+        },
+        rename,
+        remove,
+    )?;
     Ok(replaced_dangling)
 }
 
