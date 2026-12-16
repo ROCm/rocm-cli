@@ -247,6 +247,17 @@ pub fn loaded_model(body: &str, model_names: &[&str], listing: Listing) -> Loade
         })
 }
 
+/// Whether a listing entry is for one of `model_names`.
+///
+/// This is not `entry_names` in `model_listing.rs`, which
+/// [`crate::model_listing::health_has_loaded_model`] and
+/// [`crate::model_listing::listing_has_loaded_model`] (the serve scenarios'
+/// readiness wait) are built on: that is a case-sensitive `contains` of one name,
+/// so it does not find the model where Lemonade lists the GGUF file in place of
+/// the id it was asked for, and what those answer is a bool where this gives the
+/// entry's backend. Widening it to this match would change what every serve
+/// readiness wait accepts. Where an entry carries the id the two agree (tested
+/// in `local_assistant.rs`).
 fn entry_is_for(entry: &Value, model_names: &[&str]) -> bool {
     ["model_name", "id", "model", "name"]
         .into_iter()
@@ -507,6 +518,65 @@ mod tests {
         assert_eq!(
             loaded_model(&body, &[MODEL], Listing::Health),
             Loaded::Listed(Some("vulkan".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_entry_match_finds_a_listed_file_name_the_readiness_wait_does_not() {
+        // The one place the two matches differ: Lemonade lists the GGUF file.
+        let body = json!({"all_models_loaded": [{
+            "model_name": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            "llamacpp_backend": "vulkan",
+        }]})
+        .to_string();
+        assert_eq!(
+            crate::model_listing::health_has_loaded_model(&body, MODEL),
+            Some(false)
+        );
+        assert!(matches!(
+            loaded_model(&body, &[MODEL], Listing::Health),
+            Loaded::Listed(_)
+        ));
+    }
+
+    #[test]
+    fn the_entry_match_agrees_with_the_readiness_wait_where_an_entry_carries_the_id() {
+        let cases = [
+            ("the id itself", MODEL, true),
+            (
+                "the id inside a longer name",
+                "Qwen3-4B-Instruct-2507-GGUF-extra",
+                true,
+            ),
+            ("another model", "Qwen3-0.6B-GGUF", false),
+            ("another family", "Llama-3-8B-Instruct", false),
+        ];
+        for (what, name, listed) in cases {
+            let body = json!({"all_models_loaded": [{
+                "model_name": name,
+                "recipe_options": {"llamacpp_backend": "rocm"},
+            }]})
+            .to_string();
+            assert_eq!(
+                crate::model_listing::health_has_loaded_model(&body, MODEL),
+                Some(listed),
+                "the readiness wait, {what}"
+            );
+            assert_eq!(
+                loaded_model(&body, &[MODEL], Listing::Health) != Loaded::NotListed,
+                listed,
+                "the entry match, {what}"
+            );
+        }
+        // Nothing loaded: both say so.
+        let none = json!({"all_models_loaded": []}).to_string();
+        assert_eq!(
+            crate::model_listing::health_has_loaded_model(&none, MODEL),
+            Some(false)
+        );
+        assert_eq!(
+            loaded_model(&none, &[MODEL], Listing::Health),
+            Loaded::NotListed
         );
     }
 
