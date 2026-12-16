@@ -80,10 +80,7 @@ pub(crate) fn assert_each_call_gets_its_own_root<R: AsRef<std::path::Path> + Sen
 /// number inside the automatic range 11435-11535 fails whenever a real
 /// `rocm serve` is running on the developer's machine.
 pub(crate) fn free_loopback_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("bind an ephemeral loopback port")
-        .port()
+    rocm_core::net::free_loopback_port().expect("bind an ephemeral loopback port")
 }
 
 /// Build the record a supervisor would construct for `service_id`, to learn
