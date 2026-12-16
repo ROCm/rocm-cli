@@ -133,6 +133,10 @@ pub(crate) fn serve_router<S: RouterSteps>(
                 "server_start_ticks": steps.server_start_ticks(server_pid),
                 "backend_state": "ready",
                 "backend_requested": backend,
+                (rocm_core::BACKEND_ROCM_VERSION_STATE_KEY): crate::backend_alignment::backend_rocm_version(
+                    &steps.runtime().manifest,
+                    &backend,
+                ),
                 "load_response": {
                     "status": "loaded",
                     "method": "lemonade-cli",
@@ -331,6 +335,8 @@ mod tests {
         state_path: PathBuf,
         /// The state file as it stood when the load step ran.
         state_at_load: Option<serde_json::Value>,
+        /// The backend `select_backend` answers with.
+        backend: &'static str,
     }
 
     impl FakeSteps {
@@ -352,6 +358,7 @@ mod tests {
                 calls: Vec::new(),
                 state_path: dir.join("state.json"),
                 state_at_load: None,
+                backend: "vulkan",
             }
         }
     }
@@ -376,7 +383,7 @@ mod tests {
             if self.fail == Fail::Backend {
                 anyhow::bail!("no backend");
             }
-            Ok("vulkan".to_owned())
+            Ok(self.backend.to_owned())
         }
         fn load_model(&mut self, router_model_ref: &str, backend: &str) -> Result<()> {
             self.calls
@@ -463,6 +470,39 @@ mod tests {
         assert_eq!(state["load_response"]["model_name"], ROUTER_NAME);
         assert_eq!(state["backend_requested"], "vulkan");
         assert_eq!(state["status"], "stopped");
+    }
+
+    /// The ready state is where the engine publishes the ROCm version of the backend
+    /// that is serving (ROCMAI-790), under the key the service record adopts it from.
+    /// Another backend publishes `null`, so a restart on it clears what an earlier run
+    /// on the ROCm one published.
+    #[test]
+    fn the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another() {
+        for (backend, expected) in [
+            ("rocm", serde_json::json!("7.13.0")),
+            ("vulkan", serde_json::Value::Null),
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let request = request(temporary.path());
+            let mut steps = FakeSteps::new(temporary.path(), Fail::None);
+            steps.backend = backend;
+            let resources = steps.runtime.manifest.runtime_dir.join("resources");
+            std::fs::create_dir_all(&resources).unwrap();
+            std::fs::write(
+                resources.join("backend_versions.json"),
+                r#"{"therock":{"version":"7.13.0"}}"#,
+            )
+            .unwrap();
+
+            serve_router(&request, &mut steps, ROUTER_NAME).unwrap();
+
+            let state = crate::state::read_service_state(&request.state_path).unwrap();
+            assert_eq!(
+                state.get(rocm_core::BACKEND_ROCM_VERSION_STATE_KEY),
+                Some(&expected),
+                "{backend}: {state}"
+            );
+        }
     }
 
     #[test]
