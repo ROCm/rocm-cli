@@ -109,40 +109,100 @@ fn reject_cpu_fallback(output: &str, label: &str) -> Result<(), String> {
     }
 }
 
-/// The device count of the line that says the AMD GPU is ready:
-/// `AMD GPU: ready (1 device)` in the install output, `AMD GPU check: ready
-/// (2 devices)` in the start output. A ready line without a count, or with
-/// another word after it, is not one.
-fn ready_gpu_devices(output: &str) -> Option<u32> {
-    lines(output).find_map(|line| {
-        let rest = ["AMD GPU check: ready", "AMD GPU: ready"]
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))?;
-        let counted = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
-        let (count, unit) = counted.split_once(' ')?;
-        matches!(unit, "device" | "devices")
-            .then(|| count.parse().ok())
-            .flatten()
-    })
+/// The lines of `output` that start with one of `prefixes`.
+fn lines_starting<'a>(output: &'a str, prefixes: &[&str]) -> Vec<&'a str> {
+    lines(output)
+        .filter(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
+        .collect()
 }
 
+/// The device count of one line that says the AMD GPU is ready:
+/// `AMD GPU: ready (1 device)` in the install output, `AMD GPU check: ready
+/// (2 devices)` in the start output. The count is digits and the unit is
+/// `device` or `devices`; anything else on the line is not a ready line.
+fn ready_gpu_line_devices(line: &str) -> Option<u32> {
+    let rest = ["AMD GPU check: ready", "AMD GPU: ready"]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))?;
+    let counted = rest.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+    let (count, unit) = counted.split_once(' ')?;
+    if !matches!(unit, "device" | "devices") || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    count.parse().ok()
+}
+
+/// Passes if and only if there is an `AMD GPU` line and every one says the GPU
+/// is ready with at least one device, so a ready line beside a failed one does
+/// not pass.
 fn require_ready_gpu(output: &str, label: &str) -> Result<(), String> {
-    match ready_gpu_devices(output) {
-        Some(count) if count > 0 => Ok(()),
-        Some(_) => Err(format!(
-            "{label} says the AMD GPU is ready with no device:\n{output}"
-        )),
-        None => Err(format!(
+    let gpu_lines = lines_starting(output, &["AMD GPU"]);
+    if gpu_lines.is_empty() {
+        return Err(format!(
             "{label} had no ready AMD GPU line with a device count:\n{output}"
+        ));
+    }
+    for line in gpu_lines {
+        match ready_gpu_line_devices(line) {
+            Some(0) => {
+                return Err(format!(
+                    "{label} says the AMD GPU is ready with no device:\n{output}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(format!(
+                    "{label} has an AMD GPU line that is not a ready line with a device count, `{line}`:\n{output}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Passes if and only if there is a `status:` line and every one is one of
+/// `allowed`, so a running line beside a stopped one does not pass.
+fn require_status_lines(output: &str, allowed: &[&str], label: &str) -> Result<(), String> {
+    let status_lines = lines_starting(output, &["status:"]);
+    if status_lines.is_empty() {
+        return Err(format!("{label} had no status line:\n{output}"));
+    }
+    match status_lines.iter().find(|line| !allowed.contains(line)) {
+        Some(other) => Err(format!(
+            "{label} has the status line `{other}`; only `{}` is accepted:\n{output}",
+            allowed.join("`, `")
         )),
+        None => Ok(()),
+    }
+}
+
+/// Passes if and only if there is a `url:` line and every one is exactly the
+/// address asked for, so a second address beside it does not pass.
+fn require_address_lines(output: &str, address: &str, label: &str) -> Result<(), String> {
+    let url_lines = lines_starting(output, &["url:", "URL:"]);
+    if url_lines.is_empty() {
+        return Err(format!("{label} had no URL line:\n{output}"));
+    }
+    let (lower, upper) = (format!("url: {address}"), format!("URL: {address}"));
+    match url_lines
+        .iter()
+        .find(|line| **line != lower && **line != upper)
+    {
+        Some(other) => Err(format!(
+            "{label} has the URL line `{other}`, not `URL: {address}`:\n{output}"
+        )),
+        None => Ok(()),
     }
 }
 
 /// `rocm comfyui install` ended on a ready AMD GPU with at least one device,
 /// and named the start command.
 ///
-/// The install prints its GPU line as `AMD GPU: ready (1 device)`; the start
-/// text uses `AMD GPU check: ready (1 device)`, and either is accepted.
+/// Passes if and only if every `AMD GPU` line is a ready line with a device
+/// count of at least one (and there is one), a line is exactly `next step:
+/// rocm comfyui start`, and the output holds no forbidden wording. The install
+/// prints its GPU line as `AMD GPU: ready (1 device)`; the start text uses `AMD
+/// GPU check: ready (1 device)`, and either is accepted.
 ///
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
@@ -155,21 +215,21 @@ pub fn check_install_output(output: &str) -> Result<(), String> {
 /// `rocm comfyui start` reported ComfyUI running (or still loading) with a
 /// ready AMD GPU, at the address it was given, with no browser opened.
 ///
+/// Passes if and only if every `status:` line says running or starting (and
+/// there is one), every `AMD GPU` line is a ready line with a device, every
+/// `URL:` line is the address asked for (and there is one), a line starts
+/// `browser: not opened`, and the output holds no forbidden wording.
+///
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_start_output(output: &str, host: &str, port: u16) -> Result<(), String> {
-    if !has_line(output, "status: running") {
-        require_line(output, "status: starting", "start output")?;
-    }
+    require_status_lines(
+        output,
+        &["status: running", "status: starting"],
+        "start output",
+    )?;
     require_ready_gpu(output, "start output")?;
-    let address = format!("http://{host}:{port}");
-    if !has_line(output, &format!("url: {address}"))
-        && !has_line(output, &format!("URL: {address}"))
-    {
-        return Err(format!(
-            "start output had no line `URL: {address}`:\n{output}"
-        ));
-    }
+    require_address_lines(output, &format!("http://{host}:{port}"), "start output")?;
     if !lines(output).any(|line| line.starts_with("browser: not opened")) {
         return Err(format!(
             "start output had no line `browser: not opened`:\n{output}"
@@ -181,22 +241,27 @@ pub fn check_start_output(output: &str, host: &str, port: u16) -> Result<(), Str
 /// `rocm comfyui status` reported ComfyUI running at the address it was
 /// started on, and not stopped.
 ///
+/// Passes if and only if every `status:` line says running (and there is one),
+/// every `url:` line is the address asked for (and there is one), no text says
+/// stopped, and the output holds no forbidden wording.
+///
 /// # Errors
 /// What the output lacked, or the forbidden wording it held.
 pub fn check_status_output(output: &str, host: &str, port: u16) -> Result<(), String> {
-    require_line(output, "status: running", "status output")?;
-    require_line(
-        output,
-        &format!("url: http://{host}:{port}"),
-        "status output",
-    )?;
     if output.contains("status: stopped") {
         return Err(format!("ComfyUI status reports stopped:\n{output}"));
     }
+    require_status_lines(output, &["status: running"], "status output")?;
+    require_address_lines(output, &format!("http://{host}:{port}"), "status output")?;
     reject_cpu_fallback(output, "status output")
 }
 
 /// `rocm comfyui logs` showed the log of the run it started.
+///
+/// Passes if and only if a line is `ComfyUI logs`, a line is `Run log`, and the
+/// output holds no forbidden wording. A run log with nothing in it passes: a
+/// Python process writing to a file may not have flushed its first lines, so
+/// an empty log does not show the run went wrong.
 ///
 /// The script accepted the install's log too. The scenario has started
 /// ComfyUI by then, and `start` creates its run log before it launches, so
@@ -362,6 +427,9 @@ fn text_of(value: Option<&Value>, default: &str) -> String {
 
 /// A downloaded or existing checkpoint is exactly the size the model has.
 ///
+/// Passes if and only if the expected size is known (not zero) and equals the
+/// actual one, so an empty file is not taken for an empty model.
+///
 /// # Errors
 /// The path and both sizes.
 pub fn check_checkpoint_size(
@@ -370,6 +438,12 @@ pub fn check_checkpoint_size(
     actual: u64,
     expected: u64,
 ) -> Result<(), String> {
+    if expected == 0 {
+        return Err(format!(
+            "{label} has no expected size to judge {} by",
+            path.display()
+        ));
+    }
     if actual == expected {
         Ok(())
     } else {
@@ -494,7 +568,8 @@ pub fn queued_prompt_id(response: &Value) -> Result<String, String> {
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
-    if has_node_errors {
+    let has_error = response.get("error").is_some_and(|error| !error.is_null());
+    if has_node_errors || has_error {
         return Err(format!(
             "ComfyUI rejected the workflow:\n{}",
             pretty(response)
@@ -526,6 +601,9 @@ pub fn history_entry<'a>(history: &'a Value, prompt_id: &str) -> Option<&'a Valu
 }
 
 /// Where the workflow stands, from its history entry (or none).
+///
+/// Finished if and only if no status says it failed, outputs are listed, and
+/// the status does not say the run is incomplete.
 #[must_use]
 pub fn prompt_progress(entry: Option<&Value>) -> PromptProgress {
     let Some(entry) = entry else {
@@ -536,7 +614,10 @@ pub fn prompt_progress(entry: Option<&Value>) -> PromptProgress {
         .get("outputs")
         .and_then(Value::as_object)
         .is_some_and(|outputs| !outputs.is_empty());
-    match (failed, has_outputs) {
+    // A run that says it is not complete is still running, whatever outputs
+    // it already lists. No `completed` field (an older ComfyUI) is not that.
+    let incomplete = entry.pointer("/status/completed") == Some(&Value::Bool(false));
+    match (failed, has_outputs && !incomplete) {
         (true, _) => PromptProgress::Failed,
         (false, true) => PromptProgress::Finished,
         (false, false) => PromptProgress::Pending,
@@ -584,6 +665,16 @@ pub fn output_images(entry: &Value) -> Vec<OutputImage> {
         .collect()
 }
 
+/// The first image the workflow's `SaveImage` node saved: one of type
+/// `output`, which is what a saved image is. A `temp` image is a preview, and
+/// a workflow that only previewed did not save the picture.
+#[must_use]
+pub fn saved_image(entry: &Value) -> Option<OutputImage> {
+    output_images(entry)
+        .into_iter()
+        .find(|image| image.kind == "output")
+}
+
 /// The query string of the `/view` request that returns `image`.
 #[must_use]
 pub fn view_query(image: &OutputImage) -> String {
@@ -594,10 +685,11 @@ pub fn view_query(image: &OutputImage) -> String {
         .finish()
 }
 
-/// Whether `bytes` start like a PNG or a JPEG file.
+/// Whether `bytes` start with the whole signature of a PNG (eight bytes) or of
+/// a JPEG (three).
 #[must_use]
 pub fn looks_like_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG") || bytes.starts_with(b"\xff\xd8")
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
 }
 
 #[cfg(test)]
@@ -622,6 +714,12 @@ mod tests {
         let no_gpu = INSTALL.replace("AMD GPU: ready (1 device)", "AMD GPU: failed");
         assert!(
             check_install_output(&no_gpu)
+                .unwrap_err()
+                .contains("not a ready line")
+        );
+        let no_gpu_line = INSTALL.replace("AMD GPU: ready (1 device)", "");
+        assert!(
+            check_install_output(&no_gpu_line)
                 .unwrap_err()
                 .contains("no ready AMD GPU line")
         );
@@ -905,7 +1003,7 @@ mod tests {
     /// from the text the verdict reads it from.
     struct Kind {
         name: Option<&'static str>,
-        kind: Option<&'static str>,
+        device_type: Option<&'static str>,
         cpu: bool,
         nvidia: bool,
         amd_text: bool,
@@ -916,7 +1014,7 @@ mod tests {
         // An AMD GPU as ROCm torch reports it: the `cuda` type and an AMD name.
         Kind {
             name: Some("cuda:0 AMD Radeon AI PRO R9700 : native"),
-            kind: Some("cuda"),
+            device_type: Some("cuda"),
             cpu: false,
             nvidia: false,
             amd_text: true,
@@ -924,7 +1022,7 @@ mod tests {
         },
         Kind {
             name: Some("cuda:0 AMD Instinct MI300X : native"),
-            kind: Some("cuda"),
+            device_type: Some("cuda"),
             cpu: false,
             nvidia: false,
             amd_text: true,
@@ -932,7 +1030,7 @@ mod tests {
         },
         Kind {
             name: Some("gfx1201"),
-            kind: Some("hip"),
+            device_type: Some("hip"),
             cpu: false,
             nvidia: false,
             amd_text: true,
@@ -941,7 +1039,7 @@ mod tests {
         // AMD CPUs: AMD in the name, and a CPU.
         Kind {
             name: Some("AMD EPYC 9575F"),
-            kind: Some("cpu"),
+            device_type: Some("cpu"),
             cpu: true,
             nvidia: false,
             amd_text: true,
@@ -949,7 +1047,7 @@ mod tests {
         },
         Kind {
             name: Some("AMD Ryzen 9 9950X"),
-            kind: Some("cpu"),
+            device_type: Some("cpu"),
             cpu: true,
             nvidia: false,
             amd_text: true,
@@ -958,7 +1056,7 @@ mod tests {
         // NVIDIA, as a GPU and as a CPU, and another vendor's CPU.
         Kind {
             name: Some("cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync"),
-            kind: Some("cuda"),
+            device_type: Some("cuda"),
             cpu: false,
             nvidia: true,
             amd_text: false,
@@ -966,7 +1064,7 @@ mod tests {
         },
         Kind {
             name: Some("NVIDIA Grace"),
-            kind: Some("cpu"),
+            device_type: Some("cpu"),
             cpu: true,
             nvidia: true,
             amd_text: false,
@@ -974,7 +1072,7 @@ mod tests {
         },
         Kind {
             name: Some("Intel(R) Xeon(R) Platinum"),
-            kind: Some("cpu"),
+            device_type: Some("cpu"),
             cpu: true,
             nvidia: false,
             amd_text: false,
@@ -984,7 +1082,7 @@ mod tests {
         // an object with no field at all.
         Kind {
             name: Some("cuda:0 Device 744c : native"),
-            kind: Some("cuda"),
+            device_type: Some("cuda"),
             cpu: false,
             nvidia: false,
             amd_text: false,
@@ -992,7 +1090,7 @@ mod tests {
         },
         Kind {
             name: None,
-            kind: Some("cpu"),
+            device_type: Some("cpu"),
             cpu: true,
             nvidia: false,
             amd_text: false,
@@ -1000,7 +1098,7 @@ mod tests {
         },
         Kind {
             name: None,
-            kind: Some("cuda"),
+            device_type: Some("cuda"),
             cpu: false,
             nvidia: false,
             amd_text: false,
@@ -1008,7 +1106,7 @@ mod tests {
         },
         Kind {
             name: Some(""),
-            kind: None,
+            device_type: None,
             cpu: false,
             nvidia: false,
             amd_text: false,
@@ -1021,7 +1119,7 @@ mod tests {
         if let Some(name) = kind.name {
             device.insert("name".to_owned(), json!(name));
         }
-        if let Some(ty) = kind.kind {
+        if let Some(ty) = kind.device_type {
             device.insert("type".to_owned(), json!(ty));
         }
         Value::Object(device)
@@ -1112,6 +1210,121 @@ mod tests {
         assert_eq!(device_verdict(&report), Ok(()));
         let without_system = json!({"devices": [{"name": "cuda:0 AMD Radeon AI PRO R9700 : native", "type": "cuda"}]});
         assert_eq!(device_verdict(&without_system), Ok(()));
+    }
+
+    #[test]
+    fn a_ready_gpu_line_beside_one_that_is_not_ready_is_refused() {
+        let contradicted = INSTALL.replace(
+            "AMD GPU: ready (1 device)",
+            "AMD GPU: ready (1 device)\nAMD GPU: failed",
+        );
+        assert!(check_install_output(&contradicted).is_err());
+        // A second line that is ready too is fine, and so is the other spelling.
+        let twice = INSTALL.replace(
+            "AMD GPU: ready (1 device)",
+            "AMD GPU: ready (1 device)\nAMD GPU check: ready (2 devices)",
+        );
+        assert_eq!(check_install_output(&twice), Ok(()));
+        // A count is digits: a sign is not one.
+        for count in ["+1", "-1", "1.5", "", "0x1"] {
+            let output = INSTALL.replace("(1 device)", &format!("({count} device)"));
+            assert!(check_install_output(&output).is_err(), "({count} device)");
+        }
+    }
+
+    #[test]
+    fn a_start_or_status_that_contradicts_itself_is_refused() {
+        let stopped_too = START.replace("status: starting", "status: starting\nstatus: stopped");
+        assert!(check_start_output(&stopped_too, "127.0.0.1", 18188).is_err());
+        let two_addresses = START.replace(
+            "URL: http://127.0.0.1:18188",
+            "URL: http://127.0.0.1:18188\nURL: http://127.0.0.1:9999",
+        );
+        assert!(check_start_output(&two_addresses, "127.0.0.1", 18188).is_err());
+        let contradicted = START.replace(
+            "AMD GPU check: ready (1 device)",
+            "AMD GPU check: ready (1 device)\nAMD GPU check: failed",
+        );
+        assert!(check_start_output(&contradicted, "127.0.0.1", 18188).is_err());
+        let unknown_too = STATUS.replace("status: running", "status: running\nstatus: unknown");
+        assert!(check_status_output(&unknown_too, "127.0.0.1", 18188).is_err());
+        let two_urls = format!("{STATUS}  url: http://127.0.0.1:9999\n");
+        assert!(check_status_output(&two_urls, "127.0.0.1", 18188).is_err());
+        // Neither is refused for what it is allowed to say twice.
+        let running_twice = format!("{STATUS}  status: running\n");
+        assert_eq!(
+            check_status_output(&running_twice, "127.0.0.1", 18188),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_empty_run_log_is_not_a_wrong_run() {
+        // A Python process writing to a file may not have flushed its first
+        // lines, so a heading with nothing under it passes.
+        assert_eq!(
+            check_logs_output("ComfyUI logs\n\nRun log\n  The saved log is empty.\n"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_with_no_expected_size_is_not_judged_by_zero() {
+        let path = Path::new("m.safetensors");
+        let error = check_checkpoint_size("existing checkpoint", path, 0, 0).unwrap_err();
+        assert!(error.contains("no expected size"), "{error}");
+        assert_ne!(CHECKPOINT_SIZE_BYTES, 0);
+    }
+
+    #[test]
+    fn outputs_listed_by_a_run_that_is_not_complete_are_not_a_finished_run() {
+        let listed = json!({"9": {"images": [{"filename": "a.png"}]}});
+        let running =
+            json!({"status": {"completed": false, "status_str": "running"}, "outputs": listed});
+        assert_eq!(prompt_progress(Some(&running)), PromptProgress::Pending);
+        let complete =
+            json!({"status": {"completed": true, "status_str": "success"}, "outputs": listed});
+        assert_eq!(prompt_progress(Some(&complete)), PromptProgress::Finished);
+        // An older ComfyUI reports no status at all.
+        let bare = json!({"outputs": listed});
+        assert_eq!(prompt_progress(Some(&bare)), PromptProgress::Finished);
+        // A failure outranks everything else the entry says.
+        let failed =
+            json!({"status": {"completed": false, "status_str": "error"}, "outputs": listed});
+        assert_eq!(prompt_progress(Some(&failed)), PromptProgress::Failed);
+    }
+
+    #[test]
+    fn an_answer_that_carries_an_error_is_not_a_queued_workflow() {
+        let error = queued_prompt_id(&json!({"prompt_id": "a", "error": {"type": "bad"}}));
+        assert!(error.unwrap_err().contains("rejected the workflow"));
+        assert_eq!(
+            queued_prompt_id(&json!({"prompt_id": "a", "error": null})),
+            Ok("a".to_owned())
+        );
+    }
+
+    #[test]
+    fn only_a_saved_image_is_the_picture_the_workflow_made() {
+        let entry = json!({"outputs": {
+            "1": {"images": [{"filename": "preview.png", "type": "temp"}]},
+            "9": {"images": [{"filename": "saved.png", "type": "output"}]},
+        }});
+        assert_eq!(saved_image(&entry).unwrap().filename, "saved.png");
+        let previews_only =
+            json!({"outputs": {"1": {"images": [{"filename": "p.png", "type": "temp"}]}}});
+        assert_eq!(saved_image(&previews_only), None);
+        // No type at all is how an output without a folder is listed.
+        let untyped = json!({"outputs": {"9": {"images": [{"filename": "u.png"}]}}});
+        assert_eq!(saved_image(&untyped).unwrap().filename, "u.png");
+    }
+
+    #[test]
+    fn a_file_needs_the_whole_signature_to_look_like_an_image() {
+        assert!(!looks_like_image(b"\x89PNGjunk"));
+        assert!(!looks_like_image(b"\xff\xd8"));
+        assert!(looks_like_image(b"\x89PNG\r\n\x1a\n"));
+        assert!(looks_like_image(b"\xff\xd8\xff"));
     }
 
     #[test]

@@ -379,10 +379,9 @@ async fn draw_the_picture(world: &mut E2eWorld) {
         },
     )
     .await;
-    let images = comfyui_gpu::output_images(&entry);
-    let image = images.first().unwrap_or_else(|| {
+    let image = comfyui_gpu::saved_image(&entry).unwrap_or_else(|| {
         panic!(
-            "ComfyUI finished prompt {prompt_id}, but no output images were reported:\n{}",
+            "ComfyUI finished prompt {prompt_id}, but reported no saved image (type `output`):\n{}",
             serde_json::to_string_pretty(&entry).unwrap_or_default()
         )
     });
@@ -390,7 +389,7 @@ async fn draw_the_picture(world: &mut E2eWorld) {
     let response = client()
         .get(url(
             port,
-            &format!("/view?{}", comfyui_gpu::view_query(image)),
+            &format!("/view?{}", comfyui_gpu::view_query(&image)),
         ))
         .send()
         .await
