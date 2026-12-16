@@ -1769,6 +1769,137 @@ async fn setup_failed_local_server(world: &mut E2eWorld) {
     });
 }
 
+/// Plant a ready record, with the ROCm version of its backend as given.
+async fn plant_ready_record_with_backend_rocm_version(
+    world: &mut E2eWorld,
+    backend_rocm_version: Option<&'static str>,
+) {
+    let mock = MockServer::start("TestModel/E2E-1B").await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some("TestModel/E2E-1B".to_string());
+    world.mock = Some(mock);
+    // Lemonade is the engine that publishes the version, so the record is the one
+    // it would leave.
+    world.register_mock_service_with(ServiceRecordOptions {
+        engine: "lemonade",
+        backend_rocm_version,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[given("a served model whose backend was built for ROCm 7.13.0")]
+async fn setup_served_model_with_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, Some("7.13.0")).await;
+}
+
+#[given("a served model that has not reported a backend ROCm version")]
+async fn setup_served_model_without_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, None).await;
+}
+
+/// The `rocm services list` block of the planted service, so a check reads that
+/// service's own lines and not another's.
+fn planted_service_block(stdout: &str) -> &str {
+    stdout
+        .split("\n- ")
+        .find(|block| block.starts_with("e2e-mock"))
+        .unwrap_or_else(|| panic!("the planted service is not in the list:\n{stdout}"))
+}
+
+#[then("the list names ROCm 7.13.0 as the version of that server's backend")]
+async fn assert_list_names_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    assert!(
+        block.lines().any(|line| line == "  backend ROCm: 7.13.0"),
+        "the service's block must carry the backend's ROCm version:\n{block}"
+    );
+}
+
+#[then("the list names no ROCm version for that server's backend")]
+async fn assert_list_names_no_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    // The premise: the planted record is listed, so an absent row is the record's
+    // doing and not a service that fell out of the list.
+    assert!(
+        block.contains("  status: "),
+        "the planted service must be listed with its lines:\n{block}"
+    );
+    assert!(
+        !block.contains("backend ROCm"),
+        "a server that reported no version gets no backend ROCm row:\n{block}"
+    );
+}
+
+/// The two helps `serve-93` reads, kept in `cli_output` under one header line each so a
+/// check can read one command's help without the other's.
+const SERVE_HELP_HEADER: &str = "==== rocm serve --help ====";
+const SERVICES_LIST_HELP_HEADER: &str = "==== rocm services list --help ====";
+
+#[when("the user reads the help of the serve and services list commands")]
+async fn read_serve_and_services_list_help(world: &mut E2eWorld) {
+    let serve = crate::run_rocm_ok(world, &["serve", "--help"]);
+    let list = crate::run_rocm_ok(world, &["services", "list", "--help"]);
+    world.cli_output = Some(format!(
+        "{SERVE_HELP_HEADER}\n{serve}\n{SERVICES_LIST_HELP_HEADER}\n{list}"
+    ));
+}
+
+/// Each help with its whitespace collapsed, because clap wraps help at the terminal
+/// width and a sentence can straddle the break.
+fn flattened_serve_and_services_list_helps(world: &E2eWorld) -> [(&'static str, String); 2] {
+    let both = world
+        .cli_output
+        .as_deref()
+        .expect("no help captured - did the When step run?");
+    let (serve, list) = both
+        .split_once(SERVICES_LIST_HELP_HEADER)
+        .expect("the captured help has no services list section");
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        ("rocm serve --help", flat(serve)),
+        ("rocm services list --help", flat(list)),
+    ]
+}
+
+#[then("both helps say the backend ROCm version can differ from the active runtime's")]
+async fn assert_helps_say_backend_rocm_version_can_differ(world: &mut E2eWorld) {
+    for (name, help) in flattened_serve_and_services_list_helps(world) {
+        assert!(
+            help.contains("can differ from the active runtime's"),
+            "`{name}` does not say the backend ROCm version can differ from the active runtime's:\n{help}"
+        );
+    }
+}
+
+#[then("both helps name the runtime list as where the active runtime is shown")]
+async fn assert_helps_name_the_runtime_list(world: &mut E2eWorld) {
+    for (name, help) in flattened_serve_and_services_list_helps(world) {
+        assert!(
+            help.contains("`rocm runtimes list` shows"),
+            "`{name}` does not name `rocm runtimes list` as where the active runtime is shown:\n{help}"
+        );
+    }
+}
+
+#[then("the runtime list the helps name runs and says which runtime is active")]
+async fn assert_runtime_list_runs_and_names_the_active_runtime(world: &mut E2eWorld) {
+    // On a host with no runtime the line still has to be there, saying none is
+    // active: the listing that marks a runtime active is runtime-lifecycle-27's.
+    let out = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    assert!(
+        out.contains("active_runtime_key:"),
+        "`rocm runtimes list` does not say which runtime is active:\n{out}"
+    );
+}
+
 #[given("the served model has been detected")]
 async fn setup_model_detected(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);

@@ -59,6 +59,7 @@ mod verify_dist_archive;
 mod verify_dist_trust;
 mod verify_pinned_keys;
 mod vllm_route_check;
+mod wheel;
 mod workflow_contract;
 mod xfail_hint;
 
@@ -496,6 +497,10 @@ pub(crate) enum Command {
         #[arg(long = "family")]
         families: Vec<String>,
     },
+    /// Build the `rocm-cli` PyPI wheel from already-built `rocm` and `rocmd`
+    /// binaries, or check a built Linux wheel's `manylinux` tag with
+    /// `auditwheel`. Never invokes cargo.
+    Wheel(wheel::WheelArgs),
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -659,6 +664,7 @@ fn run() -> Result<()> {
             &channels,
             &families,
         )?,
+        Command::Wheel(args) => wheel::run(&args)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
         Command::XfailHint {
             title,

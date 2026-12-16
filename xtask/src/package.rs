@@ -308,7 +308,7 @@ fn to_zip_path(relative: &Path) -> String {
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
 /// `<lowercase-hex>  <archive-file-name>` (two spaces): the form the installers
 /// verify and `cargo xtask verify-dist` reads.
-fn write_checksum(archive: &Path) -> Result<PathBuf> {
+pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
     let bytes =
         fs::read(archive).with_context(|| format!("failed to read {}", archive.display()))?;
     let hex = rocm_core::crypto::sha256_hex(&bytes);

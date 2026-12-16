@@ -207,6 +207,11 @@ pub struct Instance {
     pub gpu_ids: Vec<String>,
     pub partition_info: Option<String>,
     pub quantization: Option<String>,
+    /// The ROCm version pinned for the instance's GPU backend, when the
+    /// engine reported one. Omitted from JSON when `None`; a snapshot or replay
+    /// written before this field has no such key and reads back as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_rocm_version: Option<String>,
     pub tensor_parallel_size: u32,
     pub port: Option<u16>,
     pub vram_used_mb: u64,
@@ -431,6 +436,28 @@ mod tests {
             Some(ObservationFreshness::Held)
         );
         assert!(back.tpot_observation.is_none());
+    }
+
+    #[test]
+    fn instance_backend_rocm_version_is_omitted_when_unknown_and_round_trips() {
+        let json = serde_json::to_string(&Instance::default()).expect("serialize");
+        assert!(!json.contains("backend_rocm_version"), "{json}");
+        let inst = Instance {
+            backend_rocm_version: Some("7.13.0".to_owned()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&inst).expect("serialize");
+        assert!(
+            json.contains(r#""backend_rocm_version":"7.13.0""#),
+            "{json}"
+        );
+        let back: Instance = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.backend_rocm_version.as_deref(), Some("7.13.0"));
+        // A snapshot from before the field existed.
+        let old: Instance =
+            serde_json::from_str(&serde_json::to_string(&Instance::default()).expect("serialize"))
+                .expect("parse");
+        assert_eq!(old.backend_rocm_version, None);
     }
 
     #[test]

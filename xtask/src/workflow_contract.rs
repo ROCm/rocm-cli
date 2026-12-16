@@ -10746,13 +10746,6 @@ exit "$rc"
             ),
             (
                 "windows-release",
-                "Wheel builder self-test",
-                &["build_wheel.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
                 "Pinned key consistency check",
                 &["cargo xtask verify-pinned-keys"],
                 &[],
@@ -11463,6 +11456,94 @@ exit "$rc"
             "the `rust` path filter must include duplicate-helpers.toml, so a pull request that \
              edits only the baseline re-runs the check"
         );
+    }
+
+    /// The `cargo-fmt` hook checks the files prek passes with rustfmt itself, and
+    /// rustfmt does not read Cargo.toml, so the edition on its command line is the
+    /// only thing that decides which style it enforces. It must be the workspace
+    /// edition (the one `cargo fmt` used to pick up per crate), and every member
+    /// crate must inherit that edition: a crate on another one would be formatted
+    /// under the wrong style, silently. The hook keeps prek's filename passing (no
+    /// `pass_filenames: false`), has no `files:`/`exclude:` filter so every Rust
+    /// file is checked, and sets no `stages:` so it still runs at both pre-commit
+    /// and pre-push.
+    #[test]
+    fn rustfmt_hook_checks_the_files_prek_passes_under_the_workspace_edition() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-fmt");
+
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("Cargo.toml"))
+            .expect("reading Cargo.toml")
+            .parse()
+            .expect("Cargo.toml parses");
+        let edition = manifest["workspace"]["package"]["edition"]
+            .as_str()
+            .expect("[workspace.package] sets an edition")
+            .to_owned();
+        let expected = format!("entry: rustfmt --check --edition {edition}");
+        assert!(
+            hook_block_sets(block, &expected),
+            "cargo-fmt hook must run exactly `{expected}`; rustfmt does not read Cargo.toml, \
+             so a different `--edition` formats under a different style than the crates \
+             build with:\n{block}"
+        );
+
+        let members = manifest["workspace"]["members"]
+            .as_array()
+            .expect("[workspace] lists its members");
+        assert!(!members.is_empty(), "[workspace] lists no members");
+        for member in members {
+            let member = member.as_str().expect("a member is a path");
+            let path = repo_root().join(member).join("Cargo.toml");
+            let crate_manifest: toml::Table = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+                .parse()
+                .unwrap_or_else(|e| panic!("{} parses: {e}", path.display()));
+            assert_eq!(
+                crate_manifest["package"]["edition"]["workspace"].as_bool(),
+                Some(true),
+                "{member}/Cargo.toml must set `edition.workspace = true`: the cargo-fmt hook \
+                 formats every crate under the one `--edition {edition}`"
+            );
+        }
+
+        for (flag, why) in [
+            ("language: system", "it runs the toolchain's rustfmt"),
+            ("types: [rust]", "it is triggered by Rust files"),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-fmt hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for (key, why) in [
+            (
+                "pass_filenames:",
+                "the files prek passes are what it checks; without them rustfmt has nothing \
+                 to format and passes having checked nothing",
+            ),
+            (
+                "files:",
+                "a filter could let a staged Rust file skip the check CI runs on every file",
+            ),
+            ("exclude:", "same as `files:`"),
+            (
+                "stages:",
+                "it runs at pre-commit and at pre-push, which covers a commit made with \
+                 --no-verify",
+            ),
+            (
+                "always_run:",
+                "it has nothing to check when no Rust file is passed",
+            ),
+        ] {
+            assert!(
+                !hook_block_mentions(block, key),
+                "cargo-fmt hook must not set `{key}`: {why}:\n{block}"
+            );
+        }
     }
 
     /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
