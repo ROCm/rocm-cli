@@ -717,7 +717,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
-| `rocm examine` | Check GPU, ROCm install, and managed folders |
+| `rocm examine` | Check GPU, ROCm install, and managed folders; `--check` exits non-zero when the machine is not ready to run a model |
 | `rocm diagnose` | Match this machine against known ROCm, PyTorch, and llama.cpp failure modes |
 | `rocm diagnose --model <model>` | Say whether a model will run here, before downloading it; for a GGUF, estimate the largest context that fits |
 | `rocm diagnose --report` | Show what this machine would contribute to a problem report, and send nothing |
@@ -750,7 +750,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--verbose | --json] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json] [--check] [--framework auto|pytorch|llama-cpp|skip]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
@@ -787,6 +787,25 @@ for its ROCm build and compiled GPU architectures:
   answer GPU and driver questions.
 
 `--framework` only affects the JSON report, not the human-readable one.
+
+To test from a script whether this machine is ready to run a model, pass
+`--check`: the command prints the report as usual and exits with code 3 when the
+machine is not ready. Without `--check`, `rocm examine` exits 0 whatever it
+finds, and a non-zero exit means the examination could not run. The `--json`
+report carries the same answer in `summary.readiness`:
+
+| Field | Meaning |
+|---|---|
+| `ready` | `true` when a model can be served here now |
+| `state` | `ready`, `runtime-missing`, `gpu-not-visible`, `vulkan-only`, `unrecognized-gpu`, `vulkan-unconfirmed` or `no-gpu-backend` |
+| `next_step` | The `rocm` command the `Next step:` line names, or `null` when no `rocm` command applies |
+
+A machine is ready when a GPU is visible and a ROCm runtime built for it is
+installed (`ready`), or when a GPU that ROCm has no build for has a Vulkan driver
+(`vulkan-only`). A GPU this version does not recognize is not ready, because
+nothing here shows that it works; the `Next step:` line still suggests trying
+`rocm serve <model>`. An existing ROCm install that ROCm CLI did not set up does
+not make a machine ready, since `rocm serve` uses the runtimes ROCm CLI manages.
 
 On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`

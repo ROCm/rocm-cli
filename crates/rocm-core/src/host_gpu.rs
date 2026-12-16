@@ -57,6 +57,7 @@ mod engine_default;
 mod gpu_visibility;
 pub(crate) mod linux;
 mod os_facts;
+mod readiness;
 mod render;
 mod unified_memory;
 mod vulkan;
@@ -81,6 +82,7 @@ pub use linux::is_amdgpu_device;
 pub(crate) use linux::pci_bus_device_function;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use linux::{KfdGpuNode, kfd_gpu_nodes_in};
+pub use readiness::{NOT_READY_EXIT_CODE, Readiness, SetupStage};
 pub use unified_memory::detect_host_unified_memory_gib;
 pub use vulkan::{
     VulkanDevice, VulkanEvidence, VulkanStatus, VulkanSupport, amd_icd_driver_label,

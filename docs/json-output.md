@@ -53,7 +53,7 @@ commands that do not have it yet.
 
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
-| `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract` |
+| `rocm examine` | supported; pretty JSON. `summary.readiness` (`ready`, `state`, `next_step`) says whether a model can be served here; `--check` makes the exit code say the same, and the examination's top-level keys do not change | supported, frozen | `examine-07`, `examine-08`, `examine-114` to `examine-116`, `examine-118`; `examination_top_level_keys_match_examine_py_contract`, `the_readiness_object_names_the_stage_and_the_next_step` |
 | `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`, `diagnose-138` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |

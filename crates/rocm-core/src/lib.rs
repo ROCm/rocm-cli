@@ -184,9 +184,10 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
-    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING,
-    WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary,
+    NOT_READY_EXIT_CODE, Readiness, SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY,
+    WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
     default_engine_for_platform, detect_gpu_driver_version, detect_host_gfx_target,
     detect_host_gpu_diagnostics, detect_host_gpu_summary, detect_host_unified_memory_gib,
     detect_system_ram_gib, detect_vulkan_support, gpu_visibility_mask_in_effect,

@@ -731,9 +731,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Examine {
             json,
+            check,
             verbose,
             framework,
-        }) => examine(json, verbose, framework.into()),
+        }) => examine(json, check, verbose, framework.into()),
         Some(Command::Diagnose {
             symptom,
             symptom_file,
