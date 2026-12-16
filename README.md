@@ -2643,6 +2643,13 @@ rocm services remove <service-id> --yes [--force]
 rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
 
+`rocm services list --json` prints the stored records. A field with no value is
+`null`, except six keys that a record leaves out until it has a value for them:
+`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+`relaunch_started_unix_ms`. Read a missing one as unknown. The last two are
+written only by stopping or restarting a server.
+
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
 changes nothing and exits 0 with `nothing was stopped` or `nothing was

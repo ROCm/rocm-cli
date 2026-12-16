@@ -470,6 +470,13 @@ pub(crate) enum ServicesCommand {
     /// pin when the alignment failed and `rocm serve` fell back to it, so after a
     /// fallback it can differ from the active runtime's. `rocm runtimes list`
     /// shows each runtime's version and which one is active.
+    ///
+    /// `--json` prints the stored records. A field with no value is `null`,
+    /// except six keys that a record leaves out until it has a value for them:
+    /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+    /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+    /// `relaunch_started_unix_ms`. Read a missing one as unknown. The last two
+    /// are written only by stopping or restarting a server.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]

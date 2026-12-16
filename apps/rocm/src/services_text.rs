@@ -2406,6 +2406,79 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// What `rocm services list --json` leaves out while a value is unknown is what
+    /// its `--help` and the README say it leaves out. The keys come from one list in
+    /// `rocm-core`, which a test there holds equal to the record's own skip rules;
+    /// this one holds the real output, the help text and the README paragraph to it.
+    #[test]
+    fn services_json_leaves_out_the_keys_the_help_and_the_readme_name() -> Result<()> {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let (root, paths) = test_paths("services-json-omitted");
+        paths.ensure()?;
+        ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11442,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        )
+        .write()?;
+        let output = render_services_json(&paths, true)?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let record = listed
+            .get(0)
+            .and_then(serde_json::Value::as_object)
+            .expect("one record is listed");
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(
+                !record.contains_key(key),
+                "`{key}` is left out of a record that has no value for it:\n{output}"
+            );
+        }
+
+        // The help and the README both say "six keys": a list of another length
+        // has to change that sentence with it.
+        assert_eq!(rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN.len(), 6);
+
+        let mut cli = crate::cli_command();
+        let help = cli
+            .find_subcommand_mut("services")
+            .and_then(|services| services.find_subcommand_mut("list"))
+            .expect("services list subcommand")
+            .render_long_help()
+            .to_string();
+        let help = flat(&help);
+
+        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
+        let paragraph = readme
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("`rocm services list --json` prints"))
+            .map(flat)
+            .expect("the README paragraph on `rocm services list --json`");
+
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
+            assert!(
+                paragraph.contains(&format!("`{key}`")),
+                "the README paragraph names `{key}`"
+            );
+        }
+        for text in [&help, &paragraph] {
+            assert!(text.contains("six keys"), "{text}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table() -> Result<()> {
         // This JSON is a contract, not a convenience: `rocm remote` parses it
