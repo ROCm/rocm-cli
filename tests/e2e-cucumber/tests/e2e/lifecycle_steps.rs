@@ -2964,6 +2964,7 @@ async fn when_install_pr_channel_with_download_base(world: &mut E2eWorld) {
         "pr-1048",
         PrSignature::NotAsked,
         "http://127.0.0.1:9/dist",
+        None,
     );
 }
 
@@ -2972,9 +2973,23 @@ async fn when_install_pr_channel_malformed(world: &mut E2eWorld) {
     install_pr_channel(world, "pr-abc", PrSignature::NotAsked);
 }
 
+/// Install `pr-1048` with one environment switch set to `value` exactly as
+/// written, whichever spelling the scenario names. It is applied after the
+/// harness's own settings, so it replaces the one the harness would have set.
+#[when(expr = "the pull request channel pr-1048 is installed with {word} set to {string}")]
+async fn when_install_pr_channel_with_switch(world: &mut E2eWorld, name: String, value: String) {
+    install_pr_channel_with(
+        world,
+        "pr-1048",
+        PrSignature::NotAsked,
+        "",
+        Some((name.as_str(), value.as_str())),
+    );
+}
+
 fn install_pr_channel(world: &mut E2eWorld, channel: &str, signature: PrSignature) {
     // No download base: the channel takes its build from CI and refuses one.
-    install_pr_channel_with(world, channel, signature, "");
+    install_pr_channel_with(world, channel, signature, "", None);
 }
 
 fn install_pr_channel_with(
@@ -2982,6 +2997,7 @@ fn install_pr_channel_with(
     channel: &str,
     signature: PrSignature,
     download_base: &str,
+    switch: Option<(&str, &str)>,
 ) {
     let st = state(world);
     let stub = st
@@ -3008,7 +3024,7 @@ fn install_pr_channel_with(
             .to_string_lossy()
             .into_owned()
     };
-    let extra = [
+    let mut extra = vec![
         ("PATH", path_value),
         ("FAKE_GH_DIR", stub.to_string_lossy().into_owned()),
         ("ROCM_CLI_UPDATE_SHELL_PATH", "0".to_string()),
@@ -3029,6 +3045,9 @@ fn install_pr_channel_with(
             .to_string(),
         ),
     ];
+    if let Some((name, value)) = switch {
+        extra.push((name, value.to_string()));
+    }
     let key_env: &[(&str, String)] = match signature {
         PrSignature::PublicKey => &[("ROCM_CLI_SIGNING_PUBLIC_KEY_PATH", public_key)],
         PrSignature::NotAsked | PrSignature::Required => &[],
@@ -3248,6 +3267,25 @@ async fn then_pr_channel_malformed(world: &mut E2eWorld) {
     assert!(
         st.last_output.contains("invalid channel: pr-abc"),
         "installer output lacks the malformed-channel refusal:\n{}",
+        st.last_output
+    );
+}
+
+#[then(expr = "the install fails naming {word} and the value {string} as not a recognised switch value")]
+async fn then_install_refuses_switch_value(world: &mut E2eWorld, name: String, value: String) {
+    let st = state(world);
+    assert_ne!(st.last_rc, 0, "the install succeeded:\n{}", st.last_output);
+    let expected = format!("invalid value for {name}: '{value}'");
+    assert!(
+        st.last_output.contains(&expected),
+        "installer output lacks `{expected}`:\n{}",
+        st.last_output
+    );
+    // The refusal has to tell the user what would have been accepted.
+    assert!(
+        st.last_output.contains("1, true, yes or on")
+            && st.last_output.contains("0, false, no or off"),
+        "the refusal does not list the accepted values:\n{}",
         st.last_output
     );
 }

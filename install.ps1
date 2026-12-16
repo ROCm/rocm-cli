@@ -131,13 +131,30 @@ function Confirm-Command {
     }
 }
 
-function Test-Truthy {
-    param([string] $Value)
+# Boolean switches. Every one is read through this, so they all accept the same
+# spellings, matched without regard to case and with surrounding whitespace
+# ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
+# off. An unset, empty or blank value is the switch's default. Anything else is
+# refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
+# back to off would install an unverified bundle without saying so. install.sh's
+# parse_switch accepts the same spellings and words the refusal the same way.
+function Get-BoolSwitch {
+    param(
+        [string] $Name,
+        [string] $Value,
+        [bool] $Default
+    )
     if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $false
+        return $Default
     }
     $normalized = $Value.Trim().ToLowerInvariant()
-    $normalized -in @("1", "true", "yes", "on")
+    if ($normalized -in @("1", "true", "yes", "on")) {
+        return $true
+    }
+    if ($normalized -in @("0", "false", "no", "off")) {
+        return $false
+    }
+    Fail "invalid value for ${Name}: '$Value' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter)"
 }
 
 function Resolve-InstallerPath {
@@ -724,6 +741,12 @@ function Add-InstallDirToUserPath {
     }
 }
 
+# Read every switch up front, so a bad value stops the installer before it
+# downloads or changes anything, whichever path it would have taken.
+$envRequireSignature = Get-BoolSwitch "ROCM_CLI_REQUIRE_SIGNATURE" $env:ROCM_CLI_REQUIRE_SIGNATURE $false
+$envUpdateUserPath = Get-BoolSwitch "ROCM_CLI_UPDATE_USER_PATH" $env:ROCM_CLI_UPDATE_USER_PATH $true
+$envUpdateShellPath = Get-BoolSwitch "ROCM_CLI_UPDATE_SHELL_PATH" $env:ROCM_CLI_UPDATE_SHELL_PATH $true
+
 if ([string]::IsNullOrWhiteSpace($Repo)) {
     $Repo = "ROCm/rocm-cli"
 }
@@ -815,7 +838,7 @@ $shaPath = "$archivePath.sha256"
 $sigPath = "$archivePath.sig"
 $extractDir = Join-Path $tempRoot "extract"
 $manifestPath = Join-Path $InstallDir ".rocm-cli-manifest"
-$signatureRequired = $RequireSignature -or (Test-Truthy $env:ROCM_CLI_REQUIRE_SIGNATURE)
+$signatureRequired = $RequireSignature -or $envRequireSignature
 # This floor changes no outcome while a release key is pinned:
 # Resolve-SigningPublicKey then always returns a key, and that alone makes the
 # check below verify. If both pinned slots were emptied,
@@ -937,7 +960,7 @@ try {
     }
 
     $updateUserPath = -not $NoPathUpdate
-    if ($env:ROCM_CLI_UPDATE_USER_PATH -eq "0" -or $env:ROCM_CLI_UPDATE_SHELL_PATH -eq "0") {
+    if (-not $envUpdateUserPath -or -not $envUpdateShellPath) {
         $updateUserPath = $false
     }
 
