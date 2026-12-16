@@ -228,13 +228,17 @@ impl DriverSummary {
     /// files (`wsl_driver_summary`) and the target can come from the Windows host,
     /// so the `Driver:` line can sit under either `AMD GPU detected` or `AMD GPU
     /// not detected yet`, and a wording about the GPU itself could contradict the
-    /// line above it. They also do not name `/dev/dxg`, because
-    /// `wsl_gpu_plumbing_missing` is reported when only dxcore is missing; the
-    /// detail line under the `Driver:` line lists what is missing.
+    /// line above it. The `wsl_gpu_plumbing_missing` wording says "device or
+    /// library" and does not name `/dev/dxg`, because that status is reported
+    /// when either `/dev/dxg` or the dxcore library is missing (see
+    /// `wsl_driver_summary`); the detail line under the `Driver:` line lists
+    /// which.
     #[must_use]
     pub fn plain_label(&self) -> String {
         match self.status.as_str() {
-            WSL_GPU_PLUMBING_MISSING => "WSL GPU setup incomplete: no path to the GPU".to_owned(),
+            WSL_GPU_PLUMBING_MISSING => {
+                "WSL GPU setup incomplete: GPU device or library missing".to_owned()
+            }
             WSL_ROCDXG_MISSING => {
                 "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
                     .to_owned()
@@ -868,7 +872,7 @@ mod tests {
         };
         assert_eq!(
             driver(WSL_GPU_PLUMBING_MISSING).plain_label(),
-            "WSL GPU setup incomplete: no path to the GPU"
+            "WSL GPU setup incomplete: GPU device or library missing"
         );
         assert_eq!(
             driver(WSL_ROCDXG_MISSING).plain_label(),

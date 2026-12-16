@@ -740,8 +740,9 @@ this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
 is not complete; `rocm install sdk` when the GPU is supported by ROCm and no
 matching SDK is installed; `rocm serve <model>` once it is, or for a GPU this
 version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
-that only the Vulkan backend can use. `<model>` stands for a model name you
-choose. The line is left out when no `rocm` command applies: when no Vulkan
+that only the Vulkan backend can use. A command with `<model>` says that it
+stands for a model name, and that `rocm model` lists recommended ones. The line
+is left out when no `rocm` command applies: when no Vulkan
 driver was found, or when the Vulkan driver could not be confirmed.
 `--json` emits the machine-readable report for diagnosis tooling. `--verbose`
 and `--json` cannot be combined, since the JSON report is always the full one.

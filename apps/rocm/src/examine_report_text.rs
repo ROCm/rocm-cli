@@ -246,15 +246,24 @@ fn render_examine_concise(summary: &ExamineSummary) -> String {
 
 /// The last line both `rocm examine` reports end on, naming the one command that
 /// is the next step for this host, in the form `rocm diagnose` closes with
-/// (`Next step: run` and the command in backticks, then a full stop). `None`
-/// where the support sentence's advice is not a `rocm` command.
+/// (`Next step: run` and the command in backticks, then a full stop). A command
+/// that carries the `<model>` placeholder says what goes there. `None` where the
+/// support sentence's advice is not a `rocm` command.
 ///
 /// The command is [`ExamineSummary::next_step_command`], derived in `rocm-core`
 /// from the same facts as the support sentence printed above it.
 pub(crate) fn next_step_line(summary: &ExamineSummary) -> Option<String> {
-    summary
-        .next_step_command()
-        .map(|command| format!("Next step: run `{command}`."))
+    summary.next_step_command().map(|command| {
+        // `<model>` is a placeholder the user fills in, and pasted as printed it
+        // is a shell syntax error, so the line says what goes there and where to
+        // find one. `rocm model` lists the recommended models.
+        let placeholder_note = if command.contains("<model>") {
+            " (`<model>` is a model name; `rocm model` lists recommended ones)"
+        } else {
+            ""
+        };
+        format!("Next step: run `{command}`{placeholder_note}.")
+    })
 }
 
 /// Marker shown beside the engine `serve`/CLI commands default to. Every
@@ -1163,10 +1172,26 @@ mod tests {
             Some("Next step: run `rocm install sdk`.")
         );
 
+        // A command with the `<model>` placeholder says what goes there, and the
+        // `rocm model` it points at is a command that exists.
+        let serving = concise_summary(
+            Some("gfx1100"),
+            rocm_core::normalize_therock_family("gfx1100").as_deref(),
+            "amdgpu_available",
+            None,
+        );
+        assert_eq!(
+            next_step_line(&serving).as_deref(),
+            Some(
+                "Next step: run `rocm serve <model>` (`<model>` is a model name; `rocm model` \
+                 lists recommended ones)."
+            )
+        );
+
         let mut wsl_not_ready = concise_summary(
             Some("gfx1100"),
             None,
-            "wsl_gpu_plumbing_missing",
+            rocm_core::WSL_GPU_PLUMBING_MISSING,
             Some("missing /dev/dxg"),
         );
         wsl_not_ready.wsl = Some(rocm_core::WslSummary {
@@ -1243,13 +1268,13 @@ mod tests {
         let not_ready = render_examine_concise(&concise_summary(
             None,
             None,
-            "wsl_gpu_plumbing_missing",
+            rocm_core::WSL_GPU_PLUMBING_MISSING,
             Some(detail),
         ));
         assert_short_report(&not_ready);
         assert!(
             not_ready.contains(&format!(
-                "  Driver: WSL GPU setup incomplete: no path to the GPU\n    {detail}\n"
+                "  Driver: WSL GPU setup incomplete: GPU device or library missing\n    {detail}\n"
             )),
             "the detail sits under the driver line:\n{not_ready}"
         );
@@ -1259,7 +1284,7 @@ mod tests {
         );
 
         for ready_status in [
-            "wsl_rocdxg_ready",
+            rocm_core::WSL_ROCDXG_READY,
             "amd_display_driver_detected",
             "amdgpu_available",
         ] {

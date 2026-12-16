@@ -5351,24 +5351,34 @@ fn last_line(report: &str) -> &str {
         .unwrap_or_else(|| panic!("the report is empty"))
 }
 
+/// The closing line of a report names `command` as the next step. A command with
+/// the `<model>` placeholder also says what goes there and where to find one
+/// (`rocm model`), because pasted as printed it is a shell syntax error.
+fn assert_ends_on_next_step(report: &str, command: &str) {
+    let line = last_line(report);
+    let start = format!("Next step: run `{command}`");
+    assert!(
+        line.starts_with(&start) && line.ends_with('.'),
+        "the report does not end on the next step `{command}`:\n{report}"
+    );
+    if command.contains("<model>") {
+        assert!(
+            line.contains("`<model>` is a model name") && line.contains("`rocm model`"),
+            "the closing line leaves `<model>` unexplained:\n{report}"
+        );
+    } else {
+        assert_eq!(line, format!("{start}."), "{report}");
+    }
+}
+
 #[then(expr = "the report ends by telling the user to run {string}")]
 async fn assert_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
-    let report = short_report(world);
-    assert_eq!(
-        last_line(report),
-        format!("Next step: run `{command}`."),
-        "the report does not end on the next step:\n{report}"
-    );
+    assert_ends_on_next_step(short_report(world), &command);
 }
 
 #[then(expr = "the full report ends by telling the user to run {string}")]
 async fn assert_full_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
-    let report = full_report(world);
-    assert_eq!(
-        last_line(report),
-        format!("Next step: run `{command}`."),
-        "the full report does not end on the next step:\n{report}"
-    );
+    assert_ends_on_next_step(full_report(world), &command);
 }
 
 #[then("the report says what is missing from the driver, as the full report does")]
