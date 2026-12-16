@@ -822,8 +822,10 @@ Feature: Release install lifecycle
   # signature installed although one was asked for. The pull request channel is
   # where that shows, because it is the one path that has no signature to find.
   # `tests/install-sh/pr_channel.sh` runs the same spellings through install.sh
-  # one by one; these scenarios put one of each kind through both installers.
-  # `ROCM_CLI_DOWNLOAD_ONLY` is install.sh's alone, so only Linux has a
+  # one by one, whitespace padding included; these scenarios put a mixed-case
+  # spelling and an unrecognised value through both installers, and
+  # `ROCM_CLI_UPDATE_USER_PATH` through install.ps1, which is the one that reads
+  # it. `ROCM_CLI_DOWNLOAD_ONLY` is install.sh's alone, so only Linux has a
   # scenario for it.
 
   @id:lifecycle-linux-switch-mixed-case-requires-signature @lifecycle @requires-os:linux
@@ -887,9 +889,8 @@ Feature: Release install lifecycle
     And gh was never called
     And no binaries are activated in the target directory
 
-  # install.ps1 once turned the user PATH change off only for `0`, so `False`
-  # left it on. The scenario captures the user PATH first because the
-  # installer built before this change would have edited it.
+  # A spelled-out off for the user PATH switch. The scenario captures the user
+  # PATH first so that a regression that did edit it is restored afterwards.
   @id:lifecycle-windows-switch-spelled-off-keeps-user-path @lifecycle @requires-os:windows @serial
   Scenario: lifecycle-72 - Windows - ROCM_CLI_UPDATE_USER_PATH=False leaves the user PATH alone
     Given a freshly built release tree
