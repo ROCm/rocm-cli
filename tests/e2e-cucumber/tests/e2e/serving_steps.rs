@@ -2468,15 +2468,23 @@ fn docker_call_log(world: &E2eWorld) -> std::path::PathBuf {
 
 /// Plant one GPU in the simulated kernel topology (`ROCM_CLI_TEST_HOST_ROOT`, honoured
 /// by `e2e-test-hooks` builds) so the family the CLI detects does not depend on the
-/// runner's hardware. `gfx_target_version` is the kernel's decimal encoding.
-fn plant_single_gpu(world: &mut E2eWorld, gfx_target_version: u32) {
+/// runner's hardware. `gfx_target_version` is the kernel's decimal encoding; `simd_count`
+/// only has to be nonzero to make the node a GPU (`cpu_cores_count 0` is what does that),
+/// so a caller that does not care about its exact value may pass any nonzero one.
+///
+/// `pub(crate)`: also called from `tests/e2e.rs`'s
+/// [`crate::E2eWorld::plant_failing_lemonade_runtime`], which needs a GPU node of its own
+/// shape rather than the one either `#[given]` step below plants.
+pub(crate) fn plant_single_gpu(world: &mut E2eWorld, simd_count: u32, gfx_target_version: u32) {
     let host_root = planted_host_root(world);
     let node = host_root.join("sys/class/kfd/kfd/topology/nodes/1");
     std::fs::create_dir_all(&node).expect("failed to create the planted KFD node");
     // `cpu_cores_count 0` with a nonzero `simd_count` makes the node a GPU.
     std::fs::write(
         node.join("properties"),
-        format!("cpu_cores_count 0\nsimd_count 56\ngfx_target_version {gfx_target_version}\n"),
+        format!(
+            "cpu_cores_count 0\nsimd_count {simd_count}\ngfx_target_version {gfx_target_version}\n"
+        ),
     )
     .expect("failed to write the planted KFD node properties");
     use_planted_host_root(world);
@@ -2485,13 +2493,13 @@ fn plant_single_gpu(world: &mut E2eWorld, gfx_target_version: u32) {
 /// gfx942, TheRock family `gfx94X-dcgpu`.
 #[given("a host whose only GPU is an AMD Instinct MI300X")]
 async fn host_with_an_mi300x(world: &mut E2eWorld) {
-    plant_single_gpu(world, 90402);
+    plant_single_gpu(world, 56, 90402);
 }
 
 /// gfx1100, TheRock family `gfx110X-all`.
 #[given("a host whose only GPU is an AMD Radeon PRO W7900")]
 async fn host_with_a_w7900(world: &mut E2eWorld) {
-    plant_single_gpu(world, 110_000);
+    plant_single_gpu(world, 56, 110_000);
 }
 
 /// A Renoir/Cezanne laptop, planted under the simulated host root: the Vega

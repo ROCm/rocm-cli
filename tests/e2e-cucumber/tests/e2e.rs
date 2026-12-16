@@ -985,16 +985,11 @@ impl E2eWorld {
         )
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
 
-        let host_root = root.join("host-root");
-        let node = host_root.join("sys/class/kfd/kfd/topology/nodes/1");
-        std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
-        std::fs::write(
-            node.join("properties"),
-            "cpu_cores_count 0\nsimd_count 120\ngfx_target_version 110001\n",
-        )
-        .expect("failed to write planted KFD node properties");
-        self.command_env
-            .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+        // Shares the same KFD-node-planting logic `serving_steps.rs`'s `#[given]`
+        // host steps use; only the shape (an arbitrary nonzero `simd_count`, and a
+        // `gfx_target_version` the pre-flight only needs to see as *some* GPU) is
+        // this scenario's own.
+        crate::e2e::serving_steps::plant_single_gpu(self, 120, 110_001);
 
         // The engine prepares a runtime directory for `lemond` under
         // `XDG_RUNTIME_DIR`, falling back to the real `$HOME`. Give it one inside
