@@ -1547,3 +1547,56 @@ Feature: Model serving
     When the user opens the interactive serve summary against that engine
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  # The manual vLLM GPU acceptance check also looked at the server process
+  # itself: that the environment the CLI starts it with is the managed runtime's,
+  # and that the ROCm libraries it mapped came from that runtime's own SDK wheel
+  # folders, not from a system ROCm that happens to be installed. serve-05 shows
+  # the server answers; this shows what it answers from. The server comes from
+  # `rocm services list --json` and its engine state file, and the process is read
+  # through /proc, so it is Linux and WSL only. It starts a server of its own, so
+  # it runs at night rather than on every pull request.
+  @id:serve-vllm-server-runs-in-the-managed-runtime @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-88 - A vLLM server runs inside the managed runtime it was started for
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM server process runs in the managed runtime's SDK environment
+    And the ROCm libraries the vLLM server loaded come from the managed SDK
+
+  # ROCMAI-790: Lemonade can fall back to a backend built for another ROCm version
+  # than the active runtime's (ROCMAI-789 made that fallback a stated outcome), and
+  # nothing on screen said which version inference then ran on. The engine publishes
+  # the version of the backend it started when it reports the server ready, the
+  # service's record adopts it, and the services list shows it. The record is
+  # planted, as in serve-22, so this runs on every lane; what is not covered here is
+  # the engine writing it, which `the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another`
+  # (engines/lemonade/src/router_serve.rs) and `the_backend_rocm_version_follows_what_the_engine_publishes`
+  # (crates/rocm-core/src/service_record.rs) cover, and `rocm serve`'s own summary
+  # row, which is printed on an interactive terminal only.
+  @id:serve-services-list-names-the-backend-rocm-version
+  Scenario: serve-89 - The services list names the ROCm version a server's backend was built for
+    Given a served model whose backend was built for ROCm 7.13.0
+    When the user lists running services
+    Then the list names ROCm 7.13.0 as the version of that server's backend
+
+  # The other half of serve-89: an engine with no ROCm-version-pinned backend, or a
+  # server that is not ready yet, has nothing to name, and the list says nothing
+  # rather than printing a placeholder a user could mistake for a version.
+  @id:serve-services-list-omits-an-unknown-backend-rocm-version
+  Scenario: serve-90 - The services list names no ROCm version for a server that has not reported one
+    Given a served model that has not reported a backend ROCm version
+    When the user lists running services
+    Then the list names no ROCm version for that server's backend
+
+  # After a backend fallback the version a server's backend was built for can differ
+  # from the active runtime's, and the user is told where to compare the two: the help
+  # of `rocm serve` and of `rocm services list` both say so and name `rocm runtimes
+  # list`. A help line that points at a command is only advice if that command exists
+  # and answers, so the scenario runs it and reads the active runtime off its output.
+  # That the listing marks the active runtime itself is runtime-lifecycle-27's.
+  @id:serve-backend-rocm-help-points-at-the-runtime-list
+  Scenario: serve-91 - The help for a server's backend ROCm version says where to compare it with the active runtime
+    When the user reads the help of the serve and services list commands
+    Then both helps say the backend ROCm version can differ from the active runtime's
+    And both helps name the runtime list as where the active runtime is shown
+    And the runtime list the helps name runs and says which runtime is active

@@ -338,9 +338,13 @@ Feature: Runtime configuration
   # on a real GPU -- this is the one part of that path with no other e2e
   # coverage.
   #
-  # Which route a lane takes depends on its SDK. An SDK older than Lemonade's
-  # packaged pin (ROCm 7.14 against 2026.44.1's 10.1.0) is aligned, and the CLI
-  # says so; an SDK that already is the packaged pin (ROCm 10.1) needs no
+  # Which route a lane takes depends on its SDK. A release SDK other than
+  # Lemonade's packaged pin (2026.47.1's TheRock 10.1.0) is meant to be aligned,
+  # with the CLI saying so. On Windows, the only OS this scenario runs on, that
+  # route has been seen to fail: on the 2026-11-27 nightly's 10.2.0 SDK the
+  # pinned llama.cpp build had no ROCm 10.2 archive, the newest build with one
+  # did not resolve against the SDK, and the install reverted to the packaged
+  # pin. An SDK that already is the packaged pin (ROCm 10.1) needs no
   # alignment and gets none; a nightly SDK is never aligned and keeps the
   # packaged pin. The Then accepts each route and fails a revert, or an
   # alignment the install does not report:
@@ -349,8 +353,12 @@ Feature: Runtime configuration
   # resetting `backend_versions.json` to its pinned defaults, so this does not
   # depend on what an earlier scenario left in a shared runtime tree.
   # `expectations.toml` carries a Windows xfail row for this scenario
-  # (ROCMAI-899), written for Lemonade 11.5.1, which could not fetch a 7.14.x
-  # TheRock tarball; a deterministic XPASS on that lane marks the row stale.
+  # (ROCMAI-899), first written for Lemonade 11.5.1, which could not fetch a
+  # 7.14.x TheRock tarball. It XPASSed on the 2026-11-18 nightly, when the
+  # Windows jobs ran on a 10.1.0 release SDK and a dated nightly SDK, neither of
+  # which is aligned, and failed as expected again on the 2026-11-27 nightly's
+  # 10.2.0 SDK; the comment above the row says why it stays and when to delete
+  # it.
   #
   # `@requires-engine:lemonade` because vLLM shares the SDK's own runtime
   # environment and has no llama.cpp backend to align; `@nightly` for the same
@@ -866,6 +874,25 @@ Feature: Runtime configuration
     And the refusal quotes what `rocm diagnose` ranks first on that host
     And the refusal asked no question and still failed
 
+  # The install's own output ends in a device check, which shows that torch can
+  # open a GPU, and runtime-01 reads the manifest only for the compiler toolchain.
+  # Nothing asked a fresh runtime what someone using the SDK asks first: does
+  # `rocm_sdk` report a version and the GPU targets it carries, does it find the
+  # HIP and hipBLAS libraries as files on disk, does the manifest say the SDK
+  # imported and name the distributions it is made of, and are PyTorch and the SDK
+  # distributions installed in the runtime's interpreter. The Thens read that
+  # interpreter and the manifest, not the text the install printed, so they hold
+  # when that text is reworded. A real SDK install on a GPU host, on the serialized
+  # nightly lanes with runtime-01.
+  @id:runtime-install-sdk-leaves-a-working-sdk @requires-gpu @nightly
+  Scenario: runtime-39 - A freshly installed SDK runtime resolves its libraries and records what it holds
+    Given a machine with no CLI-managed runtimes
+    When the user installs the SDK
+    Then the runtime's SDK reports a version and its GPU targets
+    And the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk
+    And the runtime's manifest records a working SDK probe and the SDK distributions it installed
+    And the runtime holds torch, torchvision, torchaudio and the SDK distributions
+
   # ROCMAI-778. Behind a proxy that re-signs HTTPS, `uv` fails with `invalid peer
   # certificate: UnknownIssuer` and the install used to end on an exit status
   # with nothing to act on. The failure now ends with the two variables that
@@ -885,7 +912,7 @@ Feature: Runtime configuration
   #
   # Linux only, for the same empty-`PATH` host as runtime-23.
   @id:runtime-install-sdk-untrusted-certificate-names-the-fix @requires-os:linux
-  Scenario: runtime-39 - An SDK install that uv fails on an untrusted certificate names the variables that fix it, and they do
+  Scenario: runtime-40 - An SDK install that uv fails on an untrusted certificate names the variables that fix it, and they do
     Given a canonical release pip index fixture
     And a host with no usable Python and a recording uv
     And the network re-signs HTTPS with a certificate uv does not trust
@@ -907,7 +934,7 @@ Feature: Runtime configuration
   #
   # Linux only, for the same empty-`PATH` host as runtime-23.
   @id:runtime-install-preview-untrusted-certificate-is-not-a-conflict @requires-os:linux
-  Scenario: runtime-40 - A ROCm 10 preview that uv fails on an untrusted certificate is not reported as a version conflict
+  Scenario: runtime-41 - A ROCm 10 preview that uv fails on an untrusted certificate is not reported as a version conflict
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And a host with no usable Python and a recording uv
     And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
@@ -921,15 +948,15 @@ Feature: Runtime configuration
     Then the preview requests the gfx1200 device extras
     And uv was asked to resolve the versions twice and the second try completed the preview
 
-  # ROCMAI-778. runtime-40 shows `UV_SYSTEM_CERTS` clears the failure; the guidance
+  # ROCMAI-778. runtime-41 shows `UV_SYSTEM_CERTS` clears the failure; the guidance
   # also names `UV_NATIVE_TLS=true` for a uv older than 0.11, and this shows that
   # variable clears it as well: the same preview, run again with it set, completes
-  # with the success runtime-40 asserts. The recording `uv` does not read the
+  # with the success runtime-41 asserts. The recording `uv` does not read the
   # certificates `UV_NATIVE_TLS` selects.
   #
   # Linux only, for the same empty-`PATH` host as runtime-23.
   @id:runtime-install-preview-untrusted-certificate-cleared-by-the-older-uv-variable @requires-os:linux
-  Scenario: runtime-41 - A ROCm 10 preview that uv fails on an untrusted certificate is cleared by the variable older uv versions read
+  Scenario: runtime-42 - A ROCm 10 preview that uv fails on an untrusted certificate is cleared by the variable older uv versions read
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And a host with no usable Python and a recording uv
     And the recording uv answers uv pip compile with the ROCm 10 fixture's versions

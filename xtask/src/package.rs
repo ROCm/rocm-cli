@@ -209,7 +209,10 @@ fn copy_required(source: &Path, destination: &Path) -> Result<()> {
 
 /// Build `<dist>.tar.gz` containing the bundle directory as its top-level entry,
 /// mirroring `(cd output; tar -cf dist.tar dist) && gzip dist.tar`.
-#[cfg(not(windows))]
+///
+/// Built on Windows too under test, though `package` writes a zip there, so the
+/// tar headers this writes are read on every host (`tar_bundle_from_package_code`).
+#[cfg(any(not(windows), test))]
 fn targz_bundle(output_root: &Path, dist_name: &str, archive_path: &Path) -> Result<()> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -303,9 +306,9 @@ fn to_zip_path(relative: &Path) -> String {
 }
 
 /// Write the SHA-256 sidecar in `sha256sum`/`Get-FileHash` syntax:
-/// `<lowercase-hex>  <archive-file-name>` (two spaces), matching both scripts so
-/// existing installers and release-readiness checks keep working.
-fn write_checksum(archive: &Path) -> Result<PathBuf> {
+/// `<lowercase-hex>  <archive-file-name>` (two spaces): the form the installers
+/// verify and `cargo xtask verify-dist` reads.
+pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
     let bytes =
         fs::read(archive).with_context(|| format!("failed to read {}", archive.display()))?;
     let hex = rocm_core::crypto::sha256_hex(&bytes);
@@ -322,7 +325,7 @@ fn write_checksum(archive: &Path) -> Result<PathBuf> {
 
 /// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive),
 /// matching the old scripts' parsing.
-fn is_truthy(value: &str) -> bool {
+pub(crate) fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
@@ -413,6 +416,79 @@ fn report_created(archive: &Path, checksum: &Path, signature: Option<&Path>) {
     if let Some(signature) = signature {
         println!("  {}", signature.display());
     }
+}
+
+/// Give a placeholder file the execute bits a Linux bundle's executables carry.
+#[cfg(test)]
+#[cfg(unix)]
+fn mark_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A Windows file has no execute bit to set, and the gate checks none in a `.zip`
+/// (`required_for_archive` in `verify_dist_archive.rs` lists no executables for one).
+#[cfg(test)]
+#[cfg(not(unix))]
+const fn mark_executable(_path: &Path) {}
+
+/// Stage, archive, checksum and sign a bundle with the functions [`run`] uses for
+/// each step (signing through `sign_archive_with`, which `sign_archive` calls once
+/// it has the key), from a scratch workspace of placeholder files, and return its
+/// archive. The `verify-dist` tests check it.
+#[cfg(test)]
+pub(crate) fn build_signed_test_bundle(
+    scratch: &Path,
+    output_root: &Path,
+    dist_name: &str,
+    private_pem: &str,
+) -> PathBuf {
+    let root = scratch.join("ws");
+    let bin_dir = root.join("target/release");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    for binary in ["rocm", "rocmd"] {
+        let path = bin_dir.join(binary_name(binary));
+        fs::write(&path, format!("{binary}-bytes")).expect("write binary");
+        mark_executable(&path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(root.join(name), format!("{name}-content")).expect("write top-level file");
+    }
+    let installer = root.join(PLATFORM_INSTALLER);
+    fs::write(&installer, "installer-content").expect("write installer");
+    mark_executable(&installer);
+
+    let plan = BundlePlan::new(&root, output_root, &bin_dir, dist_name);
+    plan.stage().expect("stage");
+    let archive = plan.archive().expect("archive");
+    write_checksum(&archive).expect("checksum");
+    sign_archive_with(&archive, Some(private_pem.to_owned()), true)
+        .expect("sign")
+        .expect("signature path");
+    archive
+}
+
+/// A Linux-shaped bundle (`bin/rocm`, `bin/rocmd`, the shared files and `install.sh`,
+/// the executables marked) archived by [`targz_bundle`], the function that writes the
+/// `.tar.gz` of a Linux release, on whatever host the test runs. [`BundlePlan`] picks
+/// the archive format by host, so on Windows it would write a zip; this is the seam
+/// that lets a test judge the tar headers there too. On Windows `mark_executable` does
+/// nothing, so the archive has no execute bits.
+#[cfg(test)]
+pub(crate) fn tar_bundle_from_package_code(output_root: &Path, dist_name: &str) -> PathBuf {
+    let bundle = output_root.join(dist_name);
+    for relative in ["bin/rocm", "bin/rocmd", "install.sh"] {
+        let path = bundle.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("bundle dir");
+        fs::write(&path, format!("{relative}-bytes")).expect("write file");
+        mark_executable(&path);
+    }
+    for name in SHARED_TOP_LEVEL_FILES {
+        fs::write(bundle.join(name), format!("{name}-content")).expect("write shared file");
+    }
+    let archive = output_root.join(format!("{dist_name}.tar.gz"));
+    targz_bundle(output_root, dist_name, &archive).expect("archive");
+    archive
 }
 
 #[cfg(test)]

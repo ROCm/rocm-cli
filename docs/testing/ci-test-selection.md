@@ -85,17 +85,15 @@ covered both by the table and by the `rust` category of the `changes` job (so th
 the reader is not skipped), and fails on a path Windows resolves differently (a component ending
 in `.` or a space), so a new cross-crate read cannot be added without a decision. A second test
 holds every table entry to that `rust` category.
-The scan has limits. A path held in a const (`.github/scripts/gpu-preflight.sh`, read through
-`SHARED_PREFLIGHT`) is not seen at all; the per-glob sample test pins that file's glob and checks
-the glob is there, not that a test reads the file (the `.github/scripts/**` glob is also held
-by the literal reads of `settle-e2e-lanes.sh`). And a read whose path is
-written out (an `include_str!` literal, a `CARGO_MANIFEST_DIR` chain ending in literal
-`.join("...")` segments, or `repo_root().join("...")` with a literal path) is checked file by
-file, but a test that derives the repo root in one place and joins the rest elsewhere (the result
-of xtask's `repo_root()` helper stored and joined later, or joined with a computed path) is only
-recorded as reading through the root. For that case the test checks that the crate is a declared reader, not which files
-it reads, so a test that starts reading a new kind of file of another crate needs its
-`CROSS_CRATE_READS` entry added by hand.
+The scan has limits. A path held in a const (`.github/scripts/gpu-preflight.sh`, read through `SHARED_PREFLIGHT`) is not
+seen at all; for scripts under `scripts/` and `.github/scripts/`, `scripts_xtask_tests_read_are_in_the_rust_filter`
+(xtask) checks every script an xtask source names against the `rust` category (the cross-crate scan also holds the
+`.github/scripts/**` glob, through the literal reads of `settle-e2e-lanes.sh`); any other such file's `rust` glob is
+pinned only by a per-glob sample test, which checks the glob is there, not that a test reads the file. A read whose path
+is written out (an `include_str!` literal, a `CARGO_MANIFEST_DIR` chain ending in literal `.join("...")` segments, or
+`repo_root().join("...")` with a literal path) is checked file by file, but a test that derives the repo root in one
+place and joins the rest elsewhere is only recorded as reading through the root, not which files it reads, so it needs
+its `CROSS_CRATE_READS` entry added by hand.
 
 A step that has nothing to check says so and exits successfully. A step whose affected crates
 cannot be determined (the pushed range's base is not available locally, the range lists no
@@ -211,7 +209,6 @@ cargo xtask pre-push-check test --dry-run --base origin/main
 logic and the stamps are unit-tested in [prepush.rs](../../xtask/src/prepush.rs) and
 [prepush_stamp.rs](../../xtask/src/prepush_stamp.rs); as dev tooling, with no change to
 what the `rocm` binary does, it has no Gherkin scenario.
-
 
 ## Coverage floors
 
