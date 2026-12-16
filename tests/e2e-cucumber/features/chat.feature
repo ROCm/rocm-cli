@@ -661,3 +661,14 @@ Feature: Chat and endpoint detection
   Scenario: chat-41 - The check on the live assistant's service sees a failed service instead of a missing one
     Given the built-in assistant's service has failed
     Then the live assistant check finds that service failed, not missing
+
+  # chat-40's steps that can fail once the service has started end in one message
+  # builder, so that a failed run keeps what tells a slow generation from a crashed
+  # server: the engine's log, which teardown deletes with the scenario's temporary
+  # folder. This runs that builder on a failed service with a log and no GPU, and
+  # finds the log copied into the results folder. It covers the builder, not which
+  # step calls it.
+  @id:chat-live-assistant-failure-keeps-the-engine-log
+  Scenario: chat-42 - A failed live assistant step keeps the service's engine log in the results
+    Given the built-in assistant's service has failed and left an engine log
+    Then a failed live assistant step reports the service and keeps its engine log in the results

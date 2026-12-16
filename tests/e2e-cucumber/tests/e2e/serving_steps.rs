@@ -254,7 +254,7 @@ async fn serve_failure_evidence(
 /// The service log, router health and process state for a step that fails after
 /// the serve was already launched (see [`crate::chat_failure_report`]), or a
 /// note saying why there is none when the scenario recorded no endpoint.
-async fn service_evidence(
+pub(crate) async fn service_evidence(
     endpoint: Option<String>,
     (services_dir, scenario): (std::path::PathBuf, String),
 ) -> String {

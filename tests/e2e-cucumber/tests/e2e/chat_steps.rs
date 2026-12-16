@@ -942,20 +942,60 @@ async fn built_in_assistant_record(world: &mut E2eWorld) -> Value {
         let seen = match read_built_in_assistant_service(world) {
             AssistantService::Ready(record) => return record,
             AssistantService::Failed(status, record) => {
-                panic!("the assistant's service reached `{status}`:\n{record}")
+                let headline = format!("the assistant's service reached `{status}`:\n{record}");
+                panic!(
+                    "{}",
+                    assistant_failure(world, headline, endpoint_of(&record)).await
+                )
             }
             AssistantService::Waiting(status, record) => format!("status `{status}`:\n{record}"),
             AssistantService::Missing(listing) => {
                 format!("no lemonade service for {BUILTIN_ASSISTANT_MODEL_ID} in:\n{listing}")
             }
         };
-        assert!(
-            Instant::now() < deadline,
-            "after {}s the assistant's service was still not ready; last seen {seen}",
-            LOCAL_ASSISTANT_SETTLE.as_secs()
-        );
+        if Instant::now() >= deadline {
+            let headline = format!(
+                "after {}s the assistant's service was still not ready; last seen {seen}",
+                LOCAL_ASSISTANT_SETTLE.as_secs()
+            );
+            panic!("{}", assistant_failure(world, headline, None).await);
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The endpoint a service record names.
+fn endpoint_of(record: &Value) -> Option<String> {
+    record
+        .get("endpoint_url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A step's failure message with the evidence that goes with it: the service's
+/// log (copied into the results folder), the router's health and the processes
+/// at that moment.
+///
+/// Every step of the assistant's live scenario that can fail after the service
+/// started ends here. The service's log is deleted with the scenario's temporary
+/// folder when teardown stops the service, so a failure that quotes only what
+/// the client saw loses what tells a slow generation from a crashed server
+/// (see [`crate::chat_failure_report`]).
+///
+/// `endpoint` is the one the service record names where the step has the record,
+/// which is what the log is looked up by; otherwise the one the serve step
+/// recorded.
+async fn assistant_failure(
+    world: &mut E2eWorld,
+    headline: String,
+    endpoint: Option<String>,
+) -> String {
+    let evidence = crate::e2e::serving_steps::service_evidence(
+        endpoint.or_else(|| world.endpoint.clone()),
+        world.chat_evidence_inputs(),
+    )
+    .await;
+    format!("{headline}\n{evidence}")
 }
 
 /// What one reading of the services listing says about the built-in assistant's
@@ -1033,8 +1073,13 @@ async fn setup_built_in_assistant_on_the_gpu(world: &mut E2eWorld) {
 )]
 async fn built_in_assistant_record_is_a_gpu_required_lemonade_server(world: &mut E2eWorld) {
     let record = built_in_assistant_record(world).await;
-    check_service_record(&record)
-        .unwrap_or_else(|why| panic!("the assistant's service record is wrong: {why}\n{record}"));
+    if let Err(why) = check_service_record(&record) {
+        let headline = format!("the assistant's service record is wrong: {why}\n{record}");
+        panic!(
+            "{}",
+            assistant_failure(world, headline, endpoint_of(&record)).await
+        );
+    }
 }
 
 #[then("the lemonade server reports the built-in assistant's model loaded on a GPU backend")]
@@ -1075,12 +1120,17 @@ async fn lemonade_reports_the_assistant_loaded_on_a_gpu_backend(world: &mut E2eW
         ) else {
             return;
         };
-        assert!(
-            Instant::now() < deadline,
-            "after {}s the endpoint still did not report the assistant's model loaded on a GPU \
-             backend ({route:?} route): {why}\nhealth: {health:?}\nmodels: {models:?}",
-            LOCAL_ASSISTANT_SETTLE.as_secs()
-        );
+        if Instant::now() >= deadline {
+            let headline = format!(
+                "after {}s the endpoint still did not report the assistant's model loaded on a \
+                 GPU backend ({route:?} route): {why}\nhealth: {health:?}\nmodels: {models:?}",
+                LOCAL_ASSISTANT_SETTLE.as_secs()
+            );
+            panic!(
+                "{}",
+                assistant_failure(world, headline, endpoint_of(&record)).await
+            );
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
@@ -1109,8 +1159,8 @@ async fn user_sends_a_tools_chat_to_the_built_in_assistant(world: &mut E2eWorld)
     // `--model` names the service's canonical id, as the manual script did. With
     // `--tools` the CLI uses the built-in assistant whatever it says (see
     // `TOOLS_USE_ONLY_BUILTIN_ASSISTANT` in `apps/rocm/src/chat/turn.rs`).
-    let model = built_in_assistant_record(world)
-        .await
+    let record = built_in_assistant_record(world).await;
+    let model = record
         .get("canonical_model_id")
         .and_then(Value::as_str)
         .map_or_else(|| BUILTIN_ASSISTANT_MODEL_ID.to_owned(), str::to_owned);
@@ -1132,22 +1182,77 @@ async fn user_sends_a_tools_chat_to_the_built_in_assistant(world: &mut E2eWorld)
     world.cli_output = Some(stdout.clone());
     world.cli_stderr = Some(stderr.clone());
     world.cli_rc = Some(rc);
-    assert_eq!(rc, 0, "rocm chat failed (rc={rc}):\n{stdout}\n{stderr}");
+    if rc != 0 {
+        let headline = format!("rocm chat failed (rc={rc}):\n{stdout}\n{stderr}");
+        panic!(
+            "{}",
+            assistant_failure(world, headline, endpoint_of(&record)).await
+        );
+    }
 }
 
 #[given("the built-in assistant's service has failed")]
 async fn the_built_in_assistants_service_has_failed(world: &mut E2eWorld) {
     // A record and nothing behind it: the check reads the listing only, so no
     // server is started and the port is never opened.
+    plant_failed_assistant_record(world, 11442);
+}
+
+fn plant_failed_assistant_record(world: &E2eWorld, port: u16) {
     write_service_record_with(
         &world.app_paths().services_dir(),
         BUILTIN_ASSISTANT_MODEL_ID,
-        11442,
+        port,
         ServiceRecordOptions {
             engine: "lemonade",
             status: "failed",
             ..ServiceRecordOptions::default()
         },
+    );
+}
+
+/// What the engine of the failed service wrote before it died, for chat-42 to
+/// find again in the results folder.
+const ENGINE_LOG_LINE: &str = "e2e engine log: the server died while it was generating";
+
+#[given("the built-in assistant's service has failed and left an engine log")]
+async fn the_built_in_assistants_service_failed_and_left_a_log(world: &mut E2eWorld) {
+    // The port is one nothing listens on, because the failure report asks the
+    // endpoint for its health.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("cannot find an unused port")
+        .port();
+    plant_failed_assistant_record(world, unused);
+    let log = world.app_paths().services_dir().join("e2e-mock.log");
+    std::fs::write(&log, format!("{ENGINE_LOG_LINE}\n")).expect("cannot write the engine log");
+}
+
+#[then("a failed live assistant step reports the service and keeps its engine log in the results")]
+async fn a_failed_live_assistant_step_keeps_the_engine_log(world: &mut E2eWorld) {
+    // The message every failing step of chat-40 ends in, built from the record
+    // the way those steps build it.
+    let AssistantService::Failed(_, record) = read_built_in_assistant_service(world) else {
+        panic!("the planted record was not read as a failed service");
+    };
+    let report = assistant_failure(world, "the chat failed".to_owned(), endpoint_of(&record)).await;
+    let archived = report
+        .lines()
+        .find_map(|line| line.strip_prefix("archived to "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the report names no archived log:\n{report}"));
+    let path = crate::results_path().join(archived);
+    let kept = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}\n{report}", path.display()));
+    // A passing run leaves nothing behind in the results folder.
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        kept.contains(ENGINE_LOG_LINE),
+        "the archived log is not the engine's:\n{kept}"
+    );
+    assert!(
+        report.contains(ENGINE_LOG_LINE),
+        "the report does not quote the log's tail:\n{report}"
     );
 }
 
@@ -1167,10 +1272,14 @@ async fn the_live_assistant_check_finds_the_failed_service(world: &mut E2eWorld)
 
 #[then("the reply comes from the local provider with ROCm tools enabled and names no CPU path")]
 async fn the_reply_is_the_local_assistants(world: &mut E2eWorld) {
-    let stdout = world.cli_output.as_deref().expect("no command was run");
-    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    let stdout = world.cli_output.clone().expect("no command was run");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
     // Both streams, since the CLI prints its own refusals on stderr.
     let output = format!("{stdout}{stderr}");
-    check_chat_output(&output)
-        .unwrap_or_else(|why| panic!("{why}:\n{stdout}\n--- stderr ---\n{stderr}"));
+    if let Err(why) = check_chat_output(&output) {
+        // The service's log says whether it was answering from the GPU, which a
+        // reply that names the CPU or no service leaves open.
+        let headline = format!("{why}:\n{stdout}\n--- stderr ---\n{stderr}");
+        panic!("{}", assistant_failure(world, headline, None).await);
+    }
 }
