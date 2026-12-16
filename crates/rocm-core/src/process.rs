@@ -969,6 +969,9 @@ pub fn lease_loopback_port_or_bind_error(
 
 /// How long [`wait_for_lingering_socket`] waits: one Linux `TIME-WAIT` period
 /// (60 seconds) with a margin.
+///
+/// The e2e harness waits for the same state longer, 90 seconds in
+/// `wait_for_port_usable_killing` (`tests/e2e-cucumber/tests/e2e/serving_steps.rs`).
 pub const LINGERING_SOCKET_WAIT: Duration = Duration::from_secs(75);
 
 /// How often a wait for a lingering socket tries the bind again.

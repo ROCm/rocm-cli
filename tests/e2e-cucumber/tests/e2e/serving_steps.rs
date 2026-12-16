@@ -358,6 +358,9 @@ const ASSISTANT_PORT: u16 = 8001;
 /// `lemond` itself, is that the TIME_WAIT bucket inherits the dead
 /// listener's lack of SO_REUSEADDR. A refused connect alone proves only that
 /// nothing listens, so require a successful bind as well.
+///
+/// The CLI's `rocm services restart` waits for the same state, for
+/// `rocm_core::LINGERING_SOCKET_WAIT` (75 s), before it refuses the port.
 async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<String> {
     e2e_cucumber::serve_log::wait_for_port_usable(
         port,
