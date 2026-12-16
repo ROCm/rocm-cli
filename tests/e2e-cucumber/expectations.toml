@@ -195,29 +195,34 @@ serve_timeout_secs = 90
 # /v1/models. It passed on MI300X vLLM (an XPASS on run 29322186691, then 3 of 3
 # green re-runs).
 
-# --- Windows Lemonade backend alignment (runtime-16) and large-model serve (serve-06) ---
+# --- Windows Lemonade backend alignment (runtime-16) ---
 # `rocm engines install lemonade` tries to align Lemonade's `llamacpp:rocm`
-# backend with the active ROCm SDK. Lemonade 11.5.1, pinned when these rows were
+# backend with the active ROCm SDK. Lemonade 11.5.1, pinned when this row was
 # written, downloaded the TheRock tarball it pairs with the backend only from
 # https://repo.amd.com/rocm/tarball/, where the 7.14.x tarballs are not
 # published (HTTP 403), and its llama.cpp build had no ROCm 7.14 asset (HTTP
 # 404), so every tier of the alignment failed and the CLI reverted to the pinned
-# ROCm 7.13 backend. That broke two scenarios on the Windows lanes: runtime-16,
-# which is `@requires-os:windows`, and serve-06, which passed on the Linux W7900
-# and MI300X lanes of the 2026-11-05 run. serve-06 serves a 35B model and the
-# engine fails on its own after the launch reports success: `rocm serve` exits
-# 0, `/v1/models` never lists the model within the wait (the failing step is the
-# serve step, not the chat request), and the lane's service log shows an access
-# violation in the SDK's Tensile library. Before 2026-11-18 both scenarios
-# failed on each Windows lane run examined (2026-10-28, 2026-11-05 and
-# 2026-11-06), so neither row is `flaky`: an XPASS fails the lane as stale, and
-# means the cause is gone and the row should be deleted (for runtime-16 read the
-# caveat below first). serve-06's row sets `serve_timeout_secs`: a row's wait
-# wins over the scenario's own `@serve-timeout:2400` tag, and the failing serve
-# never became ready within that window on the Windows lane (2026-10-27 and
-# 2026-11-10 runs), holding the lane for about 41 minutes per channel. 600s is
-# the step default, so the scenario still gets a normal load; if the cause is
-# fixed, delete the row and the tag's 2400s applies again.
+# ROCm 7.13 backend. That broke runtime-16, which is `@requires-os:windows`.
+# serve-06 (`serve-large-model-inference`, ROCMAI-900), which serves a 35B
+# model, failed on the Windows lanes too, with Tensile frames in the service
+# log, and had a row of its own until the 2026-12-16 nightly (run 49732455107).
+# Both Windows jobs passed it there, the first nightly with Lemonade 2026.47.1 pinned.
+# The release job ran it on the same 10.2.0 SDK as the night before (run
+# 49477532671), where it failed on Lemonade 2026.44.1; the nightly job's SDK had
+# changed as well, so the release job is the clean comparison. What in 2026.47.1
+# stopped the crash is not identified, so the row was deleted rather than marked
+# `flaky`: a return of the crash is then an unexpected failure. It also means a
+# serve-06 that stalls on Windows waits the scenario's own `@serve-timeout`
+# again, twice while the run's relaunch budget is unspent (`relaunch_budget` in
+# tests/e2e-cucumber/tests/e2e/serving_steps.rs), which with the rest of the
+# lane's scenarios is more than the `timeout-minutes` of the
+# `e2e-gpu-nightly-strix-windows` job in .github/workflows/nightly.yml. On the
+# night before, the release job's crash was fast (`rocm serve` exited 1) and the
+# nightly job's was a stall. The test
+# `serve_06_expects_pass_on_native_windows_lemonade` in
+# tests/e2e-cucumber/src/expectation.rs fails if a row for it comes back, and
+# `lemonade_alignment_row_applies_only_to_native_windows_with_lemonade` there
+# holds the runtime-16 row below.
 #
 # runtime-16's row (ROCMAI-899) went stale once and is live again. On the
 # 2026-11-18 Windows nightly, the first with Lemonade 2026.44.1 pinned, it
@@ -245,18 +250,7 @@ serve_timeout_secs = 90
 # means the alignment works and the row is deleted; one on the packaged pin or a
 # nightly SDK means only that the lane's SDK changed, and the choice is then
 # between deleting the row and marking it `flaky`.
-# serve-06 failed in the 2026-11-18 jobs too, with the model never served and
-# Tensile frames in the service log, on those SDKs (a 10.1.0 release and a
-# dated 10.1.0 nightly) with Lemonade's packaged backend (TheRock 10.1.0,
-# `rocm-stable` b11580), so a mismatch between the backend and the SDK does not
-# explain that failure.
 [["runtime-lemonade-backend-alignment-reported"]]
 when = { effective_engine = "lemonade", os = "windows" }
 bug = "ROCMAI-899"
 reason = "On Windows, Lemonade's ROCm backend is not aligned to an SDK other than Lemonade's packaged TheRock 10.1.0, and the install reverts to the packaged pin. On the 2026-11-27 nightly's 10.2.0 SDK, with Lemonade 2026.44.1, its llama.cpp build b11580 had no ROCm 10.2 archive (HTTP 404) and the newest build with one did not resolve against the active SDK; 2026.47.1's b12109 has no 10.2 archive either. Passes where the active SDK is the packaged pin or a nightly SDK, so a stale XPASS there means the lane's SDK changed, not that the alignment works; delete this row when it XPASSes on an SDK that needed aligning."
-
-[["serve-large-model-inference"]]
-when = { effective_engine = "lemonade", os = "windows" }
-bug = "ROCMAI-900"
-reason = "The Windows large-model serve never exposes the model: the launch exits 0, then the engine fails on its own and the service log shows a crash in the SDK's Tensile library. First seen with Lemonade 11.5.1, whose ROCm 7.13 backend ran against a 7.14.1 SDK; with Lemonade 2026.44.1 on the 2026-11-18 Windows nightly it failed the same way on a 10.1.0 SDK with the packaged backend, so a backend/SDK mismatch does not explain it. Not reproduced off Windows; delete this row if the Windows nightly lane reports it as a stale XPASS."
-serve_timeout_secs = 600

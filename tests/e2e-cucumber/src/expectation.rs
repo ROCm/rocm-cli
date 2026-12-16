@@ -2656,53 +2656,70 @@ flaky = true
         ));
     }
 
-    /// The two rows for the Windows Lemonade problems, runtime-16's failed backend
-    /// alignment and serve-06's large-model serve, apply to native
-    /// Windows with lemonade and to nothing else: not to Linux hosts (including one whose
-    /// default engine is vLLM, where the engine named is what decides), and they are not
-    /// `flaky` (an XPASS fails the lane as stale; for runtime-16 the comment above its
-    /// row says what that does and does not mean). Only serve-06's
-    /// row sets `serve_timeout_secs`, so the known-bad Windows serve stops waiting out the
-    /// scenario's 2400s tag.
+    /// The row for runtime-16's failed Lemonade backend alignment applies to native
+    /// Windows with lemonade and to nothing else: not to Linux hosts (including one
+    /// whose default engine is vLLM, where the engine named is what decides), and it
+    /// is not `flaky` (an XPASS fails the lane as stale; the comment above the row
+    /// says what that does and does not mean). It sets no `serve_timeout_secs`.
     #[test]
-    fn lemonade_alignment_rows_apply_only_to_native_windows_with_lemonade() {
+    fn lemonade_alignment_row_applies_only_to_native_windows_with_lemonade() {
         let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        for id in [
-            "runtime-lemonade-backend-alignment-reported",
-            "serve-large-model-inference",
-        ] {
-            let tag = format!("id:{id}");
-            let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
-            assert!(m.is_xfail(&lemonade, &cap("strix-windows")), "{id}");
-            for linux in ["strix-ubuntu", "mi300x", "wsl2"] {
-                assert!(!m.is_xfail(&lemonade, &cap(linux)), "{id} on {linux}");
-            }
-            // Same Windows host, other engine: the row is about lemonade.
-            let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-            assert!(!m.is_xfail(&vllm, &cap("strix-windows")), "{id} vllm");
-            let entries = m.entries_for(id);
-            assert_eq!(entries.len(), 1, "{id}");
-            assert!(!entries[0].flaky, "{id} is deterministic");
+        let id = "runtime-lemonade-backend-alignment-reported";
+        let tag = format!("id:{id}");
+        let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
+        assert!(m.is_xfail(&lemonade, &cap("strix-windows")), "{id}");
+        for linux in ["strix-ubuntu", "mi300x", "wsl2"] {
+            assert!(!m.is_xfail(&lemonade, &cap(linux)), "{id} on {linux}");
         }
-        assert_eq!(
-            m.entries_for("runtime-lemonade-backend-alignment-reported")[0].serve_timeout_secs,
-            None
+        // Same Windows host, other engine: the row is about lemonade.
+        let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
+        assert!(!m.is_xfail(&vllm, &cap("strix-windows")), "{id} vllm");
+        let entries = m.entries_for(id);
+        assert_eq!(entries.len(), 1, "{id}");
+        assert!(!entries[0].flaky, "{id} is deterministic");
+        assert_eq!(entries[0].serve_timeout_secs, None);
+    }
+
+    /// serve-06's row (ROCMAI-900, the Windows large-model serve that never exposed
+    /// the model, with Tensile frames in the service log) was deleted after both
+    /// Windows jobs of the 2026-12-16 nightly passed it with Lemonade 2026.47.1
+    /// pinned, where the night before they had failed it on 2026.44.1. The row was
+    /// not `flaky`, so a pass failed the lane as a stale XPASS until it went. The
+    /// scenario is resolved from its REAL tag line, with `@nightly` included, on each
+    /// GPU host and must be an expected pass, and no row for it may exist on any
+    /// host. With no row, no host gets a shorter serve wait than the scenario's own
+    /// `@serve-timeout` tag asks for (`serve_timeout_override`). Re-adding a row for it
+    /// has to be a deliberate decision, not a copy-paste: this test fails on any row
+    /// for the id, whatever its ticket.
+    #[test]
+    fn serve_06_expects_pass_on_native_windows_lemonade() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+        let id = "serve-large-model-inference";
+        let tags = feature_tags(include_str!("../features/model_serving.feature"), id);
+        let scenario = ScenarioDecl::from_tags(&tags);
+        assert!(
+            scenario.serve_timeout_secs.is_some(),
+            "serve-06's tags are not what this test expects: {tags:?}"
         );
-        // serve-06's row shortens the wait on the failing host and nowhere else: the
-        // harness hands the row's window on native Windows, and still the 2400s the
-        // feature file asks for on a host where the scenario is expected to pass.
-        let tags = feature_tags(
-            include_str!("../features/model_serving.feature"),
-            "serve-large-model-inference",
-        );
-        let decl = ScenarioDecl::from_tags(&tags);
-        assert_eq!(
-            m.serve_timeout_override(&decl, &cap("strix-windows")),
-            Some(600)
-        );
-        assert_eq!(
-            m.serve_timeout_override(&decl, &cap("strix-ubuntu")),
-            Some(2400)
+        let nightly = Included {
+            nightly: true,
+            ..Included::default()
+        };
+        for host in ["strix-ubuntu", "w7900", "mi300x", "strix-windows"] {
+            assert_eq!(
+                resolve(&scenario, &cap(host), &matrix, nightly),
+                Expectation::ExpectPass,
+                "serve-06 on {host}",
+            );
+            assert_eq!(
+                matrix.serve_timeout_override(&scenario, &cap(host)),
+                scenario.serve_timeout_secs,
+                "serve-06's serve wait on {host} is the tag's own",
+            );
+        }
+        assert!(
+            matrix.entries_for(id).is_empty(),
+            "serve-06 has no row left; a new one needs a ticket and a reason, and this test edited"
         );
     }
 
