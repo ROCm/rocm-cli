@@ -801,6 +801,11 @@ mod tests {
                 Some("rocm diagnose"),
             ),
             (
+                "WSL, driver path not ready, no GPU target at all",
+                on_wsl(examine_summary_with_gpu(None, None), WslPath::NoDevice),
+                Some("rocm diagnose"),
+            ),
+            (
                 "WSL, driver ready, no SDK",
                 on_wsl(rocm_supported_summary(None), WslPath::Ready),
                 Some("rocm install sdk"),
