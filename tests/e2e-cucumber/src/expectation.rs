@@ -1050,8 +1050,9 @@ mod tests {
         }
     }
 
-    /// The lines of the scenario tagged `@id:<id>` in `feature_text`, from its
-    /// tag line to the next blank line.
+    /// The lines of the scenario tagged `@id:<id>` in `feature_text` that follow
+    /// its tag line, up to the next blank line. The tag line itself is not in
+    /// the result.
     fn scenario_lines(feature_text: &'static str, id: &str) -> Vec<&'static str> {
         let mut lines = lines_from_tag_line(feature_text, id);
         lines
