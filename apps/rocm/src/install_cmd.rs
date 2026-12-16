@@ -200,13 +200,11 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                                 consents.system_packages,
                             )
                         },
+                        // Run by `finish_sdk_install` after the engine step, so the
+                        // summary is the last thing a successful install prints and
+                        // an install that fails prints no success.
+                        print_sdk_install_success,
                     )?;
-                    // After the engine step, so the summary is the last thing a
-                    // successful install prints. An install that left a runtime
-                    // unable to open a device fails above and prints no success.
-                    if let Some(finalized) = &finalized {
-                        print_sdk_install_success(finalized);
-                    }
                 }
                 Err(error) => {
                     record_cli_audit_event(
