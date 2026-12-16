@@ -1448,6 +1448,7 @@ mod tests {
             api_key: None,
             notes: Vec::new(),
             ended_launch: None,
+            docs_rows: Vec::new(),
         };
         let rendered = crate::serve_summary::render_summary(&summary);
         // The message names only the hint: the rendered summary can carry an

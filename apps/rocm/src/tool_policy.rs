@@ -2578,6 +2578,10 @@ mod tests {
         ("comfyui stop", Approval),
         ("services", ReadOnly),
         ("services list", ReadOnly),
+        (
+            "services docs",
+            Unavailable("serves API docs in the foreground until Ctrl+C"),
+        ),
         ("services logs", ReadOnly),
         ("services stop", Approval),
         ("services restart", Approval),

@@ -15,7 +15,7 @@
 pub(crate) use crate::cli_args::{
     DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
 };
-use crate::{bootstrap, chat, comfyui, remote, storage};
+use crate::{bootstrap, chat, remote};
 use clap::{Parser, Subcommand};
 use rocm_core::DEFAULT_LOCAL_HOST;
 use std::path::PathBuf;
