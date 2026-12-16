@@ -81,8 +81,17 @@ impl AutoPortRange {
             )
         };
         let (first, last) = value.split_once('-').ok_or_else(invalid)?;
-        let first = parse_serve_port(first).map_err(|_| invalid())?;
-        let last = parse_serve_port(last).map_err(|_| invalid())?;
+        // Digits only: `u16` parsing would also take a leading `+`, and
+        // `parse_serve_port` trims, so `+12000-+12019` or `12000 - 12019` would
+        // pass for a value that is not the documented `FIRST-LAST`.
+        let port = |part: &str| {
+            if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                parse_serve_port(part).map_err(|_| invalid())
+            } else {
+                Err(invalid())
+            }
+        };
+        let (first, last) = (port(first)?, port(last)?);
         if first > last {
             return Err(invalid());
         }
@@ -369,16 +378,36 @@ fn resolve_serve_port_in(
                 }
             }
             // Name the variable only when it chose the window, so someone who set
-            // it sees where the narrow window came from.
-            let window_source = if range_env.is_some_and(|value| !value.trim().is_empty()) {
+            // it sees where the narrow window came from and that widening or
+            // unsetting it is a way out.
+            let window_set = range_env.is_some_and(|value| !value.trim().is_empty());
+            let window_source = if window_set {
                 format!(" (window set by {AUTO_PORT_RANGE_ENV})")
             } else {
                 String::new()
             };
+            let ways_out = if window_set {
+                format!(", pass an explicit `--port`, or widen or unset {AUTO_PORT_RANGE_ENV}")
+            } else {
+                ", or pass an explicit `--port`".to_owned()
+            };
+            // A one-port window has exactly one candidate, so when a live service
+            // holds it the message can say which, as the explicit-port refusal does.
+            let only_port = (range.first == range.last).then_some(range.first);
+            let holder = reserved
+                .iter()
+                .find(|entry| Some(entry.port) == only_port)
+                .map(|owner| {
+                    format!(
+                        " Port {} is reserved by managed service {} ({}).",
+                        owner.port, owner.service_id, owner.status
+                    )
+                })
+                .unwrap_or_default();
             bail!(
                 "no free TCP port for {DEFAULT_LOCAL_HOST} in {}-{}{window_source}; \
-                 every candidate is reserved by a live managed service or already in use. Stop an \
-                 unused server with `{}`, or pass an explicit `--port`.",
+                 every candidate is reserved by a live managed service or already in use.{holder} \
+                 Stop an unused server with `{}`{ways_out}.",
                 range.first,
                 range.last,
                 service_hints::service_action_hint("stop", "<service-id>")
@@ -850,11 +879,64 @@ mod tests {
             "12000-",
             "-12019",
             "1-2-3",
+            "+12000-+12019",
+            "12000 - 12019",
+            "12000- 12019",
         ] {
             let error = AutoPortRange::from_env_value(Some(bad)).expect_err(bad);
             assert!(error.contains(AUTO_PORT_RANGE_ENV), "{bad}: {error}");
             assert!(error.contains(bad), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn exhaustion_of_a_narrowed_window_offers_widening_it_and_names_a_service_holding_its_only_port()
+     {
+        let held = [reserved(12_000, "svc-held", "running")];
+        let mut never =
+            |_: u16| -> io::Result<LoopbackPortLease> { panic!("a reserved port is not probed") };
+        let narrowed = format!(
+            "{:#}",
+            resolve_serve_port_in(
+                DEFAULT_LOCAL_HOST,
+                PortRequest::Auto,
+                &held,
+                &mut never,
+                Some("12000-12000"),
+            )
+            .expect_err("the only port is reserved")
+        );
+        assert!(narrowed.contains("svc-held"), "{narrowed}");
+        assert!(narrowed.contains("widen or unset"), "{narrowed}");
+        // A wider window has no single culprit to name, and the default window
+        // has no variable to widen.
+        let mut occupied = |_: u16| {
+            Err::<LoopbackPortLease, _>(io::Error::new(io::ErrorKind::AddrInUse, "occupied"))
+        };
+        let wide = format!(
+            "{:#}",
+            resolve_serve_port_in(
+                DEFAULT_LOCAL_HOST,
+                PortRequest::Auto,
+                &held,
+                &mut occupied,
+                Some("12000-12001")
+            )
+            .expect_err("exhausted")
+        );
+        assert!(!wide.contains("svc-held"), "{wide}");
+        let default = format!(
+            "{:#}",
+            resolve_serve_port_in(
+                DEFAULT_LOCAL_HOST,
+                PortRequest::Auto,
+                &[],
+                &mut occupied,
+                None
+            )
+            .expect_err("exhausted")
+        );
+        assert!(!default.contains("widen or unset"), "{default}");
     }
 
     #[test]

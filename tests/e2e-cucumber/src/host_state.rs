@@ -25,7 +25,7 @@
 //! missing tool is not read as "nothing is running"; other platforms report both
 //! probes unread.
 
-use crate::port_block::PortBlock;
+use crate::port_block::{DEFAULT_BASE, PortBlock, UNCLAIMED_SCAN_LAST};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -34,18 +34,20 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The ports `rocm serve` scans when `--port` is omitted: `AUTO_PORT_FIRST`
-/// through `AUTO_PORT_LAST` in `apps/rocm/src/serve_port.rs`, which the harness's
-/// `DEFAULT_BASE` and `UNCLAIMED_SCAN_LAST` in `port_block.rs` mirror.
+/// through `AUTO_PORT_LAST` in `apps/rocm/src/serve_port.rs`. Built from the
+/// harness's `DEFAULT_BASE` and `UNCLAIMED_SCAN_LAST` in `port_block.rs`, which
+/// `harness_names_match_the_cli_constants` there ties to the CLI's own constants.
 ///
 /// Only a diagnostic filter: a value that drifted from the product would narrow
 /// the listing, not change any scenario's outcome. A lane that claims a port
 /// block (`E2E_PORT_BASE`, see [`PortBlock`]) has its block watched as well, since
 /// its serves do not use these ports.
-const SERVE_PORTS: std::ops::RangeInclusive<u16> = 11435..=11535;
+const SERVE_PORTS: std::ops::RangeInclusive<u16> = DEFAULT_BASE..=UNCLAIMED_SCAN_LAST;
 
 /// Other ports a scenario's engine or the CLI's built-in assistant can hold:
-/// vLLM's own default, the assistant (`ASSISTANT_PORT` in `serving_steps.rs`)
-/// and Lemonade's router.
+/// vLLM's own default, where the assistant used to listen
+/// (`UNCLAIMED_ASSISTANT_PORT` in `port_block.rs`, which `PortBlock::cleanup_ports`
+/// still frees on an unclaimed lane) and Lemonade's router.
 const OTHER_ENGINE_PORTS: [u16; 3] = [8000, 8001, 13305];
 
 /// A process whose command line contains one of these is listed. Engines show
@@ -177,15 +179,22 @@ fn unread(reason: &str) -> HostState {
 /// an engine or the built-in assistant holds.
 #[must_use]
 fn is_watched_port(port: u16) -> bool {
-    SERVE_PORTS.contains(&port)
-        || OTHER_ENGINE_PORTS.contains(&port)
-        || PortBlock::current().contains(port)
+    is_watched_port_in(port, PortBlock::current())
+}
+
+/// [`is_watched_port`] for a given block, so a claimed one can be tested.
+fn is_watched_port_in(port: u16, block: PortBlock) -> bool {
+    SERVE_PORTS.contains(&port) || OTHER_ENGINE_PORTS.contains(&port) || block.contains(port)
 }
 
 /// `, <first>-<last>` naming the lane's block when it lies outside
 /// [`SERVE_PORTS`], else nothing, so the report says which ports were watched.
 fn claimed_block_note() -> String {
-    let block = PortBlock::current();
+    claimed_block_note_for(PortBlock::current())
+}
+
+/// [`claimed_block_note`] for a given block.
+fn claimed_block_note_for(block: PortBlock) -> String {
     if SERVE_PORTS.contains(&block.base()) && SERVE_PORTS.contains(&block.last()) {
         String::new()
     } else {
@@ -643,6 +652,32 @@ fn append_audit_entry(results_dir: &Path, entry: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block claimed outside the default scan window, as a runner hands one out.
+    fn claimed_block() -> PortBlock {
+        PortBlock::parse_below(Some("12000"), 32_768).expect("12000 is a usable base")
+    }
+
+    #[test]
+    fn a_claimed_block_is_watched_and_named_in_the_report() {
+        let block = claimed_block();
+        assert!(is_watched_port_in(12_000, block), "first port of the block");
+        assert!(is_watched_port_in(12_019, block), "last port of the block");
+        assert!(!is_watched_port_in(12_020, block), "one past the block");
+        assert!(
+            is_watched_port_in(11_435, block),
+            "the default window stays watched beside a claimed block"
+        );
+        assert_eq!(claimed_block_note_for(block), ", 12000-12019");
+    }
+
+    #[test]
+    fn an_unclaimed_lane_watches_only_the_default_window_and_names_no_block() {
+        let block = PortBlock::parse_below(None, 32_768).expect("unset is the unclaimed layout");
+        assert!(is_watched_port_in(11_535, block));
+        assert!(!is_watched_port_in(11_536, block));
+        assert_eq!(claimed_block_note_for(block), "");
+    }
 
     /// A real `/proc/net/tcp` shape (ports in hex: 2CAB is 11435, 2CAC 11436,
     /// 1F41 8001), with the rows that must be left out: an unrelated port, a port
