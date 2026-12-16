@@ -873,3 +873,22 @@ Feature: Runtime configuration
     And the refusal says no GPU target was detected and points at `rocm diagnose`
     And the refusal quotes what `rocm diagnose` ranks first on that host
     And the refusal asked no question and still failed
+
+  # The install's own output ends in a device check, which shows that torch can
+  # open a GPU, and runtime-01 reads the manifest only for the compiler toolchain.
+  # Nothing asked a fresh runtime what someone using the SDK asks first: does
+  # `rocm_sdk` report a version and the GPU targets it carries, does it find the
+  # HIP and hipBLAS libraries as files on disk, does the manifest say the SDK
+  # imported and name the distributions it is made of, and are PyTorch and the SDK
+  # distributions installed in the runtime's interpreter. The Thens read that
+  # interpreter and the manifest, not the text the install printed, so they hold
+  # when that text is reworded. A real SDK install on a GPU host, on the serialized
+  # nightly lanes with runtime-01.
+  @id:runtime-install-sdk-leaves-a-working-sdk @requires-gpu @nightly
+  Scenario: runtime-39 - A freshly installed SDK runtime resolves its libraries and records what it holds
+    Given a machine with no CLI-managed runtimes
+    When the user installs the SDK
+    Then the runtime's SDK reports a version and its GPU targets
+    And the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk
+    And the runtime's manifest records a working SDK probe and the SDK distributions it installed
+    And the runtime holds torch, torchvision, torchaudio and the SDK distributions

@@ -26,6 +26,10 @@ Where to read about the lanes:
   ([nightly-on-the-queue.md](nightly-on-the-queue.md)).
 - [`e2e_prewarm.rs`](../xtask/src/e2e_prewarm.rs): the runtime a lane installs
   once and shares between its scenarios.
+- [`gpu_rerun_rate.rs`](../xtask/src/gpu_rerun_rate.rs): since no lane blocks
+  the queue, re-running one there is never needed to land a pull request;
+  `cargo xtask gpu-rerun-rate` counts how often it happens anyway, against the
+  5% target its module comment names.
 - The [E2E README](../tests/e2e-cucumber/README.md): how a lane decides which
   scenarios apply to its host.
 

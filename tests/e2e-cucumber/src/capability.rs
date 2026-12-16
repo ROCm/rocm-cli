@@ -1000,7 +1000,27 @@ fn run_probe_bounded(
         .chain(args.iter().map(|a| (*a).to_owned()))
         .collect::<Vec<_>>()
         .join(" ");
-    classify_finished(&command, output_within(cmd, timeout, grace), timeout, grace)
+    probe_command(&command, cmd, timeout, grace)
+}
+
+/// Run `command` under the probe deadline and return its stdout, or why there
+/// is none.
+///
+/// [`output_within`] then [`classify_finished`], naming `label` in the error.
+/// For a step that runs something other than `rocm`, such as a runtime's
+/// interpreter, where a hang would otherwise stall the lane.
+pub fn probe_command(
+    label: &str,
+    command: std::process::Command,
+    timeout: std::time::Duration,
+    grace: std::time::Duration,
+) -> Result<String, ProbeError> {
+    classify_finished(
+        label,
+        output_within(command, timeout, grace),
+        timeout,
+        grace,
+    )
 }
 
 /// How often [`output_within`] checks whether the child has exited.
@@ -1009,7 +1029,7 @@ const PROBE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_milli
 /// How long [`output_within`] waits, after the child exited or was killed, for
 /// its output pipes to close. Only a process it started that inherited a pipe
 /// and outlives it can hold one open past this.
-const PROBE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+pub const PROBE_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A pipe being read on its own thread into a buffer the caller can read at any
 /// time, so bytes read before a timeout or a stuck drain are not lost.
