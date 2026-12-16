@@ -410,6 +410,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {

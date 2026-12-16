@@ -526,7 +526,7 @@ fn distro(examination: &Examination) -> String {
 /// in the same way [`ReadOutcome`] keeps an unreadable report apart from an
 /// absent one.
 ///
-/// The one exception is a distribution's own package on Linux, which has no root
+/// The one exception is a distribution's own package (detected on Linux only), which has no root
 /// to name: `distro_sdk_installed` shows it is there, whatever the install-method
 /// label says.
 ///

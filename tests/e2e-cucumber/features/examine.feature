@@ -1408,3 +1408,28 @@ Feature: GPU detection and system inspection
     And the machine also has a ROCm install whose version cannot be read
     When the user asks that machine for its versions
     Then the version output names the install and says its version is unknown
+
+  # A package whose version cannot be read is still the distribution's SDK, and the
+  # inspection says so without inventing a version.
+  @id:examine-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-97 - A distribution SDK whose version cannot be read is reported without a version
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    When the user inspects that machine in full detail
+    Then the inspection reports the distribution's SDK without a version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-version-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-98 - The version command reports a distribution SDK whose version cannot be read
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    When the user asks that machine for its versions
+    Then the version output names the distribution's SDK and says its version is unknown
+
+  # `rocm <request>` answers a plain question about ROCm from the same detection.
+  # With the CLI's own runtime ready and active, it says which one is in use rather
+  # than leaving the distribution's SDK to be mistaken for it.
+  @id:examine-plain-answer-separates-the-managed-runtime-from-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-99 - A plain question about ROCm separates the managed runtime from the distribution's SDK
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And a ready managed ROCm runtime is active
+    When the user asks in plain words what ROCm is installed
+    Then the answer says the managed runtime is in use and not the distribution's SDK

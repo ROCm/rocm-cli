@@ -662,16 +662,20 @@ async fn assert_reports_legacy_version(world: &mut E2eWorld) {
     );
 }
 
+/// Whether the summary greets the machine with the bare "no installs" line.
+fn says_nothing_installed(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "No ROCm installs saved yet")
+}
+
 #[then("the inspection does not claim nothing is installed")]
 async fn assert_does_not_claim_empty(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
     // The summary line counted only CLI-managed runtimes, so a machine with ROCm
     // already installed was greeted with a bare "No ROCm installs saved yet".
-    let claims_empty = output
-        .lines()
-        .any(|line| line.trim() == "No ROCm installs saved yet");
     assert!(
-        !claims_empty,
+        !says_nothing_installed(output),
         "an install was detected, so the summary must not say there is none:\n{output}"
     );
 }
@@ -967,9 +971,7 @@ async fn assert_reports_no_sdk(world: &mut E2eWorld) {
 async fn assert_reports_nothing_installed(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
     assert!(
-        output
-            .lines()
-            .any(|line| line.trim() == "No ROCm installs saved yet"),
+        says_nothing_installed(output),
         "a machine with no SDK must still be told so:\n{output}"
     );
 }
@@ -982,6 +984,58 @@ async fn user_asks_planted_machine_for_versions(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
+}
+
+#[then("the inspection reports the distribution's SDK without a version")]
+async fn assert_reports_unversioned_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert!(
+        output.contains("ROCm installed from the distribution"),
+        "the summary must say the SDK is installed from the distribution:\n{output}"
+    );
+    assert!(
+        field_value(output, "legacy_rocm_version") == Some("<unknown>"),
+        "no version can be named:\n{output}"
+    );
+}
+
+#[then("the version output names the distribution's SDK and says its version is unknown")]
+async fn assert_version_names_unversioned_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert_eq!(
+        output.lines().find(|line| line.starts_with("ROCm SDK:")),
+        Some("ROCm SDK: installed from the distribution (version unknown)"),
+        "`rocm version` must report the unversioned distribution SDK:\n{output}"
+    );
+}
+
+#[given("a ready managed ROCm runtime is active")]
+async fn setup_active_managed_runtime(world: &mut E2eWorld) {
+    crate::e2e::comfyui_steps::plant_active_ready_runtime(world);
+    // The planted runtime would otherwise make the run look up updates.
+    crate::e2e::comfyui_steps::disable_startup_update_check(world);
+}
+
+#[when("the user asks in plain words what ROCm is installed")]
+async fn user_asks_in_plain_words(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["what ROCm is installed on this machine?"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the answer says the managed runtime is in use and not the distribution's SDK")]
+async fn assert_answer_separates_runtime_from_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert!(
+        output.contains("ROCm/TheRock: installed and active for ROCm CLI"),
+        "the managed runtime must be reported as active:\n{output}"
+    );
+    assert!(
+        output.contains("not the distribution-packaged ROCm SDK on this host"),
+        "the answer must separate the managed runtime from the distribution's SDK:\n{output}"
+    );
 }
 
 #[then("the version output names the SDK and its version as installed from the distribution")]
