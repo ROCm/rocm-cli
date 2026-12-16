@@ -728,7 +728,12 @@ mod tests {
         assert!(summary.paths.is_empty(), "it has no root to name");
         assert_eq!(summary.version.as_deref(), Some("7.1.0"));
         assert_eq!(summary.distro_sdk, Some(distro_sdk(Some("7.1.0"))));
-        assert!(summary.detail.is_some());
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some(
+                "ROCm installed from the distribution's packages is reported for compatibility only; rocm-cli manages TheRock runtimes separately"
+            )
+        );
     }
 
     #[test]

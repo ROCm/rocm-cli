@@ -27,9 +27,9 @@
 //! repository nor a ROCm root under `/opt` is a reason to doubt it: a machine can
 //! have the distribution's SDK beside either, and both are reported.
 //!
-//! One detector, read by both `rocm examine` (the summary and the examination) and
-//! the examination `rocm diagnose` reasons over, so the two cannot disagree about
-//! whether an SDK is there. It only reports; nothing here installs or changes a
+//! One detector, read by `rocm examine` (the summary and the examination), by the
+//! examination `rocm diagnose` reasons over, and by `rocm version`, so they cannot
+//! disagree about whether an SDK is there. It only reports; nothing here installs or changes a
 //! package.
 
 use crate::probe_exec::{MEDIUM, run, which};
@@ -84,12 +84,20 @@ impl DistroSdk {
 /// distribution's. Debian family first: a host with both has `rpm` only as a
 /// tool, and `dpkg` is its package manager.
 pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
-    // WSL runs the Linux build. Anywhere else a package record, or an `rpm` from
-    // Cygwin or MSYS, is not a distribution's ROCm.
-    if !cfg!(target_os = "linux") {
+    detect_distro_sdk_on(cfg!(target_os = "linux"), query_rpm)
+}
+
+/// [`detect_distro_sdk`] with the platform and the `rpm` answer supplied. WSL runs
+/// the Linux build; anywhere else a package record, or an `rpm` from Cygwin or
+/// MSYS, is not a distribution's ROCm.
+pub(crate) fn detect_distro_sdk_on(
+    is_linux: bool,
+    rpm_query: impl FnOnce() -> Option<String>,
+) -> Option<DistroSdk> {
+    if !is_linux {
         return None;
     }
-    detect_distro_sdk_with(query_rpm)
+    detect_distro_sdk_with(rpm_query)
 }
 
 /// [`detect_distro_sdk`] with the `rpm` answer supplied, so a test can say what the
@@ -384,5 +392,31 @@ mod tests {
 
         assert_eq!(sdk.package, "librocm-core1");
         assert_eq!(sdk.version.as_deref(), Some("7.1.0"));
+    }
+
+    /// Off Linux nothing is reported even with a dpkg record under the host root
+    /// and an rpm answer both present; on Linux the same fixtures are found.
+    /// Removing the gate turns the `false` arm into `Some`.
+    #[cfg(feature = "e2e-test-hooks")]
+    #[test]
+    fn nothing_is_reported_off_linux_whatever_the_host_holds() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+        std::fs::write(
+            root.path().join("var/lib/dpkg/status"),
+            stanza("librocm-core1", "install ok installed", "7.1.0-0ubuntu1"),
+        )
+        .expect("write dpkg status");
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        let rpm = || Some("rocm-core 7.1.1 Fedora Project\n".to_owned());
+
+        assert_eq!(detect_distro_sdk_on(false, rpm), None);
+        assert!(detect_distro_sdk_on(true, rpm).is_some());
     }
 }
