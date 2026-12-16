@@ -584,7 +584,7 @@ fn resolve_pip_runtime_for_check(
         )? {
             PipRuntimePlan::Resolved(resolution) => Ok(resolution),
             PipRuntimePlan::NeedsUv(_) => bail!(
-                "the latest ROCm 10 version needs uv, which is not installed; the startup check does not download it (`rocm update --check` does)"
+                "the latest ROCm 10 version needs uv, which is not installed; the startup check does not download it (`rocm update` does)"
             ),
         },
     }
