@@ -62,9 +62,22 @@ pub fn check_chat_output(output: &str) -> Result<(), String> {
 }
 
 /// Whether a tools-on chat turn ran at least one ROCm check and listed it: the
-/// "ROCm checks used" block is there and does not say none was requested.
+/// "ROCm checks used" block is there, does not say none was requested, and has a
+/// row under its heading.
+///
+/// The CLI prints the heading on a line of its own and then one row per tool call
+/// at two spaces of indent, so a row is the line right under the heading that
+/// starts with two spaces and then text (`append_chat_tool_results` in
+/// `apps/rocm/src/chat/turn.rs`).
 pub fn check_tool_results_listed(output: &str) -> Result<(), String> {
-    if !output.contains(TOOL_RESULTS_HEADING) {
+    let lines: Vec<&str> = output.lines().collect();
+    let headings: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim_end() == TOOL_RESULTS_HEADING)
+        .map(|(index, _)| index)
+        .collect();
+    if headings.is_empty() {
         return Err(format!(
             "the chat output has no `{TOOL_RESULTS_HEADING}` block"
         ));
@@ -72,6 +85,17 @@ pub fn check_tool_results_listed(output: &str) -> Result<(), String> {
     if output.contains(NO_TOOL_REQUESTED) {
         return Err(format!(
             "the `{TOOL_RESULTS_HEADING}` block says `{NO_TOOL_REQUESTED}`"
+        ));
+    }
+    let has_row = headings.iter().any(|&heading| {
+        lines.get(heading + 1).is_some_and(|line| {
+            line.strip_prefix("  ")
+                .is_some_and(|row| row.starts_with(|c: char| !c.is_whitespace()))
+        })
+    });
+    if !has_row {
+        return Err(format!(
+            "the `{TOOL_RESULTS_HEADING}` block lists no check: no row under its heading"
         ));
     }
     Ok(())
@@ -440,6 +464,53 @@ mod tests {
         let none = "chat response\n\nROCm checks used\n  none requested\n";
         assert!(check_tool_results_listed(none).is_err());
         assert!(check_tool_results_listed("chat response\n\nhello").is_err());
+    }
+
+    #[test]
+    fn the_heading_alone_is_not_a_listed_check() {
+        // `append_chat_tool_results` in `apps/rocm/src/chat/turn.rs` prints the
+        // heading, then one row per tool call at two spaces (`<label>: done`,
+        // `<label>: reported an error`, `<label>: needs your review`), each
+        // followed by its detail at four. Nothing under the heading, or only
+        // something that is not a row, lists no check.
+        let cases = [
+            (
+                "the heading ends the output",
+                "chat response\n\nROCm checks used\n",
+            ),
+            (
+                "a blank line follows",
+                "ROCm checks used\n\nchat response\n",
+            ),
+            (
+                "an unindented line follows",
+                "ROCm checks used\nchat response\n",
+            ),
+            (
+                "only a detail follows",
+                "ROCm checks used\n    stray detail\n",
+            ),
+            (
+                "the heading is inside a sentence",
+                "see the ROCm checks used above\n  x: done\n",
+            ),
+        ];
+        for (what, output) in cases {
+            assert!(check_tool_results_listed(output).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_row_under_the_heading_lists_a_check() {
+        for row in [
+            "  Model catalog: done\n    detail",
+            "  Model catalog: reported an error",
+            "  Install ROCm: needs install folder\n    not run: choose an install folder",
+            "  Remove ROCm: needs your review",
+        ] {
+            let output = format!("chat response\n\nROCm checks used\n{row}\n");
+            assert_eq!(check_tool_results_listed(&output), Ok(()), "{row}");
+        }
     }
 
     #[test]
