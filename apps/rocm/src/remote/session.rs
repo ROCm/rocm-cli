@@ -180,12 +180,19 @@ impl RemoteSessionRecord {
     /// A plain write is not atomic, so two serves racing on the same machine and
     /// port, or a crash part-way through, could leave a half-written record that
     /// `load_all` refuses to act on, so `status` and `stop` could not reach a
-    /// session whose model is running and whose endpoint is published. The
-    /// shared writer stages the bytes beside the record under a name no other
-    /// writer picks, flushes them, renames them over the record and, on Unix,
-    /// flushes the directory, so a reader sees the old record or the new one and
-    /// a crash leaves one of the two. It removes its staging file when the
-    /// publish fails.
+    /// session whose model is running and whose endpoint is published.
+    ///
+    /// The shared writer, `rocm_core::atomic_write::write_file_atomically`,
+    /// narrows that. It reserves a staging file beside the record that no other
+    /// writer shares (`stage_file_for_atomic_publish_with_writer`), flushes it
+    /// before the rename (`write_then_flush`) and renames it over the record, so
+    /// a reader sees the old record or the new one, bar the Windows case below.
+    /// After the rename it flushes the directory on Unix only, and ignores a
+    /// failure to do so (`sync_parent_dir`), so a power loss is not guaranteed
+    /// to leave the new record. When the publish fails it removes the staging
+    /// file, except where a partial replacement on Windows took the record away
+    /// and the retry failed too: it then keeps the staging file and returns
+    /// `KeptReplacement` (`publish_staged_file_with_dir_sync`).
     fn write_with(
         &self,
         paths: &AppPaths,
