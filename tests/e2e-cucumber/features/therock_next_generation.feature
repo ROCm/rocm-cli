@@ -407,3 +407,20 @@ Feature: TheRock "next" ROCm 10 install layout
     Then the command succeeds and lists the runtime
     And the startup update check recorded that it needs uv instead of downloading it
     And nothing was downloaded or prepared
+
+  # The other polarity of therock-next-25, as runtime-27 is of runtime-28: a `uv`
+  # that is already installed is used, so going without one when there is none
+  # does not become going without always. The recording `uv` is the one named by
+  # `ROCM_CLI_UV_BINARY`, so it counts as present, and its log shows the one
+  # `uv pip compile` the check ran. The record carries the verdict that the
+  # planted runtime is behind the index, which a check that skipped the step or
+  # failed after it would not.
+  @id:therock-next-26-startup-update-check-uses-the-uv-that-is-present @requires-os:linux
+  Scenario: therock-next-26 - A command run on a host with a ROCm 10 runtime and a uv installed still gets the startup update check's verdict
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And a registered ROCm 10 wheel runtime with a grouped family
+    When the user lists the runtimes with the startup update check on
+    Then the command succeeds and lists the runtime
+    And the startup update check recorded that the runtime is behind the index, using the uv that was present

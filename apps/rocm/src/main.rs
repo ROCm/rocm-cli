@@ -686,8 +686,7 @@ pub(crate) struct ChatInferenceParams {
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
     // reports and reclaims disk, and the startup update check writes its own
-    // record to the cache and asks the network (and on the ROCm 10 layout can
-    // fetch `uv`), which a disk report should not.
+    // record to the cache and asks the network, which a disk report should not.
     if !matches!(
         cli.command,
         Some(
