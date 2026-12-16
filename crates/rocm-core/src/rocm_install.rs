@@ -38,9 +38,8 @@ pub struct LegacyRocmSummary {
     /// it, so a machine reports one of three states: a path install only (`paths`
     /// set, this `None`), the distribution's package only (`paths` empty, this
     /// set), or both, each with its own version. An rpm package whose vendor is AMD
-    /// is AMD's install and not this one. Defaulted for the same reason as
-    /// `version`.
-    #[serde(default)]
+    /// is AMD's install and not this one. A snapshot saved before this field
+    /// existed reads it as `None`, as serde does for any absent `Option`.
     pub distro_sdk: Option<DistroSdk>,
 }
 
@@ -250,8 +249,14 @@ pub(crate) fn rocm_install_version(root: &Path) -> Option<String> {
 /// Pull `X.Y[.Z]` out of a `rocm-X.Y.Z` path component.
 fn extract_rocm_version(path: &str) -> Option<String> {
     let idx = path.find("rocm-")?;
-    let tail = &path[idx + "rocm-".len()..];
-    let version: String = tail
+    leading_release(&path[idx + "rocm-".len()..])
+}
+
+/// The leading dotted numeric release of `text` (`7.1.0` of `7.1.0-0ubuntu1`),
+/// or `None` when it has no dot. Shared by the directory-name and the package
+/// version readers so they cannot disagree on a suffix.
+pub(crate) fn leading_release(text: &str) -> Option<String> {
+    let version: String = text
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
@@ -775,8 +780,9 @@ mod tests {
     }
 
     /// The summary reads the distribution's package record through the simulated
-    /// host root, the same one the examination reads. Skipped where the machine
-    /// running the test has a ROCm root of its own.
+    /// host root, the same one the examination reads. The ROCm root search reads
+    /// the runner itself, so what the status says follows whether the runner has
+    /// a root of its own; the package is read either way.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
     fn the_summary_reads_the_distribution_sdk_under_the_simulated_host_root() {
@@ -794,14 +800,23 @@ mod tests {
         let _guard = HOST_ROOT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !discover_rocm_installs().is_empty() {
-            return;
-        }
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
         let summary = detect_legacy_rocm_summary();
 
-        assert_eq!(summary.status, "detected_distro");
-        assert_eq!(summary.version.as_deref(), Some("7.1.0"));
+        assert_eq!(
+            summary
+                .distro_sdk
+                .as_ref()
+                .and_then(|sdk| sdk.version.as_deref()),
+            Some("7.1.0"),
+            "the package is read through the host root"
+        );
+        if summary.found_by_path() {
+            assert_eq!(summary.status, "detected_unmanaged");
+        } else {
+            assert_eq!(summary.status, "detected_distro");
+            assert_eq!(summary.version.as_deref(), Some("7.1.0"));
+        }
     }
 
     #[test]

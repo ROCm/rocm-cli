@@ -419,6 +419,12 @@ pub struct Examination {
     pub rocminfo_status: String,
     pub hip_libs_on_ld_path: Option<bool>,
     pub rocm_repos_seen: Vec<String>,
+    /// The ROCm Core SDK package a distribution installed is present, whatever
+    /// `rocm_install_method` says: an AMD repository marker decides that label
+    /// first, so it cannot carry this. `#[serde(default)]` keeps an examination
+    /// from a CLI that predates the field readable for `rocm remote doctor`.
+    #[serde(default)]
+    pub distro_sdk_installed: bool,
 
     // Code object manager (Linux). HIP compiles device code at run time through
     // `libamd_comgr`, and a machine can hold more than one copy -- a system ROCm
@@ -631,6 +637,7 @@ impl Default for Examination {
             rocminfo_status: String::new(),
             hip_libs_on_ld_path: None,
             rocm_repos_seen: Vec::new(),
+            distro_sdk_installed: false,
             comgr_paths: Vec::new(),
             comgr_selected: None,
             comgr_version: String::new(),
@@ -1002,6 +1009,10 @@ mod tests {
             "rocminfo_status",
             "hip_libs_on_ld_path",
             "rocm_repos_seen",
+            // CLI addition beyond examine.py, added deliberately: a distribution's
+            // SDK package is there, which `rocm_install_method` cannot say beside
+            // an AMD repository marker.
+            "distro_sdk_installed",
             // CLI additions beyond examine.py, added deliberately: which copies
             // of the code object manager library the machine holds, and which
             // one would load. examine.py never looked, which is why a second
@@ -1110,6 +1121,20 @@ mod tests {
         let back: Examination = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.os_family, e.os_family);
         assert_eq!(back.framework, e.framework);
+    }
+
+    /// A plain `bool` has no absent state, so without `#[serde(default)]` an
+    /// examination from a CLI that predates `distro_sdk_installed` would not load.
+    #[test]
+    fn an_examination_without_distro_sdk_installed_still_loads_as_false() {
+        let mut value = serde_json::to_value(Examination::default()).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("distro_sdk_installed")
+            .expect("the field is serialized");
+        let back: Examination = serde_json::from_value(value).expect("an older examination loads");
+        assert!(!back.distro_sdk_installed);
     }
 
     #[test]

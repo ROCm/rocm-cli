@@ -131,6 +131,7 @@ fn probe_rocm_install_from(
     runtime_package_method: impl FnOnce() -> Option<&'static str>,
 ) {
     let distro_sdk = record_install(e, install, distro_sdk);
+    e.distro_sdk_installed = distro_sdk;
     record_install_method(e, distro_sdk, runtime_package_method);
 }
 

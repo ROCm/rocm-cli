@@ -174,12 +174,7 @@ fn rocm_release_of_package_version(version: &str) -> Option<String> {
         .split_once(':')
         .filter(|(epoch, _)| epoch.chars().all(|c| c.is_ascii_digit()))
         .map_or(version, |(_, rest)| rest);
-    let release: String = version
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let release = release.trim_matches('.');
-    release.contains('.').then(|| release.to_owned())
+    crate::rocm_install::leading_release(version)
 }
 
 #[cfg(test)]

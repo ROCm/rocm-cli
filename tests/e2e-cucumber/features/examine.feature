@@ -1390,3 +1390,21 @@ Feature: GPU detection and system inspection
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     When the user asks that machine for its versions
     Then the version output names the SDK and its version as installed from the distribution
+
+  # A ROCm root a person put under `/opt` and the distribution's package are two
+  # installs, and the version command names both rather than one in place of the other.
+  @id:examine-version-reports-a-path-install-beside-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-95 - The version command reports a pre-existing install and the distribution's SDK together
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine also has a ROCm install that was not set up by the CLI
+    When the user asks that machine for its versions
+    Then the version output names both the pre-existing install and the distribution's SDK
+
+  # An install whose version cannot be read is still an install, and the version
+  # command says so, not that none was found.
+  @id:examine-version-reports-a-path-install-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-96 - The version command reports a pre-existing install whose version cannot be read
+    Given a machine with no ROCm Core SDK installed
+    And the machine also has a ROCm install whose version cannot be read
+    When the user asks that machine for its versions
+    Then the version output names the install and says its version is unknown

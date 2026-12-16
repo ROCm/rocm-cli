@@ -985,6 +985,44 @@ async fn assert_version_names_distro_sdk(world: &mut E2eWorld) {
     );
 }
 
+#[given("the machine also has a ROCm install whose version cannot be read")]
+async fn setup_path_install_with_no_version(world: &mut E2eWorld) {
+    world.plant_unmanaged_rocm();
+    let root = world.legacy_rocm_path.clone().expect("no install planted");
+    std::fs::write(root.join(".info").join("version"), "").expect("empty the version marker");
+}
+
+#[then("the version output names both the pre-existing install and the distribution's SDK")]
+async fn assert_version_names_both(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("ROCm SDK:"))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with("ROCm SDK: 6.0.0 (unmanaged install at ")
+            && line.ends_with(&format!("); {version} (installed from the distribution)")),
+        "`rocm version` must name both installs:\n{output}"
+    );
+}
+
+#[then("the version output names the install and says its version is unknown")]
+async fn assert_version_names_unversioned_install(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("ROCm SDK:"))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with("ROCm SDK: unmanaged install at ") && line.ends_with("(version unknown)"),
+        "`rocm version` must name an install whose version is unknown:\n{output}"
+    );
+}
+
 // ── Machine-readable inspection ────────────────────────────────────
 
 /// The verdict field `examine --json` carries, and the one the harness's own
