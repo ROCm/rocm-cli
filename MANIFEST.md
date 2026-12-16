@@ -752,8 +752,10 @@ When `rocm comfyui install` is run, the CLI downloads the ComfyUI source as a
 tarball of the upstream `master` branch from
 `https://github.com/comfyanonymous/ComfyUI/archive/refs/heads/master.tar.gz`
 and extracts it into the rocm-cli managed data directory. The Python packages
-named in its `requirements.txt` are then installed through `uv` from the
-indexes described above. The archive is not
+named in its `requirements.txt`, except `torch`, `torchvision` and `torchaudio`
+(which stay at the runtime's installed versions), are then installed through
+`uv` from its default package index, public PyPI unless the user's `uv`
+configuration says otherwise. The archive is not
 pinned to a tag or commit, so its content changes whenever upstream's `master`
 does, and rocm-cli checks no digest or signature of it. A copy already
 downloaded into the managed `downloads` directory is reused instead of fetched
@@ -817,7 +819,9 @@ pinned to the running CLI's release. It downloads the release archive, its
 `.sha256` sidecar and its `.sig` signature from the GitHub releases of this
 repository (`https://github.com/ROCm/rocm-cli/releases/`) and checks the
 checksum and, against the release public key pinned in the script, the
-signature, on the remote. When that command fails for any
+signature, on the remote. The exception is a `pr-<number>` channel, which
+installs the unsigned bundle CI built for a pull request instead, with no
+signature check unless a key is supplied. When that command fails for any
 reason, the CLI fetches a release artifact for the remote's platform itself and
 pushes it, with the installer copy embedded in the binary.
 

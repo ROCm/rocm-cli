@@ -19,9 +19,9 @@
 //! `&str` constant of that name in the same file. Each URL is reduced to a
 //! [`source_key`] (its host, and for the code-hosting hosts the repository too,
 //! because `github.com` alone would excuse any repository), and each key must
-//! either appear in `MANIFEST.md` or be listed in [`NOT_A_DOWNLOAD`] with the
-//! reason it is not a download. `xtask/` is development tooling and is not
-//! read.
+//! either appear in the manifest's "Runtime-Downloaded Assets" section or be
+//! listed in [`NOT_A_DOWNLOAD`], for the files that name it, with the reason it
+//! is not a download. `xtask/` is development tooling and is not read.
 //!
 //! What this does **not** claim: it reads literals, so it cannot see a URL
 //! assembled at runtime, a host held in another file's constant, a host that is
@@ -36,8 +36,8 @@
 //! (`docs/release-trust.md`, "Version mapping"), so a hand-written number there
 //! goes stale at the first release.
 //!
-//! Bidirectional: a [`NOT_A_DOWNLOAD`] entry whose host no production literal
-//! uses any more fails too, so the list cannot outlive the code it excuses.
+//! Bidirectional: a [`NOT_A_DOWNLOAD`] entry for a file that no longer names its
+//! source fails too, so the list cannot outlive the code it excuses.
 
 #[cfg(test)]
 mod tests {
@@ -254,7 +254,14 @@ mod tests {
         // writes the entry; falling back to the bare host would let any other
         // mention of that host satisfy it.
         let named = path.len().min(*segments);
-        Some(format!("{host}/{}", path[..named].join("/")))
+        let known = path[..named].join("/");
+        // The trailing `/` of a short path stops a longer repository's mention
+        // (`github.com/ROCm/librocdxg`) from satisfying `github.com/ROCm`.
+        Some(if named < *segments {
+            format!("{host}/{known}{}", if known.is_empty() { "" } else { "/" })
+        } else {
+            format!("{host}/{known}")
+        })
     }
 
     /// The [`source_key`] of every `http(s)://` URL in `literal`.
@@ -510,6 +517,11 @@ mod tests {
         let section = downloads_section(manifest);
         assert!(!mentions(section, "github.com/ROCm/rocm-cli"));
         assert!(mentions(manifest, "github.com/ROCm/rocm-cli"));
+        let later = format!("{manifest}- see https://later.example-cdn.net/x\n");
+        assert!(!mentions(
+            downloads_section(&later),
+            "later.example-cdn.net"
+        ));
     }
 
     #[test]
@@ -523,6 +535,11 @@ mod tests {
         );
         assert_eq!(missing.len(), 1);
         assert_eq!(keys_in("https://github.com/"), ["github.com/"]);
+        assert_eq!(keys_in("https://github.com/ROCm"), ["github.com/ROCm/"]);
+        assert!(!mentions(
+            "https://github.com/ROCm/librocdxg/releases/",
+            "github.com/ROCm/"
+        ));
     }
 
     #[test]
@@ -561,6 +578,7 @@ mod tests {
 
     #[test]
     fn local_runtime_and_reserved_hosts_are_not_sources() {
+        assert!(keys_in("http://host:8000/v1").is_empty());
         for url in [
             "http://127.0.0.1:8188/x",
             "http://localhost/x",
