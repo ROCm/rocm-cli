@@ -221,8 +221,9 @@ fn spawn_lemond_unchecked(
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
     hide_child_console_window(&mut command);
-    command
-        .spawn()
+    // Through the host's start gate: a host being ended because its supervisor is
+    // gone starts no `lemond`, so none is left behind by the end of its tree.
+    rocm_core::supervisor_watch::start_child(|| command.spawn())
         .with_context(|| format!("failed to start {}", manifest.lemond.display()))
         .map(LemondChild::Child)
 }

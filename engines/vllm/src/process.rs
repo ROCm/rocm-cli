@@ -250,7 +250,11 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
     if status.success() {
         Ok(())
     } else {
-        std::process::exit(status.code().unwrap_or(1));
+        // Not `std::process::exit`: a host whose supervisor died is ending this
+        // server's tree, and the server's launcher exiting on `SIGTERM` is how that
+        // reaches this line. Leaving here would end the host, and the end of the
+        // tree with it, before a worker that ignores `SIGTERM` has been killed.
+        rocm_core::supervisor_watch::exit_process(status.code().unwrap_or(1));
     }
 }
 
@@ -353,7 +357,9 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         command.stderr(Stdio::from(log));
     }
 
-    command.spawn().map_err(|error| {
+    // Through the host's start gate: a host being ended because its supervisor is
+    // gone starts no server, so none is left behind by the end of its tree.
+    rocm_core::supervisor_watch::start_child(|| command.spawn()).map_err(|error| {
         let base = anyhow::Error::new(error).context(format!(
             "failed to spawn vLLM command {}",
             runtime.command.display()

@@ -475,8 +475,9 @@ fn serve_direct_llama_server_within(
     let vars = lemonade_process_environment_vars(&direct_env, parent)?;
     apply_environment_vars(&mut command, &vars);
     hide_child_console_window(&mut command);
-    let mut child = command
-        .spawn()
+    // Through the host's start gate, as `lemond`'s start is: a host being ended
+    // because its supervisor is gone starts no server.
+    let mut child = rocm_core::supervisor_watch::start_child(|| command.spawn())
         .with_context(|| format!("failed to start {}", server.display()))?;
     let mut steps = RealDirectServerSteps {
         request,

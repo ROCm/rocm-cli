@@ -682,11 +682,17 @@ pub(crate) fn run_builtin_engine_serve_http(
     state_path: PathBuf,
     log_path: Option<PathBuf>,
     engine_recipe: Option<EngineRecipeHint>,
+    supervisor: Option<&str>,
 ) -> Result<()> {
     // A host that `rocmd supervise` started ends its engine and itself when that
     // supervisor is gone; any other host is left alone. Before every branch
     // below, the scripted engine included, so none of them runs unwatched.
-    rocm_core::supervisor_watch::watch_supervisor_from_env();
+    if engine_follows_its_supervisor(engine) {
+        let (lost_service, lost_state) = (service_id.clone(), state_path.clone());
+        rocm_core::supervisor_watch::watch_supervisor(supervisor, move || {
+            record_supervisor_lost(&lost_service, &lost_state);
+        });
+    }
     // ROCMAI-541: short-circuit every real engine entirely when the
     // scripted-engine E2E hook is armed, so a scenario can exercise a managed
     // child that survives its early-startup liveness checks and then dies (or
@@ -701,6 +707,7 @@ pub(crate) fn run_builtin_engine_serve_http(
         if let Err(error) = &result {
             record_engine_serve_http_failure(&service_id, &state_path, log_path.as_deref(), error);
         }
+        rocm_core::supervisor_watch::wait_if_ending();
         return result;
     }
     // Not `?`: an unparseable policy is as much an engine failure as any other,
@@ -770,7 +777,53 @@ pub(crate) fn run_builtin_engine_serve_http(
     if let Err(error) = &result {
         record_engine_serve_http_failure(&service_id, &state_path, log_path.as_deref(), error);
     }
+    // An engine that ended because its supervisor is gone is being cleaned up by
+    // the watch, which exits the process when it is done: returning from here
+    // would end the process, and the cleanup with it, before a worker that
+    // ignores `SIGTERM` is killed.
+    rocm_core::supervisor_watch::wait_if_ending();
     result
+}
+
+/// Whether a host running `engine` ends itself when its supervisor is gone.
+///
+/// Every engine whose server is a process under the host does. AIM's is not: its
+/// server is a container that Docker owns, which ending the host's process tree
+/// does not reach, and its `serve_http` polls that container to record its exit,
+/// which a host that left would stop doing. AIM keeps its existing lifecycle until
+/// the watch can stop the container too.
+fn engine_follows_its_supervisor(engine: &str) -> bool {
+    engine != "aim"
+}
+
+/// What the watch records when it finds the supervisor gone, before it ends the
+/// engine: the engine's state file reads `failed`, unless the operator had asked
+/// for a stop.
+///
+/// `failed` is what the daemon's recovery restarts, and `rocm services list` adopts
+/// the engine's state file before it decides whether a service whose processes are
+/// gone is `stopped` (`load_managed_services` in `managed_service_status.rs`,
+/// where `refresh_managed_service_runtime_liveness` demotes a dead `running`
+/// record to `stopped`, which recovery skips). Without this a listing that ran
+/// between the supervisor's death and the daemon's next scan would turn a crash
+/// into a stop. A stop the operator asked for is left as it is
+/// ([`engine_stop_was_deliberate`]).
+fn record_supervisor_lost(service_id: &str, state_path: &Path) {
+    record_supervisor_lost_in(AppPaths::discover().ok().as_ref(), service_id, state_path);
+}
+
+/// [`record_supervisor_lost`] with the paths injected, for the reason
+/// [`engine_stop_was_deliberate_in`] is split out.
+fn record_supervisor_lost_in(paths: Option<&AppPaths>, service_id: &str, state_path: &Path) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "rocm: the supervisor of service {service_id} is gone; ending its engine"
+    );
+    if engine_stop_was_deliberate_in(paths, service_id, state_path) {
+        return;
+    }
+    let _ =
+        rocm_core::merge_json_state_file(state_path, &serde_json::json!({ "status": "failed" }));
 }
 
 /// Best-effort, platform-generic failure capture for
@@ -1044,6 +1097,7 @@ mod tests {
             state_path.clone(),
             Some(log_path.clone()),
             None,
+            None,
         )
         .expect_err("an unparseable device policy is an engine failure");
 
@@ -1172,6 +1226,74 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A supervisor that is gone leaves the engine's state file reading `failed`,
+    /// which is what the daemon's recovery restarts and what a `rocm services
+    /// list` that runs first adopts instead of demoting the record to `stopped`.
+    /// A stop the operator asked for, in either place it is recorded, is not
+    /// turned into a failure.
+    #[test]
+    fn a_lost_supervisor_records_a_failure_unless_a_stop_was_asked_for() {
+        let (root, paths) = test_paths("engine-ipc-supervisor-lost");
+        let state_path = root.join("engine-state.json");
+        fs::create_dir_all(&root).unwrap();
+        let status_of = || -> String {
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+            state["status"].as_str().unwrap_or_default().to_owned()
+        };
+
+        fs::write(&state_path, br#"{"status":"running","engine_pid":4242}"#).unwrap();
+        record_supervisor_lost_in(Some(&paths), "svc-lost", &state_path);
+        assert_eq!(status_of(), "failed");
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            state["engine_pid"], 4242,
+            "only the status is replaced, the rest of the engine's state stays"
+        );
+
+        fs::write(&state_path, br#"{"status":"stopping"}"#).unwrap();
+        record_supervisor_lost_in(Some(&paths), "svc-lost", &state_path);
+        assert_eq!(status_of(), "stopping", "an engine-recorded stop stands");
+
+        fs::write(&state_path, br#"{"status":"running"}"#).unwrap();
+        paths.ensure().unwrap();
+        let mut record = rocm_core::ManagedServiceRecord::new(
+            &paths,
+            "svc-lost-after-stop",
+            "lemonade",
+            "model-ref",
+            "canonical/model",
+            "127.0.0.1",
+            11_501,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        record.stop_requested_unix_ms = Some(1_234);
+        record.write().unwrap();
+        record_supervisor_lost_in(Some(&paths), "svc-lost-after-stop", &state_path);
+        assert_eq!(
+            status_of(),
+            "running",
+            "a stop marker on the manifest stands too"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Every engine whose server is a process under the host follows its
+    /// supervisor; AIM's server is a container that ending the host would leave
+    /// running, so it keeps its own lifecycle.
+    #[test]
+    fn only_an_engine_whose_server_is_under_the_host_follows_its_supervisor() {
+        assert!(engine_follows_its_supervisor("vllm"));
+        assert!(engine_follows_its_supervisor("lemonade"));
+        assert!(!engine_follows_its_supervisor("aim"));
     }
 
     /// The `unknown` filter, which nothing else can reach: its caller is an RPC

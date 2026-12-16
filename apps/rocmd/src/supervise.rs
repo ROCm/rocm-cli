@@ -213,13 +213,14 @@ fn supervise_service_on(
     // Tell the host who supervises it: a kill of this process from outside runs
     // no `Drop`, so the host ends its engine and itself when it sees this process
     // gone (`rocm_core::supervisor_watch`, started by `rocm`'s
-    // `run_builtin_engine_serve_http`).
-    command.env(
-        rocm_core::supervisor_watch::SUPERVISOR_ENV,
+    // `run_builtin_engine_serve_http`). An argument and not an environment
+    // variable: only this host is told, and nothing the host starts inherits it.
+    command.args([
+        rocm_core::supervisor_watch::SUPERVISOR_FLAG.to_owned(),
         rocm_core::supervisor_watch::encode_supervisor(&rocm_core::ProcessIdentity::capture(
             std::process::id(),
         )),
-    );
+    ]);
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn engine supervisor child for {engine}"))?;
@@ -921,7 +922,7 @@ thread_local! {
 /// external kill of the supervisor (a signal, the OOM killer) bypasses the
 /// guard too; the engine host covers that case from its side, ending its engine
 /// and itself when it sees the supervisor gone
-/// (`rocm_core::supervisor_watch::watch_supervisor_from_env`). The host is not
+/// (`rocm_core::supervisor_watch::watch_supervisor`). The host is not
 /// covered if it is killed as well.
 struct EngineChild<'a> {
     child: &'a mut std::process::Child,
@@ -2262,12 +2263,13 @@ mod tests {
     /// supervisor finishes by itself and nothing is left running. The test host
     /// is the only host the supervisor has, so no other `rocm` can be reached.
     ///
-    /// It also records the supervisor identity the engine host is handed, which
-    /// the host's watch on its supervisor reads
-    /// (`rocm_core::supervisor_watch::SUPERVISOR_ENV`): the same value as the
-    /// identity of this process, which is the supervisor here. The host's side
-    /// of that is `rocm_core::supervisor_watch`'s tests and the end-to-end
-    /// scenario that kills a supervisor.
+    /// It also reads the supervisor identity the engine host is handed on its
+    /// command line, which the host's watch on its supervisor reads
+    /// (`rocm_core::supervisor_watch::SUPERVISOR_FLAG`): the same value as the
+    /// identity of this process, which is the supervisor here, and not an
+    /// environment variable, which the engine's own processes would inherit. The
+    /// host's side of that is `rocm_core::supervisor_watch`'s tests and the
+    /// end-to-end scenario that kills a supervisor.
     #[cfg(target_os = "linux")]
     #[test]
     fn supervise_runs_the_engine_on_the_rocm_beside_rocmd() -> Result<()> {
@@ -2275,7 +2277,7 @@ mod tests {
         let tools = script_tools();
         let (root, paths) = temp_app_paths("supervise-engine-on-rocm");
         paths.ensure()?;
-        let supervisor_env = root.join("rocm-supervisor-env.txt");
+        let host_env = root.join("rocm-host-env.txt");
         let served = root.join("rocm-serve-args.txt");
         let asked = root.join("rocm-stdio-args.txt");
         let ready = serde_json::to_string(&rocm_engine_protocol::EngineResponseEnvelope::success(
@@ -2294,11 +2296,10 @@ mod tests {
             &tools,
             &format!(
                 "case \"$1\" in\n\
-                 __engine-serve-http)\n  printf '%s\\n' \"$@\" > '{served}'\n  printf '%s' \"${supervisor_env_name}\" > '{supervisor_env}'\n  exec '{sleep}' 2\n  ;;\n\
+                 __engine-serve-http)\n  printf '%s\\n' \"$@\" > '{served}'\n  export -p > '{host_env}'\n  exec '{sleep}' 2\n  ;;\n\
                  __engine-stdio)\n  printf '%s\\n' \"$@\" > '{asked}'\n  read -r _request\n  printf '%s\\n' '{ready}'\n  ;;\n\
                  *) exit 2 ;;\nesac\n",
-                supervisor_env_name = rocm_core::supervisor_watch::SUPERVISOR_ENV,
-                supervisor_env = supervisor_env.display(),
+                host_env = host_env.display(),
                 served = served.display(),
                 asked = asked.display(),
                 sleep = tools.sleep.display(),
@@ -2348,16 +2349,28 @@ mod tests {
         }
         let serve_args = fs::read_to_string(&served).unwrap_or_default();
         let stdio_args = fs::read_to_string(&asked).unwrap_or_default();
-        let handed_supervisor = fs::read_to_string(&supervisor_env).unwrap_or_default();
+        let host_env = fs::read_to_string(&host_env).unwrap_or_default();
         fs::remove_dir_all(&root).ok();
 
         assert_eq!(outcome, Ok(()), "the supervisor must finish cleanly");
-        assert_eq!(
-            rocm_core::supervisor_watch::parse_supervisor(&handed_supervisor),
-            Some(rocm_core::ProcessIdentity::capture(std::process::id())),
-            "the engine host must be told who its supervisor is: {handed_supervisor:?}"
-        );
         let serve_args: Vec<&str> = serve_args.lines().collect();
+        let flag = serve_args
+            .iter()
+            .position(|arg| *arg == rocm_core::supervisor_watch::SUPERVISOR_FLAG)
+            .unwrap_or_else(|| {
+                panic!("the engine host must be told who its supervisor is: {serve_args:?}")
+            });
+        assert_eq!(
+            serve_args
+                .get(flag + 1)
+                .and_then(|raw| rocm_core::supervisor_watch::parse_supervisor(raw)),
+            Some(rocm_core::ProcessIdentity::capture(std::process::id())),
+            "the identity after the flag is this process's, the supervisor here: {serve_args:?}"
+        );
+        assert!(
+            !host_env.contains("ROCM_ENGINE_SUPERVISOR"),
+            "the supervisor must not leak into the environment its host's processes inherit"
+        );
         assert_eq!(
             serve_args.get(..3),
             Some(&["__engine-serve-http", "llamacpp", service_id][..]),

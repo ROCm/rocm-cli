@@ -333,10 +333,7 @@ pub fn terminate_verified(
     // For a tree this binds each descendant PID to its own start-time, so a PID
     // recycled during the wait is never mistaken for a survivor.
     let members: Vec<ProcessIdentity> = if tree {
-        crate::process::process_tree_pids(id.pid)
-            .into_iter()
-            .map(ProcessIdentity::capture)
-            .collect()
+        crate::process::process_tree_identities(id.pid)
     } else {
         vec![*id]
     };
@@ -626,7 +623,7 @@ fn settle_roots_that_exited_alone(stops: &mut [RecordedPidStop]) {
 /// recorded identity is confirmed is ever reached by it.
 ///
 /// On Windows the descendants are taken separately, first. [`terminate_verified`]
-/// cannot walk a process tree there (`process_tree_pids` returns just the root),
+/// cannot walk a process tree there (`process_tree_identities` returns just the root),
 /// and the engine runs one level below the recorded PID, because the daemon
 /// launches it through an `__engine-serve-http` process: a root-only kill would
 /// leave the engine running and still holding the device.
@@ -1062,7 +1059,7 @@ pub fn process_start_ticks(_pid: u32) -> Option<u64> {
 /// look like a timeout. Detached engine processes are reparented to init and
 /// reaped promptly, so this mainly guards the reaped-by-us and slow-init cases.
 #[cfg(target_os = "linux")]
-fn process_has_exited(pid: u32) -> bool {
+pub(crate) fn process_has_exited(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_state_char(&stat) == Some('Z'),
         // No stat file: the process is gone; `process_is_running` handles the
@@ -1076,7 +1073,7 @@ fn process_has_exited(pid: u32) -> bool {
 // arm `const` would give the two platforms different signatures and push
 // `missing_const_for_fn` onto every caller in turn.
 #[allow(clippy::missing_const_for_fn)]
-fn process_has_exited(_pid: u32) -> bool {
+pub(crate) fn process_has_exited(_pid: u32) -> bool {
     false
 }
 
