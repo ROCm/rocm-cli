@@ -3066,6 +3066,15 @@ async fn failure_is_a_certificate_failure_not_a_conflict(world: &mut E2eWorld) {
     );
 }
 
+#[then("the failure does not suggest another channel or format")]
+async fn failure_does_not_suggest_another_channel_or_format(world: &mut E2eWorld) {
+    let out = output_and_errors(world);
+    assert!(
+        !out.contains("No complete compatible package stack") && !out.contains("--channel"),
+        "a certificate failure was answered with channel or format advice:\n{out}"
+    );
+}
+
 #[then("uv was asked to resolve the versions twice and the second try completed the preview")]
 async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
     let log = uv_log(world);

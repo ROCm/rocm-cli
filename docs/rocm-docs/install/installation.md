@@ -89,9 +89,10 @@ host keeps it. The `pip` and `uv` steps of an install read the same variables
 themselves. `rocmd` reads the environment it was started with.
 
 If the network re-signs HTTPS traffic with its own root certificate, the install
-fails with an untrusted-certificate (`UnknownIssuer`) error. See "Behind a
-corporate proxy" in [ROCm installation](../commands.md#rocm-installation) for
-the fix.
+fails with an untrusted-certificate (`UnknownIssuer`) error. Set `SSL_CERT_FILE`
+to a PEM file of trusted certificates, or `UV_SYSTEM_CERTS=true` to make `uv`
+use the operating system's store, and run it again. See "Behind a corporate
+proxy" in [ROCm installation](../commands.md#rocm-installation) for the details.
 
 ## Uninstall ROCm CLI
 

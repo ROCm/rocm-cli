@@ -915,6 +915,7 @@ Feature: Runtime configuration
     When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
     Then the install fails
     And the failure says the ROCm package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict
+    And the failure does not suggest another channel or format
     And the preview installed no runtime
     When the user previews again with UV_SYSTEM_CERTS set to true
     Then the preview requests the gfx1200 device extras
@@ -936,6 +937,7 @@ Feature: Runtime configuration
     When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
     Then the install fails
     And the failure names UV_NATIVE_TLS as the variable for an older uv
+    And the failure does not suggest another channel or format
     And the preview installed no runtime
     When the user previews again with UV_NATIVE_TLS set to true
     Then the preview requests the gfx1200 device extras

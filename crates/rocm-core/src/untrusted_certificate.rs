@@ -40,35 +40,42 @@ pub fn reports_untrusted_certificate(text: &str) -> bool {
 /// `windows` selects PowerShell syntax over `export`; it is a parameter so
 /// both forms are testable on any platform.
 pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) -> String {
-    let (bundle, system_store) = if windows {
+    let (bundle_line, system_store_line) = if windows {
         (
-            r#"$env:SSL_CERT_FILE = "C:\path\to\bundle.pem""#,
-            r#"$env:UV_SYSTEM_CERTS = "true""#,
+            r#"  $env:SSL_CERT_FILE = "C:\path\to\bundle.pem""#,
+            r#"  $env:UV_SYSTEM_CERTS = "true""#,
         )
     } else {
         (
-            "export SSL_CERT_FILE=/path/to/bundle.pem",
-            "export UV_SYSTEM_CERTS=true",
+            "  export SSL_CERT_FILE=/path/to/bundle.pem",
+            "  export UV_SYSTEM_CERTS=true",
         )
     };
-    match client {
-        CertificateClient::Uv => format!(
-            "uv could not verify a server's certificate (UnknownIssuer). A proxy or security \
-             product on your network is probably re-signing HTTPS traffic with its own root \
-             certificate. Run the command again with one of:\n  \
-             {bundle}   # PEM file: your system's CA bundle plus your organization's root; it \
-             replaces the certificates uv trusts\n  \
-             {system_store}   # if that root is installed in the operating system's store (uv \
-             older than 0.11: UV_NATIVE_TLS=true)"
-        ),
-        CertificateClient::RocmCli => format!(
-            "The ROCm CLI could not verify the server's certificate (UnknownIssuer). A proxy or \
-             security product on your network is probably re-signing HTTPS traffic with its own \
-             root certificate. Add your organization's root certificate to the operating \
-             system's certificate store, or run the command again with:\n  \
-             {bundle}   # PEM file: your system's CA bundle plus your organization's root"
-        ),
-    }
+    let lines = match client {
+        CertificateClient::Uv => vec![
+            "uv could not verify a server's certificate (UnknownIssuer). A proxy or security product on your",
+            "network is probably re-signing HTTPS traffic with its own root certificate. Run the command again",
+            "with one of these set.",
+            "",
+            "SSL_CERT_FILE names a PEM file with your system's CA bundle plus your organization's root",
+            "certificate; it replaces the certificates uv trusts:",
+            bundle_line,
+            "",
+            "UV_SYSTEM_CERTS makes uv trust the operating system's certificate store, where that root is",
+            "usually installed (uv older than 0.11: UV_NATIVE_TLS=true):",
+            system_store_line,
+        ],
+        CertificateClient::RocmCli => vec![
+            "The ROCm CLI could not verify the server's certificate (UnknownIssuer). A proxy or security",
+            "product on your network is probably re-signing HTTPS traffic with its own root certificate.",
+            "",
+            "Add your organization's root certificate to the operating system's certificate store, or run the",
+            "command again with SSL_CERT_FILE set. It names a PEM file with your system's CA bundle plus your",
+            "organization's root certificate:",
+            bundle_line,
+        ],
+    };
+    lines.join("\n")
 }
 
 /// `message` followed by a blank line and the guidance, when `text` reports an
@@ -137,6 +144,25 @@ mod tests {
         for windows in [false, true] {
             let text = untrusted_certificate_guidance(CertificateClient::Uv, windows);
             assert!(text.contains("UV_NATIVE_TLS=true"), "windows={windows}");
+        }
+    }
+
+    #[test]
+    fn every_guidance_line_is_short_and_carries_no_trailing_comment() {
+        for client in [CertificateClient::Uv, CertificateClient::RocmCli] {
+            for windows in [false, true] {
+                let text = untrusted_certificate_guidance(client, windows);
+                for line in text.lines() {
+                    assert!(
+                        line.chars().count() <= 100,
+                        "{client:?} windows={windows}: line over 100 characters: {line}"
+                    );
+                    assert!(
+                        !line.contains(" #"),
+                        "{client:?} windows={windows}: trailing comment on: {line}"
+                    );
+                }
+            }
         }
     }
 

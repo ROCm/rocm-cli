@@ -826,14 +826,27 @@ fn resolve_pip_runtime_plan(
         download_timeout_secs,
         &uv,
     )
-    .with_context(|| {
-        format!(
-            "failed to resolve TheRock {} wheel runtime from canonical source {}\n\n{}",
-            channel.as_str(),
-            source.index_url,
-            canonical_wheel_resolution_hint(channel)
-        )
+    .map_err(|error| {
+        let message =
+            wheel_resolution_failure_message(channel, &source.index_url, &format!("{error:#}"));
+        error.context(message)
     })
+}
+
+/// A certificate failure gets no channel or format hint: neither clears it.
+fn wheel_resolution_failure_message(
+    channel: TheRockChannel,
+    index_url: &str,
+    chain_text: &str,
+) -> String {
+    let headline = format!(
+        "failed to resolve TheRock {} wheel runtime from canonical source {index_url}",
+        channel.as_str()
+    );
+    if reports_untrusted_certificate(chain_text) {
+        return headline;
+    }
+    format!("{headline}\n\n{}", canonical_wheel_resolution_hint(channel))
 }
 
 /// `include_devel` reaches this far because version resolution, not only install
@@ -2160,6 +2173,39 @@ mod tests {
         if !runtime_is_windows() {
             assert!(hint.contains("--format tarball"));
         }
+    }
+
+    #[test]
+    fn a_certificate_failure_is_not_headlined_with_channel_or_format_advice() {
+        let message = wheel_resolution_failure_message(
+            TheRockChannel::Release,
+            "https://example.test/simple",
+            "could not read the ROCm X package metadata: invalid peer certificate: UnknownIssuer",
+        );
+        assert!(message.contains("failed to resolve TheRock"), "{message}");
+        assert!(message.contains("https://example.test/simple"), "{message}");
+        assert!(
+            !message.contains("No complete compatible package stack"),
+            "{message}"
+        );
+        assert!(!message.contains("--channel"), "{message}");
+    }
+
+    #[test]
+    fn any_other_failure_keeps_the_channel_and_format_advice() {
+        let message = wheel_resolution_failure_message(
+            TheRockChannel::Nightly,
+            "https://example.test/simple",
+            "No solution found when resolving dependencies",
+        );
+        assert_eq!(
+            message,
+            format!(
+                "failed to resolve TheRock nightly wheel runtime from canonical source \
+                 https://example.test/simple\n\n{}",
+                canonical_wheel_resolution_hint(TheRockChannel::Nightly)
+            )
+        );
     }
 
     // ---- who may fetch `uv`: the real resolution ---------------------------
