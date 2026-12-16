@@ -505,8 +505,16 @@ impl ManifestOverwrite {
 /// are written out explicitly, and a root the user cannot write to must not turn
 /// that into a failure.
 ///
-/// Neither file is written atomically; that is a separate piece of work shared
-/// with the other writers in the workspace.
+/// Both files go through the shared atomic writer
+/// ([`rocm_core::atomic_write::write_file_atomically`]): each is replaced in one
+/// step, never truncated first, so a full disk or a crash part-way through leaves
+/// the previous file as it was and a reader never sees half a manifest. A write
+/// that fails leaves no staged file behind, with the one exception that
+/// `rocm_core::atomic_write` describes: on Windows, a replace that fails
+/// part-way (another process holds the file open without delete sharing) can
+/// leave the new contents in a `.tmp-*` file the error names instead. The two
+/// files are still two separate replacements: the pair is not atomic, which is
+/// what the order above covers.
 pub(crate) fn write_runtime_manifest(
     paths: &AppPaths,
     manifest: &InstalledRuntimeManifest,
@@ -533,13 +541,22 @@ pub(crate) fn write_runtime_manifest(
         let already_current = fs::read(&local_manifest_path)
             .is_ok_and(|existing| install_root_manifest_is_current(&existing, &encoded));
         if !already_current {
-            fs::write(&local_manifest_path, &encoded)
+            // The atomic writer creates a missing parent folder; the install
+            // root is not its to create: a runtime whose folder is gone is not
+            // registered as an empty one.
+            if !manifest.install_root.is_dir() {
+                bail!(
+                    "failed to write {}: the install folder does not exist",
+                    local_manifest_path.display()
+                );
+            }
+            rocm_core::atomic_write::write_file_atomically(&local_manifest_path, &encoded)
                 .with_context(|| format!("failed to write {}", local_manifest_path.display()))?;
         }
     }
     // Last, because the registry entry is what registering a runtime means; see
     // the doc comment.
-    fs::write(&registry_path, &encoded)
+    rocm_core::atomic_write::write_file_atomically(&registry_path, &encoded)
         .with_context(|| format!("failed to write {}", registry_path.display()))?;
     Ok(())
 }
@@ -1309,11 +1326,115 @@ mod tests {
         Ok(())
     }
 
+    /// A manifest write that cannot stage its new file must leave the previous
+    /// file exactly as it was: both writes are
+    /// `rocm_core::atomic_write::write_file_atomically`, not a truncating
+    /// `fs::write`. Each target is tried in turn: its folder is made read-only
+    /// so staging the new file fails, and the old file, which stays writable
+    /// itself, must keep the old contents (a truncating write would succeed
+    /// through the writable file and change them). Removal of a staged file
+    /// after a failed publish is proved by
+    /// `failed_atomic_replace_preserves_destination_and_cleans_temp` in
+    /// `rocm_core::atomic_write`, not by this test. The install-root file is
+    /// written before the registry entry, so with its folder read-only the
+    /// registry is never reached. (Not asserted when the folder stays writable
+    /// regardless, as for an administrator. Unix only: a read-only folder does
+    /// not stop a Windows create.)
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_manifest_write_leaves_the_previous_files_intact() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        for target in ["registry entry", "install-root manifest"] {
+            let (root, paths) = test_paths("manifest-write-atomic");
+            let previous = manifest_in(&root, "release-wheel-gfx120X-all-7.13.0", false, None)?;
+            write_runtime_manifest(&paths, &previous, ManifestOverwrite::Replace)?;
+            let entry = runtime_manifest_path(&paths, &previous.runtime_key);
+            let local = previous.install_root.join(".rocm-cli-runtime.json");
+            let (file, dir) = if target == "registry entry" {
+                (
+                    entry.clone(),
+                    entry.parent().expect("entry has a parent").to_owned(),
+                )
+            } else {
+                (local.clone(), previous.install_root.clone())
+            };
+            let before = fs::read(&file)?;
+            let dir_files = fs::read_dir(&dir)?.count();
+
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))?;
+            let probe = dir.join(".probe");
+            let still_writable = fs::write(&probe, b"").is_ok();
+            let _ = fs::remove_file(&probe);
+
+            let changed = InstalledRuntimeManifest {
+                version: "7.14.0".to_owned(),
+                ..previous.clone()
+            };
+            let result = write_runtime_manifest(&paths, &changed, ManifestOverwrite::Replace);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+
+            if !still_writable {
+                let error = format!("{:#}", result.expect_err("the new file cannot be staged"));
+                assert!(error.contains("failed to write"), "{target}: {error}");
+                assert_eq!(
+                    fs::read(&file)?,
+                    before,
+                    "{target}: a failed write leaves the previous file byte for byte"
+                );
+                assert_eq!(
+                    fs::read_dir(&dir)?.count(),
+                    dir_files,
+                    "{target}: nothing is added to the folder"
+                );
+                let loaded = load_runtime_manifests(&paths)?;
+                assert_eq!(loaded.len(), 1, "{target}");
+                assert_eq!(loaded[0].version, previous.version, "{target}");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
+    /// The atomic writer creates a missing parent folder, which the plain write
+    /// it replaced did not. An install root that is gone when the manifest is
+    /// written (the runtime was removed between building it and registering
+    /// it) must stay an error, not be recreated empty and registered.
+    #[test]
+    fn a_missing_install_root_is_not_recreated_and_registered() -> Result<()> {
+        let (root, paths) = test_paths("manifest-missing-install-root");
+        let manifest = manifest_in(&root, "release-wheel-gfx120X-all-7.13.0", false, None)?;
+        fs::remove_dir_all(&manifest.install_root)?;
+
+        let error = format!(
+            "{:#}",
+            write_runtime_manifest(&paths, &manifest, ManifestOverwrite::Replace)
+                .expect_err("an install root that does not exist cannot be registered")
+        );
+        assert!(
+            error.contains("failed to write") && error.contains(".rocm-cli-runtime.json"),
+            "{error}"
+        );
+        assert!(
+            !manifest.install_root.exists(),
+            "the folder is not recreated"
+        );
+        assert!(
+            !runtime_manifest_path(&paths, &manifest.runtime_key).exists()
+                && load_runtime_manifests(&paths)?.is_empty(),
+            "nothing is registered"
+        );
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     /// Recovering a runtime from its own install-root manifest must not touch
     /// that file when it already holds what would be written, so a setup folder
     /// the user cannot write to does not turn a recovery into an error. The file
-    /// is made read-only: a write would fail where a skip succeeds. (Not
-    /// asserted when the file stays writable regardless, as for an
+    /// is made read-only: a write would fail where a skip succeeds. The write
+    /// replaces the file by renaming a staged copy over it, which a read-only
+    /// file alone does not stop on Unix, so the folder is made read-only there
+    /// too. (Not asserted when the file stays writable regardless, as for an
     /// administrator.)
     #[test]
     #[allow(clippy::permissions_set_readonly_false)]
@@ -1325,7 +1446,21 @@ mod tests {
         let mut permissions = fs::metadata(&local)?.permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&local, permissions.clone())?;
-        let still_writable = fs::OpenOptions::new().append(true).open(&local).is_ok();
+        #[cfg(unix)]
+        let install_root = manifest.install_root.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&install_root, fs::Permissions::from_mode(0o555))?;
+        }
+        #[allow(unused_mut)]
+        let mut still_writable = fs::OpenOptions::new().append(true).open(&local).is_ok();
+        #[cfg(unix)]
+        {
+            let probe = install_root.join(".probe");
+            still_writable |= fs::write(&probe, b"").is_ok();
+            let _ = fs::remove_file(&probe);
+        }
 
         let unchanged = write_runtime_manifest(&paths, &manifest, ManifestOverwrite::Replace);
         let changed = InstalledRuntimeManifest {
@@ -1334,6 +1469,11 @@ mod tests {
         };
         let rewritten = write_runtime_manifest(&paths, &changed, ManifestOverwrite::Replace);
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&install_root, fs::Permissions::from_mode(0o755))?;
+        }
         permissions.set_readonly(false);
         fs::set_permissions(&local, permissions)?;
         unchanged.context("an install root manifest that is already current is not rewritten")?;
