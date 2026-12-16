@@ -943,7 +943,8 @@ async fn try_preview_apply_pending_update(world: &mut E2eWorld) {
             "--runtime",
             NEXT_GROUPED_FAMILY_RUNTIME_KEY,
         ],
-    );
+    )
+    .await;
 }
 
 #[given("an untrusted ROCm 10 pip base override")]
@@ -1330,7 +1331,8 @@ async fn try_preview_unpinned_wheel_install(world: &mut E2eWorld) {
             RAW_ARCH,
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 /// A release pin below ROCm 10 is the one request that still reads the earlier
@@ -1703,7 +1705,8 @@ async fn preview_line_pinned_wheel_install(world: &mut E2eWorld) {
             "10.1",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.1")]
@@ -1723,7 +1726,8 @@ async fn try_preview_line_pinned_wheel_install(world: &mut E2eWorld) {
             "10.1",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0")]
@@ -1868,7 +1872,8 @@ async fn preview_line_pinned_tarball_install(world: &mut E2eWorld) {
             "10.1",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user tries to preview a tarball SDK install for arch gfx1200 pinned to ROCm 10.2")]
@@ -1888,7 +1893,8 @@ async fn try_preview_unpublished_line_tarball_install(world: &mut E2eWorld) {
             "10.2",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 7.14")]
@@ -1908,7 +1914,8 @@ async fn preview_canonical_line_pinned_wheel_install(world: &mut E2eWorld) {
             "7.14",
             "--dry-run",
         ],
-    );
+    )
+    .await;
 }
 
 #[when("the user previews a tarball SDK install for family gfx120X-all pinned to ROCm 10.0.0")]
@@ -2818,7 +2825,7 @@ async fn rerun_with_suggested_version(world: &mut E2eWorld) {
     args.extend(suggested.split_whitespace());
     args.push("--dry-run");
     arm_pip_fixture_env(world);
-    preview_ok(world, &args);
+    preview_ok(world, &args).await;
 }
 
 #[then(
@@ -2866,7 +2873,7 @@ async fn rerun_tarball_with_suggested_version(world: &mut E2eWorld) {
     args.extend(suggested.split_whitespace());
     args.push("--dry-run");
     point_at_tarball_fixtures(world);
-    preview_ok(world, &args);
+    preview_ok(world, &args).await;
 }
 
 #[then(
@@ -2997,7 +3004,7 @@ async fn preview_suggested_install_command(world: &mut E2eWorld) {
     let mut args = suggested.split_whitespace().skip(1).collect::<Vec<_>>();
     args.push("--dry-run");
     arm_pip_fixture_env(world);
-    preview_ok(world, &args);
+    preview_ok(world, &args).await;
 }
 
 #[then("the preview resolves ROCm 10.0.0 with the gfx1200 device extras and the toolchain")]
