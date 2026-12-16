@@ -184,25 +184,24 @@ fn examine_summary_lines(summary: &ExamineSummary) -> [String; 3] {
     };
     // An install the resolver found by path, and the distribution's own package,
     // which has no path to find: either, or both, is on the machine.
-    let found_by_path = summary.legacy_rocm.found_by_path();
-    let by_path = found_by_path.then(|| {
-        summary.legacy_rocm.version.as_deref().map_or_else(
-            || "existing ROCm install found, left unmanaged by design".to_owned(),
-            |version| format!("existing ROCm {version} found, left unmanaged by design"),
-        )
-    });
-    let from_distro = summary.legacy_rocm.distro_sdk.as_ref().map(|sdk| {
-        sdk.version.as_deref().map_or_else(
-            || "ROCm installed from the distribution, left unmanaged by design".to_owned(),
-            |version| {
-                format!("ROCm {version} installed from the distribution, left unmanaged by design")
-            },
-        )
-    });
-    let existing = match (by_path, from_distro) {
-        (Some(by_path), Some(from_distro)) => Some(format!("{by_path}; {from_distro}")),
-        (found, None) | (None, found) => found,
-    };
+    let existing = summary.legacy_rocm.describe_existing(
+        |_, version| {
+            version.map_or_else(
+                || "existing ROCm install found, left unmanaged by design".to_owned(),
+                |version| format!("existing ROCm {version} found, left unmanaged by design"),
+            )
+        },
+        |sdk| {
+            sdk.version.as_deref().map_or_else(
+                || "ROCm installed from the distribution, left unmanaged by design".to_owned(),
+                |version| {
+                    format!(
+                        "ROCm {version} installed from the distribution, left unmanaged by design"
+                    )
+                },
+            )
+        },
+    );
     let runtime = match (managed, existing) {
         (Some(managed), Some(existing)) => format!("{managed}; {existing}"),
         (Some(managed), None) => managed,

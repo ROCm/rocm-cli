@@ -52,6 +52,29 @@ impl LegacyRocmSummary {
     pub const fn found_by_path(&self) -> bool {
         !self.paths.is_empty()
     }
+
+    /// What this host has, as a `"; "`-joined line: the install found by path,
+    /// the distribution's package, or both, in that order, and `None` for neither.
+    ///
+    /// Callers word each part themselves (the opening summary and `rocm version`
+    /// say it differently); this owns which parts exist and how they join. The
+    /// path part is given the best-ranked install's path and the summary's version.
+    #[must_use]
+    pub fn describe_existing(
+        &self,
+        by_path: impl FnOnce(&Path, Option<&str>) -> String,
+        from_distro: impl FnOnce(&DistroSdk) -> String,
+    ) -> Option<String> {
+        let by_path = self
+            .paths
+            .first()
+            .map(|path| by_path(path, self.version.as_deref()));
+        let from_distro = self.distro_sdk.as_ref().map(from_distro);
+        match (by_path, from_distro) {
+            (Some(by_path), Some(from_distro)) => Some(format!("{by_path}; {from_distro}")),
+            (found, None) | (None, found) => found,
+        }
+    }
 }
 
 /// Directories that hold conventional unmanaged ROCm install roots on Linux.
@@ -743,6 +766,34 @@ mod tests {
 
         assert_eq!(summary.status, "detected_unmanaged");
         assert_eq!(summary.version, None);
+    }
+
+    #[test]
+    fn describe_existing_joins_the_path_install_and_the_package_in_that_order() {
+        let word = |summary: &LegacyRocmSummary| {
+            summary.describe_existing(
+                |path, version| format!("path {} {version:?}", path.display()),
+                |sdk| format!("pkg {}", sdk.package),
+            )
+        };
+        let by_path = summarize_legacy_rocm(vec![install_at("/opt/rocm-7.2.0", "7.2.0")], None);
+        let both = summarize_legacy_rocm(
+            vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
+            Some(distro_sdk(Some("7.1.0"))),
+        );
+        let distro_only = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(Some("7.1.0"))));
+        let none = summarize_legacy_rocm(Vec::new(), None);
+
+        assert_eq!(
+            word(&by_path).as_deref(),
+            Some("path /opt/rocm-7.2.0 Some(\"7.2.0\")")
+        );
+        assert_eq!(
+            word(&both).as_deref(),
+            Some("path /opt/rocm-7.2.0 Some(\"7.2.0\"); pkg librocm-core1")
+        );
+        assert_eq!(word(&distro_only).as_deref(), Some("pkg librocm-core1"));
+        assert_eq!(word(&none), None);
     }
 
     #[test]

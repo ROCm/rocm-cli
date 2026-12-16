@@ -84,6 +84,11 @@ impl DistroSdk {
 /// distribution's. Debian family first: a host with both has `rpm` only as a
 /// tool, and `dpkg` is its package manager.
 pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
+    // WSL runs the Linux build. Anywhere else a package record, or an `rpm` from
+    // Cygwin or MSYS, is not a distribution's ROCm.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
     detect_distro_sdk_with(query_rpm)
 }
 

@@ -498,24 +498,23 @@ fn sdk_version_line(
     let legacy = detect_legacy();
     // An install found by path is reported whether or not its version could be
     // read: the path is what was found, and the version is only what it says.
-    let by_path = legacy
-        .paths
-        .first()
-        .map(|path| match legacy.version.as_deref() {
-            Some(version) => format!("{version} (unmanaged install at {})", path.display()),
-            None => format!("unmanaged install at {} (version unknown)", path.display()),
-        });
-    let from_distro = legacy.distro_sdk.as_ref().map(|sdk| {
-        sdk.version.as_deref().map_or_else(
-            || "installed from the distribution (version unknown)".to_owned(),
-            |version| format!("{version} (installed from the distribution)"),
+    legacy
+        .describe_existing(
+            |path, version| match version {
+                Some(version) => format!("{version} (unmanaged install at {})", path.display()),
+                None => format!("unmanaged install at {} (version unknown)", path.display()),
+            },
+            |sdk| {
+                sdk.version.as_deref().map_or_else(
+                    || "installed from the distribution (version unknown)".to_owned(),
+                    |version| format!("{version} (installed from the distribution)"),
+                )
+            },
         )
-    });
-    match (by_path, from_distro) {
-        (Some(by_path), Some(from_distro)) => format!("ROCm SDK: {by_path}; {from_distro}"),
-        (Some(found), None) | (None, Some(found)) => format!("ROCm SDK: {found}"),
-        (None, None) => "ROCm SDK: not detected".to_owned(),
-    }
+        .map_or_else(
+            || "ROCm SDK: not detected".to_owned(),
+            |found| format!("ROCm SDK: {found}"),
+        )
 }
 
 /// Legacy `uv` cache location, used before the cache was colocated with the managed

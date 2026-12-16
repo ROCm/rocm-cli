@@ -644,23 +644,16 @@ rocm examine --verbose
 When `active_runtime_status` reports `ready`, you can serve a model now. A
 machine can also have an existing ROCm install that `rocm examine --verbose`
 reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
-runtime. On Linux, a ROCm Core SDK that your distribution installed from its own
-packages (Debian, Ubuntu, Fedora or RHEL) is found too. It lives under `/usr`,
-so it has no path to list: `rocm examine` reports it as `legacy_rocm_status:
-detected_distro`, names its version and package on the `distro_rocm` line, says in
-the opening summary that ROCm is installed from the distribution (with its
-version, without the package name), and `rocm diagnose` and `rocm version` read the
-same install. A machine with both reports both: the install under `/opt`
-keeps `detected_unmanaged` and its own version, and the package still appears on
-the `distro_rocm` line. An rpm `rocm-core` package whose vendor is AMD is AMD's
-install, not the distribution's, and is not reported this way. A machine with
-a distribution SDK next to an AMD driver repository (such as the `amdgpu.list`
-that `rocm install driver` writes) still has its SDK detected and its version
-reported, but `rocm_install_method` in `rocm examine --json` stays `repo-native`
-there, as it always was for a machine with that repository, so the repository
-repair in `rocm diagnose` is unchanged. This is deliberate, and a known
-limitation. `rocm diagnose` reports the SDK as installed there, with its release
-when the package's version can be read. To
+runtime. On Linux, including WSL, a ROCm Core SDK that your distribution
+installed from its own packages (Debian, Ubuntu, Fedora or RHEL) is found too.
+It lives under `/usr`, so it has no path to list: `rocm examine` reports it as
+`legacy_rocm_status: detected_distro` and shows its version and package on the
+`distro_rocm` line. `rocm diagnose` and `rocm version` report the same install.
+If the machine also has an install under `/opt`, both are reported. An rpm
+`rocm-core` package from AMD is AMD's own install and is not reported this way.
+If an AMD driver repository (such as the `amdgpu.list` that
+`rocm install driver` writes) is also present, the SDK is still found, but the
+repository repair in `rocm diagnose` is unchanged. To
 install a runtime, or to get a different version or configuration, run:
 
 ```
