@@ -2660,7 +2660,7 @@ nothing, and leaves the stop request recorded.
 After the stop confirms, `restart` first gives a lingering socket time to
 clear. On the default `127.0.0.1` host, a port that nothing listens on but that
 still cannot be bound, because the stopped server's last connection is closing,
-is waited for for up to 75 seconds, with a line on stderr saying so; a port
+is waited for, for up to 75 seconds, with a line on stderr saying so; a port
 something does listen on is refused at once. Then `restart` takes the same
 launch lock `rocm serve` uses and re-checks the port before it respawns: if
 another live managed service is now recorded on that port, or (on the default

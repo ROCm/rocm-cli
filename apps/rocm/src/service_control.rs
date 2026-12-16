@@ -17,7 +17,10 @@
 //! (`apply_restart_runtime_pin`, `load_service_for_restart`, `restart_child_argv`,
 //! `restart_internal_managed_service`, `restart_internal_managed_service_with`,
 //! `update_restarting_record`, `record_restarted_child`,
-//! `record_restart_readiness`).
+//! `record_restart_readiness`), including the wait for a socket the stopped server
+//! left on its port (`announce_lingering_socket_wait`, and
+//! `bind_probe_under_launch_lock`, the one bind attempt of that wait, made under
+//! the launch lock).
 //!
 //! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
 //! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
@@ -520,11 +523,12 @@ fn announce_lingering_socket_wait(port: u16, wait: Duration) {
 /// and dropped on return, so the wait's sleeps never hold it. Another service's
 /// claim is read from its record as it is on disk (`read_managed_service_records`),
 /// not through `load_managed_services`: that probes every ready service's
-/// endpoint, which on each of up to 75 attempts would keep the lock far longer
-/// than the bind needs. A record that is stale in the direction `is_live`
+/// endpoint, which on every attempt of a wait that retries each second would keep
+/// the lock far longer than the bind needs. A record that is stale in the direction `is_live`
 /// describes only makes the probe leave the port alone and end the wait early,
 /// and the locked re-check after the wait does refresh. A lock that stays
-/// busy or a port another service has claimed is an error that is not
+/// busy, for `restart_launch_lock_timeout` at most, or a port another service has
+/// claimed is an error that is not
 /// `AddrInUse`, which ends the wait: the locked re-check after it reports both
 /// with its own message.
 fn bind_probe_under_launch_lock(
@@ -3330,6 +3334,38 @@ mod tests {
         result.expect_err("a recorded claim keeps the probe off the port");
         assert_eq!(on_disk.status, "ready", "the probe rewrote another record");
         Ok(())
+    }
+
+    /// The restart's `--help` and the README give the wait in seconds as prose, so
+    /// a change to `LINGERING_SOCKET_WAIT` has to reach them too.
+    #[test]
+    fn the_restart_help_and_readme_state_the_wait_the_restart_makes() {
+        let phrase = format!(
+            "up to {} seconds",
+            rocm_core::LINGERING_SOCKET_WAIT.as_secs()
+        );
+        let flatten = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let mut root = crate::cli_command();
+        root.build();
+        let help = root
+            .find_subcommand("services")
+            .and_then(|services| services.find_subcommand("restart"))
+            .expect("`rocm services restart` exists")
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
+        assert!(flatten(&help).contains(&phrase), "{help}");
+
+        let readme = fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        )
+        .expect("read README.md");
+        assert!(
+            flatten(&readme).contains(&phrase),
+            "README.md lacks `{phrase}`"
+        );
     }
 
     /// A port something actually holds reads as a collision, which is what the

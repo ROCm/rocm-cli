@@ -1146,7 +1146,13 @@ could not verify, it names an operating-system command to check on it. It never
 prints a `retry:` line.
 
 `restart` starts the server again only once its stop has confirmed every
-recorded process gone; otherwise it reports that and starts nothing.
+recorded process gone; otherwise it reports that and starts nothing. On the
+default `127.0.0.1` host it then re-checks the port, and when nothing listens on
+the port but it still cannot be bound it waits, printing
+`waiting up to 75s for 127.0.0.1:<port>: nothing is listening on it, but it
+cannot be bound yet` on stderr, before refusing it. That state needs a stopped
+server whose listener did not set `SO_REUSEADDR`, so it is not reproduced by hand
+here; the `runtime-lifecycle-12` scenario on the GPU lane exercises it.
 
 On Windows the stop takes the engine's process tree down with the recorded
 process (`taskkill /T /F`, which has to finish within the stop's grace period of

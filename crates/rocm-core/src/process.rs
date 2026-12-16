@@ -1011,6 +1011,22 @@ fn loopback_port_accepts(port: u16) -> bool {
 /// its own message. `on_wait` is called once, with the port and `wait`, when the
 /// first retry starts, so the caller can say why it is not returning yet.
 ///
+/// `wait` bounds when the next attempt may start, not when the last one ends: the
+/// deadline is checked between attempts, so a `try_bind` that takes time runs past
+/// it by at most its own duration. The restart's attempt waits for the launch
+/// lock, up to `restart_launch_lock_timeout` in `apps/rocm/src/service_control.rs`
+/// (`bind_probe_under_launch_lock`), so a restart can take that much longer than
+/// `wait`.
+///
+/// The state this waits out is Linux's. It retries only on `AddrInUse`, so any
+/// other bind failure ends the wait at once, as
+/// `a_bind_failure_that_is_not_a_collision_is_not_waited_for` pins: on Windows
+/// that includes the `PermissionDenied` a reserved or excluded port gives (see
+/// the automatic port scan in `apps/rocm/src/serve_port.rs`), which a restart
+/// refuses as it did before this wait. Whether a socket lingering on Windows is
+/// reported as `AddrInUse` has not been checked; where it is not, the wait ends
+/// at once and the restart refuses as before.
+///
 /// `try_bind` makes one attempt to bind the port and drops the socket again, and
 /// reports `AddrInUse` for the collision this waits out. The caller supplies it
 /// because a bind here takes the port for a moment, and a caller that must not

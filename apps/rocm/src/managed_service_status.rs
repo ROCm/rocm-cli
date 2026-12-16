@@ -11,7 +11,8 @@
 //! `dispatch()`.
 //!
 //! This module owns: reading and liveness-refreshing the on-disk managed-service
-//! registry (`load_managed_services`, `refresh_managed_service_runtime_liveness`,
+//! registry (`load_managed_services`, `read_managed_service_records`, which reads
+//! the records without refreshing them, `refresh_managed_service_runtime_liveness`,
 //! `recorded_service_pids`, `settle_pending_stop_key_cleanup`), the idempotency
 //! guard that finds an already-live service for a given engine+model
 //! (`existing_live_managed_service_in`, and the records-in-hand match rule
