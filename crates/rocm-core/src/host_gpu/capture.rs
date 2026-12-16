@@ -8,7 +8,9 @@
 //! stdout only on success, trying each spelling of the program that
 //! [`crate::probe_exec::tool_path_candidates`] gives (`PATHEXT` and the fixed
 //! Windows system locations included). A missing, slow or failing tool reads as
-//! `None`, never as an error.
+//! `None`, never as an error. A spelling that could not be started or that failed
+//! moves on to the next; one that timed out, or whose wait failed, ends the
+//! capture, because it names a program that is there and hung.
 
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::tool_path_candidates;
@@ -28,54 +30,66 @@ pub(super) fn capture_optional_command_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
-    for candidate in tool_path_candidates(program) {
-        if let Some(output) =
-            capture_optional_command_candidate_with_timeout(Path::new(&candidate), args, timeout)
-        {
-            return Some(output);
-        }
-    }
-    None
+    optional_capture_with(
+        &tool_path_candidates(program),
+        |path| run_candidate(path, args, timeout),
+        &mut debug_command_capture,
+    )
 }
 
 /// One spelling of the program, run through [`run_bounded`], the executor every
 /// host probe shares; [`optional_stdout`] says what the run is worth.
-fn capture_optional_command_candidate_with_timeout(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<String> {
-    candidate_with_debug(program, args, timeout, &mut debug_command_capture)
-}
-
-/// [`capture_optional_command_candidate_with_timeout`] with the place its debug
-/// lines go as an argument, so a test can read them. The sink is handed every
-/// line; whether it is printed is its own decision.
-fn candidate_with_debug(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-    debug: &mut impl FnMut(String),
-) -> Option<String> {
+fn run_candidate(program: &Path, args: &[&str], timeout: Duration) -> CommandCapture {
     let mut command = Command::new(program);
     command.args(args);
-    let capture = run_bounded(command, timeout, "process");
-    if let Some(note) = incomplete_output_note(&capture) {
-        debug(format!(
-            "rocm debug: command capture output from {} may be incomplete: {note}",
-            program.display()
-        ));
-    }
-    match optional_stdout(capture) {
-        Ok(stdout) => stdout,
-        Err((stage, detail)) => {
+    run_bounded(command, timeout, "process")
+}
+
+/// [`capture_optional_command_with_timeout`] with the spellings, the runner and
+/// the place the debug lines go passed in, so a test on any host can say how each
+/// run ends and read what was said about it. The sink is handed every line;
+/// whether it is printed is its own decision.
+///
+/// The first spelling that gives an answer is the answer. A spelling that gives
+/// none lets the next one be tried, unless the run started a program and then
+/// could not be seen through: one that hit its time limit, or whose wait failed
+/// (the two outcomes `run_bounded` in `process/bounded.rs` reports only for a
+/// child that was spawned, where a spawn error is `NotFound` or `SpawnFailed`),
+/// ends the capture with no answer, so a program that hung is not started again
+/// under another spelling and its limit is not paid once per spelling. A spelling
+/// that could not be started, exited non-zero or wrote output that is not UTF-8
+/// does not decide anything about the others.
+fn optional_capture_with(
+    candidates: &[String],
+    mut run: impl FnMut(&Path) -> CommandCapture,
+    debug: &mut impl FnMut(String),
+) -> Option<String> {
+    for candidate in candidates {
+        let program = Path::new(candidate);
+        let capture = run(program);
+        let hung = matches!(
+            capture.outcome,
+            CommandOutcome::TimedOut | CommandOutcome::WaitFailed
+        );
+        if let Some(note) = incomplete_output_note(&capture) {
             debug(format!(
-                "rocm debug: command capture {stage} failed for {}: {detail}",
+                "rocm debug: command capture output from {} may be incomplete: {note}",
                 program.display()
             ));
-            None
+        }
+        match optional_stdout(capture) {
+            Ok(Some(stdout)) => return Some(stdout),
+            Ok(None) => {}
+            Err((stage, detail)) => debug(format!(
+                "rocm debug: command capture {stage} failed for {}: {detail}",
+                program.display()
+            )),
+        }
+        if hung {
+            return None;
         }
     }
+    None
 }
 
 /// Why the stdout of a run that exited 0 may be shorter than the program wrote:
@@ -144,12 +158,11 @@ fn debug_command_capture(line: String) {
 #[cfg(test)]
 #[cfg(unix)]
 mod subprocess_runners_pair {
-    use super::{candidate_with_debug, capture_optional_command_with_timeout};
+    use super::{capture_optional_command_with_timeout, optional_capture_with, run_candidate};
     use crate::fake_executable::write_fake_executable;
     use crate::probe_exec::{run, run_utf16le};
     use crate::process::run_with_timeout;
     use std::os::unix::process::ExitStatusExt as _;
-    use std::path::Path;
     use std::process::{Command, Output};
     use std::time::{Duration, Instant};
 
@@ -186,6 +199,19 @@ mod subprocess_runners_pair {
     }
 
     const LONG: Duration = Duration::from_secs(20);
+
+    /// [`optional_capture_with`] over the one spelling `program`, run for real.
+    fn one_candidate_with_debug(
+        program: &str,
+        timeout: Duration,
+        debug: &mut impl FnMut(String),
+    ) -> Option<String> {
+        optional_capture_with(
+            &[program.to_owned()],
+            |path| run_candidate(path, &[], timeout),
+            debug,
+        )
+    }
 
     #[test]
     fn a_program_that_succeeds_is_read_alike_by_all_three() {
@@ -370,7 +396,7 @@ mod subprocess_runners_pair {
     fn a_short_answer_from_the_optional_capture_comes_with_a_debug_line_and_a_whole_one_does_not() {
         let late = fixture("printf 'early\\n'; (sleep 0.5; printf 'late\\n') &");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&late.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&late.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, Some("early\n".to_owned()));
@@ -385,7 +411,7 @@ mod subprocess_runners_pair {
 
         let whole = fixture("printf 'early\\n'; (sleep 0.1; printf 'late\\n') &");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&whole.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&whole.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, Some("early\nlate\n".to_owned()));
@@ -398,7 +424,7 @@ mod subprocess_runners_pair {
     fn a_failed_run_gets_its_failure_line_and_no_incomplete_line() {
         let tool = fixture("printf 'partial\\n'; (sleep 0.5; printf 'late\\n') & exit 3");
         let mut lines = Vec::new();
-        let answer = candidate_with_debug(Path::new(&tool.program), &[], LONG, &mut |line| {
+        let answer = one_candidate_with_debug(&tool.program, LONG, &mut |line| {
             lines.push(line);
         });
         assert_eq!(answer, None);
@@ -480,23 +506,33 @@ mod subprocess_runners_pair {
     }
 }
 
+/// A finished run built by hand, for the test modules below that script how a
+/// run ends without starting a process. Its stderr is a fixed marker: neither
+/// [`optional_stdout`] nor [`optional_capture_with`] reads it.
+#[cfg(test)]
+fn scripted_capture(
+    outcome: CommandOutcome,
+    stdout: &[u8],
+    detail: Option<&str>,
+) -> CommandCapture {
+    CommandCapture::from_run(
+        vec!["tool".to_owned()],
+        outcome,
+        None,
+        stdout.to_vec(),
+        b"ignored".to_vec(),
+        detail.map(str::to_owned),
+    )
+}
+
 /// What the optional capture makes of each way a run can end. Runs on every
 /// host, over captures built by hand, so the Windows job checks the translation
 /// the real-process cases above cannot drive there.
 #[cfg(test)]
 mod optional_stdout_tests {
-    use super::{CommandCapture, CommandOutcome, incomplete_output_note, optional_stdout};
-
-    fn capture(outcome: CommandOutcome, stdout: &[u8], detail: Option<&str>) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["tool".to_owned()],
-            outcome,
-            None,
-            stdout.to_vec(),
-            b"ignored".to_vec(),
-            detail.map(str::to_owned),
-        )
-    }
+    use super::{
+        CommandOutcome, incomplete_output_note, optional_stdout, scripted_capture as capture,
+    };
 
     #[test]
     fn a_program_that_exited_0_gives_its_stdout_and_nothing_else() {
@@ -591,5 +627,154 @@ mod optional_stdout_tests {
 
         assert_eq!(stage, "spawn");
         assert_eq!(detail, "No such file or directory (os error 2)");
+    }
+}
+
+/// How the optional capture walks the spellings of a program, with a scripted
+/// runner in place of real processes. Runs on every host, so the Windows job
+/// checks the loop that only a Windows host runs with more than one spelling.
+#[cfg(test)]
+mod candidate_loop_tests {
+    use super::{CommandCapture, CommandOutcome, optional_capture_with, scripted_capture};
+    use std::io::ErrorKind;
+
+    fn ended(outcome: CommandOutcome, stdout: &[u8]) -> CommandCapture {
+        scripted_capture(outcome, stdout, None)
+    }
+
+    /// What one scripted capture returned: the answer, the spellings the runner
+    /// was asked to start in order, and the debug lines.
+    struct Walk {
+        answer: Option<String>,
+        started: Vec<String>,
+        lines: Vec<String>,
+    }
+
+    /// Walk `spellings`, where the runner gives the nth spelling the nth ending.
+    fn walk(spellings: &[&str], endings: Vec<CommandCapture>) -> Walk {
+        let candidates: Vec<String> = spellings.iter().map(|&s| s.to_owned()).collect();
+        let mut endings = endings.into_iter();
+        let mut started = Vec::new();
+        let mut lines = Vec::new();
+        let answer = optional_capture_with(
+            &candidates,
+            |path| {
+                started.push(path.display().to_string());
+                endings
+                    .next()
+                    .expect("the runner was asked for a spelling the script has no ending for")
+            },
+            &mut |line| lines.push(line),
+        );
+        Walk {
+            answer,
+            started,
+            lines,
+        }
+    }
+
+    fn ok() -> CommandCapture {
+        ended(CommandOutcome::Exited(0), b"ok")
+    }
+
+    #[test]
+    fn a_spelling_that_timed_out_ends_the_capture() {
+        let walked = walk(
+            &["first", "second"],
+            vec![ended(CommandOutcome::TimedOut, b""), ok()],
+        );
+
+        assert_eq!(walked.answer, None);
+        assert_eq!(
+            walked.started,
+            ["first"],
+            "a program that hung is not started again under another spelling"
+        );
+    }
+
+    #[test]
+    fn a_spelling_whose_wait_failed_ends_the_capture() {
+        let walked = walk(
+            &["first", "second"],
+            vec![ended(CommandOutcome::WaitFailed, b""), ok()],
+        );
+
+        assert_eq!(walked.answer, None);
+        assert_eq!(walked.started, ["first"]);
+    }
+
+    #[test]
+    fn a_spelling_that_timed_out_still_says_so_on_the_debug_channel() {
+        let walked = walk(
+            &["first", "second"],
+            vec![ended(CommandOutcome::TimedOut, b""), ok()],
+        );
+
+        assert_eq!(
+            walked.lines,
+            ["rocm debug: command capture timeout failed for first: timed out"]
+        );
+    }
+
+    #[test]
+    fn the_only_spelling_timing_out_is_no_answer() {
+        let walked = walk(&["only"], vec![ended(CommandOutcome::TimedOut, b"")]);
+
+        assert_eq!(walked.answer, None);
+        assert_eq!(walked.started, ["only"]);
+    }
+
+    /// The other side of the rule: a spelling that gave no answer without hanging
+    /// says nothing about the next one, which is how a tool found only under a
+    /// second spelling is still found.
+    #[test]
+    fn a_spelling_that_failed_without_hanging_lets_the_next_one_be_tried() {
+        let cases = [
+            ("not found", ended(CommandOutcome::NotFound, b"")),
+            (
+                "spawn failed",
+                ended(
+                    CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+                    b"",
+                ),
+            ),
+            (
+                "non-zero exit",
+                ended(CommandOutcome::Exited(3), b"partial"),
+            ),
+            (
+                "killed by a signal",
+                ended(CommandOutcome::Signaled(Some(9)), b"partial"),
+            ),
+            (
+                "output that is not UTF-8",
+                ended(CommandOutcome::Exited(0), b"ok\xffdone"),
+            ),
+        ];
+        for (name, first) in cases {
+            let walked = walk(&["first", "second"], vec![first, ok()]);
+
+            assert_eq!(walked.answer, Some("ok".to_owned()), "{name}");
+            assert_eq!(walked.started, ["first", "second"], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_spelling_that_answers_is_the_answer() {
+        let walked = walk(
+            &["first", "second"],
+            vec![ok(), ended(CommandOutcome::Exited(0), b"other")],
+        );
+
+        assert_eq!(walked.answer, Some("ok".to_owned()));
+        assert_eq!(walked.started, ["first"]);
+    }
+
+    #[test]
+    fn no_spellings_is_no_answer() {
+        let walked = walk(&[], Vec::new());
+
+        assert_eq!(walked.answer, None);
+        assert!(walked.started.is_empty());
     }
 }
