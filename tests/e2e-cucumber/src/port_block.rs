@@ -76,7 +76,7 @@ const UNCLAIMED_ASSISTANT_PORT: u16 = 8001;
 /// The last port of the CLI's own automatic scan window, which starts at
 /// [`DEFAULT_BASE`]; tied to the CLI's `rocm_core::AUTO_SERVE_PORT_SPAN` by
 /// `harness_names_match_the_cli_constants`.
-const UNCLAIMED_SCAN_LAST: u16 = 11_535;
+pub const UNCLAIMED_SCAN_LAST: u16 = 11_535;
 /// The explicit port the refusal scenario named before a block existed.
 const UNCLAIMED_OTHER_EXPLICIT_PORT: u16 = 11_500;
 
@@ -138,6 +138,12 @@ impl PortBlock {
         let name = BASE_ENV;
         let highest_base =
             (u16::MAX - (BLOCK_LEN - 1)).min(ephemeral_first.saturating_sub(BLOCK_LEN));
+        if highest_base < LOWEST_BASE {
+            return Err(format!(
+                "{name} cannot claim a block: the OS ephemeral range starts at {ephemeral_first}, \
+                 which leaves no room for {BLOCK_LEN} ports from {LOWEST_BASE} below it, got '{value}'"
+            ));
+        }
         match value.parse::<u16>() {
             Ok(base) if (LOWEST_BASE..=highest_base).contains(&base) => Ok(Self {
                 base,
@@ -364,6 +370,20 @@ mod tests {
         PortBlock::parse_below(Some("11990"), 12_010).expect("ends at 12009");
         // Nothing is claimed, so nothing is checked.
         PortBlock::parse_below(None, 1_024).expect("the CLI's own window");
+    }
+
+    #[test]
+    fn an_ephemeral_range_with_no_room_for_a_block_says_so_instead_of_an_impossible_range() {
+        // The highest base would be 1023, below the lowest allowed one (1024).
+        for ephemeral_first in [1_043, 1_024, 20, 0] {
+            let error = PortBlock::parse_below(Some("1024"), ephemeral_first).expect_err("no room");
+            assert!(error.contains("no room"), "{ephemeral_first}: {error}");
+            assert!(
+                !error.contains("from 1024 to"),
+                "{ephemeral_first}: {error}"
+            );
+        }
+        PortBlock::parse_below(Some("1024"), 1_044).expect("1024..=1043 fits below 1044");
     }
 
     #[test]
