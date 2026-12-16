@@ -883,9 +883,11 @@ manifest_entry_is_inside_install_dir() {
   esac
   case "${entry}" in
     */) return 1 ;;
+    *) ;;
   esac
   case "/${entry#"${INSTALL_DIR}"/}/" in
     */../* | */./*) return 1 ;;
+    *) ;;
   esac
   physical_dir "${entry%/*}" || return 1
   entry_parent="${physical_dir_result}"
@@ -893,6 +895,7 @@ manifest_entry_is_inside_install_dir() {
   real_install_dir="${physical_dir_result}"
   case "${entry_parent%/}/" in
     "${real_install_dir%/}"/*) return 0 ;;
+    *) ;;
   esac
   return 1
 }
