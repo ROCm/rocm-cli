@@ -412,7 +412,9 @@ mod tests {
             rocm_core::atomic_write::write_file_atomically_with_publish(
                 path,
                 bytes,
-                |attempt| std::ffi::OsString::from(format!("injected-{attempt}")),
+                // The shape the writer's own names have (`{pid}-{millis}-{attempt}`),
+                // which `staged_siblings` only recognises in that shape.
+                |attempt| std::ffi::OsString::from(format!("1-2-{attempt}")),
                 || {},
                 |_, _| Err(std::io::Error::other("injected publish failure")),
             )
@@ -426,6 +428,14 @@ mod tests {
             "the link moved before the version was published"
         );
         assert!(rocm_core::atomic_write::staged_siblings(&version_file).is_empty());
+        // Whatever its name, a temporary file left behind shows in the listing.
+        let mut names: Vec<_> = fs::read_dir(staged.join(".info"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["version"], "the failed publish left a file behind");
     }
 
     /// A link swap that fails leaves no temporary link beside the name.
