@@ -59,8 +59,13 @@ fn client() -> reqwest::Client {
         .expect("failed to build the HTTP client")
 }
 
+/// The URL of `path_and_query` on the ComfyUI serving on `port`, joined onto the
+/// harness's shared loopback URL.
 fn url(port: u16, path_and_query: &str) -> String {
-    format!("http://{HOST}:{port}{path_and_query}")
+    e2e_cucumber::http_server::loopback_url(port)
+        .join(path_and_query)
+        .unwrap_or_else(|e| panic!("`{path_and_query}` is not a valid API path: {e}"))
+        .to_string()
 }
 
 const fn started_port(world: &E2eWorld) -> u16 {

@@ -1595,6 +1595,32 @@ mod tests {
     }
 
     #[test]
+    fn the_shared_loopback_url_joins_every_api_path_the_steps_use_unchanged() {
+        // The steps build ComfyUI's URLs from `http_server::loopback_url` and
+        // join the path (and query) onto it. Where that overlaps what they used to
+        // write by hand, `http://127.0.0.1:<port><path>`, the two are the same
+        // string, the `/view` query included.
+        let image = OutputImage {
+            filename: "my cat.png".to_owned(),
+            subfolder: "a/b".to_owned(),
+            kind: "output".to_owned(),
+        };
+        let paths = [
+            "/system_stats".to_owned(),
+            "/object_info/CheckpointLoaderSimple".to_owned(),
+            "/prompt".to_owned(),
+            "/history/6e1c7a52-0c1e-4f5e-9d3b-3f7a1f0e9b21".to_owned(),
+            format!("/view?{}", view_query(&image)),
+        ];
+        for port in [8188_u16, 18188, 49152] {
+            for path in &paths {
+                let joined = crate::http_server::loopback_url(port).join(path).unwrap();
+                assert_eq!(joined.as_str(), format!("http://127.0.0.1:{port}{path}"));
+            }
+        }
+    }
+
+    #[test]
     fn the_pinned_checkpoint_is_the_tiny_model_in_the_models_folder() {
         assert!(CHECKPOINT_URL.ends_with(&format!("/{CHECKPOINT_NAME}")));
         assert_eq!(CHECKPOINT_SUBFOLDER, ["models", "checkpoints"]);
