@@ -70,7 +70,8 @@ pub use engine_default::{
 };
 
 pub use gpu_visibility::{
-    WindowsGpuListing, has_usable_amd_gpu, usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, WindowsGpuListing, has_usable_amd_gpu, usable_amd_gpu_indices,
+    windows_amd_gpu_listing,
 };
 use linux::detect_linux_amdgpu_driver_version;
 #[cfg(target_os = "linux")]
@@ -86,13 +87,17 @@ pub use vulkan::{
     classify_vulkan_support, detect_vulkan_support, icd_driver_label, icd_is_gpu_driver,
     parse_vulkaninfo_summary, parse_windows_vulkan_icd_listing, windows_icds_from_capture,
 };
-pub(crate) use windows_inventory::detect_windows_amd_driver_info;
-#[cfg(test)]
-use windows_inventory::parse_windows_examine_inventory;
+pub(crate) use windows_inventory::{
+    AdapterVendor, VideoControllerAdapter, WindowsVideoRead, detect_windows_amd_driver_info,
+};
 use windows_inventory::{
     WindowsExamineInventory, detect_windows_amd_display_driver,
     detect_windows_display_gfx_target_with_inventory, detect_windows_examine_inventory,
     detect_windows_examine_inventory_with_driver_facts,
+};
+#[cfg(test)]
+use windows_inventory::{
+    parse_windows_examine_inventory, parse_windows_video_controller_inventory,
 };
 #[cfg(target_os = "linux")]
 use wsl::detect_wsl_windows_display_probe_text;
@@ -187,6 +192,28 @@ pub struct DriverSummary {
     pub windows: Option<crate::windows_driver::WindowsDriverInfo>,
 }
 
+/// The [`DriverSummary::status`] word for a Linux host whose `amdgpu` kernel
+/// module is present.
+const AMDGPU_AVAILABLE: &str = "amdgpu_available";
+
+impl DriverSummary {
+    /// Whether this status says the GPU driver is usable as it stands: the
+    /// `amdgpu` module on Linux, the ROCDXG path on WSL, the AMD display driver
+    /// on Windows.
+    ///
+    /// Any other word reads as not ready, including a status a later change
+    /// adds: the failure that costs least is showing a detail line that was not
+    /// needed, not hiding the one that was. The concise `rocm examine` report
+    /// uses this to decide whether to print [`Self::detail`].
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            AMDGPU_AVAILABLE | WSL_ROCDXG_READY | AMD_DISPLAY_DRIVER_DETECTED
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WslSummary {
     pub is_wsl: bool,
@@ -249,7 +276,12 @@ impl ExamineSummary {
     /// date. Everything that prints the summary, or serializes it for a client
     /// (`rocm examine`, the MCP and bridge snapshots), wants this one.
     pub fn gather() -> Result<Self> {
-        Self::gather_scoped(true, None)
+        Self::gather_scoped(
+            true,
+            None,
+            &WindowsVideoRead::new(),
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// [`gather`](Self::gather) for the examination of this same host, which
@@ -265,8 +297,21 @@ impl ExamineSummary {
     /// transient failure, and a hung `uname` costs one timeout rather than two.
     /// Everywhere else (the examination does not read the kernel on Windows) the
     /// summary reads it itself, as [`gather`](Self::gather) does.
-    pub(crate) fn gather_after(examination: &crate::Examination) -> Result<Self> {
-        Self::gather_scoped(true, Some(&examination.kernel_release))
+    ///
+    /// On Windows the examination's GPU list and this summary's adapter
+    /// inventory both need the video controller's answer. `video` is the read
+    /// the examination was probed with, so that query runs once and the summary
+    /// takes the examination's answer, a failed one included.
+    pub(crate) fn gather_after(
+        examination: &crate::Examination,
+        video: &WindowsVideoRead,
+    ) -> Result<Self> {
+        Self::gather_scoped(
+            true,
+            Some(&examination.kernel_release),
+            video,
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// The host summary without the probes that spawn a process purely to
@@ -281,7 +326,12 @@ impl ExamineSummary {
     /// and never to "no Vulkan". The GPU target, CPU, RAM and every other field
     /// are the same.
     pub fn gather_without_driver_facts() -> Result<Self> {
-        Self::gather_scoped(false, None)
+        Self::gather_scoped(
+            false,
+            None,
+            &WindowsVideoRead::new(),
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// `host_probes` buys the fields that cost a spawned process to describe
@@ -289,10 +339,19 @@ impl ExamineSummary {
     /// detail of either one: a caller that wants neither must pay for neither,
     /// which is what [`gather_without_driver_facts`](Self::gather_without_driver_facts)
     /// is for.
-    fn gather_scoped(host_probes: bool, examined_kernel: Option<&str>) -> Result<Self> {
+    ///
+    /// `with_driver_facts` builds the Windows inventory a `host_probes` summary
+    /// reads, and is handed `video`; it is an argument so that a test on any host
+    /// can see which read the summary gave it.
+    fn gather_scoped(
+        host_probes: bool,
+        examined_kernel: Option<&str>,
+        video: &WindowsVideoRead,
+        with_driver_facts: impl FnOnce(&WindowsVideoRead) -> Option<WindowsExamineInventory>,
+    ) -> Result<Self> {
         let paths = AppPaths::discover()?;
         let windows_inventory = if host_probes {
-            detect_windows_examine_inventory_with_driver_facts()
+            with_driver_facts(video)
         } else {
             detect_windows_examine_inventory()
         };
@@ -435,7 +494,7 @@ fn detect_driver_summary() -> DriverSummary {
         return DriverSummary {
             policy: "linux_official_amd_dkms_wrapper".to_owned(),
             status: if module_detected {
-                "amdgpu_available".to_owned()
+                AMDGPU_AVAILABLE.to_owned()
             } else {
                 "not_detected".to_owned()
             },
@@ -644,8 +703,14 @@ fn host_primary_gpu_name(windows_inventory: Option<&WindowsExamineInventory>) ->
 
 /// Whether a GPU visibility mask is narrowing what the engine can see, so a
 /// HIP ordinal no longer indexes the host's own device order.
+///
+/// Read by [`pinned_gpu_name`] and by `rocm serve`'s APU memory default: both
+/// answer from a host-wide fact (the primary adapter's name, the lowest-numbered
+/// KFD node's gfx target) that a mask can make describe a GPU the launch does not
+/// use, so both decline while one is set.
 #[cfg(target_os = "linux")]
-fn gpu_visibility_mask_in_effect() -> bool {
+#[must_use]
+pub fn gpu_visibility_mask_in_effect() -> bool {
     gpu_visibility::visibility_mask_in_effect()
 }
 
@@ -653,7 +718,8 @@ fn gpu_visibility_mask_in_effect() -> bool {
 /// [`visibility_mask_from_env`]), so nothing here can observe a mask. A mask
 /// reader for another platform must extend this rather than leave it `false`.
 #[cfg(not(target_os = "linux"))]
-const fn gpu_visibility_mask_in_effect() -> bool {
+#[must_use]
+pub const fn gpu_visibility_mask_in_effect() -> bool {
     false
 }
 
@@ -725,6 +791,36 @@ mod tests {
     use crate::test_support::temp_app_paths;
     use std::path::PathBuf;
     use windows_inventory::WindowsInventorySources;
+
+    /// Which driver statuses the concise `rocm examine` report treats as ready,
+    /// so it hides the detail line only for a driver that needs no attention.
+    /// The three ready words are the ones the three platform producers emit;
+    /// everything else, including a word no producer emits yet, is not ready.
+    #[test]
+    fn only_the_statuses_that_mean_a_usable_driver_read_as_ready() {
+        let driver = |status: &str| DriverSummary {
+            policy: "test".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        for ready in [
+            AMDGPU_AVAILABLE,
+            WSL_ROCDXG_READY,
+            AMD_DISPLAY_DRIVER_DETECTED,
+        ] {
+            assert!(driver(ready).is_ready(), "{ready} is a usable driver");
+        }
+        for not_ready in [
+            "not_detected",
+            "unsupported_platform",
+            "wsl_rocdxg_missing",
+            "wsl_gpu_plumbing_missing",
+            "a_status_added_later",
+        ] {
+            assert!(!driver(not_ready).is_ready(), "{not_ready} needs attention");
+        }
+    }
 
     /// The summary's CPU on Windows is the inventory's CPU row and nothing else:
     /// with an inventory that has no such row, or with no inventory at all, it
@@ -865,7 +961,7 @@ mod tests {
         }
         fn video_controller(&mut self) -> Option<WindowsExamineInventory> {
             self.calls.push("video");
-            Self::answer(self.video)
+            self.video.map(parse_windows_video_controller_inventory)
         }
         fn pnp_entity(&mut self) -> Option<WindowsExamineInventory> {
             self.calls.push("pnp_entity");
@@ -910,6 +1006,33 @@ mod tests {
             lean.driver.windows,
             full.driver.windows
         );
+    }
+
+    /// The summary builds its Windows inventory through the read it is given, not
+    /// one of its own: the examination's read, handed over by
+    /// `Examination::probe_with_summary`, is the one the inventory has to ask
+    /// through for the two stacks to share a query. Off Windows the inventory
+    /// itself is empty, so what is held here is the argument `gather_scoped`
+    /// hands on. The lean scope asks for no driver facts and builds no
+    /// inventory through it.
+    #[test]
+    fn the_summary_asks_for_its_inventory_through_the_read_it_is_given() {
+        let read = WindowsVideoRead::new();
+        let mut seen = None;
+        ExamineSummary::gather_scoped(true, None, &read, |given| {
+            seen = Some(std::ptr::eq(given, &raw const read));
+            None
+        })
+        .expect("summary");
+        assert_eq!(seen, Some(true));
+
+        let mut lean_asked = false;
+        ExamineSummary::gather_scoped(false, None, &read, |_| {
+            lean_asked = true;
+            None
+        })
+        .expect("lean summary");
+        assert!(!lean_asked);
     }
 
     /// The lean scope must not run the Vulkan probe. This is the assertion, not

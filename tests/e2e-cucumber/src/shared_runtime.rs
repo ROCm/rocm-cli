@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Pick which runtime a scenario should activate out of a shared pre-warm tree.
+//! Pick which runtime a scenario should activate out of a shared pre-warm tree, and where
+//! a scenario sharing it keeps `uv`'s interpreters.
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
 //! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). Serving out of
@@ -26,8 +27,23 @@
 //! half of this. A registry entry can outlive the folder it points at, and a name
 //! the CLI rejects fails the scenario just as surely as no name at all — so what
 //! gets named is filtered down to the entries `activate` can accept.
+//!
+//! When the CLI refuses an activation anyway, [`activation_failure_report`] says
+//! what the runtimes folder held right after, since the next scenario and the next
+//! run reuse the tree and the state is gone by the time the log is read.
+//!
+//! Sharing the tree also means sharing what its environments link to. On a Unix host a
+//! wheel runtime's `bin/python` is a link to the interpreter `uv` provisioned, and
+//! `validate_wheel_runtime_manifest` in `apps/rocm/src/runtime_registry.rs` refuses to
+//! activate a runtime whose `bin/python` is not a file. The CLI keeps `uv`'s interpreters
+//! in `<data dir>/python` (`managed_python_dir` in `crates/rocm-core/src/uv.rs`), and a
+//! scenario's data dir is deleted with the scenario, so a runtime a scenario installs into
+//! the shared tree would outlive the interpreter it links to. [`python_install_dir_env`]
+//! names the interpreter folder that lives as long as the tree does.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// The runtime key a scenario should activate for a shared tree at `runtimes_dir`.
 ///
@@ -194,6 +210,355 @@ pub fn registry_runtime_keys(runtimes_dir: &Path) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Characters of `active.json` the failure report quotes.
+const MARKER_LIMIT: usize = 2000;
+
+/// The report of a `rocm runtimes activate <key>` that failed: the CLI's own
+/// failure, the `rocm runtimes list` text the caller took, and what the runtimes
+/// folder the command read holds on disk.
+///
+/// `runtimes_dir` is that folder as the *command* sees it, the scenario's
+/// `data/runtimes`, not the shared tree the harness meant it to be: the report
+/// names whether it is a link and where it points, so a link that could not be
+/// made shows up as an empty directory rather than as a healthy tree the CLI
+/// never read.
+///
+/// The CLI says only that an interpreter is "missing", and that cannot tell a
+/// runtime whose `bin/python` link points at a deleted folder from one whose
+/// `bin/` was emptied or whose folder was replaced while another job used the
+/// tree. By the time anyone reads the log the tree has been reused, so the facts
+/// are taken as soon after the failure as the caller can (the caller's
+/// `rocm runtimes list` runs first, and can itself touch the registry): the
+/// manifest's recorded paths, the state of each (a symlink and whether its target
+/// resolves, or absent), what the interpreter's folder holds, every registered
+/// runtime's interpreter beside it, and the `active.json` marker. That covers a
+/// missing interpreter or install root. The CLI refuses an activation for other
+/// reasons too (a missing local manifest, a failing SDK probe) and those are
+/// visible only through the `unusable (...)` reason in the `runtimes list` text.
+/// Paths are shown as the manifest stores them; the CLI normalizes the host
+/// spelling of a stored path before it checks it, so a path stored in another
+/// spelling can read as absent here and not there.
+/// Read-only, and best-effort: a file it cannot read is reported as unreadable,
+/// never a panic that hides the CLI's failure.
+#[must_use]
+pub fn activation_failure_report(
+    runtimes_dir: Option<&Path>,
+    key: &str,
+    rc: i32,
+    stdout: &str,
+    stderr: &str,
+    inventory: &str,
+) -> String {
+    let mut report = crate::cli_failure_report(&["runtimes", "activate", key], rc, stdout, stderr);
+    let inventory = match inventory.trim_end() {
+        "" => "(empty)",
+        text => text,
+    };
+    let _ = writeln!(report, "\n--- runtimes list ---\n{inventory}");
+    let Some(dir) = runtimes_dir else {
+        report.push_str("--- runtimes folder ---\nthis scenario has no runtimes folder\n");
+        return report;
+    };
+    let _ = writeln!(
+        report,
+        "--- runtimes folder {}: {} ---",
+        dir.display(),
+        describe_entry(dir)
+    );
+    report.push_str(&manifest_evidence(dir, key));
+    report.push_str("registered runtimes' interpreters:\n");
+    let mut keys = registry_runtime_keys(dir);
+    keys.sort();
+    for other in &keys {
+        let line = match recorded_interpreter(dir, other) {
+            Ok(Some(python)) => describe_entry(&python),
+            Ok(None) => "manifest records no python_executable".to_owned(),
+            Err(why) => why,
+        };
+        let _ = writeln!(report, "  {other}: {line}");
+    }
+    if keys.is_empty() {
+        report.push_str("  (none registered)\n");
+    }
+    let marker = std::fs::read_to_string(dir.join("active.json")).map_or_else(
+        |why| format!("not readable ({why})"),
+        |text| {
+            let text = text.trim();
+            let mut shown: String = text.chars().take(MARKER_LIMIT).collect();
+            if text.chars().count() > MARKER_LIMIT {
+                let _ = write!(shown, " ... (cut at {MARKER_LIMIT} characters)");
+            }
+            shown
+        },
+    );
+    let _ = writeln!(report, "active.json: {marker}");
+    report
+}
+
+/// The manifest facts for one runtime: where the registry says it lives, what it
+/// says its interpreter is, that interpreter's state, and what its folder holds.
+fn manifest_evidence(dir: &Path, key: &str) -> String {
+    let manifest = dir.join("registry").join(format!("{key}.json"));
+    let mut out = format!("runtime {key}:\n");
+    let python = match recorded_interpreter(dir, key) {
+        Err(why) if !manifest.exists() => {
+            let _ = writeln!(
+                out,
+                "  no registry manifest at {} ({why})",
+                manifest.display()
+            );
+            return out;
+        }
+        Err(why) => {
+            let _ = writeln!(out, "  manifest {}: {why}", manifest.display());
+            return out;
+        }
+        Ok(python) => python,
+    };
+    if let Some(root) = manifest_string(&manifest, "install_root") {
+        let _ = writeln!(
+            out,
+            "  install_root {root}: {}",
+            describe_entry(Path::new(&root))
+        );
+    }
+    let Some(python) = python else {
+        out.push_str("  manifest records no python_executable\n");
+        return out;
+    };
+    let _ = writeln!(
+        out,
+        "  python_executable {}: {}",
+        python.display(),
+        describe_entry(&python)
+    );
+    // The folder the interpreter should be in, or the nearest one that exists
+    // when the folder itself is gone: what is there says whether the install was
+    // half-written, emptied, or removed whole.
+    // Bounded to the tree: past it the nearest folder that exists is a parent
+    // such as the temp dir, whose entries belong to other jobs and say nothing
+    // about this runtime.
+    let roots = comparable_roots(dir);
+    match python
+        .ancestors()
+        .skip(1)
+        .take_while(|candidate| roots.iter().any(|root| candidate.starts_with(root)))
+        .find(|candidate| candidate.is_dir())
+    {
+        Some(folder) => {
+            let _ = writeln!(
+                out,
+                "  nearest existing folder inside the tree {} holds: {}",
+                folder.display(),
+                list_folder(folder)
+            );
+        }
+        None => out.push_str("  no folder of the interpreter's path exists inside the tree\n"),
+    }
+    out
+}
+
+/// `python_executable` as the manifest of `key` records it. `Ok(None)` is a
+/// manifest that records none; `Err` says why the manifest could not be read.
+fn recorded_interpreter(dir: &Path, key: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let path = dir.join("registry").join(format!("{key}.json"));
+    let text = std::fs::read_to_string(&path).map_err(|why| format!("not readable ({why})"))?;
+    let json = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|why| format!("not valid JSON ({why})"))?;
+    Ok(json
+        .get("python_executable")
+        .and_then(|value| value.as_str())
+        .map(std::path::PathBuf::from))
+}
+
+/// One string field of the manifest at `manifest`, if it reads.
+fn manifest_string(manifest: &Path, field: &str) -> Option<String> {
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    json.get(field)?.as_str().map(str::to_owned)
+}
+
+/// What `path` is, without following a link to find out: a symlink is reported
+/// with its target and whether the target resolves, because "the entry is there
+/// but points at nothing" and "there is no entry" are different faults that the
+/// CLI words the same.
+fn describe_entry(path: &Path) -> String {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            return format!("absent ({why})");
+        }
+        Err(why) => return format!("unreadable ({why})"),
+    };
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map_or_else(String::new, |elapsed| {
+            format!(", modified {}s ago", elapsed.as_secs())
+        });
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).map_or_else(
+            |why| format!("<unreadable: {why}>"),
+            |t| t.display().to_string(),
+        );
+        let resolves = match std::fs::metadata(path) {
+            Ok(resolved) if resolved.is_file() => "target is a file".to_owned(),
+            Ok(resolved) if resolved.is_dir() => "target is a directory".to_owned(),
+            Ok(_) => "target exists but is neither a file nor a directory".to_owned(),
+            Err(why) => format!("target does not resolve: {why}"),
+        };
+        return format!("symlink -> {target} ({resolves}){age}");
+    }
+    if meta.is_dir() {
+        return format!("directory{age}");
+    }
+    if !meta.is_file() {
+        return format!("neither a file nor a directory{age}");
+    }
+    format!("regular file, {} bytes{age}", meta.len())
+}
+
+/// Entries `list_folder` names before it says how many more there are.
+const LIST_LIMIT: usize = 40;
+/// Directory entries `list_folder` examines at all, so a folder of thousands of
+/// entries is not read whole to print a few names.
+const LIST_READ_LIMIT: usize = 1000;
+
+/// Up to [`LIST_LIMIT`] entries of `folder` with their kinds, in name order.
+///
+/// Bounded twice, and says so when either bound cut something: the first
+/// [`LIST_READ_LIMIT`] entries the directory yields are examined (an entry that
+/// errors counts, and is reported as unreadable rather than dropped), and of
+/// those the first [`LIST_LIMIT`] by name are shown. Past the read limit the
+/// names shown are the first by name among the entries examined, not among all of
+/// them, and the text says that.
+fn list_folder(folder: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return "(unreadable)".to_owned();
+    };
+    let mut rows = Vec::new();
+    let mut unreadable = 0_usize;
+    let mut cut_off = false;
+    for (examined, entry) in entries.enumerate() {
+        if examined == LIST_READ_LIMIT {
+            cut_off = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => "symlink",
+            Ok(kind) if kind.is_dir() => "dir",
+            Ok(_) => "file",
+            Err(_) => "unknown",
+        };
+        rows.push(format!("{} ({kind})", entry.file_name().to_string_lossy()));
+    }
+    rows.sort();
+    let total = rows.len();
+    rows.truncate(LIST_LIMIT);
+    if rows.is_empty() && unreadable == 0 && !cut_off {
+        return "nothing".to_owned();
+    }
+    let mut text = rows.join(", ");
+    if total > LIST_LIMIT {
+        let _ = write!(text, ", ... and {} more", total - LIST_LIMIT);
+    }
+    if unreadable > 0 {
+        let _ = write!(
+            text,
+            "{}({unreadable} {} could not be read)",
+            if text.is_empty() { "" } else { " " },
+            if unreadable == 1 { "entry" } else { "entries" }
+        );
+    }
+    if cut_off {
+        let _ = write!(
+            text,
+            " (read stopped after {LIST_READ_LIMIT} entries; the names shown are the first by name among those)"
+        );
+    }
+    text
+}
+
+/// The `uv` interpreter-folder variable to set for a scenario whose `data/runtimes` is
+/// the shared tree at `shared_runtimes`, or `None` when the scenario should keep the
+/// CLI's own choice.
+///
+/// `Some((name, dir))` is `UV_PYTHON_INSTALL_DIR` and `<shared tree's data dir>/python`,
+/// the folder the pre-warm's own `uv` installed into: `xtask e2e-prewarm` runs the CLI
+/// with its `--prewarm-dir`'s `data` as `ROCM_CLI_DATA_DIR`, and `E2E_SHARED_RUNTIMES_DIR`
+/// is that dir's `runtimes`. An interpreter there lives as long as the tree, and one the
+/// pre-warm already fetched is found rather than downloaded again.
+///
+/// The CLI's default does not serve a scenario that shares the tree. `uv_command_env` in
+/// `crates/rocm-core/src/uv.rs` points `UV_PYTHON_INSTALL_DIR` at `<data dir>/python`,
+/// which for a scenario is deleted with the scenario. A scenario that installs a runtime
+/// new to the tree (a release runtime in a tree the pre-warm installed from the nightly
+/// channel, which is what `rocm install sdk --yes` without `--channel` adds there)
+/// creates its `bin/python` as a link into that folder. Once the scenario ends,
+/// activating that runtime fails in `validate_wheel_runtime_manifest` in
+/// `apps/rocm/src/runtime_registry.rs` with "runtime Python executable is missing". A
+/// reinstall of a runtime the tree already holds does not create a link, because
+/// `ensure_uv_venv` in `apps/rocm/src/therock/python.rs` keeps an environment whose
+/// Python still runs.
+///
+/// The pre-warm does not repair a runtime that lost its interpreter this way: `assess`
+/// in `xtask/src/e2e_prewarm.rs` evicts only a runtime whose install root left the tree,
+/// and `ensure_uv_venv` hands an environment whose `bin/python` no longer resolves to
+/// `uv venv`, which refuses the existing folder. A persistent pre-warm tree that already
+/// holds such a runtime keeps failing until its `<prewarm>` folder is removed and the
+/// next run installs afresh.
+///
+/// `None` when:
+/// - `ambient` names a non-blank interpreter folder: the CLI honours that as it is
+///   (`resolve_uv_python_install_dir` in `uv.rs`), and the pre-warm used it too.
+/// - there is no shared tree, or it is not named `runtimes`: the folder is derived from
+///   the pre-warm's `<prewarm>/data/runtimes` layout, which every lane exports (the
+///   `E2E_SHARED_RUNTIMES_DIR` lines in `.github/workflows/nightly.yml`,
+///   `.github/workflows/e2e-selfhosted.yml` and `scripts/run-e2e-lane.sh`), and a tree laid
+///   out otherwise would put the folder beside an unrelated parent.
+/// - the scenario's `data/runtimes` is not the shared tree (the scenario has not opted in,
+///   see `E2eWorld::use_shared_runtimes`, or its link failed), or either path cannot be
+///   resolved: its interpreters can live and die with its own data dir.
+///
+/// Both sides are resolved before they are compared, because the scenario reaches the
+/// tree through a link and `E2E_SHARED_RUNTIMES_DIR` reaches us verbatim. The returned
+/// folder is built from `shared_runtimes` as given, not the resolved spelling, so it is
+/// the spelling the lanes export and carries no Windows `\\?\` prefix. The CLI's
+/// `managed_python_dir` also normalises its path for the host (`normalize_runtime_path_for_host`
+/// in `crates/rocm-core/src/runtime.rs`); the folder here is not normalised, so on Windows
+/// the two can differ in spelling, never in the directory they name.
+///
+/// The folder is the parent of the shared tree with `python` appended, which is how
+/// `managed_python_dir` in `uv.rs` names it for the pre-warm's data dir; the unit tests
+/// tie the name and the folder to what the CLI's `uv_command_env` yields.
+#[must_use]
+pub fn python_install_dir_env(
+    scenario_data_dir: &Path,
+    shared_runtimes: Option<&Path>,
+    ambient: Option<&OsStr>,
+) -> Option<(&'static str, PathBuf)> {
+    if ambient.is_some_and(|dir| !dir.to_string_lossy().trim().is_empty()) {
+        return None;
+    }
+    let shared_runtimes = shared_runtimes?;
+    if shared_runtimes.file_name() != Some(OsStr::new("runtimes")) {
+        return None;
+    }
+    let linked = scenario_data_dir.join("runtimes").canonicalize().ok()?;
+    if linked != shared_runtimes.canonicalize().ok()? {
+        return None;
+    }
+    Some((
+        crate::fake_uv_python::INSTALL_DIR_ENV,
+        shared_runtimes.parent()?.join("python"),
+    ))
 }
 
 #[cfg(test)]
@@ -587,6 +952,608 @@ mod tests {
         assert_eq!(
             runtime_key_when_unset(Some(dir), "release-wheel-gfx94x-dcgpu-7-13-0 x\n"),
             None
+        );
+    }
+
+    /// A runtime whose manifest records `python_executable` at `<root>/bin/python`,
+    /// with `bin/` holding whatever the caller plants. The interpreter itself is
+    /// left to the caller: its state is what the tests differ on.
+    fn plant_runtime_with_interpreter(dir: &Path, key: &str) -> std::path::PathBuf {
+        let root = dir.join("wheel").join(key);
+        let python = root.join("bin").join("python");
+        std::fs::create_dir_all(root.join("bin")).expect("create bin");
+        write(
+            &dir.join("registry").join(format!("{key}.json")),
+            &serde_json::json!({
+                "runtime_key": key,
+                "install_root": root,
+                "python_executable": python,
+            })
+            .to_string(),
+        );
+        python
+    }
+
+    fn report(dir: &Path, key: &str) -> String {
+        activation_failure_report(
+            Some(dir),
+            key,
+            1,
+            "stdout-marker",
+            "Error: runtime Python executable is missing",
+            "release-wheel-multi-arch-10-2-0 (inventory text)\n",
+        )
+    }
+
+    /// The failure this evidence exists for: `bin/python` is a symlink and its
+    /// target is gone, so the CLI says the executable is "missing" while the
+    /// folder holds an entry named `python`. The report has to say that it is a
+    /// symlink, where it points, and that the target does not resolve; "absent"
+    /// would send the reader after a different cause.
+    #[cfg(unix)]
+    #[test]
+    fn report_names_a_dangling_interpreter_symlink_and_its_target() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        let target = dir.join("rocm-e2e-gone/data/python/cpython-3.14/bin/python3.14");
+        std::os::unix::fs::symlink(&target, &python).expect("plant dangling link");
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("failed (rc=1)") && text.contains("runtime Python executable is missing"),
+            "the CLI's own failure leads the report:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("symlink -> {}", target.display())),
+            "the link and its target are named:\n{text}"
+        );
+        assert!(
+            text.contains("target does not resolve"),
+            "a dangling target is called dangling:\n{text}"
+        );
+        assert!(
+            !text.contains("absent"),
+            "an entry that exists is not reported as absent:\n{text}"
+        );
+        assert!(
+            text.contains("stdout-marker"),
+            "the CLI's stdout is kept:\n{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "install_root {}",
+                dir.join("wheel/release-wheel-multi-arch-10-2-0").display()
+            )) && text.contains(&format!("python_executable {}", python.display())),
+            "the manifest's recorded paths are named:\n{text}"
+        );
+    }
+
+    /// No `python` entry at all: say it is absent and show what `bin/` does hold,
+    /// so a half-written install (`pip` but no interpreter) reads differently
+    /// from a runtime folder that was removed whole.
+    #[test]
+    fn report_lists_the_folder_when_the_interpreter_is_absent() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        write(&python.with_file_name("pip"), "#!stub\n");
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("python_executable") && text.contains("absent"),
+            "the missing interpreter is reported as absent:\n{text}"
+        );
+        assert!(
+            text.contains("pip (file)"),
+            "what the interpreter's folder does hold is listed:\n{text}"
+        );
+    }
+
+    /// An interpreter that is there is reported as there. A report that cried
+    /// "absent" for a healthy tree would send the next reader after a fault that
+    /// is not one.
+    #[test]
+    fn report_calls_a_present_interpreter_a_file() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        write(&python, "#!stub\n");
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("regular file"),
+            "a present interpreter is a regular file:\n{text}"
+        );
+        assert!(
+            !text.contains("absent") && !text.contains("does not resolve"),
+            "nothing is reported missing:\n{text}"
+        );
+    }
+
+    /// The runtime that failed is one entry of a tree that holds several; whether
+    /// its siblings are intact says if the damage is one install's or the tree's.
+    /// Also carries the marker, since a leg that activated another runtime last
+    /// leaves its name there.
+    #[test]
+    fn report_compares_every_registered_interpreter_and_the_marker() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        // Created in the order release, oldest, nightly: neither the key order nor
+        // its reverse, so a registry listing in creation order or in reverse is
+        // unsorted either way.
+        let broken = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        let oldest = plant_runtime_with_interpreter(dir, "oldest-wheel-multi-arch-9-9-9");
+        write(&oldest, "#!stub\n");
+        let intact =
+            plant_runtime_with_interpreter(dir, "nightly-wheel-multi-arch-10-3-0a20261203");
+        write(&intact, "#!stub\n");
+        // The shape the CLI writes (`ActiveRuntimeMarker`, pretty-printed), so the
+        // assertion below holds for the real file and not only a one-line fixture.
+        write(
+            &dir.join("active.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "runtime_id": "nightly-wheel-multi-arch-10-3-0a20261203",
+                "runtime_key": "nightly-wheel-multi-arch-10-3-0a20261203",
+                "manifest_path": dir.join("registry/nightly-wheel-multi-arch-10-3-0a20261203.json"),
+                "install_root": dir.join("wheel/nightly-wheel-multi-arch-10-3-0a20261203"),
+                "previous_runtime_id": null,
+                "previous_runtime_key": null,
+                "activated_at_unix_ms": 1_796_279_000_000_u64,
+            }))
+            .expect("serialize marker"),
+        );
+        assert!(!broken.exists());
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        let line = |key: &str| {
+            text.lines()
+                .find(|line| line.trim_start().starts_with(&format!("{key}:")))
+                .unwrap_or_else(|| panic!("no line for {key}:\n{text}"))
+                .to_owned()
+        };
+        let table = text
+            .split("registered runtimes' interpreters:")
+            .nth(1)
+            .expect("the table is present");
+        assert!(
+            table.find("nightly-wheel") < table.find("oldest-wheel")
+                && table.find("oldest-wheel") < table.find("release-wheel"),
+            "the table is in key order, not directory order:\n{text}"
+        );
+        assert!(line("release-wheel-multi-arch-10-2-0").contains("absent"));
+        assert!(line("nightly-wheel-multi-arch-10-3-0a20261203").contains("regular file"));
+        assert!(
+            text.contains("active.json: {")
+                && text.contains(r#""runtime_key": "nightly-wheel-multi-arch-10-3-0a20261203""#)
+                && text.contains(r#""activated_at_unix_ms": 1796279000000"#),
+            "the marker is quoted as written:\n{text}"
+        );
+    }
+
+    /// The runtime inventory the CLI printed rides along: it marks a runtime it
+    /// cannot use, in the CLI's own words.
+    #[test]
+    fn report_carries_the_runtime_inventory() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let text = report(tmp.path(), "release-wheel-multi-arch-10-2-0");
+        assert!(text.contains("release-wheel-multi-arch-10-2-0 (inventory text)"));
+    }
+
+    /// No manifest for the key: say so, rather than panicking or printing nothing,
+    /// and still say what the tree holds.
+    #[test]
+    fn report_survives_a_key_with_no_manifest() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let other = plant_runtime_with_interpreter(dir, "nightly-wheel-multi-arch-10-3-0a20261203");
+        write(&other, "#!stub\n");
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("no registry manifest"),
+            "a key the registry never held is named as such:\n{text}"
+        );
+        assert!(text.contains("nightly-wheel-multi-arch-10-3-0a20261203:"));
+    }
+
+    /// A scenario with no runtimes folder at all has nothing to inspect: the report
+    /// still leads with the CLI's failure and says there is no folder, rather than
+    /// claiming anything about a tree.
+    #[test]
+    fn report_without_a_runtimes_folder_still_carries_the_cli_failure() {
+        let text = activation_failure_report(None, "k", 2, "out", "err", "");
+        assert!(
+            text.contains("failed (rc=2)")
+                && text.contains("this scenario has no runtimes folder")
+                && text.contains("(empty)"),
+            "{text}"
+        );
+    }
+
+    /// The interpreter's path leaves the tree (a manifest written for a deleted
+    /// per-scenario temp dir, rocm-cli#315): the nearest folder that exists is a
+    /// parent such as the temp dir, whose entries are other jobs' and say nothing
+    /// about this runtime, so the report lists none of them.
+    #[test]
+    fn report_does_not_list_a_folder_outside_the_tree() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let outside = tempfile::TempDir::with_prefix("outside-").expect("temp dir");
+        write(&outside.path().join("someone-elses-file"), "x");
+        let dir = tmp.path().join("runtimes");
+        let key = "release-wheel-multi-arch-10-2-0";
+        write(
+            &dir.join("registry").join(format!("{key}.json")),
+            &serde_json::json!({
+                "runtime_key": key,
+                "install_root": outside.path().join("gone"),
+                "python_executable": outside.path().join("gone/bin/python"),
+            })
+            .to_string(),
+        );
+
+        let text = report(&dir, key);
+
+        assert!(
+            text.contains("no folder of the interpreter's path exists inside the tree"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("someone-elses-file"),
+            "a folder outside the tree is not listed:\n{text}"
+        );
+    }
+
+    /// The folder the command reads is the scenario's `data/runtimes`, a link to
+    /// the shared tree when linking worked. The report names the link and its
+    /// target, so a failed link (an empty directory in its place) reads differently
+    /// from a healthy tree.
+    #[cfg(unix)]
+    #[test]
+    fn report_names_a_runtimes_folder_that_is_a_link() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("shared");
+        let python = plant_runtime_with_interpreter(&shared, "release-wheel-multi-arch-10-2-0");
+        write(&python, "#!stub\n");
+        let link = tmp.path().join("data-runtimes");
+        std::os::unix::fs::symlink(&shared, &link).expect("link the tree");
+
+        let text = report(&link, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains(&format!(
+                "runtimes folder {}: symlink -> {}",
+                link.display(),
+                shared.display()
+            )) && text.contains("target is a directory"),
+            "{text}"
+        );
+    }
+
+    /// A folder of more entries than the listing shows: the first forty by name,
+    /// whatever order they were created in, and a count of the rest. A fixture with
+    /// one entry per folder would pass with the bound and the sort removed.
+    #[test]
+    fn report_bounds_the_folder_listing_and_counts_the_rest() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        let bin = python.parent().expect("bin folder").to_path_buf();
+        // Neither ascending nor descending, so a directory that returns entries in
+        // creation order or in reverse still hands them back unsorted.
+        for n in (20..=LIST_LIMIT).chain(0..20) {
+            write(&bin.join(format!("f{n:02}")), "x");
+        }
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("f00 (file), f01 (file)") && text.contains("f39 (file)"),
+            "the first entries by name are shown, in order:\n{text}"
+        );
+        assert!(
+            !text.contains("f40 (file)") && text.contains(", ... and 1 more"),
+            "the entry past the bound is counted, not named:\n{text}"
+        );
+    }
+
+    /// Past the read bound the listing says it stopped reading, since the names it
+    /// shows are then the first by name among those examined and not among all.
+    #[test]
+    fn report_says_when_the_folder_read_was_cut_off() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        let bin = python.parent().expect("bin folder").to_path_buf();
+        for n in 0..=LIST_READ_LIMIT {
+            std::fs::write(bin.join(format!("f{n:04}")), "").expect("write entry");
+        }
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains(&format!("read stopped after {LIST_READ_LIMIT} entries"))
+                && text.contains(&format!(", ... and {} more", LIST_READ_LIMIT - LIST_LIMIT)),
+            "the cut-off and the count of what was examined are stated:\n{text}"
+        );
+    }
+
+    /// The interpreter's own folder is gone but the runtime's folder is not: the
+    /// listing is of the nearest folder that exists inside the tree, which says the
+    /// install was removed below it and not that nothing was ever there.
+    #[test]
+    fn report_walks_up_to_the_nearest_existing_folder_inside_the_tree() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let dir = tmp.path();
+        let python = plant_runtime_with_interpreter(dir, "release-wheel-multi-arch-10-2-0");
+        let root = python
+            .parent()
+            .and_then(Path::parent)
+            .expect("install root")
+            .to_path_buf();
+        std::fs::remove_dir_all(root.join("bin")).expect("remove bin");
+        write(&root.join(".rocm-cli-runtime.json"), "{}");
+
+        let text = report(dir, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains(&format!(
+                "nearest existing folder inside the tree {} holds: .rocm-cli-runtime.json (file)",
+                root.display()
+            )),
+            "{text}"
+        );
+    }
+
+    /// The production shape: the command reads `data/runtimes`, a link to the
+    /// shared tree, while the manifests record the shared tree's own path. The
+    /// walk up has to accept a recorded path through either spelling, or it reports
+    /// "no folder inside the tree" for a tree that has one.
+    #[cfg(unix)]
+    #[test]
+    fn report_lists_the_folder_when_the_tree_is_reached_through_a_link() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("shared");
+        let python = plant_runtime_with_interpreter(&shared, "release-wheel-multi-arch-10-2-0");
+        write(&python.with_file_name("pip"), "#!stub\n");
+        let link = tmp.path().join("data-runtimes");
+        std::os::unix::fs::symlink(&shared, &link).expect("link the tree");
+
+        let text = report(&link, "release-wheel-multi-arch-10-2-0");
+
+        assert!(
+            text.contains("nearest existing folder inside the tree") && text.contains("pip (file)"),
+            "{text}"
+        );
+    }
+
+    /// A prewarm dir shaped as `xtask e2e-prewarm` lays it out (`<prewarm>/data/
+    /// runtimes`) and a scenario whose own `data/runtimes` links to it, as
+    /// `E2eWorld::use_shared_runtimes` leaves it. `None` when this host will not
+    /// create the link.
+    fn scenario_sharing_the_tree(tmp: &Path) -> Option<(PathBuf, PathBuf)> {
+        let shared = tmp.join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        try_dir_symlink(&shared, &scenario_data.join("runtimes")).then_some((scenario_data, shared))
+    }
+
+    /// A scenario data dir whose `runtimes` *is* the shared tree rather than a link to
+    /// it, which every platform can build without the symlink privilege Windows runners
+    /// often lack. Returns `(scenario data dir, shared tree)`.
+    fn scenario_whose_runtimes_is_the_tree(tmp: &Path) -> (PathBuf, PathBuf) {
+        let data = tmp.join("data");
+        let shared = data.join("runtimes");
+        std::fs::create_dir_all(&shared).expect("create runtimes");
+        (data, shared)
+    }
+
+    /// The regression this function exists for (rocm-cli#1260). A scenario that
+    /// shares the tree must hand `uv` an interpreter folder that outlives the
+    /// scenario's data dir, or the runtime it installs links to an interpreter
+    /// that is deleted with the scenario, and the next scenario cannot activate it.
+    #[test]
+    fn a_scenario_sharing_the_tree_installs_interpreters_beside_the_tree() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let Some((scenario_data, shared)) = scenario_sharing_the_tree(tmp.path()) else {
+            return;
+        };
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            Some((
+                "UV_PYTHON_INSTALL_DIR",
+                tmp.path().join("prewarm").join("data").join("python")
+            )),
+            "the pre-warm's own `<data>/python`, which a scenario cannot delete"
+        );
+    }
+
+    /// The same decision where the scenario's `data/runtimes` is the shared tree
+    /// itself, so it runs wherever symlinks cannot be made.
+    #[test]
+    fn a_runtimes_folder_that_is_the_shared_tree_counts_as_sharing_it() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+
+        assert_eq!(
+            python_install_dir_env(&data, Some(&shared), None),
+            Some(("UV_PYTHON_INSTALL_DIR", data.join("python")))
+        );
+    }
+
+    /// The folder is built from the shared tree as it was given, which is the spelling
+    /// the lanes export and the pre-warm's `ROCM_CLI_DATA_DIR` had, and the tree is
+    /// recognised however it was spelled: a runner's workspace can sit behind a symlinked
+    /// parent (rocm-cli#322), so the job's spelling and the scenario's link can differ.
+    #[test]
+    fn a_shared_tree_reached_through_a_symlinked_parent_is_recognised_as_given() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let real = tmp.path().join("real");
+        let via = tmp.path().join("via");
+        let real_runtimes = real.join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&real_runtimes).expect("create real tree");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        if !try_dir_symlink(&real, &via) {
+            return;
+        }
+        // The scenario links the resolved tree, the job names it through `via`.
+        if !try_dir_symlink(&real_runtimes, &scenario_data.join("runtimes")) {
+            return;
+        }
+        let shared_as_given = via.join("data").join("runtimes");
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared_as_given), None),
+            Some(("UV_PYTHON_INSTALL_DIR", via.join("data").join("python")))
+        );
+    }
+
+    /// A scenario that did not opt in keeps its own, empty `data/runtimes` and the
+    /// CLI's own interpreter folder: the clean-slate scenarios assert on exactly
+    /// that, and nothing they install outlives them.
+    #[test]
+    fn a_scenario_with_its_own_runtimes_folder_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        std::fs::create_dir_all(scenario_data.join("runtimes")).expect("create own runtimes");
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None
+        );
+    }
+
+    /// No shared tree configured (a local run), a scenario data dir with no
+    /// `runtimes` at all, and a shared tree that is gone, each leave the default in
+    /// place rather than naming a folder.
+    #[test]
+    fn no_shared_tree_or_a_missing_folder_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let shared = tmp.path().join("prewarm").join("data").join("runtimes");
+        let scenario_data = tmp.path().join("rocm-e2e-abc").join("data");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        std::fs::create_dir_all(&shared).expect("create shared tree");
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None,
+            "no runtimes folder in the scenario, though the shared tree exists"
+        );
+
+        std::fs::remove_dir_all(&shared).expect("remove shared tree");
+        std::fs::create_dir_all(scenario_data.join("runtimes")).expect("create own runtimes");
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None,
+            "the shared tree does not exist"
+        );
+        assert_eq!(
+            python_install_dir_env(&scenario_data, None, None),
+            None,
+            "no shared tree is configured"
+        );
+    }
+
+    /// The folder is derived from the `<prewarm>/data/runtimes` layout the lanes export,
+    /// so a shared tree named otherwise gets no folder rather than one beside an
+    /// unrelated parent.
+    #[test]
+    fn a_shared_tree_not_named_runtimes_keeps_the_cli_default() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let data = tmp.path().join("data");
+        let shared = data.join("tree");
+        std::fs::create_dir_all(&shared).expect("create tree");
+        // The scenario's `runtimes` is this very folder, so only the name can decide.
+        let scenario_data = tmp.path().join("scenario");
+        std::fs::create_dir_all(&scenario_data).expect("create scenario data dir");
+        if !try_dir_symlink(&shared, &scenario_data.join("runtimes")) {
+            return;
+        }
+
+        assert_eq!(
+            python_install_dir_env(&scenario_data, Some(&shared), None),
+            None
+        );
+    }
+
+    /// The CLI honours an interpreter folder the job environment already names
+    /// (`resolve_uv_python_install_dir` in `crates/rocm-core/src/uv.rs`), and the
+    /// pre-warm used it too, so the interpreters are already where that names.
+    /// A blank value counts as unset there, so it does here. Built on the shape that
+    /// needs no symlink, so it runs wherever the tests run.
+    #[test]
+    fn an_interpreter_folder_the_environment_names_is_left_alone() {
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(tmp.path());
+
+        assert_eq!(
+            python_install_dir_env(&data, Some(&shared), Some(OsStr::new("/opt/py"))),
+            None
+        );
+        for blank in ["", "   "] {
+            assert_eq!(
+                python_install_dir_env(&data, Some(&shared), Some(OsStr::new(blank))),
+                Some(("UV_PYTHON_INSTALL_DIR", data.join("python"))),
+                "blank {blank:?} should count as unset"
+            );
+        }
+    }
+
+    /// The variable and the folder are the CLI's own, not a copy that can drift: what
+    /// this returns for the pre-warm's data dir is what `uv_command_env` hands `uv`
+    /// for it. Skipped when the process environment already names an interpreter
+    /// folder, because the CLI then yields none.
+    #[test]
+    fn the_name_and_folder_are_the_ones_the_cli_gives_uv_for_the_prewarm_data_dir() {
+        if std::env::var_os(rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV)
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        {
+            eprintln!("SKIPPED: UV_PYTHON_INSTALL_DIR is set in this environment");
+            return;
+        }
+        let tmp = tempfile::TempDir::with_prefix("shared-runtime-").expect("temp dir");
+        // Built under the temp dir's REAL location, because the two sides answer
+        // differently for a route: `managed_python_dir` in `crates/rocm-core/src/uv.rs`
+        // resolves the folder it hands `uv` through symlinks (ROCMAI-1591), and this
+        // function deliberately does not — it returns the spelling the lanes export.
+        // With no link anywhere in the fixture the comparison turns on the folder the
+        // two name rather than on whether this host's temp dir happens to be reached
+        // through one (macOS's is: `/var` -> `/private/var`; most Linux runners' is not).
+        let root =
+            rocm_core::canonicalize_for_compare(tmp.path()).expect("canonicalize the temp dir");
+        let (data, shared) = scenario_whose_runtimes_is_the_tree(&root);
+        let (name, dir) = python_install_dir_env(&data, Some(&shared), None)
+            .expect("a scenario sharing the tree names a folder");
+        let paths = rocm_core::AppPaths {
+            config_dir: root.join("config"),
+            data_dir: data,
+            cache_dir: root.join("cache"),
+        };
+
+        let cli = rocm_core::uv::uv_command_env(&paths)
+            .into_iter()
+            .find(|(key, _)| key == rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV)
+            .expect("the CLI sets the interpreter folder for uv");
+
+        // The CLI normalises its path for the host (a Windows drive letter, separators);
+        // the harness does not, so compare after the same normalisation.
+        assert_eq!(
+            (
+                name,
+                rocm_core::normalize_runtime_path_for_host(&dir)
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            (cli.0.as_str(), cli.1)
         );
     }
 }

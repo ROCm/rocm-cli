@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use crossterm::QueueableCommand;
 use crossterm::cursor::MoveToColumn;
 use crossterm::terminal::{Clear, ClearType};
+use rocm_core::step_progress::format_progress_suffix;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Braille spinner frames (matching the dashboard's visual language).
@@ -371,89 +372,9 @@ impl Drop for AnimatedSpinner {
     }
 }
 
-/// The trailing `" <bytes> / <total> (<pct>%)"` (or `" <bytes>"` when the
-/// total is unknown) portion of a progress label, kept separate from the
-/// operation prefix so [`assemble_status_line`] can always keep it
-/// visible — see its comment.
-fn format_progress_suffix(bytes: u64, total: Option<u64>) -> String {
-    match total {
-        Some(total) if total > 0 => {
-            // Floor rather than round: a multi-gigabyte transfer sitting at
-            // 99.5% must not be shown as "complete" while bytes are still
-            // outstanding. 100% is reserved for `bytes >= total`. Integer
-            // arithmetic in u128 (rather than an f64 ratio) avoids adjacent
-            // huge u64 values collapsing to the same float and reporting
-            // 100% early.
-            let pct = if bytes >= total {
-                100
-            } else {
-                ((u128::from(bytes) * 100) / u128::from(total)) as u64
-            };
-            format!(
-                " {} / {} ({pct}%)",
-                rocm_core::format_bytes(bytes),
-                rocm_core::format_bytes(total)
-            )
-        }
-        _ => format!(" {}", rocm_core::format_bytes(bytes)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn format_progress_suffix_shows_bytes_and_percent_when_total_is_known() {
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(
-            format_progress_suffix(gib, Some(4 * gib)),
-            " 1.0 GiB / 4.0 GiB (25%)"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_omits_total_when_unknown() {
-        let rendered = format_progress_suffix(883_147_264, None);
-        assert!(
-            !rendered.contains('/') && !rendered.contains('%'),
-            "no total means no fraction or percentage: {rendered}"
-        );
-        assert!(
-            rendered.starts_with(' '),
-            "format_progress_suffix's None-total branch must keep its own leading space: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_clamps_percent_at_100_when_bytes_exceeds_total() {
-        let rendered = format_progress_suffix(105, Some(100));
-        assert!(
-            rendered.contains("(100%)"),
-            "a server sending a few bytes past its declared length must not report over 100%: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_does_not_round_up_to_100_before_completion() {
-        let rendered = format_progress_suffix(995, Some(1000));
-        assert!(
-            rendered.contains("(99%)"),
-            "99.5% must floor to 99%, not round up to a premature 100%: {rendered}"
-        );
-    }
-
-    #[test]
-    fn format_progress_suffix_does_not_round_up_to_100_for_huge_totals() {
-        // An f64 ratio can't distinguish adjacent values this close to
-        // u64::MAX — it collapses to 1.0 and would misreport 100% while a
-        // byte is still outstanding. Integer arithmetic must not.
-        let rendered = format_progress_suffix(u64::MAX - 1, Some(u64::MAX));
-        assert!(
-            !rendered.contains("(100%)"),
-            "a single outstanding byte out of u64::MAX must not show as complete: {rendered}"
-        );
-    }
 
     #[test]
     fn set_progress_never_displays_fewer_bytes_than_already_shown() {

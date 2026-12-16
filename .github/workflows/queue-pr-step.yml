@@ -1,0 +1,118 @@
+# One short step of a pull request's GPU E2E run on the shared queue: start the
+# run, ask how it is going, or finish and publish it.
+#
+# Dispatched by the gate job in e2e-selfhosted.yml, on main, once per step. The
+# gate does the waiting, on a GitHub-hosted runner; each step holds this runner
+# only for its call, so the runners no longer limit how many pull request runs
+# go at once (the queue side sets that limit). queue-pr-run.yml, which holds a
+# runner for the whole run, stays for a branch whose gate still dispatches it.
+# Like it, this needs no credential and no permission, and the runner runs only
+# the allow-listed workflows as they are on main; that is enforced on the
+# runner, outside this repository. What that protects is in
+# docs/nightly-on-the-queue.md.
+name: E2E on the queue (pull request step)
+
+# The run's title names the job that asked for it and which of its steps this
+# is, which is how that job finds this run among the dispatched ones.
+run-name: Pull request step ${{ inputs.step }} (caller ${{ inputs.caller }}; branch ${{ inputs.branch }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "start, status or finish"
+        type: string
+        required: true
+      branch:
+        description: "The branch of this repository to test (start)"
+        type: string
+        required: false
+      pr:
+        description: "The pull request's number, empty for a push (start)"
+        type: string
+        required: false
+      request:
+        description: "The run's request id, as the start step left it (status, finish)"
+        type: string
+        required: false
+      caller:
+        description: "The run and step that asked for this one, for its title"
+        type: string
+        required: true
+
+# Nothing here reads the repository. Uploading files uses the per-job runtime
+# token GitHub issues to every job regardless of these permissions.
+permissions: {}
+
+# No concurrency group: GitHub cancels a run that is still pending when a newer
+# one joins its group, and the gate would lose that step. One gate's steps
+# follow one another; the queue side limits how many runs go at once.
+
+jobs:
+  run:
+    name: Run one step
+    runs-on: [queue-report]
+    # A start is asked again while other jobs' calls are ahead of it, for at most
+    # 1830 s (31 min: the queue side's bound on a start, mirrored as
+    # STEP_START_SECS in xtask/src/workflow_contract.rs); a status or finish
+    # call takes at most 2 min, and a finish
+    # then copies the run's files. 9 min are margin for the runner's own delays
+    # and the upload: 40 min.
+    timeout-minutes: 40
+    steps:
+      # Anyone who can dispatch names the inputs, not only the gate job, so they
+      # are checked here, on main, before the publisher sees them: plain values
+      # that cannot start with a dash and be read as an option.
+      - name: Run the step
+        env:
+          STEP: ${{ inputs.step }}
+          BRANCH: ${{ inputs.branch }}
+          PR: ${{ inputs.pr }}
+          REQUEST: ${{ inputs.request }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/results"
+          if [ "${STEP}" = start ]; then
+            if ! [[ "${BRANCH}" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]; then
+              echo "::error::not a branch name"
+              exit 1
+            fi
+            # The number lets the queue side cancel this pull request's older
+            # runs of another commit once this one's lanes are on the queue.
+            if [ -z "${PR}" ]; then
+              exec /opt/queue/bin/queue-publish --out "${out}" --start "${BRANCH}" --kind pr --detach
+            fi
+            if ! [[ "${PR}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+              echo "::error::not a pull request number"
+              exit 1
+            fi
+            exec /opt/queue/bin/queue-publish --out "${out}" --start "${BRANCH}" --kind pr --detach --pr "${PR}"
+          fi
+          if [ "${STEP}" != status ]; then
+            if [ "${STEP}" != finish ]; then
+              echo "::error::not a step: start, status or finish"
+              exit 1
+            fi
+          fi
+          if ! [[ "${REQUEST}" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]; then
+            echo "::error::not a request id"
+            exit 1
+          fi
+          # 4 is "ask again later", which the gate reads from pending.txt: the
+          # step did what it was asked, so it is not a failed run.
+          rc=0
+          /opt/queue/bin/queue-publish --out "${out}" "--${STEP}" "${REQUEST}" || rc=$?
+          if [ "${rc}" = 4 ]; then
+            exit 0
+          fi
+          exit "${rc}"
+
+      - name: Upload lane results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: queue-pr-run-results
+          path: ${{ runner.temp }}/results
+          # The publisher's files only; a lane's hidden files are not published.
+          include-hidden-files: false
+          if-no-files-found: warn

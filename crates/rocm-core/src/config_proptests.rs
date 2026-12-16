@@ -9,7 +9,8 @@
 //! `proptest!` macro so it can count how often the generator actually reached
 //! the interesting classes (absent optionals, empty and non-ASCII strings,
 //! non-finite floats), print that, and fail a run that never reached them
-//! rather than pass vacuously.
+//! rather than pass vacuously. Run them alone, with the `reach:` lines shown,
+//! with `cargo test -p rocm-core --lib config::props -- --nocapture`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm examine`: the command handler (`examine`), which prints the human
-//! report through `examine_report_text.rs`'s `examine_human_report`, or with
+//! `rocm examine`: the command handler (`examine`), which prints the short
+//! report through `examine_report_text.rs`'s `examine_concise_report`, with
+//! `--verbose` the full one through its `examine_human_report`, or with
 //! `--json` the `ExamineJson` document built here — the `Examination`
 //! verbatim plus an `ExamineJsonSummary` of what the CLI knows but the probe
 //! cannot (`ExamineJson`, `ExamineJsonSummary`).
@@ -17,7 +18,7 @@
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
 
-use crate::examine_report_text::examine_human_report;
+use crate::examine_report_text::{examine_concise_report, examine_human_report};
 use crate::runtimes_cmd::{current_runtime_manifest, setup_runtime_paths};
 use crate::therock;
 
@@ -70,7 +71,11 @@ struct ExamineJsonSummary<'a> {
     setup_runtime_pip_cache_dir: Option<String>,
 }
 
-pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Result<()> {
+pub(crate) fn examine(
+    json: bool,
+    verbose: bool,
+    framework: rocm_core::FrameworkProbe,
+) -> Result<()> {
     // `rocm examine` is the general system inspector: the exit code reports
     // whether it RAN, not what it found. Any finding (no GPU, WSL, degraded) is
     // surfaced in the output and the `--json` `status` field, and the command
@@ -121,7 +126,11 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
         println!("{}", serde_json::to_string_pretty(&document)?);
         return Ok(());
     }
-    let (text, summary) = examine_human_report(&paths, &config)?;
+    let (text, summary) = if verbose {
+        examine_human_report(&paths, &config)?
+    } else {
+        examine_concise_report(&paths, &config)?
+    };
     print!("{text}");
     if summary.wsl.as_ref().is_some_and(|w| w.is_wsl) {
         // Informational platform guidance for humans (the verdict is also in

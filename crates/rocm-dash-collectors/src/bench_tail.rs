@@ -113,8 +113,6 @@ mod tests {
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].cell, "B-code");
         assert_eq!(next[0].assertion_pass, Some(false));
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -130,8 +128,6 @@ mod tests {
         let after = tailer.drain().unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].cell, "B-code");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -146,8 +142,6 @@ mod tests {
         assert_eq!(rows[0].cell, "O-arch");
         assert_eq!(rows[0].run, 7);
         assert_eq!(rows[0].prompt_tps, None);
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -159,14 +153,7 @@ mod tests {
         assert!(tailer.drain().unwrap().is_empty());
     }
 
-    fn tempdir() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let mut p = std::env::temp_dir();
-        let pid = std::process::id();
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        p.push(format!("rocm-dash-bench-tail-{pid}-{n}"));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    fn tempdir() -> rocm_core::test_scratch::TestRoot {
+        rocm_core::test_scratch::TestRoot::new("rocm-dash-bench-tail")
     }
 }

@@ -58,16 +58,20 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: `a model is served in the background` does a real
-  # `rocm serve` on a GPU host, and is backed by MockServer where
-  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
-  # lane's engine not applicable). The
+  # Runs on every lane: `a model with tool calling enabled is served in the
+  # background` does a real `rocm serve` on a GPU host, and is backed by
+  # MockServer where `HostCapability::backs_background_model_with_mock` holds
+  # (no GPU, or the lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
   # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
+  # "Tool calling enabled" is what makes a real vLLM serve able to accept the
+  # request at all: vLLM answers HTTP 400 to tools unless it was launched with a
+  # tool-call parser, and the host's model has no catalog recipe to supply one,
+  # so the step passes `--tool-call-parser` (docs/vllm.md, "Tool calling").
   @id:chat-tool-definitions-accepted
   Scenario: chat-06 - Chat requests that include tool definitions are accepted
     Given a managed runtime is active
-    And a model is served in the background
+    And a model with tool calling enabled is served in the background
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
@@ -261,7 +265,8 @@ Feature: Chat and endpoint detection
   # run keeps it as one argument. The pip index fixture and the installed `uv`
   # are therock-next-15's (an unpinned preview reads the ROCm 10 index, which
   # needs a `uv` to resolve), so the preview resolves without network or GPU.
-  # Runs on mock (no GPU).
+  # That the refused call installed nothing is checked by the chat-turn unit
+  # tests in apps/rocm/src/providers.rs, not here. Runs on mock (no GPU).
   @id:chat-assistant-value-unsafe-to-paste-refused
   Scenario: chat-22 - A folder the chat assistant chose that a Windows shell would split is refused, not offered to paste
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
@@ -413,3 +418,206 @@ Feature: Chat and endpoint detection
     Then the chat names the model that is answering
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # `rocm chat --provider` is not applied by the interactive chat, which
+  # chooses its own provider. The CLI says so on standard error before the chat
+  # takes over the terminal, and `chat_route` in chat_cmd.rs decides it; this
+  # drives the real terminal path, which a unit test cannot reach. The note is
+  # written before the chat switches to its own screen, and the driver reads the
+  # visible screen, so the note is checked after the chat has closed. Runs on
+  # mock (no GPU); run it alone with `cargo xtask e2e -- -n 'chat-32 '`.
+  # Section 24 of docs/manual-testing.md repeats it by hand.
+  @id:chat-interactive-notes-unapplied-provider-flag @requires-os:linux
+  Scenario: chat-32 - Interactive chat says --provider is not applied and how to switch
+    Given interactive chat uses an offline assistant
+    When the user opens interactive chat naming the Anthropic provider
+    And the user quits interactive chat
+    Then interactive chat exits successfully
+    And the terminal shows that --provider was not applied and how to switch
+
+  # `/provider openai|anthropic` can rename the tab the same way: the title
+  # follows whichever backend is actually answering, not the endpoint the
+  # user last accepted (chat-31's own point). That switch is deliberately NOT
+  # driven as a Gherkin scenario here — it is covered only by the unit test
+  # `the_rendered_name_follows_the_backend_not_the_configured_endpoint`
+  # (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`). Reaching that path for real
+  # means constructing a client against the real cloud provider's hardcoded
+  # base URL (`OPENAI_BASE_URL` in `crates/rocm-dash-tui/src/app/chat.rs`),
+  # which first needs a real credential — no lane this suite runs on holds
+  # one, and a test-only bypass on that one path would weaken the
+  # exact guarantee the hardcoding exists for: that `/provider openai` really
+  # does talk to the real cloud, never a local stand-in wearing its name.
+
+  # A local engine the user already accepted can be swapped out mid-session
+  # for a different one via `/detect`, and the tab has to follow it the same
+  # way it followed the first — this is the chat-31 guarantee under a second
+  # accept, not a new one. The unit tests beside the title build its text
+  # directly, so nothing holds the real `/detect accept` round trip to
+  # rebuilding the live backend and re-reading its name; this drives the real
+  # terminal through both accepts and reads the name off the panel each time.
+  #
+  # Technical details: both engines are the usual `running managed model`
+  # mock (`MockServer::start`/`setup_managed_model` in `dash_steps.rs`), each
+  # on its own OS-assigned port, registered as a managed service. The second
+  # registration overwrites the first's record (`write_service_record_with`
+  # always writes the one file `e2e-mock.json`), which is what makes
+  # `/detect`'s registry-first lookup (`detect_managed_chat` in
+  # `crates/rocm-dash-tui/src/app/chat.rs`) find the second engine without
+  # ever TCP-probing a well-known port — a deliberate choice over binding a
+  # mock to one of those ports, which would risk colliding with whatever a
+  # real host already has listening there. `/detect` then `/detect accept`,
+  # typed through the pty as ordinary chat input, drive the same slash-command
+  # path a user would.
+  @id:chat-local-engine-switch-renames-the-tab @requires-os:linux
+  Scenario: chat-33 - Detecting and accepting a different local engine renames the tab to that engine's model
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names the model that is answering
+    Given a different local engine is now available
+    When the user detects and accepts a local engine
+    Then the chat names the newly connected model
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # An endpoint can be reachable and able to answer chat without ever saying
+  # which model it is running — an empty `/v1/models` listing is not the same
+  # failure as `chat-27`'s "no server running". The caption this first drives
+  # is the same one the unit test
+  # `title_marks_the_placeholder_as_a_model_the_endpoint_never_named` builds
+  # directly, so nothing held the real TUI to actually reaching it against an
+  # endpoint that behaves this way end to end. Narrowing the terminal
+  # afterward reaches the other branch its sibling unit test,
+  # `a_narrowed_placeholder_title_never_strands_the_bare_placeholder`, checks:
+  # that the caption drops to its short "(model unknown)" stand-in — never a
+  # truncated placeholder id that would read as a real model name — once the
+  # panel is too narrow for the full caveat.
+  #
+  # Technical details: `MockServer::start_reporting_no_model` serves chat
+  # normally but returns an empty `/v1/models` list. The endpoint is wired in
+  # through `dashboard.tui.chat_url` in the scenario's isolated config.json,
+  # not `OPENAI_BASE_URL` — the pty driver (`tui_driver.rs`) deliberately
+  # strips that and the other provider-credential env vars on every spawn, so
+  # these interactive journeys can never pick up a cloud backend by accident.
+  # No managed-service record is registered, so startup resolves through the
+  # *configured*-endpoint path (`chat_runtime.rs`'s
+  # `StartupChatOutcome::Configured`), not local managed-service discovery.
+  # The narrowing step resizes to the chat panel's own width-30 case
+  # (`tui_driver.rs`'s `use_narrow_chat_size`, matched to the unit test's own
+  # width-30 case), not the width-12 case that drops the caption to the bare
+  # "Chat" prefix — one narrowed branch is enough to prove the real TUI
+  # reaches `transcript_title`'s narrow-width code at all.
+  @id:chat-unreported-model-is-captioned-as-unresolved @requires-os:linux
+  Scenario: chat-34 - An endpoint that never reports a model is captioned as unreported
+    Given a local endpoint that never reports which model it is serving
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat captions the connection as a model the endpoint never named
+    When the user shrinks the terminal until the chat title narrows
+    Then the chat's caption narrows but still never names a model
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # A model id long enough to overrun the panel is shortened rather than left
+  # to blow out the frame or be silently dropped — the unit test
+  # `a_long_model_name_is_shortened_to_the_panel_width` builds the cut
+  # directly; this drives the real terminal to reach it with a real model name
+  # and confirms the dropped tail is actually gone from the screen, not merely
+  # from the string the title function returned.
+  #
+  # Technical details: reuses `running managed model`'s setup
+  # (`setup_managed_model`'s shape in `dash_steps.rs`) with a model id long
+  # enough that even the pty's ordinary 80-column geometry (`tui_driver.rs`'s
+  # default `ROWS`/`COLS`) already overruns `transcript_title`'s budget
+  # (`chat.rs`'s `TITLE_FRAME_COST` subtracted from the panel width), so no
+  # resize is needed for this scenario.
+  @id:chat-long-model-name-is-shortened-not-dropped @requires-os:linux
+  Scenario: chat-35 - A model name too long for the terminal is shortened rather than dropped
+    Given a running managed model whose name is longer than the chat panel is wide
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    Then the chat names a shortened form of the model, not its full name
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # The dashboard's own view of what is running comes from the managed-service
+  # registry, which is blind to an endpoint it never registered — one restored
+  # from config, or an engine started outside the CLI. For those the tab kept
+  # presenting a usable chat surface after the model stopped, and only the
+  # transport error from a sent message revealed it. The model here is stopped
+  # by stopping the server itself rather than by removing its record, so the
+  # registry cannot be what notices.
+  @id:chat-stopped-model-reported-on-return @requires-os:linux
+  Scenario: chat-36 - Returning to the Chat view reports a model that stopped while the user was away
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    Then the Chat view reports that the model is no longer served
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  @id:chat-stopped-model-refuses-the-message @requires-os:linux
+  Scenario: chat-37 - A message to a stopped model is refused rather than failing against it
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # `/chat <prompt>` is a second way to send, and it dispatches from inside the
+  # slash branch — which the refusal used to sit below, so this route reached
+  # the dead endpoint and produced the raw transport error the scenario above
+  # exists to prevent. A separate scenario rather than another send appended to
+  # chat-37: the refusal from that scenario's first message is still on screen,
+  # so asserting it again there would pass whatever this route did.
+  @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
+  Scenario: chat-38 - A /chat command to a stopped model is refused like any other message
+    Given a running managed model is available locally
+    When the user opens interactive chat
+    Then the local endpoint is shown for confirmation
+    When the user accepts the local endpoint
+    And the served model stops
+    And the user leaves the Chat view and returns to it
+    And the user sends a message to the stopped model with the /chat command
+    Then the user is told the model is no longer served and how to reconnect
+    When the user quits interactive chat
+    Then interactive chat exits successfully
+
+  # chat-24's refusal, on the other front end. `rocm chat --prompt` takes the
+  # buffered provider funnel, and before ROCMAI-1407 that funnel discarded the
+  # engine's body entirely: the user saw "local provider returned HTTP/1.1 400
+  # Bad Request" and nothing else, while the Chat tab explained the same
+  # failure in a sentence. The rewrite now lives in one shared place so both
+  # front ends say the identical thing — which is what a scenario per front end
+  # can check and a unit test cannot: the unit tests call the provider entry
+  # points directly, so they stay green whether or not the command ever reaches
+  # them.
+  #
+  # Drives the same mock chat-24 drives, so the two differ only in the front
+  # end, and asserts the same markers out of the same constants rather than a
+  # second copy of the sentence — two copies could agree with themselves while
+  # the front ends disagreed. Runs on mock (no GPU); run it alone with
+  # `cargo xtask e2e -- -n 'chat-39 '`.
+  #
+  # Untagged, unlike chat-24: that scenario drives a pty and so is Linux-only,
+  # but this one runs the CLI as a plain subprocess against an axum mock and a
+  # planted JSON service record, with nothing platform-specific in either — the
+  # same mechanism the untagged chat-26..30 use.
+  @id:chat-one-shot-context-overflow-is-explained-in-plain-language
+  Scenario: chat-39 - A one-shot request larger than the model's context window is explained in plain language
+    Given a running managed model that refuses a request larger than its context window
+    When the user sends a one-shot chat prompt through the CLI to the refusing model
+    Then the CLI fails and nothing is printed to standard output
+    And the one-shot chat error says the request is larger than the model's context window and what counts toward it
+    And the one-shot chat error shows none of the provider's wire detail

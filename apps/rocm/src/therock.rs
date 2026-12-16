@@ -14,6 +14,7 @@ mod family;
 mod fetch;
 mod io;
 mod kept_torch;
+mod no_gpu_cause;
 mod probe;
 mod process;
 mod python;
@@ -47,9 +48,9 @@ use self::python::{
     python_requirement_for_version,
 };
 use self::resolve::{
-    AggregateDeviceTarget, PipRuntimePlan, canonical_auto_select_needs_next_python,
-    preview_pip_runtime, resolve_pip_runtime, resolve_tarball_artifact, unverified_torchaudio_note,
-    wheel_runtime_composition,
+    AggregateDeviceTarget, NO_DETECTED_TARGET_REASON, PipRuntimePlan,
+    canonical_auto_select_needs_next_python, preview_pip_runtime, resolve_pip_runtime,
+    resolve_tarball_artifact, unverified_torchaudio_note, wheel_runtime_composition,
 };
 pub(crate) use self::source::RuntimeVersionSelector;
 #[cfg(test)]
@@ -85,6 +86,7 @@ use crate::runtime_registry::{
 #[cfg(test)]
 use crate::shell_quote::shell_quote;
 use anyhow::{Context, Result, bail};
+use rocm_core::crypto::hex_lower;
 use rocm_core::{
     AppPaths, detect_host_gpu_diagnostics, detect_legacy_rocm_summary, ensure_uv_binary,
     interactive_terminal, runtime_is_windows, runtime_python_executable_in_env, unix_time_millis,
@@ -123,6 +125,11 @@ fn render_canonical_provenance(
 pub(crate) struct SdkInstallResult {
     pub output: String,
     pub mutated: bool,
+    /// Set only on a dry run: why a real install of this same request would be
+    /// refused. The plan in `output` is still complete and already says so; the
+    /// caller turns this into a non-zero exit so a preview never succeeds where
+    /// the install fails.
+    pub would_refuse: Option<String>,
 }
 
 impl SdkInstallResult {
@@ -130,6 +137,16 @@ impl SdkInstallResult {
         Self {
             output,
             mutated: false,
+            would_refuse: None,
+        }
+    }
+
+    /// A preview of an install that the real run would refuse.
+    const fn refused_plan(output: String, reason: String) -> Self {
+        Self {
+            output,
+            mutated: false,
+            would_refuse: Some(reason),
         }
     }
 
@@ -137,6 +154,7 @@ impl SdkInstallResult {
         Self {
             output,
             mutated: true,
+            would_refuse: None,
         }
     }
 }
@@ -327,6 +345,47 @@ pub(crate) fn install_sdk_for_update(
         }
         other => bail!("unsupported install format: {other}"),
     }
+}
+
+/// Why an install without an exact GPU target is refused, shared by the real
+/// install and by the preview that reports it would be. `reason` is whichever
+/// cause `AggregateDeviceTarget::resolve` found (no GPU detected, a GPU of another
+/// family, or no published payload for it), so the advice names the condition
+/// rather than one fix. It never offers `--dry-run`: the preview refuses the same
+/// way.
+///
+/// `top_cause` is what `rocm diagnose` ranks first on this host
+/// (`no_gpu_cause::top_cause`), quoted after the pointer to it so the user need
+/// not run it. It is used only for the missing-GPU reason, like the pointer.
+fn undetermined_target_refusal(
+    channel: TheRockChannel,
+    reason: &str,
+    top_cause: Option<&str>,
+) -> String {
+    // `rocm diagnose` ranks why no GPU is visible, so it helps only when none was
+    // detected; a GPU of another family or a missing payload is not what it checks.
+    let diagnose = if reason == NO_DETECTED_TARGET_REASON {
+        let top_cause = top_cause.map_or_else(String::new, |text| format!("\n{text}"));
+        format!("\nRun `rocm diagnose` to see which check fails.{top_cause}")
+    } else {
+        String::new()
+    };
+    format!(
+        "cannot compose a canonical TheRock {} runtime: {reason}.\n\
+         The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
+         A real install needs the GPU target this host reports to belong to the family being installed and to have a published `device-<target>` payload; `rocm examine --verbose` shows what this host reports.{diagnose}",
+        channel.as_str()
+    )
+}
+
+/// [`undetermined_target_refusal`] for this machine: probes it for what
+/// `rocm diagnose` ranks first, only when that is the reason (the probe runs on
+/// a refusal, never on an install that goes ahead).
+fn undetermined_target_refusal_here(channel: TheRockChannel, reason: &str) -> String {
+    let top_cause = (reason == NO_DETECTED_TARGET_REASON)
+        .then(no_gpu_cause::top_cause)
+        .flatten();
+    undetermined_target_refusal(channel, reason, top_cause.as_deref())
 }
 
 fn ensure_install_format_supported(format: &str) -> Result<()> {
@@ -531,6 +590,19 @@ fn install_wheel_runtime(
     write_wheel_plan(&mut output, &plan);
     if dry_run {
         write_dry_run_tail(&mut output, &plan);
+        // The same check the real install makes below, so a preview cannot succeed
+        // on a plan the install refuses. The plan above stays: it shows what was
+        // resolved, and its `device-<undetermined>` spec marks the gap.
+        if let Some(reason) = device_target.reason() {
+            let _ = writeln!(
+                output,
+                "  dry_run_refusal: a real install would fail: {reason}"
+            );
+            return Ok(SdkInstallResult::refused_plan(
+                output,
+                undetermined_target_refusal_here(channel, reason),
+            ));
+        }
         return Ok(SdkInstallResult::plan(output));
     }
 
@@ -573,10 +645,8 @@ fn install_wheel_runtime(
     // error instead.
     if let Some(reason) = device_target.reason() {
         bail!(
-            "cannot compose a canonical TheRock {} runtime: {reason}.\n\
-             The aggregate `rocm` distribution ships no GPU backend unless an exact `device-<target>` extra requests one, so this install would produce a runtime that cannot run a kernel.\n\
-             Re-run `rocm install sdk` on the target host, or preview the plan with `--dry-run`.\n\n{}",
-            channel.as_str(),
+            "{}\n\n{}",
+            undetermined_target_refusal_here(channel, reason),
             detect_host_gpu_diagnostics()
         );
     }
@@ -1081,7 +1151,7 @@ fn wheel_runtime_key(
         hasher.update([0]);
         hasher.update(target.as_bytes());
     }
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = hex_lower(&hasher.finalize());
     slugify(&format!(
         "{}-wheel-multi-arch-{version}-{}",
         channel.as_str(),
@@ -1187,8 +1257,6 @@ fn slugify(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::test_support::workspace_test_artifact_dir;
     use super::test_support::{test_paths, test_runtime_manifest};
     use super::*;
 
@@ -1196,6 +1264,11 @@ mod tests {
     /// WSL, and touches nothing otherwise. Driven with the gate supplied, so both
     /// branches run on every Unix host; the real gate is tested in
     /// `runtime_rocdxg::tests` through a simulated host root (hooks lane).
+    ///
+    /// Known gaps: no test fails when the `report_runtime_librocdxg_link` call
+    /// in `install_wheel_runtime` is deleted (only the compiler's `dead_code`
+    /// lint notices), and a different directory list passed to the core entry
+    /// from inside the wrapper is caught by nothing.
     #[cfg(unix)]
     #[test]
     fn the_install_report_links_only_the_probes_library_directories_when_wsl() {
@@ -1233,6 +1306,74 @@ mod tests {
             elsewhere.join("librocdxg.so").symlink_metadata().is_err(),
             "only the probe's library paths are linked"
         );
+    }
+
+    /// The refusal a real install prints, and the one a preview reports it would
+    /// print, may not send the user to `--dry-run` (the preview refuses the same
+    /// way, so that advice is circular), and the command it does name must be one
+    /// the CLI has. Scenario `runtime-34` shows the preview side end to end.
+    #[test]
+    fn the_undetermined_target_refusal_offers_no_dead_end() {
+        use clap::CommandFactory;
+        let text = undetermined_target_refusal(
+            TheRockChannel::Release,
+            "no AMD GPU target was detected on this host",
+            None,
+        );
+        assert!(text.contains("no AMD GPU target was detected on this host"));
+        assert!(!text.contains("--dry-run"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
+        assert!(
+            crate::cli::Cli::command()
+                .find_subcommand("examine")
+                .is_some(),
+            "the refusal names `rocm examine`, which is not a command"
+        );
+    }
+
+    /// `rocm diagnose` is named only when no GPU was detected, the one cause it
+    /// ranks. Scenario `runtime-install-sdk-without-gpu-names-cause` proves the
+    /// command runs and reports a cause on a host with no GPU.
+    #[test]
+    fn the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu() {
+        use clap::CommandFactory;
+        let missing =
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
+        assert!(missing.contains("`rocm diagnose`"), "{missing}");
+        assert!(
+            crate::cli::Cli::command()
+                .find_subcommand("diagnose")
+                .is_some(),
+            "the refusal names `rocm diagnose`, which is not a command"
+        );
+        let other_family = undetermined_target_refusal(
+            TheRockChannel::Release,
+            "detected GPU target `gfx1100` belongs to family `gfx110X-all`, not the resolved target family `gfx120X-all`",
+            Some("ranked first: ignored"),
+        );
+        assert!(!other_family.contains("rocm diagnose"), "{other_family}");
+        assert!(!other_family.contains("ranked first"), "{other_family}");
+    }
+
+    /// The quoted line follows the pointer to `rocm diagnose` and is absent when
+    /// none was found, so the refusal is otherwise the text it was. Scenario
+    /// `runtime-install-preview-quotes-what-diagnose-ranks-first` proves the line
+    /// is the one `rocm diagnose` ranks first, and that the refusal still fails.
+    #[test]
+    fn the_undetermined_target_refusal_quotes_what_diagnose_ranks_first() {
+        let line = "Ranked first by `rocm diagnose`: a title (fix-x)\n  - evidence";
+        let with = undetermined_target_refusal(
+            TheRockChannel::Release,
+            NO_DETECTED_TARGET_REASON,
+            Some(line),
+        );
+        let pointer = with.find("Run `rocm diagnose`").expect(&with);
+        let quoted = with.find(line).expect(&with);
+        let examine = with.find("`rocm examine --verbose` shows").expect(&with);
+        assert!(examine < pointer && pointer < quoted, "{with}");
+        let without =
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, None);
+        assert_eq!(with.replace(&format!("\n{line}"), ""), without);
     }
 
     /// `--format tarball` installs no Python, so a Python choice cannot be honoured
@@ -1739,10 +1880,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn install_sdk_rejects_tarball_on_windows_before_resolution() {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-therock-test-{}",
-            crate::test_support::unique_suffix()
-        ));
+        let root = crate::test_support::TestRoot::new("rocm-cli-therock-test");
         let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),

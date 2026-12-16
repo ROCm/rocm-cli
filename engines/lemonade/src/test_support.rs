@@ -4,40 +4,21 @@
 
 //! Shared test-only fixtures for `rocm-engine-lemonade`'s module test suites.
 
-use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[path = "../../../crates/rocm-core/tests/common/proptest_cases.rs"]
 mod proptest_cases;
 pub(crate) use proptest_cases::proptest_cases;
 
-/// A fresh, empty scratch directory under the crate's `target/`, named
-/// `lemonade-fs-test-<tag>-<pid>-<millis>-<counter>`.
-///
-/// The base is `CARGO_MANIFEST_DIR`, a compile-time constant, so the path never
-/// derives from a runtime environment read. The tag keeps the name readable;
-/// it does not keep it unique. A tag reused by two tests running on parallel
-/// threads, or one test running in two `cargo test` processes against the same
-/// checkout, would otherwise share the directory, and each call wipes it
-/// first, so one run would delete the other's files. The pid separates
-/// processes and the per-process counter separates calls within one, so no two
-/// calls agree whatever the tag. The `remove_dir_all` wipe stays anyway: after
-/// pid reuse, it clears a leftover directory of the same name that an earlier
-/// run left behind.
-pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!(
-            "lemonade-fs-test-{tag}-{}-{}-{}",
-            std::process::id(),
-            rocm_core::unix_time_millis(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+pub(crate) use rocm_core::test_scratch::TestRoot;
+
+/// A fresh, empty scratch directory named `lemonade-fs-test-<tag>-<random>`,
+/// outside the checkout and removed when the test drops it. The tag keeps the
+/// name readable; every call gets its own directory whatever the tag.
+pub(crate) fn scratch_dir(tag: &str) -> TestRoot {
+    TestRoot::new(&format!("lemonade-fs-test-{tag}"))
 }
 
 /// The temp name the retired `rocm_core::write_atomic` picked when it
@@ -60,7 +41,7 @@ mod tests {
     fn scratch_dir_gives_each_call_its_own_directory_even_for_one_tag() {
         const CALLERS: usize = 16;
         let start = std::sync::Barrier::new(CALLERS);
-        let dirs: Vec<PathBuf> = std::thread::scope(|scope| {
+        let dirs: Vec<TestRoot> = std::thread::scope(|scope| {
             let callers: Vec<_> = (0..CALLERS)
                 .map(|_| {
                     scope.spawn(|| {
@@ -74,14 +55,33 @@ mod tests {
                 .map(|caller| caller.join().expect("a caller panicked"))
                 .collect()
         });
-        for dir in &dirs {
-            let _ = fs::remove_dir_all(dir);
-        }
-        let distinct: std::collections::HashSet<_> = dirs.iter().collect();
+        let distinct: std::collections::HashSet<_> = dirs.iter().map(TestRoot::path).collect();
         assert_eq!(
             distinct.len(),
             CALLERS,
             "two calls with one tag must not share a directory"
         );
+    }
+}
+
+/// A writer a test can read back while a progress thread owns the other end.
+#[derive(Clone, Default)]
+pub(crate) struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuf {
+    /// Everything written so far.
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }

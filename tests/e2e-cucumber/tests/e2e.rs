@@ -60,6 +60,7 @@ mod e2e {
     pub mod uninstall_steps;
     pub mod update_steps;
     pub mod vllm_companion_steps;
+    pub mod vllm_runtime_steps;
     pub mod vllm_tensorizer_steps;
 }
 
@@ -76,6 +77,9 @@ pub struct E2eWorld {
     /// scenario. Kept on the World so it remains alive while the real `rocm`
     /// subprocess downloads.
     pub paced_download_server: Option<PacedDownloadServer>,
+    /// The stand-in Lemonade server the backend-install scenarios script. Held on
+    /// the World so it keeps answering while the real `rocm serve` runs.
+    pub fake_lemond: Option<e2e_cucumber::fake_lemond_install::FakeLemond>,
     /// The port a stand-in for a running ComfyUI answers on. Held on the World
     /// so the port keeps answering, as a started ComfyUI's does, for the rest
     /// of the scenario.
@@ -83,6 +87,15 @@ pub struct E2eWorld {
     /// Listener that deliberately occupies the default serve port while a real
     /// `rocm serve` invocation proves automatic allocation advances past it.
     pub automatic_port_guard: Option<std::net::TcpListener>,
+    /// The device, listener and process state recorded around a launch or a
+    /// restart that failed, for the step that asserts on the outcome to quote.
+    /// Only the low-VRAM plan step (`user_previews_vllm_low_vram_serve_plan`) and
+    /// the runtime restart step (`activate_current_restart_services`) set it, and
+    /// each clears it when its command succeeds, so a later failure never quotes
+    /// an earlier command's state: a
+    /// `serve_and_wait` launch puts the same evidence in its own report, and the
+    /// other launches that do not go through it are left as they were.
+    pub serve_host_state: Option<String>,
     /// How many requests a stand-in Hugging Face endpoint has answered, for
     /// scenarios that must show the CLI did or did not reach out.
     /// The serving thread stops once the World drops its handle.
@@ -134,6 +147,10 @@ pub struct E2eWorld {
     /// its stderr by the first step that follows that advice, so later steps
     /// can follow it again after other commands have replaced `cli_stderr`.
     pub suggested_data_dir: Option<String>,
+    /// The folder of the project Python environment a diagnose scenario
+    /// planted, when it is not the default one (`project_python_env` in the
+    /// diagnose steps).
+    pub project_python_env: Option<PathBuf>,
     /// The file a refusal told the user to rename and the name to give it,
     /// read from its stderr by the step that checks the refusal, for the step
     /// that follows that advice after other commands have replaced `cli_stderr`.
@@ -192,6 +209,12 @@ pub struct E2eWorld {
     /// a run whose failure is already the expected outcome — see the relaunch
     /// budget in `setup_gpu_model`.
     pub expect_xfail: bool,
+    /// The engine the scenario effectively serves with: its `@requires-engine`
+    /// pin, else the host's default (`ScenarioDecl::effective_engine`), set by
+    /// the `before` hook. The GPU serve precondition serves it rather than the
+    /// host's default engine, which a name-selected run can pair with a scenario
+    /// about the other one.
+    pub serve_engine: String,
     /// Which kind of GPU memory a `model_catalog.feature` Given step planted,
     /// so the step that checks the offered rows can require the one label that
     /// host must produce instead of accepting either. Recorded here rather than
@@ -202,6 +225,10 @@ pub struct E2eWorld {
     /// records a behavioral precondition here; the When step remains a plain user
     /// action and consumes the fixture without exposing its mechanism in Gherkin.
     pub command_env: Vec<(&'static str, std::ffi::OsString)>,
+    /// Variables the next `rocm` invocation is run without, though the runner has
+    /// them. Consumed by [`run_rocm_with_scenario_env`] like `command_env`, and
+    /// applied before it, so a scenario can remove a variable and then set it.
+    pub command_env_remove: Vec<&'static str>,
     /// The working directory for this scenario's next `rocm` invocation, for a
     /// scenario whose subject is what the CLI finds in the directory it is run
     /// from. Consumed by [`run_rocm_with_scenario_env`] like `command_env`; `None`
@@ -446,8 +473,10 @@ impl Default for E2eWorld {
             lemonade_protocol: None,
             artifact_server: None,
             paced_download_server: None,
+            fake_lemond: None,
             comfyui_port_listener: None,
             automatic_port_guard: None,
+            serve_host_state: None,
             hub_requests: None,
             artifact_marker_path: None,
             endpoint: None,
@@ -464,6 +493,7 @@ impl Default for E2eWorld {
             serve_runs: None,
             cli_elapsed: None,
             suggested_data_dir: None,
+            project_python_env: None,
             suggested_settings_rename: None,
             concurrent_settings_findings: None,
             remote_env: Vec::new(),
@@ -475,8 +505,12 @@ impl Default for E2eWorld {
             legacy_rocm_path: None,
             serve_timeout_override: None,
             expect_xfail: false,
+            serve_engine: e2e_cucumber::capability::host_capability()
+                .effective_serve_engine
+                .clone(),
             listing_gpu_memory_kind: None,
             command_env: Vec::new(),
+            command_env_remove: Vec::new(),
             command_dir: None,
             route_statuses: Vec::new(),
             tui: None,
@@ -507,6 +541,22 @@ impl Default for E2eWorld {
 }
 
 impl E2eWorld {
+    /// The scenario's managed-service directory and its name: the two values
+    /// [`chat_failure_report`] needs from the world. The directory is empty when
+    /// the scenario has no isolated root.
+    pub fn chat_evidence_inputs(&self) -> (PathBuf, String) {
+        let services_dir = self
+            .isolated_root
+            .as_ref()
+            .map(|root| root.path().join("data").join("services"))
+            .unwrap_or_default();
+        let scenario = self
+            .current_scenario
+            .clone()
+            .unwrap_or_else(|| "scenario".to_owned());
+        (services_dir, scenario)
+    }
+
     /// The `AppPaths` the CLI under test resolves for this scenario: the same
     /// roots [`isolate_env`] hands it as `ROCM_CLI_*_DIR`. Shared by any step
     /// that needs to read or write fixtures exactly where the spawned `rocm`
@@ -573,6 +623,22 @@ impl E2eWorld {
         if let Some(uv_cache) = shared_uv_cache_dir() {
             env.push(("UV_CACHE_DIR", uv_cache.into_os_string()));
         }
+        // A scenario that opted into the shared runtimes tree installs `uv`'s
+        // interpreters beside that tree, not into its own data dir: a runtime it
+        // adds to the tree links to its interpreter, and the scenario's data dir
+        // is deleted when it ends. `python_install_dir_env` in
+        // `tests/e2e-cucumber/src/shared_runtime.rs` decides, and its unit tests
+        // pin the variable and the folder; this call only passes it the scenario's
+        // data dir, the shared tree and the ambient value.
+        if let Some(root) = &self.isolated_root
+            && let Some((name, dir)) = e2e_cucumber::shared_runtime::python_install_dir_env(
+                &root.path().join("data"),
+                shared_runtimes_dir().as_deref(),
+                std::env::var_os(rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV).as_deref(),
+            )
+        {
+            env.push((name, dir.into_os_string()));
+        }
         // A scenario that planted a fake pre-existing ROCm install points the
         // CLI's legacy-ROCm probe at it via ROCM_PATH, so `rocm examine` detects
         // "unmanaged ROCm" hermetically on any platform (see plant_unmanaged_rocm).
@@ -618,6 +684,9 @@ impl E2eWorld {
     }
 
     pub fn isolate_cmd(&self, cmd: &mut std::process::Command) {
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         for (key, value) in self.isolate_env() {
             cmd.env(key, value);
         }
@@ -663,8 +732,23 @@ impl E2eWorld {
     /// [`shared_runtimes_dir`]): replace its empty isolated `data/runtimes` with a
     /// directory link to the shared dir, so an `install sdk` here populates the
     /// shared tree once and later scenarios find the runtime already present.
+    ///
+    /// `data/python` — the managed, portable interpreter `install sdk` downloads
+    /// before it can run `uv` at all — is NOT linked here, deliberately. The venv
+    /// `install sdk` writes into the shared `runtimes` folder keeps a `bin/python`
+    /// that is a link to that interpreter, so an isolated `data/python` leaves the
+    /// shared runtime unusable (`runtime Python executable is missing`) for every
+    /// scenario after the one that installed it — but the fix for that is
+    /// [`e2e_cucumber::shared_runtime::python_install_dir_env`], which hands `uv`
+    /// the pre-warm's own folder through `UV_PYTHON_INSTALL_DIR` in
+    /// [`E2eWorld::isolate_env`] (rocm-cli#1260). Linking `data/python` as well
+    /// would be a second, redundant route to the same folder, and the link is made
+    /// before anything has created the shared tree's `python` folder — a dangling
+    /// link `uv` then fails to `mkdir` over (`os error 183` on the Windows lane).
+    /// See ROCMAI-1591.
+    ///
     /// No-op when `E2E_SHARED_RUNTIMES_DIR` is unset (local runs stay fully
-    /// isolated) or when the link can't be created (falls back to an isolated
+    /// isolated) or when a link can't be created (falls back to an isolated
     /// install). Only scenarios that need *a* runtime active should call this —
     /// never the clean-slate scenarios that assert "no CLI-managed runtimes".
     pub fn use_shared_runtimes(&self) {
@@ -705,6 +789,47 @@ impl E2eWorld {
         let _ = std::fs::remove_dir_all(&link);
         Self::link_directory(&real, &link)?;
         Ok(real)
+    }
+
+    /// The `data/runtimes` folder this scenario's `rocm` commands read: a link to
+    /// the shared tree when [`Self::use_shared_runtimes`] made one, a plain
+    /// directory when it could not, and absent when the scenario never opted in.
+    /// `None` only when the scenario has no isolated root, which `Default::default` always sets;
+    /// the `Option` keeps a report from panicking over the evidence it is making.
+    pub fn scenario_runtimes_dir(&self) -> Option<PathBuf> {
+        self.isolated_root
+            .as_ref()
+            .map(|root| root.path().join("data").join("runtimes"))
+    }
+
+    /// The report of a `rocm runtimes activate <key>` that failed here: the CLI's
+    /// failure plus what this scenario's runtimes folder holds, with a fresh
+    /// `rocm runtimes list` taken after the failure (see
+    /// [`e2e_cucumber::shared_runtime::activation_failure_report`]). One place for
+    /// both activation sites, so each carries the same evidence.
+    pub fn activation_failure_report(
+        &self,
+        key: &str,
+        rc: i32,
+        stdout: &str,
+        stderr: &str,
+    ) -> String {
+        let (list_out, list_err, list_rc) = run_rocm(self, &["runtimes", "list"]);
+        // A poisoned registry entry can make the list itself fail, and its stderr
+        // is then the only account of why.
+        let inventory = if list_rc == 0 {
+            list_out
+        } else {
+            format!("`rocm runtimes list` failed (rc={list_rc})\n{list_out}\n{list_err}")
+        };
+        e2e_cucumber::shared_runtime::activation_failure_report(
+            self.scenario_runtimes_dir().as_deref(),
+            key,
+            rc,
+            stdout,
+            stderr,
+            &inventory,
+        )
     }
 
     /// Point this scenario's config at a specific runtime in the shared tree.
@@ -748,12 +873,7 @@ impl E2eWorld {
         if rc != 0 {
             eprintln!(
                 "shared runtime: {}",
-                e2e_cucumber::cli_failure_report(
-                    &["runtimes", "activate", &key],
-                    rc,
-                    &stdout,
-                    &stderr
-                )
+                self.activation_failure_report(&key, rc, &stdout, &stderr)
             );
         }
     }
@@ -884,18 +1004,21 @@ impl Drop for E2eWorld {
         self.lemonade_protocol.take();
         self.artifact_server.take();
         self.paced_download_server.take();
+        self.fake_lemond.take();
         // A scenario that ran `rocm serve --managed` left a DETACHED supervisor +
         // engine process (vLLM / llama-server) that outlives this harness — the
         // TempDir drop below removes the on-disk record but never kills those
         // processes, so on a persistent runner they accumulate and hold the GPU.
         // Stop every managed service recorded in this scenario's isolated root
-        // before the directory is removed. Best-effort: this is teardown, so any
-        // failure is ignored rather than panicking (which would abort the run) —
-        // hence the returned status is discarded here. The serve retry, where a
-        // failed stop changes the next attempt's meaning, does read it.
+        // before the directory is removed. Best-effort: this is teardown, so a
+        // failed stop does not panic (which would abort the run); `audit_teardown`
+        // records it, and what is still running, to `host-state.log` instead. The
+        // serve retry, where a failed stop changes the next attempt's meaning,
+        // reads the same status.
         if let Some(root) = &self.isolated_root {
             let env = self.isolate_env();
-            stop_managed_services(root.path(), &env);
+            let stops = stop_managed_services(root.path(), &env);
+            audit_teardown(self.current_scenario.as_deref(), &stops);
         }
         // A scenario that made the audit directory read-only must give it back
         // before the TempDir below tries to remove it, even if a step panicked.
@@ -917,12 +1040,19 @@ impl Drop for E2eWorld {
 /// scenario. Black-box: reads the service_id from each on-disk record and calls
 /// `rocm services stop <id> --yes` with the same isolated env the scenario used.
 ///
-/// Returns a one-line account of what it found and how each stop went. Teardown
-/// discards it — there, a failure to stop is unfortunate but has no reader. The
-/// serve retry quotes it, because there this is the load-bearing step: if no
-/// record existed yet, or the stop failed, the next attempt runs against a device
-/// the previous one still owns, and the run must say so rather than let it look
-/// like a genuinely broken serve.
+/// Returns an account of what it found and how each stop went, one line per
+/// service (see [`e2e_cucumber::join_stop_outcomes`]). A stop that failed quotes
+/// the stop's stderr as one line, header first and cut to a maximum length (see
+/// [`e2e_cucumber::stop_failure_summary`]), since stderr is where the stop says
+/// why.
+///
+/// Teardown does not fail on it — a failure to stop is unfortunate there — but
+/// passes it to `audit_teardown`, which records a stop that left a service
+/// running (the markers are `e2e_cucumber::host_state`'s). The serve retry quotes
+/// it, because there this is the load-bearing step: if no record existed yet, or
+/// the stop failed, the next attempt runs against a device the previous one still
+/// owns, and the run must say so rather than let it look like a genuinely broken
+/// serve.
 fn stop_managed_services(
     root: &std::path::Path,
     env: &[(&'static str, std::ffi::OsString)],
@@ -931,7 +1061,11 @@ fn stop_managed_services(
     let entries = match std::fs::read_dir(&services_dir) {
         Ok(entries) => entries,
         Err(error) => {
-            return format!("no service records: {} ({error})", services_dir.display());
+            return format!(
+                "{}: {} ({error})",
+                e2e_cucumber::host_state::NO_SERVICE_RECORDS,
+                services_dir.display()
+            );
         }
     };
     let mut outcomes = Vec::new();
@@ -941,15 +1075,27 @@ fn stop_managed_services(
             continue;
         }
         let Ok(bytes) = std::fs::read(&path) else {
-            outcomes.push(format!("{}: UNREADABLE record", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_UNREADABLE
+            ));
             continue;
         };
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            outcomes.push(format!("{}: UNPARSABLE record", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_UNPARSABLE
+            ));
             continue;
         };
         let Some(service_id) = record.get("service_id").and_then(|v| v.as_str()) else {
-            outcomes.push(format!("{}: record has no service_id", path.display()));
+            outcomes.push(format!(
+                "{}: {}",
+                path.display(),
+                e2e_cucumber::host_state::RECORD_NO_SERVICE_ID
+            ));
             continue;
         };
         // The planted mock record has no real process to stop; skip it.
@@ -958,6 +1104,9 @@ fn stop_managed_services(
         }
         let mut cmd = std::process::Command::new(rocm_binary());
         cmd.args(["services", "stop", service_id, "--yes"]);
+        for key in AMBIENT_ENV_TO_CLEAR {
+            cmd.env_remove(key);
+        }
         // The scenario's own environment (`E2eWorld::isolate_env`), not a rebuilt
         // subset of it: the cache directory in particular is not always
         // `root/cache` (a CI lane redirects it to a shared dir, see `cache_dir_for`),
@@ -969,17 +1118,51 @@ fn stop_managed_services(
         outcomes.push(match cmd.output() {
             Ok(out) if out.status.success() => format!("{service_id}: stopped"),
             Ok(out) => format!(
-                "{service_id}: STOP FAILED (rc={}) {}",
+                "{service_id}: {} (rc={}) {}",
+                e2e_cucumber::host_state::STOP_FAILED,
                 out.status.code().unwrap_or(-1),
                 e2e_cucumber::stop_failure_summary(&String::from_utf8_lossy(&out.stderr))
             ),
-            Err(error) => format!("{service_id}: STOP NOT RUN ({error})"),
+            Err(error) => format!(
+                "{service_id}: {} ({error})",
+                e2e_cucumber::host_state::STOP_NOT_RUN
+            ),
         });
     }
     if outcomes.is_empty() {
-        return format!("no services recorded in {}", services_dir.display());
+        return format!(
+            "{} in {}",
+            e2e_cucumber::host_state::NO_SERVICES_RECORDED,
+            services_dir.display()
+        );
     }
-    outcomes.join("; ")
+    e2e_cucumber::join_stop_outcomes(&outcomes)
+}
+
+/// Record, without failing anything, what a scenario's teardown left running.
+///
+/// A serve that cannot get a port or the device usually meets what a previous
+/// scenario's engine left behind, and nothing else says which scenario that was:
+/// the stop result is otherwise unread, and the leaked-engine scan
+/// (`.github/scripts/gpu-preflight.sh` calling `scripts/reclaim-gpu.sh
+/// --assert-clear`) runs once before the suite starts. Entries land in
+/// `host-state.log` in the results directory, which CI uploads, so the engine
+/// that outlived a scenario is named next to the scenario. The host is read once,
+/// right after the stops, so an engine that is still exiting shows up; the next
+/// serve step's own listing (`ensure_serve_port_free`) says whether it was gone
+/// by then. A scenario that launched nothing is skipped before the host is read,
+/// which is most of them.
+///
+/// The read happens on a thread of its own (see
+/// `e2e_cucumber::host_state::audit_teardown_in_background`): this runs in a
+/// `Drop`, on the thread the whole suite is polled on. `run_suite` waits for
+/// the threads still running once the run is over.
+fn audit_teardown(scenario: Option<&str>, stop_outcomes: &str) {
+    e2e_cucumber::host_state::audit_teardown_in_background(
+        results_path(),
+        scenario.unwrap_or("scenario").to_owned(),
+        stop_outcomes.to_owned(),
+    );
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
@@ -1125,6 +1308,9 @@ pub fn run_rocm_bounded_in(
     let err_path = dir.path().join("stderr");
     let mut cmd = std::process::Command::new(&binary);
     cmd.args(args);
+    for key in AMBIENT_ENV_TO_CLEAR {
+        cmd.env_remove(key);
+    }
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -1177,6 +1363,64 @@ pub fn run_rocm_ok(world: &E2eWorld, args: &[&str]) -> String {
     let (stdout, stderr, rc) = run_rocm(world, args);
     assert!(
         rc == 0,
+        "{}",
+        cli_failure_report(args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
+/// The two folders `rocm storage report` measures that other tools share: the
+/// scenario's own empty `uv` cache and Hugging Face home.
+///
+/// Without them the report walks the host's real `~/.cache/uv` and
+/// `~/.cache/huggingface`, which hold gigabytes on a runner or a workstation.
+/// The walk runs inside a step, and a step blocks the one thread every
+/// concurrent scenario is polled on, so a slow walk stalled every dashboard
+/// scenario beside it for minutes (see [`e2e_cucumber::polled_deadline`]). The
+/// shared-cache lanes point both at one persistent directory (see
+/// [`E2eWorld::isolate_env`]); this overrides that too, because the report
+/// scenarios assert on the report's own rows and none of them wants a model
+/// cache in it.
+pub fn storage_report_cache_dirs(world: &E2eWorld) -> (PathBuf, PathBuf) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path();
+    (root.join("uv-cache"), root.join("hf-home"))
+}
+
+/// Run `rocm storage report` against this scenario's own copies of the caches
+/// it shares with other tools ([`storage_report_cache_dirs`]), and panic with
+/// the diagnostic bundle if it exits non-zero.
+pub fn run_storage_report(world: &E2eWorld) -> String {
+    let (uv, hf) = storage_report_cache_dirs(world);
+    let (uv, hf) = (uv.display().to_string(), hf.display().to_string());
+    let args = ["storage", "report"];
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &args,
+        &[("UV_CACHE_DIR", uv.as_str()), ("HF_HOME", hf.as_str())],
+    );
+    assert!(
+        rc == 0,
+        "{}",
+        cli_failure_report(&args, rc, &stdout, &stderr)
+    );
+    stdout
+}
+
+/// [`run_rocm_ok`] that lets an SDK preview fail only with `dry_run_refusal:`.
+///
+/// For a scenario about what an earlier-layout plan resolved, not about the GPU
+/// target. That layout takes its exact target from the host, so on a host with no
+/// matching GPU the preview prints its whole plan and then exits non-zero with a
+/// `dry_run_refusal:` line, the refusal a real install makes (scenario runtime-34
+/// asserts that itself). Any other failure still fails the step.
+pub fn run_rocm_sdk_plan(world: &E2eWorld, args: &[&str]) -> String {
+    let (stdout, stderr, rc) = run_rocm(world, args);
+    assert!(
+        rc == 0 || stdout.contains("\n  dry_run_refusal:"),
         "{}",
         cli_failure_report(args, rc, &stdout, &stderr)
     );
@@ -1247,6 +1491,19 @@ pub fn run_rocm_with_env(
     run_rocm_with_env_and_unset(world, args, envs, &[])
 }
 
+/// Shell variables cleared from every command a scenario runs, and from the
+/// shell a PTY session inherits.
+///
+/// An activated Python environment (`VIRTUAL_ENV`) makes `rocm diagnose` print a
+/// hint on stderr, and the other two change which Python the CLI uses and where
+/// it looks for its own environments. A scenario that wants one sets it through
+/// `command_env`.
+pub const AMBIENT_ENV_TO_CLEAR: [&str; 3] = [
+    "VIRTUAL_ENV",
+    "ROCM_CLI_PYTHON",
+    rocm_core::ENGINE_ENVS_ROOT_ENV,
+];
+
 /// Like [`run_rocm_with_env`], but first removes each of `unset` from the env.
 ///
 /// For a scenario about what the CLI resolves when one of the
@@ -1279,6 +1536,38 @@ pub fn run_rocm_with_env_and_unset(
         String::from_utf8_lossy(&output.stderr).to_string(),
         rc,
     )
+}
+
+/// Runs `command` as the assistant's `rocm_command` tool does.
+///
+/// It goes through the hidden `rocm mcp-call` the chat and the dashboard use,
+/// and returns what the command printed, then what `mcp-call` wrote to stderr,
+/// then its exit code.
+///
+/// The printed text is the tool result's `structuredContent.stdout`. It is empty
+/// when the call failed or its result is not JSON, so a scenario that expects
+/// output fails on that rather than on a parse error here, and the stderr says
+/// why.
+pub fn run_assistant_rocm_command(
+    world: &E2eWorld,
+    command: &[&str],
+    envs: &[(&str, &str)],
+) -> (String, String, i32) {
+    let arguments = serde_json::json!({ "args": command }).to_string();
+    let (stdout, stderr, rc) = run_rocm_with_env(
+        world,
+        &["mcp-call", "rocm_command", "--arguments-json", &arguments],
+        envs,
+    );
+    let printed = serde_json::from_str::<serde_json::Value>(&stdout)
+        .ok()
+        .and_then(|result| {
+            result["structuredContent"]["stdout"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    (printed, stderr, rc)
 }
 
 /// Like [`run_rocm`], but without `ROCM_CLI_DATA_DIR`, so the CLI has to work
@@ -1322,7 +1611,31 @@ pub fn run_rocm_without_data_dir_override(
 /// Run `rocm` with the behavioral fixture established by a Given step, then
 /// consume it so it cannot leak into a later action in the same scenario.
 pub fn run_rocm_with_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
+    run_rocm_with_scenario_env_unsetting(world, args, &[])
+}
+
+/// [`run_rocm_with_scenario_env`] with each of `unset` removed from the
+/// child's environment.
+///
+/// For a scenario whose answer a variable the runner may carry would change
+/// (a device mask on a GPU runner, say). A variable the scenario sets itself
+/// must not be in `unset`: removing runs last, so it would drop the
+/// scenario's own value.
+pub fn run_rocm_with_scenario_env_unsetting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    unset: &[&str],
+) -> (String, String, i32) {
+    for (key, _) in &world.command_env {
+        assert!(
+            !unset.contains(key),
+            "{key} is both set by the scenario and in `unset`"
+        );
+    }
     let (mut cmd, binary) = scenario_command(world, args);
+    for key in unset {
+        cmd.env_remove(key);
+    }
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {binary}: {e}"));
@@ -1368,6 +1681,9 @@ fn scenario_command(world: &mut E2eWorld, args: &[&str]) -> (std::process::Comma
     let mut cmd = std::process::Command::new(program);
     cmd.args(args);
     world.isolate_cmd(&mut cmd);
+    for key in std::mem::take(&mut world.command_env_remove) {
+        cmd.env_remove(key);
+    }
     for (key, value) in std::mem::take(&mut world.command_env) {
         cmd.env(key, value);
     }
@@ -1594,19 +1910,40 @@ pub async fn request_chat_completion(
         Ok(response) => return response,
         Err(failure) => failure,
     };
-    let services_dir = world
-        .isolated_root
-        .as_ref()
-        .map(|root| root.path().join("data").join("services"))
-        .unwrap_or_default();
+    let (services_dir, scenario) = world.chat_evidence_inputs();
+    let evidence = chat_failure_report(&services_dir, &scenario, &endpoint).await;
+    panic!("{failure}\n{evidence}");
+}
+
+/// What a failed chat step quotes besides its own message.
+///
+/// That is the service's log, the router's health and the listeners and engine
+/// processes at that moment ([`e2e_cucumber::serve_log::chat_failure_evidence`],
+/// [`e2e_cucumber::host_state`]).
+///
+/// A server that answers with an error body is a failure the request helper
+/// does not raise, so the steps that assert on the body call this as well.
+///
+/// Takes the two values it reads from the world (see
+/// [`E2eWorld::chat_evidence_inputs`]) rather than the world itself: the world
+/// holds handles that are not `Sync`, so an `async fn` borrowing it across an
+/// await is not `Send`, which `clippy::future_not_send` rejects here.
+pub async fn chat_failure_report(
+    services_dir: &std::path::Path,
+    scenario: &str,
+    endpoint: &str,
+) -> String {
     let evidence = e2e_cucumber::serve_log::chat_failure_evidence(
-        &endpoint,
-        &services_dir,
+        endpoint,
+        services_dir,
         &results_path(),
-        world.current_scenario.as_deref().unwrap_or("scenario"),
+        scenario,
     )
     .await;
-    panic!("{failure}\n{evidence}");
+    let host_state = e2e_cucumber::host_state::capture_async()
+        .await
+        .render("at failure");
+    format!("{evidence}\n{host_state}")
 }
 
 /// The chat of the scenarios that only assert a reply from the right model.
@@ -1814,6 +2151,7 @@ async fn run_suite() {
             // cold-start window (keeps the collapsed one-job-per-platform run
             // inside its time budget).
             let decl = ScenarioDecl::from_tags(&scenario.tags);
+            world.serve_engine = decl.effective_engine(cap).to_owned();
             if decl.id.is_some() {
                 // A matching xfail matrix override (fail-fast for a known-bug
                 // serve) takes precedence; otherwise a `@serve-timeout:<secs>` tag
@@ -1890,6 +2228,9 @@ async fn run_suite() {
             }
         });
     let summary = e2e_cucumber::harness_diagnostics::run_or_record(&dir, cucumber_run).await;
+    // The last scenarios' teardown audits may still be reading the host; the
+    // artifact upload must not miss their entries.
+    e2e_cucumber::host_state::finish_background_audits();
 
     // Generate the HTML report before exiting so the artifact still uploads on
     // failure.

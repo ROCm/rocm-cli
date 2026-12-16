@@ -303,6 +303,8 @@ fn parse_container(inspect: &ContainerInspectResponse) -> Result<DiscoveredServi
         tensor_parallel_size: tp,
         dtype,
         quantization,
+        // A container's engine reports no ROCm backend version of its own.
+        backend_rocm_version: None,
         launch_args: cmd,
         env_vars: env,
         pid,

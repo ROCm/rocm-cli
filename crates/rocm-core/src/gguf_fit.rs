@@ -43,12 +43,12 @@
 //! [`EstimateOutcome::CannotEstimate`] rather than guessed at.
 //!
 //! This is the one place the figures above -- which loads, and how close the
-//! estimate came to them -- are written down. The README, `docs/testing.md` and
-//! `docs/manual-testing.md` point here for them. The GPU and engine build are
-//! also named, without figures, in [`ESTIMATE_CAVEAT`], the README and the
-//! calibration tests' comments, so a recalibration on other hardware changes
-//! those names as well as this paragraph, the constants below and the tests
-//! under "Calibration against measured loads".
+//! estimate came to them -- are written down. `docs/manual-testing.md` points
+//! here for them. The GPU and engine build are also named, without figures, in
+//! [`ESTIMATE_CAVEAT`], the README and the calibration tests' comments, so a
+//! recalibration on other hardware changes those names as well as this
+//! paragraph, the constants below and the tests under "Calibration against
+//! measured loads".
 
 use crate::gguf::{GgufHeader, MAX_BLOCK_COUNT};
 use crate::gguf_source::ProjectorNamed;
@@ -196,6 +196,18 @@ pub enum EstimateOutcome {
     CannotEstimate,
 }
 
+impl EstimateOutcome {
+    /// Every outcome, in declaration order.
+    ///
+    /// `pub` only so the rocm-doctor skill's drift guard
+    /// (`tests/e2e-cucumber/tests/skill_reference_values.rs`) can compare the
+    /// names `reference.md` lists with the ones the CLI serializes; hidden from
+    /// the docs because it is not an API to build on. A variant left out of
+    /// this list is left out of that comparison, so a new one joins it here.
+    #[doc(hidden)]
+    pub const ALL: [Self; 3] = [Self::Fits, Self::DoesNotFit, Self::CannotEstimate];
+}
+
 /// Why no comparison could be made.
 ///
 /// The first group is about the file, the second about the host; the figures
@@ -236,6 +248,29 @@ pub enum CannotEstimateReason {
     /// [`crate::model_readiness::AcceleratorMemory::Unified`], which carries it
     /// and does produce an estimate.
     UnifiedMemoryUnreadable,
+}
+
+impl CannotEstimateReason {
+    /// Every reason, in declaration order.
+    ///
+    /// `pub` only so the rocm-doctor skill's drift guard
+    /// (`tests/e2e-cucumber/tests/skill_reference_values.rs`) can compare the
+    /// names `reference.md` lists with the ones the CLI serializes; hidden from
+    /// the docs because it is not an API to build on. A variant left out of
+    /// this list is left out of that comparison, so a new one joins it here.
+    #[doc(hidden)]
+    pub const ALL: [Self; 10] = [
+        Self::HeaderUnreadable,
+        Self::NotAModel,
+        Self::SplitFile,
+        Self::LatentAttention,
+        Self::NoAttentionLayers,
+        Self::UnmeasuredLayout,
+        Self::MissingMetadata,
+        Self::NoGpu,
+        Self::AcceleratorMemoryUnknown,
+        Self::UnifiedMemoryUnreadable,
+    ];
 }
 
 /// What kind of change a [`FitSuggestion`] is.
@@ -378,6 +413,23 @@ impl ContextEstimate {
             suggestions: Vec::new(),
             notes: Vec::new(),
         }
+    }
+
+    /// Whether this estimate put a figure of its own beside a figure for this
+    /// host's memory, so that there is something a memory reading taken from
+    /// the wrong device could have falsified.
+    ///
+    /// Both halves are needed and neither implies the other, which is why this
+    /// is one predicate rather than a condition written out at each caller.
+    /// [`estimate_fit`] fills `available_gib` from the host when it builds the
+    /// estimate, before it has worked anything out, so a header it then fails
+    /// to size (a split file, say) carries the host's memory with no total
+    /// beside it; and a host whose memory could not be read is sized all the
+    /// same, so that estimate carries `total_bytes` and no `available_gib`.
+    /// Asking only one half calls one of those two a comparison.
+    #[must_use]
+    pub const fn compared_with_memory(&self) -> bool {
+        self.total_bytes.is_some() && self.available_gib.is_some()
     }
 }
 
@@ -724,6 +776,19 @@ fn shown_parts(estimate: &ContextEstimate) -> Option<([u64; 4], u64)> {
         mib_up(estimate.runtime_reserve_bytes?),
     ];
     Some((parts, parts.iter().sum()))
+}
+
+/// What an estimate's parts come to, as a figure that has to cover a need.
+///
+/// Exactly the total [`evidence_lines`] prints after `= about N MiB`, read off
+/// the same [`shown_parts`] sum. `None` when the estimate carries no figures.
+///
+/// Public so a per-quantization row ([`crate::gguf_repo_fit`]) and the evidence
+/// lines for one file cannot state different totals for one estimate.
+#[must_use]
+pub fn shown_total_need(estimate: &ContextEstimate) -> Option<String> {
+    let (_, total) = shown_parts(estimate)?;
+    Some(need((total * MIB) as f64))
 }
 
 /// Estimate whether the model described by `header` fits at `request`.
@@ -1120,8 +1185,10 @@ fn offload_suggestion(
 /// more than it does, and an integer figure sits beside the integer figures in
 /// the report. The `1e-6` keeps floating-point error in the GiB figure from
 /// costing a whole MiB. Every line that shows the host's memory in MiB goes
-/// through here, so two lines never show it differently.
-const fn whole_mib_offered(gib: f64) -> f64 {
+/// through here, so two lines never show it differently -- including the
+/// repository-wide table in [`crate::gguf_repo_fit`], which is why this is
+/// visible past this module.
+pub(crate) const fn whole_mib_offered(gib: f64) -> f64 {
     gib.mul_add(1024.0, 1e-6).floor()
 }
 
@@ -1270,6 +1337,60 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
     const GIB_U: u64 = 1024 * MIB;
+
+    /// The outcome and reason names `rocm diagnose --model --json` writes, which
+    /// the rocm-doctor skill's `reference.md` lists for an agent to read.
+    /// `skill_reference_values.rs` holds that list to `ALL` run through serde;
+    /// this holds serde to these names, so a changed `rename_all` or a renamed
+    /// variant fails here and not only in the skill's guard. The `match`es are
+    /// exhaustive on purpose: a new variant does not compile until it names its
+    /// spelling (and, by the comment on `ALL`, joins the list).
+    #[test]
+    fn estimate_outcomes_and_reasons_serialize_to_their_snake_case_names() {
+        for outcome in EstimateOutcome::ALL {
+            let name = match outcome {
+                EstimateOutcome::Fits => "fits",
+                EstimateOutcome::DoesNotFit => "does_not_fit",
+                EstimateOutcome::CannotEstimate => "cannot_estimate",
+            };
+            assert_eq!(
+                serde_json::to_value(outcome).unwrap(),
+                serde_json::json!(name),
+                "{outcome:?}"
+            );
+        }
+        for reason in CannotEstimateReason::ALL {
+            let name = match reason {
+                CannotEstimateReason::HeaderUnreadable => "header_unreadable",
+                CannotEstimateReason::NotAModel => "not_a_model",
+                CannotEstimateReason::SplitFile => "split_file",
+                CannotEstimateReason::LatentAttention => "latent_attention",
+                CannotEstimateReason::NoAttentionLayers => "no_attention_layers",
+                CannotEstimateReason::UnmeasuredLayout => "unmeasured_layout",
+                CannotEstimateReason::MissingMetadata => "missing_metadata",
+                CannotEstimateReason::NoGpu => "no_gpu",
+                CannotEstimateReason::AcceleratorMemoryUnknown => "accelerator_memory_unknown",
+                CannotEstimateReason::UnifiedMemoryUnreadable => "unified_memory_unreadable",
+            };
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::json!(name),
+                "{reason:?}"
+            );
+        }
+        for (at, reason) in CannotEstimateReason::ALL.iter().enumerate() {
+            assert!(
+                !CannotEstimateReason::ALL[at + 1..].contains(reason),
+                "ALL lists {reason:?} twice"
+            );
+        }
+        for (at, outcome) in EstimateOutcome::ALL.iter().enumerate() {
+            assert!(
+                !EstimateOutcome::ALL[at + 1..].contains(outcome),
+                "ALL lists {outcome:?} twice"
+            );
+        }
+    }
 
     fn header_of(builder: &Builder, data: usize) -> (GgufHeader, u64) {
         let file = builder.file(data);

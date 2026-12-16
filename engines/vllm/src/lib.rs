@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 mod discover_builds;
 mod endpoint_auth;
+mod flash_attn_smoke;
 mod install;
 mod process;
 mod repair;
@@ -61,8 +62,12 @@ pub fn verified_torch_stack_series(rocm_sdk_version: &str) -> Option<(&'static s
 /// failure condition and the log contents are fabricated; everything read out of
 /// the log, and the whole message built around it, is the production path.
 #[cfg(feature = "e2e-test-hooks")]
-pub fn e2e_exited_before_ready_message(status: &str, log_path: &std::path::Path) -> String {
-    startup_diagnostics::exited_before_ready_message(status, Some(log_path))
+pub fn e2e_exited_before_ready_message(
+    status: &str,
+    log_path: &std::path::Path,
+    reservation: rocm_core::VllmMemoryReservation,
+) -> String {
+    startup_diagnostics::exited_before_ready_message(status, Some(log_path), reservation)
 }
 
 pub(crate) const DEFAULT_HOST: &str = "127.0.0.1";
@@ -536,6 +541,17 @@ mod tests {
             windows.reason.as_deref(),
             Some(windows_unsupported_message())
         );
+    }
+
+    /// What `rocm-engine-vllm capabilities` prints. The engine never serves on a
+    /// CPU, so there is no CPU fallback to report; ROCm GPU serving is reported
+    /// everywhere but native Windows.
+    #[test]
+    fn the_engine_reports_rocm_gpu_serving_and_never_a_cpu_path() {
+        let capabilities = capabilities();
+        assert!(!capabilities.cpu, "vLLM must not report CPU support");
+        assert_eq!(capabilities.rocm_gpu, !cfg!(windows));
+        assert!(capabilities.openai_compatible);
     }
 
     #[test]

@@ -32,6 +32,33 @@
 //! `HIP_VISIBLE_DEVICES=…`) are never picked up. Contributor tooling
 //! (`xtask/`, `crates/e2e-report/`, `tests/`) is not scanned: it is not shown to
 //! users of the CLI.
+//!
+//! When it fails, fix the advice (or the CLI). Add to [`NOT_INVOCATIONS`],
+//! with its reason, only text that cannot be checked as written: text that is
+//! not advice to run anything (a log line, an error or a label naming the
+//! command), a line whose subcommand is a variable or a format argument, a
+//! prefix the code completes at run time, or a command a doc shows being
+//! refused. `dump_advised_invocations` (ignored; run
+//! with `-- --ignored --nocapture`) prints every command found and its verdict.
+//!
+//! Known gaps of the text scanner — advice written these ways is not checked,
+//! or not as written:
+//! - a raw string (`r#"…"#`), or a literal spanning lines without a trailing
+//!   `\`, is not read as one literal, and a backtick span wrapped across lines
+//!   in Rust source is not seen (Markdown and `--help` join wrapped spans);
+//! - a `--help` EXAMPLES row an author breaks onto a second line is checked
+//!   only up to the break (clap's own wrapping does not break one: the scan
+//!   renders at a fixed width, and `examples_in_every_help_text_fit_an_80_column_terminal`
+//!   in `cli.rs` keeps every row on one line down to 80 columns);
+//! - a `{` or `}` inside a string in a `#[cfg(test)]` item can end the skipped
+//!   item early or late;
+//! - advice whose verb is a format argument (`{action}` in `service_hints.rs`,
+//!   `{command}` in `runtime_services.rs`) is excluded and checked through the
+//!   functions that build it; advice assembled at run time (the uninstall
+//!   refusals' `Try:` line, from `uninstall_command_line`) has no literal and
+//!   is checked by the `uninstall_*_advice_parses_and_clears_the_refusal` tests;
+//! - separate optional groups are tried one at a time, never together (they
+//!   can be mutually exclusive), so a failure only in combination is missed.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -537,7 +564,13 @@ pub(crate) fn help_text_advice() -> Vec<Advice> {
 /// [`help_text_advice`] for any command tree, so a fixture tree can test it.
 fn help_advice_of(mut root: clap::Command) -> Vec<Advice> {
     fn visit(command: &mut clap::Command, path: &str, out: &mut Vec<Advice>) {
-        let help = command.render_long_help().to_string();
+        // A fixed wide width: clap wraps help to the terminal the test runs in, and a
+        // narrow one would split an EXAMPLES row this reads one line at a time.
+        let help = command
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
         let push_spans = |start: usize, prose: &str, out: &mut Vec<Advice>| {
             for raw in backtick_spans(prose) {
                 out.push(Advice {
@@ -1130,8 +1163,9 @@ pub(crate) fn verdict(argv: &[String]) -> Verdict {
 // Exclusions and the contract
 // ---------------------------------------------------------------------------
 
-/// Extracted strings that start with `rocm ` / `rocmd ` but are not advice to
-/// run anything, keyed by `(file, exact extracted text)`. Each carries the
+/// Extracted strings that start with `rocm ` / `rocmd ` but cannot be checked
+/// as written (the module doc lists the kinds), keyed by
+/// `(file, exact extracted text)`. Each carries the
 /// reason. Keep it short: an entry is something the contract does not cover,
 /// and an entry whose text no longer occurs fails
 /// `exclusions_still_match_something`.
@@ -1263,7 +1297,7 @@ const NOT_INVOCATIONS: &[(&str, &str, &str)] = &[
         "rocm services {action} {} --yes",
         "the verb is a format argument; every value it takes is checked against the \
          real hint by `service_action_retry_advice_parses_for_generated_ids` (the \
-         `run_approved_service_action` verbs) and `every_service_action_hint_verb_parses` \
+         `service_action_approved` verbs) and `every_service_action_hint_verb_parses` \
          (each literal verb a caller passes)",
     ),
     (
@@ -1547,8 +1581,9 @@ fn every_advised_command_parses() {
     assert!(
         found.is_empty(),
         "{} advised `rocm`/`rocmd` invocation(s) do not parse with the real CLI. \
-         Fix the advice (or the CLI), or — only for text that is not advice to run \
-         anything — add it to NOT_INVOCATIONS with a reason:\n{}",
+         Fix the advice (or the CLI), or — only for text that cannot be checked as \
+         written, the kinds the module doc of advised_commands.rs lists — add it to \
+         NOT_INVOCATIONS with a reason:\n{}",
         found.len(),
         render_findings(&found)
     );
@@ -1744,7 +1779,7 @@ fn a_flag_that_requires_another_is_advised_only_with_it() {
 /// per-character map, so one representative per class covers it.
 #[test]
 fn service_action_retry_advice_parses_for_generated_ids() {
-    use super::{AppPaths, run_approved_service_action};
+    use super::{AppPaths, service_action_approved};
 
     // Never touched: the missing-`--yes` branch bails before any disk access.
     let unused = std::env::temp_dir().join("rocm-advised-commands-never-created");
@@ -1757,8 +1792,18 @@ fn service_action_retry_advice_parses_for_generated_ids() {
     let actions = [("stop_server", "stop"), ("restart_server", "restart")];
     for id in generated_service_ids() {
         for (tool, verb) in actions {
-            let error = run_approved_service_action(&paths, tool, &id, false)
-                .expect_err("an action without --yes is refused")
+            let refusal = |yes| {
+                service_action_approved(
+                    &paths,
+                    tool,
+                    &id,
+                    yes,
+                    || false,
+                    |_| panic!("no question without a terminal"),
+                )
+            };
+            let error = refusal(false)
+                .expect_err("an action without --yes outside a terminal is refused")
                 .to_string();
             let advised = rocm_core::recovery_hint::try_command(&error)
                 .unwrap_or_else(|| panic!("no `Try:` advice in: {error}"));
@@ -1771,6 +1816,10 @@ fn service_action_retry_advice_parses_for_generated_ids() {
             // It names the same action on the same service and carries the
             // `--yes` the refusal asked for, so following it clears the gate.
             assert_eq!(argv, ["rocm", "services", verb, id.as_str(), "--yes"]);
+            assert!(
+                refusal(true).expect("the advised --yes clears the refusal"),
+                "following the advice for {id:?} must approve without asking"
+            );
         }
     }
 }
@@ -1804,7 +1853,7 @@ fn generated_service_ids() -> Vec<String> {
 
 /// `service_hints::service_action_hint(action, id)` is excluded from the scan
 /// because its verb is a format argument. The verbs come from its callers:
-/// `run_approved_service_action` (checked through the real message above) and
+/// `service_action_approved` (checked through the real message above) and
 /// string literals at the other call sites, which this test finds in the
 /// source and checks one by one. A call with any other kind of argument fails
 /// here, so a new caller cannot slip past both checks.

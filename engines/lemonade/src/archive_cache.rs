@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Context, Result, bail};
+use rocm_core::crypto::{hash_reader, hex_lower};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
@@ -23,9 +24,9 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("failed to open {} for verification", path.display()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
+    hash_reader(&mut file, &mut hasher)
         .with_context(|| format!("failed to hash {}", path.display()))?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = hex_lower(&hasher.finalize());
     if actual != expected {
         bail!(
             "SHA-256 mismatch for {}: expected {expected}, got {actual}",
@@ -284,6 +285,7 @@ where
 mod tests {
     use super::*;
     use crate::test_support::{proptest_cases, scratch_dir};
+    use rocm_core::crypto::sha256_hex;
     use std::io::Write;
     use std::process::{Command as ProcessCommand, Stdio};
 
@@ -292,7 +294,7 @@ mod tests {
         let dir = scratch_dir("archive-digest");
         let archive = dir.join("archive");
         fs::write(&archive, b"verified archive").unwrap();
-        let expected = format!("{:x}", Sha256::digest(b"verified archive"));
+        let expected = sha256_hex(b"verified archive");
 
         verify_sha256(&archive, &expected).unwrap();
         let error = verify_sha256(&archive, &"0".repeat(64)).unwrap_err();
@@ -341,7 +343,7 @@ mod tests {
         let archive = dir.join("archive");
         let content = b"pinned embeddable archive";
         fs::write(&archive, content).unwrap();
-        let truth = format!("{:x}", Sha256::digest(content));
+        let truth = sha256_hex(content);
 
         assert!(verify_sha256(&archive, &truth).is_ok());
 
@@ -404,7 +406,7 @@ mod tests {
         let dir = scratch_dir("archive-digest-tamper");
         let archive = dir.join("archive");
         let content: Vec<u8> = (0..=255_u8).cycle().take(64 * 1024 + 1).collect();
-        let truth = format!("{:x}", Sha256::digest(&content));
+        let truth = sha256_hex(&content);
 
         fs::write(&archive, &content).unwrap();
         assert!(
@@ -443,7 +445,7 @@ mod tests {
         let dir = scratch_dir("valid-publication-race");
         let archive = dir.join("archive");
         let content = b"verified archive";
-        let expected = format!("{:x}", Sha256::digest(content));
+        let expected = sha256_hex(content);
 
         for _ in 0..2 {
             let mut temporary = tempfile::NamedTempFile::new_in(&dir).unwrap();
@@ -462,7 +464,7 @@ mod tests {
         let dir = scratch_dir("invalid-publication-race");
         let archive = dir.join("archive");
         let content = b"verified archive";
-        let expected = format!("{:x}", Sha256::digest(content));
+        let expected = sha256_hex(content);
         let mut temporary = tempfile::NamedTempFile::new_in(&dir).unwrap();
         temporary.write_all(content).unwrap();
         verify_sha256(temporary.path(), &expected).unwrap();
@@ -487,7 +489,7 @@ mod tests {
         let dir = scratch_dir("poisoned-cache");
         let archive = dir.join("archive");
         fs::write(&archive, b"poisoned").unwrap();
-        let expected = format!("{:x}", Sha256::digest(b"fresh archive"));
+        let expected = sha256_hex(b"fresh archive");
         let mut downloads = 0;
 
         ensure_cached_archive("test://archive", &archive, &expected, |_, destination| {
@@ -506,7 +508,7 @@ mod tests {
     fn download_with_wrong_content_is_rejected_and_leaves_no_archive() {
         let dir = scratch_dir("bad-content-download");
         let archive = dir.join("archive");
-        let expected = format!("{:x}", Sha256::digest(b"fresh archive"));
+        let expected = sha256_hex(b"fresh archive");
 
         // A download that succeeds at the transport level but returns the wrong
         // bytes must not be published, even though nothing errored.
@@ -535,7 +537,7 @@ mod tests {
         let archive = dir.join("archive");
         let other = dir.join("other-archive");
         let content = b"fresh archive";
-        let expected = format!("{:x}", Sha256::digest(content));
+        let expected = sha256_hex(content);
 
         // The guard returned by verification is what callers hold across
         // extraction; while it is alive the same archive must not be lockable.
@@ -583,7 +585,7 @@ mod tests {
         let dir = scratch_dir("poisoned-process-mutex");
         let archive = dir.join("archive");
         fs::write(&archive, b"poisoned").unwrap();
-        let expected = format!("{:x}", Sha256::digest(b"fresh archive"));
+        let expected = sha256_hex(b"fresh archive");
 
         ensure_cached_archive("test://archive", &archive, &expected, |_, destination| {
             fs::write(destination, b"fresh archive")?;
@@ -658,7 +660,7 @@ mod tests {
         };
         let dir = PathBuf::from(std::env::var_os(ARCHIVE_LOCK_TEST_DIR).unwrap());
         let archive = dir.join("archive");
-        let expected = format!("{:x}", Sha256::digest(b"fresh archive"));
+        let expected = sha256_hex(b"fresh archive");
 
         ensure_cached_archive_after_invalid(
             "test://archive",
@@ -736,7 +738,7 @@ mod tests {
             "recoverer subprocess failed"
         );
         assert!(dir.join("recoverer-after-lock").is_file());
-        let expected = format!("{:x}", Sha256::digest(b"fresh archive"));
+        let expected = sha256_hex(b"fresh archive");
         verify_sha256(&archive, &expected).unwrap();
         fs::remove_dir_all(&dir).ok();
     }
@@ -745,7 +747,7 @@ mod tests {
     fn failed_download_removes_private_partial_file() {
         let dir = scratch_dir("partial-download");
         let archive = dir.join("archive");
-        let expected = format!("{:x}", Sha256::digest(b"complete"));
+        let expected = sha256_hex(b"complete");
 
         let error =
             ensure_cached_archive("test://archive", &archive, &expected, |_, destination| {

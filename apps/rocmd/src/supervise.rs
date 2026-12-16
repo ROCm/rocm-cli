@@ -909,7 +909,7 @@ thread_local! {
 /// A record write that `update_supervised_record` skips (returning `Ok`
 /// without writing) is not a return, so the guard does not act on it. An
 /// external kill of the supervisor (a signal, the OOM killer) bypasses the
-/// guard: not covered; see ROCMAI-957.
+/// guard: not covered; see #1280.
 struct EngineChild<'a> {
     child: &'a mut std::process::Child,
     /// Captured right after the spawn, while the child is certainly alive.
@@ -1632,8 +1632,8 @@ mod tests {
     #[test]
     fn read_new_log_phase_advances_and_tracks_latest() {
         use std::io::Write as _;
-        // Workspace-local test root (rooted at CARGO_MANIFEST_DIR, not the
-        // ambient temp dir) — same helper the other rocmd tests use.
+        // A test root outside the checkout, removed when the test ends — the
+        // same helper the other rocmd tests use.
         let dir = unique_test_root(&format!("rocmd-phase-{}", std::process::id()));
         let log = dir.join("svc.log");
         std::fs::write(&log, "boot\nDownloading shards: 100%\n").unwrap();
@@ -1649,8 +1649,6 @@ mod tests {
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(f, "Loading model weights took 3s").unwrap();
         assert_eq!(read_new_log_phase(&log, &mut pos), Some("loading"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

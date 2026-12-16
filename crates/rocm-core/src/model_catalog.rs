@@ -221,17 +221,7 @@ fn cache_marker_component(kind: &str, value: &str) -> String {
     } else {
         slug
     };
-    format!("{slug}--x{}", hex_encode_lower(value.as_bytes()))
-}
-
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    encoded
+    format!("{slug}--x{}", crate::crypto::hex_lower(value.as_bytes()))
 }
 
 pub fn model_artifact_cache_status(

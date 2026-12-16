@@ -9,9 +9,7 @@
 use super::capture::{capture_optional_command, capture_optional_command_with_timeout};
 use super::os_facts::{bytes_text_to_gib, normalize_cpu_model};
 use crate::gfx_target::{
-    amd_pci_device_id_from_pnp_id, gfx_target_from_amd_marketing_name,
-    gfx_target_from_amd_pci_device_id, gfx_target_has_no_rocm_build,
-    parse_windows_display_gfx_target,
+    WindowsDisplayRank, gfx_target_from_amd_marketing_name, windows_display_candidate,
 };
 use crate::runtime_is_windows;
 use std::time::Duration;
@@ -27,7 +25,18 @@ pub(super) const WINDOWS_INVENTORY_QUERY_TIMEOUT: Duration = Duration::from_secs
 /// examination's gives up 3 s sooner.
 const WINDOWS_SYSTEM_INVENTORY_TIMEOUT: Duration = WINDOWS_INVENTORY_QUERY_TIMEOUT;
 
-pub(super) const WINDOWS_VIDEO_CONTROLLER_INVENTORY_SCRIPT: &str = r#"$gpus = Get-CimInstance -ClassName Win32_VideoController -Property Name,DriverVersion,DriverDate,PNPDeviceID,AdapterCompatibility | Where-Object { $_.PNPDeviceID -match 'VEN_1002' -or $_.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $_.Name -match 'AMD|Radeon|Instinct' }; foreach ($gpu in $gpus) { $date = ''; if ($gpu.DriverDate) { $date = $gpu.DriverDate.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) }; "GPU`t$($gpu.Name)`t$($gpu.DriverVersion)`t$($gpu.PNPDeviceID)`t$date" }"#;
+/// The video controller's adapters, one `GPU` line each: name, driver version,
+/// PNP id, driver date and the vendor the script itself decided (`AMD` or
+/// `NVIDIA`). An adapter of any other vendor prints no line. The vendor is
+/// decided here, once, so a row says what it is and no reader re-derives it from
+/// the name; the AMD test is the one the script has always applied, and an
+/// NVIDIA row exists so the examination's `gpus[]` can list the card. No test
+/// on a host without Windows runs it: the parts of its text every reader
+/// depends on are held by
+/// `the_video_controller_script_names_the_vendor_of_every_adapter_it_prints`,
+/// and the scenario `examine-windows-listed-gpu-matches-the-reported-target`
+/// runs it on the Windows GPU lane.
+pub(super) const WINDOWS_VIDEO_CONTROLLER_INVENTORY_SCRIPT: &str = r#"$gpus = Get-CimInstance -ClassName Win32_VideoController -Property Name,DriverVersion,DriverDate,PNPDeviceID,AdapterCompatibility; foreach ($gpu in $gpus) { $vendor = ''; if ($gpu.PNPDeviceID -match 'VEN_1002' -or $gpu.AdapterCompatibility -match 'AMD|Advanced Micro Devices' -or $gpu.Name -match 'AMD|Radeon|Instinct') { $vendor = 'AMD' } elseif ($gpu.PNPDeviceID -match 'VEN_10DE' -or $gpu.Name -match 'NVIDIA') { $vendor = 'NVIDIA' } else { continue }; $date = ''; if ($gpu.DriverDate) { $date = $gpu.DriverDate.ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture) }; "GPU`t$($gpu.Name)`t$($gpu.DriverVersion)`t$($gpu.PNPDeviceID)`t$date`t$vendor" }"#;
 
 #[cfg(windows)]
 pub(super) const WINDOWS_PNP_ENTITY_INVENTORY_SCRIPT: &str = r#"$displayGuid = '{4d36e968-e325-11ce-bfc1-08002be10318}'; $gpus = Get-CimInstance -ClassName Win32_PnPEntity -Property Name,DeviceID,PNPClass,ClassGuid,Manufacturer | Where-Object { (($_.PNPClass -eq 'Display' -or $_.ClassGuid -eq $displayGuid) -and ($_.DeviceID -match 'VEN_1002' -or $_.Name -match 'AMD|Radeon|Instinct|Graphics' -or $_.Manufacturer -match 'AMD|Advanced Micro Devices')) -or ($_.DeviceID -match 'PCI\\VEN_1002' -and $_.Name -match 'Radeon|Instinct|Graphics') }; foreach ($gpu in $gpus) { "GPU`t$($gpu.Name)`t`t$($gpu.DeviceID)" }"#;
@@ -50,8 +59,7 @@ fn detect_windows_display_gfx_target() -> Option<String> {
         ],
         WINDOWS_INVENTORY_QUERY_TIMEOUT,
     )
-    .map(|output| parse_windows_examine_inventory(&output).display_gfx_probe_text())
-    .and_then(|output| parse_windows_display_gfx_target(&output))
+    .and_then(|output| parse_windows_examine_inventory(&output).display_gfx_target())
 }
 
 #[cfg(not(windows))]
@@ -81,7 +89,110 @@ pub(super) fn detect_windows_display_gfx_target_with_inventory(
 pub(super) struct WindowsExamineInventory {
     pub(super) cpu_model: Option<String>,
     pub(super) system_ram_gib: Option<f64>,
+    /// The display adapters the sources list as AMD. The video controller's
+    /// NVIDIA adapters are never in it, so `preferred_amd_display`'s last
+    /// fallback (any named adapter) cannot pick one. The PnP-entity fallback
+    /// prints no vendor and can still list an adapter of another vendor, as it
+    /// always could, which is what the stricter test in `amd_display_count` is
+    /// for.
     pub(super) displays: Vec<WindowsDisplayAdapter>,
+    /// What the video controller itself listed, adapters of every vendor it
+    /// reports, with its own name and PNP id for each: `Some` when this is the
+    /// video controller's own answer (an empty list is an answer), `None` for
+    /// every other inventory. It is read off that answer by
+    /// [`WindowsVideoRead::adapters`] and is not carried into the merged
+    /// inventory, whose `displays` take a name from `pnputil` when `pnputil`
+    /// answers first, where the JSON's `gpus[]` has to carry the controller's.
+    pub(super) video_controller: Option<Vec<VideoControllerAdapter>>,
+}
+
+/// The vendor of a video-controller adapter, as the query's script decided it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdapterVendor {
+    Amd,
+    Nvidia,
+}
+
+impl AdapterVendor {
+    /// The vendor a `GPU` line names in its last field. A line with no such
+    /// field (the other sources print none) is taken as AMD, as every row of
+    /// those sources always has been; a field that names neither vendor yields
+    /// `None`, and the row is dropped rather than guessed at.
+    fn from_tag(tag: Option<&str>) -> Option<Self> {
+        match tag.map(str::trim) {
+            None | Some("" | "AMD") => Some(Self::Amd),
+            Some("NVIDIA") => Some(Self::Nvidia),
+            Some(_) => None,
+        }
+    }
+}
+
+/// One adapter as the video controller reported it, for the examination's
+/// `gpus[]`: its own name and PNP id (empty when it gave none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VideoControllerAdapter {
+    pub(crate) name: String,
+    pub(crate) pnp_device_id: String,
+    pub(crate) vendor: AdapterVendor,
+}
+
+/// One inspection's read of the video controller. The examination's GPU list
+/// and the summary's adapter inventory both need that query, and
+/// [`Examination::probe_with_summary`](crate::Examination::probe_with_summary)
+/// hands them one of these, so whichever asks first runs it and the other takes
+/// its answer, a failed answer included: a query that timed out is not asked
+/// again by the other reader, and the two cannot disagree about it.
+///
+/// Not `Sync`, on purpose: one inspection runs its probes one after another. A
+/// fresh value shares nothing, which is what a caller with no examination to
+/// pair the summary with passes.
+#[derive(Default)]
+pub(crate) struct WindowsVideoRead {
+    answer: std::cell::OnceCell<Option<WindowsExamineInventory>>,
+}
+
+impl WindowsVideoRead {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The video controller's answer: `ask`'s on the first call, the same one
+    /// after that.
+    fn answer(
+        &self,
+        ask: impl FnOnce() -> Option<WindowsExamineInventory>,
+    ) -> Option<WindowsExamineInventory> {
+        self.answer.get_or_init(ask).clone()
+    }
+
+    /// Every adapter the video controller listed, or `None` when it could not be
+    /// asked (it timed out, failed, could not start, or this is not Windows).
+    /// An empty list is a controller that answered and listed nothing.
+    pub(crate) fn adapters(&self) -> Option<Vec<VideoControllerAdapter>> {
+        self.answer(detect_windows_examine_inventory_from_video_controller)?
+            .video_controller
+    }
+
+    /// A read the video controller has already answered with `script_output`,
+    /// what its script printed, or with no answer at all for `None`; so a test on
+    /// any host drives the readers of the shared answer without a PowerShell.
+    #[cfg(test)]
+    pub(crate) fn answered_with(script_output: Option<&str>) -> Self {
+        let read = Self::new();
+        read.answer
+            .set(script_output.map(parse_windows_video_controller_inventory))
+            .unwrap_or_else(|_| unreachable!("a new read holds no answer"));
+        read
+    }
+}
+
+fn display_candidate(
+    display: &WindowsDisplayAdapter,
+) -> Option<(WindowsDisplayRank, &'static str)> {
+    windows_display_candidate(
+        &display.name,
+        display.pnp_device_id.as_deref().unwrap_or(""),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -229,29 +340,17 @@ impl WindowsExamineInventory {
             .map(str::to_owned)
     }
 
+    /// The adapter the host's GPU name, driver and gfx target are all read
+    /// from, ranked by [`windows_display_candidate`]; the first named adapter
+    /// when none is recognized.
     pub(super) fn preferred_amd_display(&self) -> Option<&WindowsDisplayAdapter> {
-        let pci_target = |display: &WindowsDisplayAdapter| {
-            display
-                .pnp_device_id
-                .as_deref()
-                .and_then(amd_pci_device_id_from_pnp_id)
-                .and_then(|device_id| gfx_target_from_amd_pci_device_id(&device_id))
-        };
         self.displays
             .iter()
-            .find(|display| pci_target(display).is_some_and(|t| !gfx_target_has_no_rocm_build(t)))
-            .or_else(|| {
-                self.displays
-                    .iter()
-                    .find(|display| gfx_target_from_amd_marketing_name(&display.name).is_some())
-            })
-            // A recognized-but-unsupported iGPU (gfx90c) ranks below every
-            // other recognized adapter, so it cannot hide a discrete card.
-            .or_else(|| {
-                self.displays
-                    .iter()
-                    .find(|display| pci_target(display).is_some())
-            })
+            .filter_map(|display| display_candidate(display).map(|(rank, _)| (rank, display)))
+            // The first of equal minima, so the inventory's own order (pnputil's,
+            // or WMI's when pnputil listed no adapter) breaks ties.
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, display)| display)
             .or_else(|| {
                 self.displays
                     .iter()
@@ -259,10 +358,16 @@ impl WindowsExamineInventory {
             })
     }
 
+    /// The preferred adapter's gfx target: taken from the same choice the name
+    /// and driver come from, rather than ranked a second time.
     fn display_gfx_target(&self) -> Option<String> {
-        parse_windows_display_gfx_target(&self.display_gfx_probe_text())
+        self.preferred_amd_display()
+            .and_then(display_candidate)
+            .map(|(_, target)| target.to_owned())
     }
 
+    /// The adapters as `name\tPNP id` lines, the text the WSL guest's
+    /// `parse_windows_display_gfx_target` and `parse_windows_display_name` read.
     pub(super) fn display_gfx_probe_text(&self) -> String {
         self.displays
             .iter()
@@ -345,6 +450,49 @@ pub(super) trait WindowsInventorySources {
     fn system(&mut self) -> Option<WindowsExamineInventory>;
 }
 
+/// `inner`'s sources, except that the video controller is asked through `read`:
+/// the first query of an inspection runs, every later one takes its answer.
+#[cfg(any(windows, test))]
+pub(super) struct SharedVideoSources<'a, S> {
+    pub(super) inner: S,
+    pub(super) read: &'a WindowsVideoRead,
+}
+
+#[cfg(any(windows, test))]
+impl<S: WindowsInventorySources> WindowsInventorySources for SharedVideoSources<'_, S> {
+    fn pnputil(&mut self) -> Option<WindowsExamineInventory> {
+        self.inner.pnputil()
+    }
+    fn video_controller(&mut self) -> Option<WindowsExamineInventory> {
+        let inner = &mut self.inner;
+        self.read.answer(|| inner.video_controller())
+    }
+    fn pnp_entity(&mut self) -> Option<WindowsExamineInventory> {
+        self.inner.pnp_entity()
+    }
+    fn system(&mut self) -> Option<WindowsExamineInventory> {
+        self.inner.system()
+    }
+}
+
+/// Sources lent by `&mut`, so a caller that keeps them (a test that counts which
+/// queries ran) can still pass them on by value.
+#[cfg(any(windows, test))]
+impl<T: WindowsInventorySources + ?Sized> WindowsInventorySources for &mut T {
+    fn pnputil(&mut self) -> Option<WindowsExamineInventory> {
+        (**self).pnputil()
+    }
+    fn video_controller(&mut self) -> Option<WindowsExamineInventory> {
+        (**self).video_controller()
+    }
+    fn pnp_entity(&mut self) -> Option<WindowsExamineInventory> {
+        (**self).pnp_entity()
+    }
+    fn system(&mut self) -> Option<WindowsExamineInventory> {
+        (**self).system()
+    }
+}
+
 #[cfg(windows)]
 struct LiveWindowsInventorySources;
 
@@ -416,14 +564,34 @@ pub(super) fn detect_windows_examine_inventory() -> Option<WindowsExamineInvento
 }
 
 /// The inventory for `rocm examine` and `rocm install driver`, with the
-/// driver version and date filled in where the first source lacks them.
+/// driver version and date filled in where the first source lacks them. The
+/// video controller is asked through `video`, so a caller that holds the read of
+/// an examination of this host does not run that query a second time.
 #[cfg(windows)]
-pub(super) fn detect_windows_examine_inventory_with_driver_facts() -> Option<WindowsExamineInventory>
-{
+pub(super) fn detect_windows_examine_inventory_with_driver_facts(
+    video: &WindowsVideoRead,
+) -> Option<WindowsExamineInventory> {
     if !runtime_is_windows() {
         return None;
     }
-    assemble_windows_inventory(&mut LiveWindowsInventorySources, InventoryScope::SUMMARY)
+    summary_inventory_with(LiveWindowsInventorySources, video)
+}
+
+/// The summary's inventory over `sources`, with the video controller asked
+/// through `video`. The one place the summary's sources are given the shared
+/// read, so a test that passes its own sources runs the code the live call does.
+#[cfg(any(windows, test))]
+pub(super) fn summary_inventory_with(
+    sources: impl WindowsInventorySources,
+    video: &WindowsVideoRead,
+) -> Option<WindowsExamineInventory> {
+    assemble_windows_inventory(
+        &mut SharedVideoSources {
+            inner: sources,
+            read: video,
+        },
+        InventoryScope::SUMMARY,
+    )
 }
 
 /// How many AMD display adapters the Windows inventory lists, for
@@ -470,8 +638,9 @@ pub(crate) fn detect_windows_amd_driver_info() -> Option<crate::windows_driver::
 }
 
 #[cfg(not(windows))]
-pub(super) const fn detect_windows_examine_inventory_with_driver_facts()
--> Option<WindowsExamineInventory> {
+pub(super) const fn detect_windows_examine_inventory_with_driver_facts(
+    _video: &WindowsVideoRead,
+) -> Option<WindowsExamineInventory> {
     None
 }
 
@@ -504,7 +673,14 @@ fn detect_windows_examine_inventory_from_video_controller() -> Option<WindowsExa
         ],
         WINDOWS_INVENTORY_QUERY_TIMEOUT,
     )
-    .map(|output| parse_windows_examine_inventory(&output))
+    .map(|output| parse_windows_video_controller_inventory(&output))
+}
+
+/// Off Windows there is no video controller to ask.
+#[cfg(not(windows))]
+const fn detect_windows_examine_inventory_from_video_controller() -> Option<WindowsExamineInventory>
+{
+    None
 }
 
 #[cfg(windows)]
@@ -586,7 +762,28 @@ fn clean_windows_display_name(value: &str) -> String {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn parse_windows_examine_inventory(text: &str) -> WindowsExamineInventory {
+    parse_windows_inventory_rows(text).0
+}
+
+/// The video controller's answer: what [`parse_windows_examine_inventory`]
+/// reads, and in addition every adapter it listed, of any vendor, as the
+/// controller named it. An answer that lists nothing still marks the source as
+/// having answered.
+#[cfg(any(windows, test))]
+pub(super) fn parse_windows_video_controller_inventory(text: &str) -> WindowsExamineInventory {
+    let (mut inventory, adapters) = parse_windows_inventory_rows(text);
+    inventory.video_controller = Some(adapters);
+    inventory
+}
+
+/// The inventory in `text`, whose `displays` hold every `GPU` line not tagged as
+/// another vendor (an untagged line is AMD, see `AdapterVendor::from_tag`), and
+/// every `GPU` line it carried with its vendor, in the order printed.
+fn parse_windows_inventory_rows(
+    text: &str,
+) -> (WindowsExamineInventory, Vec<VideoControllerAdapter>) {
     let mut inventory = WindowsExamineInventory::default();
+    let mut adapters = Vec::new();
 
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut fields = line.split('\t');
@@ -620,20 +817,30 @@ pub(super) fn parse_windows_examine_inventory(text: &str) -> WindowsExamineInven
                     .next()
                     .and_then(crate::windows_driver::CalendarDate::parse)
                     .map(|date| date.to_string());
+                let Some(vendor) = AdapterVendor::from_tag(fields.next()) else {
+                    continue;
+                };
                 if !name.is_empty() || driver_version.is_some() || pnp_device_id.is_some() {
-                    inventory.displays.push(WindowsDisplayAdapter {
-                        name,
-                        driver_version,
-                        driver_date,
-                        pnp_device_id,
+                    adapters.push(VideoControllerAdapter {
+                        name: name.clone(),
+                        pnp_device_id: pnp_device_id.clone().unwrap_or_default(),
+                        vendor,
                     });
+                    if vendor == AdapterVendor::Amd {
+                        inventory.displays.push(WindowsDisplayAdapter {
+                            name,
+                            driver_version,
+                            driver_date,
+                            pnp_device_id,
+                        });
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    inventory
+    (inventory, adapters)
 }
 
 #[cfg(any(windows, test))]
@@ -722,6 +929,7 @@ fn push_windows_pnputil_display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gfx_target::parse_windows_display_gfx_target;
     use crate::host_gpu::tests::{CountingSources, DGPU_CURRENT, PNPUTIL_ONLY, pnputil_host};
 
     #[test]
@@ -752,6 +960,85 @@ mod tests {
             Some("AMD Radeon RX 9070 XT driver 32.0.13031.9001")
         );
         assert_eq!(inventory.display_gfx_target(), Some("gfx1201".to_owned()));
+    }
+
+    /// A Ryzen 9000 desktop with an RX 9070 XT: the Granite Ridge iGPU
+    /// (`DEV_13C0`) is a recognized gfx1036 part, and it must not be what the
+    /// host reports whichever order Windows lists the two adapters in. Were it
+    /// picked, the install would resolve the gfx103X family for a gfx1201 card,
+    /// and the GPU name and driver would be the iGPU's.
+    #[test]
+    fn windows_examine_inventory_prefers_the_discrete_card_over_a_granite_ridge_igpu() {
+        // The two driver versions differ so the driver is seen to follow the
+        // chosen adapter too.
+        const IGPU: &str = "GPU\tAMD Radeon(TM) Graphics\t31.0.24033.1003\tPCI\\VEN_1002&DEV_13C0&SUBSYS_88771043&REV_C1\n";
+        const DGPU: &str = "GPU\tAMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550&SUBSYS_2435148C&REV_C0\n";
+        for text in [format!("{IGPU}{DGPU}"), format!("{DGPU}{IGPU}")] {
+            let inventory = parse_windows_examine_inventory(&text);
+            assert_eq!(
+                inventory.display_gfx_target(),
+                Some("gfx1201".to_owned()),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_name().as_deref(),
+                Some("AMD Radeon RX 9070 XT"),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_driver_version().as_deref(),
+                Some("32.0.21045.16010"),
+                "{text}"
+            );
+        }
+
+        // Alone, the iGPU is what the host has, and is reported as such.
+        let inventory = parse_windows_examine_inventory(IGPU);
+        assert_eq!(inventory.display_gfx_target(), Some("gfx1036".to_owned()));
+        assert_eq!(
+            inventory.amd_display_name().as_deref(),
+            Some("AMD Radeon(TM) Graphics")
+        );
+    }
+
+    /// Between two adapters of the same rank, the one Windows lists first is
+    /// the host's, and its name, driver and target are read together.
+    #[test]
+    fn windows_examine_inventory_breaks_a_tie_by_listing_order() {
+        const RX_9070_XT: &str =
+            "GPU\tAMD Radeon RX 9070 XT\t32.0.21045.16010\tPCI\\VEN_1002&DEV_7550\n";
+        const RX_6600: &str = "GPU\tAMD Radeon RX 6600\t32.0.23033.1002\tPCI\\VEN_1002&DEV_73E0\n";
+        for (text, target, name, driver) in [
+            (
+                format!("{RX_9070_XT}{RX_6600}"),
+                "gfx1201",
+                "AMD Radeon RX 9070 XT",
+                "32.0.21045.16010",
+            ),
+            (
+                format!("{RX_6600}{RX_9070_XT}"),
+                "gfx1032",
+                "AMD Radeon RX 6600",
+                "32.0.23033.1002",
+            ),
+        ] {
+            let inventory = parse_windows_examine_inventory(&text);
+            assert_eq!(
+                inventory.display_gfx_target().as_deref(),
+                Some(target),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_name().as_deref(),
+                Some(name),
+                "{text}"
+            );
+            assert_eq!(
+                inventory.amd_display_driver_version().as_deref(),
+                Some(driver),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -961,6 +1248,125 @@ Class Name:                Display
         assert!(inventory.amd_display_driver_info().is_some());
     }
 
+    /// A gfx90c iGPU recognised by its *name* must not hide a discrete card
+    /// either.
+    ///
+    /// The name table now answers gfx90c for the Vega iGPUs' codenames, which
+    /// is what `examine` needs; on the install side that answer has to rank
+    /// where the PCI-id answer for the same iGPU already does, below every
+    /// other recognised adapter, or the first adapter's name would decide the
+    /// install family for the whole host.
+    #[test]
+    fn windows_display_parser_does_not_let_a_named_vega_igpu_hide_a_discrete_card() {
+        let text = "AMD Radeon(TM) Graphics (Renoir)\t\n\
+                    AMD Radeon RX 6800M\tPCI\\VEN_1002&DEV_9999";
+        assert_eq!(
+            parse_windows_display_gfx_target(text),
+            Some("gfx1031".to_owned())
+        );
+        let text = "AMD Radeon(TM) Graphics (Renoir)\t";
+        assert_eq!(
+            parse_windows_display_gfx_target(text),
+            Some("gfx90c".to_owned()),
+            "alone, the iGPU is still reported as gfx90c"
+        );
+
+        let inventory = WindowsExamineInventory {
+            displays: vec![
+                WindowsDisplayAdapter {
+                    name: "AMD Radeon(TM) Graphics (Renoir)".to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: None,
+                },
+                WindowsDisplayAdapter {
+                    name: "AMD Radeon RX 6800M".to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: None,
+                },
+            ],
+            ..WindowsExamineInventory::default()
+        };
+        assert_eq!(
+            inventory.amd_display_name().as_deref(),
+            Some("AMD Radeon RX 6800M")
+        );
+    }
+
+    /// The other half of the same ranking: a gfx90c iGPU recognised by its
+    /// *name* still outranks an adapter nothing recognises, on both sides.
+    ///
+    /// `parse_windows_display_gfx_target` reports gfx90c for this host, so the
+    /// adapter `preferred_amd_display` names must be the iGPU the target came
+    /// from, not whichever unrecognised adapter happens to be listed first.
+    ///
+    /// This guards the ranking's last recognised tier: what fails it is a
+    /// name-recognised gfx90c going unranked, which would leave it with the
+    /// adapters nothing recognises. That gfx90c ranks below every supported
+    /// adapter is covered by `windows_display_parser_does_not_let_a_named_vega_igpu_hide_a_discrete_card`
+    /// and `an_adapter_identified_by_its_device_id_is_not_ranked_by_its_name`.
+    #[test]
+    fn a_named_vega_igpu_outranks_an_unrecognised_adapter_in_both_install_probes() {
+        let unrecognised = "AMD Radeon Pro Unlisted";
+        let igpu = "AMD Radeon(TM) Graphics (Renoir)";
+        assert_eq!(gfx_target_from_amd_marketing_name(unrecognised), None);
+        assert_eq!(
+            parse_windows_display_gfx_target(&format!("{unrecognised}\t\n{igpu}\t")),
+            Some("gfx90c".to_owned())
+        );
+
+        let inventory = WindowsExamineInventory {
+            displays: [unrecognised, igpu]
+                .into_iter()
+                .map(|name| WindowsDisplayAdapter {
+                    name: name.to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: None,
+                })
+                .collect(),
+            ..WindowsExamineInventory::default()
+        };
+        assert_eq!(inventory.amd_display_name().as_deref(), Some(igpu));
+    }
+
+    /// An adapter whose device id resolves is judged by that id alone, on both
+    /// install probes.
+    ///
+    /// `parse_windows_display_gfx_target` never reads the name of a row whose
+    /// PCI id resolved, so a gfx90c iGPU (by id) whose name string matches a
+    /// supported part ranks as gfx90c, below a discrete card recognised only by
+    /// its name. `preferred_amd_display` must name the adapter whose target is
+    /// reported, not the iGPU on the strength of its name.
+    #[test]
+    fn an_adapter_identified_by_its_device_id_is_not_ranked_by_its_name() {
+        let igpu = ("AMD Radeon RX 6800M", "PCI\\VEN_1002&DEV_1636");
+        let discrete = ("AMD Radeon RX 7900 XTX", "");
+        assert_eq!(gfx_target_from_amd_marketing_name(igpu.0), Some("gfx1031"));
+        assert_eq!(
+            parse_windows_display_gfx_target(&format!(
+                "{}\t{}\n{}\t{}",
+                igpu.0, igpu.1, discrete.0, discrete.1
+            )),
+            Some("gfx1100".to_owned())
+        );
+
+        let inventory = WindowsExamineInventory {
+            displays: [igpu, discrete]
+                .into_iter()
+                .map(|(name, pnp)| WindowsDisplayAdapter {
+                    name: name.to_owned(),
+                    driver_version: None,
+                    driver_date: None,
+                    pnp_device_id: (!pnp.is_empty()).then(|| pnp.to_owned()),
+                })
+                .collect(),
+            ..WindowsExamineInventory::default()
+        };
+        assert_eq!(inventory.amd_display_name().as_deref(), Some(discrete.0));
+    }
+
     #[test]
     fn a_complete_first_source_needs_no_second_query_and_none_repeats_one() {
         let mut complete = CountingSources {
@@ -1028,11 +1434,232 @@ Class Name:                Display
                     pnp_device_id: Some("PCI\\VEN_1002&DEV_15BF".to_owned()),
                 },
             ],
+            video_controller: None,
         };
         assert_eq!(inventory.amd_display_count(), 1);
         assert_eq!(
             inventory.amd_display_name(),
             Some("AMD Radeon(TM) Graphics".to_owned())
         );
+    }
+
+    const RX_9070_XT_ROW: &str = "GPU\tAMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019\t2026-05-02\tAMD\n";
+    const RTX_3090_ROW: &str = "GPU\tNVIDIA GeForce RTX 3090\t32.0.15.6094\tPCI\\VEN_10DE&DEV_2204&SUBSYS_38811462&REV_A1\\4&2283f625&0&0019\t2024-11-12\tNVIDIA\n";
+
+    /// The script is the one place the vendor is decided now, and it cannot run
+    /// on this host, so the parts of it every reader depends on are held here,
+    /// in the order they have to appear: the three AMD tests it has always
+    /// applied, then the assignment of `AMD` they guard, then the two NVIDIA
+    /// tests and their assignment, then the `continue` that prints no line for
+    /// any other vendor, then the vendor as the last printed field. The order is
+    /// the point: with the two assignments swapped every fragment is still
+    /// there, and every AMD card would read as NVIDIA. What the script does when
+    /// PowerShell runs it is proven by the scenario
+    /// `examine-windows-listed-gpu-matches-the-reported-target` on the Windows
+    /// GPU lane.
+    #[test]
+    fn the_video_controller_script_names_the_vendor_of_every_adapter_it_prints() {
+        let script = WINDOWS_VIDEO_CONTROLLER_INVENTORY_SCRIPT;
+        let mut from = 0;
+        for part in [
+            "$gpu.PNPDeviceID -match 'VEN_1002'",
+            "$gpu.AdapterCompatibility -match 'AMD|Advanced Micro Devices'",
+            "$gpu.Name -match 'AMD|Radeon|Instinct'",
+            "$vendor = 'AMD'",
+            "$gpu.PNPDeviceID -match 'VEN_10DE'",
+            "$gpu.Name -match 'NVIDIA'",
+            "$vendor = 'NVIDIA'",
+            "else { continue }",
+            "`t$date`t$vendor\"",
+        ] {
+            let at = script[from..]
+                .find(part)
+                .unwrap_or_else(|| panic!("{part:?} is missing, or out of order, in {script}"));
+            from += at + part.len();
+        }
+    }
+
+    /// NVIDIA survives in the video controller's own list and never enters
+    /// `displays`, so no AMD reader has to filter it out: the fallback of
+    /// `preferred_amd_display` takes any named adapter, and on a host whose only
+    /// GPU is NVIDIA it would otherwise be "the AMD adapter".
+    #[test]
+    fn an_nvidia_adapter_is_listed_by_the_video_controller_and_is_never_an_amd_display() {
+        let both =
+            parse_windows_video_controller_inventory(&format!("{RTX_3090_ROW}{RX_9070_XT_ROW}"));
+        let listed: Vec<_> = both
+            .video_controller
+            .as_deref()
+            .expect("the video controller answered")
+            .iter()
+            .map(|a| (a.name.as_str(), a.vendor))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("NVIDIA GeForce RTX 3090", AdapterVendor::Nvidia),
+                ("AMD Radeon RX 9070 XT", AdapterVendor::Amd)
+            ]
+        );
+        assert_eq!(both.displays.len(), 1, "{:?}", both.displays);
+        assert_eq!(both.amd_display_count(), 1);
+        assert_eq!(
+            both.amd_display_name().as_deref(),
+            Some("AMD Radeon RX 9070 XT")
+        );
+        assert!(
+            !both.display_gfx_probe_text().contains("NVIDIA"),
+            "{}",
+            both.display_gfx_probe_text()
+        );
+
+        let nvidia_only = parse_windows_video_controller_inventory(RTX_3090_ROW);
+        assert!(
+            nvidia_only.displays.is_empty(),
+            "{:?}",
+            nvidia_only.displays
+        );
+        assert_eq!(nvidia_only.amd_display_name(), None);
+        assert_eq!(nvidia_only.display_gfx_target(), None);
+        assert_eq!(nvidia_only.video_controller.map(|rows| rows.len()), Some(1));
+    }
+
+    /// Only the video-controller read says what the controller listed. The same
+    /// text read as any other source's output (the WSL host-driver probe and the
+    /// diagnostics read the script's output that way) is an inventory of AMD
+    /// displays and nothing more.
+    #[test]
+    fn only_the_video_controller_parser_fills_the_controllers_own_list() {
+        let text = format!("{RTX_3090_ROW}{RX_9070_XT_ROW}");
+        let other = parse_windows_examine_inventory(&text);
+        assert!(other.video_controller.is_none());
+        assert_eq!(other.displays.len(), 1, "{:?}", other.displays);
+        assert_eq!(
+            parse_windows_video_controller_inventory(&text)
+                .displays
+                .len(),
+            1
+        );
+    }
+
+    /// A row with a vendor tag the reader does not know is dropped, not guessed
+    /// at; a row with no tag (the other sources print none) is AMD.
+    #[test]
+    fn a_row_with_an_unknown_vendor_tag_is_dropped_and_one_with_no_tag_is_amd() {
+        let inventory = parse_windows_video_controller_inventory(
+            "GPU\tIntel(R) UHD Graphics\t1.0\tPCI\\VEN_8086&DEV_9A49\t\tINTEL\n\
+             GPU\tAMD Radeon RX 6600\t1.0\tPCI\\VEN_1002&DEV_73E0\n",
+        );
+        let rows = inventory.video_controller.expect("answered");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].vendor, AdapterVendor::Amd);
+        assert_eq!(inventory.displays.len(), 1);
+    }
+
+    /// The summary's `displays` take their name and PNP id from `pnputil` when
+    /// `pnputil` answers first, and the JSON's `gpus[]` has to carry the video
+    /// controller's own. `gpus[]` is read off the shared read, not off the
+    /// merged inventory, so it keeps the controller's name and id.
+    #[test]
+    fn the_controllers_own_name_reaches_gpus_whatever_name_pnputil_gave_the_adapter() {
+        let read = WindowsVideoRead::new();
+        let mut sources = CountingSources {
+            pnputil: Some("GPU\tAMD Radeon RX 6600\t\tPCI\\VEN_1002&DEV_73E0\n"),
+            video: Some(
+                "GPU\tAMD Radeon(TM) RX 6600 Series\t32.0.23033.1002\tpci\\ven_1002&dev_73e0\t2026-05-02\tAMD\n",
+            ),
+            ..CountingSources::default()
+        };
+        let inventory = summary_inventory_with(&mut sources, &read).expect("an inventory");
+        assert_eq!(
+            inventory.amd_display_name().as_deref(),
+            Some("AMD Radeon RX 6600"),
+            "the summary still names the adapter as pnputil did"
+        );
+        let rows = read.adapters().expect("the controller answered");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].name, "AMD Radeon(TM) RX 6600 Series");
+        assert_eq!(rows[0].pnp_device_id, "pci\\ven_1002&dev_73e0");
+    }
+
+    /// "The controller listed nothing" and "the controller could not be asked"
+    /// stay different in what the read hands the examination, which is what lets
+    /// it tell an empty `gpus[]` that is an answer from one that is a failure.
+    #[test]
+    fn a_controller_that_listed_nothing_is_told_apart_from_one_that_did_not_answer() {
+        for (video, expected) in [(Some(""), Some(Vec::new())), (None, None)] {
+            let read = WindowsVideoRead::new();
+            let mut sources = CountingSources {
+                pnputil: Some(PNPUTIL_ONLY),
+                video,
+                ..CountingSources::default()
+            };
+            summary_inventory_with(&mut sources, &read).expect("pnputil listed an adapter");
+            assert_eq!(read.adapters(), expected, "video answered {video:?}");
+        }
+    }
+
+    /// The examination's GPU list and the summary's inventory share one query,
+    /// whichever asks first (the `DRIVER_ONLY` run behind the Adrenalin probe is
+    /// not one of the two and still asks for itself). Here the examination has
+    /// already read it: the summary's inventory run takes that answer, starts no
+    /// query for it, and still fills the driver version and date from it.
+    #[test]
+    fn the_summary_takes_an_answer_the_examination_already_read() {
+        let read = WindowsVideoRead::answered_with(Some(DGPU_CURRENT));
+        let mut sources = CountingSources {
+            video: Some(
+                "GPU\tNot the answer the read already holds\t0.0\tPCI\\VEN_1002&DEV_73E0\n",
+            ),
+            ..pnputil_host()
+        };
+        let inventory = summary_inventory_with(&mut sources, &read).expect("an inventory");
+        assert_eq!(sources.calls, vec!["pnputil", "system"]);
+        let info = inventory.amd_display_driver_info().expect("filled");
+        assert_eq!(info.version, "32.0.23033.1002");
+    }
+
+    /// The other order: the summary asks first, and the examination takes its
+    /// answer. A read that cannot ask (this is not Windows) would give `None`
+    /// here, so a `Some` is the summary's answer, not a second query.
+    #[test]
+    fn the_examination_takes_an_answer_the_summary_already_read() {
+        let read = WindowsVideoRead::new();
+        let mut sources = CountingSources {
+            video: Some(RX_9070_XT_ROW),
+            ..pnputil_host()
+        };
+        summary_inventory_with(&mut sources, &read);
+        assert_eq!(sources.calls, vec!["pnputil", "video", "system"]);
+        let adapters = read.adapters().expect("the summary's answer");
+        assert_eq!(adapters.len(), 1, "{adapters:?}");
+        assert_eq!(adapters[0].name, "AMD Radeon RX 9070 XT");
+    }
+
+    /// A query that got no answer is not asked again by the other reader, so the
+    /// two cannot disagree about it. (One ask still tries each `powershell`
+    /// spelling in turn, after a timeout too; that loop is in
+    /// `capture_optional_command_with_timeout` and not in this read.)
+    #[test]
+    fn a_video_controller_that_did_not_answer_is_not_asked_a_second_time() {
+        let read = WindowsVideoRead::new();
+        let mut first = SharedVideoSources {
+            inner: CountingSources {
+                video: None,
+                ..CountingSources::default()
+            },
+            read: &read,
+        };
+        assert!(first.video_controller().is_none());
+        let mut second = SharedVideoSources {
+            inner: CountingSources {
+                video: Some(RX_9070_XT_ROW),
+                ..CountingSources::default()
+            },
+            read: &read,
+        };
+        assert!(second.video_controller().is_none());
+        assert!(second.inner.calls.is_empty(), "{:?}", second.inner.calls);
+        assert!(read.adapters().is_none());
     }
 }

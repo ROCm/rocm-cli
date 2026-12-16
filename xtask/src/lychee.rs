@@ -14,8 +14,8 @@
 //! non-ignored `.md` is checked here but not in CI, and a link to a file that
 //! hasn't been `git add`ed passes here but fails in CI.
 //!
-//! lychee's output is shown only on failure, so the hook (which prek runs
-//! `verbose` to surface the warnings below) stays quiet on a passing commit.
+//! lychee's own output is shown only on failure; the hook is `verbose` so
+//! that prek shows the warnings below on a passing commit.
 //!
 //! [lychee]: https://github.com/lycheeverse/lychee
 

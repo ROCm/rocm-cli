@@ -10,7 +10,8 @@
 //! hosts the daemon in that same process. Under the default action a write to
 //! a child that has already exited kills the writer before it can report why
 //! the child exited, so code that writes to a child's stdin wraps the write in
-//! [`with_sigpipe_ignored`].
+//! [`with_sigpipe_ignored`], as does the progress line a long step writes to its
+//! own stderr (`step_progress`).
 
 /// Run `f` with SIGPIPE ignored, putting the previous disposition back afterwards.
 ///

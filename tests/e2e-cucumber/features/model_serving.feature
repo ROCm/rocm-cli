@@ -232,7 +232,7 @@ Feature: Model serving
   # on the host but is hidden by an active visibility mask
   # (HIP_VISIBLE_DEVICES/ROCR_VISIBLE_DEVICES) must be validated against the
   # VISIBLE set and refused — never silently remapped onto a visible device. This
-  # is distinct from scenario 13 (an index beyond the device count): here the index
+  # is distinct from serve-16 (an index beyond the device count): here the index
   # is in range yet masked out. On a multi-GPU host (e.g. MI300X) `--gpu 1` under
   # `HIP_VISIBLE_DEVICES=0` is in range but masked, exercising the visible-set
   # rejection directly. It holds on a single-GPU host too, so this stays ungated:
@@ -283,10 +283,10 @@ Feature: Model serving
   # bus, so this skips on a lane whose job reaches a single GPU even when the
   # host has several. Where KFD lists no GPU node or cannot be read, the count
   # falls back to the amdgpu DRM cards, which can describe the whole host.
-  # No lane is documented to run it: docs/ci-hardware-testing.md ("GPU
-  # visibility on the hardware pool") records a job that saw one KFD GPU node on
-  # the retired self-hosted MI300X lane and on the MI350P and R9700 lanes, and no
-  # per-job count for the others.
+  # Whether a lane runs it follows the count each job's probe reads, which can
+  # differ between runs of one lane (the comment on the `w7900` arm of `cap` in
+  # expectation.rs's tests records 1 and 4 on two days); a run's
+  # `platform.json` lists the scenario, with the reason, where it was skipped.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
     When the user serves a model pinned past the ROCR-reindexed visible set
@@ -427,6 +427,21 @@ Feature: Model serving
   # on (`stop_managed_services`, via the `stop_aim_service` step), and the
   # same serve+inference fixture `serve-26` uses, rather than adding a new
   # stop/restart mechanism just for AIM.
+  #
+  # It stays expect-pass (no xfail row), but the stop it checks can race: after
+  # a deliberate stop, `stop_service` and the supervisor's `finish_after_exit`
+  # (both in engines/aim/src/process.rs) each remove the container, and Docker
+  # refuses the second `docker rm -f` with `removal of container ... is already
+  # in progress`. `remove` in engines/aim/src/docker.rs retries on that reply
+  # until `REMOVAL_IN_PROGRESS_WAIT`; the unit tests
+  # `remove_waits_out_a_removal_that_is_already_in_progress`,
+  # `remove_fails_when_a_removal_in_progress_never_finishes` (docker.rs) and
+  # `a_forced_stop_survives_a_removal_already_in_progress` (process.rs, the stop
+  # `rocm services stop` sends) hold the retry and its bound. A stop that still
+  # fails with it carries `still in progress after` and how long it kept trying
+  # in the `not confirmed: the engine's own stop failed:` evidence line (the
+  # line is built in apps/rocm/src/services_text.rs): the removal outlasted the
+  # wait.
   @id:serve-aim-lifecycle-parity @requires-gpu @requires-engine:aim @serve-timeout:1200 @nightly
   Scenario: serve-27 - A stopped AIM service can be restarted and serves inference again
     Given a managed runtime is active
@@ -472,9 +487,9 @@ Feature: Model serving
   # reaches the reuse short-circuit even on a GPU-less host.
   #
   # This is the only scenario that proves the exemption's happy path end to end,
-  # and the only one of the five that can: serve-27 plants a record for a
-  # different model, serve-28 and serve-30 each plant one this invocation cannot
-  # actually reuse, and serve-29 runs on a host that *has* a GPU. It runs on the
+  # and the only one of the five that can: serve-29 plants a record for a
+  # different model, serve-30 and serve-32 each plant one this invocation cannot
+  # actually reuse, and serve-31 runs on a host that *has* a GPU. It runs on the
   # no-GPU mock host, so it gates every PR and allocates no GPU memory.
   @id:serve-reuse-exempt-from-no-gpu-refusal @requires-no-gpu @requires-os:linux
   Scenario: serve-28 - Reuse succeeds on a GPU-less host
@@ -546,7 +561,7 @@ Feature: Model serving
     And the user is not told to stop the running server
 
   # The reuse pre-gate's OTHER half, and the only lane that can see it. serve-28,
-  # 27, 28 and 30 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
+  # 29, 30 and 32 all run on GPU-less hosts, where `host_has_no_usable_gpu` is
   # true and the gate's outcome is decided entirely by the live-service term — so
   # none of them can tell the current gate from the one it replaced. Neither can the
   # unit test (`the_reuse_pregate_stays_shut_on_a_host_that_has_a_usable_gpu`):
@@ -726,18 +741,25 @@ Feature: Model serving
   # self-hosted lanes (prebuilt release binary) and it runs on the mock lane,
   # where xtask builds the binary with the feature. @requires-no-gpu because the
   # fabricated launch stands in for the GPU the mock lane does not have.
+  # The planted discrete card keeps the result off the real host's class: on an
+  # APU the summary also carries the default-reservation note (serve-76), which
+  # pushes the heading off the 24-row screen this scenario reads it from.
   @id:serve-oom-launch-memory-guidance @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-41 - A launch that runs out of GPU memory names the memory knobs
-    Given a managed vLLM launch will run out of GPU memory
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM launch will run out of GPU memory
     When the user opens the interactive serve summary for that launch
     Then the deployment summary blames this launch for GPU memory
     And the deployment summary names the GPU memory knobs
+    And the out-of-memory advice describes vLLM's own default reservation
     And the deployment summary quotes the engine's own failing line
     And the deployment summary reports the launch as failed to start
     # The fabricated launch has no process behind it, so `rocm serve` must not
-    # start the background automation daemon to supervise one. Without this the
-    # suppression was untested: deleting the guard left the scenario green and a
-    # `rocm daemon` outliving the checkout.
+    # start the background automation daemon to supervise one. This step records
+    # that none was started but does not catch the guard's removal: the helper
+    # starts only when a watcher is enabled, and the isolated config enables
+    # none (the comment above the `e2e_simulate_oom_launch` branch in
+    # apps/rocm/src/serve_cmd.rs).
     And no background automation daemon was left behind
 
   # ROCMAI-873: on WSL the GPU is reached through /dev/dxg and ROCDXG, and there
@@ -883,15 +905,22 @@ Feature: Model serving
     Then both the OpenAI-compatible and Anthropic-compatible endpoints are reported healthy
 
   # ROCMAI-920: tool use is translated in both directions. A request offering
-  # one tool and requiring it gets a `tool_use` block back.
+  # one tool and requiring it gets a `tool_use` block back. The model is served
+  # with tool calling enabled because vLLM answers HTTP 400 to a request that
+  # names a tool unless it was launched with a tool-call parser, and the host's
+  # model has no catalog recipe to supply one (docs/vllm.md, "Tool calling").
   @id:serve-anthropic-messages-tool-use @requires-gpu
   Scenario: serve-53 - A served model handles tool use via the Anthropic Messages API
     Given a managed runtime is active
-    And a model is being served on GPU
+    And a model with tool calling enabled is being served on GPU
     When the user sends a tool-use request to the Anthropic messages endpoint
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
 
+  # The stream's failure cases (a stream that ends early, an engine refusal
+  # before the first byte, and the refusal of a streaming request that offers
+  # `tools`) have no scenario; `apps/rocmd/src/anthropic_proxy.rs`'s unit tests
+  # cover them against a stand-in engine.
   @id:serve-anthropic-messages-streaming @requires-gpu
   Scenario: serve-54 - A served model streams responses via the Anthropic Messages API
     Given a managed runtime is active
@@ -1010,6 +1039,17 @@ Feature: Model serving
   # `ready` mode, pointed at a mock engine that fails every chat request. The
   # unit and provider tests prove the rendering and the failure classes; this
   # proves `serve()` carries the smoke test's failure into the summary.
+  # What the other steps prove: the exit code 0 is asserted in the `When` step;
+  # "exactly one chat request" and "the record is left as ready" pass with the
+  # fix reverted (they show no retry, and back the README's "ROCm CLI does not
+  # stop the server"); "the engine's own reason" also pins rocm's wording around
+  # the HTTP status.
+  #
+  # Since ROCMAI-1407 the note carries the engine's refusal body after the
+  # status line, so this screen is longer than it was. It is still read on the
+  # default PTY, unlike serve-65/serve-74: the mock's 500 body is one short
+  # JSON object (`mock chat script exhausted: ...`), about two wrapped rows at
+  # 80 columns, where those two must hold a failure plus an `anyhow` backtrace.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1034,8 +1074,16 @@ Feature: Model serving
   # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
-  # skipped everywhere.
+  # (the Instinct queue lane does not run on `merge_group`), so under that tag it
+  # skipped everywhere. To run it on a branch before merge, run
+  # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
+  # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
+  # it, since its `instinct-queue` platform runs the queue's release-channel suite
+  # and its `name_filter` input does not reach the queue.
+  # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
+  # server refuse a keyless request; no test does that for Lemonade or a direct
+  # llama-server. The one call no unit test reaches is `spawn_vllm_server`
+  # handing the key to `vllm_server_command`: it probes the host first.
   @id:serve-vllm-key-guards-every-route @requires-gpu @requires-engine:vllm @nightly
   Scenario: serve-61 - A key-protected vLLM endpoint refuses keyless requests outside the OpenAI API
     Given a managed runtime is active
@@ -1109,6 +1157,15 @@ Feature: Model serving
   # binaries, so @requires-oom-fault-injection keeps this off the self-hosted
   # lanes. The log command the failure names is run, and the record is checked,
   # so the message cannot claim a log or a settled launch that is not there.
+  # The stall, deadline and engine-failed branches of the wait need an engine
+  # the test controls, so the `decide_serve_startup` and
+  # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
+  #
+  # This and serve-74 share one step (`serve_with_startup_exit_stand_in` in
+  # `serving_steps.rs`), so this scenario gets that step's 60-row PTY too.
+  # serve-74's block says why the margin is there; the reason is the step's,
+  # not that scenario's, and a reader of this one would otherwise not know the
+  # default 24 rows are too few for the failure plus a backtrace.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1258,9 +1315,15 @@ Feature: Model serving
   # Same test-only hook as @id:serve-oom-launch-memory-guidance, in its
   # `gpu-fault` mode, so @requires-oom-fault-injection skips this on the
   # self-hosted lanes (prebuilt release binary) and it runs on the mock lane.
+  #
+  # serve-72 to serve-74 and serve-41 plant a discrete card: "does not blame GPU
+  # memory" looks for the out-of-memory guidance, which names the memory knob, and
+  # on an APU host the default-reservation note (serve-76) names it too, so their
+  # result would otherwise depend on the machine running them.
   @id:serve-vllm-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-72 - A launch whose engine hit a GPU fault during startup names the fault instead of blaming memory
-    Given a managed vLLM launch whose engine will hit a GPU fault during startup
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM launch whose engine will hit a GPU fault during startup
     When the user opens the interactive serve summary for that launch
     Then the deployment summary names the engine's fatal startup error
     And the deployment summary does not blame GPU memory
@@ -1279,7 +1342,8 @@ Feature: Model serving
   # so @requires-oom-fault-injection keeps this off the self-hosted lanes.
   @id:serve-wait-fatal-startup-error-named @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-73 - A --wait whose engine died of a GPU fault during startup names the fault and does not advise a longer timeout
-    Given a managed vLLM engine will die of a GPU fault while it starts
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM engine will die of a GPU fault while it starts
     When the user serves a model with --wait on that engine
     Then the --wait failure names the engine's fatal startup error
     And the --wait failure does not advise a longer readiness timeout
@@ -1294,9 +1358,18 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
-    Given a managed vLLM engine will die of a GPU fault while it starts
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM engine will die of a GPU fault while it starts
     When the user serves a model with that engine under a real terminal
     Then the serve fails saying the server process exited
     And the serve failure names the engine's fatal startup error
@@ -1328,3 +1401,225 @@ Feature: Model serving
     When the user serves that same model with --wait on the running server
     Then the --wait failure says the server exited and offers the longer readiness timeout
     And the --wait failure names no fatal startup error from the earlier launch's log
+
+  # ROCm/rocm-cli#1135 (mitigation for #1132): vLLM reserves most of the device's
+  # memory by default, which on an APU is most of the machine's, and on a Strix Halo
+  # under WSL2 that crashed the engine at startup while 0.3 served. So `rocm serve`
+  # hands vLLM 0.3 when the host's GPU shares system memory and nothing else chose a
+  # value, and says it did. The first three scenarios pin the decision from each side: it
+  # is made on an APU, it never replaces a value the user passed, and a discrete GPU
+  # keeps vLLM's own default. Each reads the engine recipe recorded for the launch,
+  # which is what the engine is started with, and not only the line on screen: the
+  # note and the flag are produced in different places. Same test-only hook as
+  # @id:serve-smoke-failure-summary, which also carries the planted machine's
+  # GPU-free launch; @requires-no-gpu because the planted host root stands in for
+  # the GPU the mock lane does not have.
+  @id:serve-apu-vllm-reserves-a-smaller-share @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-76 - A vLLM launch on an APU reserves a smaller share of memory and says so
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the deployment summary says vLLM was given a smaller memory reservation
+    And the launched vLLM server was started with a 0.3 memory reservation
+
+  @id:serve-apu-vllm-keeps-the-users-reservation @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-77 - A memory reservation the user asked for is not replaced on an APU
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine asking for a 0.8 memory reservation
+    Then the launched vLLM server was started with a 0.8 memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  @id:serve-discrete-gpu-vllm-keeps-its-own-default @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-78 - A discrete GPU is left on vLLM's own memory reservation
+    Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  # The APU default must not make a server that is already running unreusable.
+  # Reuse requires the running service's recorded recipe to equal the requested
+  # one, so a default added to the request alone read as "different serve options"
+  # and refused a server started by a build that predates the default, telling the
+  # user to stop a working server for a request that asked for nothing different.
+  # Same planted server as @id:serve-reuse-exempt-from-no-gpu-refusal, which
+  # fails the same way on a lane whose real GPU is an APU.
+  @id:serve-apu-reuses-a-server-started-without-the-default @requires-no-gpu @requires-os:linux
+  Scenario: serve-79 - A vLLM server started without the APU memory default is still reused
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a live managed vLLM serve is already running
+    When the user opens its interactive serve summary
+    Then the summary reflects the reused already-running service
+
+  # The usable-GPU set and the visibility mask decide the default as well, which
+  # serve-76 to serve-79 do not reach: their planted host has exactly one GPU and no
+  # mask. The host's gfx target is read from the KFD topology without the mask and
+  # names the lowest-numbered node, so it names a part, not the GPU the server will
+  # use. A second usable GPU leaves the two apart, and so does any
+  # `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask (production declines on either,
+  # `rocm_core::gpu_visibility_mask_in_effect`; these scenarios plant
+  # `HIP_VISIBLE_DEVICES`): one GPU after the mask is not
+  # the one the target names (on an APU beside a discrete card, a mask that keeps
+  # only the discrete card also leaves one), and honouring the mask would mean
+  # re-applying it to the KFD nodes in HIP order. So each of these is left on
+  # vLLM's own reservation, with no note: two usable GPUs (serve-81), a mask that
+  # keeps only the APU (serve-82), a mask that keeps only the discrete card
+  # (serve-87, the case a one-GPU count would get wrong: it would cap a discrete
+  # card at the APU's share), and a mask that names a GPU by UUID, which the usable-
+  # GPU probe cannot read by ordinal (serve-80). Each reads the engine recipe
+  # recorded for the launch (what the engine is started with) beside the summary, so
+  # the scenario fails on the decision itself and not on a probe having run. No
+  # `amd-smi` is involved in any of them.
+  #
+  # serve-82 and serve-87 plant the same two KFD nodes as serve-81, so the host's
+  # gfx target still reads as the APU in all three, and only the mask differs. The
+  # APU-only host that sets a mask pays for this (serve-80 is that host): it keeps
+  # vLLM's own default, and `--gpu-memory-utilization` is how it chooses a value.
+  @id:serve-apu-vllm-keeps-its-own-default-under-a-gpu-mask-it-cannot-read @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-80 - An APU launched under a GPU visibility mask naming a UUID is left on vLLM's own memory reservation
+    Given a machine whose only GPU shares system memory, and whose GPU visibility mask names a GPU by UUID
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  @id:serve-apu-vllm-keeps-its-own-default-beside-a-second-gpu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-81 - An APU beside a second GPU is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU it can use
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  @id:serve-apu-vllm-keeps-its-own-default-when-a-mask-leaves-only-the-apu @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-82 - An APU beside a second GPU, with a visibility mask keeping only the APU, is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the integrated one
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  # The out-of-memory advice follows what the launch ran with. "vLLM reserves ~90%
+  # by default ... lower the reservation (e.g. 0.5)" is true of a launch on vLLM's
+  # own default, which serve-41 asserts, and false of one that rocm-cli had already
+  # limited to 0.3 on a GPU that shares system memory: it would point the user at a
+  # value above the one the launch had. Same fabricated launch as serve-41, planted
+  # on the APU of serve-76; the recorded recipe is read beside the screen so the
+  # advice cannot name a reservation the launch did not have. The summary announces
+  # that default once, before the launch, and the out-of-memory note does not say
+  # it again (`launch_ended_cause` counts that announcement as the advice already
+  # given); the wording for a launch with no such announcement is the unit tests'
+  # (`oom_note_for_a_launch_that_carried_a_reservation_states_it_and_points_below_it`
+  # and `a_default_that_was_announced_before_the_launch_is_not_advised_again_after_it_runs_out`
+  # in serve_summary.rs).
+  @id:serve-oom-on-the-apu-default-says-it-was-already-limited @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-83 - A launch that ran out of memory under the APU default says it was already limited
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch will run out of GPU memory
+    When the user opens the interactive serve summary for that launch
+    Then the deployment summary blames this launch for GPU memory
+    And the deployment summary says vLLM was given a smaller memory reservation
+    And the out-of-memory advice does not repeat the reservation the summary announced
+    And the out-of-memory advice does not describe vLLM's own default reservation
+    And the launched vLLM server was started with a 0.3 memory reservation
+
+  # `note:` on the outputs the interactive summary does not carry: serve-76 reads it
+  # off the summary, but a scripted or assistant-driven `rocm serve` prints the plain
+  # form and `--verbose`/`--foreground` the attached one, and both print it from the
+  # launch's own report (`print_shared_memory_default_note`). Piped stdout here, so
+  # no summary. The recorded recipe is read beside the output, so the note cannot
+  # name a reservation the launch was not given.
+  @id:serve-apu-default-note-on-the-plain-output @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-84 - A piped serve on an APU prints the note about the smaller memory reservation
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user serves the model with piped output against that engine
+    Then the serve output says vLLM was given a smaller memory reservation
+
+  # The attached half: `--verbose` spawns the managed child and streams its log, and
+  # the note is printed before the stream starts. The scripted engine
+  # (`ROCM_E2E_SCRIPTED_ENGINE`, see serve-67) stands in for vLLM, so the spawn is
+  # real and needs no GPU; it dies after startup, which ends the attach.
+  @id:serve-apu-default-note-on-the-attached-output @requires-no-gpu @requires-os:linux
+  Scenario: serve-85 - An attached serve on an APU prints the note about the smaller memory reservation
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And the scripted engine is armed to die shortly after startup
+    When the user serves the model on vLLM attached and the scripted engine crashes after startup
+    Then the serve output says vLLM was given a smaller memory reservation
+
+  # The attached output's other branch: `--verbose` on a model that already has a
+  # live server finds it under the launch lock and reuses it. The server was started
+  # by a current build with the default, so the output says so; serve-79 is the
+  # server started without it, for which no note is due.
+  @id:serve-apu-default-note-when-attaching-to-a-running-server @requires-no-gpu @requires-os:linux
+  Scenario: serve-86 - Attaching to a running server that was started with the APU default says so
+    Given a machine whose only GPU shares system memory, with the pool it may use readable
+    And a live managed vLLM serve that was started with the APU memory default is already running
+    When the user attaches to that running serve with --verbose
+    Then the serve reports the model is already being served and notes the reservation it runs with
+
+  # The case that made the mask a reason to decline: an APU beside a discrete card,
+  # with a mask that keeps only the discrete card. One GPU is usable, so a count of
+  # one would call it attributable, and the host-wide gfx target still names the
+  # APU, so the discrete card would be capped at the APU's share of memory.
+  @id:serve-discrete-gpu-isolated-by-a-mask-keeps-its-own-default @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
+  Scenario: serve-87 - A discrete GPU isolated by a visibility mask beside an APU is left on vLLM's own memory reservation
+    Given a machine whose integrated GPU shares system memory, beside a second GPU, with a visibility mask keeping only the second one
+    And a managed vLLM launch that becomes ready and whose engine answers
+    When the user opens the interactive serve summary against that engine
+    Then the launched vLLM server was left on vLLM's own memory reservation
+    And the deployment summary does not mention a default memory reservation
+
+  # The manual vLLM GPU acceptance check also looked at the server process
+  # itself: that the environment the CLI starts it with is the managed runtime's,
+  # and that the ROCm libraries it mapped came from that runtime's own SDK wheel
+  # folders, not from a system ROCm that happens to be installed. serve-05 shows
+  # the server answers; this shows what it answers from. The server comes from
+  # `rocm services list --json` and its engine state file, and the process is read
+  # through /proc, so it is Linux and WSL only. It starts a server of its own, so
+  # it runs at night rather than on every pull request.
+  @id:serve-vllm-server-runs-in-the-managed-runtime @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-88 - A vLLM server runs inside the managed runtime it was started for
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM server process runs in the managed runtime's SDK environment
+    And the ROCm libraries the vLLM server loaded come from the managed SDK
+
+  # ROCMAI-790: Lemonade can fall back to a backend built for another ROCm version
+  # than the active runtime's (ROCMAI-789 made that fallback a stated outcome), and
+  # nothing on screen said which version inference then ran on. The engine publishes
+  # the version of the backend it started when it reports the server ready, the
+  # service's record adopts it, and the services list shows it. The record is
+  # planted, as in serve-22, so this runs on every lane; what is not covered here is
+  # the engine writing it, which `the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another`
+  # (engines/lemonade/src/router_serve.rs) and `the_backend_rocm_version_follows_what_the_engine_publishes`
+  # (crates/rocm-core/src/service_record.rs) cover, and `rocm serve`'s own summary
+  # row, which is printed on an interactive terminal only.
+  @id:serve-services-list-names-the-backend-rocm-version
+  Scenario: serve-89 - The services list names the ROCm version a server's backend was built for
+    Given a served model whose backend was built for ROCm 7.13.0
+    When the user lists running services
+    Then the list names ROCm 7.13.0 as the version of that server's backend
+
+  # The other half of serve-89: an engine with no ROCm-version-pinned backend, or a
+  # server that is not ready yet, has nothing to name, and the list says nothing
+  # rather than printing a placeholder a user could mistake for a version.
+  @id:serve-services-list-omits-an-unknown-backend-rocm-version
+  Scenario: serve-90 - The services list names no ROCm version for a server that has not reported one
+    Given a served model that has not reported a backend ROCm version
+    When the user lists running services
+    Then the list names no ROCm version for that server's backend
+
+  # After a backend fallback the version a server's backend was built for can differ
+  # from the active runtime's, and the user is told where to compare the two: the help
+  # of `rocm serve` and of `rocm services list` both say so and name `rocm runtimes
+  # list`. A help line that points at a command is only advice if that command exists
+  # and answers, so the scenario runs it and reads the active runtime off its output.
+  # That the listing marks the active runtime itself is runtime-lifecycle-27's.
+  @id:serve-backend-rocm-help-points-at-the-runtime-list
+  Scenario: serve-91 - The help for a server's backend ROCm version says where to compare it with the active runtime
+    When the user reads the help of the serve and services list commands
+    Then both helps say the backend ROCm version can differ from the active runtime's
+    And both helps name the runtime list as where the active runtime is shown
+    And the runtime list the helps name runs and says which runtime is active

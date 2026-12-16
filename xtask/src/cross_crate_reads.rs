@@ -53,6 +53,10 @@ use crate::affected::{self, Graph, Selection};
 ///   every `rocm ...` command shown there, `rocm` compiles in the assistant
 ///   skill, and xtask's tests read the pinned release key under `docs/keys` and
 ///   other docs (`docs/nightly-on-the-queue.md`, `docs/testing.md`, ...).
+///   `rocm-core` reads `README.md` too: `the_readme_spells_the_probe_cap_as_the_constant_sets_it`
+///   holds the quantization cap the README prints to `MAX_PROBED_QUANTIZATIONS`,
+///   so editing that sentence alone has to run this crate's tests or the pin is
+///   a figure nothing checks.
 /// - `skills/rocm-doctor/`: the e2e crate's `skill_reference` test (a plain
 ///   test target) parses the skill's catalog table. CI runs it in the `test`
 ///   job's `cargo nextest` over this selection and in the `windows-debug`
@@ -65,10 +69,20 @@ use crate::affected::{self, Graph, Selection};
 /// - the e2e Lemonade install steps and serving steps: `rocm-engine-lemonade`'s
 ///   `alignment_record` tests `include_str!` them to check that the record's
 ///   file name and the reinstall command the steps hard-code still match the
-///   engine's.
+///   engine's, and its `backend_install` tests do the same for the names of the
+///   scripted-install seam, the `NotRetried` texts and the progress label.
+/// - `apps/rocm/src/serve_cmd.rs`: `rocm-engine-lemonade`'s `backend_install` test
+///   `include_str!`s it to check that the variable name
+///   the serve waiver spells still matches the engine's scripted-install seam.
+/// - `apps/rocm/Cargo.toml`: xtask's `e2e-test-hooks` contract in
+///   `workflow_contract` reads `rocm`'s `e2e-test-hooks` feature list, which
+///   must turn the feature on in every other crate with code behind it.
+/// - `tests/e2e-cucumber/expectations.toml`: xtask's `xfail_hint` test parses the
+///   committed matrix to check that the hint still reads every `bug` row the
+///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
-    ("README.md", &["rocm", "xtask"]),
+    ("README.md", &["rocm", "rocm-core", "xtask"]),
     ("docs/", &["rocm", "xtask"]),
     ("skills/", &["rocm", "xtask"]),
     ("skills/rocm-doctor/", &["e2e-cucumber"]),
@@ -81,6 +95,9 @@ pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
         "tests/e2e-cucumber/tests/e2e/serving_steps.rs",
         &["rocm-engine-lemonade"],
     ),
+    ("apps/rocm/src/serve_cmd.rs", &["rocm-engine-lemonade"]),
+    ("apps/rocm/Cargo.toml", &["xtask"]),
+    ("tests/e2e-cucumber/expectations.toml", &["xtask"]),
 ];
 
 fn read_pattern_matches(pattern: &str, file: &str) -> bool {
@@ -201,6 +218,14 @@ mod tests {
             let names = selected_names(&[path]);
             assert!(names.contains("rocm"), "{path}: {names:?}");
             assert!(names.contains("xtask"), "{path}: {names:?}");
+        }
+        // Only the README reaches `rocm-core`, and only because one of its
+        // tests holds a figure the README prints. `docs/` and `skills/` have no
+        // such reader, and must not pull the crate in with them -- that is the
+        // difference between a selection and a catch-all.
+        assert!(selected_names(&["README.md"]).contains("rocm-core"));
+        for path in ["docs/testing.md", "skills/rocm-cli-assistant/SKILL.md"] {
+            let names = selected_names(&[path]);
             assert!(!names.contains("rocm-core"), "{path}: {names:?}");
         }
     }
@@ -407,8 +432,10 @@ mod tests {
     }
 
     /// The reads that start at `env!("CARGO_MANIFEST_DIR")` and leave the crate
-    /// directory (through `.parent()`, `.ancestors()` or a `..` segment). Scratch
-    /// directories under `.rocm-work` and `target` are not reads of repo files.
+    /// directory (through `.parent()`, `.ancestors()` or a `..` segment). Build
+    /// output under `target` is not a read of repo files. A path under
+    /// `.rocm-work` is kept: it is a test scratch directory in the checkout,
+    /// which [`checkout_scratch_problem`] rejects.
     fn manifest_reads(text: &str) -> Vec<Read> {
         let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
         let bytes = text.as_bytes();
@@ -455,12 +482,7 @@ mod tests {
                 }
                 i = close + 1;
             }
-            if !escapes
-                || matches!(
-                    segments.first().map(String::as_str),
-                    Some(".rocm-work" | "target")
-                )
-            {
+            if !escapes || matches!(segments.first().map(String::as_str), Some("target")) {
                 continue;
             }
             reads.push(if segments.is_empty() {
@@ -500,6 +522,20 @@ mod tests {
             }
         }
         targets
+    }
+
+    /// A test that makes its scratch directory under the checkout's
+    /// `.rocm-work`. Tests use `rocm_core::test_scratch::TestRoot`, outside the
+    /// checkout and removed when the test ends: a checkout can sit on a
+    /// filesystem that folds case or does not rename atomically, where tests of
+    /// either fail for reasons that are not the code's.
+    fn checkout_scratch_problem(source: &str, target: &str) -> Option<String> {
+        (target == ".rocm-work" || target.starts_with(".rocm-work/")).then(|| {
+            format!(
+                "{source} makes a test scratch path under the checkout ({target}); \
+                 use rocm_core::test_scratch::TestRoot instead"
+            )
+        })
     }
 
     fn repo_root() -> PathBuf {
@@ -942,9 +978,12 @@ mod tests {
     /// `.github/actions/classify-changes/action.yml` (or is `inert`), so CI's
     /// `test` job would skip, or when a crate derives the repo root without
     /// being declared as a reader. Add the path to [`CROSS_CRATE_READS`] (or
-    /// declare the crate), or to the `rust` category, when this fails.
+    /// declare the crate), or to the `rust` category, when this fails. It also
+    /// fails, after the reader checks pass, when a `CARGO_MANIFEST_DIR` chain builds a test path
+    /// under the checkout's `.rocm-work` ([`checkout_scratch_problem`]): make
+    /// the directory with `rocm_core::test_scratch::TestRoot` instead.
     ///
-    /// What it can see is limited, for both checks. A path held in a const
+    /// What the reader checks can see is limited. A path held in a const
     /// (`SHARED_PREFLIGHT` in `workflow_contract.rs`) is not seen at all. An
     /// `include_str!`/`include_bytes!` literal, a
     /// `env!("CARGO_MANIFEST_DIR")` chain that ends in literal `.join("...")`
@@ -991,6 +1030,7 @@ mod tests {
         let inert = ci_filters::paths_filter(&filters, "inert");
 
         let mut problems = Vec::new();
+        let mut scratch_problems = Vec::new();
         let mut root_readers = BTreeSet::new();
         let mut checked = 0usize;
         let mut root_joins = 0usize;
@@ -1029,7 +1069,10 @@ mod tests {
                     Read::Root => {
                         root_readers.insert(reader.to_string());
                     }
-                    Read::Path(target) => check(reader, &source, &target),
+                    Read::Path(target) => match checkout_scratch_problem(&source, &target) {
+                        Some(problem) => scratch_problems.push(problem),
+                        None => check(reader, &source, &target),
+                    },
                 }
             }
         }
@@ -1058,6 +1101,13 @@ mod tests {
             problems.is_empty(),
             "reads whose change would not select the reader's tests:\n{}",
             problems.join("\n")
+        );
+        assert!(
+            scratch_problems.is_empty(),
+            "test scratch paths under the checkout (tests make their scratch directories \
+             with rocm_core::test_scratch::TestRoot, outside it; see docs/testing/rust-tests.md, \
+             \"Test scratch directories\"):\n{}",
+            scratch_problems.join("\n")
         );
     }
 
@@ -1104,17 +1154,30 @@ mod tests {
     }
 
     #[test]
-    fn the_scanner_ignores_scratch_dirs_and_reads_inside_the_crate() {
+    fn the_scanner_ignores_build_output_and_reads_inside_the_crate() {
         let manifest = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
         let chain = |tail: &str| format!("fn p() -> PathBuf {{ PathBuf::from({manifest}){tail} }}");
-        assert!(
-            manifest_reads(&chain(
-                ".join(\"..\").join(\"..\").join(\".rocm-work\").join(\"t\")"
-            ))
-            .is_empty()
-        );
         assert!(manifest_reads(&chain(".join(\"target\").join(\"x\")")).is_empty());
         assert!(manifest_reads(&chain(".join(\"features\")")).is_empty());
+    }
+
+    #[test]
+    fn a_test_scratch_dir_in_the_checkout_is_a_problem() {
+        let manifest = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        let text = format!(
+            "fn p() -> PathBuf {{ PathBuf::from({manifest})\
+             .join(\"..\").join(\"..\").join(\".rocm-work\").join(\"tests\") }}"
+        );
+        assert_eq!(
+            manifest_reads(&text),
+            [Read::Path(".rocm-work/tests".to_string())]
+        );
+        let problem = checkout_scratch_problem("apps/rocm/src/x.rs", ".rocm-work/tests")
+            .expect("a scratch path in the checkout is reported");
+        assert!(problem.contains("apps/rocm/src/x.rs"), "{problem}");
+        assert!(problem.contains("TestRoot"), "{problem}");
+        assert_eq!(checkout_scratch_problem("a.rs", "docs/testing.md"), None);
+        assert_eq!(checkout_scratch_problem("a.rs", ".rocm-workshop/x"), None);
     }
 
     #[test]

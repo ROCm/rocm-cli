@@ -59,28 +59,14 @@ pub(super) fn family_for_test(family: &str, raw_arch: Option<&str>) -> FamilyRes
     }
 }
 
-pub(super) fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-    let root = workspace_test_artifact_dir().join(format!(
-        "rocm-cli-therock-test-{name}-{}",
-        crate::test_support::unique_suffix()
-    ));
-    (
-        root.clone(),
-        AppPaths {
-            config_dir: root.join("config"),
-            data_dir: root.join("data"),
-            cache_dir: root.join("cache"),
-        },
-    )
-}
-
-pub(super) fn workspace_test_artifact_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(".rocm-work")
-        .join("tests")
-        .join("therock")
+pub(super) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+    let root = crate::test_support::TestRoot::new(&format!("rocm-cli-therock-test-{name}"));
+    let paths = AppPaths {
+        config_dir: root.join("config"),
+        data_dir: root.join("data"),
+        cache_dir: root.join("cache"),
+    };
+    (root, paths)
 }
 
 pub(super) fn test_runtime_manifest(

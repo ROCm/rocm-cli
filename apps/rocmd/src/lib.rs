@@ -25,3 +25,18 @@ mod watchers;
 mod webhook;
 
 pub use cli::{parse_args, run_bin_cli, run_from_args};
+
+/// Whether the daemon's `rocm_command` tool runs `args` without approval.
+///
+/// `args` is the tool's `args` argument: it is normalized and then checked the
+/// way `mcp`'s `rocm_command` arm does. The `rocm` binary has its own
+/// classifier for the same question, and its tests ask this one to hold the two
+/// to the same answer for every command in its clap tree.
+#[must_use]
+pub fn rocm_command_is_read_only(args: &[String]) -> bool {
+    let arguments =
+        serde_json::Map::from_iter([("args".to_owned(), serde_json::Value::from(args.to_vec()))]);
+    mcp_argv::normalized_rocm_command_args(&arguments)
+        .and_then(|argv| mcp_argv::ensure_rocm_command_is_read_only(&argv))
+        .is_ok()
+}

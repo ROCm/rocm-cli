@@ -21,7 +21,7 @@
 //!
 //! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
 //! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
-//! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action` and
+//! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with` and
 //! `serve_cmd.rs`, which hands it to `service_launch.rs`'s
 //! `run_attached_service` as the stop for a Ctrl-C;
 //! `restart_internal_managed_service` from
@@ -1918,6 +1918,12 @@ mod tests {
         // recorded process gone and so kept the record, its stop request and
         // the endpoint key. The answer now carries the stop's own verdict: the
         // message, the exit and the state on disk are checked together here.
+        // In the `stop_server` answer (`internal_stop_server_value`) the verdict
+        // is `status` and `result.stopped`: `result.status` is the record's own
+        // status, which a liveness refresh may already have read as `stopped`.
+        // An unconfirmed stop fails `rocm services stop` and an attached
+        // `rocm serve`'s Ctrl-C stop (`finish_attached_stop` in
+        // service_launch/attach.rs).
         let (root, paths) = test_paths("services-stop-unconfirmed");
         paths.ensure().unwrap();
         let service_id = "svc-services-stop-unconfirmed";

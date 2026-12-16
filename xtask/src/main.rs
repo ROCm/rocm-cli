@@ -21,6 +21,7 @@ mod crate_edges;
 mod cross_crate_reads;
 mod dash_text_edit_contract;
 mod demos;
+mod duplicate_helpers;
 mod e2e;
 mod e2e_prewarm;
 mod e2e_prewarm_vision;
@@ -29,9 +30,13 @@ mod e2e_report;
 mod engine_stdio_client_contract;
 mod env_mutation_contract;
 mod eval_fixtures;
+mod gpu_rerun_rate;
+mod host_baseline_contract;
 mod lychee;
 mod manifest;
+mod manifest_downloads_contract;
 mod module_size;
+mod nightly_canary;
 mod package;
 mod paths;
 mod powershell;
@@ -44,12 +49,21 @@ mod report_rollup;
 mod rocm_releases;
 #[cfg(test)]
 mod rust_source;
+mod sdk_dry_run;
 mod signing;
 mod smoke;
+mod test_work_dir;
+mod testing_guide_size;
 mod tpn;
 mod verify_commits;
+mod verify_dist;
+mod verify_dist_archive;
+mod verify_dist_trust;
 mod verify_pinned_keys;
+mod vllm_route_check;
+mod wheel;
 mod workflow_contract;
+mod xfail_hint;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -107,6 +121,12 @@ pub(crate) enum Command {
     /// must also mark it `readonly`), and a slot whose canonical key is not
     /// published yet must be empty.
     VerifyPinnedKeys,
+    /// Verify release dist assets before publication: asset names, bundle
+    /// contents, `.sha256` sidecars, detached `.sig` signatures (verified, not
+    /// just present, when signatures are required) and, optionally, that no stale
+    /// publishable file sits in the directory. This is not `release-readiness`,
+    /// the nightly summary.
+    VerifyDist(verify_dist::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
     /// directory, and their transitive dependents) as `cargo`
@@ -165,6 +185,14 @@ pub(crate) enum Command {
     /// is one limit for every file and no way to exempt one; the definition is
     /// in `xtask/src/module_size.rs`.
     CheckModuleSize,
+    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
+    /// body spans at least five lines is token-identical to one in another file, or
+    /// reuses the name of a public function in `rocm-core` or
+    /// `rocm-engine-protocol`, and the group is not listed with a reason in
+    /// `duplicate-helpers.toml`; also fail on a listed group that is gone.
+    /// Methods, shorter functions, copies inside one file and near-copies are
+    /// not seen. The rules are in `xtask/src/duplicate_helpers.rs`.
+    CheckDuplicateHelpers,
     /// Fail if a production source file (a `.rs` file under `apps/*/src`,
     /// `crates/*/src` or `engines/*/src`), or a `.rs` file under `xtask/src`,
     /// `tests/e2e-cucumber/src` or `tests/e2e-cucumber/tests`, has no entry in
@@ -210,7 +238,7 @@ pub(crate) enum Command {
         /// Verify the notices file is up to date without writing; exit non-zero if it would change.
         #[arg(long)]
         check: bool,
-        /// Skip silently when cargo-about is missing or not the pinned version, instead of
+        /// Warn and pass when cargo-about is missing or not the pinned version, instead of
         /// failing. For the local git hook; conflicts with --check so CI's gate always runs.
         #[arg(long, conflicts_with = "check")]
         if_available: bool,
@@ -227,7 +255,8 @@ pub(crate) enum Command {
     /// DCO `Signed-off-by` trailer.
     VerifyCommits {
         /// Base ref for the `<base>..HEAD` range. Defaults to the PR base branch
-        /// (`origin/$GITHUB_BASE_REF`) in CI, otherwise `origin/main`.
+        /// (`origin/$GITHUB_BASE_REF`) in CI, otherwise whichever of `origin/main`
+        /// and `origin/release/*` is closest to `HEAD`.
         #[arg(long)]
         base: Option<String>,
         /// Strict mode: require GitHub to report each signature as "Verified"
@@ -364,6 +393,16 @@ pub(crate) enum Command {
     /// baseline, and a rise in the latest is a lower bound. Sends and files
     /// nothing. Counts are reports, not people.
     ReportRollup(report_rollup::Args),
+    /// Print the share of merge-queue entries in which a GPU lane was re-run,
+    /// against the 5% target, from the GitHub Actions API through `gh`.
+    ///
+    /// An entry is a `merge_group` run of `ci.yml`; a re-run is a job of
+    /// `e2e-selfhosted.yml` named `E2E tests (...)` that ran again on an
+    /// attempt above 1 (not skipped, and not a copy GitHub carries over from
+    /// an earlier attempt). Also prints how many entries had a GPU lane fail
+    /// on its first attempt and how many are still in progress.
+    /// Reads and prints only; never a gate, and exits 0 whatever the rate.
+    GpuRerunRate(gpu_rerun_rate::Args),
     /// Compute a mechanical GO/NO-GO release-readiness verdict and status
     /// table from the nightly build/E2E results and commits since the last
     /// release tag, plus the categorized facts an LLM narrative step drafts
@@ -390,9 +429,9 @@ pub(crate) enum Command {
         /// That job already fails if any E2E lane that ran didn't upload its
         /// `report.json` (preflight failure, timeout, runner loss), which would
         /// otherwise just vanish from the consolidated E2E report's totals,
-        /// reading as zero failures. Gating on this job's result (rather than
-        /// each lane job's own `continue-on-error`-masked result, which is
-        /// always `success`) covers every lane, present and future, for free.
+        /// reading as zero failures. Gating on this job's result covers every
+        /// lane, present and future, with no second copy of the lane list. The
+        /// lane jobs' own results are not read.
         /// Caveat: a re-run can pass on an earlier attempt's artifact, so this
         /// can miss a lane.
         #[arg(long)]
@@ -424,6 +463,58 @@ pub(crate) enum Command {
         #[arg(long)]
         target_dir: Option<PathBuf>,
     },
+    /// Check that an unpinned nightly SDK install still resolves to the current
+    /// TheRock nightly stream, by running `rocm install sdk --dry-run` for each
+    /// family. Metadata only: nothing is installed and no GPU is needed. Exits 1
+    /// when a family does not resolve to the current stream, 2 when the check
+    /// could not run.
+    NightlyCanary {
+        /// The `rocm` binary to probe.
+        #[arg(long)]
+        rocm: PathBuf,
+        /// The resolver source that declares the nightly stream's constants.
+        /// Defaults to `apps/rocm/src/therock/source.rs` under the workspace root.
+        #[arg(long)]
+        source_file: Option<PathBuf>,
+        /// A family to probe; repeat for several. Defaults to `gfx1100`,
+        /// `gfx1200` and, off Windows, `gfx950`.
+        #[arg(long = "family")]
+        families: Vec<String>,
+        /// How many days old the selected build may be before it is reported.
+        #[arg(long, default_value_t = nightly_canary::DEFAULT_MAX_AGE_DAYS)]
+        max_age_days: i64,
+    },
+    /// Check that the vLLM engine has an install route for the ROCm SDK an
+    /// unpinned install picks, by running `rocm install sdk --dry-run` for the
+    /// release and nightly channels on each Instinct arch and looking the selected
+    /// version up in the engine's two build tables. Nothing is installed and no GPU
+    /// is needed. Exits 1 when a selected SDK has no route (the workflow reports
+    /// that as a warning), 2 when the check could not run.
+    VllmRouteCheck {
+        /// The `rocm` binary to probe.
+        #[arg(long)]
+        rocm: PathBuf,
+        /// The engine's discovery table. Defaults to
+        /// `engines/vllm/src/discover_builds.rs` under the workspace root.
+        #[arg(long)]
+        discover_file: Option<PathBuf>,
+        /// The engine's static pin table. Defaults to
+        /// `engines/vllm/src/wheel_builds.rs` under the workspace root.
+        #[arg(long)]
+        static_file: Option<PathBuf>,
+        /// A channel to probe; repeat for several. Defaults to `release` and
+        /// `nightly`.
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// A family to probe; repeat for several. Defaults to `gfx942` and
+        /// `gfx950`.
+        #[arg(long = "family")]
+        families: Vec<String>,
+    },
+    /// Build the `rocm-cli` PyPI wheel from already-built `rocm` and `rocmd`
+    /// binaries, or check a built Linux wheel's `manylinux` tag with
+    /// `auditwheel`. Never invokes cargo.
+    Wheel(wheel::WheelArgs),
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -438,6 +529,22 @@ pub(crate) enum Command {
         /// `.ps1` files to lint. When none are given, all tracked `*.ps1`
         /// (excluding `third_party/`) are checked.
         files: Vec<PathBuf>,
+    },
+    /// Print an advisory note when a pull request references a bug that still
+    /// has an expected-failure row in `tests/e2e-cucumber/expectations.toml`.
+    /// Never fails a pull request over its content; CI appends the output to the
+    /// job summary.
+    XfailHint {
+        /// Pull request title.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        title: String,
+        /// Pull request body.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        body: String,
+        /// File holding the pull request's commit messages. Ignored when the file
+        /// does not exist.
+        #[arg(long)]
+        commits_file: Option<PathBuf>,
     },
 }
 
@@ -458,10 +565,12 @@ fn run() -> Result<()> {
             signature,
         } => signing::verify(public_key.as_deref(), &input, &signature)?,
         Command::VerifyPinnedKeys => verify_pinned_keys::run()?,
+        Command::VerifyDist(args) => verify_dist::run(&args)?,
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
         Command::CheckModuleSize => module_size::run()?,
+        Command::CheckDuplicateHelpers => duplicate_helpers::run()?,
         Command::CheckArchitectureDoc => architecture_doc::run()?,
         Command::Catalog { check } => catalog::run(check)?,
         Command::EvalFixtures { check } => eval_fixtures::run(check)?,
@@ -528,6 +637,7 @@ fn run() -> Result<()> {
         } => e2e_report::run(&artifacts_dir, &html_out)?,
         Command::E2eQueueImport(args) => e2e_queue_import::run(&args)?,
         Command::ReportRollup(args) => report_rollup::run(&args)?,
+        Command::GpuRerunRate(args) => gpu_rerun_rate::run(&args)?,
         Command::ReleaseReadiness {
             since_tag,
             e2e_report,
@@ -550,7 +660,32 @@ fn run() -> Result<()> {
             skip_build,
             target_dir,
         } => smoke::run(profile, skip_build, target_dir)?,
+        Command::NightlyCanary {
+            rocm,
+            source_file,
+            families,
+            max_age_days,
+        } => nightly_canary::run(&rocm, source_file.as_deref(), &families, max_age_days)?,
+        Command::VllmRouteCheck {
+            rocm,
+            discover_file,
+            static_file,
+            channels,
+            families,
+        } => vllm_route_check::run(
+            &rocm,
+            discover_file.as_deref(),
+            static_file.as_deref(),
+            &channels,
+            &families,
+        )?,
+        Command::Wheel(args) => wheel::run(&args)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
+        Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } => xfail_hint::run(&title, &body, commits_file.as_deref())?,
     }
     Ok(())
 }
@@ -574,10 +709,21 @@ fn run_pre_push_check(
     run(check, base, dry_run, rerun)
 }
 
+/// The status a command asked to exit with, when its error is only that: a probe
+/// that has already printed its findings returns [`sdk_dry_run::ExitWith`].
+fn requested_exit_status(error: &anyhow::Error) -> Option<u8> {
+    error
+        .downcast_ref::<sdk_dry_run::ExitWith>()
+        .map(|exit| exit.0)
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if let Some(status) = requested_exit_status(&error) {
+                return ExitCode::from(status);
+            }
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }
@@ -586,6 +732,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::Parser;
 
     use super::{Cli, Command};
@@ -645,5 +793,163 @@ mod tests {
     fn pre_push_check_takes_rerun_and_defaults_to_off() {
         assert!(rerun(&["xtask", "pre-push-check", "test", "--rerun"]));
         assert!(!rerun(&["xtask", "pre-push-check", "test"]));
+    }
+
+    /// The probes' callers tell a finding (1) from a check that could not run
+    /// (2); any other error is the ordinary failure `main` prints.
+    #[test]
+    fn a_probes_exit_status_is_carried_out_of_the_error_and_other_errors_carry_none() {
+        for status in [1, 2] {
+            let error = anyhow::Error::new(crate::sdk_dry_run::ExitWith(status));
+            assert_eq!(super::requested_exit_status(&error), Some(status));
+        }
+        assert_eq!(
+            super::requested_exit_status(&anyhow::anyhow!("an ordinary failure")),
+            None
+        );
+    }
+
+    #[test]
+    fn nightly_canary_takes_a_repeatable_family_and_defaults_the_rest() {
+        let parsed = |args: &[&str]| {
+            let Command::NightlyCanary {
+                rocm,
+                source_file,
+                families,
+                max_age_days,
+            } = Cli::try_parse_from(args)
+                .expect("the arguments parse")
+                .command
+            else {
+                panic!("expected nightly-canary");
+            };
+            (rocm, source_file, families, max_age_days)
+        };
+        let (rocm, source_file, families, max_age_days) =
+            parsed(&["xtask", "nightly-canary", "--rocm", "target/release/rocm"]);
+        assert_eq!(rocm, PathBuf::from("target/release/rocm"));
+        assert_eq!((source_file, families.len(), max_age_days), (None, 0, 3));
+        let (_, source_file, families, max_age_days) = parsed(&[
+            "xtask",
+            "nightly-canary",
+            "--rocm",
+            "rocm",
+            "--family",
+            "gfx1100",
+            "--family",
+            "gfx950",
+            "--max-age-days",
+            "7",
+            "--source-file",
+            "elsewhere.rs",
+        ]);
+        assert_eq!(families, ["gfx1100", "gfx950"]);
+        assert_eq!(
+            (source_file, max_age_days),
+            (Some(PathBuf::from("elsewhere.rs")), 7)
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "nightly-canary"]).is_err(),
+            "--rocm is required: there is no binary to probe without it"
+        );
+    }
+
+    #[test]
+    fn vllm_route_check_takes_repeatable_channels_and_families_and_defaults_the_rest() {
+        let parsed = |args: &[&str]| {
+            let Command::VllmRouteCheck {
+                rocm,
+                discover_file,
+                static_file,
+                channels,
+                families,
+            } = Cli::try_parse_from(args)
+                .expect("the arguments parse")
+                .command
+            else {
+                panic!("expected vllm-route-check");
+            };
+            (rocm, discover_file, static_file, channels, families)
+        };
+        let (rocm, discover_file, static_file, channels, families) =
+            parsed(&["xtask", "vllm-route-check", "--rocm", "target/release/rocm"]);
+        assert_eq!(rocm, PathBuf::from("target/release/rocm"));
+        assert_eq!(
+            (discover_file, static_file, channels.len(), families.len()),
+            (None, None, 0, 0)
+        );
+        let (_, discover_file, static_file, channels, families) = parsed(&[
+            "xtask",
+            "vllm-route-check",
+            "--rocm",
+            "rocm",
+            "--channel",
+            "nightly",
+            "--family",
+            "gfx942",
+            "--family",
+            "gfx950",
+            "--discover-file",
+            "d.rs",
+            "--static-file",
+            "s.rs",
+        ]);
+        assert_eq!(channels, ["nightly"]);
+        assert_eq!(families, ["gfx942", "gfx950"]);
+        assert_eq!(
+            (discover_file, static_file),
+            (Some(PathBuf::from("d.rs")), Some(PathBuf::from("s.rs")))
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "vllm-route-check"]).is_err(),
+            "--rocm is required: there is no binary to probe without it"
+        );
+    }
+
+    /// CI passes the pull request's own text as the values, and a body that opens
+    /// with a markdown bullet or a title that opens with `-` must be taken as the
+    /// value, not read as a flag.
+    #[test]
+    fn xfail_hint_takes_text_that_starts_with_a_hyphen_as_its_value() {
+        let cli = Cli::try_parse_from([
+            "xtask",
+            "xfail-hint",
+            "--title",
+            "--not-a-flag",
+            "--body",
+            "- first bullet",
+            "--commits-file",
+            "/tmp/commits.txt",
+        ])
+        .expect("the arguments parse");
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = cli.command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(title, "--not-a-flag");
+        assert_eq!(body, "- first bullet");
+        assert_eq!(
+            commits_file,
+            Some(std::path::PathBuf::from("/tmp/commits.txt"))
+        );
+
+        let Command::XfailHint {
+            title,
+            body,
+            commits_file,
+        } = Cli::try_parse_from(["xtask", "xfail-hint"])
+            .expect("every argument is optional")
+            .command
+        else {
+            panic!("expected xfail-hint");
+        };
+        assert_eq!(
+            (title.as_str(), body.as_str(), commits_file),
+            ("", "", None)
+        );
     }
 }

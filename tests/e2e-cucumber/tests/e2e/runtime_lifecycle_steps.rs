@@ -673,11 +673,11 @@ async fn registered_adopted_runtime(world: &mut E2eWorld) {
 }
 
 /// A registered wheel runtime makes `rocm` start with the startup update check,
-/// which looks for a usable Python and the network, and prints a progress line
-/// on stdout ahead of a `--json` document when the Python on `PATH` does not fit
-/// (the examine steps turn it off for the same reason). The scenarios that set
-/// this are about the listing, not updates. Like every scenario env it is
-/// consumed by one run, so a step that runs `rocm` again sets it again.
+/// which looks for a usable Python on `PATH` and asks the package index (the
+/// examine steps turn it off for the same reason). The scenarios that set this
+/// are about the listing, not updates, and the lookups would make their outcome
+/// depend on the runner. Like every scenario env it is consumed by one run, so a
+/// step that runs `rocm` again sets it again.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
@@ -972,6 +972,18 @@ async fn activate_current_restart_services(world: &mut E2eWorld) {
         world,
         &["runtimes", "activate", &key, "--restart-services", "--yes"],
     );
+    // A restart that fails on the port its server just released leaves the
+    // reason in the CLI's output but not what held the port: read that now, for
+    // `ok_output` to quote.
+    if rc != 0 {
+        world.serve_host_state = Some(
+            e2e_cucumber::host_state::capture_async()
+                .await
+                .render("after the failed restart"),
+        );
+    } else {
+        world.serve_host_state = None;
+    }
     record(world, stdout, stderr, rc);
 }
 
@@ -1093,6 +1105,30 @@ async fn uninstall(world: &mut E2eWorld) {
 async fn uninstall_without_yes(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["runtimes", "uninstall", FIRST_KEY]);
     record(world, stdout, stderr, rc);
+}
+
+/// Run `rocm runtimes uninstall` under a real terminal, wait for the
+/// confirmation prompt and answer no. The piped runs here never reach the prompt
+/// (no terminal, so the command is refused first: runtime-lifecycle-04).
+#[when("the user is asked to confirm uninstalling that runtime on a real terminal and types no")]
+async fn uninstall_declined_at_a_terminal(world: &mut E2eWorld) {
+    use crate::e2e::tui_driver::{TuiSession, default_timeout};
+    let mut session = TuiSession::spawn(world, &["runtimes", "uninstall", FIRST_KEY])
+        .unwrap_or_else(|e| panic!("failed to run runtimes uninstall at a terminal: {e}"));
+    session
+        .wait_for_screen("Proceed with uninstall? [y/N]:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the confirmation prompt never appeared: {e}"));
+    session
+        .send("no\r")
+        .unwrap_or_else(|e| panic!("failed to answer the prompt: {e}"));
+    let rc = session
+        .wait_for_exit_code(default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the CLI never exited after the answer: {e}"));
+    world.cli_output = Some(session.screen_text());
+    world.cli_rc = Some(rc);
+    world.tui = Some(session);
 }
 
 #[when("the user dry-runs an uninstall of that runtime")]
@@ -1408,7 +1444,7 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
     let out = ok_output(world);
     serde_json::from_str(&out).unwrap_or_else(|error| {
         panic!(
-            "stdout of `runtimes list --json` is not one JSON document ({error}):\n{}",
+            "stdout is not one JSON document ({error}):\n{}",
             combined(world)
         )
     })
@@ -1817,6 +1853,27 @@ async fn uninstall_refused_without_yes(world: &mut E2eWorld) {
     );
 }
 
+#[then("the runtime uninstall is reported as cancelled")]
+async fn runtime_uninstall_reported_cancelled(world: &mut E2eWorld) {
+    let screen = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        screen
+            .lines()
+            .any(|line| line.trim_end() == "runtime uninstall cancelled"),
+        "expected a `runtime uninstall cancelled` line on its own:\n{screen}"
+    );
+}
+
+#[then("the runtime's registry entry is still there")]
+async fn runtime_registry_entry_still_there(world: &mut E2eWorld) {
+    let entry = registry_dir(world).join(format!("{FIRST_KEY}.json"));
+    assert!(
+        entry.exists(),
+        "a declined uninstall removed the registry entry: {}",
+        entry.display()
+    );
+}
+
 #[then("the dry run reports the plan without confirming or changing anything")]
 async fn uninstall_dry_run_reports_plan(world: &mut E2eWorld) {
     let out = ok_output(world);
@@ -2159,7 +2216,16 @@ fn combined(world: &E2eWorld) -> String {
 
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}{}",
+        combined(world),
+        world
+            .serve_host_state
+            .as_deref()
+            .map_or_else(String::new, |state| format!("\n{state}"))
+    );
     world.cli_output.clone().unwrap_or_default()
 }
 

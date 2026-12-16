@@ -1604,13 +1604,11 @@ jobs:
         }
     }
 
-    /// Each nightly DevLab Dispatch lane's `runs-on` must track its per-PR
-    /// counterpart's, byte for byte: both jobs in each pair claim to run on
-    /// the same pool host (the nightly job's header comment,
-    /// docs/ci-hardware-testing.md), and nothing else pins that claim --
-    /// reverting a nightly job to its old static `native`/`wsl` labels would
-    /// leave every other assertion in this file green while the doc and the
-    /// comment both quietly went false again.
+    /// In each pair below, the nightly lane's `runs-on` must equal its
+    /// e2e-selfhosted.yml counterpart's, which must name the `devlab-dispatch`
+    /// pool. Nothing else ties the two together: reverting a nightly job to its
+    /// old static `native`/`wsl` labels would leave every other assertion in
+    /// this file green.
     #[test]
     fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -1633,8 +1631,8 @@ jobs:
             );
             assert_eq!(
                 per_pr, nightly_values,
-                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly -- both are \
-                 documented as the same DevLab Dispatch pool"
+                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
+                 target the same DevLab Dispatch pool"
             );
         }
     }
@@ -1933,8 +1931,8 @@ jobs:
 
     const REPORT_CHECK_STEP: &str = "- name: Check every lane that ran uploaded its report";
 
-    /// The per-PR workflow's gfx942 lane: the queue lane, decided by its own gate.
-    const GFX942_LANES: &[&str] = &["e2e-gpu-queue"];
+    /// The per-PR workflow's Instinct lane: the queue lane, decided by its own gate.
+    const INSTINCT_LANES: &[&str] = &["e2e-gpu-queue"];
 
     /// A step block, found by its exact `- name:` line, including that line.
     fn named_step(block: &str, name_line: &str) -> String {
@@ -2040,9 +2038,10 @@ jobs:
     fn every_lane_that_runs_is_checked_for_its_report_artifact() {
         // A lane that dies before writing report.json uploads nothing, and the
         // consolidated grid can only render reports that arrived, so the lane
-        // drops out with no row and no FAIL — and on a `continue-on-error` lane
-        // nothing else is red either. The report job's missing-report check is
-        // what catches that, and it only knows a lane through LANE_REPORTS.
+        // drops out with no row and no FAIL. The lane's own job is red, but
+        // nothing in the grid says which report is absent. The report job's
+        // missing-report check is what names it, and it only knows a lane
+        // through LANE_REPORTS.
         //
         // Derived from the lanes, like its siblings: a new lane fails here until
         // it is added to the map under the exact artifact name its upload step
@@ -2058,15 +2057,27 @@ jobs:
             lanes.extend(
                 job_ids(text)
                     .into_iter()
-                    .filter(|job| job_block(text, job).contains("gh workflow run queue-pr-run.yml"))
+                    .filter(|job| {
+                        job_block(text, job).contains("gh workflow run queue-pr-step.yml")
+                    })
                     .map(|job| (job, String::from("the queue"))),
             );
-            // The per-PR workflow's gfx942 lane is decided by
-            // `.github/scripts/gfx942-gate.sh`, which also reads a lane that
+            // The gate is found by what it dispatches; a gate that stopped
+            // dispatching would otherwise drop out of this check unseen.
+            if workflow == "e2e-selfhosted.yml" {
+                for lane in INSTINCT_LANES {
+                    assert!(
+                        lanes.iter().any(|(job, _)| job == lane),
+                        "{workflow}: `{lane}` must be found as a lane"
+                    );
+                }
+            }
+            // The per-PR workflow's Instinct lane is decided by
+            // `.github/scripts/instinct-gate.sh`, which also reads a lane that
             // skipped itself on purpose, so it is not in LANE_REPORTS (see
-            // `gfx942_requirement_is_met_by_the_queue_lane`).
+            // `instinct_requirement_is_met_by_the_queue_lane`).
             let gated: &[&str] = if workflow == "e2e-selfhosted.yml" {
-                GFX942_LANES
+                INSTINCT_LANES
             } else {
                 &[]
             };
@@ -2676,21 +2687,7 @@ jobs:
 
         let needs: serde_json::Map<String, serde_json::Value> = results
             .iter()
-            .map(|(job, result)| {
-                // "success+skipped": a lane that skipped itself on purpose says
-                // so in its job outputs.
-                let (result, skipped) = result
-                    .split_once('+')
-                    .map_or((*result, ""), |(r, o)| (r, o));
-                let mut outputs = serde_json::Map::new();
-                if !skipped.is_empty() {
-                    outputs.insert("skipped".to_owned(), "true".into());
-                }
-                (
-                    (*job).to_owned(),
-                    serde_json::json!({ "result": result, "outputs": outputs }),
-                )
-            })
+            .map(|(job, result)| ((*job).to_owned(), serde_json::json!({ "result": result })))
             .collect();
         let path = format!(
             "{}:{}",
@@ -2793,22 +2790,14 @@ jobs:
             "the summary must name the lane: {summary}"
         );
 
-        // A continue-on-error lane may present as `success`; the missing
-        // artifact alone has to be enough.
+        // The `needs` result does not say which leg failed to upload, and a
+        // masked lane (which `e2e_lanes_do_not_mask_failures_with_continue_on_error`
+        // forbids) would read `success`; the missing artifact alone has to be
+        // enough.
         let (code, log, _) = run_report_check(&step, &all("success"), Some(&without_victim));
         assert_eq!(
             code, 1,
             "a missing report fails whatever the needs result:\n{log}"
-        );
-
-        // A gate that skipped itself for the nightly window ends green with no
-        // report, and is not missing; the same lane without that output is.
-        let mut self_skipped = all("success");
-        self_skipped[victim_at].1 = "success+skipped";
-        let (code, log, _) = run_report_check(&step, &self_skipped, Some(&without_victim));
-        assert_eq!(
-            code, 0,
-            "a lane that skipped itself on purpose is not missing:\n{log}"
         );
 
         let mut skipped = all("success");
@@ -3006,12 +2995,12 @@ jobs:
             .to_owned()
     }
 
-    const GFX942_GATE_STEP: &str = "- name: Check the gfx942 requirement (queue lane)";
+    const INSTINCT_GATE_STEP: &str = "- name: Check the Instinct GPU requirement (queue lane)";
 
     #[test]
-    fn gfx942_requirement_is_met_by_the_queue_lane() {
-        // A pull request's gfx942 requirement is its queue lane, the only gfx942
-        // lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
+    fn instinct_requirement_is_met_by_the_queue_lane() {
+        // A pull request's Instinct GPU requirement is its queue lane, the only
+        // Instinct lane: there is no self-hosted MI300X lane to wait for, settle or cancel.
         let sh = read_workflow("e2e-selfhosted.yml");
         let report = job_block(&sh, "e2e-report");
         let needs = job_needs(report);
@@ -3037,19 +3026,21 @@ jobs:
         );
 
         // The gate step reads the lane and runs even when it failed.
-        let step = named_step(report, GFX942_GATE_STEP);
+        let step = named_step(report, INSTINCT_GATE_STEP);
         let lines: Vec<&str> = step.lines().map(str::trim).collect();
         for required in [
             "if: ${{ !cancelled() }}",
             "QUEUE_RESULT: ${{ needs.e2e-gpu-queue.result }}",
             "QUEUE_SKIPPED: ${{ needs.e2e-gpu-queue.outputs.skipped }}",
-            "bash .github/scripts/gfx942-gate.sh",
+            "QUEUE_MODEL: ${{ needs.e2e-gpu-queue.outputs.model }}",
+            "QUEUE_GFX: ${{ needs.e2e-gpu-queue.outputs.gfx }}",
+            "bash .github/scripts/instinct-gate.sh",
             "export ARTIFACTS",
             "GH_TOKEN: ${{ github.token }}",
         ] {
             assert!(
                 lines.contains(&required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // A failed artifact listing fails the check, rather than reading as a run
@@ -3057,7 +3048,7 @@ jobs:
         for required in ["--paginate \\", "exit 1"] {
             assert!(
                 step.contains(required),
-                "the gfx942 gate step must carry `{required}`:\n{step}"
+                "the Instinct gate step must carry `{required}`:\n{step}"
             );
         }
         // The artifact name is the lane's own upload step's.
@@ -3067,7 +3058,7 @@ jobs:
         );
         // Required only of a pull request the queue lane takes: the pull request
         // half of its own `if`.
-        let required = env_value(&step, "GFX942_REQUIRED");
+        let required = env_value(&step, "INSTINCT_REQUIRED");
         for part in [
             "github.event_name == 'pull_request'",
             "needs.changes.outputs.serve == 'true'",
@@ -3076,7 +3067,7 @@ jobs:
         ] {
             assert!(
                 required.contains(part) && job_block(&sh, "e2e-gpu-queue").contains(part),
-                "GFX942_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
+                "INSTINCT_REQUIRED must mirror the queue lane's `if`; missing `{part}`"
             );
         }
         assert_eq!(
@@ -3084,22 +3075,37 @@ jobs:
             "${{ github.event_name == 'pull_request' && needs.changes.outputs.serve == 'true' \
              && github.event.pull_request.head.repo.full_name == github.repository \
              && github.actor != 'dependabot[bot]' }}",
-            "GFX942_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
+            "INSTINCT_REQUIRED must hold the queue lane's pull request conditions, joined by `&&`"
         );
     }
 
-    /// Run `gfx942-gate.sh` and return its exit code, log and step summary.
-    /// `queue` is the lane's `result`, or `success+skipped` for a lane that
-    /// skipped itself on purpose; `uploaded` names the artifacts the run holds.
+    /// Run `instinct-gate.sh` on an MI325X (gfx942) and return its exit code, log
+    /// and step summary. `queue` is the lane's `result`, or `success+skipped` for
+    /// a lane that skipped itself on purpose; `uploaded` names the artifacts the
+    /// run holds.
     #[cfg(unix)]
-    fn run_gfx942_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+    fn run_instinct_gate(required: bool, queue: &str, uploaded: &[&str]) -> (i32, String, String) {
+        run_instinct_gate_on(required, queue, uploaded, "mi325x", "gfx942")
+    }
+
+    /// `run_instinct_gate` for the GPU `model` and `gfx` target the lane recorded.
+    #[cfg(unix)]
+    fn run_instinct_gate_on(
+        required: bool,
+        queue: &str,
+        uploaded: &[&str],
+        model: &str,
+        gfx: &str,
+    ) -> (i32, String, String) {
         let dir = tempfile::tempdir().expect("temp dir");
         let summary = dir.path().join("summary.md");
         std::fs::write(&summary, "").expect("write summary");
         let (queue, queue_skipped) = queue.split_once('+').unwrap_or((queue, ""));
         let out = std::process::Command::new("bash")
-            .arg(repo_root().join(".github/scripts/gfx942-gate.sh"))
-            .env("GFX942_REQUIRED", required.to_string())
+            .arg(repo_root().join(".github/scripts/instinct-gate.sh"))
+            .env("INSTINCT_REQUIRED", required.to_string())
+            .env("QUEUE_MODEL", model)
+            .env("QUEUE_GFX", gfx)
             .env("QUEUE_RESULT", queue)
             .env(
                 "QUEUE_SKIPPED",
@@ -3109,7 +3115,7 @@ jobs:
             .env("ARTIFACTS", uploaded.join("\n") + "\n")
             .env("GITHUB_STEP_SUMMARY", &summary)
             .output()
-            .expect("running the gfx942 gate");
+            .expect("running the Instinct gate");
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         (
@@ -3123,7 +3129,7 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_passes_only_on_a_queue_lane_with_a_report() {
+    fn instinct_gate_passes_only_on_a_queue_lane_with_a_report() {
         const Q: &str = "e2e-gpu-report";
         // (queue, artifacts, expected exit, why)
         let cases: &[(&str, &[&str], i32, &str)] = &[
@@ -3161,7 +3167,7 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(true, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(true, queue, uploaded);
             assert_eq!(code, *want, "{why} (required):\n{log}");
             let mark = if *want == 0 {
                 ":white_check_mark:"
@@ -3169,7 +3175,7 @@ jobs:
                 ":x:"
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark}")),
+                summary.contains(&format!("Instinct GPU: {mark}")),
                 "{why}: the verdict mark is said in the summary: {summary}"
             );
             // The reason the log and summary give is the true one: a lane that ran
@@ -3195,9 +3201,12 @@ jobs:
         }
         // `::error::` is emitted when the requirement is not met, and the summary
         // says a skipped lane is never a pass.
-        let (code, log, summary) = run_gfx942_gate(true, "skipped", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "skipped", &[]);
         assert_eq!(code, 1);
-        assert!(log.contains("::error::gfx942 requirement not met"), "{log}");
+        assert!(
+            log.contains("::error::Instinct GPU requirement not met"),
+            "{log}"
+        );
         assert!(
             summary.contains("a skipped lane is never a pass"),
             "{summary}"
@@ -3206,9 +3215,132 @@ jobs:
 
     #[test]
     #[cfg(unix)]
-    fn gfx942_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
+    fn instinct_gate_accepts_a_green_report_from_any_instinct_gpu_and_names_it() {
+        const Q: &str = "e2e-gpu-report";
+        // Every Instinct target the queue's GPUs carry passes, and the gate says
+        // which model and gfx target it got, in its log and its summary.
+        for (model, gfx) in [
+            ("mi325x", "gfx942"),
+            ("mi300x", "gfx942"),
+            ("mi350x", "gfx950"),
+            ("mi355x", "gfx950"),
+            ("mi350p", "gfx950"),
+            ("mi250x", "gfx90a"),
+            ("mi250", "gfx90a"),
+            ("mi210", "gfx90a"),
+            ("mi300a", "gfx942"),
+            ("mi100", "gfx908"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 0, "{model} ({gfx}) must pass:\n{log}");
+            let gpu = format!("{model} ({gfx})");
+            assert!(
+                log.contains(&gpu) && summary.contains(&gpu),
+                "{model}: the log and summary must name the GPU `{gpu}`:\n{log}\n{summary}"
+            );
+            assert!(
+                summary.contains(&format!("GPU model: `{model}` · gfx target: `{gfx}`")),
+                "{model}: the summary must carry the model and gfx target:\n{summary}"
+            );
+            assert!(
+                !log.contains("gfx942 requirement") && !summary.contains("MI325X"),
+                "nothing may claim gfx942 or an MI325X for {gpu}:\n{log}\n{summary}"
+            );
+        }
+        // A green report from a GPU that is not an Instinct one, or whose target
+        // the report did not say, is not what is required.
+        for (model, gfx) in [
+            ("w7900", "gfx1100"),
+            ("strix", "gfx1151"),
+            ("mi325x", "unknown"),
+            ("mi325x", ""),
+            // A TheRock family name, not a target the probe writes.
+            ("mi350x", "gfx950-dcgpu"),
+            // The gfx target is the lane's own report's, which the pull request's
+            // code writes: it decides nothing alone. A model the queue does not
+            // carry as an Instinct one fails whatever its report says...
+            ("w7900", "gfx942"),
+            ("strix", "gfx950"),
+            // ...and a report that names another Instinct target than the one the
+            // queue's model has disagrees with the queue.
+            ("mi325x", "gfx950"),
+            ("mi350x", "gfx942"),
+            ("mi325x", "gfx1100"),
+            ("unknown", "unknown"),
+        ] {
+            let (code, log, summary) = run_instinct_gate_on(true, "success", &[Q], model, gfx);
+            assert_eq!(code, 1, "{model} ({gfx}) must not pass:\n{log}");
+            assert!(
+                log.contains("::error::Instinct GPU requirement not met")
+                    && summary.contains("Instinct GPU: :x:"),
+                "{model} ({gfx}): a refusal is an error and a red summary:\n{log}\n{summary}"
+            );
+        }
+        // A report with no readable target says so, rather than naming a target
+        // it does not have; an unknown model says where to add it.
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi325x", "unknown");
+        assert!(log.contains("names no gfx target"), "{log}");
+        let (_, log, _) = run_instinct_gate_on(true, "success", &[Q], "mi999x", "gfx942");
+        assert!(log.contains("instinct_target"), "{log}");
+        // A lane that ran and failed names the GPU it failed on.
+        let (code, log, summary) = run_instinct_gate_on(true, "failure", &[Q], "mi355x", "gfx950");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            log.contains("the queue lane ran and failed on mi355x (gfx950)")
+                && summary.contains("GPU model: `mi355x` · gfx target: `gfx950`"),
+            "{log}\n{summary}"
+        );
+        // Not required (a push, a dispatch): the gate does not judge the target.
+        let (code, log, _) = run_instinct_gate_on(false, "success", &[Q], "w7900", "gfx1100");
+        assert_eq!(code, 0, "{log}");
+        // Odd text from the queue side is read as unknown, never printed as is,
+        // and a model that is unknown is not an Instinct one.
+        let (code, log, summary) =
+            run_instinct_gate_on(true, "success", &[Q], "MI325X`; echo hi", "gfx942");
+        assert_eq!(code, 1, "{log}");
+        assert!(
+            summary.contains("GPU model: `unknown`") && !summary.contains("echo hi"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn the_queue_lane_is_not_named_for_one_gpu_and_hands_its_model_to_the_gate() {
+        let sh = read_workflow("e2e-selfhosted.yml");
+        let lane = job_block(&sh, "e2e-gpu-queue");
+        assert!(
+            lane.contains("name: E2E tests (Instinct, queue)"),
+            "the lane's name must not say one GPU model: any Instinct GPU may take it"
+        );
+        for output in [
+            "model: ${{ steps.queue.outputs.model }}",
+            "gfx: ${{ steps.queue.outputs.gfx }}",
+        ] {
+            assert!(
+                lane.contains(output),
+                "the queue lane must expose `{output}` for the gate"
+            );
+        }
+        for written in [
+            "echo \"model=${model_label}\" >> \"$GITHUB_OUTPUT\"",
+            "echo \"gfx=${gfx}\" >> \"$GITHUB_OUTPUT\"",
+        ] {
+            assert!(
+                lane.contains(written),
+                "the queue step must write `{written}`"
+            );
+        }
+        assert!(
+            !job_block(&sh, "e2e-report").contains("gfx942-gate"),
+            "the gate script is `instinct-gate.sh`"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn instinct_gate_off_a_required_run_judges_the_lane_as_the_missing_report_check_does() {
         // A push or a dispatch (and a fork's pull request, which has no queue lane)
-        // does not require gfx942. A lane that ran fails if it exported no report,
+        // does not require an Instinct GPU. A lane that ran fails if it exported no report,
         // whatever its result (a lane cut off by its timeout reports `cancelled`),
         // and a lane that did not run is not an error.
         const Q: &str = "e2e-gpu-report";
@@ -3251,31 +3383,34 @@ jobs:
             ),
         ];
         for (queue, uploaded, want, why) in cases {
-            let (code, log, summary) = run_gfx942_gate(false, queue, uploaded);
+            let (code, log, summary) = run_instinct_gate(false, queue, uploaded);
             assert_eq!(code, *want, "{why} (not required):\n{log}");
             // Not required: an informational mark when it passes, a red one only
             // when a lane ran without a report, and the reason says which.
             let (mark, reason) = if *want == 0 {
-                (":information_source:", "gfx942 is not required of this run")
+                (
+                    ":information_source:",
+                    "an Instinct GPU is not required of this run",
+                )
             } else {
                 (":x:", "the queue lane ran and exported no report")
             };
             assert!(
-                summary.contains(&format!("gfx942: {mark} {reason}")),
+                summary.contains(&format!("Instinct GPU: {mark} {reason}")),
                 "{why}: the summary must say `{mark} {reason}`: {summary}"
             );
         }
         // A lane cut off with no report is named as that, not as an absent one,
-        // whether or not gfx942 is required of the run (the exit code is the same
-        // either way: `gfx942_gate_passes_only_on_a_queue_lane_with_a_report`).
-        let (code, log, summary) = run_gfx942_gate(false, "cancelled", &[]);
+        // whether or not an Instinct GPU is required of the run (the exit code is the same
+        // either way: `instinct_gate_passes_only_on_a_queue_lane_with_a_report`).
+        let (code, log, summary) = run_instinct_gate(false, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)"),
             "{summary}"
         );
         assert!(log.contains("queue: cut off, no report"), "{log}");
-        let (code, log, summary) = run_gfx942_gate(true, "cancelled", &[]);
+        let (code, log, summary) = run_instinct_gate(true, "cancelled", &[]);
         assert_eq!(code, 1, "{log}");
         assert!(
             summary.contains("(`e2e-gpu-queue`): cut off, no report (result: cancelled)")
@@ -3285,7 +3420,7 @@ jobs:
         assert!(log.contains("queue: cut off, no report"), "{log}");
         // A lane that did not run at all stays absent, required or not.
         for required in [true, false] {
-            let (_, _, summary) = run_gfx942_gate(required, "skipped", &[]);
+            let (_, _, summary) = run_instinct_gate(required, "skipped", &[]);
             assert!(
                 summary.contains("(`e2e-gpu-queue`): absent (result: skipped)"),
                 "{summary}"
@@ -4188,25 +4323,32 @@ jobs:
                 Some(rest) => (rest.trim_start(), indent_of(line) + 2),
                 None => (code, indent_of(line)),
             };
-            let indicator = key.strip_prefix("run:")?.trim();
-            let folded = match indicator.chars().next()? {
-                '|' => false,
-                '>' => true,
-                _ => return None,
-            };
-            let modifiers = &indicator[1..];
-            if !modifiers
-                .chars()
-                .all(|c| c == '-' || c == '+' || c.is_ascii_digit())
-            {
-                return None;
-            }
-            let indent = modifiers
-                .chars()
-                .find_map(|c| c.to_digit(10))
-                .map(|digit| digit as usize);
+            let (folded, indent) = block_scalar_header(key.strip_prefix("run:")?.trim())?;
             Some((at, key_column, folded, indent))
         })
+    }
+
+    /// Whether `token` is a block-scalar header — `|` or `>`, followed only by
+    /// chomping (`-`/`+`) and indentation (digit) indicators — and if so,
+    /// whether it folds (`>`) and the indentation digit it names.
+    fn block_scalar_header(token: &str) -> Option<(bool, Option<usize>)> {
+        let folded = match token.chars().next()? {
+            '|' => false,
+            '>' => true,
+            _ => return None,
+        };
+        let modifiers = &token[1..];
+        if !modifiers
+            .chars()
+            .all(|c| c == '-' || c == '+' || c.is_ascii_digit())
+        {
+            return None;
+        }
+        let indent = modifiers
+            .chars()
+            .find_map(|c| c.to_digit(10))
+            .map(|digit| digit as usize);
+        Some((folded, indent))
     }
 
     /// The script a step's block-scalar `run:` hands its shell, one entry per
@@ -4490,6 +4632,9 @@ jobs:
     /// The shared bash preflight every native Linux lane delegates to (#446,
     /// #294), as the workflows name it.
     const SHARED_PREFLIGHT: &str = ".github/scripts/gpu-preflight.sh";
+
+    /// The host baseline the shared preflight runs first, as it names it.
+    const HOST_BASELINE: &str = ".github/scripts/host-baseline.sh";
 
     /// That script's source.
     fn shared_preflight_script() -> String {
@@ -4893,9 +5038,8 @@ jobs:
     /// cucumber measures scenario durations by subtracting `SystemTime` stamps, so
     /// a guest whose clock steps backwards mid-run kills the suite (#455 makes that
     /// survivable; this keeps the durations real). The hazard is invisible: the
-    /// step's absence breaks nothing that any other test here observes, and on the
-    /// nightly lane job-level `continue-on-error: true` means a regression would
-    /// not even turn the run red.
+    /// step's absence breaks nothing that any other test here observes: a clock
+    /// that never steps backwards on a given night passes the lane either way.
     ///
     /// Steps are matched as WHOLE LINES, not found as substrings of the job: the
     /// surrounding comments discuss the clock at length, and a comment line that
@@ -5102,6 +5246,27 @@ if [ "$1" = "--assert-clear" ] && [ "${RECLAIM_ASSERT_FAILS:-0}" = 1 ]; then
 fi
 "#;
 
+    /// Stands in for `.github/scripts/host-baseline.sh`, which the shared
+    /// preflight runs before either GPU gate. These cases are about the GPU
+    /// gates, so it passes unless `HOST_BASELINE_RC` says otherwise; what the
+    /// real script decides is `host_baseline_contract.rs`'s to drive.
+    ///
+    /// `BASELINE_COUNTER` names a file it appends one line to per call, so a
+    /// case can count how often the preflight ran it. `HOST_BASELINE_HANGS`
+    /// makes it never return, for the `timeout` bound on that call; `exec`
+    /// for the reason `RECLAIM_STUB` gives.
+    #[cfg(unix)]
+    const HOST_BASELINE_STUB: &str = r#"#!/bin/sh
+echo "host-baseline.sh stub called"
+if [ -n "${BASELINE_COUNTER:-}" ]; then echo call >> "$BASELINE_COUNTER"; fi
+if [ "${HOST_BASELINE_HANGS:-0}" = 1 ]; then exec sleep 60; fi
+rc="${HOST_BASELINE_RC:-0}"
+if [ "$rc" != 0 ]; then
+  echo "::error::host baseline not met: stubbed shortfall"
+fi
+exit "$rc"
+"#;
+
     /// What a lane logs when it reached the step that names what holds the GPU.
     #[cfg(unix)]
     const REPORTED_HOLDERS: &str = "reclaim-gpu.sh stub called: --report-holders";
@@ -5152,6 +5317,36 @@ fi
         env: &[(&str, &str)],
         reclaim: &str,
     ) -> (i32, String) {
+        run_preflight_with_scripts(
+            script,
+            shell,
+            fixture,
+            env,
+            reclaim,
+            Some(HOST_BASELINE_STUB),
+        )
+    }
+
+    /// As `run_preflight_with_reclaim`, but with the
+    /// `.github/scripts/host-baseline.sh` the preflight finds supplied by the
+    /// caller too, or left out entirely with `None`.
+    ///
+    /// Three cases call it directly:
+    /// `preflight_fails_when_the_host_baseline_could_not_be_run` leaves the
+    /// script out, so the "missing script" exit is the real one, and
+    /// `preflight_runs_the_real_host_baseline` and
+    /// `preflight_stops_on_the_real_host_baseline_below_the_floor` plant the
+    /// real script, so the two are shown to agree about how it is invoked and
+    /// what it exits, on a host that meets the floor and one below it.
+    #[cfg(unix)]
+    fn run_preflight_with_scripts(
+        script: &str,
+        shell: PreflightShell,
+        fixture: &str,
+        env: &[(&str, &str)],
+        reclaim: &str,
+        baseline: Option<&str>,
+    ) -> (i32, String) {
         use rocm_core::fake_executable::write_fake_executable;
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -5167,6 +5362,13 @@ fi
         std::fs::create_dir(dir.path().join("scripts")).expect("scripts dir");
         std::fs::write(dir.path().join("scripts/reclaim-gpu.sh"), reclaim)
             .expect("write reclaim-gpu.sh");
+        // …and the host baseline the shared script runs first, named the same
+        // way.
+        if let Some(baseline) = baseline {
+            std::fs::create_dir_all(dir.path().join(".github/scripts")).expect("baseline dir");
+            std::fs::write(dir.path().join(HOST_BASELINE), baseline)
+                .expect("write host-baseline.sh");
+        }
 
         let path = format!(
             "{}:{}",
@@ -5915,6 +6117,399 @@ fi
                  Logged:\n{log}"
             );
         }
+    }
+
+    /// A runner below the product's glibc/libstdc++ floor fails the shared
+    /// preflight at once, before `rocm-smi` is asked anything.
+    ///
+    /// The GPU here is healthy and empty, so nothing but the baseline can fail
+    /// this run. The passing half shows the baseline runs FIRST, ahead of the
+    /// first GPU reading, rather than merely somewhere. That it is not retried
+    /// is `preflight_runs_the_host_baseline_once_however_many_polls_it_takes`.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_fails_a_host_below_the_baseline_without_querying_the_gpu() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
+        let dir = tempfile::tempdir().expect("counter dir");
+        let counter = dir.path().join("smi-calls");
+        let counter_arg = counter.to_str().expect("utf-8 temp path").to_owned();
+
+        let (code, log) = run_preflight(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[("HOST_BASELINE_RC", "1"), ("COUNTER", counter_arg.as_str())],
+        );
+        assert_eq!(code, 1, "a host below the baseline passed; logged:\n{log}");
+        assert!(
+            log.contains("::error::host baseline not met: stubbed shortfall"),
+            "the baseline's own verdict is missing from the log:\n{log}"
+        );
+        assert!(
+            !counter.exists(),
+            "the preflight queried rocm-smi {} time(s) after the host baseline failed; \
+             it must stop at once. Logged:\n{log}",
+            std::fs::read_to_string(&counter).unwrap_or_default().trim()
+        );
+        assert!(
+            !log.contains("could not be run"),
+            "a baseline that ran and said no was reported as one that never ran:\n{log}"
+        );
+
+        let (code, log) = run_preflight(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[],
+        );
+        assert_eq!(
+            code, 0,
+            "a host meeting the baseline failed; logged:\n{log}"
+        );
+        let baseline = log.find("host-baseline.sh stub called");
+        let pools = log.find("rocm-smi pools (used/total bytes)");
+        assert!(
+            matches!((baseline, pools), (Some(b), Some(p)) if b < p),
+            "the host baseline must run before the first GPU reading; logged:\n{log}"
+        );
+    }
+
+    /// The baseline runs once per preflight, however long the GPU wait goes
+    /// on: the floor describes the host, not the moment, so re-asking it each
+    /// poll would only spend the ceiling.
+    ///
+    /// The GPU stays busy (1 GiB of GTT free against the 8 GiB floor) for the
+    /// whole 7s ceiling, so the loop polls at least twice — the ceiling
+    /// arithmetic is that of
+    /// `apu_preflight_verdict_reflects_the_last_completed_reading` — and a
+    /// baseline moved inside the loop would be counted once per poll. The
+    /// poll count is asserted too, so a ceiling that stopped buying a second
+    /// poll fails here instead of passing vacuously.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_runs_the_host_baseline_once_however_many_polls_it_takes() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, 61 * GIB)));
+        let dir = tempfile::tempdir().expect("counter dir");
+        let baseline_counter = dir.path().join("baseline-calls");
+        let (code, log) = run_preflight(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[
+                (
+                    "BASELINE_COUNTER",
+                    baseline_counter.to_str().expect("utf-8 temp path"),
+                ),
+                ("GPU_PREFLIGHT_CEILING_SECS", "7"),
+            ],
+        );
+        assert_eq!(code, 1, "a GPU that never freed up passed; logged:\n{log}");
+        let polls = log.matches("waiting: 1 GiB GTT free (< 8 GiB)").count();
+        assert!(
+            polls >= 2,
+            "the wait polled {polls} time(s); this case needs two or more to show anything. \
+             Logged:\n{log}"
+        );
+        let baseline_calls = std::fs::read_to_string(&baseline_counter)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            baseline_calls, 1,
+            "the host baseline ran {baseline_calls} time(s) across {polls} polls; it must run \
+             exactly once. Logged:\n{log}"
+        );
+    }
+
+    /// A baseline check that never returns is cut off at its 15s bound and
+    /// fails the preflight, naming the bound.
+    ///
+    /// The bound is pinned in the source first, as the reclaim gate's is in
+    /// `the_shared_preflight_asserts_no_leaked_engine_process_survives`, so a raised
+    /// bound goes red without a run. The run then shows it takes effect: the
+    /// stub sleeps 60s, and an elapsed time under 25s separates "the 15s bound
+    /// cut it short" from "it happened to return" or from a bound twice as
+    /// long. The message names the bound from the same variable the call
+    /// uses, so the two cannot disagree.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_bounds_a_host_baseline_that_never_returns() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        let script = shared_preflight_script();
+        let code_lines: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        assert!(
+            code_lines.contains(&"BASELINE_TIMEOUT_SECS=15"),
+            "{SHARED_PREFLIGHT} no longer bounds the host baseline at 15s \
+             (`BASELINE_TIMEOUT_SECS=15`); a longer bound holds every GPU lane that long \
+             on a host where the check hangs"
+        );
+        let calls: Vec<&str> = code_lines
+            .iter()
+            .copied()
+            .filter(|l| l.contains(r#"bash "${BASELINE_SCRIPT}""#))
+            .collect();
+        assert!(
+            !calls.is_empty()
+                && calls
+                    .iter()
+                    .all(|l| l.starts_with(r#"timeout "${BASELINE_TIMEOUT_SECS}" bash"#)),
+            "{SHARED_PREFLIGHT} does not invoke the host baseline as a plain command bounded \
+             by `timeout \"${{BASELINE_TIMEOUT_SECS}}\"`. Found: {calls:?}"
+        );
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
+        let dir = tempfile::tempdir().expect("counter dir");
+        let counter = dir.path().join("smi-calls");
+        let started = std::time::Instant::now();
+        let (code, log) = run_preflight(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[
+                ("HOST_BASELINE_HANGS", "1"),
+                ("COUNTER", counter.to_str().expect("utf-8 temp path")),
+            ],
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            code, 1,
+            "a baseline that never returned passed; logged:\n{log}"
+        );
+        assert!(
+            log.contains(
+                "the host baseline check (.github/scripts/host-baseline.sh) could not be run \
+                 — it exited 124 (124 is the 15s bound"
+            ),
+            "the preflight did not report the baseline as cut off at its bound:\n{log}"
+        );
+        assert!(
+            !counter.exists(),
+            "rocm-smi was queried after the baseline timed out; logged:\n{log}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(25),
+            "the preflight took {elapsed:?} against a 15s bound and a stub that sleeps 60s: \
+             the bound did not cut the baseline short"
+        );
+    }
+
+    /// A baseline check that could not be run has shown nothing about the
+    /// host, so it fails the preflight with a message of its own rather than
+    /// passing or borrowing the baseline's "not met" verdict — and, like a
+    /// baseline that said no, before `rocm-smi` is asked anything.
+    ///
+    /// The missing script is really missing: nothing is planted at its path,
+    /// so the 127 is the one `bash` gives for a script it cannot open.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_fails_when_the_host_baseline_could_not_be_run() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
+        for (rc, baseline) in [
+            ("2", Some(HOST_BASELINE_STUB)),
+            ("127", Some(HOST_BASELINE_STUB)),
+            ("127", None),
+        ] {
+            let what = if baseline.is_some() {
+                format!("a baseline that exited {rc}")
+            } else {
+                "a missing baseline script".to_owned()
+            };
+            let dir = tempfile::tempdir().expect("counter dir");
+            let counter = dir.path().join("smi-calls");
+            let counter_arg = counter.to_str().expect("utf-8 temp path").to_owned();
+            let mut env = vec![("COUNTER", counter_arg.as_str())];
+            if baseline.is_some() {
+                env.push(("HOST_BASELINE_RC", rc));
+            }
+            let (code, log) = run_preflight_with_scripts(
+                &shared_preflight_script(),
+                PreflightShell::DefaultRunStep,
+                &fixture,
+                &env,
+                RECLAIM_STUB,
+                baseline,
+            );
+            assert_eq!(code, 1, "{what} let the preflight pass:\n{log}");
+            assert!(
+                log.contains(&format!(
+                    "the host baseline check (.github/scripts/host-baseline.sh) could not be \
+                     run — it exited {rc}"
+                )),
+                "{what}: the preflight did not say the baseline never ran:\n{log}"
+            );
+            assert!(
+                !counter.exists(),
+                "{what}: the preflight queried rocm-smi {} time(s) afterwards; it must stop \
+                 at once. Logged:\n{log}",
+                std::fs::read_to_string(&counter).unwrap_or_default().trim()
+            );
+        }
+    }
+
+    /// A real-host smoke test: the real `host-baseline.sh` under the real
+    /// preflight, reading this host's own glibc and libstdc++, so the two are
+    /// seen to agree about where the script is, how it is run and what its
+    /// exit means. A stub cannot show that.
+    ///
+    /// The verdict is this host's, so either one is accepted, and each is held
+    /// to its own consequence: a host that meets the floor goes on to the GPU
+    /// gates and passes, and one that does not stops before `rocm-smi` with
+    /// the script's own reason. What neither may be is "could not be run". On
+    /// CI's hosts it is the met path that runs;
+    /// `preflight_stops_on_the_real_host_baseline_below_the_floor` drives the
+    /// other one deterministically.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_runs_the_real_host_baseline() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let baseline_path = repo_root().join(HOST_BASELINE);
+        let baseline = std::fs::read_to_string(&baseline_path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", baseline_path.display()));
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
+        let dir = tempfile::tempdir().expect("counter dir");
+        let counter = dir.path().join("smi-calls");
+        let counter_arg = counter.to_str().expect("utf-8 temp path").to_owned();
+        let (code, log) = run_preflight_with_scripts(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[("COUNTER", counter_arg.as_str())],
+            RECLAIM_STUB,
+            Some(&baseline),
+        );
+        assert!(
+            !log.contains("could not be run"),
+            "the preflight could not run the real host baseline; logged:\n{log}"
+        );
+        if log.contains("::error::host baseline not met on ") {
+            assert_eq!(code, 1, "a host below the floor passed; logged:\n{log}");
+            assert!(
+                !counter.exists(),
+                "rocm-smi was queried after the real baseline failed; logged:\n{log}"
+            );
+        } else {
+            assert_eq!(
+                code, 0,
+                "this host met the floor and still failed; logged:\n{log}"
+            );
+            let baseline = log.find("host baseline: ");
+            let pools = log.find("rocm-smi pools (used/total bytes)");
+            assert!(
+                matches!((baseline, pools), (Some(b), Some(p)) if b < p),
+                "the real baseline's verdict must come before the first GPU reading; \
+                 logged:\n{log}"
+            );
+        }
+    }
+
+    /// The real `host-baseline.sh` under the real preflight on a host below
+    /// the floor: a planted `getconf` reports glibc 2.37, and a planted
+    /// `ldconfig` points at a libstdc++ that meets its own floor, so glibc is
+    /// the one shortfall. The preflight fails with the script's own verdict
+    /// line and never asks `rocm-smi` anything.
+    #[cfg(unix)]
+    #[test]
+    fn preflight_stops_on_the_real_host_baseline_below_the_floor() {
+        use rocm_core::fake_executable::write_fake_executable;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        if !has_timeout() {
+            eprintln!("skipping: no `timeout` on PATH (GNU coreutils)");
+            return;
+        }
+        let baseline_path = repo_root().join(HOST_BASELINE);
+        let baseline = std::fs::read_to_string(&baseline_path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", baseline_path.display()));
+        let dir = tempfile::tempdir().expect("stub dir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin dir");
+        let lib = dir.path().join("libstdc++.so.6");
+        std::fs::write(&lib, b"\x7fELF\0GLIBCXX_3.4\0GLIBCXX_3.4.32\0").expect("write libstdc++");
+        write_fake_executable(&bin.join("getconf"), "#!/bin/sh\necho 'glibc 2.37'\n")
+            .expect("plant getconf");
+        write_fake_executable(
+            &bin.join("ldconfig"),
+            format!(
+                "#!/bin/sh\nprintf '\\tlibstdc++.so.6 (libc6,x86-64) => %s\\n' '{}'\n",
+                lib.display()
+            ),
+        )
+        .expect("plant ldconfig");
+        // The counting rocm-smi, on the PATH this case replaces.
+        write_fake_executable(&bin.join("rocm-smi"), SMI_STUB).expect("plant rocm-smi");
+        let os_release = dir.path().join("os-release");
+        std::fs::write(&os_release, "PRETTY_NAME=\"Ubuntu 22.04.5 LTS\"\n").expect("os-release");
+        let counter = dir.path().join("smi-calls");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let fixture = smi_fixture(512 * MIB, 200 * MIB, Some((62 * GIB, GIB)));
+        let (code, log) = run_preflight_with_scripts(
+            &shared_preflight_script(),
+            PreflightShell::DefaultRunStep,
+            &fixture,
+            &[
+                ("PATH", path.as_str()),
+                ("COUNTER", counter.to_str().expect("utf-8 temp path")),
+                (
+                    "HOST_BASELINE_OS_RELEASE",
+                    os_release.to_str().expect("utf-8 temp path"),
+                ),
+            ],
+            RECLAIM_STUB,
+            Some(&baseline),
+        );
+        assert_eq!(code, 1, "a host on glibc 2.37 passed; logged:\n{log}");
+        assert!(
+            log.lines().any(|l| l
+                == "::error::host baseline not met on Ubuntu 22.04.5 LTS: glibc 2.37 is \
+                    below 2.38 (floor glibc 2.38, GLIBCXX_3.4.32; see README.md)"),
+            "the real baseline's verdict is missing; logged:\n{log}"
+        );
+        assert!(
+            !counter.exists(),
+            "rocm-smi was queried after the real baseline failed; logged:\n{log}"
+        );
     }
 
     /// One path into a holder report, and the reason the preflight still owes
@@ -6860,13 +7455,14 @@ fi
 
     /// `release-readiness-nightly` must gate E2E lane coverage through
     /// `e2e-report-nightly`'s own result, not through each lane job's own
-    /// `continue-on-error: true`-masked result (which is always `success`
-    /// regardless of what actually happened). Ties the gate to the one place
-    /// that already fails correctly when a lane silently drops out — see
+    /// result. Readiness reads failing scenarios from the consolidated report's
+    /// failure total and a lane that uploaded no report from the report job's
+    /// own result. Ties the gate to the one place that fails correctly when a
+    /// lane silently drops out — see
     /// `every_lane_that_runs_is_checked_for_its_report_artifact`, which pins
     /// that `e2e-report-nightly` itself is driven by `LANE_REPORTS` and so
-    /// covers every lane, including ones added later, without this job
-    /// needing its own copy of the lane list.
+    /// covers every lane, including ones added later, without this job needing
+    /// its own copy of the lane list.
     #[test]
     fn release_readiness_nightly_gates_on_the_e2e_report_job_not_individual_lanes() {
         let nightly = read_workflow("nightly.yml");
@@ -6898,8 +7494,8 @@ fi
             assert!(
                 !needs.contains(&lane.to_string()),
                 "release-readiness-nightly must not depend on individual E2E lane job `{lane}` \
-                 directly: continue-on-error on that job means its own `result` is always \
-                 `success`, so gating on it can never fire"
+                 directly: it gates on e2e-report-nightly, whose result also covers a lane \
+                 that uploaded no report, so one copy of the lane list is enough"
             );
         }
 
@@ -6919,6 +7515,398 @@ fi
             "release-readiness-nightly must read --windows-result from \
              needs.windows-nightly.result, not needs.nightly.result (the Linux build's own \
              result) -- otherwise a failed Windows nightly build never fails the gate"
+        );
+    }
+
+    /// Every line of a self-hosted lane's job block in `text` that may set
+    /// `continue-on-error` to anything but `false`, as `job: line` (the line
+    /// trimmed), lanes and lines in file order.
+    ///
+    /// A fail-closed line scan rather than a YAML parse. Each line is cut at
+    /// its first ` #` (a YAML comment; in an indented job block this also
+    /// empties a whole comment line), and counts when what is left contains
+    /// `continue-on-error` anywhere, unless it is exactly `continue-on-error:
+    /// false` or `- continue-on-error: false`. That reports a true value, an
+    /// expression, a quoted key or value and a flow mapping, whatever the
+    /// spacing. A `run:` script that merely contains the text is reported too,
+    /// deliberately: telling script text from YAML keys is the parsing this
+    /// scan exists to avoid, and a false alarm costs a reword where a missed
+    /// mask costs a green run over a red lane.
+    ///
+    /// What it does not see, by the same choice not to parse YAML: anything
+    /// after a ` #`, which is usually a comment (a comment cannot mask) but
+    /// also cuts a quoted value containing ` #` and whatever follows it on the
+    /// line, such as `- {name: "Run #1", continue-on-error: true}`; the key in
+    /// another case, such as `CONTINUE-ON-ERROR: true`, since the match is
+    /// case-sensitive; a value a lane takes from a YAML anchor or merge key
+    /// (`<<: *defaults`) defined outside its job block; and anything after a
+    /// line indented like a job id (two or three spaces), where `job_block`
+    /// ends the lane whatever the line holds: a comment (`  # note`), a line
+    /// of only spaces, or a mis-indented key. In the other direction, a comment at column 0 inside a
+    /// lane has no space before its `#`, so it is not cut and a mention of the
+    /// key there is reported; and a legitimate `false` spelled with extra
+    /// spaces after the dash (`-   continue-on-error: false`) is neither exact
+    /// spelling, so it is reported too. The unit test pins each of these as a
+    /// known limit.
+    fn continue_on_error_lines(text: &str) -> Vec<String> {
+        self_hosted_e2e_jobs(text)
+            .into_iter()
+            .flat_map(|(job, _)| {
+                job_block(text, &job)
+                    .lines()
+                    .map(|line| strip_comment(line).trim())
+                    .filter(|code| {
+                        code.contains("continue-on-error")
+                            && !matches!(
+                                *code,
+                                "continue-on-error: false" | "- continue-on-error: false"
+                            )
+                    })
+                    .map(|code| format!("{job}: {code}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Why `text` (the workflow named `workflow`) breaks the no-mask rule, as
+    /// one message listing every line `continue_on_error_lines` reports, as
+    /// `job: line`; `None` when no self-hosted E2E lane has such a line.
+    ///
+    /// A job-level `continue-on-error: true` does more than keep the run going:
+    /// a failed leg then reads `success` in `needs.<lane>.result` downstream and
+    /// in the run's conclusion, although the lane's own check run still reads
+    /// `failure`. A step-level one lets the failing step pass the job.
+    /// Separate lane jobs never cancel each other; `fail-fast` governs only the
+    /// legs within one lane's matrix. Its default is `true`, which a job-level
+    /// `continue-on-error: true` used to make moot, so with no lane masked
+    /// every matrix lane must set `fail-fast: false` or one failed leg cancels
+    /// its sibling legs (see `matrix_lanes_not_fail_fast_false`). Neither
+    /// consolidated report job can be skipped by a failed lane.
+    /// e2e-selfhosted's `e2e-report` runs on
+    /// `always() && (serve changed || dispatch)`, pinned by
+    /// `closing_a_pr_supersedes_its_self_hosted_runs`, which reads no lane
+    /// result. Nightly's `e2e-report-nightly` needs no lane, only
+    /// `e2e-lanes-settled` (pinned by
+    /// `nightly_report_reads_lanes_through_the_queue_deadline_job`), which
+    /// reports a failed lane in its output rather than failing, and it runs on
+    /// `always()` (pinned by `nightly_report_runs_on_always`).
+    fn mask_failure(workflow: &str, text: &str) -> Option<String> {
+        let lines = continue_on_error_lines(text);
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{workflow}: self-hosted E2E lanes may set `continue-on-error` to something \
+             other than `false`, on the job or on a step, in these lines: {lines:?}. On the \
+             job that makes a failed lane read `success` in `needs.<lane>.result` and in \
+             the run's conclusion; on a step it lets the failing step pass the job. Either \
+             way the run's conclusion stops reflecting the failure. Remove it, or reword a script \
+             that only mentions the key (this scan is deliberately fail-closed)"
+        ))
+    }
+
+    /// Every self-hosted E2E lane in `text` that has a `strategy` but does not
+    /// set its `fail-fast` to exactly `false`, as `job: fail-fast: <value>`
+    /// (`<missing>` when the key is absent), lanes in file order.
+    ///
+    /// GitHub's default is `fail-fast: true`, which cancels every other leg of
+    /// a matrix as soon as one fails. Fail-closed: the value is read at the
+    /// strategy's own child indent, and anything but a plain `false` (a
+    /// trailing comment aside) is reported, including `true`, an expression, a
+    /// quoted `'false'` and a flow-mapping `strategy: {...}`, whose keys sit on
+    /// the `strategy:` line where this does not look.
+    fn matrix_lanes_not_fail_fast_false(text: &str) -> Vec<String> {
+        self_hosted_e2e_jobs(text)
+            .into_iter()
+            .filter_map(|(job, _)| {
+                let block = job_block(text, &job);
+                yaml_value_at(block, 4, "strategy")?;
+                let start = block
+                    .lines()
+                    .position(|line| {
+                        let code = strip_comment(line);
+                        indent_of(code) == 4 && code.trim_start().starts_with("strategy:")
+                    })
+                    .expect("yaml_value_at just found the strategy key");
+                let strategy: String = block
+                    .lines()
+                    .skip(start + 1)
+                    .take_while(|line| {
+                        let code = strip_comment(line);
+                        code.trim().is_empty() || indent_of(code) > 4
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let value = yaml_value_at(&strategy, 6, "fail-fast");
+                (value.as_deref() != Some("false")).then(|| {
+                    format!(
+                        "{job}: fail-fast: {}",
+                        value.as_deref().unwrap_or("<missing>")
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matrix_lane_scan_accepts_only_a_plain_false_fail_fast() {
+        let strategy = |fail_fast: &str| {
+            format!("    strategy:\n{fail_fast}      matrix:\n        channel: [a, b]\n")
+        };
+        for (case, job_lines, flagged) in [
+            ("plain false", strategy("      fail-fast: false\n"), false),
+            (
+                "false with a comment",
+                strategy("      fail-fast: false # why\n"),
+                false,
+            ),
+            (
+                "no strategy at all",
+                "    steps:\n      - run: echo\n".to_owned(),
+                false,
+            ),
+            // A blank line, or a comment that `strip_comment` empties, inside
+            // the strategy block must not end it before `fail-fast` is read.
+            (
+                "blank line before fail-fast",
+                "    strategy:\n\n      fail-fast: false\n      matrix:\n        channel: [a, b]\n"
+                    .to_owned(),
+                false,
+            ),
+            (
+                "comment at the strategy's indent before fail-fast",
+                "    strategy:\n    # why\n      fail-fast: false\n      matrix:\n        channel: [a, b]\n"
+                    .to_owned(),
+                false,
+            ),
+            ("missing (defaults to true)", strategy(""), true),
+            ("true", strategy("      fail-fast: true\n"), true),
+            (
+                "expression",
+                strategy("      fail-fast: ${{ false }}\n"),
+                true,
+            ),
+            ("quoted", strategy("      fail-fast: 'false'\n"), true),
+            (
+                "flow mapping",
+                "    strategy: {fail-fast: false, matrix: {channel: [a, b]}}\n".to_owned(),
+                true,
+            ),
+            (
+                "fail-fast nested under matrix, not strategy",
+                "    strategy:\n      matrix:\n        fail-fast: false\n".to_owned(),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                !matrix_lanes_not_fail_fast_false(&one_lane_workflow(&job_lines)).is_empty(),
+                flagged,
+                "{case}"
+            );
+        }
+        assert_eq!(
+            matrix_lanes_not_fail_fast_false(&one_lane_workflow(&strategy(""))),
+            ["lane: fail-fast: <missing>"]
+        );
+    }
+
+    #[test]
+    fn mask_failure_names_every_masked_line_and_passes_an_unmasked_workflow() {
+        // Two lanes: one masked on the job and on a step, one explicitly unmasked.
+        let workflow = "on: push\njobs:\n  quiet:\n    runs-on: [self-hosted, linux, mi300x]\n    continue-on-error: false\n  loud:\n    runs-on: [self-hosted, linux, mi300x]\n    continue-on-error: ${{ true }}\n    steps:\n      - continue-on-error: true\n";
+        let failure = mask_failure("w.yml", workflow).expect("a masked lane must fail");
+        assert!(
+            failure.starts_with("w.yml: ")
+                && failure.contains("\"loud: continue-on-error: ${{ true }}\"")
+                && failure.contains("\"loud: - continue-on-error: true\"")
+                && !failure.contains("quiet"),
+            "{failure}"
+        );
+
+        assert_eq!(
+            mask_failure(
+                "w.yml",
+                &one_lane_workflow("    continue-on-error: false\n")
+            ),
+            None
+        );
+        assert_eq!(
+            mask_failure(
+                "w.yml",
+                &one_lane_workflow("    steps:\n      - run: echo\n")
+            ),
+            None
+        );
+    }
+
+    /// A one-lane self-hosted workflow: `job_lines` follow the job's
+    /// `runs-on`, verbatim.
+    fn one_lane_workflow(job_lines: &str) -> String {
+        format!("on: push\njobs:\n  lane:\n    runs-on: [self-hosted, linux, mi300x]\n{job_lines}")
+    }
+
+    #[test]
+    fn continue_on_error_scan_accepts_only_a_plain_false() {
+        let step = |key_line: &str| {
+            format!("    steps:\n      - name: Run\n        {key_line}\n        run: echo\n")
+        };
+        for (case, job_lines, flagged) in [
+            ("job-level true", "    continue-on-error: true\n".to_owned(), true),
+            ("step-level true", step("continue-on-error: true"), true),
+            ("expression", step("continue-on-error: ${{ true }}"), true),
+            ("quoted value", step("continue-on-error: 'true'"), true),
+            ("capitalised False", step("continue-on-error: False"), true),
+            (
+                "flow mapping",
+                "    steps:\n      - {name: x, continue-on-error: true}\n".to_owned(),
+                true,
+            ),
+            ("quoted key", step("\"continue-on-error\": true"), true),
+            (
+                "text in a run script (fail-closed)",
+                "    steps:\n      - name: Run\n        run: |\n          continue-on-error: true\n"
+                    .to_owned(),
+                true,
+            ),
+            ("plain false", step("continue-on-error: false"), false),
+            ("false with a trailing comment", step("continue-on-error: false # why"), false),
+            (
+                "dash-line false",
+                "    steps:\n      - continue-on-error: false\n        run: echo\n".to_owned(),
+                false,
+            ),
+            (
+                "a comment line",
+                "    # no continue-on-error: true here\n    steps:\n      - run: echo\n".to_owned(),
+                false,
+            ),
+            ("absent", step("shell: bash"), false),
+            // Known limits, pinned so they stay documented behaviour rather
+            // than silent holes (see the doc comment on the scan).
+            (
+                "limit: a quoted ` #` cuts the rest of the line",
+                "    steps:\n      - {name: \"Run #1\", continue-on-error: true}\n".to_owned(),
+                false,
+            ),
+            ("limit: the match is case-sensitive", step("CONTINUE-ON-ERROR: true"), false),
+            (
+                "limit: a merge key from outside the job block",
+                "    <<: *lenient_defaults\n    steps:\n      - run: echo\n".to_owned(),
+                false,
+            ),
+            (
+                "limit: a comment indented like a job id ends the lane (missed)",
+                "  # note\n    continue-on-error: true\n".to_owned(),
+                false,
+            ),
+            (
+                "limit: a line of only spaces indented like a job id ends the lane (missed)",
+                "  \n    continue-on-error: true\n".to_owned(),
+                false,
+            ),
+            (
+                "limit: a column-0 comment is not cut (flagged)",
+                "# continue-on-error: true\n    steps:\n      - run: echo\n".to_owned(),
+                true,
+            ),
+            (
+                "limit: a false with extra spaces after the dash (flagged, fail-closed)",
+                "    steps:\n      -   continue-on-error: false\n        run: echo\n".to_owned(),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                !continue_on_error_lines(&one_lane_workflow(&job_lines)).is_empty(),
+                flagged,
+                "{case}"
+            );
+        }
+
+        assert_eq!(
+            continue_on_error_lines(&one_lane_workflow(&step("continue-on-error: ${{ true }}"))),
+            ["lane: continue-on-error: ${{ true }}"]
+        );
+        assert_eq!(
+            continue_on_error_lines(&one_lane_workflow(
+                "    steps:\n      - {name: x, continue-on-error: true}\n"
+            )),
+            ["lane: - {name: x, continue-on-error: true}"]
+        );
+    }
+
+    #[test]
+    fn e2e_lanes_do_not_mask_failures_with_continue_on_error() {
+        for (workflow, text) in self_hosted_workflows() {
+            let lanes = self_hosted_e2e_jobs(&text);
+            // Guards against a vacuous pass: a parsing change that dropped a
+            // lane would leave it unscanned while this test stayed green. Every
+            // lane each workflow has today must be found; a lane added later is
+            // still scanned without being listed here, since `lanes` is derived.
+            let expected_lanes: &[&str] = match workflow {
+                "e2e-selfhosted.yml" => {
+                    &["e2e-gpu-strix-ubuntu", "e2e-gpu-strix-windows", "e2e-wsl"]
+                }
+                "nightly.yml" => &[
+                    "e2e-gpu-nightly-strix",
+                    "e2e-gpu-nightly-strix-windows",
+                    "e2e-wsl-nightly",
+                ],
+                other => panic!("no known lanes for {other}"),
+            };
+            for expected_lane in expected_lanes {
+                assert!(
+                    lanes.iter().any(|(job, _)| job == expected_lane),
+                    "{workflow}: found no `{expected_lane}` among its self-hosted lanes \
+                     {lanes:?}, so that lane would not be checked below"
+                );
+            }
+            if let Some(failure) = mask_failure(workflow, &text) {
+                panic!("{failure}");
+            }
+        }
+    }
+
+    #[test]
+    fn e2e_matrix_lanes_set_fail_fast_false() {
+        // With no lane masked by `continue-on-error`
+        // (`e2e_lanes_do_not_mask_failures_with_continue_on_error`), `fail-fast`
+        // is the only thing keeping one failed leg of a lane from cancelling its
+        // sibling legs.
+        for (workflow, text) in self_hosted_workflows() {
+            let matrix_lanes = self_hosted_e2e_jobs(&text)
+                .into_iter()
+                .filter(|(job, _)| yaml_value_at(job_block(&text, job), 4, "strategy").is_some())
+                .count();
+            assert!(
+                matrix_lanes > 0,
+                "{workflow}: found no self-hosted E2E lane with a strategy, so the \
+                 fail-fast check below would check nothing"
+            );
+            let offenders = matrix_lanes_not_fail_fast_false(&text);
+            assert!(
+                offenders.is_empty(),
+                "{workflow}: these self-hosted E2E lanes do not set `fail-fast: false` \
+                 in their strategy: {offenders:?}. GitHub's default is `true`, so one failed \
+                 leg would cancel the lane's other legs; with no lane masked by \
+                 `continue-on-error`, nothing else prevents that"
+            );
+        }
+    }
+
+    #[test]
+    fn nightly_report_runs_on_always() {
+        // A failed lane does not fail `e2e-lanes-settled`, the report's only
+        // need, but the settle job itself can fail or be cancelled (a job list
+        // that stays unreadable, its own timeout). The default `success()`
+        // condition would then skip the consolidated report, and with it the
+        // missing-report check that names the lanes nobody heard from. No other
+        // test pins this condition.
+        let nightly = read_workflow("nightly.yml");
+        let condition = job_scalar(job_block(&nightly, "e2e-report-nightly"), "if");
+        assert!(
+            ["always()", "${{ always() }}"].contains(&condition),
+            "e2e-report-nightly must run on `always()` so a failed or cancelled \
+             e2e-lanes-settled still yields a report; found `if: {condition}`"
         );
     }
 
@@ -7093,97 +8081,8 @@ fi
         );
     }
 
-    /// The hardware-testing doc is a map of the self-hosted lanes, so every
-    /// expectation here is DERIVED from the workflows rather than restated in
-    /// the test source. A list copied into the test only proves the test and the
-    /// doc agree with each other; it says nothing about the YAML they describe,
-    /// and both can go stale together while the guard stays green.
     #[test]
-    fn hardware_testing_docs_cover_all_self_hosted_platforms() {
-        let self_hosted = read_workflow("e2e-selfhosted.yml");
-        let lanes = self_hosted_e2e_jobs(&self_hosted);
-        assert!(
-            !lanes.is_empty(),
-            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
-        );
-
-        let docs = std::fs::read_to_string(repo_root().join("docs/ci-hardware-testing.md"))
-            .expect("read hardware testing docs");
-        let documented: Vec<Vec<String>> = markdown_table_rows(
-            &docs,
-            "| Job | Workflow | Platform | Runner labels | GPU declared (`E2E_EXPECT_GPU`) |",
-        )
-        .into_iter()
-        .filter(|row| {
-            row.get(1)
-                .is_some_and(|workflow| workflow == "`e2e-selfhosted.yml`")
-        })
-        .collect();
-
-        let documented_jobs: Vec<String> = documented.iter().map(|row| row[0].clone()).collect();
-        let declared_jobs: Vec<String> = lanes.iter().map(|(job, _)| format!("`{job}`")).collect();
-        assert_eq!(
-            documented_jobs, declared_jobs,
-            "the hardware testing table must have one row per self-hosted job in \
-             e2e-selfhosted.yml, in workflow order"
-        );
-
-        for (row, (job, runs_on)) in documented.iter().zip(&lanes) {
-            assert!(
-                !row[2].is_empty(),
-                "the Platform cell for `{job}` describes the hardware in prose (it is not \
-                 derivable from the workflow), so it must at least be non-empty"
-            );
-            let cell = &row[3];
-            let quoted = backticked_items(cell);
-            assert_eq!(
-                quoted.len(),
-                1,
-                "the Runner labels cell for `{job}` must quote exactly one label list: `{cell}`"
-            );
-            assert_eq!(
-                flattened_list_items(&quoted[0]),
-                flattened_list_items(runs_on),
-                "the documented runner labels for `{job}` must match its actual runs-on"
-            );
-            let declared = job_mapping(job_block(&self_hosted, job), "env")
-                .get(e2e_report::EXPECT_GPU_ENV)
-                .map(|value| format!("`{value}`"));
-            assert_eq!(
-                row.get(4),
-                declared.as_ref(),
-                "the GPU declared cell for `{job}` must match its job-level {}",
-                e2e_report::EXPECT_GPU_ENV
-            );
-        }
-
-        // Derived from the same scan `every_uploaded_e2e_artifact_has_a_name_the_report_can_label`
-        // asserts on, so a new lane's artifact has to reach the doc too. The
-        // consolidated artifacts are report outputs, not per-platform inputs.
-        let mut declared_artifacts: Vec<String> = ["ci.yml", "e2e-selfhosted.yml", "nightly.yml"]
-            .into_iter()
-            .flat_map(|workflow| {
-                crate::e2e_report::uploaded_e2e_artifacts(
-                    &repo_root().join(".github/workflows").join(workflow),
-                )
-            })
-            .filter(|name| !name.starts_with("e2e-consolidated-report"))
-            .map(|name| crate::e2e_report::without_channel_matrix_segment(&name))
-            .collect();
-        declared_artifacts.sort();
-        declared_artifacts.dedup();
-        let mut documented_artifacts = backticked_list_between(
-            &docs,
-            "The lane artifacts are named canonically (",
-            ") in `ci.yml` and",
-        );
-        // Sorted, not deduplicated: a name listed twice must still fail.
-        documented_artifacts.sort();
-        assert_eq!(
-            documented_artifacts, declared_artifacts,
-            "the canonical artifact list must enumerate every uploaded report artifact exactly once"
-        );
-
+    fn nightly_channel_matrix_names_the_suffixes_the_report_strips() {
         // ponytail: brittle literal-text match, not a YAML matrix parse — it exists only
         // to keep this hardcoded literal in sync with
         // `consolidated::descriptor::parse_descriptor`'s hardcoded "release"/"nightly"
@@ -7197,61 +8096,32 @@ fi
              `consolidated::descriptor::parse_descriptor` strips as artifact-name suffixes; \
              if this literal ever changes, `parse_descriptor` must change with it"
         );
+    }
 
-        let platform_input = nested_block(
-            &top_level_block(&self_hosted, "on"),
-            "      platform:", // workflow_dispatch.inputs.platform
+    /// The E2E README's lane lists (its nightly lane sentence and its CI job
+    /// table) are checked against the lanes the workflows declare, not against
+    /// a copy in the test source that could go stale together with the README.
+    /// Whitespace is normalized first so a reflow of the sentence does not fail
+    /// it.
+    #[test]
+    fn e2e_readme_lane_lists_match_the_workflows() {
+        let lanes = self_hosted_e2e_jobs(&read_workflow("e2e-selfhosted.yml"));
+        assert!(
+            !lanes.is_empty(),
+            "expected at least one self-hosted job in e2e-selfhosted.yml (extractor sanity check)"
         );
-        let mut options = flattened_values(&platform_input, "options");
-        assert_eq!(
-            options.len(),
-            1,
-            "the dispatch `platform` input declares exactly one options list"
-        );
-        let declared_options = flattened_list_items(&options.pop().expect("length just asserted"));
-        assert_eq!(
-            backticked_list_between(&docs, "- `platform` (choice: ", ") — which job(s) to run",),
-            declared_options,
-            "the documented dispatch choices must match workflow_dispatch.inputs.platform.options"
-        );
-
-        // Prose enumerations of the lanes. Nothing read these before, so adding
-        // a lane and updating only the table left them quietly wrong.
-        let declared_ids: Vec<String> = lanes.iter().map(|(job, _)| job.clone()).collect();
-        for (prefix, suffix) in [
-            ("The self-hosted jobs (", ") run on AMD GPU systems"),
-            ("The self-hosted jobs — ", " — all run with"),
-        ] {
-            assert_eq!(
-                backticked_list_between(&docs, prefix, suffix),
-                declared_ids,
-                "the `{prefix}…{suffix}` sentence must name every self-hosted lane, in \
-                 workflow order"
-            );
-        }
-
-        // The README's own lane lists were the one hand-copied hole in this
-        // otherwise derived net: the nightly sentence was asserted by literal
-        // string match against a copy in this test source, so both could go
-        // stale together while the guard stayed green — which is exactly what
-        // happened when the R9700 lane landed. Derive both from the YAML.
-        //
-        // Whitespace is normalized first because these are prose sentences and
-        // a table, wrapped for readability; the lane lists must survive a
-        // reflow that does not change what the doc says.
         let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
             .expect("read E2E README");
         let readme_flat = normalized_whitespace(&readme);
 
-        let nightly = read_workflow("nightly.yml");
-        let nightly_lanes = self_hosted_e2e_jobs(&nightly);
+        let nightly_lanes = self_hosted_e2e_jobs(&read_workflow("nightly.yml"));
         assert!(
             !nightly_lanes.is_empty(),
             "expected at least one self-hosted job in nightly.yml (extractor sanity check)"
         );
         let nightly_ids: Vec<String> = nightly_lanes.iter().map(|(job, _)| job.clone()).collect();
         assert_eq!(
-            backticked_list_between(&readme_flat, "as non-blocking lanes (", ") with"),
+            backticked_list_between(&readme_flat, "above, in its own lanes (", ") with"),
             nightly_ids,
             "the E2E README must name every nightly self-hosted lane, in workflow order"
         );
@@ -7756,6 +8626,7 @@ fi
                 "MANIFEST.md",
                 "CONTRIBUTING.md",
                 "coverage-floors.toml",
+                "duplicate-helpers.toml",
                 "runtime-deps.toml",
                 "doctor-catalog.json",
                 "lychee.toml",
@@ -7877,6 +8748,7 @@ fi
                 ".github/CODEOWNERS",
                 ".github/ISSUE_TEMPLATE/bug_report.md",
                 ".github/pull_request_template.md",
+                ".github/copilot-instructions.md",
                 ".github/prompts/release-readiness-narrative.txt",
                 ".github/triage-maintainers.txt",
                 ".github/scan_tools_configs/zizmor.yml",
@@ -8037,7 +8909,7 @@ fi
         let block = "    steps:\n\
                      \x20     - uses: ./.github/actions/classify-changes\n\
                      \x20     - run: bash .github/scripts/gpu-preflight.sh\n\
-                     \x20     - run: python .\\scripts\\release_readiness.py --self-test\n\
+                     \x20     - run: python .\\scripts\\triage_issue.py --self-test\n\
                      \x20       & \"$env:GITHUB_WORKSPACE\\.github\\scripts\\Invoke-WslBash.ps1\" -Script\n\
                      \x20       bash ${{ github.workspace }}/scripts/run-e2e-lane.sh\n\
                      \x20     # bash scripts/reclaim-gpu.sh\n\
@@ -8049,8 +8921,8 @@ fi
                 ".github/actions/classify-changes/action.yml",
                 ".github/scripts/Invoke-WslBash.ps1",
                 ".github/scripts/gpu-preflight.sh",
-                "scripts/release_readiness.py",
                 "scripts/run-e2e-lane.sh",
+                "scripts/triage_issue.py",
             ]
         );
     }
@@ -8507,6 +9379,65 @@ fi
         }
     }
 
+    /// Every script under `scripts/` or `.github/scripts/` that an xtask
+    /// source names, in a test or a const such as `SHARED_PREFLIGHT`, and that
+    /// exists, sits in the `rust` category of the classify-changes action and not in
+    /// `inert`, and sends `cargo xtask affected` to the whole workspace. No
+    /// crate owns those scripts; without the category the rust-gated jobs skip
+    /// on a pull request that edits only the script, and the tests that read or
+    /// drive it never run there. `every_cross_crate_read_selects_its_reader`
+    /// cannot see these reads, because the path is held in a const or a string
+    /// rather than written out at a `repo_root().join(...)` call.
+    #[test]
+    fn scripts_xtask_tests_read_are_in_the_rust_filter() {
+        use std::collections::BTreeSet;
+
+        let filters = paths_filters(&read_classify_action());
+        let rust = paths_filter(&filters, "rust");
+        let inert = paths_filter(&filters, "inert");
+        let named_pattern =
+            regex::Regex::new(r#""((?:\.github/)?scripts/[A-Za-z0-9_./-]+\.[a-z0-9]+)""#)
+                .expect("script path pattern compiles");
+        let mut named = BTreeSet::new();
+        for entry in std::fs::read_dir(repo_root().join("xtask/src")).expect("xtask/src") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read xtask source");
+            for c in named_pattern.captures_iter(&text) {
+                named.insert(c[1].to_owned());
+            }
+        }
+        // The names come from the consts the preflight tests read through,
+        // not from literals here: this file is scanned too, so a literal in
+        // this assertion would be found by the scan it is meant to check.
+        assert!(
+            named.contains(SHARED_PREFLIGHT) && named.contains(HOST_BASELINE),
+            "the scan must find the scripts the preflight contract tests read; found {named:?}"
+        );
+        let graph = crate::affected::load_graph().expect("read the workspace graph");
+        // A name with no file behind it is a sample path a classification
+        // test feeds the filters (`scripts/README.txt`), not a read.
+        for script in named.iter().filter(|s| repo_root().join(s).is_file()) {
+            assert!(
+                filter_matches(rust, script),
+                "xtask names `{script}`, but the `rust` category in {CLASSIFY_ACTION} does \
+                 not match it, so an edit to it alone skips the tests that read it"
+            );
+            assert!(
+                !filter_matches(inert, script),
+                "xtask names `{script}`, so it cannot be `inert`"
+            );
+            assert_eq!(
+                crate::affected::select_with_readers(std::slice::from_ref(script), &graph),
+                crate::affected::Selection::Workspace,
+                "`{script}` gates the rust jobs on, but `cargo xtask affected` would not run \
+                 the whole workspace for it"
+            );
+        }
+    }
+
     #[test]
     fn workflows_use_distinct_concurrency_groups() {
         // Isolation comes from the group KEY differing per workflow. Extract the
@@ -8924,9 +9855,9 @@ fi
     /// `run: |` body, since the selection lives in `env:`) and pins the id list
     /// exactly, so dropping the env var, narrowing the list or growing it
     /// without updating this test fails here. It also holds the PowerShell
-    /// copy of the list in docs/testing.md equal to the ci.yml one; the
-    /// "19/20/21"-style shorthand in docs/testing.md's prose and in
-    /// tests/e2e-cucumber/README.md is not checked.
+    /// copy of the list in tests/e2e-cucumber/README.md equal to the ci.yml
+    /// one; the "19/20/21"-style shorthand in that README's prose is not
+    /// checked.
     #[test]
     fn ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios() {
         let ci = read_workflow("ci.yml");
@@ -8975,23 +9906,24 @@ fi
             ],
             "the Windows lifecycle lane's env.E2E_ALSO_RUN_IDS must select exactly the \
              hermetic comfyui-01/02/03, serve-33/34/35 and runtime-lifecycle-19/20/21 \
-             scenarios; update this list, docs/testing.md and \
-             tests/e2e-cucumber/README.md together with ci.yml:\n{step}"
+             scenarios; update this list and tests/e2e-cucumber/README.md \
+             together with ci.yml:\n{step}"
         );
 
-        // docs/testing.md shows the same selection as a PowerShell line to run
-        // the lane locally; it must not drift from what CI selects.
-        let testing = std::fs::read_to_string(repo_root().join("docs/testing.md"))
-            .expect("docs/testing.md must be readable")
+        // tests/e2e-cucumber/README.md shows the same selection as a
+        // PowerShell line to run the lane locally; it must not drift from what
+        // CI selects.
+        let readme = std::fs::read_to_string(repo_root().join("tests/e2e-cucumber/README.md"))
+            .expect("tests/e2e-cucumber/README.md must be readable")
             .replace("\r\n", "\n");
-        let documented: Vec<&str> = testing
+        let documented: Vec<&str> = readme
             .lines()
             .filter_map(|line| line.trim().strip_prefix("$env:E2E_ALSO_RUN_IDS = "))
             .collect();
         assert_eq!(
             documented.len(),
             1,
-            "docs/testing.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
+            "tests/e2e-cucumber/README.md must show the Windows lane's E2E_ALSO_RUN_IDS once"
         );
         let documented: Vec<&str> = documented[0]
             .trim_matches('"')
@@ -9000,7 +9932,7 @@ fi
             .collect();
         assert_eq!(
             documented, selected,
-            "docs/testing.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
+            "tests/e2e-cucumber/README.md's $env:E2E_ALSO_RUN_IDS line must list exactly the ids \
              ci.yml's Windows lifecycle lane selects, in the same order"
         );
     }
@@ -9137,8 +10069,9 @@ fi
     }
 
     /// The value of the `{key}:` that sits exactly `indent` columns in, with any
-    /// continuation lines folded in and a leading block-scalar marker (`>-`, `|`)
-    /// dropped; `None` when there is no such key. Job-level keys sit at 4, and a
+    /// continuation lines folded in and a leading block-scalar header (as
+    /// [`block_scalar_header`] reads one) dropped; `None` when there is no such
+    /// key. Job-level keys sit at 4, and a
     /// step's own keys at the step's dash column plus 2.
     fn yaml_value_at(block: &str, indent: usize, key: &str) -> Option<String> {
         let marker = format!("{key}:");
@@ -9161,13 +10094,42 @@ fi
             value.push(' ');
             value.push_str(code.trim());
         }
-        Some(
+        // The header is the value's first word, which the folded first line
+        // follows after a space; a `|` or `>` with other text attached is not one.
+        let value = value.trim();
+        let (head, rest) = value.split_once(' ').unwrap_or((value, ""));
+        let body = if block_scalar_header(head).is_some() {
+            rest
+        } else {
             value
-                .trim_start_matches(">-")
-                .trim_start_matches('|')
-                .trim()
-                .to_owned(),
-        )
+        };
+        Some(body.trim().to_owned())
+    }
+
+    /// `yaml_value_at` drops a block-scalar header of every form the step
+    /// readers accept, including one with nothing after it, and keeps a plain
+    /// value and a `|` or `>` with text attached, neither of which is a header.
+    /// `run_block_header` shares the recogniser and rejects a plain `run:`.
+    #[test]
+    fn yaml_value_at_drops_only_a_block_scalar_header() {
+        let value = |text: &str| {
+            yaml_value_at(&format!("    key: {text}\n"), 4, "key").expect("the key is there")
+        };
+        for header in ["|", ">", "|-", ">-", "|+", ">+", "|2", ">2-", "|+2"] {
+            assert_eq!(
+                value(&format!("{header}\n      a b\n      c")),
+                "a b c",
+                "{header}"
+            );
+            assert_eq!(value(header), "", "{header} with no lines after it");
+        }
+        assert_eq!(value("plain text"), "plain text");
+        assert_eq!(value("|cmd"), "|cmd");
+        assert_eq!(value(">x y"), ">x y");
+        assert_eq!(value("|2x\n      a"), "|2x a");
+        assert_eq!(value("x y"), "x y");
+        assert_eq!(value("\n      - a\n      - b"), "- a - b");
+        assert!(run_block_header(&["      - run: x"]).is_none());
     }
 
     /// The aggregator's one step, as a step block. Panics unless it is the only
@@ -9776,30 +10738,9 @@ fi
                 HEAVY,
             ),
             (
-                "windows-debug",
-                "Acceptance harness self-test (vLLM)",
-                &["vllm_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
                 "windows-release",
                 "Build (release)",
                 &["cargo build --release -p rocm -p rocmd"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
-                "Release readiness self-test",
-                &["release_readiness.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-release",
-                "Wheel builder self-test",
-                &["build_wheel.py --self-test"],
                 &[],
                 HEAVY,
             ),
@@ -10407,6 +11348,204 @@ fi
         );
     }
 
+    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
+    /// hook and the `clippy` job's step both run the strict command. The check
+    /// takes no file arguments, so the hook sets `pass_filenames: false`, and
+    /// `files:` alone decides when it fires: the Rust sources, and the baseline
+    /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
+    /// too. The CI step is gated on the `rust` category like the other xtask
+    /// checks in that job and must not swallow the exit status.
+    #[test]
+    fn duplicate_helpers_check_runs_in_the_hook_and_in_ci() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-duplicate-helpers");
+        assert!(
+            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+             which exits non-zero on a new or stale group:\n{block}"
+        );
+        for (flag, why) in [
+            (
+                "stages: [pre-commit]",
+                "it is the commit-time mirror of a CI step",
+            ),
+            (
+                "pass_filenames: false",
+                "the check takes no file arguments, so appending the staged filenames would \
+                 make it fail on every commit",
+            ),
+            ("language: system", "it runs the local cargo"),
+            (
+                "groups: [local-tools]",
+                "it compiles xtask, and the CI job that runs prek with `--no-group local-tools` \
+                 would otherwise compile it too (see the header of .pre-commit-config.yaml)",
+            ),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-duplicate-helpers hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for filter_key in ["types:", "types_or:", "exclude:", "always_run:"] {
+            assert!(
+                !hook_block_mentions(block, filter_key),
+                "cargo-duplicate-helpers hook must not set `{filter_key}`: `files:` alone \
+                 decides when it fires, and the samples below check only `files:`:\n{block}"
+            );
+        }
+        let files = strip_quotes(
+            block
+                .lines()
+                .find_map(|line| strip_comment(line).trim().strip_prefix("files: "))
+                .unwrap_or_else(|| {
+                    panic!("cargo-duplicate-helpers hook must set a `files:` filter:\n{block}")
+                }),
+        );
+        let filter = regex::Regex::new(&files)
+            .unwrap_or_else(|e| panic!("cargo-duplicate-helpers `files:` is not a regex: {e}"));
+        for path in [
+            "apps/rocm/src/main.rs",
+            "crates/rocm-core/src/lib.rs",
+            "engines/vllm/src/state.rs",
+            "xtask/src/duplicate_helpers.rs",
+            "duplicate-helpers.toml",
+        ] {
+            assert!(
+                filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must match {path}"
+            );
+        }
+        for path in [
+            "README.md",
+            "docs/architecture.md",
+            "vendor/duplicate-helpers.toml",
+            "duplicate-helpers.toml.orig",
+        ] {
+            assert!(
+                !filter.is_match(path),
+                "cargo-duplicate-helpers `files:` filter {files:?} must not match {path}, or \
+                 the hook compiles xtask on commits it has nothing to say about"
+            );
+        }
+
+        let ci = read_workflow("ci.yml");
+        let step = named_step(
+            job_block(&ci, "clippy"),
+            "- name: Helper functions are not duplicated beyond duplicate-helpers.toml",
+        );
+        let code: Vec<&str> = step.lines().map(strip_comment).map(str::trim).collect();
+        assert!(
+            code.contains(&"run: cargo xtask check-duplicate-helpers"),
+            "the clippy job's duplicate-helpers step must run the strict check:\n{step}"
+        );
+        assert!(
+            code.contains(&"if: needs.changes.outputs.rust == 'true'"),
+            "the duplicate-helpers step must be gated on `needs.changes.outputs.rust == \
+             'true'`, like the other xtask checks in the clippy job:\n{step}"
+        );
+        assert!(
+            !code.iter().any(|line| line.contains("continue-on-error")),
+            "the duplicate-helpers step must not swallow the exit status:\n{step}"
+        );
+
+        let filters = paths_filters(&read_classify_action());
+        assert!(
+            filter_matches(paths_filter(&filters, "rust"), "duplicate-helpers.toml"),
+            "the `rust` path filter must include duplicate-helpers.toml, so a pull request that \
+             edits only the baseline re-runs the check"
+        );
+    }
+
+    /// The `cargo-fmt` hook checks the files prek passes with rustfmt itself, and
+    /// rustfmt does not read Cargo.toml, so the edition on its command line is the
+    /// only thing that decides which style it enforces. It must be the workspace
+    /// edition (the one `cargo fmt` used to pick up per crate), and every member
+    /// crate must inherit that edition: a crate on another one would be formatted
+    /// under the wrong style, silently. The hook keeps prek's filename passing (no
+    /// `pass_filenames: false`), has no `files:`/`exclude:` filter so every Rust
+    /// file is checked, and sets no `stages:` so it still runs at both pre-commit
+    /// and pre-push.
+    #[test]
+    fn rustfmt_hook_checks_the_files_prek_passes_under_the_workspace_edition() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-fmt");
+
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("Cargo.toml"))
+            .expect("reading Cargo.toml")
+            .parse()
+            .expect("Cargo.toml parses");
+        let edition = manifest["workspace"]["package"]["edition"]
+            .as_str()
+            .expect("[workspace.package] sets an edition")
+            .to_owned();
+        let expected = format!("entry: rustfmt --check --edition {edition}");
+        assert!(
+            hook_block_sets(block, &expected),
+            "cargo-fmt hook must run exactly `{expected}`; rustfmt does not read Cargo.toml, \
+             so a different `--edition` formats under a different style than the crates \
+             build with:\n{block}"
+        );
+
+        let members = manifest["workspace"]["members"]
+            .as_array()
+            .expect("[workspace] lists its members");
+        assert!(!members.is_empty(), "[workspace] lists no members");
+        for member in members {
+            let member = member.as_str().expect("a member is a path");
+            let path = repo_root().join(member).join("Cargo.toml");
+            let crate_manifest: toml::Table = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+                .parse()
+                .unwrap_or_else(|e| panic!("{} parses: {e}", path.display()));
+            assert_eq!(
+                crate_manifest["package"]["edition"]["workspace"].as_bool(),
+                Some(true),
+                "{member}/Cargo.toml must set `edition.workspace = true`: the cargo-fmt hook \
+                 formats every crate under the one `--edition {edition}`"
+            );
+        }
+
+        for (flag, why) in [
+            ("language: system", "it runs the toolchain's rustfmt"),
+            ("types: [rust]", "it is triggered by Rust files"),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-fmt hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for (key, why) in [
+            (
+                "pass_filenames:",
+                "the files prek passes are what it checks; without them rustfmt has nothing \
+                 to format and passes having checked nothing",
+            ),
+            (
+                "files:",
+                "a filter could let a staged Rust file skip the check CI runs on every file",
+            ),
+            ("exclude:", "same as `files:`"),
+            (
+                "stages:",
+                "it runs at pre-commit and at pre-push, which covers a commit made with \
+                 --no-verify",
+            ),
+            (
+                "always_run:",
+                "it has nothing to check when no Rust file is passed",
+            ),
+        ] {
+            assert!(
+                !hook_block_mentions(block, key),
+                "cargo-fmt hook must not set `{key}`: {why}:\n{block}"
+            );
+        }
+    }
+
     /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
     /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
     /// it instead of a CI run. Its entry names a test target by file name, so the
@@ -10995,7 +12134,7 @@ jobs:
             matrix_lane: true,
         };
         let expected = vec![
-            // The gfx942 queue lane: a `pull_request` from this repository (never
+            // The Instinct queue lane: a `pull_request` from this repository (never
             // on `closed`, which skips `changes` and so it), a push to a branch,
             // or a dispatch from a branch that selects it; never merge_group.
             PinnedIf {
@@ -11012,7 +12151,7 @@ jobs:
                             || (github.event_name == 'workflow_dispatch' \
                             && github.ref_type == 'branch' \
                             && (inputs.platform == 'all' \
-                            || inputs.platform == 'gfx942-queue')) )"
+                            || inputs.platform == 'instinct-queue')) )"
                     .to_owned(),
                 matrix_lane: false,
             },
@@ -11078,7 +12217,7 @@ jobs:
 
     #[test]
     fn the_queue_lane_is_skipped_in_the_merge_queue() {
-        // The gfx942 queue check is not required for merging, so a merge_group
+        // The Instinct queue check is not required for merging, so a merge_group
         // run's job is never waited for and, behind the queue's limited lanes,
         // outlives the PR it was queued for. The other lanes are unaffected.
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -11131,9 +12270,8 @@ jobs:
                 !gate.contains("merge_group") && !gate.contains("'pull_request'"),
                 "`{job}` must keep running in the merge queue (gate: `{gate}`)"
             );
-            // And it must opt into the heavy serves there, for merge_group only,
-            // so the docs' "Windows Strix Halo and WSL2 run the merge-queue
-            // serves" stays true of the workflow.
+            // And its job-level `E2E_MERGE_QUEUE` env must opt into the
+            // @merge-queue scenarios for merge_group only.
             assert_eq!(
                 job_mapping(job_block(&sh, job), "env")
                     .get("E2E_MERGE_QUEUE")
@@ -11142,7 +12280,7 @@ jobs:
                 "`{job}` must set E2E_MERGE_QUEUE for merge_group events only"
             );
         }
-        // A pull request runs one Linux node (the gfx942 queue lane) and one Windows
+        // A pull request runs one Linux node (the Instinct queue lane) and one Windows
         // pool (the Strix Halo pool). Strix Ubuntu is off pull_request AND merge_group (35%
         // of its merge-queue jobs hit the 45 min cap; the check is not required
         // and the queue does not wait for it) but still runs on push and dispatch.
@@ -12141,7 +13279,7 @@ permissions:
         let merged = [
             "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
             "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\vllm_therock_gpu_test.py --self-test",
+            "python .\\scripts\\triage_issue.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
@@ -12157,7 +13295,7 @@ permissions:
             "'@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY",
             "cargo xtask e2e",
             "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "python .\\scripts\\release_readiness.py `",
+            "cargo xtask verify-dist `",
             "  --dist dist",
         ];
         assert!(
@@ -12646,12 +13784,17 @@ permissions:
     }
 
     /// The workflows that may run on the queue-report runner.
-    const QUEUE_WORKFLOWS: [&str; 3] = ["nightly-queue.yml", "queue-pr-run.yml", "queue-run.yml"];
+    const QUEUE_WORKFLOWS: [&str; 4] = [
+        "nightly-queue.yml",
+        "queue-pr-run.yml",
+        "queue-pr-step.yml",
+        "queue-run.yml",
+    ];
 
-    /// The workflows that may dispatch `queue-pr-run.yml`, on a GitHub-hosted
+    /// The workflows that may dispatch `queue-pr-step.yml`, on a GitHub-hosted
     /// runner: a pull request's gate job. Naming it is all they may do of the
-    /// queue's; the runner's label and the other two workflows stay refused.
-    const QUEUE_PR_RUN_CALLERS: [&str; 1] = ["e2e-selfhosted.yml"];
+    /// queue's; the runner's label and the other workflows stay refused.
+    const QUEUE_PR_STEP_CALLERS: [&str; 1] = ["e2e-selfhosted.yml"];
 
     #[test]
     fn queue_nightly_publisher_holds_no_credential() {
@@ -12678,6 +13821,25 @@ permissions:
         );
     }
 
+    #[test]
+    fn queue_pr_step_holds_no_credential() {
+        // The step, the branch, the pull request's number and the request id
+        // reach it as inputs, only through `env:` into the publisher; the step
+        // and the caller also name the run in its title.
+        assert_queue_workflow_holds_no_credential(
+            "queue-pr-step.yml",
+            &[
+                "${{inputs.step}}",
+                "${{inputs.caller}}",
+                "${{inputs.branch}}",
+                "${{inputs.pr}}",
+                "${{inputs.request}}",
+                "${{runner.temp}}",
+            ],
+            &["workflow_dispatch:"],
+        );
+    }
+
     /// Anyone who can dispatch names the branch, not only the gate, so the
     /// workflow on main checks it before the publisher sees it: a plain branch
     /// name, which cannot start with a dash and be read as an option.
@@ -12697,9 +13859,78 @@ permissions:
         );
     }
 
+    /// The same for the steps: every input that reaches the publisher is checked
+    /// on main first, each against the shape the queue side takes, and only the
+    /// three steps the queue side has are run.
+    #[test]
+    fn queue_pr_step_checks_its_inputs_before_they_are_published() {
+        let text = read_workflow("queue-pr-step.yml");
+        let script = without_comments(&text);
+        let first_publish = script
+            .find("/opt/queue/bin/queue-publish")
+            .expect("queue-pr-step.yml runs the publisher");
+        for (check, what) in [
+            (
+                "[[ \"${BRANCH}\" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]",
+                "a plain branch name",
+            ),
+            (
+                "[[ \"${PR}\" =~ ^[1-9][0-9]{0,8}$ ]]",
+                "a pull request's number",
+            ),
+            (
+                "[[ \"${REQUEST}\" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]",
+                "a request id",
+            ),
+        ] {
+            assert!(
+                script.contains(check),
+                "queue-pr-step.yml must accept only {what}: {check}"
+            );
+        }
+        // The branch is checked before any call; the number and the request id
+        // before the calls that pass them.
+        let branch_check = script.find("=~ ^[A-Za-z0-9_]").expect("the branch check");
+        assert!(
+            branch_check < first_publish,
+            "the branch check must come first"
+        );
+        let pr_check = script.find("=~ ^[1-9]").expect("the number check");
+        let pr_use = script.find("--pr \"${PR}\"").expect("the number is passed");
+        assert!(
+            pr_check < pr_use,
+            "the number must be checked before it is passed"
+        );
+        let request_check = script.find("=~ ^[a-z0-9]").expect("the request id check");
+        let request_use = script
+            .find("\"--${STEP}\" \"${REQUEST}\"")
+            .expect("the request id is passed");
+        assert!(
+            request_check < request_use,
+            "the request id must be checked before it is passed"
+        );
+        // A step is one of the queue side's three, checked before `--${STEP}`.
+        for step in ["= start ]", "!= status ]", "!= finish ]"] {
+            let at = script
+                .find(step)
+                .unwrap_or_else(|| panic!("queue-pr-step.yml must compare the step `{step}`"));
+            assert!(at < request_use, "`{step}` must be checked before the call");
+        }
+        assert!(
+            script.contains("--kind pr --detach"),
+            "the start must be a pull request's, detached: the gate does the waiting"
+        );
+        // "Ask again later" is the step's answer, not a failure: the gate reads
+        // pending.txt; every other status stands.
+        assert!(
+            script.contains("if [ \"${rc}\" = 4 ]; then\n            exit 0\n          fi\n          exit \"${rc}\""),
+            "queue-pr-step.yml must end green on 4 alone and keep every other status"
+        );
+    }
+
     /// What the pull request's gate job may and may not do: it holds no queue
-    /// credential, dispatches the workflow as it is on main, and publishes only
-    /// the queue run's release report as the gfx942 one.
+    /// credential, dispatches the step workflow as it is on main, and publishes
+    /// only the queue run's release report as the Instinct one.
     #[test]
     fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
@@ -12726,7 +13957,7 @@ permissions:
             "the gate's only permission is `actions: write`"
         );
         // A job whose `if` stays true through a cancellation is not cancelled,
-        // and a superseded gate would poll its queue run for hours.
+        // and a superseded gate would follow its queue run for hours.
         let condition = job_level_if(&uncommented_job_block(&text, "e2e-gpu-queue"));
         assert!(
             !condition.contains("always()"),
@@ -12734,25 +13965,34 @@ permissions:
         );
         assert!(
             gate.contains("if: failure() || cancelled()") && gate.contains("gh run cancel"),
-            "the gate must cancel the queue run it started when it fails or is cancelled"
+            "the gate must cancel the queue step it started when it fails or is cancelled"
+        );
+        // A push's run is never superseded, so its gates go one at a time per
+        // ref, every waiting one kept (`queue: max`: none is cancelled unstarted,
+        // which the report would read as a lane that ran with no report); a pull
+        // request's gate and a dispatch's are each in a group of their own run.
+        assert!(
+            gate.contains(
+                "    concurrency:\n      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
+            ),
+            "the gate must run one at a time per pushed ref, keeping every waiting one"
         );
         // From main, never from the pull request's own copy of the workflow: the
         // runner runs only the file as it is on main.
         assert!(
-            gate.contains("gh workflow run queue-pr-run.yml --ref main -f \"branch=${HEAD_REF}\""),
-            "the gate must dispatch queue-pr-run.yml on main with the PR's branch"
+            gate.contains(
+                "gh workflow run queue-pr-step.yml --ref main -f \"caller=${caller}\" \"$@\""
+            ),
+            "the gate must dispatch queue-pr-step.yml on main"
         );
-        // The nightly window is a skip, not a failure: only that refusal ends
-        // green, and it says so in an output the report check reads.
         assert!(
-            gate.contains("== nightly:* ]]")
-                && gate.contains("skipped=true")
-                && gate.contains("Re-run this job once the window has passed"),
-            "a nightly-window refusal must end the gate green with a skip note"
+            gate.contains("step -f step=start -f \"branch=${HEAD_REF}\" -f \"pr=${PR_NUMBER}\"")
+                && gate.contains("step -f step=start -f \"branch=${HEAD_REF}\"\n"),
+            "the gate must start the run with the PR's branch, and its number when it has one"
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
-            "the gate must expose `skipped` for the missing-report check"
+            "the gate must expose `skipped` for the Instinct check in instinct-gate.sh"
         );
         // Only a pull request from this repository: a fork cannot dispatch.
         for needed in [
@@ -12773,7 +14013,7 @@ permissions:
             "github.event_name == 'push'",
             "github.event_name == 'workflow_dispatch'",
             "github.ref_type == 'branch'",
-            "inputs.platform == 'all' || inputs.platform == 'gfx942-queue'",
+            "inputs.platform == 'all' || inputs.platform == 'instinct-queue'",
         ] {
             assert!(
                 gate.contains(needed),
@@ -12786,18 +14026,20 @@ permissions:
         );
         // The branch name (the PR author's, or the ref a push or dispatch names)
         // reaches the script through the environment, never as text of it, and is
-        // checked before it is used. So does the commit a push or dispatch run was
-        // started for, which the script compares with the branch tip.
-        assert!(
-            gate.contains("HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}"),
-            "the branch name must come through env"
-        );
-        assert!(
-            gate.contains(
-                "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}"
-            ),
-            "the commit a push or dispatch run was started for must come through env"
-        );
+        // checked before it is used. So do the commit a push or dispatch run was
+        // started for, which the script compares with the branch tip, and the
+        // pull request's number.
+        for needed in [
+            "HEAD_REF: ${{ github.event.pull_request.head.ref || github.ref_name }}",
+            "STARTED_FOR_SHA: ${{ github.event_name != 'pull_request' && github.sha || '' }}",
+            "PR_NUMBER: ${{ github.event.pull_request.number }}",
+            "BASE_REF: ${{ github.event.pull_request.base.ref }}",
+        ] {
+            assert!(
+                gate.contains(needed),
+                "the gate must take through env: {needed}"
+            );
+        }
         // Only the first step's script: stop at the next step, whose `with:` block
         // may legitimately hold an expression.
         let script: Vec<&str> = gate
@@ -12811,73 +14053,129 @@ permissions:
             !script.iter().any(|line| line.contains("${{")),
             "no expression may sit inside the gate's script"
         );
+        // The gate's own skips (the switch is off, the branch moved on, the branch
+        // adds the workflow) come before it dispatches anything: no line after the dispatch writes
+        // `skipped=true` or is a bare `exit 0`. That a refusal ends red whatever
+        // its reason is pinned by running the script, in
+        // `queue_gate_script_fails_on_every_refusal_the_nightly_included`.
+        let code: Vec<&str> = script
+            .iter()
+            .map(|line| strip_comment(line))
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
+        let dispatch_at = code
+            .iter()
+            .position(|line| line.contains("gh workflow run queue-pr-step.yml"))
+            .expect("the gate's script dispatches queue-pr-step.yml");
+        let late: Vec<&&str> = code[dispatch_at..]
+            .iter()
+            .filter(|line| line.contains("skipped=true") || line.trim() == "exit 0")
+            .collect();
+        assert!(
+            late.is_empty(),
+            "no `skipped=true` or bare `exit 0` may follow the gate's dispatch: {late:?}"
+        );
         assert!(
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
             "the branch name must be checked before it is passed on"
         );
-        // Its one report, the gfx942 cell the queue's run stands for.
+        // Its one report, the Instinct cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
             "e2e-gpu-report"
         );
-        // And no other job dispatches or names the queue's workflow.
+        // And no other job dispatches or names the queue's workflows.
         for job in job_ids(&text) {
             if job != "e2e-gpu-queue" {
+                let block = without_comments(job_block(&text, &job));
                 assert!(
-                    !without_comments(job_block(&text, &job)).contains("queue-pr-run"),
-                    "job `{job}` names queue-pr-run.yml: only the gate may"
+                    !block.contains("queue-pr-run") && !block.contains("queue-pr-step"),
+                    "job `{job}` names the queue's pull request workflows: only the gate may"
                 );
             }
         }
     }
 
     /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// first line of `refused.txt` starts with this when the queue refused for
-    /// the nightly's window, and the MI325X lane's release report sits at this
-    /// path of the `queue-pr-run-results` artifact. The queue side is not in this
+    /// lane's release report sits at `<model>/release/results/report.json` of
+    /// the finish step's `queue-pr-run-results` artifact, the model being the
+    /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
     /// repository: these are the gate's half, shared by the script check, the
     /// mock runs and the doc check below so none can drift alone.
-    const QUEUE_NIGHTLY_REFUSAL: &str = "nightly:";
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
-    /// The lane the queue side ran pull requests on before it moved to mi325x: the
-    /// gate still reads it, so either order of the two deployments works. Only the
-    /// mock runs, which are Unix-only, use it.
-    #[cfg(unix)]
-    const QUEUE_REPORT_PATH_BEFORE_MI325X: &str = "mi300x/release/results/report.json";
+    /// The files the steps leave, one line each: the start's request id, the
+    /// status, and a finish's (or a status's) "ask again later".
+    const QUEUE_STEP_FILES: [&str; 4] = ["refused.txt", "request.txt", "status.txt", "pending.txt"];
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
-    /// the queue run published.
+    /// each step left.
     #[cfg(unix)]
     struct Gate<'a> {
-        /// `queue-pr-run.yml` on main: "present", "absent" (HTTP 404), else an error.
+        /// `queue-pr-step.yml` on main: "present", "absent" (HTTP 404), else an error.
         main: &'a str,
         /// The same file on the pull request's branch: "present" or "absent".
         head: &'a str,
         head_ref: &'a str,
+        /// `PR_NUMBER`: empty for a push or a dispatch.
+        pr_number: &'a str,
+        /// `BASE_REF`: empty for a push or a dispatch.
+        base_ref: &'a str,
+        /// What the compare of the branch with its base answers for `behind_by`:
+        /// a number, or "error" for a failed call. Any answer that is empty or
+        /// not a plain non-negative integer ("null", "-1") is not read as a
+        /// distance, and the gate says nothing about the branch.
+        behind: &'a str,
         /// `STARTED_FOR_SHA`: empty for a pull request, else the commit a push or
         /// dispatch run was started for; `tip` is what the branch's ref answers
         /// ("error" is a failed call).
         started_for: &'a str,
         tip: &'a str,
+        /// Calls of `gh workflow run` that fail without dispatching anything,
+        /// and then calls that dispatch the step but fail all the same (the
+        /// answer lost on the way back).
+        dispatch_fail: u32,
+        dispatch_lost: u32,
         /// Calls of `gh run list` that fail before one answers.
         list_fail: u32,
-        /// Whether the dispatched run is in the list at all.
+        /// How many calls of `gh run list` after its dispatch a step run is
+        /// not yet in the list.
+        list_lag: u32,
+        /// Whether the dispatched step runs are in the list at all.
         listed: bool,
-        /// Calls of `gh run view --json status` that fail, then that say running.
-        status_fail: u32,
-        status_running: u32,
-        /// Calls of `gh run view --json conclusion` that fail before one answers.
-        conclusion_fail: u32,
+        /// Calls of `gh run view` that fail, in all; then, for each step run,
+        /// how many say it waits for a runner, and then that it is going.
+        view_fail: u32,
+        view_queued: u32,
+        view_running: u32,
+        /// Calls of `gh run view`, in all, by position: `F` fails, `E` says
+        /// completed with no conclusion yet; any other character, or past
+        /// its end, answers as above.
+        view_pattern: &'a str,
+        /// Calls of `gh run download` of a step that left files that fail
+        /// before one answers, from the step run of this count on (1: the start).
+        download_fail: u32,
+        download_fail_from: u32,
+        /// What the start step left, `(path, content)`, and its conclusion.
+        start: Vec<(&'a str, &'a str)>,
+        start_conclusion: &'a str,
+        /// The status steps' answers in order, the last repeated: `running`,
+        /// `ready` or `done` (status.txt), `unanswered` (pending.txt),
+        /// `nothing` (no file, a failed step) or `cancelled` (no file, a step
+        /// that never ran to an end).
+        statuses: Vec<&'a str>,
+        /// The finish steps' answers in order, the last repeated: `finishing`
+        /// or `unanswered` (pending.txt), `nothing`, `cancelled`, or `publish`:
+        /// `results`, with `conclusion`.
+        finishes: Vec<&'a str>,
         conclusion: &'a str,
-        /// What the artifact holds, `(path, content)`; `None` is no artifact.
-        results: Option<Vec<(&'a str, &'a str)>>,
+        results: Vec<(&'a str, &'a str)>,
         /// The repository variable `QUEUE_PR_GATE`.
         switch: &'a str,
-        /// Run the step that cancels the queue run instead of the main one, with
-        /// the files the main step leaves in `RUNNER_TEMP`: whether it got as far
-        /// as dispatching, and the run id it found, if it did.
+        /// Run the step that cancels a step run instead of the main one, with
+        /// the files the main step leaves in `RUNNER_TEMP`: the caller of a step
+        /// it dispatched, and the run id it found, if it did.
         cancel_step: bool,
-        dispatched: bool,
+        caller_file: Option<&'a str>,
         run_id_file: Option<&'a str>,
     }
 
@@ -12888,18 +14186,31 @@ permissions:
                 main: "present",
                 head: "present",
                 head_ref: "ci/some-branch",
+                pr_number: "42",
+                base_ref: "main",
+                behind: "0",
                 started_for: "",
                 tip: "",
+                dispatch_fail: 0,
+                dispatch_lost: 0,
                 list_fail: 0,
+                list_lag: 0,
                 listed: true,
-                status_fail: 0,
-                status_running: 0,
-                conclusion_fail: 0,
+                view_fail: 0,
+                view_queued: 0,
+                view_running: 0,
+                view_pattern: "",
+                download_fail: 0,
+                download_fail_from: 1,
+                start: vec![("request.txt", "gh-301-1\n")],
+                start_conclusion: "success",
+                statuses: vec!["ready"],
+                finishes: vec!["publish"],
                 conclusion: "success",
-                results: Some(vec![(QUEUE_REPORT_PATH, "{}")]),
+                results: vec![(QUEUE_REPORT_PATH, "{}")],
                 switch: "true",
                 cancel_step: false,
-                dispatched: true,
+                caller_file: None,
                 run_id_file: None,
             }
         }
@@ -12915,6 +14226,11 @@ permissions:
         calls: Vec<String>,
         /// Files copied to `report/`.
         report: Vec<String>,
+        /// At each dispatch and each look, the caller and run id the cancel
+        /// step would find, one line each: `workflow caller=.. id=..`.
+        files: Vec<String>,
+        /// Whether either file is still there when the script ends.
+        left_over: bool,
     }
 
     #[cfg(unix)]
@@ -12922,17 +14238,66 @@ permissions:
         fn calls_starting(&self, prefix: &str) -> usize {
             self.calls.iter().filter(|c| c.starts_with(prefix)).count()
         }
+
+        /// The dispatches of one step, by its input.
+        fn steps(&self, step: &str) -> usize {
+            self.calls
+                .iter()
+                .filter(|c| {
+                    c.starts_with("workflow run queue-pr-step.yml")
+                        && c.contains(&format!(" -f step={step}"))
+                })
+                .count()
+        }
+
+        fn sleeps(&self, secs: u32) -> usize {
+            let call = format!("sleep {secs}");
+            self.calls.iter().filter(|c| **c == call).count()
+        }
     }
 
-    /// Run the gate's first step as `bash -e`, as a `run:` step does, in an empty
-    /// directory with a mock `gh` and a `sleep` that does not sleep.
+    /// `queue-pr-step.yml`'s `run-name`, with each `${{ inputs.X }}` written
+    /// `@X@` for the mock to fill in: the title the gate finds a step by.
+    #[cfg(unix)]
+    fn step_run_name() -> String {
+        let text = read_workflow("queue-pr-step.yml");
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("run-name: "))
+            .expect("queue-pr-step.yml has a run-name");
+        let mut name = line.to_owned();
+        for input in step_inputs() {
+            name = name.replace(&format!("${{{{ inputs.{input} }}}}"), &format!("@{input}@"));
+        }
+        assert!(!name.contains("${{"), "run-name reads only inputs: {name}");
+        name
+    }
+
+    /// The inputs `queue-pr-step.yml` declares, which are the only ones a
+    /// dispatch may set.
+    #[cfg(unix)]
+    fn step_inputs() -> Vec<String> {
+        let text = read_workflow("queue-pr-step.yml");
+        text.lines()
+            .skip_while(|line| *line != "    inputs:")
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with("      "))
+            .filter(|line| indent_of(line) == 6)
+            .map(|line| line.trim().trim_end_matches(':').to_owned())
+            .collect()
+    }
+
+    /// Run one of the gate's steps as `bash -e`, as a `run:` step does, in an
+    /// empty directory with a mock `gh` and a `sleep` that does not sleep. Each
+    /// dispatched step becomes run 300 + its count, listed under its caller among
+    /// other jobs' steps, and leaves the files `Gate` gives it.
     #[cfg(unix)]
     fn run_gate_script(gate: &Gate) -> GateRun {
         let text = read_workflow("e2e-selfhosted.yml");
         let block = job_block(&text, "e2e-gpu-queue");
         let block = if gate.cancel_step {
             block
-                .split_once("      - name: Cancel the queue run")
+                .split_once("      - name: Cancel the queue step")
                 .expect("the gate has a cancel step")
                 .1
         } else {
@@ -12944,81 +14309,154 @@ permissions:
         let bin = dir.path().join("bin");
         let state = dir.path().join("state");
         let work = dir.path().join("work");
-        let results = dir.path().join("results");
-        for d in [&bin, &state, &work] {
+        let fixtures = dir.path().join("fixtures");
+        for d in [&bin, &state, &work, &fixtures] {
             std::fs::create_dir_all(d).expect("make dir");
         }
         std::fs::write(dir.path().join("gate.sh"), script).expect("write script");
-        if gate.dispatched {
-            std::fs::write(dir.path().join("queue-dispatched"), "").expect("write marker");
+        if let Some(caller) = gate.caller_file {
+            std::fs::write(dir.path().join("queue-step-caller"), caller).expect("write caller");
         }
         if let Some(id) = gate.run_id_file {
-            std::fs::write(dir.path().join("queue-run-id"), id).expect("write run id");
+            std::fs::write(dir.path().join("queue-step-run-id"), id).expect("write run id");
         }
         for f in ["output", "summary"] {
             std::fs::write(dir.path().join(f), "").expect("write file");
         }
-        // Titles as the queue run's are: the gate looks for its own `caller`.
-        let own = if gate.listed {
-            r#",{"databaseId":222,"displayTitle":"PR run of b; caller 7-1; at x"}"#
-        } else {
-            ""
+        let plant = |name: &str, files: &[(&str, &str)]| {
+            let root = fixtures.join(name);
+            std::fs::create_dir_all(&root).expect("make fixture");
+            for (path, content) in files {
+                let target = root.join(path);
+                std::fs::create_dir_all(target.parent().expect("a parent")).expect("make dir");
+                std::fs::write(target, content).expect("write fixture");
+            }
         };
+        plant("start", &gate.start);
+        plant("publish", &gate.results);
+        std::fs::write(state.join("statuses"), gate.statuses.join("\n") + "\n")
+            .expect("write statuses");
+        std::fs::write(state.join("finishes"), gate.finishes.join("\n") + "\n")
+            .expect("write finishes");
+        // Other jobs' steps, whose callers are near this job's: the gate must
+        // pick its own by the whole caller.
         std::fs::write(
             state.join("listing.json"),
-            format!(
-                r#"[{{"databaseId":111,"displayTitle":"PR run of a; caller 99-1; at x"}},{{"databaseId":112,"displayTitle":"PR run of c; caller 17-1; at x"}},{{"databaseId":113,"displayTitle":"PR run of d; caller 7-10; at x"}}{own}]"#
-            ),
+            r#"[{"databaseId":111,"displayTitle":"Pull request step status (caller 99-1-1; branch a)"},{"databaseId":112,"displayTitle":"Pull request step start (caller 7-1-100; branch c)"},{"databaseId":113,"displayTitle":"Pull request step start (caller 7-10-1; branch d)"},{"databaseId":114,"displayTitle":"Pull request step start (caller 17-1-1; branch e)"}]"#,
         )
         .expect("write listing");
-        if let Some(files) = &gate.results {
-            std::fs::create_dir_all(&results).expect("make results");
-            for (path, content) in files {
-                let target = results.join(path);
-                std::fs::create_dir_all(target.parent().expect("a parent")).expect("make dir");
-                std::fs::write(target, content).expect("write result");
-            }
-        }
         // `bump KEY` counts the calls of one kind; the answers below follow it.
         let gh = r#"#!/bin/sh
 echo "$*" >> "$STATE/calls"
+# What the cancel step would find right now, at each dispatch and each look.
+case "$1 $2" in
+  "workflow run" | "run view")
+    echo "$1 caller=$(cat "$RUNNER_TEMP/queue-step-caller" 2>/dev/null) id=$(cat "$RUNNER_TEMP/queue-step-run-id" 2>/dev/null)" >> "$STATE/files" ;;
+esac
 bump() { n=$(cat "$STATE/$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STATE/$1"; echo "$n"; }
+answer() { sed -n "$2p" "$STATE/$1" | grep . || tail -n 1 "$STATE/$1"; }
 case "$1" in
 api)
   case "$2" in
     *"/git/ref/heads/"*)
       if [ "$TIP" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
       echo "$TIP" ;;
+    *"/compare/"*)
+      if [ "$BEHIND" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
+      echo "$BEHIND" ;;
     *"?ref=main")
       case "$MAIN" in
-        present) echo queue-pr-run.yml ;;
+        present) echo queue-pr-step.yml ;;
         absent) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
         *) echo "HTTP 502: bad gateway" >&2; exit 1 ;;
       esac ;;
     *)
-      if [ "$HEAD" = present ]; then echo queue-pr-run.yml; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
+      if [ "$HEAD" = present ]; then echo queue-pr-step.yml; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   esac ;;
-workflow) exit 0 ;;
+workflow)
+  n=$(bump dispatch-calls)
+  if [ "$n" -le "$DISPATCH_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
+  caller=""; step=""; branch=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      caller=*) caller="${1#caller=}" ;;
+      step=*) step="${1#step=}" ;;
+      branch=*) branch="${1#branch=}" ;;
+    esac
+    # An input queue-pr-step.yml does not declare is refused, as GitHub does.
+    case "$1" in
+      *=*) case " $INPUTS " in *" ${1%%=*} "*) ;; *) echo "HTTP 422: unexpected input ${1%%=*}" >&2; exit 1 ;; esac ;;
+    esac
+    shift
+  done
+  # The run's title as queue-pr-step.yml's run-name renders it.
+  title=$(printf '%s' "$RUN_NAME" | sed -e "s|@step@|$step|g" -e "s|@caller@|$caller|g" -e "s|@branch@|$branch|g")
+  id=$((300 + $(bump dispatch)))
+  run="$STATE/runs/$id"
+  mkdir -p "$run/files"
+  conclusion=success
+  case "$step" in
+    start) cp -R "$FIXTURES/start/." "$run/files"; conclusion="$START_CONCLUSION" ;;
+    status)
+      a=$(answer statuses "$(bump status-steps)")
+      case "$a" in
+        running | ready | done) echo "$a" > "$run/files/status.txt" ;;
+        unanswered) echo "unanswered: the submit service answered 502" > "$run/files/pending.txt" ;;
+        cancelled) conclusion=cancelled ;;
+        *) conclusion=failure ;;
+      esac ;;
+    finish)
+      a=$(answer finishes "$(bump finish-steps)")
+      case "$a" in
+        finishing) echo "finishing: it is being finished" > "$run/files/pending.txt" ;;
+        unanswered) echo "unanswered: the submit service could not be reached" > "$run/files/pending.txt" ;;
+        publish) cp -R "$FIXTURES/publish/." "$run/files"; conclusion="$CONCLUSION" ;;
+        cancelled) conclusion=cancelled ;;
+        *) conclusion=failure ;;
+      esac ;;
+  esac
+  echo "$conclusion" > "$run/conclusion"
+  if [ "$LISTED" = true ]; then
+    seen=$(cat "$STATE/list" 2>/dev/null || echo 0)
+    # Listed after the neighbours, whose callers share a prefix with this
+    # job's: only the whole caller may pick this run out.
+    jq -c --argjson id "$id" --arg t "$title" \
+      --argjson at "$((seen + LIST_LAG + 1))" \
+      '. + [{databaseId: $id, displayTitle: $t, visibleAt: $at}]' "$STATE/listing.json" > "$STATE/listing.next"
+    mv "$STATE/listing.next" "$STATE/listing.json"
+  fi
+  if [ "$n" -le $((DISPATCH_FAIL + DISPATCH_LOST)) ]; then echo "HTTP 502" >&2; exit 1; fi ;;
 run)
   case "$2" in
     list)
+      if [ "$3 $4" != "--workflow queue-pr-step.yml" ]; then echo "listed another workflow: $3 $4" >&2; exit 1; fi
       n=$(bump list)
       if [ "$n" -le "$LIST_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-      cat "$STATE/listing.json" ;;
+      jq -c --argjson n "$n" 'map(select((.visibleAt // 0) <= $n) | del(.visibleAt))' "$STATE/listing.json" ;;
     view)
-      case "$5" in
-        status)
-          n=$(bump status)
-          if [ "$n" -le "$STATUS_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-          if [ "$n" -le $((STATUS_FAIL + STATUS_RUNNING)) ]; then s=in_progress; else s=completed; fi
-          printf '{"status":"%s"}' "$s" | jq -r "$7" ;;
-        conclusion)
-          n=$(bump conclusion)
-          if [ "$n" -le "$CONCLUSION_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
-          printf '{"conclusion":"%s"}' "$CONCLUSION" | jq -r "$7" ;;
-      esac ;;
+      n=$(bump view)
+      if [ "$n" -le "$VIEW_FAIL" ]; then echo "HTTP 502" >&2; exit 1; fi
+      p=$(printf '%s' "$VIEW_PATTERN" | cut -c"$n")
+      if [ "$p" = F ]; then echo "HTTP 502" >&2; exit 1; fi
+      if [ "$p" = E ]; then printf '{"status":"completed","conclusion":""}' | jq -r "$7"; exit 0; fi
+      m=$(bump "view-$3")
+      if [ "$m" -le "$VIEW_QUEUED" ]; then
+        printf '{"status":"queued","conclusion":""}' | jq -r "$7"
+      elif [ "$m" -le $((VIEW_QUEUED + VIEW_RUNNING)) ]; then
+        printf '{"status":"in_progress","conclusion":""}' | jq -r "$7"
+      else
+        printf '{"status":"completed","conclusion":"%s"}' "$(cat "$STATE/runs/$3/conclusion")" | jq -r "$7"
+      fi ;;
     download)
-      if [ -d "$RESULTS" ]; then cp -R "$RESULTS/." "$7"; else echo "no artifact" >&2; exit 1; fi ;;
+      if [ "$4 $5" != "--name queue-pr-run-results" ]; then echo "downloaded another artifact: $4 $5" >&2; exit 1; fi
+      if [ "$3" -ge $((300 + DOWNLOAD_FAIL_FROM)) ] && [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ] && [ "$(bump download-fail)" -le "$DOWNLOAD_FAIL" ]; then
+        echo "HTTP 502" >&2; exit 1
+      fi
+      if [ -n "$(ls -A "$STATE/runs/$3/files" 2>/dev/null)" ]; then
+        cp -R "$STATE/runs/$3/files/." "$7"
+      else
+        echo "no artifact" >&2; exit 1
+      fi ;;
   esac ;;
 esac
 "#;
@@ -13034,22 +14472,35 @@ esac
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = std::process::Command::new("bash")
+        let mut child = std::process::Command::new("bash")
             .arg("-e")
             .arg(dir.path().join("gate.sh"))
             .current_dir(&work)
             .env("PATH", path)
             .env("STATE", &state)
+            .env("FIXTURES", &fixtures)
             .env("MAIN", gate.main)
             .env("HEAD", gate.head)
+            .env("DISPATCH_FAIL", gate.dispatch_fail.to_string())
+            .env("DISPATCH_LOST", gate.dispatch_lost.to_string())
             .env("LIST_FAIL", gate.list_fail.to_string())
-            .env("STATUS_FAIL", gate.status_fail.to_string())
-            .env("STATUS_RUNNING", gate.status_running.to_string())
-            .env("CONCLUSION_FAIL", gate.conclusion_fail.to_string())
+            .env("LIST_LAG", gate.list_lag.to_string())
+            .env("RUN_NAME", step_run_name())
+            .env("INPUTS", step_inputs().join(" "))
+            .env("VIEW_PATTERN", gate.view_pattern)
+            .env("DOWNLOAD_FAIL", gate.download_fail.to_string())
+            .env("DOWNLOAD_FAIL_FROM", gate.download_fail_from.to_string())
+            .env("LISTED", if gate.listed { "true" } else { "false" })
+            .env("VIEW_FAIL", gate.view_fail.to_string())
+            .env("VIEW_QUEUED", gate.view_queued.to_string())
+            .env("VIEW_RUNNING", gate.view_running.to_string())
+            .env("START_CONCLUSION", gate.start_conclusion)
             .env("CONCLUSION", gate.conclusion)
-            .env("RESULTS", &results)
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
+            .env("PR_NUMBER", gate.pr_number)
+            .env("BASE_REF", gate.base_ref)
+            .env("BEHIND", gate.behind)
             .env("STARTED_FOR_SHA", gate.started_for)
             .env("TIP", gate.tip)
             .env("QUEUE_PR_GATE", gate.switch)
@@ -13058,8 +14509,27 @@ esac
             .env("GITHUB_OUTPUT", dir.path().join("output"))
             .env("GITHUB_STEP_SUMMARY", dir.path().join("summary"))
             .env("RUNNER_TEMP", dir.path())
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("running the gate script");
+        // A gate that loops forever must fail this test, not hold `cargo test`:
+        // every mock run ends in well under a minute.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_mins(2);
+        let out = loop {
+            if child.try_wait().expect("polling the gate script").is_some() {
+                break child.wait_with_output().expect("reading the gate script");
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let partial = child.wait_with_output().expect("reading the gate script");
+                panic!(
+                    "the gate script did not end within 120 s:\n{}",
+                    String::from_utf8_lossy(&partial.stdout)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
         log.push_str(&String::from_utf8_lossy(&out.stderr));
         let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap_or_default();
@@ -13084,6 +14554,12 @@ esac
                 .map(str::to_owned)
                 .collect(),
             report,
+            files: read(state.join("files"))
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            left_over: dir.path().join("queue-step-caller").exists()
+                || dir.path().join("queue-step-run-id").exists(),
         }
     }
 
@@ -13112,82 +14588,96 @@ esac
             return;
         }
         let run = run_gate_script(&Gate {
-            results: Some(vec![
+            results: vec![
                 (QUEUE_REPORT_PATH, "{}"),
                 ("mi325x/release/results/platform.json", "{}"),
-                // Another lane's and another channel's files are not this job's.
-                ("w7900/release/results/report.json", "{}"),
+                // Another channel's files are not this job's.
                 ("mi325x/nightly/results/report.json", "{}"),
-            ]),
+            ],
             ..Gate::default()
         });
         assert_eq!(run.code, 0, "{}", run.log);
         assert_eq!(run.report, ["platform.json", "report.json"], "{}", run.log);
         assert!(!run.output.contains("skipped"), "{}", run.output);
-        // Dispatched from main with the branch and this job's caller, and the run
-        // watched is the one whose title carries that caller: not a neighbour's.
+        // The job says which model took the lane, first in its summary.
+        assert!(
+            run.summary.starts_with("## E2E on mi325x (unknown)\n"),
+            "{}",
+            run.summary
+        );
+        // Three steps, each dispatched from main with a caller of its own: the
+        // start with the branch and the pull request's number, then the status
+        // and the finish with the request id the start left.
+        for (n, call) in [
+            "-f step=start -f branch=ci/some-branch -f pr=42",
+            "-f step=status -f request=gh-301-1",
+            "-f step=finish -f request=gh-301-1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let expected = format!(
+                "workflow run queue-pr-step.yml --ref main -f caller=7-1-{} {call}",
+                n + 1
+            );
+            assert!(run.calls.contains(&expected), "{expected}: {:?}", run.calls);
+        }
+        assert_eq!(run.calls_starting("workflow run"), 3, "{:?}", run.calls);
+        // A status look waits its interval first; the finish is asked at once.
+        assert_eq!(run.sleeps(300), 1, "{:?}", run.calls);
+        assert_eq!(run.sleeps(120), 0, "{:?}", run.calls);
+        // The runs followed are this job's own, by the whole caller: never a
+        // neighbour's whose caller shares a prefix.
+        for id in [301, 302, 303] {
+            assert!(
+                run.calls
+                    .iter()
+                    .any(|c| c.starts_with(&format!("run view {id} "))),
+                "{id}: {:?}",
+                run.calls
+            );
+        }
+        for id in [111, 112, 113, 114] {
+            assert!(
+                !run.calls.iter().any(|c| c.contains(&format!(" {id} "))),
+                "{id}: {:?}",
+                run.calls
+            );
+        }
+        assert!(
+            run.calls.iter().any(|c| c.starts_with("run download 303 ")),
+            "{:?}",
+            run.calls
+        );
+        assert!(run.summary.contains("`gh-301-1`"), "{}", run.summary);
+        assert!(
+            run.summary
+                .contains("Finish: https://github.com/owner/repo/actions/runs/303"),
+            "{}",
+            run.summary
+        );
+    }
+
+    /// A push or a dispatch has no pull request number: its start carries none,
+    /// so the queue side supersedes nothing for it.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_starts_without_a_number_when_there_is_none() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            pr_number: "",
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
         assert!(
             run.calls.contains(
-                &"workflow run queue-pr-run.yml --ref main -f branch=ci/some-branch -f caller=7-1"
+                &"workflow run queue-pr-step.yml --ref main -f caller=7-1-1 -f step=start -f branch=ci/some-branch"
                     .to_owned()
             ),
             "{:?}",
             run.calls
-        );
-        assert!(
-            run.calls.iter().any(|c| c.starts_with("run view 222 ")),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            !run.calls.iter().any(|c| c.starts_with("run view 111")),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.iter().any(|c| c.starts_with("run download 222 ")),
-            "{:?}",
-            run.calls
-        );
-    }
-
-    /// The queue side and this workflow are deployed apart: while the queue still
-    /// runs pull requests on mi300x, the gate takes that lane's report, and it
-    /// prefers mi325x's when both are there.
-    #[test]
-    #[cfg(unix)]
-    fn queue_gate_script_reads_the_mi300x_lane_until_the_queue_side_moves() {
-        if !jq_available() {
-            return;
-        }
-        let before = run_gate_script(&Gate {
-            results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
-                ("mi300x/release/results/platform.json", "{}"),
-            ]),
-            ..Gate::default()
-        });
-        assert_eq!(before.code, 0, "{}", before.log);
-        assert_eq!(
-            before.report,
-            ["platform.json", "report.json"],
-            "{}",
-            before.log
-        );
-        let both = run_gate_script(&Gate {
-            results: Some(vec![
-                (QUEUE_REPORT_PATH_BEFORE_MI325X, "{}"),
-                (QUEUE_REPORT_PATH, "{}"),
-                ("mi325x/release/results/platform.json", "{}"),
-            ]),
-            ..Gate::default()
-        });
-        assert_eq!(both.code, 0, "{}", both.log);
-        assert_eq!(
-            both.report,
-            ["platform.json", "report.json"],
-            "{}",
-            both.log
         );
     }
 
@@ -13204,72 +14694,680 @@ esac
         });
         assert_eq!(failed.code, 1, "{}", failed.log);
         assert_eq!(failed.report, ["report.json"], "{}", failed.log);
-        // A run with no MI325X release report is red, whatever else it published.
+        // A run with no release report is red, whatever else it published.
         let none = run_gate_script(&Gate {
-            results: Some(vec![("w7900/release/results/report.json", "{}")]),
+            results: vec![("mi325x/nightly/results/report.json", "{}")],
             ..Gate::default()
         });
         assert_eq!(none.code, 1, "{}", none.log);
         assert!(none.report.is_empty());
         assert!(
-            none.log
-                .contains("left no MI325X (or, until the queue side moves, MI300X) release report"),
+            none.log.contains("left no single release report"),
             "{}",
             none.log
         );
-        // So is a run that published no artifact at all, even a cancelled one.
-        let gone = run_gate_script(&Gate {
-            results: None,
-            conclusion: "cancelled",
+        // So is one with a report in more than one lane's directory: which
+        // is this job's cannot be told.
+        let two = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/release/results/report.json", "{}"),
+            ],
             ..Gate::default()
         });
-        assert_eq!(gone.code, 1, "{}", gone.log);
-        assert!(gone.log.contains("it cancelled"), "{}", gone.log);
-        assert!(!gone.output.contains("skipped"), "{}", gone.output);
+        assert_eq!(two.code, 1, "{}", two.log);
+        assert!(two.report.is_empty());
+        assert!(two.log.contains("2 found"), "{}", two.log);
+        // With no single owner the run names no GPU, not the last directory's.
+        assert!(
+            two.summary.starts_with("## E2E on unknown (unknown)\n"),
+            "{}",
+            two.summary
+        );
+        // A start that left no request id is red, and nothing is followed.
+        let lost = run_gate_script(&Gate {
+            start: vec![],
+            start_conclusion: "failure",
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert!(
+            lost.log.contains("left no request id (it failure)"),
+            "{}",
+            lost.log
+        );
+        assert!(!lost.output.contains("skipped"), "{}", lost.output);
+        assert_eq!(lost.calls_starting("workflow run"), 1, "{:?}", lost.calls);
+        // A request id of another shape is not passed on.
+        let odd = run_gate_script(&Gate {
+            start: vec![("request.txt", "-x; rm\n")],
+            ..Gate::default()
+        });
+        assert_eq!(odd.code, 1, "{}", odd.log);
+        assert_eq!(odd.calls_starting("workflow run"), 1, "{:?}", odd.calls);
+    }
+
+    /// A run with no release report is red whatever else is said; what
+    /// else is said depends on how far the branch is behind its base, because the
+    /// queue tests the branch without merging the base.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_says_how_far_behind_its_base_a_branch_with_no_report_is() {
+        if !jq_available() {
+            return;
+        }
+        let no_report = || vec![("mi325x/nightly/results/report.json", "{}")];
+        let compare = "api repos/owner/repo/compare/main...ci/some-branch --jq .behind_by";
+        // Behind: red as before, and the hint names the distance, that the base is
+        // not merged in, and that a push (not a re-run) is what picks up a fix.
+        let behind = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            ..Gate::default()
+        });
+        assert_eq!(behind.code, 1, "{}", behind.log);
+        assert!(
+            behind.log.contains("left no single release report"),
+            "{}",
+            behind.log
+        );
+        assert!(
+            behind.calls.contains(&compare.to_owned()),
+            "{:?}",
+            behind.calls
+        );
+        for said in [
+            "ci/some-branch is 3 commit(s) behind main",
+            "not its merge with main",
+            "bring the branch up to date with main (merge or rebase) and push",
+            "re-running this job tests the same branch again",
+        ] {
+            assert!(behind.log.contains(said), "{said}: {}", behind.log);
+            assert!(behind.summary.contains(said), "{said}: {}", behind.summary);
+        }
+        // A pull request stacked on another branch is compared with that branch,
+        // slashes and all, and the hint names it.
+        let stacked = run_gate_script(&Gate {
+            results: no_report(),
+            base_ref: "release/1.2",
+            behind: "5",
+            ..Gate::default()
+        });
+        assert_eq!(stacked.code, 1, "{}", stacked.log);
+        assert!(
+            stacked.calls.contains(
+                &"api repos/owner/repo/compare/release/1.2...ci/some-branch --jq .behind_by"
+                    .to_owned()
+            ),
+            "{:?}",
+            stacked.calls
+        );
+        for said in [
+            "ci/some-branch is 5 commit(s) behind release/1.2",
+            "not its merge with release/1.2",
+        ] {
+            assert!(stacked.log.contains(said), "{said}: {}", stacked.log);
+            assert!(
+                stacked.summary.contains(said),
+                "{said}: {}",
+                stacked.summary
+            );
+        }
+        // Not behind: nothing is claimed about the branch.
+        let level = run_gate_script(&Gate {
+            results: no_report(),
+            ..Gate::default()
+        });
+        assert_eq!(level.code, 1, "{}", level.log);
+        assert!(
+            level.calls.contains(&compare.to_owned()),
+            "{:?}",
+            level.calls
+        );
+        assert!(!level.log.contains("behind"), "{}", level.log);
+        assert!(!level.summary.contains("behind"), "{}", level.summary);
+        // A compare that fails, or answers with something that is not a number,
+        // says nothing and does not change the verdict.
+        for answer in ["error", "null", "-1", ""] {
+            let unread = run_gate_script(&Gate {
+                results: no_report(),
+                behind: answer,
+                ..Gate::default()
+            });
+            assert_eq!(unread.code, 1, "{answer}: {}", unread.log);
+            assert!(
+                unread.log.contains("left no single release report"),
+                "{answer}: {}",
+                unread.log
+            );
+            assert!(!unread.log.contains("behind"), "{answer}: {}", unread.log);
+            assert!(
+                !unread.summary.contains("behind"),
+                "{answer}: {}",
+                unread.summary
+            );
+        }
+        // A push has no base to be behind: no compare is asked for.
+        let push = run_gate_script(&Gate {
+            results: no_report(),
+            behind: "3",
+            pr_number: "",
+            base_ref: "",
+            started_for: "1111111111111111111111111111111111111111",
+            tip: "1111111111111111111111111111111111111111",
+            ..Gate::default()
+        });
+        assert_eq!(push.code, 1, "{}", push.log);
+        assert!(
+            push.log.contains("left no single release report"),
+            "{}",
+            push.log
+        );
+        assert!(
+            !push.calls.iter().any(|c| c.contains("/compare/")),
+            "{:?}",
+            push.calls
+        );
+        assert!(!push.log.contains("behind"), "{}", push.log);
+        // Either half missing is enough to leave the lookup out.
+        for (pr_number, base_ref) in [("", "main"), ("42", "")] {
+            let half = run_gate_script(&Gate {
+                results: no_report(),
+                behind: "3",
+                pr_number,
+                base_ref,
+                ..Gate::default()
+            });
+            assert_eq!(half.code, 1, "{pr_number:?}/{base_ref:?}: {}", half.log);
+            assert!(
+                half.log.contains("left no single release report"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+            assert!(
+                !half.calls.iter().any(|c| c.contains("/compare/")),
+                "{pr_number:?}/{base_ref:?}: {:?}",
+                half.calls
+            );
+            assert!(
+                !half.log.contains("behind"),
+                "{pr_number:?}/{base_ref:?}: {}",
+                half.log
+            );
+        }
+        // A run that has its report is not a missing one: no compare is asked for,
+        // whatever the verdict, since its failures are what the report shows.
+        for conclusion in ["success", "failure"] {
+            let reported = run_gate_script(&Gate {
+                behind: "3",
+                conclusion,
+                ..Gate::default()
+            });
+            assert!(
+                !reported.calls.iter().any(|c| c.contains("/compare/")),
+                "{conclusion}: {:?}",
+                reported.calls
+            );
+            assert!(
+                !reported.log.contains("behind"),
+                "{conclusion}: {}",
+                reported.log
+            );
+        }
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_skips_only_for_the_nightly_window() {
+    fn queue_gate_script_fails_on_every_refusal_the_nightly_included() {
         if !jq_available() {
             return;
         }
-        let nightly = format!("{QUEUE_NIGHTLY_REFUSAL} the nightly's GPUs are reserved\n");
-        let window = run_gate_script(&Gate {
-            conclusion: "failure",
-            results: Some(vec![("refused.txt", nightly.as_str())]),
+        // A refusal naming the nightly is red, with the queue's reason, like any
+        // other: the queue side refused that way for the nightly's hours before it
+        // dropped its window, and the gate used to end green on it.
+        let nightly = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "nightly: the nightly's GPUs are reserved\n")],
             ..Gate::default()
         });
-        assert_eq!(window.code, 0, "{}", window.log);
-        assert!(window.output.contains("skipped=true"), "{}", window.output);
+        assert_eq!(nightly.code, 1, "{}", nightly.log);
+        assert!(!nightly.output.contains("skipped"), "{}", nightly.output);
         assert!(
-            window.summary.contains("window has passed"),
+            nightly
+                .summary
+                .contains("nightly: the nightly's GPUs are reserved"),
             "{}",
-            window.summary
+            nightly.summary
         );
-        assert!(window.report.is_empty());
-        // Any other refusal stays red, with the queue's reason, and is no skip.
-        // Only the first line counts: `nightly:` later in the file is not a window.
+        assert!(nightly.report.is_empty());
+        assert_eq!(nightly.calls_starting("workflow run"), 1);
+        // Every other refusal reason is red too, whatever a later line says.
         let capacity = run_gate_script(&Gate {
-            conclusion: "failure",
-            results: Some(vec![(
+            start_conclusion: "failure",
+            start: vec![(
                 "refused.txt",
-                "capacity: too many runs\nnightly: not this line\n",
-            )]),
+                "busy: 3 pull request runs are going\nnot this line\n",
+            )],
             ..Gate::default()
         });
         assert_eq!(capacity.code, 1, "{}", capacity.log);
         assert!(!capacity.output.contains("skipped"), "{}", capacity.output);
         assert!(
-            capacity.log.contains("capacity: too many runs"),
+            capacity.log.contains("busy: 3 pull request runs are going"),
             "{}",
             capacity.log
         );
         assert!(
-            capacity.summary.contains("capacity: too many runs"),
+            capacity
+                .summary
+                .contains("busy: 3 pull request runs are going"),
             "{}",
             capacity.summary
         );
+        // Only the first line is the reason: the gate shows nothing after it.
+        assert!(
+            !capacity.log.contains("not this line") && !capacity.summary.contains("not this line"),
+            "{}\n{}",
+            capacity.log,
+            capacity.summary
+        );
+        assert_eq!(capacity.calls_starting("workflow run"), 1);
+        // A reason the gate names nowhere is red the same way: no reason is a skip.
+        let unnamed = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "maintenance: back at 06:00\n")],
+            ..Gate::default()
+        });
+        assert_eq!(unnamed.code, 1, "{}", unnamed.log);
+        assert!(!unnamed.output.contains("skipped"), "{}", unnamed.output);
+        assert!(
+            unnamed.summary.contains("maintenance: back at 06:00"),
+            "{}",
+            unnamed.summary
+        );
+    }
+
+    /// A look that gets no answer is asked again at the next interval; only six
+    /// in a row end the job, and a status that says the run is going resets that.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_looks_again_until_the_run_is_ready() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            statuses: vec![
+                "running",
+                "unanswered",
+                "cancelled",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "running",
+                "unanswered",
+                "done",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(run.steps("status"), 9, "{:?}", run.calls);
+        assert_eq!(run.sleeps(300), 9, "{:?}", run.calls);
+        assert_eq!(run.steps("finish"), 1, "{:?}", run.calls);
+        // Six in a row: red, and no finish is asked for.
+        let silent = run_gate_script(&Gate {
+            statuses: vec!["running", "unanswered", "cancelled"],
+            ..Gate::default()
+        });
+        assert_eq!(silent.code, 1, "{}", silent.log);
+        assert_eq!(silent.steps("status"), 7, "{:?}", silent.calls);
+        assert_eq!(silent.steps("finish"), 0, "{:?}", silent.calls);
+        assert!(
+            silent
+                .log
+                .contains("no status for gh-301-1 6 times in a row"),
+            "{}",
+            silent.log
+        );
+    }
+
+    /// A status step that failed and left no answer is the queue side's final
+    /// word that it cannot follow the run: asked once more, in case the step's
+    /// runner was lost, then red at once rather than after six looks.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_stops_when_the_queue_cannot_follow_the_run() {
+        if !jq_available() {
+            return;
+        }
+        let lost = run_gate_script(&Gate {
+            statuses: vec!["running", "nothing"],
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert_eq!(lost.steps("status"), 3, "{:?}", lost.calls);
+        assert_eq!(lost.steps("finish"), 0, "{:?}", lost.calls);
+        assert!(
+            lost.log
+                .contains("cannot follow gh-301-1: its status step failed 2 times in a row"),
+            "{}",
+            lost.log
+        );
+        // One failure between answers is asked again, not counted on.
+        let once = run_gate_script(&Gate {
+            statuses: vec!["nothing", "running", "nothing", "ready"],
+            ..Gate::default()
+        });
+        assert_eq!(once.code, 0, "{}", once.log);
+        assert_eq!(once.steps("status"), 4, "{:?}", once.calls);
+    }
+
+    /// A finish that is not done yet is asked again every 2 min, for as long
+    /// as the queue side says it is finishing; six without an answer end the
+    /// job, and one that failed and left nothing twice is the run's own end.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_asks_for_the_finish_until_it_is_published() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate {
+            finishes: vec![
+                "finishing",
+                "unanswered",
+                "cancelled",
+                "finishing",
+                "finishing",
+                "nothing",
+                "finishing",
+                "finishing",
+                "finishing",
+                "publish",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(run.steps("finish"), 10, "{:?}", run.calls);
+        assert_eq!(run.sleeps(120), 9, "{:?}", run.calls);
+        assert_eq!(run.report, ["report.json"], "{}", run.log);
+        let silent = run_gate_script(&Gate {
+            finishes: vec!["finishing", "unanswered", "cancelled"],
+            ..Gate::default()
+        });
+        assert_eq!(silent.code, 1, "{}", silent.log);
+        assert_eq!(silent.steps("finish"), 7, "{:?}", silent.calls);
+        assert!(
+            silent
+                .log
+                .contains("did not finish gh-301-1: no answer 6 times in a row"),
+            "{}",
+            silent.log
+        );
+        assert!(silent.report.is_empty());
+        // The run finished with nothing to publish: red after a second ask,
+        // saying so, not after six.
+        let empty = run_gate_script(&Gate {
+            finishes: vec!["nothing"],
+            ..Gate::default()
+        });
+        assert_eq!(empty.code, 1, "{}", empty.log);
+        assert_eq!(empty.steps("finish"), 2, "{:?}", empty.calls);
+        assert_eq!(empty.sleeps(120), 1, "{:?}", empty.calls);
+        assert!(
+            empty
+                .log
+                .contains("finish of gh-301-1 failed 2 times and published nothing"),
+            "{}",
+            empty.log
+        );
+    }
+
+    /// A dispatch that fails is sent again, after the step has been looked for
+    /// as long as a dispatched one is given to appear; one whose answer was
+    /// lost after it reached GitHub is found, even when the list is slow to
+    /// show it, and never sent twice, since a second start is a second run.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_sends_a_failed_dispatch_again_only_once_it_is_not_listed() {
+        if !jq_available() {
+            return;
+        }
+        let failed = run_gate_script(&Gate {
+            dispatch_fail: 2,
+            ..Gate::default()
+        });
+        assert_eq!(failed.code, 0, "{}", failed.log);
+        assert_eq!(failed.steps("start"), 3, "{:?}", failed.calls);
+        assert_eq!(failed.sleeps(5), 72, "{:?}", failed.calls);
+        let lost = run_gate_script(&Gate {
+            dispatch_lost: 1,
+            list_lag: 10,
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 0, "{}", lost.log);
+        assert_eq!(lost.steps("start"), 1, "{:?}", lost.calls);
+        assert!(
+            lost.calls.iter().any(|c| c.starts_with("run view 301 ")),
+            "{:?}",
+            lost.calls
+        );
+        // Lost, and one lookup failing too: still found, still one start.
+        let lost_and_failed = run_gate_script(&Gate {
+            dispatch_lost: 1,
+            list_lag: 3,
+            list_fail: 1,
+            ..Gate::default()
+        });
+        assert_eq!(lost_and_failed.code, 0, "{}", lost_and_failed.log);
+        assert_eq!(
+            lost_and_failed.steps("start"),
+            1,
+            "{:?}",
+            lost_and_failed.calls
+        );
+        let never = run_gate_script(&Gate {
+            dispatch_fail: 99,
+            ..Gate::default()
+        });
+        assert_eq!(never.code, 1, "{}", never.log);
+        assert_eq!(never.steps("start"), 5, "{:?}", never.calls);
+        assert!(
+            never
+                .log
+                .contains("could not dispatch the queue step: 5 attempts failed"),
+            "{}",
+            never.log
+        );
+    }
+
+    /// A step that ended green uploaded its files, so a failed download of it
+    /// is asked again before it is read as none: a start's lost request id
+    /// would leave its run with nobody following it.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_asks_again_for_a_green_steps_files() {
+        if !jq_available() {
+            return;
+        }
+        let late = run_gate_script(&Gate {
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(late.code, 0, "{}", late.log);
+        assert_eq!(
+            late.calls_starting("run download 301 "),
+            5,
+            "{:?}",
+            late.calls
+        );
+        let lost = run_gate_script(&Gate {
+            download_fail: 5,
+            ..Gate::default()
+        });
+        assert_eq!(lost.code, 1, "{}", lost.log);
+        assert!(lost.log.contains("left no request id"), "{}", lost.log);
+        // A green status step's files are asked for 5 times too, not read as no
+        // answer after 2: its first look must not count as unanswered.
+        let status = run_gate_script(&Gate {
+            start: vec![("request.txt", "gh-301-1\n")],
+            statuses: vec!["ready"],
+            download_fail_from: 2,
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(status.code, 0, "{}", status.log);
+        assert_eq!(
+            status.calls_starting("run download 302 "),
+            5,
+            "{:?}",
+            status.calls
+        );
+        assert!(!status.log.contains("got no answer"), "{}", status.log);
+        // A refused start failed, and its refused.txt is the reason the gate
+        // shows: it is asked for as often as a green step's files.
+        let refused = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![("refused.txt", "busy: 3 pull request runs are going\n")],
+            download_fail: 4,
+            ..Gate::default()
+        });
+        assert_eq!(refused.code, 1, "{}", refused.log);
+        assert!(
+            refused
+                .summary
+                .contains("busy: 3 pull request runs are going"),
+            "{}",
+            refused.summary
+        );
+    }
+
+    /// A step that waits for a runner past 40 min (80 polls), longer than
+    /// another job's start may hold one, ends the job, saying so, rather than
+    /// at the job's own timeout.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_gives_up_on_a_step_no_runner_takes() {
+        if !jq_available() {
+            return;
+        }
+        let late = run_gate_script(&Gate {
+            view_queued: 79,
+            ..Gate::default()
+        });
+        assert_eq!(late.code, 0, "{}", late.log);
+        let never = run_gate_script(&Gate {
+            view_queued: 80,
+            ..Gate::default()
+        });
+        assert_eq!(never.code, 1, "{}", never.log);
+        assert!(
+            never
+                .log
+                .contains("waited 40 min for one of the queue's runners"),
+            "{}",
+            never.log
+        );
+        assert_eq!(never.steps("status"), 0, "{:?}", never.calls);
+    }
+
+    /// `queue-pr-step.yml`'s own script, run against a stand-in for the queue
+    /// side's publish command: the arguments each step passes, the inputs it
+    /// refuses before calling, and the exit status it keeps.
+    #[test]
+    #[cfg(unix)]
+    fn queue_pr_step_script_passes_checked_inputs_and_keeps_the_status() {
+        // Each input reaches the script under its own name, and only through env.
+        assert_eq!(
+            yaml_block("queue-pr-step.yml", "        env:"),
+            "        env:\n\
+             \x20         STEP: ${{ inputs.step }}\n\
+             \x20         BRANCH: ${{ inputs.branch }}\n\
+             \x20         PR: ${{ inputs.pr }}\n\
+             \x20         REQUEST: ${{ inputs.request }}\n"
+        );
+        let text = read_workflow("queue-pr-step.yml");
+        let block = job_block(&text, "run");
+        let script = dedent(&run_block(block).expect("the step has a `run: |` block"))
+            .expect("the step's script is not empty");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let publisher = dir.path().join("queue-publish");
+        assert!(
+            script.contains("/opt/queue/bin/queue-publish"),
+            "the step calls the queue side's publish command"
+        );
+        let script = script.replace(
+            "/opt/queue/bin/queue-publish",
+            &publisher.display().to_string(),
+        );
+        std::fs::write(dir.path().join("step.sh"), script).expect("write script");
+        rocm_core::fake_executable::write_fake_executable(
+            &publisher,
+            "#!/bin/sh\necho \"$*\" >> \"$CALLS\"\nexit \"$RC\"\n",
+        )
+        .expect("plant publisher");
+        let run = |step: &str, branch: &str, pr: &str, request: &str, rc: i32| {
+            let calls = dir.path().join("calls");
+            let _ = std::fs::remove_file(&calls);
+            let out = std::process::Command::new("bash")
+                .arg("-e")
+                .arg(dir.path().join("step.sh"))
+                .env("CALLS", &calls)
+                .env("RC", rc.to_string())
+                .env("RUNNER_TEMP", "/rt")
+                .env("STEP", step)
+                .env("BRANCH", branch)
+                .env("PR", pr)
+                .env("REQUEST", request)
+                .output()
+                .expect("running the step script");
+            (
+                out.status.code().expect("an exit code"),
+                std::fs::read_to_string(&calls).unwrap_or_default(),
+            )
+        };
+        assert_eq!(
+            run("start", "ci/x", "", "", 0),
+            (
+                0,
+                "--out /rt/results --start ci/x --kind pr --detach\n".to_owned()
+            )
+        );
+        assert_eq!(
+            run("start", "ci/x", "42", "", 3),
+            (
+                3,
+                "--out /rt/results --start ci/x --kind pr --detach --pr 42\n".to_owned()
+            )
+        );
+        assert_eq!(
+            run("status", "", "", "gh-1-1", 0),
+            (0, "--out /rt/results --status gh-1-1\n".to_owned())
+        );
+        // "Ask again later" is the step's answer, not a failure; every other
+        // status stands.
+        assert_eq!(run("finish", "", "", "gh-1-1", 4).0, 0);
+        assert_eq!(run("status", "", "", "gh-1-1", 4).0, 0);
+        assert_eq!(run("finish", "", "", "gh-1-1", 1).0, 1);
+        assert_eq!(run("finish", "", "", "gh-1-1", 2).0, 2);
+        // Refused before any call: a name that could be an option, a number
+        // that is not one, a request id of another shape, and a step the
+        // queue side does not have.
+        for (step, branch, pr, request) in [
+            ("start", "-x", "", ""),
+            ("start", "", "", ""),
+            ("start", "ci/x", "0", ""),
+            ("start", "ci/x", "4 2", ""),
+            ("status", "", "", "-x"),
+            ("finish", "", "", ""),
+            ("finish", "", "", "GH-1"),
+            ("cancel", "", "", "gh-1-1"),
+            ("", "", "", "gh-1-1"),
+        ] {
+            assert_eq!(
+                run(step, branch, pr, request, 0),
+                (1, String::new()),
+                "{step:?} {branch:?} {pr:?} {request:?}"
+            );
+        }
     }
 
     #[test]
@@ -13286,7 +15384,7 @@ esac
         assert_eq!(adds.code, 0, "{}", adds.log);
         assert!(adds.output.contains("skipped=true"), "{}", adds.output);
         assert!(
-            adds.summary.contains("adds queue-pr-run.yml"),
+            adds.summary.contains("adds queue-pr-step.yml"),
             "{}",
             adds.summary
         );
@@ -13326,6 +15424,7 @@ esac
         // the ref name the push event carries, and the tip read first.
         let current = run_gate_script(&Gate {
             head_ref: "release/1.2",
+            pr_number: "",
             started_for: SHA,
             tip: SHA,
             ..Gate::default()
@@ -13334,7 +15433,7 @@ esac
         assert!(!current.output.contains("skipped"), "{}", current.output);
         assert!(
             current.calls.contains(
-                &"workflow run queue-pr-run.yml --ref main -f branch=release/1.2 -f caller=7-1"
+                &"workflow run queue-pr-step.yml --ref main -f caller=7-1-1 -f step=start -f branch=release/1.2"
                     .to_owned()
             ),
             "{:?}",
@@ -13426,52 +15525,26 @@ esac
         }
         let run = run_gate_script(&Gate {
             list_fail: 2,
-            status_fail: 1,
-            status_running: 2,
-            conclusion_fail: 2,
+            view_fail: 1,
+            view_running: 2,
             ..Gate::default()
         });
         assert_eq!(run.code, 0, "{}", run.log);
-        // The list is asked again until it answers: 2 failures, then the answer.
-        assert_eq!(run.calls_starting("run list"), 3, "{:?}", run.calls);
-        // The poll rides out a failure and waits a minute a round: 1 + 2 + 1 calls.
-        assert_eq!(
-            run.calls_starting("run view 222 --json status"),
-            4,
-            "{:?}",
-            run.calls
-        );
-        assert_eq!(run.calls.iter().filter(|c| *c == "sleep 60").count(), 3);
-        // The verdict is asked again after a pause that grows.
-        assert_eq!(
-            run.calls_starting("run view 222 --json conclusion"),
-            3,
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.contains(&"sleep 10".to_owned()),
-            "{:?}",
-            run.calls
-        );
-        assert!(
-            run.calls.contains(&"sleep 20".to_owned()),
-            "{:?}",
-            run.calls
-        );
-        // A verdict that never comes is `unknown`, which is red, not green.
-        let never = run_gate_script(&Gate {
-            conclusion_fail: 99,
-            ..Gate::default()
-        });
-        assert_eq!(never.code, 1, "{}", never.log);
-        assert_eq!(never.calls_starting("run view 222 --json conclusion"), 5);
-        assert!(never.report.contains(&"report.json".to_owned()));
+        // The list is asked again until it answers: 2 failures, then the answer
+        // for each of the three steps.
+        assert_eq!(run.calls_starting("run list"), 5, "{:?}", run.calls);
+        // Each step's run is followed every 30 s: the start's rides out one
+        // failure and two answers that it is going; the others, two each.
+        assert_eq!(run.calls_starting("run view 301 "), 4, "{:?}", run.calls);
+        assert_eq!(run.calls_starting("run view 302 "), 3, "{:?}", run.calls);
+        assert_eq!(run.calls_starting("run view 303 "), 3, "{:?}", run.calls);
+        assert_eq!(run.sleeps(30), 7, "{:?}", run.calls);
+        assert_eq!(run.sleeps(5), 2, "{:?}", run.calls);
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_fails_when_the_dispatched_run_never_appears() {
+    fn queue_gate_script_fails_when_the_dispatched_step_never_appears() {
         if !jq_available() {
             return;
         }
@@ -13483,6 +15556,7 @@ esac
         assert!(run.log.contains("did not appear"), "{}", run.log);
         assert_eq!(run.calls_starting("run list"), 36, "{:?}", run.calls);
         assert_eq!(run.calls_starting("run download"), 0);
+        assert_eq!(run.calls_starting("workflow run"), 1);
     }
 
     #[test]
@@ -13538,33 +15612,44 @@ esac
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_script_gives_up_on_a_run_it_cannot_read() {
+    fn queue_gate_script_gives_up_on_a_step_it_cannot_read() {
         if !jq_available() {
             return;
         }
         let run = run_gate_script(&Gate {
-            status_fail: 99,
+            view_fail: 99,
             ..Gate::default()
         });
         assert_eq!(run.code, 1, "{}", run.log);
-        assert_eq!(
-            run.calls_starting("run view 222 --json status"),
-            10,
-            "{:?}",
-            run.calls
-        );
+        assert_eq!(run.calls_starting("run view 301 "), 10, "{:?}", run.calls);
         assert!(run.log.contains("10 times in a row"), "{}", run.log);
-        // Failures that are not in a row do not add up: 9, a success, 9 more is fine.
+        // Failures that are not in a row do not add up: 9, an answer that the
+        // step waits for a runner, 9 more, then its end.
         let spaced = run_gate_script(&Gate {
-            status_fail: 9,
+            view_queued: 1,
+            view_pattern: "FFFFFFFFF.FFFFFFFFF",
             ..Gate::default()
         });
         assert_eq!(spaced.code, 0, "{}", spaced.log);
+        assert_eq!(
+            spaced.calls_starting("run view 301 "),
+            20,
+            "{:?}",
+            spaced.calls
+        );
+        // A read that says completed with no conclusion yet is asked again,
+        // not taken as a verdict.
+        let blank = run_gate_script(&Gate {
+            view_pattern: "..E",
+            ..Gate::default()
+        });
+        assert_eq!(blank.code, 0, "{}", blank.log);
+        assert_eq!(blank.report, ["report.json"], "{}", blank.log);
     }
 
     #[test]
     #[cfg(unix)]
-    fn queue_gate_cancel_step_finds_a_run_that_is_not_listed_yet() {
+    fn queue_gate_cancel_step_finds_a_step_that_is_not_listed_yet() {
         if !jq_available() {
             return;
         }
@@ -13574,66 +15659,470 @@ esac
                 ..gate
             })
         };
-        // Dispatched, id not found: asked again until the run is listed.
+        // A step listed under the caller the main step left (another job's
+        // title in the mock's listing stands in for it): cancelled, after as
+        // many lookups as the list needs.
         let late = cancel(Gate {
+            caller_file: Some("99-1-1"),
             list_fail: 3,
             ..Gate::default()
         });
         assert_eq!(late.code, 0, "{}", late.log);
         assert_eq!(late.calls_starting("run list"), 4, "{:?}", late.calls);
         assert!(
-            late.calls.contains(&"run cancel 222".to_owned()),
+            late.calls.contains(&"run cancel 111".to_owned()),
             "{:?}",
             late.calls
         );
         // Never listed: it stops after as many tries as the main step allows.
         let never = cancel(Gate {
-            listed: false,
+            caller_file: Some("7-1-5"),
             ..Gate::default()
         });
         assert_eq!(never.code, 0, "{}", never.log);
         assert_eq!(never.calls_starting("run list"), 36, "{:?}", never.calls);
         assert_eq!(never.calls_starting("run cancel"), 0);
-        // Nothing dispatched: nothing to look for, and nothing is asked.
-        let none = cancel(Gate {
-            dispatched: false,
+        // The whole caller, both ends: 9-1-1 is not the neighbour's 99-1-1.
+        let left = cancel(Gate {
+            caller_file: Some("9-1-1"),
             ..Gate::default()
         });
+        assert_eq!(left.calls_starting("run cancel"), 0, "{:?}", left.calls);
+        // And 7-1-1 is not the neighbour's 7-1-100.
+        let prefix = cancel(Gate {
+            caller_file: Some("7-1-1"),
+            ..Gate::default()
+        });
+        assert_eq!(prefix.calls_starting("run cancel"), 0, "{:?}", prefix.calls);
+        // No step going: nothing to look for, and nothing is asked.
+        let none = cancel(Gate::default());
         assert_eq!(none.code, 0, "{}", none.log);
         assert!(none.calls.is_empty(), "{:?}", none.calls);
         // The id is known: cancelled at once, without a lookup.
         let known = cancel(Gate {
+            caller_file: Some("7-1-2"),
             run_id_file: Some("333"),
             ..Gate::default()
         });
         assert_eq!(known.calls, ["run cancel 333"], "{:?}", known.calls);
     }
 
+    /// The cancel step finds the step going by two files the main step keeps:
+    /// the caller from before its dispatch (a dispatch whose answer was lost
+    /// may still have started one), the run id once found, both gone once the
+    /// step has ended, so it never cancels a step already over.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_leaves_the_cancel_step_what_is_going() {
+        if !jq_available() {
+            return;
+        }
+        let run = run_gate_script(&Gate::default());
+        assert_eq!(run.code, 0, "{}", run.log);
+        assert_eq!(
+            run.files,
+            [
+                "workflow caller=7-1-1 id=",
+                "run caller=7-1-1 id=301",
+                "workflow caller=7-1-2 id=",
+                "run caller=7-1-2 id=302",
+                "workflow caller=7-1-3 id=",
+                "run caller=7-1-3 id=303",
+            ],
+            "{}",
+            run.log
+        );
+        assert!(!run.left_over, "{}", run.log);
+        // A failed dispatch: the caller is there before the first try already.
+        let failed = run_gate_script(&Gate {
+            dispatch_fail: 1,
+            ..Gate::default()
+        });
+        assert_eq!(
+            failed.files[0], "workflow caller=7-1-1 id=",
+            "{:?}",
+            failed.files
+        );
+    }
+
+    /// The give-up counters count what they name: polls while a step waits for
+    /// a runner (not while it runs), and answers in a row (a finish going
+    /// resets them), so a long wait spread between such answers is not a
+    /// give-up.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_counts_its_give_ups_in_a_row() {
+        if !jq_available() {
+            return;
+        }
+        // 40 polls waiting for a runner, then 50 going: 90 polls, never 80 waiting.
+        let long = run_gate_script(&Gate {
+            view_queued: 40,
+            view_running: 50,
+            ..Gate::default()
+        });
+        assert_eq!(long.code, 0, "{}", long.log);
+        // Ten finishes with no answer, a "finishing" between them.
+        let spread = run_gate_script(&Gate {
+            finishes: vec![
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "finishing",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "unanswered",
+                "publish",
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(spread.code, 0, "{}", spread.log);
+        // Two failed finishes with a "finishing" between them are not in a row.
+        let apart = run_gate_script(&Gate {
+            finishes: vec!["nothing", "finishing", "nothing", "publish"],
+            ..Gate::default()
+        });
+        assert_eq!(apart.code, 0, "{}", apart.log);
+    }
+
+    /// The lane is claimed by GPU family, so its directory is named for whichever
+    /// model took it, and the gate follows that model rather than one it was
+    /// written for.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_reads_the_directory_of_the_model_that_took_the_lane() {
+        if !jq_available() {
+            return;
+        }
+        for model in ["mi300x", "mi350x", "mi355x", "mi350p"] {
+            let report = format!("{model}/release/results/report.json");
+            let platform = format!("{model}/release/results/platform.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}"), (platform.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{model}: {}", run.log);
+            assert_eq!(run.report, ["platform.json", "report.json"], "{model}");
+            assert!(
+                run.summary
+                    .starts_with(&format!("## E2E on {model} (unknown)\n")),
+                "{model}: {}",
+                run.summary
+            );
+        }
+        // A lane no worker took keeps the claim's own name and has no report.
+        let unclaimed = run_gate_script(&Gate {
+            results: vec![("instinct/release/results/lane.log", "x")],
+            ..Gate::default()
+        });
+        assert_eq!(unclaimed.code, 1, "{}", unclaimed.log);
+        assert!(unclaimed.report.is_empty());
+    }
+
+    /// The lane's directory name and the gfx target are the lane's own text, so
+    /// they are checked before they are printed, output or used for a path.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_does_not_take_a_directory_or_target_that_is_not_plain() {
+        if !jq_available() {
+            return;
+        }
+        // A directory that is not a plain model name is not taken, though it has
+        // a release report: nothing is copied, and the output says `unknown`.
+        for dir in [
+            "MI300X",
+            "a_b",
+            "mi300x-",
+            "-mi300x",
+            // 21 characters: one over the limit.
+            "m12345678901234567890",
+        ] {
+            let report = format!("{dir}/release/results/report.json");
+            let run = run_gate_script(&Gate {
+                results: vec![(report.as_str(), "{}")],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 1, "{dir}: {}", run.log);
+            assert!(run.report.is_empty(), "{dir}: {:?}", run.report);
+            assert!(
+                run.log.contains("not named for a plain model name"),
+                "{dir}: {}",
+                run.log
+            );
+            assert!(
+                run.output.contains("model=unknown"),
+                "{dir}: {}",
+                run.output
+            );
+            assert!(!run.output.contains(dir), "{dir}: {}", run.output);
+        }
+        // The limit is 20 characters: 20 is a plain name, 21 is not (above).
+        let at_limit = run_gate_script(&Gate {
+            results: vec![("m1234567890123456789/release/results/report.json", "{}")],
+            ..Gate::default()
+        });
+        assert_eq!(at_limit.code, 0, "{}", at_limit.log);
+        assert_eq!(at_limit.report, ["report.json"], "{}", at_limit.log);
+        // The target is read from where the lane's probe writes it, and falls
+        // back to the runtime's.
+        for (platform, printed) in [
+            (r#"{"capability":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (r#"{"versions":{"gfx_target":"gfx942"}}"#, "gfx942"),
+            (
+                r#"{"capability":{"gfx_target":"gfx950"},"versions":{"gfx_target":"gfx942"}}"#,
+                "gfx950",
+            ),
+            (
+                r#"{"capability":{},"versions":{"channel":"release"}}"#,
+                "unknown",
+            ),
+            // Present but not plain: not printed, not output.
+            (
+                r#"{"capability":{"gfx_target":"gfx942; echo bad"}}"#,
+                "unknown",
+            ),
+            (r#"{"capability":{"gfx_target":"-gfx942"}}"#, "unknown"),
+        ] {
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/release/results/platform.json", platform),
+                ],
+                ..Gate::default()
+            });
+            assert_eq!(run.code, 0, "{platform}: {}", run.log);
+            assert!(
+                run.summary
+                    .starts_with(&format!("## E2E on mi300x ({printed})\n")),
+                "{platform}: {}",
+                run.summary
+            );
+            assert!(
+                run.output.contains(&format!("gfx={printed}\n")),
+                "{platform}: {}",
+                run.output
+            );
+            assert!(!run.summary.contains("echo bad"), "{}", run.summary);
+        }
+    }
+
+    /// What a reader debugging a pull request needs first is where it ran: the
+    /// GPU model, the gfx target the lane probed, and what the queue recorded of
+    /// the worker, at the top of the job summary, with the record carried into the
+    /// report for the consolidated grid.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_puts_the_hardware_first_in_the_summary() {
+        if !jq_available() {
+            return;
+        }
+        let record = r#"{"model":"mi300x","worker":"1a2b3c4d","driver_version":"6.14.14","rocm_version":"7.1.0"}"#;
+        let platform = r#"{"versions":{"gfx_target":"gfx942"}}"#;
+        let run = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/release/results/platform.json", platform),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(run.code, 0, "{}", run.log);
+        let mut lines = run.summary.lines();
+        assert_eq!(lines.next(), Some("## E2E on mi300x (gfx942)"));
+        assert_eq!(
+            lines.next(),
+            Some(
+                "GPU model: `mi300x` · gfx target: `gfx942` · worker: `1a2b3c4d` · host driver: `6.14.14` · host ROCm: `7.1.0`"
+            )
+        );
+        // What the steps wrote before it follows, in its order.
+        assert!(
+            run.summary.contains("### Instinct GPU on the queue"),
+            "{}",
+            run.summary
+        );
+        // The record goes with the report, for the grid to name the GPU from.
+        assert!(
+            run.report.contains(&"queue-hardware.json".to_string()),
+            "{:?}",
+            run.report
+        );
+        // A run with no report still says where it ran.
+        let none = run_gate_script(&Gate {
+            results: vec![("mi300x/queue-hardware.json", record)],
+            ..Gate::default()
+        });
+        assert_eq!(none.code, 1, "{}", none.log);
+        assert!(
+            none.summary.starts_with("## E2E on mi300x (unknown)\n"),
+            "{}",
+            none.summary
+        );
+        // The lane's own results are the pull request's code's: a record in them
+        // is not the queue's, and does not go with the report.
+        let forged = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/release/results/queue-hardware.json",
+                    r#"{"model":"mi355x"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(forged.code, 0, "{}", forged.log);
+        assert_eq!(forged.report, ["report.json"], "{}", forged.log);
+        assert!(
+            forged.summary.starts_with("## E2E on mi300x ("),
+            "{}",
+            forged.summary
+        );
+        // The queue's record goes with the report only from the directory of the
+        // model that took the lane: one of another model's directory (here the
+        // report is the mi325x one) is not attached, and a record beside the
+        // report that names another model is not either. Both sit at the depth
+        // the discovery glob reads, so they reach the checks, not the glob.
+        let other_dir = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", record),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(other_dir.code, 0, "{}", other_dir.log);
+        assert_eq!(other_dir.report, ["report.json"], "{}", other_dir.log);
+        // It says so, and its text is not in the summary either.
+        assert!(
+            other_dir.log.contains("queue-hardware.json not taken"),
+            "{}",
+            other_dir.log
+        );
+        assert!(
+            !other_dir.summary.contains("1a2b3c4d") && !other_dir.summary.contains("6.14.14"),
+            "{}",
+            other_dir.summary
+        );
+        // ...even when what it says is the report's model: it is the directory
+        // that says whose record it is, so only that check stops this one.
+        let other_dir_same_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi325x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi325x"}"#),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(
+            other_dir_same_model.report,
+            ["report.json"],
+            "{}",
+            other_dir_same_model.log
+        );
+        let other_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                ("mi300x/queue-hardware.json", r#"{"model":"mi355x"}"#),
+            ],
+            ..Gate::default()
+        });
+        // What a rejected record names is printed only if it is a plain model name.
+        let odd_model = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"x\n::error::forged"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd_model.report, ["report.json"], "{}", odd_model.log);
+        assert!(
+            odd_model.log.contains("queue-hardware.json not taken")
+                && !odd_model.log.contains("forged"),
+            "{}",
+            odd_model.log
+        );
+        assert_eq!(other_model.code, 0, "{}", other_model.log);
+        assert_eq!(other_model.report, ["report.json"], "{}", other_model.log);
+        // A value that is not a plain one is not printed.
+        let odd = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","worker":"x`; echo bad","driver_version":"6.14.14"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert_eq!(odd.code, 0, "{}", odd.log);
+        assert!(!odd.summary.contains("echo bad"), "{}", odd.summary);
+        assert!(odd.summary.contains("worker: `unknown`"), "{}", odd.summary);
+        // A worker id is hex digits, so one that starts with a letter is a real id,
+        // not `unknown`; a longer one, or a non-hex one, is not printed.
+        for (worker, printed) in [
+            ("a1b2c3d4", "a1b2c3d4"),
+            ("FFEEDDCC", "FFEEDDCC"),
+            ("1a2b3c4d5", "unknown"),
+            ("ghijklmn", "unknown"),
+        ] {
+            let record = format!(r#"{{"model":"mi300x","worker":"{worker}"}}"#);
+            let run = run_gate_script(&Gate {
+                results: vec![
+                    ("mi300x/release/results/report.json", "{}"),
+                    ("mi300x/queue-hardware.json", record.as_str()),
+                ],
+                ..Gate::default()
+            });
+            assert!(
+                run.summary.contains(&format!("worker: `{printed}`")),
+                "worker {worker} must read as {printed}: {}",
+                run.summary
+            );
+        }
+        // Nor is a version that names the queue's own parts.
+        let named = run_gate_script(&Gate {
+            results: vec![
+                ("mi300x/release/results/report.json", "{}"),
+                (
+                    "mi300x/queue-hardware.json",
+                    r#"{"model":"mi300x","driver_version":"6.14.14-nodename"}"#,
+                ),
+            ],
+            ..Gate::default()
+        });
+        assert!(!named.summary.contains("nodename"), "{}", named.summary);
+        assert!(
+            named.summary.contains("host driver: `unknown`"),
+            "{}",
+            named.summary
+        );
+    }
+
     /// The gate's half of the queue contract is in the script and in the doc
     /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same constants, so a changed prefix or path moves all four.
+    /// use the same report path, so a changed path moves them all; the step files
+    /// are named here and in the mock's answers alike.
     #[test]
     fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
+        for file in QUEUE_STEP_FILES {
+            assert!(
+                gate.contains(&format!("step-results/{file}")),
+                "the gate must read {file}"
+            );
+        }
         assert!(
-            gate.contains(&format!("== {QUEUE_NIGHTLY_REFUSAL}*")),
-            "the gate must read the nightly refusal by its `{QUEUE_NIGHTLY_REFUSAL}` prefix"
+            gate.contains("for dir in step-results/*/release/results; do"),
+            "the gate must read the release results directory of whichever model took the lane"
         );
-        assert!(
-            gate.contains("queue-results/refused.txt")
-                && gate.contains(&format!(
-                    "results=queue-results/{}",
-                    QUEUE_REPORT_PATH.trim_end_matches("/report.json")
-                )),
-            "the gate must read refused.txt and the MI325X release results directory"
-        );
-        let doc = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../docs/nightly-on-the-queue.md"),
-        )
-        .expect("read docs/nightly-on-the-queue.md");
-        for needle in [QUEUE_NIGHTLY_REFUSAL, QUEUE_REPORT_PATH, "refused.txt"] {
+        let doc = docs_nightly_on_the_queue();
+        for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
             assert!(
                 doc.contains(needle),
                 "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
@@ -13848,8 +16337,8 @@ esac
                 continue;
             }
             let mut found = queue_runner_references(&read_workflow(&name), &workflow_name);
-            if QUEUE_PR_RUN_CALLERS.contains(&name.as_ref()) {
-                found.retain(|word| word != "queue-pr-run");
+            if QUEUE_PR_STEP_CALLERS.contains(&name.as_ref()) {
+                found.retain(|word| word != "queue-pr-step");
             }
             assert!(
                 found.is_empty(),
@@ -13891,11 +16380,17 @@ esac
                         .is_some_and(word_char)
             })
         };
-        let mut found: Vec<String> = ["queue-report", "nightly-queue", "queue-run", "queue-pr-run"]
-            .into_iter()
-            .filter(|word| names_word(word))
-            .map(str::to_owned)
-            .collect();
+        let mut found: Vec<String> = [
+            "queue-report",
+            "nightly-queue",
+            "queue-run",
+            "queue-pr-run",
+            "queue-pr-step",
+        ]
+        .into_iter()
+        .filter(|word| names_word(word))
+        .map(str::to_owned)
+        .collect();
         let name = squeeze(queue_workflow_name);
         if squeezed.contains(name.as_str()) {
             found.push(name);
@@ -13934,6 +16429,10 @@ esac
             (
                 job("    run: gh workflow run queue-pr-run.yml --ref main"),
                 vec!["queue-pr-run"],
+            ),
+            (
+                job("    run: gh workflow run queue-pr-step.yml --ref main"),
+                vec!["queue-pr-step"],
             ),
             (job("    needs: [queue-run]"), vec!["queue-run"]),
             (
@@ -14005,6 +16504,18 @@ esac
                 "{file}"
             );
         }
+        // The steps have no group at all: GitHub would cancel a step still
+        // pending when another gate's step of the same group was dispatched.
+        let text = read_workflow("queue-pr-step.yml");
+        let plain = without_comments(&text);
+        assert!(
+            !plain.contains("continue-on-error"),
+            "queue-pr-step.yml must not let a step fail quietly"
+        );
+        assert!(
+            !plain.contains("concurrency"),
+            "queue-pr-step.yml must not join a concurrency group"
+        );
     }
 
     #[test]
@@ -14188,21 +16699,21 @@ esac
     /// its time limit GitHub cuts the job off, the lane reads as cancelled and
     /// nothing is published. Each run job's limit is the command's bound, rounded
     /// up to a minute, plus the 20 minutes its comment names for the runner's own
-    /// delays; the gate job's is the pull request run's plus 10 minutes, and a
+    /// delays. The gate job follows a pull request's run by its steps: its limit
+    /// is their bound plus room for looks that get no answer, and a
     /// GitHub-hosted job ends at 360 minutes whatever it says.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
         let doc = docs_nightly_on_the_queue();
         let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let margin = 20;
-        let mut run_timeouts = Vec::new();
         // The lanes' wait and run limits: the nightly's are read from the doc's
         // run inputs; a pull request's are the preset in the doc's "Pull requests"
         // section, checked below.
         let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
             ("queue-run.yml", nightly_wait, nightly_run),
-            ("queue-pr-run.yml", 45 * 60, 75 * 60),
+            ("queue-pr-run.yml", QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
             let follow_secs = publish_follow_secs(wait_secs, run_secs);
@@ -14242,39 +16753,126 @@ esac
                     "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
                 );
             }
-            run_timeouts.push(timeout);
         }
-        assert!(
-            flat.contains("lane that waits at most 45 minutes to be started and runs at most 75"),
-            "the doc must give a pull request's lane limits, 45 and 75 min, which the bound above uses"
+        let preset = format!(
+            "lane that waits at most {} minutes to be started and runs at most {}",
+            QUEUE_PR_WAIT_SECS / 60,
+            QUEUE_PR_RUN_SECS / 60
         );
+        assert!(
+            flat.contains(&preset),
+            "the doc must give a pull request's lane limits, which the steps' bound below uses: {preset}"
+        );
+        // The gate follows a pull request's run by its steps (queue-pr-step.yml),
+        // whose bound is the queue side's figure for the preset it runs now.
+        let (wait, run) = (QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS);
+        let bound_secs = steps_bound_secs(wait, run);
+        let bound = bound_secs.div_ceil(60);
         let selfhosted = read_workflow("e2e-selfhosted.yml");
         let gate = job_timeout_minutes(job_block(&selfhosted, "e2e-gpu-queue"));
-        let pr_run = run_timeouts[1];
-        assert_eq!(
-            gate,
-            pr_run + 10,
-            "e2e-gpu-queue waits for queue-pr-run.yml: its timeout-minutes is that job's {pr_run} plus 10"
+        let margin = gate.checked_sub(bound).unwrap_or_else(|| {
+            panic!("e2e-gpu-queue's timeout-minutes {gate} is below the steps' {bound} min")
+        });
+        assert!(
+            margin >= STEP_START_SECS.div_ceil(60),
+            "e2e-gpu-queue's margin over the steps' {bound} min must cover at least one look \
+             queued behind another job's start ({STEP_START_SECS} s): {margin} min"
         );
-        for needed in [
-            format!("The queue run's own limit is {pr_run} min;"),
-            format!("add\n    # 10 min: {gate}. A GitHub-hosted job ends at 360 min"),
-        ] {
-            assert!(
-                selfhosted.contains(&needed),
-                "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
-            );
-        }
         assert!(
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        assert!(
-            flat.contains(&format!(
-                "plus 10 min for the dispatch and the download: {gate}"
-            )),
-            "docs/nightly-on-the-queue.md must give the gate job's {gate} min limit"
+        let comment = selfhosted
+            .lines()
+            .map(|line| line.trim().trim_start_matches("# "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let needed = format!(
+            "a run takes at most {bound} min from the start step to the finish step's files, where its finish is done within one bound (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for looks that get no answer and the upload: {gate}."
         );
+        assert!(
+            comment.contains(&needed),
+            "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
+        );
+        for needed in [
+            format!("the preset it runs now, with `W` {wait} s and `R` {run} s"),
+            format!("the whole is {bound_secs} s, {bound} min"),
+            format!("`timeout-minutes` is {gate}"),
+        ] {
+            assert!(
+                flat.contains(&needed),
+                "docs/nightly-on-the-queue.md must say, for the steps: {needed}"
+            );
+        }
+        // The doc and both workflows' comments give that start bound as it is.
+        for (what, text) in [
+            ("docs/nightly-on-the-queue.md", flat.clone()),
+            ("e2e-selfhosted.yml", selfhosted.clone()),
+            ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
+        ] {
+            assert!(
+                text.contains(&format!("{STEP_START_SECS} s")),
+                "{what} must give a start's bound as {STEP_START_SECS} s"
+            );
+        }
+        // One step's job: a start asked again for STEP_START_SECS at most, then
+        // the upload.
+        let step = job_timeout_minutes(job_block(&read_workflow("queue-pr-step.yml"), "run"));
+        assert_eq!(
+            step,
+            STEP_START_SECS.div_ceil(60) + 9,
+            "queue-pr-step.yml's timeout-minutes is a start's {STEP_START_SECS} s and 9 min for the upload"
+        );
+        assert!(
+            flat.contains(&format!("`queue-pr-step.yml`, has {step} min")),
+            "docs/nightly-on-the-queue.md must give the step job's {step} min"
+        );
+        // The gate gives up on a step that waits for a runner after 80 polls 30 s
+        // apart: longer than another job's start holds one, and its upload.
+        let gate_script = job_block(&selfhosted, "e2e-gpu-queue");
+        assert!(
+            gate_script.contains("[ \"$waiting\" -ge 80 ]") && gate_script.contains("sleep 30\n"),
+            "the gate's runner wait is 80 polls of 30 s"
+        );
+        const {
+            assert!(
+                80 * 30 >= STEP_START_SECS + 5 * 60,
+                "the gate's runner wait must outlast a start's bound and its upload"
+            );
+        }
+    }
+
+    /// A pull request's run as the queue side's preset gives it now: at most
+    /// this long to be started, and this long to run.
+    const QUEUE_PR_WAIT_SECS: u64 = 6000;
+    const QUEUE_PR_RUN_SECS: u64 = 4500;
+    /// The steps' figures, kept with the queue side's publish command
+    /// (`steps_job_seconds` there): a start asked again for 1200 s, a pause of
+    /// 30 s and one last call of 600 s; a dispatch found and its files read
+    /// within 300 s; a look every 300 s; a status call of 60 s and a finish call
+    /// of 120 s; and the run's cancel grace (120 s), export wait (600 s) and
+    /// finish bound (1800 s).
+    const STEP_START_SECS: u64 = 1200 + 30 + 600;
+    const STEP_OVERHEAD_SECS: u64 = 300;
+    const STEP_INTERVAL_SECS: u64 = 300;
+    const STEP_FINISH_CALL_SECS: u64 = 120;
+
+    /// The longest a gate following a run by its steps waits: the start step,
+    /// the run's budgets, four looks each up to an interval late, the grace,
+    /// the export wait and the finish's bound between them, and the last finish
+    /// step.
+    fn steps_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
+        let look = STEP_INTERVAL_SECS + STEP_OVERHEAD_SECS + STEP_FINISH_CALL_SECS.max(60);
+        STEP_OVERHEAD_SECS
+            + STEP_START_SECS
+            + wait_secs
+            + run_secs
+            + 4 * look
+            + 120
+            + 600
+            + 1800
+            + STEP_OVERHEAD_SECS
+            + STEP_FINISH_CALL_SECS
     }
 
     #[test]
@@ -14284,6 +16882,8 @@ esac
             ("queue-run.yml", "queue-run-results"),
             ("nightly-queue.yml", "nightly-queue-results"),
             ("queue-pr-run.yml", "queue-pr-run-results"),
+            // Its finish step's files are what queue-pr-run.yml's run uploads.
+            ("queue-pr-step.yml", "queue-pr-run-results"),
         ] {
             let upload = yaml_block(file, "      - name: Upload lane results");
             // Uploaded whatever the run's verdict: a failed run's files are
@@ -14903,44 +17503,32 @@ esac
         assert!(log.contains("no pinned rustup-init for riscv64"), "{log}");
     }
 
+    /// A failed `apt-get update` (a mirror mid-sync, a pocket without a Release
+    /// file) is no failure: the lists that did load carry the packages, so the
+    /// install decides, and only a failed install is run again.
     #[cfg(unix)]
     #[test]
-    fn a_lane_rides_out_a_mirror_mid_sync() {
-        let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
-            apt_failures: 3,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 0, "{log}");
-        let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
-        assert_eq!(calls.matches("apt-get update").count(), 4, "{calls}");
-        assert!(calls.contains("install"), "{calls}");
-        // Spaced out: a mirror's sync takes minutes.
-        assert_eq!(log.matches("sleep 60\n").count(), 3, "{log}");
-
-        let LaneRun {
-            rc,
-            log,
-            out,
-            dir: _dir,
-        } = run_lane(&LaneCase {
-            apt_failures: 4,
-            ..LaneCase::default()
-        });
-        assert_eq!(rc, 1, "{log}");
-        assert!(
-            log.contains("apt_get_update_and_install failed after 4 attempts"),
-            "{log}"
-        );
-        assert!(
-            !log.contains("cargo"),
-            "nothing is built after apt-get gave up:\n{log}"
-        );
-        assert!(!out.join("release").exists());
+    fn a_lane_goes_on_to_the_install_when_the_apt_update_fails() {
+        for apt_failures in [1, 4] {
+            let LaneRun { rc, log, dir, .. } = run_lane(&LaneCase {
+                apt_failures,
+                ..LaneCase::default()
+            });
+            assert_eq!(rc, 0, "{log}");
+            let calls = std::fs::read_to_string(dir.path().join("apt-calls")).expect("apt-get ran");
+            assert_eq!(calls.matches("apt-get update").count(), 1, "{calls}");
+            assert_eq!(calls.matches("apt-get install").count(), 1, "{calls}");
+            assert!(
+                log.contains("apt-get update failed; trying the install"),
+                "{log}"
+            );
+            assert_eq!(log.matches("sleep 60\n").count(), 0, "{log}");
+        }
     }
 
     /// `apt-get install` fails on a dropped connection or a pool that moved
-    /// since the update, as the update does on a mirror mid-sync. Each attempt
-    /// starts from fresh lists.
+    /// since the update, which is what a mirror mid-sync does to it. Only a
+    /// failed install is run again, and each attempt starts from fresh lists.
     #[cfg(unix)]
     #[test]
     fn a_lane_rides_out_an_apt_install_that_fails() {
@@ -15120,5 +17708,685 @@ esac
             log.contains("cargo fetch --locked --target aarch64-unknown-linux-gnu\n"),
             "{log}"
         );
+    }
+
+    /// Test code that only an `e2e-test-hooks` build compiles, and the CI
+    /// steps that must therefore lint it and run it with the feature on.
+    ///
+    /// No unit-test, nextest or clippy build in CI enables the feature except
+    /// the steps pinned here (the e2e lanes build the binaries with it, but no
+    /// unit tests), so a test behind it that no pinned step builds is not
+    /// compiled by any CI test or lint: it cannot fail, and the hook it covers
+    /// can break unnoticed.
+    mod e2e_test_hooks_coverage {
+        use std::collections::BTreeSet;
+
+        use proc_macro2::{Delimiter, TokenStream, TokenTree};
+        use quote::ToTokens;
+        use syn::{ImplItem, Item, TraitItem};
+
+        use super::{
+            ci_job, indent_of, job_steps, read_workflow, repo_root, step_keys, yaml_value_at,
+        };
+        use crate::module_size::{
+            ReachedPackage, attrs_are_test_gated, impl_item_attrs, item_attrs,
+            reached_source_files, trait_item_attrs,
+        };
+
+        const FEATURE: &str = "e2e-test-hooks";
+
+        /// The `if:` every feature-on test step carries: Rust changed, and the
+        /// crate is in the affected selection or the whole workspace is. The
+        /// trailing space stops `-p rocm-core` from satisfying a check for
+        /// `-p rocm `.
+        fn selection_gate(krate: &str) -> String {
+            format!(
+                "needs.changes.outputs.rust == 'true' && (steps.sel.outputs.sel == '--workspace' \
+                 || contains(format('{{0}} ', steps.sel.outputs.sel), '-p {krate} '))"
+            )
+        }
+
+        /// Whether `tokens` hold a `feature = "e2e-test-hooks"` term, in
+        /// either polarity.
+        fn names_feature(tokens: &TokenStream) -> bool {
+            let (positive, negative) = feature_terms(tokens, false);
+            positive || negative
+        }
+
+        /// The `feature = "e2e-test-hooks"` terms in `tokens`, a cfg predicate,
+        /// as `(positive, negative)`: positive when one sits under an even
+        /// number of `not(..)`s, so turning the feature on can make the
+        /// predicate hold, negative when one sits under an odd number.
+        /// `negated` says whether `tokens` are already under an odd number.
+        fn feature_terms(tokens: &TokenStream, negated: bool) -> (bool, bool) {
+            let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+            let (mut positive, mut negative) = (false, false);
+            for (at, tree) in trees.iter().enumerate() {
+                match tree {
+                    TokenTree::Ident(ident) if ident == "feature" => {
+                        let is_ours = matches!(
+                            (trees.get(at + 1), trees.get(at + 2)),
+                            (Some(TokenTree::Punct(eq)), Some(TokenTree::Literal(lit)))
+                                if eq.as_char() == '=' && lit.to_string() == format!("\"{FEATURE}\"")
+                        );
+                        if is_ours {
+                            if negated {
+                                negative = true;
+                            } else {
+                                positive = true;
+                            }
+                        }
+                    }
+                    TokenTree::Group(group) => {
+                        let flips = at > 0
+                            && matches!(&trees[at - 1], TokenTree::Ident(ident) if ident == "not");
+                        let (p, n) = feature_terms(&group.stream(), negated != flips);
+                        positive |= p;
+                        negative |= n;
+                    }
+                    _ => {}
+                }
+            }
+            (positive, negative)
+        }
+
+        /// Whether `tokens` hold a cfg that the feature turns on: a
+        /// `cfg(..)` attribute or `cfg!(..)` whose predicate has a positive
+        /// feature term (see [`feature_terms`]), or any `cfg_attr(..)` naming
+        /// the feature, since either polarity there changes which attributes
+        /// (an `ignore`, say) the feature-on build sees. A `cfg(not(feature =
+        /// ..))` alone does not count: what it gates is built with the feature
+        /// off, which the plain steps already cover.
+        fn feature_turns_on_code(tokens: &TokenStream) -> bool {
+            let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+            for (at, tree) in trees.iter().enumerate() {
+                let TokenTree::Group(group) = tree else {
+                    continue;
+                };
+                if group.delimiter() == Delimiter::Parenthesis && at > 0 {
+                    let head = if matches!(&trees[at - 1], TokenTree::Punct(bang) if bang.as_char() == '!')
+                        && at > 1
+                    {
+                        &trees[at - 2]
+                    } else {
+                        &trees[at - 1]
+                    };
+                    if let TokenTree::Ident(ident) = head {
+                        if ident == "cfg" && feature_terms(&group.stream(), false).0 {
+                            return true;
+                        }
+                        if ident == "cfg_attr" && names_feature(&group.stream()) {
+                            return true;
+                        }
+                    }
+                }
+                if feature_turns_on_code(&group.stream()) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        /// `node`'s tokens — for an item, its outer attributes included; for a
+        /// `syn::File`, its inner attributes and items — taken from the parsed
+        /// node itself rather than by re-lexing the source slice its span
+        /// covers, which breaks on CRLF line endings and a byte order mark.
+        fn tokens_of(node: &impl ToTokens) -> TokenStream {
+            node.to_token_stream()
+        }
+
+        /// Whether `source` holds test code that only the feature-on build
+        /// compiles. `gated_file` is true when the file is reached through at
+        /// least one test gate (a `#[cfg(test)] mod x;` elsewhere), and then
+        /// everything in it is treated as test code: a feature-gated
+        /// production item in such a file is counted as hooks-only test code,
+        /// an over-report on the safe side.
+        ///
+        /// Test code is what `check-module-size` calls test-gated: an item
+        /// under `#[test]`, `#[tokio::test]` or a test-only `#[cfg(..)]`, and
+        /// everything inside one, macro bodies included. Inside it, any cfg the
+        /// feature turns on counts, down to a single statement. Test code
+        /// inside a non-test item that the feature turns on counts as well.
+        /// An external `mod x;` the feature turns on counts without its file
+        /// being read: the module walk records test gates only, so whether that
+        /// file holds tests is not known here, and it is assumed that it does.
+        fn has_hooks_only_test_code(source: &str, gated_file: bool) -> bool {
+            let file = syn::parse_file(source).expect("source parses");
+            let gated =
+                gated_file || attrs_are_test_gated(&file.attrs).expect("file attributes parse");
+            let in_feature = file
+                .attrs
+                .iter()
+                .any(|attr| feature_turns_on_code(&tokens_of(attr)));
+            items_have_hooks_only_test_code(&file.items, gated, in_feature)
+        }
+
+        fn items_have_hooks_only_test_code(items: &[Item], gated: bool, in_feature: bool) -> bool {
+            items.iter().any(|item| {
+                let attrs = item_attrs(item);
+                let test = gated || attrs_are_test_gated(attrs).expect("attributes parse");
+                if test {
+                    return in_feature || feature_turns_on_code(&tokens_of(item));
+                }
+                let in_feature = in_feature
+                    || attrs
+                        .iter()
+                        .any(|attr| feature_turns_on_code(&tokens_of(attr)));
+                match item {
+                    Item::Mod(module) => match &module.content {
+                        Some((_, inner)) => {
+                            items_have_hooks_only_test_code(inner, false, in_feature)
+                        }
+                        None => in_feature,
+                    },
+                    Item::Impl(imp) => imp.items.iter().any(|member: &ImplItem| {
+                        attrs_are_test_gated(impl_item_attrs(member)).expect("attributes parse")
+                            && (in_feature || feature_turns_on_code(&tokens_of(member)))
+                    }),
+                    Item::Trait(tr) => tr.items.iter().any(|member: &TraitItem| {
+                        attrs_are_test_gated(trait_item_attrs(member)).expect("attributes parse")
+                            && (in_feature || feature_turns_on_code(&tokens_of(member)))
+                    }),
+                    _ => false,
+                }
+            })
+        }
+
+        /// Every workspace package with test code only the feature-on build
+        /// compiles, found by walking each package's module tree the way
+        /// `check-module-size` does.
+        fn crates_with_hooks_only_tests(packages: &[ReachedPackage]) -> BTreeSet<String> {
+            packages
+                .iter()
+                .filter(|(_, files)| {
+                    files.iter().any(|(file, gated)| {
+                        let source = std::fs::read_to_string(file)
+                            .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
+                        has_hooks_only_test_code(&source, *gated)
+                    })
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        }
+
+        /// Every workspace package whose sources hold a cfg naming the feature
+        /// in either polarity: its feature-on and feature-off builds compile
+        /// different code, so both have to be linted.
+        fn crates_with_hooks_seams(packages: &[ReachedPackage]) -> BTreeSet<String> {
+            packages
+                .iter()
+                .filter(|(_, files)| {
+                    files.iter().any(|(file, _)| {
+                        let source = std::fs::read_to_string(file)
+                            .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
+                        source_names_feature_in_a_cfg(&source)
+                    })
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        }
+
+        /// Whether the Rust file `source` holds a `cfg(..)`, `cfg!(..)` or
+        /// `cfg_attr(..)` naming the feature, in either polarity. It goes
+        /// through `syn::parse_file`, as the item scanner does, so the two
+        /// scanners accept the same input. Lexing the raw text would also drop
+        /// a byte order mark; what differs is a shebang line, which
+        /// `parse_file` drops and raw lexing fails on when it is not valid Rust
+        /// tokens. `parse_file` is also stricter (it needs valid items), which
+        /// costs nothing here: `reached_source_files` has already parsed every
+        /// listed file with it.
+        fn source_names_feature_in_a_cfg(source: &str) -> bool {
+            names_feature_in_a_cfg(&tokens_of(&syn::parse_file(source).expect("source parses")))
+        }
+
+        /// Whether `tokens` hold a `cfg(..)`, `cfg!(..)` or `cfg_attr(..)`
+        /// naming the feature, in either polarity.
+        fn names_feature_in_a_cfg(tokens: &TokenStream) -> bool {
+            let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+            trees.iter().enumerate().any(|(at, tree)| {
+                let TokenTree::Group(group) = tree else {
+                    return false;
+                };
+                let head = trees[..at].iter().rev().find(
+                    |t| !matches!(t, TokenTree::Punct(bang) if bang.as_char() == '!'),
+                );
+                let is_cfg = group.delimiter() == Delimiter::Parenthesis
+                    && matches!(head, Some(TokenTree::Ident(ident)) if ident == "cfg" || ident == "cfg_attr");
+                (is_cfg && names_feature(&group.stream()))
+                    || names_feature_in_a_cfg(&group.stream())
+            })
+        }
+
+        /// The features `rocm`'s own `e2e-test-hooks` feature turns on in
+        /// other packages, as `package/feature` entries.
+        fn rocm_hooks_feature_entries() -> Vec<String> {
+            let manifest = std::fs::read_to_string(repo_root().join("apps/rocm/Cargo.toml"))
+                .expect("apps/rocm/Cargo.toml is readable");
+            let manifest: toml::Table = manifest.parse().expect("apps/rocm/Cargo.toml parses");
+            manifest["features"][FEATURE]
+                .as_array()
+                .expect("rocm defines an `e2e-test-hooks` feature list")
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_str()
+                        .expect("a feature entry is a string")
+                        .to_owned()
+                })
+                .collect()
+        }
+
+        /// The command that runs `krate`'s tests with the feature on, matched
+        /// whole against a step's `run:` value, so an appended `|| true`, a
+        /// `--no-run`, a filter that selects nothing or a narrower target
+        /// fails the match. rocm-core's step names its own feature
+        /// unqualified and passes `--lib`, so rocm-core's integration tests
+        /// under `tests/` do not run with the feature. #510 added that step to
+        /// run rocm-core's lib tests with the feature. Every other crate takes
+        /// the plain form.
+        fn hooks_test_command(krate: &str) -> String {
+            match krate {
+                "rocm-core" => {
+                    format!("cargo nextest run --locked -p rocm-core --lib --features {FEATURE}")
+                }
+                _ => format!("cargo nextest run --locked -p {krate} --features {krate}/{FEATURE}"),
+            }
+        }
+
+        /// The clippy command that lints the workspace with the feature on.
+        fn hooks_clippy_command() -> String {
+            format!(
+                "cargo clippy --locked --workspace --all-targets --features rocm/{FEATURE} \
+                 -- -D warnings"
+            )
+        }
+
+        /// Whether `step`'s own `run:` value, comments removed and folded onto
+        /// one line, is exactly `command`. Only the `run:` key is read, so a
+        /// step whose name or comment quotes the command does not match, and a
+        /// multi-line script folds into something longer than one command.
+        fn runs_exactly(step: &str, command: &str) -> bool {
+            let item_indent = indent_of(step.lines().next().expect("a step has a first line"));
+            yaml_value_at(step, item_indent + 2, "run").as_deref() == Some(command)
+        }
+
+        /// A step's own `if:`, folded onto one line.
+        fn step_if(step: &str) -> Option<String> {
+            let item_indent = indent_of(step.lines().next().expect("a step has a first line"));
+            yaml_value_at(step, item_indent + 2, "if")
+        }
+
+        /// Every crate with test code behind `e2e-test-hooks` has its tests
+        /// run with the feature on, and the clippy job lints the workspace
+        /// both with the feature off and with it on, reaching every crate that
+        /// has a seam.
+        ///
+        /// A test step's `run:` must be exactly [`hooks_test_command`] for the
+        /// crate, under exactly the selection gate the other affected-crate
+        /// steps use, and must not be made advisory. The two clippy commands
+        /// are matched whole against a step's `run:` the same way.
+        ///
+        /// The crates are found through each package's library, binary,
+        /// proc-macro and build-script module trees, the ones
+        /// `check-module-size` walks.
+        /// Integration tests under a crate's `tests/` directory are not read,
+        /// so a test there behind the feature is not checked.
+        #[test]
+        fn ci_lints_and_tests_every_crate_with_e2e_test_hooks_gated_tests() {
+            let packages = reached_source_files().expect("the workspace module tree can be walked");
+            let crates = crates_with_hooks_only_tests(&packages);
+            for expected in ["rocm", "rocm-core"] {
+                assert!(
+                    crates.contains(expected),
+                    "`{expected}` is missing from the crates with tests behind `{FEATURE}`, \
+                     {crates:?}: either the scan has stopped seeing them (fix the scan) or the \
+                     crate's last such test was removed (drop it from this list)"
+                );
+            }
+
+            let ci = read_workflow("ci.yml");
+            let test_steps = job_steps(&ci_job(&ci, "test")).expect("the test job has steps");
+            for krate in &crates {
+                let command = hooks_test_command(krate);
+                let running: Vec<&(String, String)> = test_steps
+                    .iter()
+                    .filter(|(_, step)| runs_exactly(step, &command))
+                    .collect();
+                assert!(
+                    !running.is_empty(),
+                    "`{krate}` has tests that exist only with `{FEATURE}`, so the `test` job \
+                     needs a step whose `run:` is exactly `{command}`; without one they are \
+                     compiled by the feature-on clippy step but never run"
+                );
+                let gate = selection_gate(krate);
+                assert!(
+                    running.iter().any(|(_, step)| {
+                        step_if(step).as_deref() == Some(gate.as_str())
+                            && !step_keys(step).iter().any(|key| key == "continue-on-error")
+                    }),
+                    "a step running `{krate}`'s `{FEATURE}` tests must have exactly \
+                     `if: {gate}` (so it runs whenever `{krate}` is affected) and no \
+                     `continue-on-error`; found {:?}",
+                    running.iter().map(|(name, _)| name).collect::<Vec<_>>()
+                );
+            }
+
+            let clippy_steps = job_steps(&ci_job(&ci, "clippy")).expect("the clippy job has steps");
+            for command in [
+                "cargo clippy --locked --workspace --all-targets -- -D warnings".to_owned(),
+                hooks_clippy_command(),
+            ] {
+                assert!(
+                    clippy_steps.iter().any(|(_, step)| {
+                        runs_exactly(step, &command)
+                            && step_if(step).as_deref()
+                                == Some("needs.changes.outputs.rust == 'true'")
+                            && !step_keys(step).iter().any(|key| key == "continue-on-error")
+                    }),
+                    "the clippy job must run `{command}` whenever Rust changed, with no \
+                     `continue-on-error`: the feature-off and feature-on runs each lint code the \
+                     other never compiles"
+                );
+            }
+
+            let seams = crates_with_hooks_seams(&packages);
+            for expected in ["rocm", "rocm-core", "rocm-engine-lemonade"] {
+                assert!(
+                    seams.contains(expected),
+                    "`{expected}` is missing from the crates with code behind `{FEATURE}`, \
+                     {seams:?}: either the seam scan has stopped seeing it (fix the scan) or the \
+                     crate's last such code was removed (drop it from this list)"
+                );
+            }
+            let enabled = rocm_hooks_feature_entries();
+            for krate in seams {
+                assert!(
+                    krate == "rocm" || enabled.contains(&format!("{krate}/{FEATURE}")),
+                    "`{krate}` has code behind `{FEATURE}`, but `rocm/{FEATURE}` does not turn \
+                     on `{krate}/{FEATURE}`, so the feature-on clippy step never lints it; add \
+                     `{krate}/{FEATURE}` to rocm's `{FEATURE}` feature list, or, if rocm does not \
+                     depend on `{krate}`, give the clippy job a feature-on run that reaches it and \
+                     teach this check to accept that run"
+                );
+            }
+        }
+
+        fn test_code(source: &str) -> bool {
+            has_hooks_only_test_code(source, false)
+        }
+
+        #[test]
+        fn a_feature_gated_test_is_found() {
+            assert!(test_code(
+                "#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"e2e-test-hooks\")]\n    #[test]\n    fn t() {}\n}\n"
+            ));
+            assert!(test_code(
+                "#[cfg(all(feature = \"e2e-test-hooks\", target_os = \"linux\"))]\n#[tokio::test]\nasync fn t() {}\n"
+            ));
+        }
+
+        #[test]
+        fn a_test_gated_on_the_feature_being_off_is_not_found() {
+            assert!(!test_code(
+                "#[cfg(test)]\nmod tests {\n    #[cfg(not(feature = \"e2e-test-hooks\"))]\n    #[test]\n    fn t() {}\n}\n"
+            ));
+            assert!(!test_code(
+                "#[cfg(test)]\nmod tests {\n    #[cfg(not(any(unix, feature = \"e2e-test-hooks\")))]\n    #[test]\n    fn t() {}\n}\n"
+            ));
+        }
+
+        #[test]
+        fn a_doubly_negated_feature_counts_as_on() {
+            assert!(test_code(
+                "#[cfg(not(not(feature = \"e2e-test-hooks\")))]\n#[test]\nfn t() {}\n"
+            ));
+        }
+
+        /// A gated module, a gated statement inside an ungated test, a
+        /// `cfg_attr` in either polarity, a `cfg!` and a gated helper inside
+        /// the test module all change what the feature-on build tests.
+        #[test]
+        fn gating_below_or_around_the_test_fn_is_found() {
+            for source in [
+                "#[cfg(all(test, feature = \"e2e-test-hooks\"))]\nmod hooks {\n    #[test]\n    fn t() {}\n}\n",
+                "#[cfg(feature = \"e2e-test-hooks\")]\nmod hooks {\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn t() {}\n    }\n}\n",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        #[cfg(feature = \"e2e-test-hooks\")]\n        {\n            assert!(true);\n        }\n    }\n}\n",
+                "#[cfg(test)]\nmod tests {\n    #[cfg_attr(not(feature = \"e2e-test-hooks\"), ignore)]\n    #[test]\n    fn t() {}\n}\n",
+                "#[cfg(test)]\nmod tests {\n    #[cfg_attr(feature = \"e2e-test-hooks\", ignore)]\n    #[test]\n    fn t() {}\n}\n",
+                "#[test]\nfn t() {\n    if cfg!(feature = \"e2e-test-hooks\") {}\n}\n",
+                "#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"e2e-test-hooks\")]\n    use std::env;\n}\n",
+                "#[cfg(feature = \"e2e-test-hooks\")]\nmod hooks;\n",
+            ] {
+                assert!(test_code(source), "not found in:\n{source}");
+            }
+        }
+
+        /// Each shape below reaches feature-on test code through one branch of
+        /// the scanner: a test-gated member of an impl or a trait that names
+        /// the feature itself, a plain test member of an impl or a trait the
+        /// feature gates, a file whose own `#![cfg(test)]` makes it test code,
+        /// and a file whose own `#![cfg(feature = ..)]` puts every test in it
+        /// behind the feature.
+        #[test]
+        fn impl_and_trait_members_and_inner_file_attributes_are_found() {
+            for (branch, source) in [
+                (
+                    "impl member",
+                    "struct S;\nimpl S {\n    #[cfg(all(test, feature = \"e2e-test-hooks\"))]\n    fn helper() {}\n}\n",
+                ),
+                (
+                    "trait member",
+                    "trait T {\n    #[cfg(all(test, feature = \"e2e-test-hooks\"))]\n    fn helper() {}\n}\n",
+                ),
+                (
+                    "test member of a feature-gated impl",
+                    "struct S;\n#[cfg(feature = \"e2e-test-hooks\")]\nimpl S {\n    #[cfg(test)]\n    fn helper() {}\n}\n",
+                ),
+                (
+                    "test member of a feature-gated trait",
+                    "#[cfg(feature = \"e2e-test-hooks\")]\ntrait T {\n    #[cfg(test)]\n    fn helper() {}\n}\n",
+                ),
+                (
+                    "inner #![cfg(test)]",
+                    "#![cfg(test)]\n#[cfg(feature = \"e2e-test-hooks\")]\npub fn plant() {}\n",
+                ),
+                (
+                    "inner feature attribute",
+                    "#![cfg(feature = \"e2e-test-hooks\")]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
+                ),
+            ] {
+                assert!(test_code(source), "{branch} not found in:\n{source}");
+            }
+        }
+
+        /// A Windows checkout gives `xtask/` and `tests/` CRLF line endings,
+        /// and a file can open with a byte order mark. Neither may make the
+        /// item scanner, [`has_hooks_only_test_code`], panic or change its
+        /// answer: a doc comment's span ends after the `\r` of its line
+        /// ending, and `syn::parse_file` strips a BOM before it records
+        /// offsets, so re-lexing a slice of the source by an item's span breaks
+        /// on both.
+        #[test]
+        fn crlf_line_endings_and_a_byte_order_mark_do_not_change_the_answer() {
+            let gated = "//! Inner docs.\n/// Outer docs.\nfn seam() {}\n#[cfg(test)]\nmod tests {\n    \
+                         /// A test.\n    #[cfg(feature = \"e2e-test-hooks\")]\n    #[test]\n    fn t() {}\n}\n";
+            let plain = gated.replace("#[cfg(feature = \"e2e-test-hooks\")]", "");
+            for (source, expected) in [(gated.to_owned(), true), (plain, false)] {
+                for variant in [
+                    source.replace('\n', "\r\n"),
+                    format!("\u{feff}{source}"),
+                    format!("\u{feff}{}", source.replace('\n', "\r\n")),
+                ] {
+                    assert_eq!(test_code(&variant), expected, "{variant:?}");
+                }
+            }
+        }
+
+        /// Everything in a file only test builds reach is test code.
+        #[test]
+        fn a_gated_helper_in_a_test_only_file_is_found() {
+            let source = "#[cfg(feature = \"e2e-test-hooks\")]\npub fn plant() {}\n";
+            assert!(has_hooks_only_test_code(source, true));
+            assert!(!has_hooks_only_test_code(source, false));
+        }
+
+        /// Production seams, the feature named in a string or a comment, and
+        /// a different feature are not test code behind this one.
+        #[test]
+        fn production_seams_strings_and_other_features_are_not_found() {
+            for source in [
+                "#[cfg(feature = \"e2e-test-hooks\")]\nfn seam() {}\n",
+                "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let _ = \"#[cfg(feature = \\\"e2e-test-hooks\\\")]\";\n    }\n}\n",
+                "#[cfg(test)]\nmod tests {\n    // #[cfg(feature = \"e2e-test-hooks\")]\n    #[test]\n    fn t() {}\n}\n",
+                "#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"other-hooks\")]\n    #[test]\n    fn t() {}\n}\n",
+            ] {
+                assert!(!test_code(source), "wrongly found in:\n{source}");
+            }
+        }
+
+        #[test]
+        fn the_seam_scan_sees_either_polarity_and_nothing_else() {
+            let seam = source_names_feature_in_a_cfg;
+            assert!(seam(
+                "#[cfg(not(feature = \"e2e-test-hooks\"))]\nfn f() {}\n"
+            ));
+            assert!(seam(
+                "fn f() -> bool { cfg!(feature = \"e2e-test-hooks\") }\n"
+            ));
+            assert!(seam(
+                "#[cfg_attr(feature = \"e2e-test-hooks\", allow(dead_code))]\nfn f() {}\n"
+            ));
+            assert!(seam("#![cfg(feature = \"e2e-test-hooks\")]\nfn f() {}\n"));
+            assert!(seam(
+                "#![cfg_attr(not(feature = \"e2e-test-hooks\"), allow(dead_code))]\nfn f() {}\n"
+            ));
+            assert!(!seam(
+                "fn f() -> &'static str { \"feature = e2e-test-hooks\" }\n"
+            ));
+            assert!(!seam(
+                "#[doc = \"cfg(feature = \\\"e2e-test-hooks\\\")\"]\nfn f() {}\n"
+            ));
+        }
+
+        /// The seam scan reads a file with CRLF line endings, a byte order mark,
+        /// or a shebang line, and answers as it does for the plain text. Each
+        /// variant is written to a file and handed to [`crates_with_hooks_seams`],
+        /// so the test drives the same read-and-parse path the contract runs on
+        /// the workspace. The shebang rows hold an unterminated `"`, which is
+        /// not valid Rust tokens: they are the rows lexing the raw file would
+        /// fail on. The CRLF and byte-order-mark rows pin parity with the item
+        /// scanner, which reads the same variants.
+        #[test]
+        fn the_seam_scan_reads_crlf_bom_and_shebang_sources() {
+            let seam =
+                "//! Docs.\n/// Doc.\n#[cfg(not(feature = \"e2e-test-hooks\"))]\nfn f() {}\n";
+            let plain = seam.replace("e2e-test-hooks", "other-hooks");
+            let dir = tempfile::tempdir().expect("a scratch dir");
+            for (source, expected) in [(seam.to_owned(), true), (plain, false)] {
+                for variant in [
+                    source.clone(),
+                    source.replace('\n', "\r\n"),
+                    format!("\u{feff}{source}"),
+                    format!("\u{feff}{}", source.replace('\n', "\r\n")),
+                    format!("#!/bin/sh -c \"x\n{source}"),
+                ] {
+                    let file = dir.path().join("lib.rs");
+                    std::fs::write(&file, &variant).expect("write the fixture");
+                    let packages: Vec<ReachedPackage> =
+                        vec![("demo".to_owned(), vec![(file, false)])];
+                    assert_eq!(
+                        crates_with_hooks_seams(&packages).contains("demo"),
+                        expected,
+                        "{variant:?}"
+                    );
+                }
+            }
+        }
+
+        /// A step named after `command`, with `run` as its `run:` line.
+        fn step_named_for(command: &str, run: &str) -> String {
+            format!(
+                "      - name: {command}\n        # {command}\n        if: x\n        run: {run}\n"
+            )
+        }
+
+        /// The test step matcher takes only the exact command as the whole
+        /// `run:` value, and rejects every row below for not being that one
+        /// command. Some rows would keep the step green while its tests do not
+        /// run or a failure does not fail it (`|| true`, `--no-run`, an
+        /// `echo`); a `-E` filter narrows which tests run, and `--lib` changes
+        /// which targets are selected; the `set +e` script would still fail
+        /// with the command, since a script's status is its last command's,
+        /// but the check does not reason about scripts, so it accepts only the
+        /// command on its own. The command is still accepted with a trailing
+        /// comment, or alone under any block header.
+        #[test]
+        fn the_test_step_matcher_takes_only_the_exact_command() {
+            let rocm = hooks_test_command("rocm");
+            assert_eq!(
+                rocm,
+                "cargo nextest run --locked -p rocm --features rocm/e2e-test-hooks"
+            );
+            for run in [
+                rocm.clone(),
+                format!("{rocm} # why"),
+                format!("|\n          {rocm}"),
+                format!(">-\n          {rocm}"),
+                format!("|-\n          {rocm}"),
+                format!(">\n          {rocm}"),
+                format!("|+\n          {rocm}"),
+                format!("|2\n          {rocm}"),
+                format!(">2-\n          {rocm}"),
+            ] {
+                assert!(
+                    runs_exactly(&step_named_for(&rocm, &run), &rocm),
+                    "rejected `run: {run}`"
+                );
+            }
+            for run in [
+                format!("{rocm} || true"),
+                rocm.replace("run --locked", "run --no-run --locked"),
+                format!("{rocm} -E 'not test(/./)'"),
+                rocm.replace("-p rocm ", "-p rocm --lib "),
+                "echo skipped".to_owned(),
+                format!("echo {rocm}"),
+                format!("|\n          set +e\n          {rocm}"),
+            ] {
+                assert!(
+                    !runs_exactly(&step_named_for(&rocm, &run), &rocm),
+                    "accepted `run: {run}`"
+                );
+            }
+        }
+
+        /// The clippy commands go through the same matcher: an appended
+        /// `|| true`, an `echo` in place of the command, and a dropped
+        /// `--features` are each rejected.
+        #[test]
+        fn the_clippy_step_matcher_takes_only_the_exact_command() {
+            let clippy = hooks_clippy_command();
+            assert!(runs_exactly(&step_named_for(&clippy, &clippy), &clippy));
+            for run in [
+                format!("{clippy} || true"),
+                "echo skipped".to_owned(),
+                clippy.replace(&format!(" --features rocm/{FEATURE}"), ""),
+            ] {
+                assert!(
+                    !runs_exactly(&step_named_for(&clippy, &run), &clippy),
+                    "accepted `run: {run}`"
+                );
+            }
+        }
+
+        #[test]
+        fn the_selection_gate_is_the_rocm_core_steps() {
+            let ci = read_workflow("ci.yml");
+            let steps = job_steps(&ci_job(&ci, "test")).expect("the test job has steps");
+            let (_, step) = steps
+                .iter()
+                .find(|(name, _)| name == "Test rocm-core with e2e-test-hooks")
+                .expect("the rocm-core step exists");
+            assert_eq!(step_if(step), Some(selection_gate("rocm-core")));
+        }
     }
 }

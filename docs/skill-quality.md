@@ -18,7 +18,7 @@ as an engagement figure.
 ## Where it is graded
 
 Not in this repository. The `skill-evals` job in [`ci.yml`](../.github/workflows/ci.yml)
-runs skillscope's `structural` check only: it makes no model calls and is advisory.
+runs skillgauge's `structural` check only: it makes no model calls and is advisory.
 `routing` and `behavioral` make paid model calls and need a credential this repository
 does not hold, so they run in [`amd/skills`](https://github.com/amd/skills), which
 vendors this skill and pays for the runs:
@@ -27,7 +27,7 @@ vendors this skill and pays for the runs:
 2. `amd/skills`' nightly `federate-skills` workflow notices that the folder's contents
    changed and opens a pull request titled "Bump `rocm-doctor` to `<commit>`". The
    vendored folder's `.federated.json` records the source commit and a content hash.
-3. Its `evals` workflow runs [skillscope](https://github.com/amd/skillscope) on that
+3. Its `evals` workflow runs [skillgauge](https://github.com/amd/skillgauge) on that
    pull request: `behavioral` for the skill, on Linux and on Windows, and `routing`
    when the skill is in the workflow's `routing_room`.
 4. The result is the run's job summary.
@@ -100,7 +100,7 @@ A figure is only comparable with another when the same things were graded:
 | Pin | Where it is recorded |
 | --- | --- |
 | The skill | `.federated.json` in the vendored folder: source commit and a content hash of the folder. The dataset is part of the folder, so a changed dataset changes the hash. |
-| The harness | The ref on the `uses: amd/skillscope/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
+| The harness | The ref on the `uses: amd/skillgauge/...` line in `amd/skills`' `evals.yml`. Some routing cases ship inside the harness package, so changing the harness changes the denominator. |
 | The model and effort | The summary line (`on opus (effort high)`). CI forces the model, and the effort is `high`. |
 
 To read a run, open the bump pull request for the version of the skill you care about,
@@ -141,6 +141,41 @@ review and may decline:
 - **A kept series.** Have the report uploaded as an artifact, or collected from the
   run, so two runs from different dates can be compared without reconstructing them.
 
+## Eval replays
+
+A case with a directory under
+[`evals/fixtures/`](../skills/rocm-doctor/evals/fixtures/) is graded against a
+replayed `rocm`: [`evals/hooks.py`](../skills/rocm-doctor/evals/hooks.py) says what
+the stub answers and refuses, and
+[`xtask/src/eval_fixtures.rs`](../xtask/src/eval_fixtures.rs) how the recordings are
+generated, including the `host` and `apply` fields. What a contributor does with them:
+
+- **After a change to the failure catalog or to what `rocm diagnose` or
+  `rocm fix --json` prints**, including one that arrived with a rebase, run
+  `cargo xtask eval-fixtures` and commit the result; `--check` (run by CI and by
+  `cargo test -p xtask`) names what is stale. Read the diff: it must be only that
+  change, since a changed recording is output the skill is now graded against. When
+  `the_premise_a_judged_case_rests_on_is_what_its_replay_records` then fails,
+  re-derive the premise from the new replay rather than loosening the assertion.
+- **To add a case**, add it to
+  [`evals/fixtures/cases.json`](../skills/rocm-doctor/evals/fixtures/cases.json), run
+  the command, and add the same id to
+  [`evals/evals.json`](../skills/rocm-doctor/evals/evals.json). The check fails when
+  the id is not in `evals.json`, when the symptom's text before its first `:` is not in
+  the case's prompt, or when a fixture directory has no case; the command never
+  deletes a directory, so remove one by hand. What an older CLI printed cannot be
+  generated and lives in `evals/fixtures/recorded/`.
+- **Name no operating system in a prompt** whose answer does not depend on it: a
+  prompt that said "on Linux" made the agent on a Windows host decline to run the CLI.
+  A case that cannot pass on Windows says why in its `note` in `evals.json`.
+
+Limits: a replay grades how the agent reads and relays an answer about a typed host,
+not whether the CLI is right about a real machine, and it gives the same `diagnose`
+answer whatever `--symptom` is. On Windows, `test_hooks.py` exercises the launcher only
+from paths without spaces or parentheses, and not the agent's own shell. On a machine
+with a real `rocm` installed, the agent's shell can find it before the stub, so a
+missed `logs_contain` pin with otherwise expected behaviour is that, not a regression.
+
 ## Reading a change
 
 - **The sample is small.** With a handful of behavioral cases, one case is a large step.
@@ -158,6 +193,6 @@ review and may decline:
   read, the question the skill asks when the examination finds no AMD GPU, or that
   nothing is applied before the user said OK. The recordings describe a typed host, not a
   real machine, so even there a rise does not mean users get fixed faster. See
-  [Doctor Skill Eval Replays](testing.md#doctor-skill-eval-replays).
+  [Eval replays](#eval-replays).
 - **Editing the dataset moves the figures.** A changed content hash between two runs
   means the scenario set may have changed; look at that diff before comparing them.

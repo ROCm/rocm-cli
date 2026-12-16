@@ -44,9 +44,10 @@ pub fn exe_label(cmd: &str) -> &str {
 ///
 /// A copy of `rocm_core::posix_shell_quote`, which the CLI's `shell_quote` and
 /// the remote `ssh` command line use: this crate may not depend on `rocm-core`
-/// (`xtask/src/crate_edges.rs` forbids `rocm-dash-tui -> rocm-core`). Two
-/// tests in `apps/rocm/src/shell_quote.rs`, the one crate that can reach
-/// both, hold the two to the same output — a walk over every ASCII character
+/// at run time (`xtask/src/crate_edges.rs` forbids `rocm-dash-tui ->
+/// rocm-core`; its tests may, for their scratch directories). Two tests in
+/// `apps/rocm/src/shell_quote.rs`, the one crate whose own code reaches both,
+/// hold the two to the same output — a walk over every ASCII character
 /// and a property test over hostile values — so these
 /// approval previews and the quit prompt's `rocm services stop` lines cannot
 /// drift from the CLI's.
@@ -329,20 +330,14 @@ mod tests {
     /// changes.
     #[cfg(unix)]
     fn words_a_real_shell_reads(line: &str) -> Vec<String> {
-        static GLOB_BAIT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let dir = GLOB_BAIT.get_or_init(|| {
-            let dir = std::env::temp_dir()
-                .join(format!("rocm-dash-quote-glob-bait-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("create glob-bait dir");
-            for name in ["a", "1"] {
-                std::fs::write(dir.join(name), b"").expect("create glob-bait file");
-            }
-            dir
-        });
+        let dir = rocm_core::test_scratch::TestRoot::new("rocm-dash-quote-glob-bait");
+        for name in ["a", "1"] {
+            std::fs::write(dir.join(name), b"").expect("create glob-bait file");
+        }
         let output = std::process::Command::new(TEST_SH)
             .arg("-c")
             .arg(format!("printf '%s\\0' {line}"))
-            .current_dir(dir)
+            .current_dir(&dir)
             .env("HOME", "/nonexistent/rocm-dash-quote-home")
             .output()
             .expect("sh should run");

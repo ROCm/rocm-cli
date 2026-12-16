@@ -26,15 +26,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 thread_local! {
-    /// Set while rendering `--json` output, whose "single compact JSON line"
-    /// contract [`progress_line`] and the managed-Python installer would
-    /// otherwise break by writing extra lines to stdout ahead of the JSON.
+    /// Set while work runs that must not write to stdout ahead of a command's
+    /// own output, such as the `--json` rendering and the startup update check.
+    /// [`progress_line`] and the managed-Python installer would otherwise add
+    /// lines before the JSON document.
     static SUPPRESS_PROGRESS_OUTPUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// RAII guard that silences [`progress_line`] and redirects managed-Python
 /// installer output away from stdout for its lifetime, restoring the prior
-/// state on drop (so nested callers compose correctly).
+/// state on drop (so nested callers compose correctly). The flag is per thread:
+/// a line written from another thread is not silenced.
 pub(super) struct SuppressProgressOutput {
     previous: bool,
 }
@@ -440,27 +442,15 @@ pub(super) fn extract_tarball_and_discard_archive(
 mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
-    use std::path::PathBuf;
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("therock")
-            .join(format!(
-                "rocm-cli-process-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-process-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

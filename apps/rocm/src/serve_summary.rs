@@ -77,6 +77,14 @@ pub(crate) struct DeploymentSummary {
     /// neither a caller nor a test may read a missing row as a failure to
     /// select a device.
     pub device: Option<String>,
+    /// The ROCm version Lemonade pinned for the engine's GPU backend, from the service's
+    /// record, which holds what the engine published when it reported the server
+    /// ready. Rendered as the `backend ROCm` row so the runtime inference runs on is
+    /// stated, and a backend that fell back to another version than the active ROCm
+    /// runtime's is not mistaken for it (ROCMAI-790). `None` renders no row: the
+    /// engine has not published one, which is every engine without a
+    /// ROCm-version-pinned backend and a server that is not ready yet.
+    pub backend_rocm_version: Option<String>,
     /// True when an equivalent server was already running and nothing was spawned.
     pub already_running: bool,
     pub metrics: SmokeMetrics,
@@ -118,9 +126,11 @@ pub(crate) enum SmokeOutcome {
     /// The smoke test could not complete: a transport error, an HTTP error
     /// status, a parse error, an error reported in-band as a `data:` payload in a
     /// 200 stream, a chunked or `Content-Length` stream cut short, or
-    /// a failure in the provider plumbing around the request (finding the ready
-    /// service, writing the audit event after the stream). Carries a one-line
-    /// reason. It does not by itself prove the engine failed.
+    /// a failure in the provider plumbing around the request (the ones
+    /// [`run_smoke_test`] lists). Carries a one-line
+    /// reason. It does not by itself prove the engine failed. The README's
+    /// "Model serving" section restates these causes for users: change both
+    /// together.
     Failed(String),
 }
 
@@ -138,15 +148,24 @@ impl SmokeOutcome {
 const SMOKE_FAILURE_MAX_CHARS: usize = 200;
 
 /// Reduces an error message to one printable line. On the smoke-test path the
-/// engine-controlled text in it is the HTTP status line, reason phrase included
-/// (the local provider reports `local provider returned {status_line}`, not the
-/// response body), and the chunk-size line it quotes when a chunked body is
-/// malformed (`invalid local provider chunk size`), so it is untrusted. Terminal
-/// escape sequences and any control or Unicode format character (a bidi override,
-/// a zero-width mark) are dropped, line breaks and runs of whitespace become a
-/// single space, backticks become apostrophes (the note quotes its own command in
-/// backticks, and the reason must not add a second one), and the result is
-/// length-capped.
+/// engine-controlled text in it is the HTTP status line, reason phrase included,
+/// the refusal body the local provider now reports after it (`local provider
+/// returned {status_line}: {body}`, ROCMAI-1407), and the chunk-size line it
+/// quotes when a chunked body is malformed (`invalid local provider chunk
+/// size`), so it is untrusted. Terminal escape sequences and any control or
+/// Unicode format character (a bidi override, a zero-width mark) are dropped,
+/// line breaks and runs of whitespace become a single space, backticks become
+/// apostrophes (the note quotes its own command in backticks, and the reason
+/// must not add a second one), and the result is length-capped — which is what
+/// makes a refusal body read straight off the socket safe to show here.
+///
+/// The one thing reaching here that is *not* engine-controlled is the
+/// plain-language context-overflow rewrite `explain_chat_error` puts in place
+/// of the refusal before this path ever sees the error (ROCMAI-1407). With
+/// real token counts that sentence is 247 characters, so the cap cut it
+/// mid-word and took the whole remedy clause with it — the half a reader acts
+/// on. It is our own text and bounded by construction, so it is kept whole;
+/// everything else is still capped.
 fn one_line_reason(raw: &str) -> String {
     // The escape scanner, not this function, decides where a line break falls:
     // turning breaks into spaces first would let a cut-off escape sequence take
@@ -157,6 +176,9 @@ fn one_line_reason(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .replace('`', "'");
+    if rocm_dash_core::chat_error::is_context_overflow_message(&collapsed) {
+        return collapsed;
+    }
     if collapsed.chars().count() > SMOKE_FAILURE_MAX_CHARS {
         let mut cut: String = collapsed.chars().take(SMOKE_FAILURE_MAX_CHARS).collect();
         cut.push_str("...");
@@ -234,6 +256,10 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
         .device
         .as_deref()
         .map(|device| ("device", device.to_owned()));
+    let backend_rocm_row = summary
+        .backend_rocm_version
+        .as_deref()
+        .map(|version| ("backend ROCm", version.to_owned()));
 
     let anthropic_rows: Vec<(&str, String)> = summary
         .anthropic_endpoint
@@ -255,6 +281,7 @@ pub(crate) fn render_summary(summary: &DeploymentSummary) -> String {
             ("engine", summary.engine.clone()),
         ],
         device_row.into_iter().collect(),
+        backend_rocm_row.into_iter().collect(),
         model_rows,
         vec![("endpoint", summary.chat_endpoint.clone())],
         anthropic_rows,
@@ -357,7 +384,11 @@ pub(crate) fn serve_failed_to_become_ready(status: &str) -> bool {
 /// earlier OOM for a later one), matching the `rocm diagnose` vLLM-OOM entry it
 /// then routes the user to. It shares
 /// [`rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT`] verbatim with the pre-launch
-/// low-VRAM note so both surfaces point at the same fix.
+/// low-VRAM note so both surfaces point at the same fix, for a launch that ran
+/// with vLLM's own reservation. For one that carried a reservation
+/// (`reservation`), the advice is [`rocm_core::VllmMemoryReservation::oom_hint`]'s:
+/// it names that fraction and points below it, instead of describing a ~90%
+/// default the launch did not run with.
 ///
 /// `hint_already_present` says that shared hint is already in the summary's
 /// notes (the pre-launch low-VRAM warning added it), and de-duplicates *that
@@ -372,6 +403,7 @@ pub(crate) fn oom_memory_note(
     status: &str,
     log_tail: &str,
     hint_already_present: bool,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Option<String> {
     if !serve_failed_to_become_ready(status) {
         return None;
@@ -399,7 +431,7 @@ pub(crate) fn oom_memory_note(
     let hint = if hint_already_present {
         String::new()
     } else {
-        format!("{} ", rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT)
+        format!("{} ", reservation.oom_hint())
     };
     // The invocation comes from the shared constant rather than being spelled
     // out: `is_rocm_authored_log_line` keys on that exact text to tell a line
@@ -420,14 +452,21 @@ pub(crate) fn oom_memory_note(
 /// that errors (refused, an HTTP error status other than 200, timed out) or
 /// whose stream is a chunked or `Content-Length` body cut short yields
 /// [`SmokeOutcome::Failed`] with the reason, rather than failing the launch. So
-/// does any other error from the provider call, including two that are not the
-/// engine's fault: no ready service found when it re-lists `/v1/models`, and the
-/// audit-log write after the stream. A request that completes without a content
-/// token is `Measured` with empty metrics, not a failure. An error reported
-/// in-band, as a `data:` payload inside a 200 stream, is detected and is
-/// `Failed` with the server's message, even after content tokens arrived. Also
-/// `Measured`, and so not detected: a 200 answer with no `data:` line at all, and
-/// a close-delimited stream cut after a token (it has no framing to cut short).
+/// does any other error from the provider call, including ones whose reason is
+/// rocm's own wording rather than the engine's: no ready service found when it
+/// re-lists `/v1/models` (`select_local_chat_service` in providers.rs), a
+/// services-directory entry that cannot be read, and the audit-log write after
+/// the stream. A
+/// request that completes without a content token is `Measured` with empty
+/// metrics, not a failure. An error reported in-band, as a `data:` payload
+/// inside a 200 stream, is detected and is `Failed` with the server's message,
+/// even after content tokens arrived. Also `Measured`, and so not detected: a
+/// 200 answer with no `data:` line at all, and a close-delimited stream cut
+/// after a token (it has no framing to cut short). The request is routed by
+/// `api_model`, not to the service just launched: if that service fails the
+/// `/v1/models` probe (`LOCAL_SERVICE_READY_TIMEOUT` in providers.rs), an older
+/// ready service with the same model answers, and the summary reads `ready`
+/// with its metrics, a false pass on a dead launch.
 pub(crate) fn run_smoke_test(paths: &AppPaths, api_model: &str) -> SmokeOutcome {
     let request = ChatRequest {
         model: Some(api_model.to_owned()),
@@ -559,12 +598,16 @@ fn compute_metrics(
 /// "if the model doesn't fit, lowering the reservation won't help" branch, and
 /// the `rocm diagnose --symptom` command with the user's real failing line — is
 /// absent from the pre-launch guess.
+///
+/// `reservation` is what the launch ran with, and chooses the remediation the
+/// out-of-memory note gives; see [`oom_memory_note`].
 pub(crate) fn launch_ended_cause(
     notes: &[String],
     engine: &str,
     already_running: bool,
     status: &str,
     log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Option<EndedLaunchCause> {
     // Takes the engine *name*, not a pre-computed "is vLLM" boolean, and that is
     // deliberate: the caller holds `selected_engine` either way, and a bool
@@ -583,13 +626,15 @@ pub(crate) fn launch_ended_cause(
     {
         return None;
     }
-    // Whether the pre-launch low-VRAM warning already printed the shared hint.
-    // This de-duplicates that one fragment at composition time; it is not a
-    // reason to skip the note, which carries the OOM confirmation and the
-    // diagnose command the pre-launch warning has no way to know about.
+    // Whether a note already printed the advice this launch's hint would give: the
+    // pre-launch low-VRAM warning for vLLM's own default, or the note naming the
+    // reservation `rocm serve` applied. This de-duplicates that one fragment at
+    // composition time; it is not a reason to skip the note, which carries the OOM
+    // confirmation and the diagnose command the pre-launch note has no way to know
+    // about.
     let already_hinted = notes
         .iter()
-        .any(|note| note.contains(rocm_core::VLLM_GPU_MEMORY_UTILIZATION_HINT));
+        .any(|note| note_covers_reservation_hint(note, reservation));
     let log_path = log_path?;
     // The same tail *budget* the engine's own OOM surfaces use
     // (`rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES`), so the two surfaces do
@@ -613,7 +658,24 @@ pub(crate) fn launch_ended_cause(
         "service log",
     )
     .join("\n");
-    ended_launch_cause(status, &log_tail, already_hinted)
+    ended_launch_cause(status, &log_tail, already_hinted, reservation)
+}
+
+/// Whether `note` already gives the advice `reservation.oom_hint()` would.
+///
+/// Verbatim for the hint itself. A default `rocm serve` applied is also covered
+/// by the note that announced it before the launch
+/// ([`crate::serve_recipe::shared_memory_default_note`]): it names the same
+/// reservation and the flag that changes it, in different words, so matching the
+/// hint's text alone printed both for a launch that got the default and then ran
+/// out of memory.
+fn note_covers_reservation_hint(note: &str, reservation: rocm_core::VllmMemoryReservation) -> bool {
+    note.contains(reservation.oom_hint().as_ref())
+        || matches!(
+            reservation,
+            rocm_core::VllmMemoryReservation::SharedMemoryDefault(value)
+                if note.contains(&crate::serve_recipe::shared_memory_default_note(value))
+        )
 }
 
 /// What a managed vLLM serve that never became ready died of, as far as its log
@@ -667,8 +729,9 @@ pub(crate) fn ended_launch_cause(
     status: &str,
     log_tail: &str,
     hint_already_present: bool,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Option<EndedLaunchCause> {
-    oom_memory_note(status, log_tail, hint_already_present)
+    oom_memory_note(status, log_tail, hint_already_present, reservation)
         .map(EndedLaunchCause::OutOfMemory)
         .or_else(|| fatal_startup_note(status, log_tail).map(EndedLaunchCause::FatalEngineError))
 }
@@ -724,7 +787,14 @@ mod tests {
         status: &str,
         log_path: Option<&Path>,
     ) -> Vec<String> {
-        if let Some(cause) = launch_ended_cause(&notes, engine, already_running, status, log_path) {
+        if let Some(cause) = launch_ended_cause(
+            &notes,
+            engine,
+            already_running,
+            status,
+            log_path,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        ) {
             notes.push(cause.note().to_owned());
         }
         notes
@@ -740,6 +810,7 @@ mod tests {
             service_id: "vllm-qwen-1720000000".to_owned(),
             status: "ready".to_owned(),
             device: None,
+            backend_rocm_version: None,
             already_running: false,
             metrics: SmokeMetrics {
                 ttft: Some(Duration::from_millis(180)),
@@ -926,6 +997,7 @@ mod tests {
             false,
             &summary.status,
             Some(&log_path),
+            rocm_core::VllmMemoryReservation::VllmDefault,
         );
         let _ = fs::remove_file(&log_path);
         render_summary(&summary)
@@ -1085,7 +1157,13 @@ mod tests {
             "RuntimeError: CUDA out of memory",
         ] {
             assert!(
-                oom_memory_note("starting", log_tail, false).is_some(),
+                oom_memory_note(
+                    "starting",
+                    log_tail,
+                    false,
+                    rocm_core::VllmMemoryReservation::VllmDefault
+                )
+                .is_some(),
                 "a failed serve whose log shows {log_tail:?} must carry the memory note"
             );
         }
@@ -1102,10 +1180,97 @@ mod tests {
             "ERROR Engine core initialization failed",
         ] {
             assert!(
-                oom_memory_note("starting", log_tail, false).is_none(),
+                oom_memory_note(
+                    "starting",
+                    log_tail,
+                    false,
+                    rocm_core::VllmMemoryReservation::VllmDefault
+                )
+                .is_none(),
                 "a failure whose log shows {log_tail:?} must not be called an OOM"
             );
         }
+    }
+
+    #[test]
+    fn oom_note_for_a_launch_that_carried_a_reservation_states_it_and_points_below_it() {
+        // The `Chosen` branch: a launch that ran with a fraction (the user's
+        // `--gpu-memory-utilization`, or one the caller cannot tell from it) is
+        // told that fact and to go below it, not vLLM's ~90% default, and not
+        // that `rocm-cli` chose it, which only `SharedMemoryDefault` says.
+        let note = oom_memory_note(
+            "starting",
+            "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
+            false,
+            rocm_core::VllmMemoryReservation::Chosen(0.6),
+        )
+        .expect("an OOM failure must produce a note");
+        assert!(
+            note.contains("ran vLLM with a 0.6 reservation (`--gpu-memory-utilization 0.6`)"),
+            "{note}"
+        );
+        assert!(note.contains("below 0.6"), "{note}");
+        assert!(!note.contains("reserves ~90%"), "{note}");
+        assert!(!note.contains("rocm-cli already limited"), "{note}");
+        assert!(note.contains("ran out of GPU memory"), "{note}");
+    }
+
+    #[test]
+    fn a_default_that_was_announced_before_the_launch_is_not_advised_again_after_it_runs_out() {
+        // The serve-83 shape: `rocm serve` applied the shared-memory default, said so
+        // before the launch, and the launch then ran out of memory. The note that
+        // announced the default already names the reservation and the flag that
+        // changes it, so the out-of-memory note must not repeat it as its own hint.
+        let log_path = std::env::temp_dir().join(format!(
+            "rocm-oom-note-{}-announced-default.log",
+            std::process::id()
+        ));
+        fs::write(&log_path, "torch.OutOfMemoryError: HIP out of memory\n").expect("write log");
+        let reservation = rocm_core::VllmMemoryReservation::SharedMemoryDefault(0.3);
+        let announced = crate::serve_recipe::shared_memory_default_note(0.3);
+        let cause = |notes: &[String]| {
+            launch_ended_cause(
+                notes,
+                "vllm",
+                false,
+                "starting",
+                Some(&log_path),
+                reservation,
+            )
+            .expect("an OOM failure must produce a cause")
+        };
+
+        let with_announcement = cause(std::slice::from_ref(&announced));
+        assert!(
+            with_announcement.note().contains("ran out of GPU memory"),
+            "the note keeps what the announcement could not know: {}",
+            with_announcement.note()
+        );
+        assert!(
+            !with_announcement
+                .note()
+                .contains(reservation.oom_hint().as_ref()),
+            "the hint is not repeated after the note that announced the default: {}",
+            with_announcement.note()
+        );
+
+        // Control: with no announcement in the notes the hint is the note's own, so
+        // the assertion above is the de-duplication and not a hint that never came.
+        let without_announcement = cause(&[]);
+        assert!(
+            without_announcement
+                .note()
+                .contains(reservation.oom_hint().as_ref()),
+            "{}",
+            without_announcement.note()
+        );
+        // An announcement of another fraction does not cover this launch's hint.
+        let other = cause(&[crate::serve_recipe::shared_memory_default_note(0.2)]);
+        assert!(
+            other.note().contains(reservation.oom_hint().as_ref()),
+            "{}",
+            other.note()
+        );
     }
 
     #[test]
@@ -1114,6 +1279,7 @@ mod tests {
             "starting",
             "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
             false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
         )
         .expect("an OOM failure must produce a note");
         assert!(note.contains("--gpu-memory-utilization"), "{note}");
@@ -1155,25 +1321,70 @@ mod tests {
     }
 
     #[test]
+    fn backend_rocm_row_names_the_version_after_the_device_and_only_when_reported() {
+        let without = render_summary(&base_summary());
+        assert!(
+            !without.contains("backend ROCm"),
+            "an engine with nothing to report adds no row: {}",
+            redacted(&without)
+        );
+
+        let mut summary = base_summary();
+        summary.device = Some("rocm gpu 0".to_owned());
+        summary.backend_rocm_version = Some("7.13.0".to_owned());
+        let rendered = render_summary(&summary);
+        let rows: Vec<&str> = rendered.lines().map(str::trim_start).collect();
+        let device = rows
+            .iter()
+            .position(|line| line.starts_with("device"))
+            .expect("the device row");
+        assert!(
+            rows[device + 1].starts_with("backend ROCm") && rows[device + 1].ends_with("7.13.0"),
+            "the backend ROCm row follows the device row: {}",
+            redacted(&rendered)
+        );
+    }
+
+    #[test]
     fn oom_note_is_withheld_for_a_ready_serve_or_a_clean_log() {
         // A serve that became ready is healthy even if the log mentions memory.
         assert_eq!(
-            oom_memory_note("ready", "torch.OutOfMemoryError: HIP out of memory", false),
+            oom_memory_note(
+                "ready",
+                "torch.OutOfMemoryError: HIP out of memory",
+                false,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             None
         );
         // A failure with no OOM signature must not be given memory advice.
         assert_eq!(
-            oom_memory_note("starting", "OSError: model weights not found", false),
+            oom_memory_note(
+                "starting",
+                "OSError: model weights not found",
+                false,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             None
         );
         // ...and neither case becomes advisable just because the pre-launch
         // low-VRAM warning already fired.
         assert_eq!(
-            oom_memory_note("ready", "torch.OutOfMemoryError: HIP out of memory", true),
+            oom_memory_note(
+                "ready",
+                "torch.OutOfMemoryError: HIP out of memory",
+                true,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             None
         );
         assert_eq!(
-            oom_memory_note("starting", "OSError: model weights not found", true),
+            oom_memory_note(
+                "starting",
+                "OSError: model weights not found",
+                true,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             None
         );
     }
@@ -1188,8 +1399,13 @@ mod tests {
         // "if the model doesn't fit, lowering the reservation won't help"
         // branch, and the diagnose command with the user's real failing line.
         let log_tail = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
-        let note = oom_memory_note("starting", log_tail, true)
-            .expect("an OOM failure must still carry a note when the hint was already printed");
+        let note = oom_memory_note(
+            "starting",
+            log_tail,
+            true,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        )
+        .expect("an OOM failure must still carry a note when the hint was already printed");
 
         // The hint the pre-launch warning printed appears zero further times...
         assert!(
@@ -1247,8 +1463,13 @@ mod tests {
             "ERROR 09-14 12:00:01 engine.py:389] torch.OutOfMemoryError: HIP out of memory. ",
             "Tried to allocate 7.21 GiB. GPU 0 can't allocate the model's weights.\n"
         );
-        let note =
-            oom_memory_note("starting", log_tail, false).expect("an OOM failure must carry a note");
+        let note = oom_memory_note(
+            "starting",
+            log_tail,
+            false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        )
+        .expect("an OOM failure must carry a note");
 
         // The rendered command must be one intact single-quoted argument: no
         // byte the vLLM subprocess printed may close the quote and land outside
@@ -1286,8 +1507,13 @@ mod tests {
         // vLLM's logger colourises; an ANSI-coloured OOM line must not repaint
         // the user's terminal from inside rocm-cli's own serve summary.
         let log_tail = "\u{1b}[31mRuntimeError: HIP out of memory\u{1b}[0m\u{7}";
-        let note =
-            oom_memory_note("starting", log_tail, false).expect("an OOM failure must carry a note");
+        let note = oom_memory_note(
+            "starting",
+            log_tail,
+            false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        )
+        .expect("an OOM failure must carry a note");
         assert!(
             !note.chars().any(|c| c.is_control() && c != '\n'),
             "no control byte may survive into the printed note: {note:?}"
@@ -1313,6 +1539,7 @@ mod tests {
             "starting",
             "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
             false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
         )
         .expect("an OOM failure must carry a note");
         assert_eq!(
@@ -1329,6 +1556,7 @@ mod tests {
             &summary.status,
             "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.",
             false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
         ) {
             summary.notes.push(note);
         }
@@ -1506,30 +1734,65 @@ mod tests {
         let gpu_fault =
             format!("(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: x\n{wrapper}");
 
-        let cause = ended_launch_cause("starting", &oom, false).expect("a cause");
+        let cause = ended_launch_cause(
+            "starting",
+            &oom,
+            false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        )
+        .expect("a cause");
         assert!(
             matches!(&cause, EndedLaunchCause::OutOfMemory(note) if note.contains("ran out of GPU memory")),
             "{cause:?}"
         );
-        let cause = ended_launch_cause("starting", &gpu_fault, false).expect("a cause");
+        let cause = ended_launch_cause(
+            "starting",
+            &gpu_fault,
+            false,
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        )
+        .expect("a cause");
         assert!(
             matches!(&cause, EndedLaunchCause::FatalEngineError(note) if note.contains("HSA_STATUS_ERROR_EXCEPTION")),
             "{cause:?}"
         );
         // The wrapper alone is still a fatal engine error.
         assert!(matches!(
-            ended_launch_cause("starting", wrapper, false),
+            ended_launch_cause(
+                "starting",
+                wrapper,
+                false,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             Some(EndedLaunchCause::FatalEngineError(_))
         ));
         // Not a launch that failed to become ready, or a healthy log.
-        assert_eq!(ended_launch_cause("ready", &oom, false), None);
         assert_eq!(
-            ended_launch_cause("starting", "INFO Application startup complete.\n", false),
+            ended_launch_cause(
+                "ready",
+                &oom,
+                false,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
+            None
+        );
+        assert_eq!(
+            ended_launch_cause(
+                "starting",
+                "INFO Application startup complete.\n",
+                false,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             None
         );
         // The pre-launch hint only reshapes the memory note's text, never the verdict.
         assert!(matches!(
-            ended_launch_cause("starting", &oom, true),
+            ended_launch_cause(
+                "starting",
+                &oom,
+                true,
+                rocm_core::VllmMemoryReservation::VllmDefault
+            ),
             Some(EndedLaunchCause::OutOfMemory(_))
         ));
     }
@@ -1833,6 +2096,55 @@ mod tests {
             one_line_reason(&over) == format!("{at_cap}..."),
             "a reason one character over the cap must be cut to the cap plus an ellipsis"
         );
+    }
+
+    /// The plain-language overflow rewrite is longer than the cap, and the cap
+    /// used to cut it mid-word: `…Try a more specific questio...`, with the
+    /// remedy gone. Driven from `context_overflow_message`'s real output on a
+    /// real refusal body, so a change to either the sentence or the cap is
+    /// caught, and asserted against literal text rather than against the
+    /// sentence recomputed here, which would agree with itself however it was
+    /// cut.
+    #[test]
+    fn a_context_overflow_rewrite_reaches_the_summary_whole() {
+        let rewritten = rocm_dash_core::chat_error::context_overflow_message(
+            "local provider returned HTTP/1.1 400 Bad Request: \
+             {\"error\":{\"type\":\"exceed_context_size_error\",\
+             \"n_prompt_tokens\":53820,\"n_ctx\":32768}}",
+        )
+        .expect("the body names the overflow type");
+        assert!(
+            rewritten.chars().count() > SMOKE_FAILURE_MAX_CHARS,
+            "the premise of this test is that the sentence is over the cap, \
+             and it is {} characters",
+            rewritten.chars().count()
+        );
+        let reason = one_line_reason(&rewritten);
+        assert!(
+            reason.ends_with("use a model served with a larger context."),
+            "the remedy is the half a reader acts on and must survive:\n{reason}"
+        );
+        assert!(
+            !reason.contains("..."),
+            "the rewrite is our own bounded text and must not be marked cut:\n{reason}"
+        );
+        assert!(
+            reason.contains("(53,820 of 32,768 tokens)"),
+            "the counts the engine refused with must still be there:\n{reason}"
+        );
+    }
+
+    /// The exemption is for that sentence, not for length: an engine body that
+    /// merely opens the same way is still untrusted and still capped.
+    #[test]
+    fn a_body_that_only_opens_like_the_rewrite_is_still_capped() {
+        let imposter = format!(
+            "This request is larger than the model's context window{}",
+            "!".repeat(500)
+        );
+        let reason = one_line_reason(&imposter);
+        assert_eq!(reason.chars().count(), SMOKE_FAILURE_MAX_CHARS + 3);
+        assert!(reason.ends_with("..."));
     }
 
     #[test]

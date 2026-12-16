@@ -64,6 +64,9 @@ rocm-dash-collectors = { path = "../rocm-dash-collectors" }
 libc.workspace = true
 
 [dev-dependencies]
+# The tests' scratch directories (`test_scratch::TestRoot`). A dev-dependency
+# only: the runtime crate must not depend on rocm-core (see crate_edges.rs).
+rocm-core = { path = "../rocm-core", features = ["test-support"] }
 # Property-based tests for the MiB/GiB/TiB formatters in `ui::format`. "A size
 # is printed in its own unit" has to hold at every unit boundary, and the narrow
 # band where `{:.1}` rounding reaches 1024.0 is exactly the input a hand-picked

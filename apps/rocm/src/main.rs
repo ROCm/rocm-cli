@@ -27,11 +27,14 @@ mod dash;
 mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
+#[cfg(test)]
+mod skill_flag_mentions;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
 #[cfg(test)]
 #[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
+mod disk_usage;
 mod driver_install;
 mod driver_plan;
 mod endpoint_keys;
@@ -63,6 +66,7 @@ mod runtime_registry;
 mod runtime_services;
 mod runtime_uninstall;
 mod runtimes_cmd;
+mod serve_aim;
 mod serve_cmd;
 mod serve_device_probe;
 mod serve_engine_select;
@@ -176,10 +180,10 @@ use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
-// Reached only as `super::run_approved_service_action` from
+// Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
-use crate::services_cmd::run_approved_service_action;
+use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
 use crate::services_text::{
     render_internal_status_text, render_logs_browser_text, render_logs_text,
@@ -228,8 +232,9 @@ fn reset_sigpipe() {
 #[allow(clippy::missing_const_for_fn)]
 fn reset_sigpipe() {}
 
-/// Marker error carrying `rocm fix`'s exit code back through `main()`'s
-/// ordinary return path, instead of calling `std::process::exit` mid-stack
+/// Marker error carrying a command's chosen exit code back through `main()`'s
+/// ordinary return path (`rocm fix`'s codes, and the declined status other
+/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
@@ -243,11 +248,20 @@ struct FixExitCode(i32);
 
 impl std::fmt::Display for FixExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fix exited with code {}", self.0)
+        write!(f, "exited with code {}", self.0)
     }
 }
 
 impl std::error::Error for FixExitCode {}
+
+/// What a command ends with when its `[y/N]` question was answered no: the
+/// shared declined status, with nothing more printed on stderr. The caller has
+/// already said what was not done (`uninstall cancelled`); a second line saying
+/// the same as an error would repeat it. Returned through `exit_code_for`, so
+/// it must stay in the error chain like any [`FixExitCode`].
+fn declined() -> anyhow::Error {
+    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+}
 
 /// Marker error carrying a clap usage/parse error's exit code back through
 /// `main()`'s ordinary return path, for the same reason [`FixExitCode`]
@@ -414,21 +428,22 @@ fn parse_cli() -> Result<Cli> {
 }
 
 /// What every version-reporting surface (`-V`/`--version`, `rocm version`, and
-/// the MCP in-process handler) prints. `format_cli_version` in `build.rs`
+/// the MCP in-process handler) prints. `format_cli_version` in `build-support/version.rs`
 /// computes this once from the ref and commit hash it already resolves and
 /// exports it as `ROCM_CLI_VERSION`, so these surfaces cannot disagree.
 ///
-/// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A branch,
-/// including `main`, is shown as `0.0.0-dev (<ref>, <hash>)`. Only an
+/// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A branch,
+/// including `main`, is shown as `0.0.0-dev (branch <ref>, commit <hash>)`, and a nightly as
+/// `X.(Y+1).0-nightly.<date> (branch <ref>, commit <hash>)`. Only an
 /// unresolved ref falls back to the workspace package version, which is not
-/// bumped per release (see the module docs in `build.rs`).
+/// bumped per release (see the module docs in `build-support/version.rs`).
 fn cli_version_string() -> String {
     env!("ROCM_CLI_VERSION").to_owned()
 }
 
 /// The leading version of [`cli_version_string`], without the parenthetical
 /// ref and hash. For one-token fields such as `rocm update`'s `cli: installed=`
-/// and a problem report's `cli_version`. `build.rs` exports it beside the full
+/// and a problem report's `cli_version`. `build-support/version.rs` exports it beside the full
 /// string, from the same function, so nothing here parses that string.
 fn cli_version_number() -> String {
     env!("ROCM_CLI_VERSION_NUMBER").to_owned()
@@ -670,8 +685,9 @@ pub(crate) struct ChatInferenceParams {
 
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
-    // reports and reclaims disk, and the startup update check can provision a
-    // managed Python, which downloads instead of freeing.
+    // reports and reclaims disk, and the startup update check writes its own
+    // record to the cache and asks the network (and on the ROCm 10 layout can
+    // fetch `uv`), which a disk report should not.
     if !matches!(
         cli.command,
         Some(
@@ -685,7 +701,11 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Some(Command::Examine { json, framework }) => examine(json, framework.into()),
+        Some(Command::Examine {
+            json,
+            verbose,
+            framework,
+        }) => examine(json, verbose, framework.into()),
         Some(Command::Diagnose {
             symptom,
             symptom_file,
@@ -693,6 +713,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             top,
             json,
             distro,
+            python,
             model,
             context_size,
             kv_cache_type,
@@ -708,7 +729,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 text,
                 engine: engine.map(Into::into),
             });
-            diagnose(symptom, top, json, distro, model, report, send)
+            diagnose(symptom, top, json, distro, python, model, report, send)
         }
         // Keep this error chained rather than discarding it into a fresh
         // `anyhow!(...)` (e.g. via a `.map_err` that restringifies it) -- see
@@ -1014,8 +1035,10 @@ fn dispatch(cli: Cli) -> Result<()> {
 /// internal verbs (e.g. `__engine-stdio`, `mcp-call`) into the completion
 /// scripts. clap 4.x has no API to remove a subcommand from an existing
 /// `Command`, so we rebuild the root from the derived definition while dropping
-/// every hidden subcommand. This keeps the generated completions in sync with
-/// what `--help` shows, at every nesting level.
+/// every hidden subcommand. The same holds for `hide = true` arguments (the
+/// bash generator offers a hidden `--chat-mock`), so those are dropped too. This
+/// keeps the generated completions in sync with what `--help` shows, at every
+/// nesting level.
 fn completion_command() -> clap::Command {
     without_hidden_subcommands(Cli::command())
 }
@@ -1039,7 +1062,8 @@ fn without_hidden_subcommands(cmd: clap::Command) -> clap::Command {
 }
 
 /// Rebuild a `Command` without any subcommands, preserving the fields that
-/// matter for completion generation (name, metadata, args, key settings).
+/// matter for completion generation (name, metadata, visible args, key
+/// settings).
 fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     let mut bare = clap::Command::new(cmd.get_name().to_owned());
     if let Some(about) = cmd.get_about() {
@@ -1060,7 +1084,7 @@ fn strip_subcommands(cmd: clap::Command) -> clap::Command {
     for alias in cmd.get_visible_aliases() {
         bare = bare.visible_alias(alias.to_owned());
     }
-    for arg in cmd.get_arguments() {
+    for arg in cmd.get_arguments().filter(|arg| !arg.is_hide_set()) {
         bare = bare.arg(arg.clone());
     }
     if cmd.is_subcommand_required_set() {
@@ -1198,48 +1222,22 @@ const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
 }
 
 fn treat_as_natural_language(args: &[String]) -> bool {
-    const STRUCTURED: &[&str] = &[
-        "examine",
-        "diagnose",
-        "fix",
-        "status",
-        "completions",
-        "bridge-snapshot",
-        "sandbox-run",
-        "mcp-call",
-        "__engine-serve-http",
-        "__engine-stdio",
-        "bootstrap",
-        "setup",
-        "chat",
-        "install",
-        "update",
-        "runtimes",
-        "storage",
-        "engines",
-        "model",
-        "models",
-        "serve",
-        "comfyui",
-        "comfy",
-        "services",
-        "remote",
-        "automations",
-        "config",
-        "logs",
-        "daemon",
-        "dash",
-        "bench",
-        "uninstall",
-        "help",
-        "--help",
-        "-h",
-        "version",
-        "--version",
-        "-V",
-    ];
+    let Some(first) = args.first() else {
+        return false;
+    };
+    !first.starts_with('-') && !is_structured_verb(first)
+}
 
-    !args.is_empty() && !args[0].starts_with('-') && !STRUCTURED.contains(&args[0].as_str())
+/// Whether `word` names a top-level `rocm` command: a subcommand of the real
+/// clap tree, hidden ones and aliases included, or `help`. Read from the tree
+/// so a verb added to [`Command`] is structured without being listed anywhere
+/// else. `help` is the one name not in the tree: clap adds it when it builds
+/// the command, after the tree this reads (the doc on `cli_command` says so).
+fn is_structured_verb(word: &str) -> bool {
+    word == "help"
+        || Cli::command().get_subcommands().any(|subcommand| {
+            subcommand.get_name() == word || subcommand.get_all_aliases().any(|alias| alias == word)
+        })
 }
 
 #[cfg(test)]
@@ -1744,6 +1742,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn completion_command_excludes_hidden_arguments() {
+        use clap_complete::Shell;
+        let mut completion = completion_command();
+        let has_arg = |command: &clap::Command, subcommand: &str, arg: &str| {
+            command
+                .find_subcommand(subcommand)
+                .unwrap_or_else(|| panic!("no `{subcommand}` subcommand"))
+                .get_arguments()
+                .any(|candidate| candidate.get_id() == arg)
+        };
+        // Visible arguments are preserved.
+        assert!(has_arg(&completion, "dash", "demo"));
+        assert!(has_arg(&completion, "uninstall", "force_dev_binaries"));
+        // Hidden arguments are excluded.
+        for (subcommand, arg) in [
+            ("chat", "chat_mock"),
+            ("dash", "chat_mock"),
+            ("uninstall", "force"),
+        ] {
+            assert!(
+                !has_arg(&completion, subcommand, arg),
+                "the completion tree still exposes hidden `{arg}` on `{subcommand}`"
+            );
+        }
+        // The full derived command (used for runtime dispatch) keeps them, so
+        // a hidden option is still accepted.
+        let full = Cli::command();
+        assert!(has_arg(&full, "dash", "chat_mock"));
+        assert!(has_arg(&full, "uninstall", "force"));
+        // And the generated script does not offer the flag.
+        let mut script = Vec::new();
+        clap_complete::generate(Shell::Bash, &mut completion, "rocm", &mut script);
+        let script = String::from_utf8(script).expect("completion output is valid UTF-8");
+        assert!(
+            !script.contains("--chat-mock"),
+            "the bash completions must not offer --chat-mock"
+        );
+    }
+
+    #[test]
     fn completions_command_is_structured_not_freeform() {
         use clap_complete::Shell;
         for &shell in Shell::value_variants() {
@@ -2074,12 +2112,50 @@ pub(crate) mod tests {
             .expect("services restart should accept --yes");
     }
 
+    /// Every top-level command name in the clap tree, hidden ones and aliases
+    /// included, dispatches as a structured command and never as a prose
+    /// request. The names are read from the tree, so a command added to
+    /// [`Command`] is covered without an edit here. It checks the commands
+    /// the tree has at the moment it runs, so reverting `is_structured_verb`
+    /// to a hand-written list holding the same names leaves it green; what
+    /// it adds over the hand-written guard test is the forward property,
+    /// that a command added later fails here until it routes as structured.
+    #[test]
+    fn every_top_level_command_is_structured_not_freeform() {
+        let cli = Cli::command();
+        let mut checked = 0_usize;
+        for subcommand in cli.get_subcommands() {
+            for name in std::iter::once(subcommand.get_name()).chain(subcommand.get_all_aliases()) {
+                assert!(
+                    !treat_as_natural_language(&[name.to_owned()]),
+                    "`{name}` is a top-level command but would be treated as a natural-language request"
+                );
+                checked += 1;
+            }
+        }
+        // The aliases are part of what is walked: `comfy` and `models` are
+        // aliases of `comfyui` and `model`, so there are more names than commands.
+        assert!(
+            checked > cli.get_subcommands().count(),
+            "no alias was walked, so the alias lookup is untested"
+        );
+        assert!(
+            !treat_as_natural_language(&["help".to_owned()]),
+            "`help` is added by clap when it builds the command, after the tree is read"
+        );
+        assert!(
+            treat_as_natural_language(&["please".to_owned(), "serve".to_owned()]),
+            "a prose request must still go to the natural-language planner"
+        );
+    }
+
     #[test]
     fn remote_is_structured_not_freeform() {
-        // `rocm remote …` reads like a plain-English request, so without an
-        // entry in the structured allowlist the natural-language planner
-        // swallows it and the real command becomes unreachable. This guards the
-        // allowlist against losing `remote`.
+        // `rocm remote …` reads like a plain-English request, so if `remote` were
+        // not a command of the clap tree (`is_structured_verb` reads it from
+        // there) the natural-language planner would swallow it and the real
+        // command would become unreachable. This pins that for `remote`, with a
+        // real invocation of it.
         let invocation = parse_freeform_invocation(&[
             "remote".to_owned(),
             "targets".to_owned(),
@@ -2099,41 +2175,12 @@ pub(crate) mod tests {
             .expect_err("bare `rocm remote` should require a subcommand");
     }
 
+    /// These nested forms and aliases parse as real commands. Which top-level
+    /// names route as structured is held by
+    /// `every_top_level_command_is_structured_not_freeform`, which reads them from
+    /// the tree.
     #[test]
-    fn top_level_cli_commands_are_not_treated_as_freeform() {
-        for command in [
-            "examine",
-            "bootstrap",
-            "version",
-            "setup",
-            "chat",
-            "install",
-            "update",
-            "runtimes",
-            "storage",
-            "engines",
-            "model",
-            "models",
-            "serve",
-            "comfyui",
-            "comfy",
-            "services",
-            "automations",
-            "config",
-            "logs",
-            "daemon",
-            "dash",
-            "bench",
-            "uninstall",
-            "completions",
-            "help",
-        ] {
-            let invocation = parse_freeform_invocation(&[command.to_owned()]);
-            assert!(
-                !should_treat_as_freeform(&invocation),
-                "{command} should parse as a structured CLI command, not natural language"
-            );
-        }
+    fn nested_cli_forms_parse() {
         Cli::try_parse_from(["rocm", "setup"]).expect("setup should parse");
         Cli::try_parse_from(["rocm", "bootstrap"]).expect("bootstrap setup should parse");
         Cli::try_parse_from(["rocm", "setup", "status"]).expect("setup status should parse");
@@ -2657,26 +2704,14 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("main")
-            .join(format!(
-                "rocm-cli-main-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    pub(crate) fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-main-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]

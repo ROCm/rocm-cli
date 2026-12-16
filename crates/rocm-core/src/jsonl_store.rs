@@ -873,7 +873,7 @@ mod tests {
 
     /// A throwaway root, and the path of a store inside it, whose directory
     /// exists.
-    fn temp_store(name: &str) -> Result<(PathBuf, PathBuf)> {
+    fn temp_store(name: &str) -> Result<(crate::test_support::TestRoot, PathBuf)> {
         let (root, _paths) = temp_app_paths(name);
         let path = root.join("store").join("events.jsonl");
         fs::create_dir_all(path.parent().context("a store has a directory")?)?;
