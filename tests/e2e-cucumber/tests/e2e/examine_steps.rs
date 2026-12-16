@@ -4416,6 +4416,17 @@ fn detected_gpu_facts(output: &str) -> (Option<&str>, Option<&str>) {
     )
 }
 
+/// Whether the report is for a WSL host whose driver path is not ready, read from
+/// the report's own `wsl` and `driver_status` fields. On such a host the support
+/// sentence sends the user to `rocm diagnose` whatever GPU target the report has,
+/// because the target can come from the Windows host while the distro has no
+/// usable path to it (`ExamineSummary::rocm_support_sentence` in `rocm-core`).
+/// `wsl_rocdxg_ready` is the one status that means the path is ready.
+fn wsl_driver_path_not_ready(output: &str) -> bool {
+    field_value(output, "wsl") == Some("true")
+        && field_value(output, "driver_status").is_some_and(|status| status != "wsl_rocdxg_ready")
+}
+
 /// ROCMAI-550: the report answers the support question on every host, including
 /// the ones where the honest answer is "this build cannot tell".
 #[then("the inspection states this host's ROCm support level")]
@@ -4444,6 +4455,25 @@ async fn assert_support_level_agrees_with_detection(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
     let line = rocm_support_line(output).expect("no rocm_support line");
     let (detected, family) = detected_gpu_facts(output);
+
+    // A WSL host whose driver path is not ready is told to fix that first, even
+    // with a GPU target and a covering package family: the target can come from
+    // the Windows host, and no install or serve can use the GPU until the
+    // distro's own path to it works. So the line must neither claim full support
+    // nor point at an install, and it names the command that clears the path.
+    if detected.is_some() && wsl_driver_path_not_ready(output) {
+        assert!(
+            line.contains("WSL GPU path is not ready") && line.contains("`rocm diagnose`"),
+            "a WSL host whose driver path is not ready is sent to `rocm diagnose`: \
+             {line}\n{output}"
+        );
+        assert!(
+            !line.contains("full ROCm/HIP support") && !line.contains("rocm install sdk"),
+            "no support or install may be promised while the WSL GPU path is not \
+             ready: {line}\n{output}"
+        );
+        return;
+    }
 
     match (detected, family) {
         // A package family covers this GPU: full ROCm/HIP support, and the
@@ -4523,6 +4553,12 @@ async fn assert_support_level_advice_fits(world: &mut E2eWorld) {
         .filter(|value| *value != "<not detected>" && *value != "<unknown>");
 
     let (expected, forbidden): (&str, &[&str]) = match (detected, family, installed_sdk) {
+        // A WSL host whose driver path is not ready: the path comes first, for
+        // every tier below, because neither an install nor a serve can use a GPU
+        // the distro cannot reach.
+        (Some(_), _, _) if wsl_driver_path_not_ready(output) => {
+            ("rocm diagnose", &["rocm install sdk", "rocm serve"])
+        }
         // ROCm-capable with the managed SDK for THIS GPU's family already in
         // place: installing one clears nothing, so the line must point at
         // serving instead.
