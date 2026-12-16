@@ -17,9 +17,13 @@
 //! The harness copies this one binary into a planted runtime directory under
 //! both names, so the role is taken from `argv[0]`:
 //!
-//! - `lemond` -- the server `rocm serve` spawns. It only has to stay alive; the
-//!   CLI's readiness check polls the `lemonade` CLI, not this process.
-//! - `lemonade` -- the CLI the engine shells out to. Three calls matter, and the
+//! - `lemond` -- the server `rocm serve` spawns. It has to stay alive (the
+//!   CLI's readiness check polls the `lemonade` CLI, not this process) and
+//!   answer `POST /api/v1/install` on the `--host`/`--port` it was given: the
+//!   engine now sends the install request straight to `lemond` over HTTP
+//!   rather than shelling out to `lemonade backends install` (ROCMAI-788), so
+//!   the failure this scenario is about has to come from here.
+//! - `lemonade` -- the CLI the engine shells out to. Two calls matter, and the
 //!   real binary's contract for each is what this reproduces:
 //!   - `--host H --port P status` -> exit 0, which is how the engine decides the
 //!     server came up.
@@ -27,9 +31,9 @@
 //!     engine scrapes. Reporting `llamacpp rocm` as `installable` (not
 //!     `installed`) is what makes the engine attempt an install rather than
 //!     reuse one.
-//!   - `--host H --port P backends install llamacpp:rocm` -> non-zero, the
-//!     failure the scenario is about.
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -54,7 +58,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match role.as_str() {
-        "lemond" => run_lemond(),
+        "lemond" => run_lemond(&args),
         "lemonade" => run_lemonade_cli(&args),
         other => {
             eprintln!(
@@ -77,7 +81,17 @@ fn main() -> ExitCode {
 /// (killed, or crashed): on Unix the fake exits once it has been re-parented,
 /// and on every platform after [`LEMOND_MAX_LIFETIME`], so no process is left
 /// behind.
-fn run_lemond() -> ExitCode {
+///
+/// Also answers `POST /api/v1/install` on the `--host`/`--port` `args` gives it
+/// ([`install_listener_addr`]), on a thread of its own: `rocm` now sends the
+/// backend install request straight to `lemond` over HTTP instead of shelling
+/// out to `lemonade backends install` (ROCMAI-788), so the planted refusal has
+/// to come from there — see [`serve_install_refusals`]. A `lemond` spawned
+/// without `--host`/`--port` (not how the engine spawns it) just stays alive.
+fn run_lemond(args: &[String]) -> ExitCode {
+    if let Some(addr) = install_listener_addr(args) {
+        std::thread::spawn(move || serve_install_refusals(&addr));
+    }
     #[cfg(unix)]
     let spawned_by = Some(std::os::unix::process::parent_id());
     #[cfg(not(unix))]
@@ -93,6 +107,81 @@ fn run_lemond() -> ExitCode {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// The `--host`/`--port` pair `lemond` was spawned with.
+///
+/// Not `cli_call`'s pairwise walk: `spawn_lemond_unchecked` in
+/// `engines/lemonade/src/process.rs` puts a runtime-dir path argument ahead of
+/// `--host`/`--port` (the `lemonade` CLI calls `cli_call` reads never carry
+/// one), and that odd positional throws off a walk that consumes two tokens at
+/// a time — `--host`/`--port` then land in the *value* half of a pair instead
+/// of the flag half, and are never matched. This scans one token at a time
+/// instead, so a flag is found wherever it falls.
+fn install_listener_addr(args: &[String]) -> Option<String> {
+    let mut host = None;
+    let mut port = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(format!("{}:{}", host?, port?))
+}
+
+/// Answer every `POST /api/v1/install` on `addr` with an HTTP error, so
+/// `rocm serve`'s install client (`install_backend_at` in
+/// `engines/lemonade/src/backend_install.rs`) reports a refusal rather than a
+/// connection failure. No route parsing: this `lemond` has exactly one caller
+/// and one answer, both times it is asked.
+fn serve_install_refusals(addr: &str) {
+    let listener = match TcpListener::bind(addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("fake-lemonade: lemond could not bind {addr} for the install route: {error}");
+            return;
+        }
+    };
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        std::thread::spawn(move || answer_install_refusal(stream));
+    }
+}
+
+fn answer_install_refusal(mut stream: TcpStream) {
+    // Best-effort drain of the request so the client's write does not race a
+    // `Connection: close` reset; the request is small (one JSON body) and
+    // already in the kernel's receive buffer by the time a request reaches
+    // this far, so one bounded read is enough. The body is never parsed: this
+    // fake answers the same refusal to every request.
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut discard = [0_u8; 8192];
+    let _ = stream.read(&mut discard);
+
+    // Printed to this process's own stderr, not the HTTP response body: `lemond`'s
+    // stdio is redirected into the service log (`spawn_lemond_unchecked`), which is
+    // what the scenario's assertion reads to tell this fake's refusal apart from a
+    // real runtime's. The response body stays a generic refusal instead, so the
+    // marker is not *also* echoed back through `rocm serve`'s own error chain
+    // (`Lemonade backend installation failed; retrying once: ...`, then again in its
+    // `Caused by:` chain once the retry is exhausted) and double-counted there.
+    eprintln!("{FAKE_LEMONADE_INSTALL_REFUSAL} for @id:serve-lemonade-preparation-recovery");
+
+    let body = "{\"error\":\"fake-lemonade: refusing to install a backend\"}";
+    let response = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
 }
 
 /// Whether the fake `lemond` should exit: once [`LEMOND_MAX_LIFETIME`] has
@@ -165,7 +254,9 @@ fn cli_call(args: &[String]) -> CliCall {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliCall, LEMOND_MAX_LIFETIME, cli_call, lemond_should_exit};
+    use super::{
+        CliCall, LEMOND_MAX_LIFETIME, cli_call, install_listener_addr, lemond_should_exit,
+    };
     use std::time::Duration;
 
     fn call(args: &[&str]) -> CliCall {
@@ -212,5 +303,40 @@ mod tests {
         assert_eq!(call(&["--host", "status", "pull"]), CliCall::Other);
         assert_eq!(call(&["status", "extra"]), CliCall::Other);
         assert_eq!(call(&[]), CliCall::Other);
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_install_listener_binds_the_hosts_own_host_and_port() {
+        assert_eq!(
+            install_listener_addr(&args(&["--host", "127.0.0.1", "--port", "11435"])),
+            Some("127.0.0.1:11435".to_owned())
+        );
+    }
+
+    /// `spawn_lemond_unchecked` puts the runtime-dir path ahead of `--host`;
+    /// a walk that skips it one token at a time must still find the flags.
+    #[test]
+    fn a_leading_runtime_dir_argument_does_not_shift_the_flags_out_of_place() {
+        assert_eq!(
+            install_listener_addr(&args(&[
+                "/runtime/dir",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "11435",
+            ])),
+            Some("127.0.0.1:11435".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_lemond_spawned_without_host_or_port_answers_no_install_route() {
+        assert_eq!(install_listener_addr(&args(&[])), None);
+        assert_eq!(install_listener_addr(&args(&["--host", "127.0.0.1"])), None);
+        assert_eq!(install_listener_addr(&args(&["--port", "11435"])), None);
     }
 }
