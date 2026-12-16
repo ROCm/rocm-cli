@@ -611,6 +611,19 @@ mod tests {
     }
 
     #[test]
+    fn a_backend_that_only_contains_rocm_is_not_a_rocm_backend() {
+        // A family is named by the backend's start: the CPU does not become a
+        // GPU backend by mentioning ROCm somewhere in its name.
+        for backend in ["cpu-with-rocm-offload", "not-rocm", "xrocm"] {
+            assert_eq!(gpu_backend_family(backend), None, "{backend}");
+            assert!(
+                check_gpu_backend(Some(backend), None, Listing::Health).is_err(),
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
     fn a_rocm_or_vulkan_backend_passes_and_a_cpu_backend_is_refused() {
         for (backend, family) in [
             ("rocm", "rocm"),
@@ -665,6 +678,19 @@ mod tests {
 
     fn lemonade_record(status: &str) -> Value {
         json!({"engine": "lemonade", "canonical_model_id": MODEL, "status": status})
+    }
+
+    #[test]
+    fn the_assistants_record_is_found_whatever_the_case_of_its_model_id() {
+        let record = json!({
+            "engine": "lemonade",
+            "canonical_model_id": MODEL.to_ascii_lowercase(),
+            "status": "ready",
+        });
+        assert_eq!(
+            sort_assistant_listing(MODEL, 0, &json!([record]).to_string(), ""),
+            AssistantService::Ready(record)
+        );
     }
 
     #[test]
