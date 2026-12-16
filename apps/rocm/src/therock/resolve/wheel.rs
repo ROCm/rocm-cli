@@ -728,6 +728,33 @@ pub(in crate::therock) fn resolve_pip_runtime_with_timeout(
     }
 }
 
+/// [`resolve_pip_runtime_with_timeout`] for a check that runs unasked, ahead of
+/// another command: it never downloads `uv`. A `uv` that is already there is
+/// used; with none, a ROCm 10 request comes back as [`PipRuntimePlan::NeedsUv`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::therock) fn resolve_pip_runtime_present_uv_with_timeout(
+    paths: &AppPaths,
+    channel: TheRockChannel,
+    family_override: Option<&str>,
+    wheel_compatibility: &WheelCompatibility,
+    version_selector: Option<&RuntimeVersionSelector>,
+    layout_override: Option<SourceLayout>,
+    include_devel: bool,
+    download_timeout_secs: Option<u64>,
+) -> Result<PipRuntimePlan> {
+    resolve_pip_runtime_plan(
+        paths,
+        channel,
+        family_override,
+        wheel_compatibility,
+        version_selector,
+        layout_override,
+        include_devel,
+        download_timeout_secs,
+        UvAccess::PresentOnly,
+    )
+}
+
 /// [`resolve_pip_runtime`] for a preview: never downloads `uv` or creates the
 /// folders that hold it. A `uv` that is already there is used; with none, a ROCm 10
 /// request comes back as [`PipRuntimePlan::NeedsUv`].
