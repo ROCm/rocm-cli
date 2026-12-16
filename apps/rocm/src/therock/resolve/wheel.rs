@@ -922,7 +922,7 @@ fn resolve_pip_runtime_from_index(
                 AggregateDeviceTarget::Exact(target) => target.as_str(),
                 AggregateDeviceTarget::Undetermined(reason) => {
                     bail!(
-                        "cannot resolve ROCm X package metadata without an exact device target: {reason}"
+                        "cannot look up the package metadata for ROCm 10 and newer without an exact device target: {reason}"
                     )
                 }
             };
@@ -1019,7 +1019,7 @@ fn resolve_pip_runtime_from_index(
             // doing 4 fetches' worth of work. The listings read above (torchaudio,
             // and torch and torchvision for an unpinned install) are further
             // fetches on top, each with its own single-fetch budget.
-            let compile_uv = uv_for_compile(choice, uv.acquire)?;
+            let compile_uv = uv_for_compile(choice, uv.acquire).context(ROCM_10_LOOKUP_FAILED)?;
             let versions = resolve_published_pip_package_versions(
                 paths,
                 &compile_uv,
@@ -1027,7 +1027,8 @@ fn resolve_pip_runtime_from_index(
                 &requirements,
                 wheel_compatibility,
                 download_timeout_secs.map(|secs| secs.saturating_mul(4)),
-            )?;
+            )
+            .context(ROCM_10_LOOKUP_FAILED)?;
             version_resolution_specs = Some(requirements);
             torchaudio_selection = Some(pin);
             versions
@@ -1145,6 +1146,11 @@ fn parse_uv_compiled_package_versions(output: &str) -> Result<TheRockPipPackageV
     })
 }
 
+/// The sentence a failed lookup of the package versions for ROCm 10 and newer
+/// opens with. The messages beneath it are the cause, so a reader learns which
+/// step of the install failed before the details of why.
+const ROCM_10_LOOKUP_FAILED: &str = "Looking up the package versions for ROCm 10 and newer failed";
+
 /// `requirements` is passed in rather than composed here so that the lines sent
 /// to `uv` and the lines the resolution reports back (and the preview prints)
 /// are one value, not two that can disagree.
@@ -1184,7 +1190,7 @@ fn resolve_published_pip_package_versions(
         .spawn()
         .with_context(|| {
             format!(
-                "failed to launch {} for ROCm X metadata resolution",
+                "failed to launch {} to look up the package metadata for ROCm 10 and newer",
                 uv.display()
             )
         })?;
@@ -1198,13 +1204,15 @@ fn resolve_published_pip_package_versions(
         .take()
         .context("uv metadata resolver stdin was unavailable")?
         .write_all(requirements.as_bytes())
-        .context("failed to send ROCm X requirements to uv")?;
+        .context("failed to send the ROCm 10 and newer package requirements to uv")?;
     let timeout = download_timeout_secs.map(Duration::from_secs);
     let output = wait_with_output_bounded(child, timeout)
-        .context("failed to wait for ROCm X metadata resolution")?;
+        .context("failed to wait for the ROCm 10 and newer package metadata lookup")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        bail!("published ROCm X package metadata is not jointly installable: {detail}");
+        bail!(
+            "the published package metadata for ROCm 10 and newer is not jointly installable: {detail}"
+        );
     }
     parse_uv_compiled_package_versions(&String::from_utf8_lossy(&output.stdout))
 }
@@ -2305,8 +2313,33 @@ mod tests {
         uv_present: bool,
         acquire_succeeds: bool,
     ) -> UvAccessRun {
+        resolve_through_policy_with_uv(layout, access, uv_present, acquire_succeeds, false)
+    }
+
+    /// [`resolve_through_policy`] with a stand-in `uv` that, when `uv_fails`, logs
+    /// its arguments and then exits 1 after printing the resolver's own complaint,
+    /// as a real `uv pip compile` does when the published packages do not fit
+    /// together.
+    #[cfg(unix)]
+    fn resolve_through_policy_with_uv(
+        layout: SourceLayout,
+        access: UvAccess,
+        uv_present: bool,
+        acquire_succeeds: bool,
+        uv_fails: bool,
+    ) -> UvAccessRun {
         let (root, paths) = super::super::super::test_support::test_paths("uv-access");
         let (uv, log) = write_logging_uv(&root.join("bin"));
+        if uv_fails {
+            rocm_core::fake_executable::write_fake_executable(
+                &uv,
+                format!(
+                    "#!/bin/sh\necho \"$@\" >> '{}'\ncat > /dev/null\necho 'No solution found when resolving dependencies' >&2\nexit 1\n",
+                    log.display()
+                ),
+            )
+            .expect("plant the failing stand-in uv");
+        }
         let server = two_layout_index();
         let (index, python_tag) = match layout {
             SourceLayout::Canonical => (format!("{}/current", server.base), "cp312"),
@@ -2371,6 +2404,30 @@ mod tests {
                 panic!("the plan stopped before the versions were chosen")
             }
         }
+    }
+
+    /// A `uv pip compile` that fails for a ROCm 10 install is reported with the
+    /// step it was in first and the resolver's own complaint after it, in the words
+    /// the documentation uses for the layout ("ROCm 10 and newer") and not the code's
+    /// shorthand for it. The compile ran, once, so the failure is the one asked about,
+    /// and no plan stands in for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_package_lookup_for_rocm_10_says_what_it_was_looking_up_before_why() {
+        let run =
+            resolve_through_policy_with_uv(SourceLayout::Next, UvAccess::Acquire, true, true, true);
+        let error = format!(
+            "{:#}",
+            run.plan.expect_err("a uv that fails fails the lookup")
+        );
+        assert_eq!(
+            error,
+            "Looking up the package versions for ROCm 10 and newer failed: the published package \
+             metadata for ROCm 10 and newer is not jointly installable: No solution found when \
+             resolving dependencies"
+        );
+        assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
+        assert!(run.uv_runs.starts_with("pip compile "), "{}", run.uv_runs);
     }
 
     /// The resolution itself, every layout and access with a `uv` present or not,
@@ -2475,9 +2532,14 @@ mod tests {
             run.plan.expect_err("an install cannot go without uv")
         );
         assert!(
-            error.contains("failed to acquire uv for ROCm X metadata resolution: the managed uv could not be downloaded"),
+            error.contains("failed to acquire uv to look up the package metadata for ROCm 10 and newer: the managed uv could not be downloaded"),
             "{error}"
         );
+        assert!(
+            error.starts_with("Looking up the package versions for ROCm 10 and newer failed: "),
+            "the lookup sentence should come first, with the cause after it: {error}"
+        );
+        assert!(!error.contains("ROCm X"), "{error}");
         assert_eq!((run.looked, run.acquired), (0, 1));
 
         // The canonical layout needs no uv for either access, present or not: the

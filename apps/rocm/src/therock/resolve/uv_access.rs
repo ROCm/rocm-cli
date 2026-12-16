@@ -94,9 +94,8 @@ pub(super) fn uv_for_compile(
 ) -> Result<PathBuf> {
     match choice {
         UvChoice::Existing(uv) => Ok(uv),
-        UvChoice::Acquire => {
-            acquire().context("failed to acquire uv for ROCm X metadata resolution")
-        }
+        UvChoice::Acquire => acquire()
+            .context("failed to acquire uv to look up the package metadata for ROCm 10 and newer"),
     }
 }
 
@@ -215,7 +214,7 @@ mod tests {
         let error = uv_for_compile(UvChoice::Acquire, || bail!("no network")).unwrap_err();
         assert_eq!(
             format!("{error:#}"),
-            "failed to acquire uv for ROCm X metadata resolution: no network"
+            "failed to acquire uv to look up the package metadata for ROCm 10 and newer: no network"
         );
     }
 }
