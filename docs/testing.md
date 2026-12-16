@@ -38,7 +38,7 @@ Each page is held to 250 lines and 16,000 bytes by
   (see [Checks that fail the build](#checks-that-fail-the-build)).
 - **Live check** that needs a GPU, a real runtime or a second machine: a
   script whose header says what it checks (the `scripts/*_test.py` files and
-  [tests/remote-ssh/](../tests/remote-ssh/)), or a step in
+  `cargo xtask remote-ssh`), or a step in
   [manual-testing.md](manual-testing.md). Run the ones for the area you
   touched, and say in the PR text which could not run. An installed version
   or a startup message is not proof that inference works.
@@ -151,7 +151,7 @@ Each section this page used to hold, and where its text went:
 - <a id="concurrent-settings-changes"></a>Concurrent settings changes: the lock tests in [config.rs](../crates/rocm-core/src/config.rs) and `config-12` in [config.feature](../tests/e2e-cucumber/features/config.feature)
 - <a id="coverage-floors"></a><a id="ci-test-selection"></a><a id="pre-push-hook-scope"></a><a id="pass-stamps"></a>Coverage floors, CI test selection, pre-push hooks: [testing/ci-test-selection.md](testing/ci-test-selection.md)
 - <a id="e2e-runs-that-test-nothing-fail"></a>E2E runs that test nothing fail: "Lane verdict" in the [e2e README](../tests/e2e-cucumber/README.md#lane-verdict)
-- <a id="remote-control-channel-checks"></a>Remote control-channel checks: the headers of [tests/remote-ssh/](../tests/remote-ssh/) and [remote.feature](../tests/e2e-cucumber/features/remote.feature)
+- <a id="remote-control-channel-checks"></a>Remote control-channel checks: the module comment of [remote_ssh.rs](../xtask/src/remote_ssh.rs) and [remote.feature](../tests/e2e-cucumber/features/remote.feature)
 - <a id="lemonade-serving-and-dashboard-regressions"></a><a id="serve-oom-guidance"></a><a id="the-oom-fault-injection-capability"></a><a id="the-serve-reuse-exemption-from-the-no-gpu-refusal"></a><a id="managed-engine-crash-vs-stop-rocmai-541"></a>Serving, OOM, reuse exemption, crash vs. stop: [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature) and the [e2e README](../tests/e2e-cucumber/README.md#tags-and-per-scenario-expectations)'s tags
 - <a id="serve-smoke-test-failure"></a>Serve Smoke Test Failure: the docs of `run_smoke_test` and `SmokeOutcome` in [serve_summary.rs](../apps/rocm/src/serve_summary.rs), and `serve-60`
 - <a id="therock-sdk-install-test"></a>TheRock SDK Install Test: `runtime-08/09/31/32/39` in the [feature file](../tests/e2e-cucumber/features/runtime_setup.feature)

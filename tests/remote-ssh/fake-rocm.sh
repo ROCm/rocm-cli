@@ -20,6 +20,12 @@ ARGV_RECORD="${STATE_DIR}/last-argv"
 
 mkdir -p "${STATE_DIR}"
 printf '%s\n' "$*" > "${ARGV_RECORD}"
+# The arguments of the last `serve` alone. `last-argv` is whatever ran last, and a
+# CLI that polls `services list` after serving has overwritten it by the time a
+# test reads it; the credential is only ever handed to `serve`.
+if [ "${1:-}" = "serve" ]; then
+  printf '%s\n' "$*" > "${STATE_DIR}/last-serve-argv"
+fi
 
 case "${1:-}" in
   --version)

@@ -452,9 +452,10 @@ impl AppState {
     /// that much sooner. For an unregistered endpoint that changes nothing —
     /// it is reported silent either way, there being no second opinion — but
     /// for a registered one it would contradict a `Starting` the registry can
-    /// already explain. `chat-36`..`chat-38` hold that line: a
-    /// registry-tracked model accepted at this gate must behave exactly as it
-    /// did before this question was ever asked here.
+    /// already explain. A registry-tracked model accepted at this gate must
+    /// behave exactly as it did before this question was ever asked here;
+    /// `accepting_a_registry_tracked_endpoint_leaves_the_asking_to_the_registry`
+    /// pins that no question goes out in that case.
     pub fn accept_chat_consent(&mut self) {
         if self.chat_llm.is_some() {
             self.chat_consent = ChatConsent::Accepted;
@@ -1724,7 +1725,7 @@ mod tests {
     /// did before the gate asked anything — the question would otherwise land
     /// a long way ahead of the arrival that used to raise it, and hear a model
     /// still coming up as silent while the registry was about to say
-    /// `Starting`. `chat-36`..`chat-38` are the end-to-end form of this.
+    /// `Starting`.
     #[test]
     fn accepting_a_registry_tracked_endpoint_leaves_the_asking_to_the_registry() {
         let mut s = st();
