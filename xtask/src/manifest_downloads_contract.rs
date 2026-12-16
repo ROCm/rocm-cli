@@ -52,49 +52,81 @@ mod tests {
     use crate::module_size::{attrs_are_test_gated, impl_item_attrs, item_attrs};
 
     /// Sources named in a URL by production code that are not a download, each
-    /// with why. Adding one here is a reviewed claim that nothing is fetched
+    /// with the files that name it and why. An entry excuses those files only,
+    /// so a new use of the same host is a new question. Adding one here is a reviewed claim that nothing is fetched
     /// from it and installed or run; a source that is fetched from belongs in
     /// `MANIFEST.md` instead.
-    const NOT_A_DOWNLOAD: &[(&str, &str)] = &[
+    const NOT_A_DOWNLOAD: &[(&str, &[&str], &str)] = &[
         (
             "aka.ms",
+            &[
+                "crates/rocm-core/src/diagnose/windows.rs",
+                "crates/rocm-core/src/fix/catalog.rs",
+            ],
             "the Visual C++ redistributable link in the text `rocm fix` and `rocm diagnose` print for the user",
         ),
         (
             "api.anthropic.com",
+            &["apps/rocm/src/providers.rs"],
             "the chat provider's API endpoint: requests and answers, no artifact is fetched",
         ),
         (
             "api.openai.com",
+            &[
+                "apps/rocm/src/providers.rs",
+                "crates/rocm-dash-tui/src/app/chat.rs",
+            ],
             "the chat provider's API endpoint: requests and answers, no artifact is fetched",
         ),
         (
             "download.pytorch.org",
+            &[
+                "crates/rocm-core/src/diagnose/host.rs",
+                "crates/rocm-core/src/fix/catalog.rs",
+            ],
             "an index URL inside the `pip install` advice the CLI prints; rocm-cli never reads it",
         ),
         (
             "github.com/ROCm/TheRock",
+            &[
+                "crates/rocm-core/src/diagnose/host.rs",
+                "crates/rocm-core/src/fix/catalog.rs",
+            ],
             "a link in advice text; the SDK itself is named under its AMD-hosted indexes",
         ),
         (
             "github.com/ROCm/ROCm",
+            &["crates/rocm-core/src/diagnose/report.rs"],
             "the issue tracker link a diagnose report routes a failure to",
         ),
         (
             "github.com/ggml-org/llama.cpp",
+            &["crates/rocm-core/src/diagnose/report.rs"],
             "the issue tracker link in a diagnose report",
         ),
         (
             "github.com/pytorch/pytorch",
+            &["crates/rocm-core/src/diagnose/report.rs"],
             "the issue tracker link a diagnose report routes a failure to",
         ),
         (
-            "host",
-            "the `http://host:port` placeholder in a usage hint, not an address",
+            "rocm.docs.amd.com",
+            &[
+                "crates/rocm-core/src/diagnose/linux.rs",
+                "crates/rocm-core/src/diagnose/windows.rs",
+                "crates/rocm-core/src/diagnose/wsl.rs",
+                "crates/rocm-core/src/examine.rs",
+                "crates/rocm-core/src/fix/catalog.rs",
+            ],
+            "documentation links in printed advice",
         ),
-        ("rocm.docs.amd.com", "documentation links in printed advice"),
         (
             "www.amd.com",
+            &[
+                "crates/rocm-core/src/diagnose/windows.rs",
+                "crates/rocm-core/src/fix/catalog.rs",
+                "crates/rocm-core/src/windows_driver.rs",
+            ],
             "support and download-page links in printed advice",
         ),
     ];
@@ -207,17 +239,22 @@ mod tests {
             )
             || host == "example.com"
             || host == "example.org";
-        if host.is_empty() || host.contains(['{', '}']) || local {
+        // A name with no dot is a placeholder or a local machine name, not a
+        // source (`host` in an `http://host:port` usage hint).
+        if host.is_empty() || host.contains(['{', '}']) || !host.contains('.') || local {
             return None;
         }
         let Some((_, segments)) = REPOSITORY_HOSTS.iter().find(|(name, _)| *name == host) else {
             return Some(host.to_owned());
         };
         let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        if path.len() < *segments || path.iter().take(*segments).any(|part| part.contains('{')) {
-            return Some(host.to_owned());
-        }
-        Some(format!("{host}/{}", path[..*segments].join("/")))
+        // A repository that is not fully known here (a placeholder no constant of
+        // the file resolves, or a path too short to name one) keeps what is
+        // known, so it matches no manifest text and no excuse until somebody
+        // writes the entry; falling back to the bare host would let any other
+        // mention of that host satisfy it.
+        let named = path.len().min(*segments);
+        Some(format!("{host}/{}", path[..named].join("/")))
     }
 
     /// The [`source_key`] of every `http(s)://` URL in `literal`.
@@ -252,35 +289,54 @@ mod tests {
     fn mentions(manifest: &str, key: &str) -> bool {
         manifest.match_indices(key).any(|(at, _)| {
             let before = manifest[..at].chars().next_back();
-            let after = manifest[at + key.len()..].chars().next();
+            let mut after = manifest[at + key.len()..].chars();
             let name_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
-            !before.is_some_and(name_char) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+            // A trailing `.` ends a sentence unless a name goes on after it.
+            let continues = match after.next() {
+                Some('.') => after.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+                Some(c) => name_char(c),
+                None => false,
+            };
+            !before.is_some_and(name_char) && !continues
         })
     }
 
-    /// The keys with no manifest mention and no [`NOT_A_DOWNLOAD`] entry, and
-    /// the [`NOT_A_DOWNLOAD`] entries no key uses.
+    /// The (source, file) pairs with no mention of the source in `section` and
+    /// no [`NOT_A_DOWNLOAD`] entry for that file, and the entries that name a
+    /// file which no longer names the source. An excuse covers the files it
+    /// lists and no others, so a new use of an excused host is a new question.
     fn verdict(
         found: &BTreeMap<String, BTreeSet<String>>,
-        manifest: &str,
-        not_a_download: &[(&str, &str)],
+        section: &str,
+        not_a_download: &[(&str, &[&str], &str)],
     ) -> (Vec<String>, Vec<String>) {
-        let excused: BTreeSet<&str> = not_a_download.iter().map(|(key, _)| *key).collect();
-        let missing = found
-            .iter()
-            .filter(|(key, _)| !excused.contains(key.as_str()) && !mentions(manifest, key))
-            .map(|(key, files)| {
-                format!(
-                    "{key} (read in {})",
-                    files.iter().cloned().collect::<Vec<_>>().join(", ")
-                )
-            })
-            .collect();
-        let stale = excused
-            .iter()
-            .filter(|key| !found.contains_key(**key))
-            .map(|key| (*key).to_owned())
-            .collect();
+        let excused = |key: &str, file: &str| {
+            not_a_download
+                .iter()
+                .any(|(k, files, _)| *k == key && files.contains(&file))
+        };
+        let mut missing = Vec::new();
+        for (key, files) in found {
+            if mentions(section, key) {
+                continue;
+            }
+            let open: Vec<&str> = files
+                .iter()
+                .map(String::as_str)
+                .filter(|file| !excused(key, file))
+                .collect();
+            if !open.is_empty() {
+                missing.push(format!("{key} (read in {})", open.join(", ")));
+            }
+        }
+        let mut stale = Vec::new();
+        for (key, files, _) in not_a_download {
+            for file in *files {
+                if !found.get(*key).is_some_and(|read| read.contains(*file)) {
+                    stale.push(format!("{key} in {file}"));
+                }
+            }
+        }
         (missing, stale)
     }
 
@@ -316,6 +372,18 @@ mod tests {
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
     }
 
+    /// The text of the "Runtime-Downloaded Assets" section: a source named
+    /// elsewhere in the manifest (the repository link under "Application")
+    /// does not make it a documented download.
+    fn downloads_section(manifest: &str) -> &str {
+        let heading = "\n## Runtime-Downloaded Assets\n";
+        let start = manifest
+            .find(heading)
+            .expect("MANIFEST.md has a \"Runtime-Downloaded Assets\" section");
+        let rest = &manifest[start + heading.len()..];
+        &rest[..rest.find("\n## ").unwrap_or(rest.len())]
+    }
+
     fn sources(entries: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
         entries
             .iter()
@@ -336,7 +404,7 @@ mod tests {
             "the scan no longer sees the ComfyUI archive URL it exists to catch; found: {:?}",
             found.keys().collect::<Vec<_>>()
         );
-        let (missing, stale) = verdict(&found, &manifest(), NOT_A_DOWNLOAD);
+        let (missing, stale) = verdict(&found, downloads_section(&manifest()), NOT_A_DOWNLOAD);
         assert!(
             missing.is_empty(),
             "production code names these sources, and MANIFEST.md (\"Runtime-Downloaded Assets\") \
@@ -351,22 +419,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn manifest_states_no_hand_written_version_number() {
-        let text = manifest();
-        let stale: Vec<&str> = text
+    /// The `**Version**:` lines of `manifest` that give a number (`0.1.0`,
+    /// `v0.3.0`) rather than saying where the version comes from.
+    fn hand_written_versions(manifest: &str) -> Vec<&str> {
+        manifest
             .lines()
             .filter(|line| {
                 line.trim_start_matches(['-', ' '])
                     .strip_prefix("**Version**:")
-                    .is_some_and(|value| value.trim().starts_with(|c: char| c.is_ascii_digit()))
+                    .is_some_and(|value| {
+                        value
+                            .trim()
+                            .trim_start_matches(['v', 'V'])
+                            .starts_with(|c: char| c.is_ascii_digit())
+                    })
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn manifest_states_no_hand_written_version_number() {
+        let text = manifest();
+        let stale = hand_written_versions(&text);
         assert!(
             stale.is_empty(),
             "MANIFEST.md states a version number by hand ({stale:?}); the workspace version is a \
              placeholder no release bumps, so say the version is the release tag's instead"
         );
+    }
+
+    #[test]
+    fn a_version_number_is_found_in_either_spelling() {
+        for line in [
+            "- **Version**: 0.1.0",
+            "- **Version**: v0.3.0",
+            "**Version**:1.2",
+        ] {
+            assert_eq!(hand_written_versions(line), [line], "{line}");
+        }
+        assert!(hand_written_versions("- **Version**: the release tag's").is_empty());
     }
 
     #[test]
@@ -386,7 +477,7 @@ mod tests {
         let (missing, stale) = verdict(
             &found,
             "from https://stable.repo.amd.com/rocm",
-            &[("aka.ms", "a link")],
+            &[("aka.ms", &["b.rs"], "a link")],
         );
         assert!(
             missing.is_empty() && stale.is_empty(),
@@ -395,10 +486,43 @@ mod tests {
     }
 
     #[test]
-    fn an_excuse_for_a_source_no_code_names_is_stale() {
-        let (missing, stale) = verdict(&BTreeMap::new(), "", &[("aka.ms", "a link")]);
+    fn an_excuse_covers_only_the_files_it_lists() {
+        let found = sources(&[("aka.ms", &["b.rs", "new.rs"])]);
+        let (missing, stale) = verdict(&found, "", &[("aka.ms", &["b.rs"], "a link")]);
+        assert_eq!(missing, vec!["aka.ms (read in new.rs)".to_owned()]);
+        assert!(stale.is_empty());
+    }
+
+    #[test]
+    fn an_excuse_for_a_file_that_no_longer_names_the_source_is_stale() {
+        let found = sources(&[("aka.ms", &["b.rs"])]);
+        let (missing, stale) = verdict(&found, "", &[("aka.ms", &["b.rs", "gone.rs"], "a link")]);
         assert!(missing.is_empty());
-        assert_eq!(stale, vec!["aka.ms".to_owned()]);
+        assert_eq!(stale, vec!["aka.ms in gone.rs".to_owned()]);
+        let (_, stale) = verdict(&BTreeMap::new(), "", &[("aka.ms", &["b.rs"], "a link")]);
+        assert_eq!(stale, vec!["aka.ms in b.rs".to_owned()]);
+    }
+
+    #[test]
+    fn a_source_named_outside_the_downloads_section_is_not_documented() {
+        let manifest = "# T\n\n## Application\n- repo: https://github.com/ROCm/rocm-cli\n\n\
+                        ## Runtime-Downloaded Assets\n\nnothing here\n\n## Notes\nmore\n";
+        let section = downloads_section(manifest);
+        assert!(!mentions(section, "github.com/ROCm/rocm-cli"));
+        assert!(mentions(manifest, "github.com/ROCm/rocm-cli"));
+    }
+
+    #[test]
+    fn an_unresolved_repository_is_not_satisfied_by_another_repository_of_the_host() {
+        let keys = keys_in("https://github.com/{REPO}/releases/download/v1/a.zip");
+        assert_eq!(keys, ["github.com/{REPO}/releases"]);
+        let (missing, _) = verdict(
+            &sources(&[(keys[0].as_str(), &["a.rs"])]),
+            "https://github.com/astral-sh/uv/releases/",
+            &[],
+        );
+        assert_eq!(missing.len(), 1);
+        assert_eq!(keys_in("https://github.com/"), ["github.com/"]);
     }
 
     #[test]
