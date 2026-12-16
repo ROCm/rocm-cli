@@ -43,7 +43,7 @@ jobs name both the versioned archive and the generic installer-facing archive,
 so CI fails if an installer asset alias is missing:
 
 ```bash
-python scripts/release_readiness.py \
+cargo xtask verify-dist \
   --dist dist \
   --require-signatures \
   --require-rocm-asset-names \
@@ -53,14 +53,14 @@ python scripts/release_readiness.py \
 ```
 
 The verifier confirms each named archive has the required rocm-cli bundle
-files, and confirms the `.sha256` sidecar matches the archive bytes and names
-the archive being published.
+files, and confirms the `.sha256` sidecar matches the archive bytes and, when
+the sidecar records a file name, that the name is the archive being published.
 
 `--require-signatures` requires signatures that *verify*, not merely exist: each
 archive must have a non-empty `.sig` sidecar, and that signature must check out
-against the release signing public key via `cargo xtask verify`. The key is
-taken from `--public-key` when given, then from the key file named by
-`ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, then from the inline
+against the release signing public key, with the same check `cargo xtask verify`
+makes. The key is taken from `--public-key` when given, then from the key file
+named by `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, then from the inline
 `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` that release and nightly CI wire from the
 signing-key secret — the same path-before-PEM precedence `install.sh` applies to
 the public key, and `cargo xtask package` to the private one. If none resolves,
@@ -225,11 +225,11 @@ channel as detached-signature verified. What it has instead:
   its `rocm` and `rocmd` are byte-identical to the copies in the signed archive
   for that tag. The release job then installs the wheel into a throwaway
   environment and checks that the installed files are native executables,
-  that `rocm --version` reports `rocm-cli X.Y.Z (<tag>, <hash>)` for this tag,
+  that `rocm --version` reports `rocm-cli X.Y.Z (tag <tag>, commit <hash>)` for this tag,
   that `rocmd --version` runs, and that `rocm uninstall --dry-run` leaves them
   alone. The Linux wheel's `manylinux_2_17` tag is read back from the
-  binaries with a pinned `auditwheel` (`--check-manylinux` in
-  [build_wheel.py](../scripts/build_wheel.py)). The publish job re-checks each
+  binaries with a pinned `auditwheel` (`cargo xtask wheel --check-manylinux`,
+  see [wheel.rs](../xtask/src/wheel.rs)). The publish job re-checks each
   wheel against its `.sha256` sidecar before upload; the sidecar travels in the
   same artifact, so that catches a file corrupted in storage, not a compromised
   builder that wrote both consistently. The control against that is the
@@ -245,8 +245,8 @@ irreversibly from any ref.
 
 ### Version mapping
 
-[build_wheel.py](../scripts/build_wheel.py) maps the git tag onto a PEP 440
-version: `vX.Y.Z` to `X.Y.Z`, `-alpha.N` and `-experimental.N` to `X.Y.ZaN`,
+`cargo xtask wheel` ([wheel.rs](../xtask/src/wheel.rs)) maps the git tag onto a
+PEP 440 version: `vX.Y.Z` to `X.Y.Z`, `-alpha.N` and `-experimental.N` to `X.Y.ZaN`,
 `-beta.N` to `X.Y.ZbN`, `-rc.N` to `X.Y.ZrcN`. The wheel's version is the
 tag's; it is not compared with `[workspace.package] version`, which is shared by
 every crate and not bumped per release. What ties the installed binaries to the

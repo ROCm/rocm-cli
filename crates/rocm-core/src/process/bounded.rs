@@ -17,8 +17,10 @@
 //! `run_bounded` is the same executor for a caller that wants the run as a
 //! [`CommandCapture`] with a typed [`CommandOutcome`] and the raw bytes, a
 //! timeout included, instead of an `Err`. The host probes' `run` and
-//! `capture_optional_command*` are thin adapters over it. It is not yet the only
-//! such helper in the tree; converging the others onto it is tracked in
+//! `capture_optional_command*` are thin adapters over it, and it is public so
+//! that the repository tooling (`xtask`'s SDK probes) runs its children through
+//! the same executor rather than a copy of it. It is not yet the only such
+//! helper in the tree; converging the others onto it is tracked in
 //! [#623](https://github.com/ROCm/rocm-cli/issues/623).
 //!
 //! It lives in its own file, split out of `process.rs` to keep that file under
@@ -304,7 +306,7 @@ pub fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) ->
 /// one gets the partial output [`run_with_timeout`] only quotes. The bounds are
 /// [`run_with_timeout`]'s: the readers are abandoned after [`DRAIN_GRACE`], so
 /// a descendant that keeps a pipe open does not extend the call.
-pub(crate) fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> CommandCapture {
+pub fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> CommandCapture {
     let argv = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|part| part.to_string_lossy().into_owned())

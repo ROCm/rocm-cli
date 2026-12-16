@@ -1346,7 +1346,7 @@ mod tests {
         assert_eq!(state["status"], "stopped");
     }
 
-    /// The pinned 2026.44.1 catalog labels its small chat models `chat`. A serve
+    /// The pinned 2026.47.1 catalog labels its small chat models `chat`. A serve
     /// of such a name must take the direct route, not start the router; the
     /// recorded load method says which one served.
     #[cfg(target_os = "linux")]
@@ -1614,10 +1614,11 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
-        // `lemonade backends` lists vulkan as installed; every other call succeeds.
+        // `lemonade backends` lists vulkan as installed, whatever server it is told to
+        // ask; every other call succeeds.
         fake_runtime::write_executable(
             &manifest.lemonade,
-            "#!/bin/sh\nif [ \"$1\" = backends ]; then\n  echo 'llamacpp vulkan installed ok'\nfi\nexit 0\n",
+            "#!/bin/sh\ncase \" $* \" in\n  *\" backends \"*) echo 'llamacpp vulkan installed ok' ;;\nesac\nexit 0\n",
         );
         write_registry(&manifest);
         let args_file = dir.join("server-args.txt");

@@ -113,6 +113,21 @@ async fn user_asks_version(world: &mut E2eWorld) {
     );
 }
 
+#[when("the user asks the CLI and the supervisor for their versions")]
+async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
+    let cli = crate::run_rocm(world, &["--version"]).0;
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.arg("--version");
+    world.isolate_cmd(&mut command);
+    let supervisor = command.output().expect("failed to run rocmd --version");
+    assert!(
+        supervisor.status.success(),
+        "rocmd --version failed: {supervisor:?}"
+    );
+    world.cli_output = Some(cli);
+    world.cli_other_output = Some(String::from_utf8_lossy(&supervisor.stdout).into_owned());
+}
+
 #[when("the user lists available engines")]
 async fn user_lists_engines(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
@@ -211,13 +226,16 @@ async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
 /// The leading version `rocm version` must print for a resolved `reference`,
 /// derived here from the ref alone rather than read back from the binary, so a
 /// build that reports the wrong version for its ref fails instead of agreeing
-/// with itself. Mirrors `release_version` in `apps/rocm/build.rs`: an exact
+/// with itself. Mirrors `release_version` in `build-support/version.rs`: an exact
 /// `vX.Y.Z` tag, with an optional non-empty pre-release (`-rc.1`) or build
 /// (`+meta`) suffix of ASCII letters, digits, `.`, `-` and `+`, and at most 64
 /// characters after the `v` (`RELEASE_TAG_PATTERN` and
 /// `RELEASE_VERSION_MAX_LEN` there), is that version without its leading `v`; any other
 /// resolved ref (`main`, a feature branch, `vllm`, `v0.2`) is `0.0.0-dev`.
-/// The `unknown` ref is not covered: both callers reject it first.
+/// The `unknown` ref is not covered: both callers reject it first. A nightly is
+/// not modelled either: its version comes from the highest `v*` tag, and only
+/// the two "Build release binaries" steps of nightly.yml set
+/// `ROCM_CLI_NIGHTLY_DATE`, so no binary this harness builds is a nightly.
 pub(crate) fn expected_leading_version(reference: &str) -> &str {
     const NON_RELEASE: &str = "0.0.0-dev";
     let Some(rest) = reference.strip_prefix('v') else {
@@ -272,11 +290,15 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         .and_then(|value| value.strip_suffix(')'))
         .and_then(|value| value.split_once(" ("))
         .and_then(|(version, rest)| {
-            rest.split_once(", ")
-                .map(|(reference, hash)| (version, reference, hash))
+            rest.split_once(", commit ")
+                .and_then(|(labelled_ref, hash)| {
+                    labelled_ref
+                        .split_once(' ')
+                        .map(|(kind, reference)| (version, kind, reference, hash))
+                })
         });
-    let Some((version, reference, hash)) = parsed else {
-        panic!("expected 'rocm-cli <version> (<ref>, <hash>)': {output}");
+    let Some((version, kind, reference, hash)) = parsed else {
+        panic!("expected 'rocm-cli <version> (<kind> <ref>, commit <hash>)': {output}");
     };
     assert!(!version.is_empty(), "version is empty: {output}");
     assert!(!reference.is_empty(), "version ref is empty: {output}");
@@ -292,6 +314,17 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         version,
         expected_leading_version(reference),
         "the leading version does not follow from the ref: {output}"
+    );
+    // Each name in the string is labelled with what it is: a release version
+    // reads `tag`, any other resolved ref `branch`.
+    let expected_kind = if expected_leading_version(reference) == "0.0.0-dev" {
+        "branch"
+    } else {
+        "tag"
+    };
+    assert_eq!(
+        kind, expected_kind,
+        "the ref {reference:?} is labelled {kind:?}: {output}"
     );
 
     // `rocm version`'s own two lines beyond the build string. Both are printed
@@ -309,6 +342,24 @@ async fn assert_version_returned(world: &mut E2eWorld) {
             .lines()
             .any(|line| line.starts_with("GPU driver:")),
         "`rocm version` did not report the GPU driver line:\n{version_output}"
+    );
+}
+
+#[then("the supervisor reports the version string the CLI reports")]
+async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
+    let cli = world.cli_output.as_ref().expect("no CLI version was read");
+    let supervisor = world
+        .cli_other_output
+        .as_ref()
+        .expect("no supervisor version was read");
+    let cli_version = cli
+        .trim()
+        .strip_prefix("rocm-cli ")
+        .unwrap_or_else(|| panic!("unexpected `rocm --version` output: {cli}"));
+    assert_eq!(
+        supervisor.trim().strip_prefix("rocmd "),
+        Some(cli_version),
+        "rocmd --version does not report the CLI's version `{cli_version}`: {supervisor}"
     );
 }
 
@@ -2806,6 +2857,40 @@ async fn assert_examine_driver_age_follows_the_date(world: &mut E2eWorld) {
     );
 }
 
+#[then("the report names the machine's GPU target")]
+async fn assert_report_names_a_gpu_target(world: &mut E2eWorld) {
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    assert!(
+        field_value(text, "detected_gfx_target").is_some_and(|target| target.starts_with("gfx")),
+        "the report names no GPU target:\n{text}"
+    );
+}
+
+#[then("the machine-readable form lists an AMD GPU with that same target")]
+async fn assert_listed_gpu_has_the_reported_target(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    let reported = field_value(text, "detected_gfx_target")
+        .unwrap_or_else(|| panic!("the report names no GPU target:\n{text}"));
+    let listed: Vec<&str> = json["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gpu| gpu["is_amd"].as_bool() == Some(true))
+        .filter_map(|gpu| gpu["gfx_target"].as_str())
+        .collect();
+    assert!(
+        listed.contains(&reported),
+        "the report names {reported} but the AMD GPUs listed carry {listed:?}:\n{json:#}"
+    );
+}
+
 // ── ROCDXG reachable through LD_LIBRARY_PATH ───────────────────────
 
 /// Plant a WSL machine under the simulated host root: `/dev/dxg`, DXCore, and
@@ -4090,10 +4175,10 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
 const PLANTED_RUNTIME_ROCDXG: &str = "the runtime's own librocdxg";
 
 /// A planted managed runtime makes every `rocm` start run the startup update
-/// check, which needs a PATH Python and the network and prints progress ahead of a
-/// `--json` document. The scenarios that plant one are about the host, not
-/// updates. Like every scenario env it is consumed by one run, so a step that runs
-/// `rocm` again re-plants it.
+/// check, which looks for a PATH Python and asks the package index. The
+/// scenarios that plant one are about the host, not updates, and the check's
+/// lookups would make their outcome depend on the runner. Like every scenario env
+/// it is consumed by one run, so a step that runs `rocm` again re-plants it.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env

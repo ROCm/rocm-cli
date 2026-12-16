@@ -905,11 +905,14 @@ Feature: Model serving
     Then both the OpenAI-compatible and Anthropic-compatible endpoints are reported healthy
 
   # ROCMAI-920: tool use is translated in both directions. A request offering
-  # one tool and requiring it gets a `tool_use` block back.
+  # one tool and requiring it gets a `tool_use` block back. The model is served
+  # with tool calling enabled because vLLM answers HTTP 400 to a request that
+  # names a tool unless it was launched with a tool-call parser, and the host's
+  # model has no catalog recipe to supply one (docs/vllm.md, "Tool calling").
   @id:serve-anthropic-messages-tool-use @requires-gpu
   Scenario: serve-53 - A served model handles tool use via the Anthropic Messages API
     Given a managed runtime is active
-    And a model is being served on GPU
+    And a model with tool calling enabled is being served on GPU
     When the user sends a tool-use request to the Anthropic messages endpoint
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
@@ -1041,6 +1044,12 @@ Feature: Model serving
   # fix reverted (they show no retry, and back the README's "ROCm CLI does not
   # stop the server"); "the engine's own reason" also pins rocm's wording around
   # the HTTP status.
+  #
+  # Since ROCMAI-1407 the note carries the engine's refusal body after the
+  # status line, so this screen is longer than it was. It is still read on the
+  # default PTY, unlike serve-65/serve-74: the mock's 500 body is one short
+  # JSON object (`mock chat script exhausted: ...`), about two wrapped rows at
+  # 80 columns, where those two must hold a failure plus an `anyhow` backtrace.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1151,6 +1160,12 @@ Feature: Model serving
   # The stall, deadline and engine-failed branches of the wait need an engine
   # the test controls, so the `decide_serve_startup` and
   # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
+  #
+  # This and serve-74 share one step (`serve_with_startup_exit_stand_in` in
+  # `serving_steps.rs`), so this scenario gets that step's 60-row PTY too.
+  # serve-74's block says why the margin is there; the reason is the step's,
+  # not that scenario's, and a reader of this one would otherwise not know the
+  # default 24 rows are too few for the failure plus a backtrace.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1343,6 +1358,14 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
     Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
@@ -1547,3 +1570,56 @@ Feature: Model serving
     When the user opens the interactive serve summary against that engine
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  # The manual vLLM GPU acceptance check also looked at the server process
+  # itself: that the environment the CLI starts it with is the managed runtime's,
+  # and that the ROCm libraries it mapped came from that runtime's own SDK wheel
+  # folders, not from a system ROCm that happens to be installed. serve-05 shows
+  # the server answers; this shows what it answers from. The server comes from
+  # `rocm services list --json` and its engine state file, and the process is read
+  # through /proc, so it is Linux and WSL only. It starts a server of its own, so
+  # it runs at night rather than on every pull request.
+  @id:serve-vllm-server-runs-in-the-managed-runtime @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-88 - A vLLM server runs inside the managed runtime it was started for
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM server process runs in the managed runtime's SDK environment
+    And the ROCm libraries the vLLM server loaded come from the managed SDK
+
+  # ROCMAI-790: Lemonade can fall back to a backend built for another ROCm version
+  # than the active runtime's (ROCMAI-789 made that fallback a stated outcome), and
+  # nothing on screen said which version inference then ran on. The engine publishes
+  # the version of the backend it started when it reports the server ready, the
+  # service's record adopts it, and the services list shows it. The record is
+  # planted, as in serve-22, so this runs on every lane; what is not covered here is
+  # the engine writing it, which `the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another`
+  # (engines/lemonade/src/router_serve.rs) and `the_backend_rocm_version_follows_what_the_engine_publishes`
+  # (crates/rocm-core/src/service_record.rs) cover, and `rocm serve`'s own summary
+  # row, which is printed on an interactive terminal only.
+  @id:serve-services-list-names-the-backend-rocm-version
+  Scenario: serve-89 - The services list names the ROCm version a server's backend was built for
+    Given a served model whose backend was built for ROCm 7.13.0
+    When the user lists running services
+    Then the list names ROCm 7.13.0 as the version of that server's backend
+
+  # The other half of serve-89: an engine with no ROCm-version-pinned backend, or a
+  # server that is not ready yet, has nothing to name, and the list says nothing
+  # rather than printing a placeholder a user could mistake for a version.
+  @id:serve-services-list-omits-an-unknown-backend-rocm-version
+  Scenario: serve-90 - The services list names no ROCm version for a server that has not reported one
+    Given a served model that has not reported a backend ROCm version
+    When the user lists running services
+    Then the list names no ROCm version for that server's backend
+
+  # After a backend fallback the version a server's backend was built for can differ
+  # from the active runtime's, and the user is told where to compare the two: the help
+  # of `rocm serve` and of `rocm services list` both say so and name `rocm runtimes
+  # list`. A help line that points at a command is only advice if that command exists
+  # and answers, so the scenario runs it and reads the active runtime off its output.
+  # That the listing marks the active runtime itself is runtime-lifecycle-27's.
+  @id:serve-backend-rocm-help-points-at-the-runtime-list
+  Scenario: serve-91 - The help for a server's backend ROCm version says where to compare it with the active runtime
+    When the user reads the help of the serve and services list commands
+    Then both helps say the backend ROCm version can differ from the active runtime's
+    And both helps name the runtime list as where the active runtime is shown
+    And the runtime list the helps name runs and says which runtime is active

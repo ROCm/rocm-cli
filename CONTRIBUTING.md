@@ -46,7 +46,7 @@ prek install                # fast checks on every commit
 prek install -t pre-push    # heavier checks on push (clippy + tests of the crates the push affects)
 ```
 
-`prek` runs the same checks locally that CI enforces: `cargo fmt`, `clippy`, `cargo test`, `ruff` (Python), `shellcheck` (shell), PowerShell syntax, license headers (`hawkeye`), markdown links (`lychee`), the module map (`cargo xtask check-architecture-doc`), the e2e scenario naming guard (the `feature-naming` hook, which runs the `feature_naming.rs` test; its comment in `.pre-commit-config.yaml` says when it fires), and the generated files (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`, and the published Doctor catalog, `doctor-catalog.json`). Its `clippy` and `cargo test` build with the `e2e-test-hooks` feature off, so CI's feature-on clippy step and the feature-on test steps run only in CI, or by hand with the commands in `docs/testing/ci-test-selection.md`.
+`prek` runs the same checks locally that CI enforces: `rustfmt` (the `cargo-fmt` hook; its comment in `.pre-commit-config.yaml` says which files it checks), `clippy`, `cargo test`, `ruff` (Python), `shellcheck` (shell), PowerShell syntax, license headers (`hawkeye`), markdown links (`lychee`), the module map (`cargo xtask check-architecture-doc`), the e2e scenario naming guard (the `feature-naming` hook, which runs the `feature_naming.rs` test; its comment in `.pre-commit-config.yaml` says when it fires), and the generated files (`MANIFEST.md`, `THIRD_PARTY_NOTICES.txt`, and the published Doctor catalog, `doctor-catalog.json`). Its `clippy` and `cargo test` build with the `e2e-test-hooks` feature off, so CI's feature-on clippy step and the feature-on test steps run only in CI, or by hand with the commands in `docs/testing/ci-test-selection.md`.
 
 `prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes. Every hook that can skip must be `verbose`, so the reason it skipped prints under its `Passed` line. `prek run --all-files` runs every commit-stage hook over the whole tree, not the pre-push hooks, and some of them rewrite files, so start from a clean working tree and read the diff it leaves.
 
@@ -88,7 +88,7 @@ cargo xtask pre-push-check test --dry-run --base origin/main
 
 The manifest hooks only run when you change the dependency graph. They *rewrite* the generated file instead of only reporting that it is stale. When that happens, the commit stops so you can re-stage the refreshed file.
 
-The `THIRD_PARTY_NOTICES.txt` hook needs `cargo-about` at the pinned version. Without it, or at another version, the hook skips, and `cargo xtask tpn --check` run directly fails instead. CI's `third-party-notices` job is the gate. To install it:
+The `THIRD_PARTY_NOTICES.txt` hook needs `cargo-about` at the pinned version. Without it, or at another version, the hook skips, and `cargo xtask tpn --check` run directly fails instead. CI's `third-party-notices` job is the gate. The hook is slow, so its comment in `.pre-commit-config.yaml` says when it fires. To install it:
 
 ```bash
 cargo install cargo-about@0.9.1 --locked --features cli   # pinned to match the CI third-party-notices job
@@ -134,6 +134,8 @@ The `docs-links` job below checks the file links in that document, including eve
 Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). File size is checked by `cargo xtask check-module-size` (`xtask/src/module_size.rs`): no source file may exceed 1,500 production lines, test code excluded. A change that would cross the limit splits the file in the same change instead. The `clippy` CI job fails on a file over the limit. The `cargo-module-size` pre-commit hook is the local mirror of that CI step: it runs the same check and refuses the commit (it only runs if you installed the hooks).
 
 The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`. `docs/architecture.md` has the details.
+
+Copies of a helper function are checked by `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. AGENTS.md section 6 says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
 
 Every production source file, meaning a `.rs` file under `apps/*/src`, `crates/*/src` or `engines/*/src`, must have an entry in `docs/architecture.md`. So must every `.rs` file under `xtask/src`, `tests/e2e-cucumber/src` and `tests/e2e-cucumber/tests`. Out of scope are `build.rs` files and the `tests/` and `examples/` trees of the product crates. Test-only helpers (`test_support.rs`, `test_env.rs`, `*_proptests.rs`, `*_props.rs`, `*_properties.rs`) of those product crates need no entry; the `xtask` and `tests/e2e-cucumber` trees have no such exemption.
 
@@ -200,6 +202,7 @@ Reviewers look for the following:
 - License headers on new source files (see `licenserc.toml`)
 - Comments and documentation a pull request adds or changes that state how the code behaves are checked against that code, and one that is the reason for a decision names the file and the function, constant or test that makes it true, as AGENTS.md section 3 states
 - A fix, guard or hardening applied at one place is checked against the other sites that share its defect, as AGENTS.md section 3 states
+- A helper a pull request adds was checked against existing ones: none already does the same job, and it is not a copy of one, as AGENTS.md section 6 states
 - What a pull request adds to `README.md` or a page under `docs/rocm-docs/` keeps to the audience AGENTS.md section 5 states: words a user would use, with no source symbol names and no changelog wording
 - A blocking objection resting on a timing, ordering, concurrency or "this cannot happen" argument names the mechanism it assumes and where that mechanism is defined, and one whose mechanism cannot be located is raised as a question instead, as AGENTS.md section 11 states
 - A revision answering review feedback is re-reviewed as a whole change, and a commit in it that answers the feedback widens no documented user-facing option's meaning or authority, as AGENTS.md section 11 states

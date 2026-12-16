@@ -1050,6 +1050,81 @@ mod tests {
         }
     }
 
+    /// The lines of the scenario tagged `@id:<id>` in `feature_text` that follow
+    /// its tag line, up to the next blank line. The tag line itself is not in
+    /// the result.
+    fn scenario_lines(feature_text: &'static str, id: &str) -> Vec<&'static str> {
+        let mut lines = lines_from_tag_line(feature_text, id);
+        lines
+            .next()
+            .unwrap_or_else(|| panic!("no tag line for @id:{id}"));
+        lines.take_while(|line| !line.is_empty()).collect()
+    }
+
+    /// chat-06 and serve-53 send tool definitions to the served model. vLLM
+    /// answers HTTP 400 to those unless it was launched with a tool-call parser,
+    /// so the scenarios are expected to pass on a vLLM host only because they
+    /// serve with tool calling enabled and no row hides them. Resolved from the
+    /// real tag lines on MI300X, the host the tests model for the vLLM default.
+    /// A row for either scenario, under any ticket, fails here: a row keyed on
+    /// the engine would also absorb every other vLLM failure of the scenario.
+    #[test]
+    fn the_scenarios_that_send_tools_expect_pass_on_a_vllm_host() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+        let mi300x = cap("mi300x");
+        assert_eq!(mi300x.effective_serve_engine, "vllm");
+        for (feature, id) in [
+            (
+                include_str!("../features/chat.feature"),
+                "chat-tool-definitions-accepted",
+            ),
+            (
+                include_str!("../features/model_serving.feature"),
+                "serve-anthropic-messages-tool-use",
+            ),
+        ] {
+            let scenario = ScenarioDecl::from_tags(&feature_tags(feature, id));
+            assert_eq!(
+                resolve(&scenario, &mi300x, &matrix, Included::default()),
+                Expectation::ExpectPass,
+                "{id} on a vLLM host",
+            );
+            assert!(!matrix.is_xfail(&scenario, &mi300x), "{id}");
+            assert_eq!(
+                matrix.serve_timeout_override(&scenario, &mi300x),
+                None,
+                "{id} still gets a known-bug serve wait",
+            );
+        }
+    }
+
+    /// The row removal above is only safe because the scenarios launch the model
+    /// with tool calling enabled. The `Given` steps in the two feature files are
+    /// what do that, and nothing else ties the scenarios to them. Put a scenario
+    /// back on the plain serve step and vLLM answers it HTTP 400 again, with no
+    /// row to hide that.
+    #[test]
+    fn the_scenarios_that_send_tools_serve_with_tool_calling_enabled() {
+        for (feature, id, step) in [
+            (
+                include_str!("../features/chat.feature"),
+                "chat-tool-definitions-accepted",
+                "a model with tool calling enabled is served in the background",
+            ),
+            (
+                include_str!("../features/model_serving.feature"),
+                "serve-anthropic-messages-tool-use",
+                "a model with tool calling enabled is being served on GPU",
+            ),
+        ] {
+            let given = format!("And {step}");
+            assert!(
+                scenario_lines(feature, id).contains(&given.as_str()),
+                "{id} no longer serves with tool calling enabled (`{given}`)"
+            );
+        }
+    }
+
     /// What is left of ROCMAI-898's rows, and the two re-attributed to
     /// ROCMAI-1023, still xfail on every Linux Lemonade GPU host the tests model
     /// and not on Windows:
@@ -1766,18 +1841,24 @@ serve_timeout_secs = 90
     /// Tags share one line with the id in this suite, which is what makes the
     /// lookup exact rather than a guess about declaration order.
     fn feature_tags(feature_text: &'static str, id: &str) -> Vec<&'static str> {
-        feature_text
-            .lines()
-            .map(str::trim)
-            .find(|line| {
-                line.starts_with('@')
-                    && line
-                        .split_whitespace()
-                        .any(|tag| tag == format!("@id:{id}").as_str())
-            })
+        lines_from_tag_line(feature_text, id)
+            .next()
             .unwrap_or_else(|| panic!("no tag line for @id:{id}"))
             .split_whitespace()
             .collect()
+    }
+
+    /// The trimmed lines of `feature_text` from the tag line carrying `@id:<id>`
+    /// on, that line first; empty when no line carries it. The one place that
+    /// finds a scenario's tag line.
+    fn lines_from_tag_line(
+        feature_text: &'static str,
+        id: &str,
+    ) -> impl Iterator<Item = &'static str> {
+        let tag = format!("@id:{id}");
+        feature_text.lines().map(str::trim).skip_while(move |line| {
+            !(line.starts_with('@') && line.split_whitespace().any(|t| t == tag.as_str()))
+        })
     }
 
     /// The gate is only worth anything if the scenario in the file actually
@@ -2656,11 +2737,12 @@ flaky = true
         ));
     }
 
-    /// The two rows for the Windows Lemonade backend problems (written while 11.5.1
-    /// was pinned, kept until a nightly shows them stale) apply to native
+    /// The two rows for the Windows Lemonade problems, runtime-16's failed backend
+    /// alignment and serve-06's large-model serve, apply to native
     /// Windows with lemonade and to nothing else: not to Linux hosts (including one whose
     /// default engine is vLLM, where the engine named is what decides), and they are not
-    /// `flaky` (an XPASS means the cause is gone and the row is stale). Only serve-06's
+    /// `flaky` (an XPASS fails the lane as stale; for runtime-16 the comment above its
+    /// row says what that does and does not mean). Only serve-06's
     /// row sets `serve_timeout_secs`, so the known-bad Windows serve stops waiting out the
     /// scenario's 2400s tag.
     #[test]
@@ -2705,24 +2787,53 @@ flaky = true
         );
     }
 
-    /// runtime-33's row (ROCMAI-1318) is for the Linux Lemonade lanes only: the
-    /// scenario passes on both Strix Halo Windows lanes, which stay strict, and
-    /// a host whose engine is not lemonade is not covered. Deterministic, so not
-    /// `flaky`: an XPASS means the cause is gone and the row is stale.
+    /// runtime-33's row (ROCMAI-1318, the install after a failed Lemonade backend
+    /// alignment installing `llamacpp:rocm` again on Linux) was deleted because
+    /// the install's backend listing now names the server the engine started
+    /// (`run_lemonade_backends_list` in `engines/lemonade/src/llamacpp_backend.rs`)
+    /// instead of taking the answer of any `lemond` on the host. Only the
+    /// Strix Halo Linux nightly lane runs the scenario, so this test guards
+    /// against a silent regression: the row covered every Linux host whose
+    /// effective engine is lemonade, so the scenario is resolved from its REAL
+    /// tag line, with `@nightly` included, on each of them and must be an
+    /// expected pass, under any ticket. Re-adding a row for it has to be a
+    /// deliberate decision, not a copy-paste. WSL2 (`@requires-bare-metal`)
+    /// skips it, and native Windows runs it as a pass, as it did while the row
+    /// existed.
     #[test]
-    fn runtime_33_is_expected_to_fail_on_linux_lemonade_hosts_and_nowhere_else() {
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+    fn runtime_33_expects_pass_on_linux_lemonade_hosts() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         let id = "runtime-lemonade-backend-alignment-failure-remembered";
-        let tag = format!("id:{id}");
-        let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
-        let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-        assert!(m.is_xfail(&lemonade, &cap("strix-ubuntu")));
-        assert!(!m.is_xfail(&lemonade, &cap("strix-windows")));
-        assert!(!m.is_xfail(&vllm, &cap("strix-ubuntu")));
-        let entries = m.entries_for(id);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].bug, "ROCMAI-1318");
-        assert!(!entries[0].flaky);
+        let tags = feature_tags(include_str!("../features/runtime_setup.feature"), id);
+        // The row was scoped to a lemonade effective engine on Linux; the
+        // scenario's pin is what carries that onto the vLLM-default MI300X.
+        assert!(
+            tags.contains(&"@requires-engine:lemonade") && tags.contains(&"@requires-bare-metal"),
+            "runtime-33's tags are not what this test expects: {tags:?}",
+        );
+        let scenario = ScenarioDecl::from_tags(&tags);
+        let nightly = Included {
+            nightly: true,
+            ..Included::default()
+        };
+        for host in ["strix-ubuntu", "w7900", "mi300x", "strix-windows"] {
+            assert_eq!(
+                resolve(&scenario, &cap(host), &matrix, nightly),
+                Expectation::ExpectPass,
+                "runtime-33 on {host}",
+            );
+        }
+        assert!(
+            matches!(
+                resolve(&scenario, &cap("wsl2"), &matrix, nightly),
+                Expectation::Skip { .. }
+            ),
+            "runtime-33 is bare-metal only, so it skips under WSL2",
+        );
+        assert!(
+            matrix.entries_for(id).is_empty(),
+            "runtime-33 has no row left; a new one needs a ticket and a reason"
+        );
     }
 
     #[test]
@@ -3234,7 +3345,7 @@ flaky = true
         }
     }
 
-    /// chat-06 has a vLLM-keyed expected-failure row. Where the mock backs the
+    /// A vLLM-keyed expected-failure row on a chat scenario. Where the mock backs the
     /// scenario the real engine never runs, so the row must not apply (it would
     /// be a stale XPASS); with a real engine the row still applies. Each clause
     /// of the guard in `resolve` has a case that fails if it is dropped.
@@ -3242,10 +3353,10 @@ flaky = true
     fn engine_keyed_xfail_row_is_ignored_where_the_mock_backs_the_scenario() {
         let m = Expectations::parse(
             r#"
-[["chat-tool-definitions-accepted"]]
+[["chat-engine-keyed"]]
 when = { effective_engine = "vllm" }
-bug = "EAI-7223"
-reason = "tool definitions rejected"
+bug = "EAI-4"
+reason = "a bug in the real engine"
 serve_timeout_secs = 30
 
 [["chat-host-keyed"]]
@@ -3274,7 +3385,7 @@ serve_timeout_secs = 30
             docker: false,
             merge_queue: false,
         };
-        let engine_keyed = decl(&["id:chat-tool-definitions-accepted"]);
+        let engine_keyed = decl(&["id:chat-engine-keyed"]);
         let host_keyed = decl(&["id:chat-host-keyed"]);
         let no_server = decl(&["id:examine-engine-keyed"]);
         assert!(!no_server.starts_a_model_server());

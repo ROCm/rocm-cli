@@ -90,6 +90,12 @@ pub struct ServiceRecord {
     /// joins it to GPU power and VRAM.
     #[serde(default)]
     pub gpu_indices: Vec<u32>,
+    /// The ROCm version Lemonade pinned for the engine's GPU backend, as the record
+    /// holds it once a `rocm` command that loaded the record adopted it from the
+    /// engine. Absent on older records, before such a load, and for engines that
+    /// report none.
+    #[serde(default)]
+    pub backend_rocm_version: Option<String>,
     /// The launcher process rocm-cli recorded for the service.
     #[serde(default)]
     pub supervisor_pid: u32,
@@ -360,6 +366,7 @@ pub fn discovered_from_record(record: &ServiceRecord) -> Option<DiscoveredServic
         port: Some(record.port),
         status: instance_status_for_record(&record.status, record.startup_phase.as_deref()),
         gpu_ids: record.gpu_indices.iter().map(u32::to_string).collect(),
+        backend_rocm_version: record.backend_rocm_version.clone(),
         ..Default::default()
     })
 }
@@ -1091,6 +1098,30 @@ mod tests {
     }
 
     #[test]
+    fn discovered_from_record_carries_the_backend_rocm_version() {
+        let with = record_json("svc", "lemonade", 11434, "ready", 1).replace(
+            r#""mode": "managed","#,
+            r#""mode": "managed", "backend_rocm_version": "7.13.0","#,
+        );
+        let rec: ServiceRecord = serde_json::from_str(&with).unwrap();
+        assert_eq!(
+            discovered_from_record(&rec)
+                .unwrap()
+                .backend_rocm_version
+                .as_deref(),
+            Some("7.13.0")
+        );
+
+        // A record written before the field existed names no version.
+        let rec: ServiceRecord =
+            serde_json::from_str(&record_json("svc", "lemonade", 11434, "ready", 1)).unwrap();
+        assert_eq!(
+            discovered_from_record(&rec).unwrap().backend_rocm_version,
+            None
+        );
+    }
+
+    #[test]
     fn discovered_from_record_carries_gpu_indices_as_gpu_ids() {
         // The recorded launch GPUs are what join an instance to GPU power and
         // VRAM; without them a `rocm serve` model can never show tok/W.
@@ -1286,6 +1317,57 @@ mod tests {
                 phase: Some(StartupPhase::Loading)
             }
         );
+    }
+
+    #[test]
+    fn managed_service_record_backend_rocm_version_survives_cross_crate_serde() {
+        // The same producer-to-consumer pin as the startup phase above, for the ROCm
+        // version `rocm serve` records: a rename on either side fails here instead of
+        // dropping the version from the dashboard at runtime.
+        use rocm_core::{AppPaths, ManagedServiceRecord};
+
+        let root = PathBuf::from("/tmp/rocm-xcrate-backend-rocm-test");
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let mut produced = ManagedServiceRecord::new(
+            &paths,
+            "svc-xcrate-backend",
+            "lemonade",
+            "Qwen3-0.6B-GGUF",
+            "Qwen3-0.6B-GGUF",
+            "127.0.0.1",
+            11434,
+            "managed",
+            4242,
+            None,
+            None,
+            None,
+        );
+        produced.status = "ready".to_owned();
+        produced.backend_rocm_version = Some("7.13.0".to_owned());
+
+        let json = serde_json::to_string(&produced).expect("producer record serializes");
+        let consumed: ServiceRecord =
+            serde_json::from_str(&json).expect("daemon record deserializes the producer's JSON");
+        assert_eq!(consumed.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(
+            discovered_from_record(&consumed)
+                .expect("a ready record is scrapeable")
+                .backend_rocm_version
+                .as_deref(),
+            Some("7.13.0")
+        );
+
+        // A record that has none (an engine that reports none) writes no key at all,
+        // and the daemon reads it as none.
+        produced.backend_rocm_version = None;
+        let json = serde_json::to_string(&produced).expect("producer record serializes");
+        assert!(!json.contains("backend_rocm_version"), "{json}");
+        let consumed: ServiceRecord = serde_json::from_str(&json).expect("deserializes");
+        assert_eq!(consumed.backend_rocm_version, None);
     }
 
     #[test]

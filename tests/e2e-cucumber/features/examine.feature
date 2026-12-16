@@ -1,8 +1,9 @@
 Feature: GPU detection and system inspection
 
-  # A release tag `vX.Y.Z` is reported as `X.Y.Z (vX.Y.Z, <hash>)`. Any other
-  # resolved ref, including `main`, is reported as `0.0.0-dev` rather than the
-  # unpublished workspace package version. The step checks that shape.
+  # A release tag `vX.Y.Z` is reported as `X.Y.Z (tag vX.Y.Z, commit <hash>)`.
+  # Any other resolved ref, including `main`, is reported as `0.0.0-dev (branch
+  # <ref>, commit <hash>)` rather than the unpublished workspace package
+  # version. The step checks that shape.
   @id:examine-version
   Scenario: examine-01 - The CLI reports its version
     When the user asks for the version through every CLI surface
@@ -1233,3 +1234,26 @@ Feature: GPU detection and system inspection
   Scenario: examine-82 - Asking for the full report and the machine-readable report together is refused
     When the user asks for the full report and the machine-readable report together
     Then the command is refused and the refusal names both options
+
+  # On Windows the report's GPU target comes from the summary's adapter
+  # inventory and the machine-readable list of GPUs from the examination's, two
+  # stacks that read the same adapters, so the target the report names has to be
+  # carried by an AMD GPU in the list. It holds the two level; it does not show
+  # that they share one query (a unit test does). A hosted lane has no GPU, so
+  # this runs on the self-hosted Windows GPU lane only.
+  @id:examine-windows-listed-gpu-matches-the-reported-target @requires-os:windows @requires-gpu
+  Scenario: examine-83 - On Windows the GPU the report names is listed in the machine-readable form
+    Given a machine with an AMD GPU
+    When the user inspects the system both in full detail and for scripting
+    Then the report names the machine's GPU target
+    And the machine-readable form lists an AMD GPU with that same target
+
+  # `rocmd` once printed the frozen workspace package version (0.1.0) while
+  # `rocm` printed its release tag, so one install reported two versions. Both
+  # binaries resolve the version in `build-support/version.rs`; this checks the
+  # supervisor prints the same string as the CLI. It needs the rocmd binary the
+  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY).
+  @id:examine-supervisor-reports-the-cli-version
+  Scenario: examine-84 - The supervisor reports the same version as the CLI
+    When the user asks the CLI and the supervisor for their versions
+    Then the supervisor reports the version string the CLI reports
