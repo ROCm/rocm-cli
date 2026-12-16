@@ -18,13 +18,12 @@
 //! fails before the scenario's own stop. A `rocm comfyui stop` that did its
 //! job leaves nothing for teardown to do.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cucumber::{then, when};
 use e2e_cucumber::comfyui_gpu::{
-    self, CHECKPOINT_NAME, CHECKPOINT_SIZE_BYTES, CHECKPOINT_SUBFOLDER, CHECKPOINT_URL,
+    self, CHECKPOINT_DOWNLOAD, CHECKPOINT_NAME, CHECKPOINT_SIZE_BYTES, CHECKPOINT_SUBFOLDER,
     CatWorkflow, PromptProgress,
 };
 use e2e_cucumber::polled_deadline::{PolledDeadline, RetryTiming};
@@ -48,9 +47,6 @@ const STOP_WAIT: Duration = Duration::from_mins(1);
 
 /// A request to ComfyUI's HTTP API gives up after this long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The download of the checkpoint stalls out after this long without a byte.
-const DOWNLOAD_STALL: Duration = Duration::from_mins(1);
 
 fn client() -> reqwest::Client {
     // Loopback only: a proxy variable on the runner must not carry a request
@@ -182,66 +178,49 @@ async fn place_the_checkpoint(world: &mut E2eWorld) {
     std::fs::create_dir_all(&folder)
         .unwrap_or_else(|e| panic!("cannot create {}: {e}", folder.display()));
     download_checkpoint(&path).await;
-    let size = std::fs::metadata(&path)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-        .len();
-    if let Err(why) = comfyui_gpu::check_checkpoint_size(
-        "downloaded checkpoint",
-        &path,
-        size,
-        CHECKPOINT_SIZE_BYTES,
-    ) {
-        panic!("{why}");
-    }
 }
 
-/// Download [`CHECKPOINT_URL`] to `path` through a `.part` file that is renamed
-/// only when every byte arrived, so a failed download is never mistaken for
-/// the checkpoint. Reports progress every five seconds, because the file is
-/// about two gigabytes and a silent step looks hung.
+/// Download the checkpoint to `path` with the shared downloader, which writes a
+/// partial file and publishes it only once the length is the expected one, so a
+/// failed or short download is never mistaken for the checkpoint. The bounds are
+/// [`CHECKPOINT_DOWNLOAD`]: the timeout of one attempt covers a server that
+/// accepts the connection and never answers, which no connect timeout does.
+///
+/// The downloader blocks, so it runs on a blocking thread and does not hold the
+/// one thread every concurrent scenario is polled on. Its progress reports every
+/// five seconds, because the file is about two gigabytes and a silent step looks
+/// hung. `rocm-core` is used here, in the test target, where `cargo xtask
+/// check-crate-edges` allows it as a dev-dependency; the library module
+/// `comfyui_gpu` holds the bounds as plain data for that reason.
 async fn download_checkpoint(path: &Path) {
-    let part = path.with_file_name(format!("{CHECKPOINT_NAME}.part"));
-    let _ = std::fs::remove_file(&part);
-    let mut response = reqwest::Client::builder()
-        .connect_timeout(REQUEST_TIMEOUT)
-        .build()
-        .expect("failed to build the download client")
-        .get(CHECKPOINT_URL)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .unwrap_or_else(|e| panic!("checkpoint download from {CHECKPOINT_URL} failed: {e}"));
-    let mut file = std::fs::File::create(&part)
-        .unwrap_or_else(|e| panic!("cannot create {}: {e}", part.display()));
+    let bounds = CHECKPOINT_DOWNLOAD;
+    let destination = path.to_owned();
     let mebibytes = |bytes: u64| bytes / (1024 * 1024);
     eprintln!(
         "comfyui-24: downloading the checkpoint ({} MiB expected)",
-        mebibytes(CHECKPOINT_SIZE_BYTES)
+        mebibytes(bounds.expected_len)
     );
-    let (mut downloaded, mut last_report) = (0_u64, Instant::now());
-    loop {
-        let chunk = tokio::time::timeout(DOWNLOAD_STALL, response.chunk())
-            .await
-            .unwrap_or_else(|_| {
-                panic!("checkpoint download stalled: no data for {DOWNLOAD_STALL:?}")
-            })
-            .unwrap_or_else(|e| panic!("checkpoint download failed after {downloaded} bytes: {e}"));
-        let Some(chunk) = chunk else { break };
-        file.write_all(&chunk)
-            .unwrap_or_else(|e| panic!("cannot write {}: {e}", part.display()));
-        downloaded += chunk.len() as u64;
-        if last_report.elapsed() >= Duration::from_secs(5) {
-            eprintln!(
-                "comfyui-24: checkpoint download {} MiB of {} MiB",
-                mebibytes(downloaded),
-                mebibytes(CHECKPOINT_SIZE_BYTES)
-            );
-            last_report = Instant::now();
-        }
-    }
-    drop(file);
-    std::fs::rename(&part, path)
-        .unwrap_or_else(|e| panic!("cannot move the download to {}: {e}", path.display()));
+    tokio::task::spawn_blocking(move || {
+        let request = rocm_core::DownloadRequest {
+            max_bytes: Some(bounds.max_bytes),
+            expected_len: Some(bounds.expected_len),
+            ..rocm_core::DownloadRequest::new(bounds.url, &destination, bounds.timeout)
+        };
+        let mut last_report = Instant::now();
+        rocm_core::download_file_streaming_with_progress(&request, &mut |written, _| {
+            if last_report.elapsed() >= Duration::from_secs(5) {
+                eprintln!(
+                    "comfyui-24: checkpoint download {} MiB of {} MiB",
+                    mebibytes(written),
+                    mebibytes(bounds.expected_len)
+                );
+                last_report = Instant::now();
+            }
+        })
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the checkpoint download thread failed: {e}"))
+    .unwrap_or_else(|e| panic!("checkpoint download from {} failed: {e:#}", bounds.url));
 }
 
 /// The pid `rocm comfyui start` saved for the ComfyUI it started.

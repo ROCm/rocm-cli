@@ -18,6 +18,7 @@
 //! reads the environment, so a failure shows what was judged.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -29,6 +30,38 @@ pub const CHECKPOINT_URL: &str = "https://huggingface.co/ehristoforu/stable-diff
 pub const CHECKPOINT_SIZE_BYTES: u64 = 2_132_625_894;
 /// Subfolder of ComfyUI's folder the checkpoint belongs in.
 pub const CHECKPOINT_SUBFOLDER: [&str; 2] = ["models", "checkpoints"];
+
+/// What bounds the checkpoint download, as plain data for the shared downloader.
+///
+/// The step hands it to `rocm_core::download_file_streaming_with_progress`. The
+/// e2e library cannot call that function itself: `rocm-core` is a dev-dependency
+/// of this crate, which `cargo xtask check-crate-edges` allows because the
+/// steps and the unit tests use it, while a normal dependency would be a new
+/// edge to review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointDownload {
+    pub url: &'static str,
+    /// The most one attempt may take, from connecting to the last byte. It also
+    /// ends a server that accepts the connection and never sends headers. An
+    /// attempt that times out is retried and resumes from the bytes already
+    /// written, and the downloader makes three attempts, so a server that never
+    /// answers holds the step for up to three times this.
+    pub timeout: Duration,
+    /// The exact size of the file. The downloader refuses any other length
+    /// before it publishes the file.
+    pub expected_len: u64,
+    /// Refuse a body larger than this, so an unexpected response cannot fill the
+    /// disk.
+    pub max_bytes: u64,
+}
+
+/// The bounds of the checkpoint download.
+pub const CHECKPOINT_DOWNLOAD: CheckpointDownload = CheckpointDownload {
+    url: CHECKPOINT_URL,
+    timeout: Duration::from_mins(10),
+    expected_len: CHECKPOINT_SIZE_BYTES,
+    max_bytes: CHECKPOINT_SIZE_BYTES,
+};
 
 /// Words that mean a command's output describes running without the GPU. The
 /// product's GPU-required policy never prints them; any output that does is a
@@ -690,6 +723,113 @@ mod tests {
                 && error.contains("expected 10 bytes, got 9 bytes"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_checkpoint_download_is_bounded_and_sized_like_the_checkpoint() {
+        let download = CHECKPOINT_DOWNLOAD;
+        assert_eq!(download.url, CHECKPOINT_URL);
+        assert_eq!(download.expected_len, CHECKPOINT_SIZE_BYTES);
+        assert_eq!(download.max_bytes, CHECKPOINT_SIZE_BYTES);
+        // One attempt has a deadline, and even every attempt together, which is
+        // how long a server that never answers can hold the step, stays within
+        // the hour.
+        let attempts = rocm_core::DOWNLOAD_MAX_ATTEMPTS;
+        assert!(!download.timeout.is_zero());
+        assert!(
+            download.timeout * attempts <= Duration::from_hours(1),
+            "{attempts} attempts of {:?} hold the step too long",
+            download.timeout
+        );
+    }
+
+    /// A server that accepts every connection and never sends a byte, so
+    /// `send()` has no headers to wait for. Stops when dropped.
+    struct SilentServer {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SilentServer {
+        fn start() -> Self {
+            use std::sync::atomic::Ordering;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = std::sync::Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((socket, _)) => held.push(socket),
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                // Every connection stays open until the server is told to stop.
+                drop(held);
+            });
+            Self {
+                port,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for SilentServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_answers_cannot_hold_the_shared_download_past_its_deadlines() {
+        // What `download_checkpoint` relies on: the shared downloader gives up on
+        // a server that accepts and stays silent once its per-attempt timeout
+        // has passed, tries again, stops after its attempts, and publishes
+        // nothing. The step's own timeout is the same field at a larger value.
+        let server = SilentServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(CHECKPOINT_NAME);
+        let url = format!("http://127.0.0.1:{}/checkpoint", server.port);
+        let timeout = Duration::from_millis(500);
+        let attempts = rocm_core::DOWNLOAD_MAX_ATTEMPTS;
+        // The backoff between attempts is a few seconds at most.
+        let limit = timeout * attempts + Duration::from_secs(15);
+        // On its own thread, so a download that is not bounded fails this test
+        // at `limit` instead of holding the whole test run.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let request = rocm_core::DownloadRequest {
+                expected_len: Some(CHECKPOINT_SIZE_BYTES),
+                max_bytes: Some(CHECKPOINT_SIZE_BYTES),
+                ..rocm_core::DownloadRequest::new(&url, &destination, timeout)
+            };
+            let outcome =
+                rocm_core::download_file_streaming_with_progress(&request, &mut |_, _| {});
+            let _ = sender.send(outcome.is_err());
+        });
+        let failed = receiver
+            .recv_timeout(limit)
+            .unwrap_or_else(|_| panic!("a silent server still held the download after {limit:?}"));
+        let took = started.elapsed();
+        eprintln!("a silent server held the shared download for {took:?} (timeout {timeout:?})");
+        assert!(failed, "a download from a silent server succeeded");
+        assert!(
+            took >= timeout * attempts,
+            "gave up after {took:?}, before {attempts} attempts of {timeout:?} had timed out"
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "the failed download left {left:?} behind");
     }
 
     #[test]
