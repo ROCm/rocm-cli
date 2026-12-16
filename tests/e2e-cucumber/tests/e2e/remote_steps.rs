@@ -1054,10 +1054,24 @@ async fn then_model_healthy_endpoint_gone(world: &mut E2eWorld) {
 
 #[then("re-publishing is the suggested fix")]
 async fn then_republish_suggested(world: &mut E2eWorld) {
+    const HINT: &str = "fix: rocm remote attach ";
     let said = said(world);
-    assert!(
-        said.contains("fix: rocm remote attach "),
-        "a withdrawn endpoint must be reported with the command that restores it:\n{said}"
+    let after = said
+        .split_once(HINT)
+        .unwrap_or_else(|| {
+            panic!(
+                "a withdrawn endpoint must be reported with the command that restores it:\n{said}"
+            )
+        })
+        .1;
+    let printed = after.split_whitespace().next().unwrap_or_default();
+    // The id the hint names has to be the session the CLI lists, or running the
+    // printed command would repair the wrong one. Read after the hint is parsed:
+    // `current_session` runs `rocm remote status` again and replaces the output.
+    let listed = current_session(world);
+    assert_eq!(
+        printed, listed,
+        "the printed fix must name the listed session:\n{said}"
     );
 }
 

@@ -9,13 +9,12 @@ use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::device_policy::device_policy_name;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
-use crate::{DEFAULT_HOST, DEFAULT_MODEL, ENGINE_NAME, ServeHttpRequest, current_unix_millis};
+use crate::{DEFAULT_MODEL, ENGINE_NAME, ServeHttpRequest, current_unix_millis};
 
 /// Maximum bytes to read from the end of a log file when extracting tail lines.
 /// Prevents reading entire gigabyte-sized logs on startup timeout.
@@ -269,8 +268,7 @@ fn terminate_pid_within(pid: u32, force: bool, grace: Duration) -> bool {
 }
 
 pub(crate) fn free_local_port() -> Result<u16> {
-    let listener = TcpListener::bind((DEFAULT_HOST, 0)).context("failed to reserve local port")?;
-    Ok(listener.local_addr()?.port())
+    rocm_core::net::free_loopback_port().context("failed to reserve local port")
 }
 
 pub(crate) fn parse_http_endpoint(endpoint_url: &str) -> Option<(String, u16)> {
@@ -507,7 +505,7 @@ mod tests {
         status_line: &'static str,
         count: usize,
     ) -> (u16, std::thread::JoinHandle<usize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local addr").port();
         let handle = std::thread::spawn(move || {
             let mut served = 0;
