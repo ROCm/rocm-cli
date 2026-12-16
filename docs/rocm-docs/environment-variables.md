@@ -34,7 +34,7 @@ the source by a test.
   `ROCM_CLI_UPDATE_USER_PATH`) follow the next rule instead.
 - **Installer switch:** `install.sh` and `install.ps1` read these the same way.
   `1`, `true`, `yes` or `on` turns the switch on and `0`, `false`, `no` or `off`
-  turns it off, without regard to case and ignoring spaces around the value. An
+  turns it off, without regard to case and ignoring spaces, tabs and line breaks around the value. An
   unset, empty or blank variable keeps the switch's default. Any other value
   stops the installer with an error that names the variable, before it
   downloads or changes anything, rather than being read as on or off.

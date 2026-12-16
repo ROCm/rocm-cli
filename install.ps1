@@ -132,8 +132,8 @@ function Confirm-Command {
 }
 
 # Boolean switches. Every one is read through this, so they all accept the same
-# spellings, matched without regard to case and with surrounding whitespace
-# ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
 # off. An unset, empty or blank value is the switch's default. Anything else is
 # refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
 # back to off would install an unverified bundle without saying so. install.sh's
@@ -144,10 +144,12 @@ function Get-BoolSwitch {
         [string] $Value,
         [bool] $Default
     )
-    if ([string]::IsNullOrWhiteSpace($Value)) {
+    # Only spaces, tabs and line breaks are ignored, as in install.sh: .NET's own
+    # Trim() also strips other Unicode whitespace, which install.sh would refuse.
+    $normalized = if ($null -eq $Value) { "" } else { $Value.Trim([char[]]@(" ", "`t", "`r", "`n")).ToLowerInvariant() }
+    if ($normalized.Length -eq 0) {
         return $Default
     }
-    $normalized = $Value.Trim().ToLowerInvariant()
     if ($normalized -in @("1", "true", "yes", "on")) {
         return $true
     }

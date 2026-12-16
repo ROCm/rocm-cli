@@ -887,18 +887,14 @@ Feature: Release install lifecycle
     And gh was never called
     And no binaries are activated in the target directory
 
-  @id:lifecycle-linux-switch-spelled-off-installs @lifecycle @requires-os:linux
-  Scenario: lifecycle-72 - Linux - ROCM_CLI_REQUIRE_SIGNATURE=False leaves the signature requirement off, so the pull request build installs on its checksum
+  # install.ps1 once turned the user PATH change off only for `0`, so `False`
+  # left it on. The scenario captures the user PATH first because the
+  # installer built before this change would have edited it.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-72 - Windows - ROCM_CLI_UPDATE_USER_PATH=False leaves the user PATH alone
     Given a freshly built release tree
     And CI built a bundle for pull request 1048 whose newest run has expired
-    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "False"
-    Then the installer says the build is unsigned and verifies no signature
-    And the installed rocm and rocmd binaries are present
-
-  @id:lifecycle-windows-switch-spelled-off-installs @lifecycle @requires-os:windows
-  Scenario: lifecycle-73 - Windows - ROCM_CLI_REQUIRE_SIGNATURE=False leaves the signature requirement off, so the pull request build installs on its checksum
-    Given a freshly built release tree
-    And CI built a bundle for pull request 1048 whose newest run has expired
-    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "False"
-    Then the installer says the build is unsigned and verifies no signature
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "False"
+    Then the installer does not touch the user PATH
     And the installed rocm and rocmd binaries are present

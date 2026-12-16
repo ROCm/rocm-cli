@@ -3046,6 +3046,12 @@ fn install_pr_channel_with(
         ),
     ];
     if let Some((name, value)) = switch {
+        // install.ps1 skips the user PATH when either PATH switch is off, and the
+        // harness turns both off above. A scenario about one of them has to leave
+        // the other on, or what it sets could never change the outcome.
+        if name == "ROCM_CLI_UPDATE_USER_PATH" {
+            extra.push(("ROCM_CLI_UPDATE_SHELL_PATH", "1".to_string()));
+        }
         extra.push((name, value.to_string()));
     }
     let key_env: &[(&str, String)] = match signature {
@@ -3271,7 +3277,9 @@ async fn then_pr_channel_malformed(world: &mut E2eWorld) {
     );
 }
 
-#[then(expr = "the install fails naming {word} and the value {string} as not a recognised switch value")]
+#[then(
+    expr = "the install fails naming {word} and the value {string} as not a recognised switch value"
+)]
 async fn then_install_refuses_switch_value(world: &mut E2eWorld, name: String, value: String) {
     let st = state(world);
     assert_ne!(st.last_rc, 0, "the install succeeded:\n{}", st.last_output);
@@ -3288,6 +3296,22 @@ async fn then_install_refuses_switch_value(world: &mut E2eWorld, name: String, v
         "the refusal does not list the accepted values:\n{}",
         st.last_output
     );
+}
+
+#[then("the installer does not touch the user PATH")]
+async fn then_user_path_untouched(world: &mut E2eWorld) {
+    let st = state(world);
+    assert_eq!(st.last_rc, 0, "the install failed:\n{}", st.last_output);
+    // The installer prints the first line when it changes the user PATH and the
+    // second when the directory was already on it: neither happens when the
+    // switch is off.
+    for line in ["user PATH updated", "user PATH already configured"] {
+        assert!(
+            !st.last_output.contains(line),
+            "the installer reported `{line}` although the switch was off:\n{}",
+            st.last_output
+        );
+    }
 }
 
 #[then("gh was never called")]

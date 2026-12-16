@@ -30,8 +30,10 @@ sha256_file() {
 }
 
 # Boolean switches. Every one is read through this, so they all accept the same
-# spellings, matched without regard to case and with surrounding whitespace
-# ignored: 1, true, yes or on turns a switch on; 0, false, no or off turns it
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored (only those four, spelled out so that the result does
+# not depend on the locale or on what a shell's [:space:] holds): 1, true, yes
+# or on turns a switch on; 0, false, no or off turns it
 # off. An unset, empty or blank value is the switch's default. Anything else is
 # refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
 # back to off would install an unverified bundle without saying so.
@@ -43,8 +45,23 @@ parse_switch() {
   switch_name="$1"
   switch_raw="${2:-}"
   switch_default="$3"
-  switch_value="${switch_raw#"${switch_raw%%[![:space:]]*}"}"
-  switch_value="${switch_value%"${switch_value##*[![:space:]]}"}"
+  switch_value="${switch_raw}"
+  switch_tab="$(printf '\t')"
+  switch_cr="$(printf '\r')"
+  switch_nl='
+'
+  while :; do
+    case "${switch_value}" in
+      ' '*|"${switch_tab}"*|"${switch_cr}"*|"${switch_nl}"*) switch_value="${switch_value#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "${switch_value}" in
+      *' '|*"${switch_tab}"|*"${switch_cr}"|*"${switch_nl}") switch_value="${switch_value%?}" ;;
+      *) break ;;
+    esac
+  done
   case "${switch_value}" in
     '') SWITCH_VALUE="${switch_default}" ;;
     1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) SWITCH_VALUE=1 ;;

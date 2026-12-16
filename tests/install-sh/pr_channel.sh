@@ -553,9 +553,14 @@ done
 # A value that is none of those spellings names the variable and the value, and
 # stops before gh is called or anything is installed. The same holds for every
 # other switch the installer reads.
+# Only spaces, tabs and line breaks around a value are ignored, so a no-break
+# space does not make "True" a spelling: install.ps1 refuses it too, where
+# .NET's Trim() alone would not have. A padded refusal quotes the value as given.
+nbsp="$(printf '\302\240')"
 for assignment in \
   ROCM_CLI_REQUIRE_SIGNATURE=ture ROCM_CLI_REQUIRE_SIGNATURE=2 ROCM_CLI_REQUIRE_SIGNATURE=enabled \
   'ROCM_CLI_REQUIRE_SIGNATURE=tr ue' ROCM_CLI_REQUIRE_SIGNATURE=-1 \
+  "ROCM_CLI_REQUIRE_SIGNATURE=${nbsp}True" 'ROCM_CLI_REQUIRE_SIGNATURE= ture ' \
   ROCM_CLI_DOWNLOAD_ONLY=ture ROCM_CLI_DOWNLOAD_ONLY=2 \
   ROCM_CLI_UPDATE_SHELL_PATH=ture ROCM_CLI_UPDATE_SHELL_PATH=2; do
   n=$((n + 1))
@@ -584,12 +589,35 @@ printf '%s\n' '5 completed success' > "${stub}/runs"
 printf '%s\n' 1 > "${stub}/artifacts-5"
 run_install dl-off "${stub}" "${PATH_WITH_GH}" pr-1048 ROCM_CLI_DOWNLOAD_ONLY=No
 assert_installed dl-off "ROCM_CLI_DOWNLOAD_ONLY=No was not read as off"
-stub="$(stub_reset path-off)"
-printf '%s\n' '5 completed success' > "${stub}/runs"
-printf '%s\n' 1 > "${stub}/artifacts-5"
-run_install path-off "${stub}" "${PATH_WITH_GH}" pr-1048 ROCM_CLI_UPDATE_SHELL_PATH=False
-assert_installed path-off "ROCM_CLI_UPDATE_SHELL_PATH=False stopped the install"
-assert_log_lacks "${WORK}/path-off.log" "Open a new terminal" "ROCM_CLI_UPDATE_SHELL_PATH=False still updated the shell profile"
+# ROCM_CLI_UPDATE_SHELL_PATH decides whether the shell profile is written, and
+# the installer only gets that far when the install directory is already on
+# PATH, so these runs put it there. A spelling that turns the switch on writes
+# the profile; one that turns it off leaves it alone, and the profile is what
+# is checked, since the closing hint has a guard of its own.
+for value in Yes TRUE on ' 1 '; do
+  n=$((n + 1))
+  name="path-on-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}:${WORK}/homes/${name}/.local/bin" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if ! grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not write the shell profile"
+  fi
+done
+for value in False no OFF ' 0 '; do
+  n=$((n + 1))
+  name="path-off-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}:${WORK}/homes/${name}/.local/bin" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if [ -e "${WORK}/homes/${name}/.profile" ]; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' still wrote the shell profile"
+  fi
+done
 if [ "${FAILURES}" -eq 0 ]; then
   pass "installer switches accept one set of spellings and refuse any other"
 fi
