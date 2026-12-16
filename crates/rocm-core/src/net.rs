@@ -210,7 +210,23 @@ pub fn write_all_tcp_stream(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> 
         .context("failed to write to TCP stream")
 }
 
-/// Read one HTTP response, bounded by a wall-clock deadline.
+/// Read one HTTP response, bounded by a wall-clock deadline, as text.
+///
+/// A convenience over [`read_http_response_bounded_bytes`] for the callers that
+/// want the whole response as a string. **Lossy, over the raw wire bytes**: the
+/// headers, any chunk framing and the body are converted in one pass, so a
+/// multi-byte character the framing interrupts — a chunk-size line landing
+/// between a character's lead byte and its continuation bytes — decodes as two
+/// invalid sequences and becomes replacement characters. Any caller that has to
+/// de-frame a chunked body, or to keep its bytes intact for one that does, must
+/// take [`read_http_response_bounded_bytes`] and convert after de-framing, not
+/// before (ROCMAI-1407).
+pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> Result<String> {
+    let response = read_http_response_bounded_bytes(stream, deadline)?;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// Read one HTTP response, bounded by a wall-clock deadline, as raw bytes.
 ///
 /// Two problems with reading to end-of-stream instead. A response is only
 /// complete at EOF if the peer actually closes: `Connection: close` asks for
@@ -221,7 +237,15 @@ pub fn write_all_tcp_stream(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> 
 /// slow-drip responder could stretch the total wait to an arbitrary multiple of
 /// what the caller asked for. This returns as soon as the response is complete by
 /// its own framing, and never runs past `deadline` in total.
-pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> Result<String> {
+///
+/// Returns exactly what came off the socket — headers, framing and body, still
+/// interleaved and undecoded. That is what a caller needs in order to split the
+/// body out and de-frame it before any UTF-8 conversion happens; see
+/// [`read_http_response_bounded`] for what converting first costs.
+pub fn read_http_response_bounded_bytes(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut chunk = [0_u8; 4096];
     while !http_response_is_complete(&response) {
@@ -253,7 +277,7 @@ pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> 
             Err(error) => return Err(error).context("failed to read TCP stream"),
         }
     }
-    Ok(String::from_utf8_lossy(&response).into_owned())
+    Ok(response)
 }
 
 /// Whether the bytes so far are a complete HTTP response by their own framing.
