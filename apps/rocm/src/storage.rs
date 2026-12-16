@@ -638,7 +638,10 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         shared_with_other_tools.push(PathUsage::measure(
             "Hugging Face model cache",
             path,
-            Some("shared with other tools; ROCm CLI never removes it".to_owned()),
+            Some(
+                "the hub folder of Hugging Face's home (HF_HOME if set, otherwise ~/.cache/huggingface); shared with other tools; ROCm CLI never removes it"
+                    .to_owned(),
+            ),
         ));
     }
 

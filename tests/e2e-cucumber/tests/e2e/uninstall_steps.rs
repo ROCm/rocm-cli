@@ -1770,4 +1770,15 @@ async fn storage_names_default_hub(world: &mut E2eWorld) {
         !row.contains("not present"),
         "the folder holding the planted model must be present:\n{stdout}"
     );
+    // The note under the row says which folder is measured and what picks it, so
+    // a reader of the size knows it is `hub` and not the whole Hugging Face home.
+    let note = stdout
+        .lines()
+        .skip_while(|line| *line != row)
+        .nth(1)
+        .unwrap_or_else(|| panic!("the model cache row must have a note:\n{stdout}"));
+    assert!(
+        note.contains("hub folder") && note.contains("HF_HOME"),
+        "the note must say the row is the hub folder and that HF_HOME picks it, got `{note}`:\n{stdout}"
+    );
 }
