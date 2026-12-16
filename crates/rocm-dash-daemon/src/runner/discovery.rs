@@ -684,6 +684,66 @@ mod tests {
         assert!(pass.telemetry.prev_tpot.contains_key("a"));
     }
 
+    /// Discovery metadata wins on rediscovery (`merge_discovery_refresh`): a backend
+    /// ROCm version held in state is replaced by the one the service now reports,
+    /// and cleared when it reports none, while the live fields of an unchanged
+    /// endpoint are still carried over. This is the carry-over path, the one that
+    /// would freeze a stale version if the field were copied from the old instance.
+    #[test]
+    fn reconcile_set_replaces_the_backend_rocm_version_with_what_discovery_reports() {
+        let mut pass = Pass::new();
+        let reporting = |version: Option<&str>| {
+            [DiscoveredService {
+                backend_rocm_version: version.map(str::to_owned),
+                ..discovered("a", 8000)
+            }]
+        };
+        let version = |pass: &Pass| pass.state.instances["a"].backend_rocm_version.clone();
+
+        pass.reconcile().reconcile_set(
+            DiscoverySource::Docker,
+            &reporting(Some("7.13.0")),
+            &id_set(&[]),
+            &id_set(&["a"]),
+        );
+        assert_eq!(version(&pass).as_deref(), Some("7.13.0"));
+        pass.scrape("a");
+
+        pass.reconcile().reconcile_set(
+            DiscoverySource::Docker,
+            &reporting(Some("7.14.0")),
+            &id_set(&["a"]),
+            &id_set(&["a"]),
+        );
+        assert_eq!(
+            version(&pass).as_deref(),
+            Some("7.14.0"),
+            "a rediscovery reporting another version must replace the held one"
+        );
+        assert_eq!(
+            pass.kv("a"),
+            Some(25.0),
+            "the live reading is still carried"
+        );
+
+        pass.reconcile().reconcile_set(
+            DiscoverySource::Docker,
+            &reporting(None),
+            &id_set(&["a"]),
+            &id_set(&["a"]),
+        );
+        assert_eq!(
+            version(&pass),
+            None,
+            "a rediscovery reporting none must clear the held version"
+        );
+        assert_eq!(
+            pass.kv("a"),
+            Some(25.0),
+            "the live reading is still carried"
+        );
+    }
+
     #[test]
     fn reconcile_set_starts_clean_when_the_port_moves_under_the_same_id() {
         let mut pass = Pass::new();
