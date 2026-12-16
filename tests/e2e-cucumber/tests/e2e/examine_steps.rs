@@ -3512,15 +3512,15 @@ async fn assert_both_report_the_hardware_line_cpu(world: &mut E2eWorld) {
 }
 
 #[then(
-    "the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor"
+    "on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd"
 )]
-async fn assert_only_the_summary_reports_the_cpu_on_wsl(world: &mut E2eWorld) {
+async fn assert_both_report_the_planted_amd_cpu_on_wsl(world: &mut E2eWorld) {
     assert_eq!(
         cpu_answers(world),
         (
             Some(PLANTED_AMD_CPU_MODEL.to_owned()),
-            String::new(),
-            "unknown".to_owned(),
+            PLANTED_AMD_CPU_MODEL.to_owned(),
+            "amd".to_owned(),
             true
         ),
         "(summary.cpu, cpu_model, cpu_vendor, is_wsl)"

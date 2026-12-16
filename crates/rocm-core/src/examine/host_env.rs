@@ -1621,33 +1621,59 @@ mod tests {
         assert_eq!(examined.system_ram_gib, Some(128.0));
     }
 
-    /// CPU-model pair, WSL: the summary reads the CPU and the examination does
-    /// not. `probe_with_interpreter` returns from its WSL branch before
-    /// `probe_cpu_linux`, so on every WSL host `cpu_model` is empty and
-    /// `cpu_vendor` is `unknown` while the summary shows the CPU. Pinned as an
-    /// existing difference of the CPU-model pair, which leaves it as it is.
+    /// CPU-model pair, WSL: the summary and the examination read the CPU
+    /// through one reader, as they do on native Linux. The WSL branch of
+    /// `probe_with_interpreter` used to return before `probe_cpu_linux`, so
+    /// `cpu_model` was empty and `cpu_vendor` `unknown` on every WSL host while
+    /// the summary showed the CPU. Each row plants a `/dev/dxg`, so the host
+    /// reads as WSL, and a `/proc/cpuinfo` (or none), and states what the
+    /// summary and both examination fields must give. The rows are the
+    /// reader's own cases (a vendor line, only a `Hardware` line, no file),
+    /// which `cpu_reads_follow_the_simulated_host_root` and `os_facts.rs` pin
+    /// for native Linux; what this test adds is that the WSL branch reaches
+    /// them.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
-    fn on_wsl_the_summary_reads_the_cpu_and_the_examination_does_not() {
-        let (summary, examined) = with_planted_host_root(
-            &[
-                ("dev/dxg", ""),
-                (
-                    "proc/cpuinfo",
-                    "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Planted WSL CPU\n",
+    fn on_wsl_the_examination_reads_the_same_cpu_as_the_summary() {
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 3] = [
+            (
+                "a vendor line and a model name",
+                Some(
+                    "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: Planted  WSL   CPU\n",
                 ),
-            ],
-            || {
+                Some("Planted WSL CPU"),
+                "amd",
+            ),
+            (
+                "only a Hardware line",
+                Some("processor\t: 0\nBogoMIPS\t: 38.40\nHardware\t: BCM2835\n"),
+                Some("BCM2835"),
+                "unknown",
+            ),
+            ("no cpuinfo at all", None, None, "unknown"),
+        ];
+        for (name, cpuinfo, model, vendor) in cases {
+            let mut files = vec![("dev/dxg", "")];
+            files.extend(cpuinfo.map(|body| ("proc/cpuinfo", body)));
+            let (summary, examined) = with_planted_host_root(&files, || {
                 (
                     crate::host_gpu::detect_cpu_model(),
                     Examination::probe(crate::examine::FrameworkProbe::Skip),
                 )
-            },
-        );
-        assert!(examined.is_wsl, "the planted /dev/dxg reads as WSL");
-        assert_eq!(summary.as_deref(), Some("Planted WSL CPU"));
-        assert_eq!(examined.cpu_model, "");
-        assert_eq!(examined.cpu_vendor, "unknown");
+            });
+            assert!(examined.is_wsl, "{name}: the planted /dev/dxg reads as WSL");
+            assert_eq!(summary.as_deref(), model, "{name}: summary");
+            assert_eq!(examined.cpu_model, model.unwrap_or(""), "{name}: cpu_model");
+            assert_eq!(examined.cpu_vendor, vendor, "{name}: cpu_vendor");
+            assert!(
+                !examined
+                    .probe_failures
+                    .iter()
+                    .any(|failure| failure.to_lowercase().contains("cpu")),
+                "{name}: an unreadable CPU is not a probe failure on Linux: {:?}",
+                examined.probe_failures
+            );
+        }
     }
 
     /// `probe_cpu_windows` runs the system inventory's query and nothing else:
