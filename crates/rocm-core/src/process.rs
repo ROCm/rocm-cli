@@ -17,7 +17,6 @@
 //! size limit, and is re-exported from here under its original paths.
 
 use crate::DEFAULT_LOCAL_HOST;
-use crate::proc_lifecycle::ProcessIdentity;
 use anyhow::{Context, Result, bail};
 #[cfg(windows)]
 use std::collections::BTreeMap;
@@ -42,8 +41,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod bounded;
+mod tree;
 pub(crate) use bounded::MAX_QUOTED_OUTPUT_CHARS;
 pub use bounded::{run_bounded, run_with_timeout};
+pub(crate) use tree::process_tree_identities;
+#[cfg(not(windows))]
+pub(crate) use tree::signal_process_scope;
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -361,126 +364,10 @@ pub fn terminate_process(pid: u32) -> Result<()> {
 /// and know it is gone.
 #[cfg(not(windows))]
 pub fn terminate_process_tree(pid: u32) -> Result<()> {
-    if let Some((target, error)) = signal_verified_tree(pid, libc::SIGTERM) {
+    if let Some((target, error)) = tree::signal_verified_tree(pid, libc::SIGTERM) {
         return Err(error).with_context(|| format!("failed to terminate process {target}"));
     }
     Ok(())
-}
-
-/// Send `signal` to `pid`, optionally extending to its transitive children.
-///
-/// Delivery to a process that has already exited (`ESRCH`) counts as success:
-/// the goal — that process no longer running — is already met. Returns `false`
-/// only when a signal could not be delivered for another reason (for example
-/// `EPERM`). Used by the verified-termination logic in [`proc_lifecycle`](crate::proc_lifecycle).
-///
-/// With `include_tree` every child is signalled only after its start-time is
-/// read again and still matches the one taken with its parent PID
-/// ([`signal_verified_tree`]), so a PID that was recycled since is left alone.
-#[cfg(not(windows))]
-pub(crate) fn signal_process_scope(pid: u32, signal: i32, include_tree: bool) -> bool {
-    if include_tree {
-        return signal_verified_tree(pid, signal).is_none();
-    }
-    kill_pid(pid, signal).is_ok()
-}
-
-/// `kill(pid, signal)`, where a process that is already gone (`ESRCH`) is not an
-/// error: the goal is met.
-#[cfg(not(windows))]
-#[allow(unsafe_code)] // libc FFI
-fn kill_pid(pid: u32, signal: i32) -> std::io::Result<()> {
-    let status = unsafe { libc::kill(pid.cast_signed(), signal) };
-    if status == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-/// Send `signal` to `root` and to every process under it that is still the one
-/// the tree was read from, and return the last delivery that failed for a reason
-/// other than the process being gone.
-///
-/// `root` is named by the caller, who has already verified it, so it is always
-/// signalled. A descendant is signalled only when its start-time, read again
-/// just before the signal, equals the one read together with its parent PID
-/// ([`process_tree_identities`]): a PID that exited and was handed to an
-/// unrelated process in between reads differently and is skipped, and one whose
-/// start-time was never readable cannot be verified and is skipped too.
-#[cfg(not(windows))]
-fn signal_verified_tree(root: u32, signal: i32) -> Option<(u32, std::io::Error)> {
-    signal_members(
-        root,
-        &process_tree_identities(root),
-        crate::proc_lifecycle::process_start_ticks,
-        |pid| kill_pid(pid, signal),
-    )
-}
-
-/// [`signal_verified_tree`] over a given snapshot, with the start-time read and
-/// the signal supplied by the caller so a test gives every answer a read can
-/// give, a recycled PID included.
-#[cfg(not(windows))]
-fn signal_members(
-    root: u32,
-    members: &[ProcessIdentity],
-    live_start_ticks: impl Fn(u32) -> Option<u64>,
-    mut send: impl FnMut(u32) -> std::io::Result<()>,
-) -> Option<(u32, std::io::Error)> {
-    let mut last_error = None;
-    for member in members {
-        let verified = member.pid == root
-            || member
-                .start_ticks
-                .is_some_and(|recorded| live_start_ticks(member.pid) == Some(recorded));
-        if !verified {
-            continue;
-        }
-        if let Err(error) = send(member.pid) {
-            last_error = Some((member.pid, error));
-        }
-    }
-    last_error
-}
-
-/// Snapshot `root` plus its transitive descendants, each bound to the start-time
-/// read in the same look as its parent PID.
-///
-/// Used by [`proc_lifecycle`](crate::proc_lifecycle) to bind a tree termination to the exact processes
-/// present when the stop began. The parent PID and the start-time of one
-/// process come from one read of its `/proc/<pid>/stat`, so a process whose PID
-/// is recycled between two reads can never be filed under the new owner's
-/// start-time. On platforms without `/proc` only `root` is returned.
-#[cfg(not(windows))]
-pub(crate) fn process_tree_identities(root: u32) -> Vec<ProcessIdentity> {
-    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    let mut starts: std::collections::HashMap<u32, Option<u64>> = std::collections::HashMap::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            if let Some((ppid, start_ticks)) = read_parent_and_start(pid) {
-                children.entry(ppid).or_default().push(pid);
-                starts.insert(pid, start_ticks);
-            }
-        }
-    }
-
-    walk_process_tree(root, &children)
-        .into_iter()
-        .map(|pid| ProcessIdentity::new(pid, starts.get(&pid).copied().flatten()))
-        .collect()
-}
-
-#[cfg(windows)]
-pub(crate) fn process_tree_identities(root: u32) -> Vec<ProcessIdentity> {
-    vec![ProcessIdentity::capture(root)]
 }
 
 /// Walk `root` plus its transitive descendants over an already-built
@@ -507,30 +394,6 @@ fn walk_process_tree(root: u32, children: &std::collections::HashMap<u32, Vec<u3
         }
     }
     order
-}
-
-/// Read the parent PID and the start-time of `pid` from one read of
-/// `/proc/<pid>/stat`.
-#[cfg(not(windows))]
-fn read_parent_and_start(pid: u32) -> Option<(u32, Option<u64>)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_parent_and_start(&stat)
-}
-
-/// The parent PID (field 4) and the start-time (field 22) in the text of one
-/// `/proc/<pid>/stat`, the start-time `None` when it does not parse.
-///
-/// The `comm` field can contain spaces and parentheses, so both are parsed from
-/// the text after the final `)`: there the state is index 0, the parent PID
-/// index 1 and the start-time index 19.
-#[cfg(not(windows))]
-fn parse_parent_and_start(stat: &str) -> Option<(u32, Option<u64>)> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
-    let parent = fields.next()?.parse::<u32>().ok()?;
-    let start_ticks = fields.nth(17).and_then(|ticks| ticks.parse::<u64>().ok());
-    Some((parent, start_ticks))
 }
 
 /// Terminate `pid` together with every transitive child process.
@@ -1029,6 +892,113 @@ pub fn lease_loopback_port_or_bind_error(
     lease_loopback_port(port).map_err(|error| bind_error(port, &error, in_use_message))
 }
 
+/// How long [`wait_for_lingering_socket`] waits: one Linux `TIME-WAIT` period
+/// (60 seconds) with a margin.
+///
+/// The e2e harness waits for the same state longer, 90 seconds in
+/// `wait_for_port_usable_killing` (`tests/e2e-cucumber/tests/e2e/serving_steps.rs`).
+pub const LINGERING_SOCKET_WAIT: Duration = Duration::from_secs(75);
+
+/// How often a wait for a lingering socket tries the bind again.
+const LINGERING_SOCKET_POLL: Duration = Duration::from_secs(1);
+
+/// How long one probe connection to the port may take before it counts as not
+/// accepted. A loopback connect to a port with nothing on it is refused at once,
+/// so this is only reached when a listener's accept queue is full or the
+/// connection is dropped; such a listener reads as not accepting.
+const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether anything accepts a TCP connection on `127.0.0.1:<port>`.
+fn loopback_port_accepts(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        LOOPBACK_PROBE_TIMEOUT,
+    )
+    .is_ok()
+}
+
+/// Wait, up to `wait`, for a port that cannot be bound although nothing listens
+/// on it.
+///
+/// A server that closed a connection first leaves a socket on its port in
+/// `TIME-WAIT` for about a minute (Linux). When that server's listening socket
+/// did not set `SO_REUSEADDR` the socket inherits that, and then no process holds
+/// the port, a connect to it is refused, and a bind fails with `AddrInUse` even
+/// with `SO_REUSEADDR` set on the new socket. The comment on
+/// `wait_for_port_usable_killing` in the e2e harness
+/// (`tests/e2e-cucumber/tests/e2e/serving_steps.rs`) records this state as seen
+/// with a Lemonade server. A server that does set the option never leaves it, and
+/// there this returns at once.
+///
+/// It returns as soon as `try_bind` succeeds, something accepts connections on the
+/// port, `try_bind` fails for any other reason, or `wait` has run out. It never
+/// fails: the caller binds the port itself next and reports what it finds, with
+/// its own message. `on_wait` is called once, with the port and `wait`, when the
+/// first retry starts, so the caller can say why it is not returning yet.
+///
+/// `wait` bounds when the next attempt may start, not when the last one ends: the
+/// deadline is checked between attempts, so a `try_bind` that takes time runs past
+/// it by at most its own duration. The restart's attempt waits for the launch
+/// lock, up to `restart_launch_lock_timeout` in `apps/rocm/src/service_control.rs`
+/// (`bind_probe_under_launch_lock`), so a restart can take that much longer than
+/// `wait`.
+///
+/// The state this waits out is Linux's. It retries only on `AddrInUse`, so any
+/// other bind failure ends the wait at once, as
+/// `a_bind_failure_that_is_not_a_collision_is_not_waited_for` pins: on Windows
+/// that includes the `PermissionDenied` a reserved or excluded port gives (see
+/// the automatic port scan in `apps/rocm/src/serve_port.rs`), which a restart
+/// refuses as it did before this wait. Whether a socket lingering on Windows is
+/// reported as `AddrInUse` has not been checked; where it is not, the wait ends
+/// at once and the restart refuses as before.
+///
+/// `try_bind` makes one attempt to bind the port and drops the socket again, and
+/// reports `AddrInUse` for the collision this waits out. The caller supplies it
+/// because a bind here takes the port for a moment, and a caller that must not
+/// take it from a launch in flight makes the attempt under that launch's lock; the
+/// wait itself sleeps between attempts, so a lock taken inside `try_bind` is not
+/// held while it does.
+pub fn wait_for_lingering_socket(
+    port: u16,
+    wait: Duration,
+    mut on_wait: impl FnMut(u16, Duration),
+    mut try_bind: impl FnMut() -> std::io::Result<()>,
+) {
+    let deadline = Instant::now() + wait;
+    let mut announced = false;
+    wait_until_bindable(&mut try_bind, &|| loopback_port_accepts(port), &mut || {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        if !announced {
+            announced = true;
+            on_wait(port, wait);
+        }
+        std::thread::sleep(LINGERING_SOCKET_POLL);
+        true
+    });
+}
+
+/// The decision half of [`wait_for_lingering_socket`], with the bind, the connect
+/// probe and the wait supplied so each branch is tested without a real socket or a
+/// real minute. `keep_waiting` sleeps and returns whether the budget allows
+/// another try.
+fn wait_until_bindable(
+    bind: &mut dyn FnMut() -> std::io::Result<()>,
+    accepts: &dyn Fn() -> bool,
+    keep_waiting: &mut dyn FnMut() -> bool,
+) {
+    loop {
+        match bind() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && !accepts()
+                    && keep_waiting() => {}
+            _ => return,
+        }
+    }
+}
+
 /// Pure error-mapping half of [`lease_loopback_port_or_bind_error`], split out
 /// so the `AddrInUse`-vs-other-error distinction is tested against a
 /// synthetic `io::Error` rather than needing a real bind failure (a
@@ -1436,130 +1406,6 @@ mod tests {
         live.wait().expect("reap the live process");
     }
 
-    /// The parent PID and the start-time come out of one `/proc/<pid>/stat`, past
-    /// a `comm` that holds spaces and a closing parenthesis. The text is built so
-    /// that the field after `comm` is the state, the parent PID follows it and the
-    /// start-time is the 22nd field of the line.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_stat_line_gives_the_parent_and_the_start_time_together() {
-        let stat =
-            "1234 (a b) c) S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 5000 400";
-        assert_eq!(parse_parent_and_start(stat), Some((77, Some(987_654))));
-        let short = "1234 (x) S 77 1234";
-        assert_eq!(
-            parse_parent_and_start(short),
-            Some((77, None)),
-            "a start-time that is not there is none, not an error"
-        );
-        assert_eq!(parse_parent_and_start("1234 x S 77"), None, "no `comm`");
-        assert_eq!(
-            parse_parent_and_start("1234 (x) S x"),
-            None,
-            "no parent PID"
-        );
-    }
-
-    /// A descendant is signalled only while it is still the process the tree was
-    /// read from: a PID whose start-time now differs (it exited and was recycled),
-    /// or whose start-time was never read, is left alone, and the root, which the
-    /// caller verified, is always signalled.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_recycled_or_unverifiable_descendant_is_not_signalled() {
-        let members = [
-            ProcessIdentity::new(10, Some(1)),
-            ProcessIdentity::new(11, Some(5)),
-            ProcessIdentity::new(12, Some(7)),
-            ProcessIdentity::new(13, None),
-            ProcessIdentity::new(14, Some(9)),
-        ];
-        let live = |pid: u32| match pid {
-            11 => Some(5),
-            12 => Some(8),
-            13 => Some(3),
-            _ => None,
-        };
-        let mut signalled = Vec::new();
-        let failed = signal_members(10, &members, live, |pid| {
-            signalled.push(pid);
-            Ok(())
-        });
-        assert!(failed.is_none());
-        assert_eq!(
-            signalled,
-            [10, 11],
-            "the root and the one descendant whose start-time still matches; 12 was \
-             recycled, 13 has no recorded start-time and 14 is gone"
-        );
-    }
-
-    /// A signal that cannot be delivered is reported with the PID it failed for,
-    /// and does not stop the others from being sent.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_failed_delivery_is_reported_and_the_rest_are_still_sent() {
-        let members = [
-            ProcessIdentity::new(20, Some(1)),
-            ProcessIdentity::new(21, Some(2)),
-            ProcessIdentity::new(22, Some(3)),
-        ];
-        let mut signalled = Vec::new();
-        let failed = signal_members(
-            20,
-            &members,
-            |pid| Some(u64::from(pid - 19)),
-            |pid| {
-                signalled.push(pid);
-                if pid == 21 {
-                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                } else {
-                    Ok(())
-                }
-            },
-        );
-        assert_eq!(signalled, [20, 21, 22]);
-        let (pid, error) = failed.expect("the delivery to 21 failed");
-        assert_eq!(pid, 21);
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    /// A real tree is read with the start-time each process has: the identity
-    /// taken with the parent PID is the one a later read of the same process gives.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_real_tree_is_read_with_each_process_start_time() {
-        let mut host = std::process::Command::new("sh")
-            .args(["-c", "sleep 60 & sleep 60 & read line"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn the stand-in host");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut tree = process_tree_identities(host.id());
-        while tree.len() < 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-            tree = process_tree_identities(host.id());
-        }
-        assert_eq!(tree.len(), 3, "the shell and its two sleeps: {tree:?}");
-        assert_eq!(tree[0].pid, host.id(), "the root comes first");
-        for member in &tree {
-            assert!(
-                member.start_ticks.is_some(),
-                "a live process has a readable start-time: {member:?}"
-            );
-            assert_eq!(
-                member.start_ticks,
-                crate::proc_lifecycle::process_start_ticks(member.pid),
-                "{member:?}"
-            );
-        }
-        host.kill().expect("kill the stand-in host");
-        host.wait().expect("reap the stand-in host");
-        for member in &tree[1..] {
-            let _ = kill_pid(member.pid, libc::SIGKILL);
-        }
-    }
-
     /// ROCMAI-541, and the only check that runs on the platform the bug was
     /// reported on: a detached child's stdout AND stderr must both reach the
     /// log file the caller named.
@@ -1838,6 +1684,170 @@ mod tests {
 
         assert_eq!(lease.release(), port);
         lease_loopback_port(port).expect("the port is bindable again after release");
+    }
+
+    fn in_use() -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+    }
+
+    #[test]
+    fn a_port_nothing_listens_on_is_waited_for_until_it_can_be_bound() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        wait_until_bindable(
+            &mut || {
+                attempts += 1;
+                if attempts < 3 { in_use() } else { Ok(()) }
+            },
+            &|| false,
+            &mut || {
+                waits += 1;
+                true
+            },
+        );
+        assert_eq!((attempts, waits), (3, 2));
+    }
+
+    #[test]
+    fn a_port_something_accepts_connections_on_is_not_waited_for() {
+        let mut waits = 0;
+        wait_until_bindable(&mut in_use, &|| true, &mut || {
+            waits += 1;
+            true
+        });
+        assert_eq!(waits, 0, "a held port must not cost the caller a wait");
+    }
+
+    #[test]
+    fn the_wait_ends_when_its_budget_is_spent() {
+        let mut attempts = 0;
+        let mut budget = 2;
+        wait_until_bindable(
+            &mut || {
+                attempts += 1;
+                in_use()
+            },
+            &|| false,
+            &mut || {
+                budget -= 1;
+                budget >= 0
+            },
+        );
+        assert_eq!(attempts, 3, "one bind per wait granted, plus the first");
+    }
+
+    #[test]
+    fn a_bind_failure_that_is_not_a_collision_is_not_waited_for() {
+        let mut waits = 0;
+        wait_until_bindable(
+            &mut || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            &|| false,
+            &mut || {
+                waits += 1;
+                true
+            },
+        );
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn the_probe_sees_a_listener_and_a_closed_port_differently() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        assert!(loopback_port_accepts(port), "a listening port accepts");
+        drop(listener);
+        // A port number just released can be taken by a test running in parallel
+        // before it is probed, so look for one that is closed when it is probed.
+        let refused = (0..50).any(|_| {
+            let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let port = closed.local_addr().expect("addr").port();
+            drop(closed);
+            !loopback_port_accepts(port)
+        });
+        assert!(refused, "a closed port refuses");
+    }
+
+    #[test]
+    fn a_free_port_returns_at_once_without_announcing() {
+        let ephemeral = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let port = ephemeral.local_addr().expect("local addr").port();
+        drop(ephemeral);
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(30),
+            |_, _| panic!("a free port is not waited for"),
+            || lease_loopback_port(port).map(drop),
+        );
+    }
+
+    #[test]
+    fn a_port_a_live_listener_holds_returns_at_once() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let started = Instant::now();
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(30),
+            |_, _| panic!("a held port is not waited for"),
+            || lease_loopback_port(port).map(drop),
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(listener);
+    }
+
+    /// A port that stays unbindable with nothing listening on it, made by a
+    /// listener that does not set `SO_REUSEADDR` closing a connection first (what
+    /// `std`'s listener cannot do: it always sets the option). `None` where there
+    /// is no python3 to make one.
+    #[cfg(target_os = "linux")]
+    fn lingering_port() -> Option<u16> {
+        const SCRIPT: &str = "import socket,time\n\
+            s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
+            p=s.getsockname()[1]\n\
+            c=socket.create_connection(('127.0.0.1',p)); a,_=s.accept()\n\
+            a.close(); time.sleep(0.2); c.close(); s.close()\n\
+            print(p)\n";
+        let output = std::process::Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .output()
+            .ok()?;
+        String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_lingering_socket_is_waited_for_until_the_budget_is_spent() {
+        let Some(port) = lingering_port() else {
+            eprintln!("skipped: python3 could not make a lingering socket here");
+            return;
+        };
+        let refused = lease_loopback_port(port).expect_err("the lingering socket blocks the bind");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(!loopback_port_accepts(port), "nothing listens on it");
+
+        let mut announced = Vec::new();
+        let started = Instant::now();
+        let mut attempts = 0;
+        wait_for_lingering_socket(
+            port,
+            Duration::from_secs(2),
+            |p, wait| announced.push((p, wait)),
+            || {
+                attempts += 1;
+                lease_loopback_port(port).map(drop)
+            },
+        );
+        assert!(attempts >= 2, "the wait retried the bind: {attempts}");
+        assert_eq!(announced, [(port, Duration::from_secs(2))]);
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            lease_loopback_port(port).is_err(),
+            "TIME-WAIT lasts a minute, far past this wait"
+        );
     }
 
     #[test]
