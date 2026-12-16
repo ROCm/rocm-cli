@@ -1752,20 +1752,25 @@ async fn command_lists_the_planted_runtime(world: &mut E2eWorld) {
     );
 }
 
-/// The record the check saved is the evidence that it ran at all: without it, the
-/// scenario would also pass if the check had stopped before it got to `uv`.
-#[then("the startup update check recorded that it needs uv instead of downloading it")]
-async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
+/// What the startup check saved, as the CLI wrote it. The record is the evidence
+/// that the check ran at all: without it, a scenario about what the check did not
+/// do would also pass if the check had stopped before it got that far.
+fn startup_check_record_text(world: &E2eWorld) -> String {
     let record = root(world)
         .join(SCRATCH_CACHE_DIR)
         .join("therock")
         .join("startup-update-check.json");
-    let text = std::fs::read_to_string(&record).unwrap_or_else(|error| {
+    std::fs::read_to_string(&record).unwrap_or_else(|error| {
         panic!(
             "the startup check left no record at {}: {error}",
             record.display()
         )
-    });
+    })
+}
+
+#[then("the startup update check recorded that it needs uv instead of downloading it")]
+async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
+    let text = startup_check_record_text(world);
     assert!(
         text.contains("\"status\": \"error\"") && text.contains("needs uv"),
         "the startup check's record does not say it stopped for want of uv:\n{text}"
@@ -1775,6 +1780,25 @@ async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
 #[then("nothing was downloaded or prepared")]
 async fn nothing_was_downloaded_or_prepared(world: &mut E2eWorld) {
     assert_no_python_prepared(world);
+}
+
+/// The other polarity of the step above: with a `uv` there, the check ran it, once
+/// and for `uv pip compile` only, and recorded the verdict that the runtime is
+/// behind the index, not a stop for want of `uv`. The log shows `uv` was used and
+/// the record shows the check went on to a verdict, so neither alone could pass
+/// for a check that skipped the step or one that failed after it.
+#[then(
+    "the startup update check recorded that the runtime is behind the index, using the uv that was present"
+)]
+async fn startup_check_used_the_present_uv(world: &mut E2eWorld) {
+    assert_uv_ran_compile_once(world, "the startup update check");
+    let text = startup_check_record_text(world);
+    let record: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("the startup check's record is not JSON: {error}\n{text}"));
+    assert_eq!(
+        record["status"], "update_available",
+        "the check did not reach the verdict that the runtime is behind the index:\n{text}"
+    );
 }
 
 /// The state half of the claim: the recording `uv` was never run (the evidence
@@ -1969,18 +1993,7 @@ async fn recording_uv_answers_compile(world: &mut E2eWorld) {
 /// guess.
 #[then("the preview resolved the versions with the uv that was present")]
 async fn preview_resolved_with_present_uv(world: &mut E2eWorld) {
-    let log_path = root(world).join(UV_INVOCATION_LOG);
-    let log = std::fs::read_to_string(&log_path).unwrap_or_else(|error| {
-        panic!(
-            "the recording uv has no log at {}, so the preview never ran it: {error}",
-            log_path.display()
-        )
-    });
-    let runs: Vec<&str> = log.lines().collect();
-    assert!(
-        matches!(runs.as_slice(), [run] if run.starts_with("pip compile ")),
-        "the preview should run uv once, for `uv pip compile`, and for nothing else:\n{log}"
-    );
+    assert_uv_ran_compile_once(world, "the preview");
     let out = stdout(world);
     for unresolved in ["resolution_note:", "not resolved by this preview"] {
         assert!(
@@ -1988,6 +2001,23 @@ async fn preview_resolved_with_present_uv(world: &mut E2eWorld) {
             "the preview ran uv but reported the step as skipped ({unresolved:?}):\n{out}"
         );
     }
+}
+
+/// The recording `uv` ran once, for `uv pip compile` and nothing else; `what` is
+/// the command that was expected to run it, for the failure message.
+fn assert_uv_ran_compile_once(world: &E2eWorld, what: &str) {
+    let log_path = root(world).join(UV_INVOCATION_LOG);
+    let log = std::fs::read_to_string(&log_path).unwrap_or_else(|error| {
+        panic!(
+            "the recording uv has no log at {}, so {what} never ran it: {error}",
+            log_path.display()
+        )
+    });
+    let runs: Vec<&str> = log.lines().collect();
+    assert!(
+        matches!(runs.as_slice(), [run] if run.starts_with("pip compile ")),
+        "{what} should run uv once, for `uv pip compile`, and for nothing else:\n{log}"
+    );
 }
 
 /// What a preview of the ROCm 10 layout says when no `uv` is there to run, and the
