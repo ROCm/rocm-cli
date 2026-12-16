@@ -67,6 +67,7 @@ const FEATURE_KEYS: &[(&str, &str)] = &[
     ("therock_next_generation.feature", "therock-next"),
     ("uninstall.feature", "uninstall"),
     ("update.feature", "update"),
+    ("vllm_companion.feature", "vllm-companion"),
     ("vllm_tensorizer.feature", "vllm-tensorizer"),
 ];
 
@@ -85,10 +86,11 @@ fn feature_files() -> Vec<String> {
 }
 
 /// The scan itself, split out so the refusals can be driven against a temporary
-/// tree. It is the twin of `feature_files_in` in `src/expectation.rs`, with the
-/// same refusals and the same `Path::extension` test, not a `.feature` suffix
-/// test: a file named exactly `.feature` has no extension, and the two scans
-/// would otherwise cover different sets.
+/// tree. It is the twin of `feature_files_in` in `src/expectation.rs` and of
+/// `scan_dir` in `tests/escape_steps.rs`, with the same refusals and the same
+/// `Path::extension` test, not a `.feature` suffix test: a file named exactly
+/// `.feature` has no extension, and the scans would otherwise cover different
+/// sets.
 fn feature_files_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(dir).expect("features dir") {
@@ -96,8 +98,8 @@ fn feature_files_in(dir: &Path) -> Vec<String> {
         assert!(
             !path.is_dir(),
             "features/ has grown a subdirectory ({}), which this scan does not descend \
-             into: make it recursive, here and in src/expectation.rs, before moving any \
-             .feature file into one",
+             into: make it recursive, here and in src/expectation.rs and tests/escape_steps.rs, \
+             before moving any .feature file into one",
             path.display()
         );
         if path.extension().is_some_and(|ext| ext == "feature") {

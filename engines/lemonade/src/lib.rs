@@ -41,6 +41,7 @@ mod archive_extract;
 #[path = "../../../crates/rocm-core/src/archive_props.rs"]
 mod archive_props;
 mod backend_alignment;
+mod backend_install;
 mod context_size;
 mod device_policy;
 mod direct_llama;
@@ -53,6 +54,7 @@ mod llamacpp_backend;
 mod process;
 mod router_serve;
 mod runtime_dir;
+mod sdk_root;
 mod state;
 #[cfg(test)]
 mod test_http;
@@ -78,6 +80,19 @@ pub(crate) const LLAMACPP_RECIPE: &str = "llamacpp";
 pub(crate) const ROCM_BACKEND_NAME: &str = "rocm";
 #[cfg(feature = "e2e-test-hooks")]
 const BACKEND_INSTALL_FAILURE_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_FAILURE";
+/// The base URL of a stand-in `lemond` the backend install is sent to instead
+/// of the real one, so a scenario can script the event stream it answers with.
+/// The `ROCM_E2E_LEMONADE_*` names this seam uses (this one, and the stall limit and
+/// the progress period in `backend_install.rs`) are repeated as literals in the e2e
+/// steps, which cannot import them, and this one also in `serve_cmd.rs`; a test in
+/// `backend_install.rs` fails when one drifts. Declared in every build so that test
+/// can read it; only the hook build uses it.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
+const BACKEND_INSTALL_ENDPOINT_TEST_ENV: &str = "ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT";
+/// What a scripted install prints when it has finished, and ends the process with;
+/// `lemonade_install_steps.rs` looks for it.
+#[cfg_attr(not(feature = "e2e-test-hooks"), allow(dead_code))]
+const SCRIPTED_BACKEND_INSTALL_FINISHED: &str = "scripted Lemonade backend install finished";
 const DEFAULT_LOG_TAIL_LINES: usize = 200;
 /// How long a stop waits for the server to actually exit after each signal
 /// before reporting a timeout (or, under `force`, escalating to `SIGKILL`).
@@ -438,6 +453,23 @@ fn install_response(request: InstallRequest) -> Result<InstallResponse> {
             anyhow::bail!("scripted Lemonade backend install failure")
         })?;
     }
+    // The same seam for a backend install that succeeds: the scenario's stand-in
+    // `lemond` answers the real install call, which is reached the way the
+    // production caller reaches it (a host and a port, the endpoint key from the
+    // environment), and the install ends there rather than going on to download an
+    // engine onto the test host. The process outlives the install by two progress
+    // periods before it ends, so a progress thread the install left running would
+    // write a line a scenario can see.
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(endpoint) = std::env::var_os(BACKEND_INSTALL_ENDPOINT_TEST_ENV) {
+        let endpoint = endpoint.to_string_lossy().into_owned();
+        let (host, port) = rocm_core::parse_http_endpoint(&endpoint)
+            .with_context(|| format!("unsupported scripted Lemonade endpoint `{endpoint}`"))?;
+        crate::llamacpp_backend::install_backend_with_retry(&host, port, ROCM_BACKEND_NAME)?;
+        eprintln!("{SCRIPTED_BACKEND_INSTALL_FINISHED}");
+        std::thread::sleep(crate::backend_install::scripted_wait_after_install());
+        anyhow::bail!("{SCRIPTED_BACKEND_INSTALL_FINISHED}");
+    }
     let env_root = request
         .env_root
         .as_deref()
@@ -460,12 +492,18 @@ fn install_response(request: InstallRequest) -> Result<InstallResponse> {
     )?;
     // Announced and space-checked before anything is downloaded: a fresh tree
     // is a multi-gigabyte install, and `rocm serve` reaches this on its own.
-    if let Some(preflight) = crate::footprint::plan_install_preflight(
+    if let Some(mut preflight) = crate::footprint::plan_install_preflight(
         &paths,
         env_root.as_deref(),
         request.reinstall,
         crate::footprint::available_space_for_install,
     ) {
+        // Resolved the way the install resolves it, so the notice names the SDK
+        // the install offers. An environment that cannot be resolved is left
+        // out of the notice; the steps below resolve it again and report why.
+        if let Ok(process_env) = crate::process::lemonade_process_environment() {
+            preflight.sdk_offer = process_env.sdk_offer;
+        }
         for line in preflight.notice_lines() {
             eprintln!("{line}");
         }
@@ -926,14 +964,23 @@ mod tests {
     use super::*;
 
     /// Characterization: health and chat read the served name from the persisted
-    /// state. This holds with or without this change (`healthcheck_service_at`
-    /// already preferred `canonical_model_id`), so it guards the reading, not the
-    /// writing; `router_state_keeps_requested_text_and_records_router_name` covers
-    /// what a router serve persists.
+    /// state. That part holds with or without the device-row fold
+    /// (`healthcheck_service_at` already preferred `canonical_model_id`), so it
+    /// guards the reading, not the writing;
+    /// `router_state_keeps_requested_text_and_records_router_name` covers what a
+    /// router serve persists. The same run also pins the backend word the health
+    /// answer's `device` leads with for each route's recorded `backend_requested`,
+    /// which does depend on the fold in `device_policy::reported_device`.
     #[test]
     fn health_and_chat_read_the_served_name_from_the_persisted_state() {
         use crate::test_http::{Reply, spawn_fixture};
-        for (tag, served_name) in [("router", "Qwen3-0.6B-GGUF"), ("direct", "qwen-smoke")] {
+        // `backend_requested` as each route records it: the router writes the
+        // Lemonade backend word, the direct route the `bin/llamacpp/<dir>` its
+        // packaged llama-server runs from (`router_serve.rs`, `direct_llama.rs`).
+        for (tag, served_name, recorded_backend, reported_backend) in [
+            ("router", "Qwen3-0.6B-GGUF", "vulkan", "vulkan"),
+            ("direct", "qwen-smoke", "rocm-stable", "rocm"),
+        ] {
             let expected = served_name.to_owned();
             let (port, server) = spawn_fixture(Duration::from_secs(5), move |recorded| {
                 let chat = recorded.method == "POST";
@@ -942,7 +989,7 @@ mod tests {
                     body: if chat {
                         json!({"choices": [{"message": {"content": "ok"}}]})
                     } else {
-                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": "vulkan"}}]})
+                        json!({"all_models_loaded": [{"model_name": expected, "recipe_options": {"llamacpp_backend": recorded_backend}}]})
                     }
                     .to_string(),
                     last: chat,
@@ -997,7 +1044,7 @@ mod tests {
             }
             crate::state::merge_json_state(
                 &request.state_path,
-                &json!({"backend_requested": "vulkan"}),
+                &json!({"backend_requested": recorded_backend}),
             )
             .unwrap();
             let response = healthcheck_service_at(&request.state_path).unwrap();
@@ -1013,6 +1060,16 @@ mod tests {
                 .to_owned();
             let state = crate::state::read_service_state(&request.state_path).unwrap();
             assert_eq!(response.status, "ready");
+            // The message and the state together: the row leads with the backend
+            // family, while the state still holds the directory that
+            // `assert_simple_model_served_directly` (serve-58) reads.
+            assert_eq!(
+                response.device.split_whitespace().next(),
+                Some(reported_backend),
+                "{tag}: {}",
+                response.device
+            );
+            assert_eq!(state["backend_requested"], recorded_backend);
             assert_eq!(state["model_ref"], "qwen-smoke");
             assert_eq!(chat_model, served_name);
             assert_eq!(state["canonical_model_id"], served_name);
@@ -1223,7 +1280,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_serve_through_serve_http_uses_the_requested_alias() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1242,7 +1299,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1289,13 +1346,13 @@ mod tests {
         assert_eq!(state["status"], "stopped");
     }
 
-    /// The pinned 2026.44.1 catalog labels its small chat models `chat`. A serve
+    /// The pinned 2026.47.1 catalog labels its small chat models `chat`. A serve
     /// of such a name must take the direct route, not start the router; the
     /// recorded load method says which one served.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_registered_name_labelled_chat_is_served_directly_through_serve_http() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
@@ -1306,7 +1363,7 @@ mod tests {
         );
         std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
         std::fs::write(&gguf, b"gguf").unwrap();
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1361,7 +1418,7 @@ mod tests {
         u16,
         std::thread::JoinHandle<Vec<crate::test_http::Recorded>>,
     ) {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let pulled = "models--owner--serve-test-repo/snapshots/rev/model-Q4_0.gguf";
         let manifest = fake_runtime::manifest(dir, 0, (!cached).then_some(pulled));
         write_registry(&manifest);
@@ -1371,7 +1428,7 @@ mod tests {
             std::fs::create_dir_all(gguf.parent().unwrap()).unwrap();
             std::fs::write(&gguf, b"gguf").unwrap();
         }
-        let (port, server) = spawn_fixture(Duration::from_secs(10), |recorded| {
+        let (port, server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |recorded| {
             let chat = recorded.method == "POST";
             Reply {
                 status: 200,
@@ -1398,6 +1455,12 @@ mod tests {
         )
     }
 
+    // The Linux fallback from a failed router load to direct serving has no
+    // Gherkin scenario: forcing the router to reject a model needs a real
+    // `lemond` failure that no safe, deterministic e2e hook produces. These
+    // tests and `only_a_load_or_verification_failure_is_eligible_for_direct_fallback`
+    // in router_serve.rs cover it; `serve-57` stays the real-hardware check of
+    // the router route.
     #[cfg(target_os = "linux")]
     fn marked_load_failure() -> anyhow::Error {
         anyhow::Error::msg("load exploded").context(crate::router_serve::RouterLoadFailure(
@@ -1547,14 +1610,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_router_load_failure_is_not_served_directly_when_the_host_is_not_linux() {
-        use crate::test_http::{Reply, fake_runtime, spawn_fixture};
+        use crate::test_http::{Reply, SERVE_FIXTURE_DEADLINE, fake_runtime, spawn_fixture};
         let temporary = tempfile::tempdir().unwrap();
         let dir = temporary.path();
         let manifest = fake_runtime::manifest(dir, 0, None);
-        // `lemonade backends` lists vulkan as installed; every other call succeeds.
+        // `lemonade backends` lists vulkan as installed, whatever server it is told to
+        // ask; every other call succeeds.
         fake_runtime::write_executable(
             &manifest.lemonade,
-            "#!/bin/sh\nif [ \"$1\" = backends ]; then\n  echo 'llamacpp vulkan installed ok'\nfi\nexit 0\n",
+            "#!/bin/sh\ncase \" $* \" in\n  *\" backends \"*) echo 'llamacpp vulkan installed ok' ;;\nesac\nexit 0\n",
         );
         write_registry(&manifest);
         let args_file = dir.join("server-args.txt");
@@ -1566,7 +1630,7 @@ mod tests {
         std::fs::write(&gguf, b"gguf").unwrap();
         // The endpoint answers, but never lists the model: the router's load is
         // verified false, which is a tagged load failure.
-        let (port, _server) = spawn_fixture(Duration::from_secs(3), |_| Reply {
+        let (port, _server) = spawn_fixture(SERVE_FIXTURE_DEADLINE, |_| Reply {
             status: 200,
             body: json!({"data": []}).to_string(),
             last: false,

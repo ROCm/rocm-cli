@@ -255,6 +255,33 @@ pub fn vertical_scrollbar(
     vertical_scrollbar_impl(f, area, content_len, viewport_len, position, theme, false)
 }
 
+/// Whether [`vertical_scrollbar`] would draw a bar here, and so take a column
+/// off the body it returns.
+///
+/// Exposed because a caller sometimes has to know the body's final size
+/// *before* drawing — the job console measures its follow-the-tail offset
+/// against that size, and cannot draw the bar until it knows the offset to put
+/// the thumb at. `vertical_scrollbar_impl` applies this same predicate, so the
+/// prediction and the drawing cannot disagree about whether a bar appeared.
+pub(crate) const fn vertical_bar_drawn(
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+) -> bool {
+    area.width >= 2 && area.height > 0 && content_len > viewport_len
+}
+
+/// Whether [`horizontal_scrollbar`] would draw a bar here, and so take a row
+/// off the body it returns. The horizontal counterpart of
+/// [`vertical_bar_drawn`], and used by that function for the same reason.
+pub(crate) const fn horizontal_bar_drawn(
+    area: Rect,
+    content_len: usize,
+    viewport_len: usize,
+) -> bool {
+    content_len > viewport_len && area.height >= 2 && area.width > 0
+}
+
 /// Like [`vertical_scrollbar`], but always reserves and draws the column even
 /// when `content_len` alone would not warrant one.
 ///
@@ -287,7 +314,8 @@ fn vertical_scrollbar_impl(
     theme: &Theme,
     force: bool,
 ) -> Rect {
-    if area.width < 2 || area.height == 0 || (!force && content_len <= viewport_len) {
+    let room = area.width >= 2 && area.height > 0;
+    if !room || !(force || vertical_bar_drawn(area, content_len, viewport_len)) {
         return area;
     }
     // A forced bar can be asked to represent content that doesn't actually
@@ -335,7 +363,7 @@ pub fn horizontal_scrollbar(
     position: usize,
     theme: &Theme,
 ) -> Rect {
-    if content_len <= viewport_len || area.height < 2 || area.width == 0 {
+    if !horizontal_bar_drawn(area, content_len, viewport_len) {
         return area;
     }
     let max_position = content_len.saturating_sub(viewport_len);

@@ -26,8 +26,12 @@
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
 //! `drm_device_is_amd`, `parse_gpu_vram_usage`), the serve-plan low-VRAM
 //! warning (`gpu_low_memory_warning`, `vram_capacity_is_meaningful`,
-//! `serve_gpu_low_memory_warning`), and the best-effort `amd-smi`-based GPU
-//! count (`detect_gpu_count`).
+//! `serve_gpu_low_memory_warning`), the best-effort `amd-smi`-based GPU
+//! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
+//! system memory (`host_gpu_shares_system_memory`, with
+//! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
+//! `gpu_selection_leaves_target_attributable` beneath it; added after the
+//! relocation, so not part of it).
 //!
 //! One item physically interleaved in this span in `main.rs` stayed there
 //! instead of moving: `const fn device_policy_name` sits immediately after
@@ -43,17 +47,20 @@
 //! `serve_gpu_low_memory_warning`, and `vram_capacity_is_meaningful`;
 //! `service_control.rs` calls into it for `parse_device_policy` (from
 //! `restart_child_argv`); `serve_cmd.rs` calls into it for
-//! `detect_gpu_count`, `gpu_vram_usage`, `parse_device_policy`,
-//! `parse_gpu_selection`, `select_gpu_indices_under_launch_lock`,
-//! `serve_gpu_low_memory_warning`, and `validate_pinned_gpu_index`;
+//! `detect_gpu_count`, `gpu_vram_usage`, `host_gpu_shares_system_memory`,
+//! `parse_device_policy`, `parse_gpu_selection`,
+//! `select_gpu_indices_under_launch_lock`, `serve_gpu_low_memory_warning`, and
+//! `validate_pinned_gpu_index`;
 //! `engine_ipc.rs` calls into it for `parse_device_policy` (from
 //! `run_builtin_engine_serve_http`, itself reached from `dispatch()`'s own
 //! `__engine-serve-http` arm one level further down). `effective_gpu_count`,
 //! `auto_select_gpu_indices`, `select_auto_gpu_index`,
 //! `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
 //! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`, and
-//! `busy_gpu_indices` have no callers outside this module and stay private;
+//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
+//! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
+//! `apu_target_shares_system_memory`, and `gpu_selection_leaves_target_attributable`
+//! have no callers outside this module and stay private;
 //! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
 //! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
 //! `collect_serve_notes`, and their own tests construct and read them
@@ -669,11 +676,15 @@ fn select_auto_gpu_index(
 /// separately by `rocm_core`'s `KFD_OPEN_TIMEOUT` (2s on Linux, no probe at all
 /// elsewhere). So one probe costs up to 12s on Linux, not 10s.
 ///
-/// `serve` runs the two probes sequentially — `gpu_vram_usage` before the launch
+/// `serve` runs its probes sequentially, and how many it runs depends on the
+/// launch. The ordinary launch runs two — `gpu_vram_usage` before the launch
 /// lock, `detect_gpu_count` either in the `--gpu <index>` validation or inside
 /// the lock for `--gpu auto` — so a Linux host where the KFD open hangs *and*
 /// `amd-smi` then stalls adds up to ~24s to an interactive launch (2 × (2s +
-/// 10s)); the single-probe `--model` readiness path adds up to ~12s.
+/// 10s)). The APU memory default decided by [`host_gpu_shares_system_memory`]
+/// adds none: it reads the usable-GPU set `serve` has already computed instead of
+/// asking `amd-smi` for a count. The single-probe `--model` readiness path adds up
+/// to ~12s.
 ///
 /// The pre-flight's 2s is only spent on a host whose device open is actually
 /// hanging, which is also the host on which the probe then declines and the
@@ -682,7 +693,7 @@ fn select_auto_gpu_index(
 /// assumes the good case is not a ceiling.
 ///
 /// Before this bound existed both probes called `.output()` with no timeout at
-/// all, so a stalling host hung indefinitely; ~24s is the ceiling replacing
+/// all, so a stalling host hung indefinitely; the ceilings above replace
 /// "forever", not a new cost.
 ///
 /// It is a ceiling on *this* hazard, not on every one. It holds when the
@@ -1011,6 +1022,99 @@ pub(crate) fn vram_capacity_is_meaningful(gfx_target: Option<&str>, gpu_count: u
     !gfx_target.is_some_and(rocm_core::gfx_is_apu_family)
 }
 
+/// Whether the GPU `rocm serve` will launch on draws its memory from system RAM,
+/// so that vLLM's default reservation is a share of the machine's memory rather
+/// than of a card's own.
+///
+/// True for an APU part ([`rocm_core::gfx_is_apu_family`]) on a host where at most
+/// one GPU is usable and no GPU visibility mask is set. The target is a host-wide
+/// fact: [`rocm_core::detect_host_gfx_target`] reads the KFD topology without the
+/// mask and names the lowest-numbered node (`detect_kfd_gfx_target_in` in
+/// `rocm-core`'s `host_gpu/linux.rs`), so it names a *part*, not the GPU the
+/// server will use. Two things can leave the two apart, and in both the answer is
+/// false:
+///
+/// - two or more GPUs are usable (the same condition [`vram_capacity_is_meaningful`]
+///   applies, there by `amd-smi`'s count). That includes a launch pinned to the
+///   APU with `--gpu <index>` on a host that also has a discrete card: nothing
+///   here says which of the usable GPUs the target names, and pairing them by
+///   ordinal would be a guess on exactly the hosts that make it;
+/// - a `HIP_VISIBLE_DEVICES`/`ROCR_VISIBLE_DEVICES` mask is set
+///   ([`rocm_core::gpu_visibility_mask_in_effect`]). A mask that leaves one GPU
+///   does not make it the APU: on an APU beside a discrete card, a mask isolating
+///   the discrete card also leaves one usable GPU, while the target above still
+///   names the APU, so the one-GPU count cannot stand in for attribution. Honouring
+///   a mask would mean re-applying it to the KFD nodes in HIP order, which no lane
+///   here can verify, so a mask in effect is treated as unattributable, as
+///   [`rocm_core::pinned_gpu_name`] treats it. This costs an APU-only host that
+///   sets a mask the default; `--gpu-memory-utilization` is still the way to choose
+///   a reservation there.
+///
+/// `visible_gpu_indices` is [`rocm_core::usable_amd_gpu_indices`], which `serve`
+/// computes anyway, so this spawns no `amd-smi`. `None` is a set the probe could
+/// not read. With no mask it is treated as one GPU, so the answer is then decided
+/// by the APU target alone: this fails open on purpose, because the target is the
+/// only evidence there is. A host that answers `None` with the default wanted is a
+/// Linux one whose KFD and DRM are both unreadable: native Windows, the other
+/// target where the probe has no answer, never reaches this decision, since
+/// `serve` refuses vLLM there in `ensure_engine_allowed_on_os`
+/// (`serve_cmd.rs`, before `usable_amd_gpu_indices` is read), and WSL answers
+/// authoritatively through `detect_wsl_summary`. (A mask it cannot interpret, such
+/// as one naming UUIDs, is a mask, and is declined above.) A wrong "true" caps the whole reservation (weights plus KV
+/// cache) at that share, so a model that does not fit in it fails to start rather
+/// than getting a smaller cache; the serve output names the value and
+/// `--gpu-memory-utilization` overrides it.
+pub(crate) fn host_gpu_shares_system_memory(
+    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
+    visible_gpu_indices: Option<&[u32]>,
+) -> bool {
+    host_gpu_shares_system_memory_with(host_gpu_summary, rocm_core::detect_host_gfx_target, || {
+        gpu_selection_leaves_target_attributable(
+            visible_gpu_indices,
+            rocm_core::gpu_visibility_mask_in_effect(),
+        )
+    })
+}
+
+/// [`host_gpu_shares_system_memory`] with host detection and the GPU count
+/// injected: the summary's target when the caller has one (`detect_target` is
+/// then not called), the detected one otherwise.
+fn host_gpu_shares_system_memory_with(
+    host_gpu_summary: Option<&rocm_core::HostGpuSummary>,
+    detect_target: impl FnOnce() -> Option<String>,
+    count_leaves_target_attributable: impl FnOnce() -> bool,
+) -> bool {
+    let gfx_target = match host_gpu_summary {
+        Some(summary) => summary.gfx_target.clone(),
+        None => detect_target(),
+    };
+    apu_target_shares_system_memory(gfx_target.as_deref(), count_leaves_target_attributable)
+}
+
+/// The composition [`host_gpu_shares_system_memory`] makes of its two inputs,
+/// with the GPU count behind a closure so a test can supply either answer: an APU
+/// part, and a count that leaves it attributable.
+fn apu_target_shares_system_memory(
+    gfx_target: Option<&str>,
+    count_leaves_target_attributable: impl FnOnce() -> bool,
+) -> bool {
+    gfx_target.is_some_and(rocm_core::gfx_is_apu_family) && count_leaves_target_attributable()
+}
+
+/// The GPU-selection half of [`host_gpu_shares_system_memory`]: no visibility
+/// mask, and one usable GPU or a set that could not be read, leave the host's
+/// single gfx target attributable to the GPU the server uses; a mask, or two or
+/// more usable GPUs, do not. A set that could not be read (`None`) is treated as
+/// one GPU, which fails open and which only a Linux host with KFD and DRM both
+/// unreadable reaches with the default wanted, because `serve` refuses vLLM on
+/// native Windows before this is asked (see [`host_gpu_shares_system_memory`]).
+fn gpu_selection_leaves_target_attributable(
+    visible_gpu_indices: Option<&[u32]>,
+    mask_in_effect: bool,
+) -> bool {
+    !mask_in_effect && visible_gpu_indices.is_none_or(|indices| indices.len() <= 1)
+}
+
 /// The serve plan's low-VRAM warning, withheld on hosts where the VRAM figures
 /// do not describe the memory the engine uses (see
 /// [`vram_capacity_is_meaningful`]).
@@ -1115,6 +1219,110 @@ mod tests {
         record.status = "starting".to_owned();
         record.gpu_indices = gpu.to_vec();
         record.write().expect("write claiming record");
+    }
+
+    #[test]
+    fn the_apu_default_needs_an_apu_target_and_an_attributable_count() {
+        use super::apu_target_shares_system_memory as shares;
+        // Strix Halo: an APU target on a host with one GPU.
+        assert!(shares(Some("gfx1151"), || true));
+        // The same part beside a second GPU is the multi-GPU exemption; dropping
+        // the count term from the composition turns this red.
+        assert!(!shares(Some("gfx1151"), || false));
+        // A discrete part never counts, and never pays for the count probe.
+        assert!(!shares(Some("gfx942"), || panic!(
+            "counted a discrete host"
+        )));
+        assert!(!shares(None, || panic!("counted a host with no target")));
+    }
+
+    #[test]
+    fn the_apu_default_reads_the_target_from_the_summary_when_there_is_one() {
+        use super::host_gpu_shares_system_memory_with as shares;
+        let apu = host_gpu("gfx1151");
+        let discrete = host_gpu("gfx942");
+        // A summary's target decides, and detection is not run beside it.
+        assert!(shares(
+            Some(&apu),
+            || panic!("detected beside a summary"),
+            || true
+        ));
+        assert!(!shares(
+            Some(&discrete),
+            || Some("gfx1151".to_owned()),
+            || true
+        ));
+        // Without a summary the detected target decides.
+        assert!(shares(None, || Some("gfx1151".to_owned()), || true));
+        assert!(!shares(None, || Some("gfx942".to_owned()), || true));
+        assert!(!shares(None, || None, || true));
+        // The count still gates an APU target.
+        assert!(!shares(Some(&apu), || None, || false));
+    }
+
+    #[test]
+    fn a_second_usable_gpu_makes_the_apu_target_unattributable() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        assert!(attributable(Some(&[0]), false));
+        // An authoritative "no usable GPU" is not more than one either. It never
+        // reaches a vLLM spawn (`serve()` refuses a GPU-required launch first), so
+        // the answer is only stated here, not relied on.
+        assert!(attributable(Some(&[]), false));
+        // A set that could not be read, with no mask to blame, counts as one GPU;
+        // see the caller.
+        assert!(attributable(None, false));
+        assert!(!attributable(Some(&[0, 1]), false));
+    }
+
+    #[test]
+    fn a_visibility_mask_makes_the_apu_target_unattributable() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        // The mask is declined whatever it leaves usable, because the gfx target
+        // is read without it: one GPU after the mask is not the GPU the target
+        // names. Dropping the mask term turns each of these red.
+        assert!(!attributable(Some(&[0]), true));
+        assert!(!attributable(Some(&[]), true));
+        // A mask the probe could not interpret (UUIDs) is still a mask.
+        assert!(!attributable(None, true));
+        assert!(!attributable(Some(&[0, 1]), true));
+    }
+
+    #[test]
+    fn a_mask_isolating_a_non_apu_gpu_does_not_get_the_apu_default() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        use super::host_gpu_shares_system_memory_with as shares;
+        // An APU beside a discrete card: the host-wide target names the APU
+        // (lowest KFD node), and a mask that keeps only the discrete card leaves
+        // exactly one usable GPU. Without the mask term this host would be given
+        // the 0.3 cap for a GPU that does not share system memory.
+        let apu = host_gpu("gfx1151");
+        assert!(!shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), true)
+        ));
+        // The same target and the same single usable GPU, with no mask, is the
+        // APU-only host: it does get the default, so the mask is what differs.
+        assert!(shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), false)
+        ));
+    }
+
+    #[test]
+    fn a_mask_on_an_apu_only_host_does_not_get_the_apu_default() {
+        use super::gpu_selection_leaves_target_attributable as attributable;
+        use super::host_gpu_shares_system_memory_with as shares;
+        // One GPU, the APU, and a mask naming it: still declined, since the code
+        // cannot tell this host from the APU-plus-discrete one above without
+        // re-applying the mask to the KFD nodes. The documented cost of declining.
+        let apu = host_gpu("gfx1151");
+        assert!(!shares(
+            Some(&apu),
+            || None,
+            || attributable(Some(&[0]), true)
+        ));
     }
 
     #[test]

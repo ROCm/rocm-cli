@@ -48,11 +48,22 @@ pub const VLLM_OOM_DIAGNOSE_COMMAND: &str = "rocm diagnose --symptom";
 /// tail at the engine's `Error:` block: the error block also *echoes* the log
 /// tail verbatim, and those echoed lines are the user's real output and remain
 /// legitimate choices. Only the sentences this crate composed are excluded.
-/// vLLM never prints either marker.
+/// vLLM prints none of the three markers.
 ///
-/// Pinned by `the_engine_hint_is_never_quoted_back_as_the_users_own_line`.
-fn is_rocm_authored_log_line(segment: &str) -> bool {
-    segment.contains(VLLM_OOM_DETECTED_PREFIX) || segment.contains(VLLM_OOM_DIAGNOSE_COMMAND)
+/// The third marker, [`crate::vllm_fatal::VLLM_FATAL_STARTUP_DETECTED_PREFIX`], is the
+/// same case for the fatal-startup scan: the engine's bail for a fatal log line
+/// quotes that line and lands in the shared log, so
+/// [`crate::vllm_fatal::vllm_fatal_startup_line`] would otherwise find the quote after
+/// the original and read it as a second failure.
+///
+/// Pinned by `the_engine_hint_is_never_quoted_back_as_the_users_own_line` for the
+/// two out-of-memory markers and by
+/// `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
+/// `crate::vllm_fatal` for the third.
+pub(crate) fn is_rocm_authored_log_line(segment: &str) -> bool {
+    segment.contains(VLLM_OOM_DETECTED_PREFIX)
+        || segment.contains(VLLM_OOM_DIAGNOSE_COMMAND)
+        || segment.contains(crate::vllm_fatal::VLLM_FATAL_STARTUP_DETECTED_PREFIX)
 }
 
 /// Whether one log segment carries a genuine out-of-memory failure, scored with

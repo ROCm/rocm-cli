@@ -884,8 +884,8 @@ Feature: Interactive dashboard
   # regression was only ever visible as a picture. The recording reports 2%
   # overall and 1% per core, the idle host the demo generator never produces:
   # that generator oscillates around 28%, far above the rounding that caused
-  # the bug. Sixty entries two seconds apart outlast the scenario, the
-  # recording technique dash-39 introduced.
+  # the bug. Entries two seconds apart, enough to outlast the scenario's waits,
+  # make up the recording, a technique dash-39 introduced.
   #
   # Observe gives its CPU slot about four rows, too few for the separate
   # per-core box, so the dashboard keeps the box carrying history and folds the
@@ -917,6 +917,12 @@ Feature: Interactive dashboard
     When the user quits the dashboard
     Then the dashboard exits successfully
 
+  # Real engine acceptance: the protocol fixtures of dash-53/54 prove neither
+  # GPU inference nor an engine install. It has no expectations row, so any
+  # failed check fails whichever Linux GPU lane runs it. The "managed runtime
+  # installed" wording is also pinned before merge by the unit tests in
+  # crates/rocm-dash-tui/src/ui/tabs/pane.rs that check that string, such as
+  # `lemonade_line_glyph_is_check_only_when_installed`.
   @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade
   Scenario: dash-52 - A real managed Lemonade GPU model responds to inference and appears in the dashboard
     Given a managed runtime is active
@@ -935,6 +941,15 @@ Feature: Interactive dashboard
     Then the dashboard exits successfully
     And the model responds to inference requests
 
+  # The external Lemonade server is an in-process fixture thread the dashboard
+  # cannot stop, so its request log (only a `GET` of health or stats allowed) is
+  # what catches a load, unload or stop sent to a server ROCm CLI does not own.
+  # These two scenarios turn Lemonade discovery on with their own port
+  # (`configure_lemonade_discovery` in dash_steps.rs); every other dash scenario
+  # turns it off, and the unset-key default is left to
+  # `dashboard_daemon_defaults_enable_local_lemonade_discovery` in
+  # crates/rocm-core/src/config.rs (the serde default) and
+  # `lemonade_discovery_defaults_and_overrides_reach_daemon` in apps/rocm/src/dash.rs.
   @id:dash-lemonade-external-protocol-discovery @requires-os:linux
   Scenario: dash-53 - External Lemonade protocol discovery displays every loaded model without adopting the service
     Given an external Lemonade server has two models loaded
@@ -1222,4 +1237,92 @@ Feature: Interactive dashboard
     When the user presses Escape
     Then the services manager is closed
     When the user quits the dashboard with Caps Lock on
+    Then the dashboard exits successfully
+
+  # ROCMAI-1476: every operational dialog that streams a job — serve a model,
+  # install the SDK, update, examine, logs — renders through the one shared job
+  # console, and that console opened at the first line of output and stayed
+  # there. On a long install the newest line was permanently off screen and the
+  # dialog looked stalled while the work was still running.
+  #
+  # The Logs dialog is the route this is driven through because it is the only
+  # streaming console reachable on the no-GPU lane: `l` on Observe runs
+  # `rocm logs` against planted logs, with no engine and no network. Its output
+  # is tens of lines against a dozen rows of dialog, so where the view sits is
+  # plainly visible on screen.
+  #
+  # "The beginning of the output" is the file-locations block `rocm logs`
+  # always prints first; a dialog still showing it is a dialog that never
+  # moved. The remaining halves of the behaviour — the paused notice naming the
+  # key that resumes, and a finished job NOT claiming to be paused — need a job
+  # still running when a keystroke lands, which no no-GPU route provides (the
+  # dash-63 note describes the same gap for the same reason). Those two are
+  # pinned a level down by `ui/job_console.rs`'s
+  # `a_paused_console_says_so_and_names_the_key_that_resumes` and
+  # `a_finished_console_never_claims_to_be_paused`, which assert the rendered
+  # wording rather than a helper.
+  @id:dash-dialog-follows-newest-output @requires-os:linux
+  Scenario: dash-67 - A dialog streaming a job's output opens at the newest output, not the oldest
+    Given recorded command logs with more output than a dialog window can show
+    When the user opens the dashboard
+    And the user opens the Observe view
+    And the user opens the logs dialog
+    And the user shrinks the terminal so the dialog cannot show everything
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user scrolls the dialog back to the beginning
+    Then the dialog is showing the beginning of the output
+    When the user scrolls the dialog to the end
+    Then the dialog is showing the end of the output rather than its beginning
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # ROCMAI-1546: the serve wizard offered every catalogued model and every
+  # engine on every host, so on native Windows it presented vLLM-only models
+  # and the vLLM/AIM engines that `rocm serve` then refused. The marking itself
+  # is only visible on a host missing an adapter, which no lane can run: that
+  # is the Windows lane, where `rocm dash` does not start (the Observe tab never
+  # appears and the suite hangs until the job is killed; `@requires-os:windows`
+  # scenarios for this were run once in #1239 and removed). ROCMAI-949, the
+  # dash exiting silently on Windows, has to land before they can come back;
+  # until then the Windows behaviour rests on the host-parameterised unit tests
+  # in apps/rocm/src/dash.rs (`native_windows_marks_the_vllm_only_recipes_and_no_others`).
+  # So what is checked here is the other direction: a gate
+  # that fired unconditionally would mark something on a host where every
+  # engine runs, and this catches that.
+  @id:dash-serve-wizard-marks-nothing-where-every-engine-runs @requires-os:linux
+  Scenario: dash-68 - Nothing is marked where every engine has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user opens the model list
+    Then the model list marks nothing as unavailable
+    And the model list offers "Qwen/Qwen3.6-27B" normally
+    When the user presses Escape
+    Then the model list closes and the serve wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # Pins the key sequence the Engine field's gate depends on: cycling right
+  # twice lands on vLLM and five Downs reach Launch. On a host with every
+  # adapter that must stage the launch, so an off-by-one in either walk shows
+  # up here rather than being mistaken for a refusal on a host that gates vLLM.
+  @id:dash-serve-wizard-stages-a-launch-where-the-engine-runs @requires-os:linux
+  Scenario: dash-69 - The same keys stage a vLLM launch where vLLM has an adapter
+    When the user opens the dashboard with demo data
+    And the user opens the Observe view
+    And the user opens the serve wizard
+    And the user types "demo-model" into the serve wizard
+    And the user expands the serve wizard's Advanced settings
+    And the user presses Down 1 times in the serve wizard
+    And the user presses Right 2 times in the serve wizard
+    And the user presses Down 5 times in the serve wizard
+    And the user presses Enter in the serve wizard
+    Then the serve wizard stages a launch on "vllm"
+    When the user presses Escape
+    Then the serve wizard approval closes and the wizard stays open
+    When the user presses Escape
+    Then the serve wizard is closed
+    When the user quits the dashboard
     Then the dashboard exits successfully

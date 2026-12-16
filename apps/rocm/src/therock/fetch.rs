@@ -535,7 +535,7 @@ pub(super) fn download_file(
 /// install.
 fn head_content_length(url: &str) -> Option<u64> {
     let timeout = Duration::from_secs(THEROCK_HEAD_PROBE_TIMEOUT_SECS);
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         // `timeout_connect` takes precedence over `timeout` and defaults to 30s,
         // so without it a host that blackholes rather than refuses would stall
         // the probe well past the intended ceiling.
@@ -609,7 +609,7 @@ fn http_get(
     // timeout. Without this, a blackholed host stalls the connect phase for the full
     // overall timeout on every request instead of failing fast.
     let connect_timeout = timeout.min(Duration::from_secs(THEROCK_HEAD_PROBE_TIMEOUT_SECS));
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         .timeout_connect(connect_timeout)
         .timeout(timeout)
         .build();
@@ -658,28 +658,14 @@ mod tests {
     use rocm_core::{generate_rsa_signing_keypair, sign_rsa_pkcs1_sha256_signature};
     use std::io::Write;
 
-    fn workspace_test_artifact_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("therock")
-    }
-
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = workspace_test_artifact_dir().join(format!(
-            "rocm-cli-fetch-test-{name}-{}",
-            crate::test_support::unique_suffix()
-        ));
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-fetch-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
@@ -1125,12 +1111,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
-        let temp = workspace_test_artifact_dir().join(format!(
-            "native-http-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&temp)?;
+        let temp = crate::test_support::TestRoot::new("native-http");
         let destination = temp.join("artifact.bin");
 
         download_file(&url, &destination, &mut |_, _| {})?;
@@ -1141,7 +1122,6 @@ mod tests {
         assert_eq!(response.body, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&temp);
         Ok(())
     }
 
@@ -1235,12 +1215,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/artifact.bin");
 
-        let temp = workspace_test_artifact_dir().join(format!(
-            "download-progress-{}-{}",
-            std::process::id(),
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&temp)?;
+        let temp = crate::test_support::TestRoot::new("download-progress");
         let destination = temp.join("artifact.bin");
 
         let mut calls: Vec<(u64, Option<u64>)> = Vec::new();
@@ -1250,7 +1225,6 @@ mod tests {
         assert_eq!(fs::read(&destination)?, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&temp);
 
         let total = Some(body.len() as u64);
         assert!(

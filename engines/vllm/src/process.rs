@@ -19,7 +19,7 @@ use crate::runtime::{
     VllmRuntime, ensure_therock_compat_shims, runtime_bin_paths, runtime_has_discover_build,
     therock_library_path_entries, therock_library_path_entries_for_launch,
 };
-use crate::startup_diagnostics::startup_log_context;
+use crate::startup_diagnostics::{FatalLogWatch, fatal_startup_message, startup_log_context};
 use crate::{ServeHttpRequest, engine_recipe_launch_args};
 
 /// How long a stop waits for the server to actually exit after each signal
@@ -199,6 +199,17 @@ fn stop_spawned_server(pid: u32, grace: Duration) -> rocm_core::TerminationOutco
     )
 }
 
+/// The memory reservation a launch started from `engine_recipe` carries, which is
+/// what [`wait_for_vllm_ready`]'s failure advice is about. Read from the same
+/// `required_flags` [`vllm_serve_args`] puts on the command line.
+fn launch_reservation(
+    engine_recipe: Option<&EngineRecipeHint>,
+) -> rocm_core::VllmMemoryReservation {
+    rocm_core::VllmMemoryReservation::from_launch_flags(
+        engine_recipe.map_or(&[][..], |recipe| recipe.required_flags.as_slice()),
+    )
+}
+
 pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
     request.gpu_indices = resolve_serve_gpu_indices(&request.gpu_indices)?;
     let runtime = crate::runtime::resolve_vllm_runtime(request.runtime_id.as_deref())?;
@@ -213,6 +224,9 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         &request.model_ref,
         vllm_ready_timeout(),
         request.log_path.as_deref(),
+        // What this launch was given, read off the recipe it was started with, so
+        // an out-of-memory failure is advised on that and not on vLLM's default.
+        launch_reservation(request.engine_recipe.as_ref()),
     ) {
         // Terminate the whole vLLM process tree so the EngineCore worker (which
         // holds the GPU allocation) does not survive and leak device memory, and
@@ -454,8 +468,8 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
     if usable.is_empty() {
         bail!(
             "no usable AMD GPU detected; vLLM requires ROCm GPU execution and does not fall back \
-             to CPU. Check the driver with `rocm examine` and ensure HIP_VISIBLE_DEVICES / \
-             ROCR_VISIBLE_DEVICES are not masking every device."
+             to CPU. Check the driver with `rocm examine --verbose` and ensure \
+             HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
     if requested.is_empty() {
@@ -787,10 +801,12 @@ fn apply_vllm_rocm10_discover_env(
 /// and graph-mode flags materially change how much VRAM vLLM claims, and a
 /// wiring mistake there is invisible until a live GPU launch.
 ///
-/// Notably absent: `--gpu-memory-utilization`. rocm-cli deliberately does not
-/// supply a default — vLLM's own default applies unless the user asks for a
-/// specific fraction via `rocm serve --gpu-memory-utilization`, which arrives
-/// here through the engine recipe's `required_flags`.
+/// Notably absent: `--gpu-memory-utilization`. This function supplies none:
+/// vLLM's own default applies unless `rocm serve` put the flag in the engine
+/// recipe's `required_flags`, which it does for an explicit
+/// `--gpu-memory-utilization`, for a catalog recipe's own value, and for a GPU
+/// that shares system memory (`engine_recipe_with_shared_memory_default` in the
+/// `rocm` binary's `serve_recipe.rs`).
 ///
 /// `require_api_key` adds the `--middleware` that enforces the endpoint key on
 /// every route (see [`crate::endpoint_auth`]).
@@ -877,7 +893,10 @@ pub(crate) fn prepend_path_entries(
 /// Polls the vLLM endpoint until it reports the model is loaded, or times out.
 /// Uses a monotonic clock (`Instant`) so wall-clock adjustments cannot corrupt the
 /// timeout, and surfaces an early process exit immediately instead of waiting out
-/// the full readiness window.
+/// the full readiness window. The child exiting is not the only way a startup
+/// fails: the API server outlives a dead engine core, so the startup log is
+/// followed too and a fatal line in it (see [`FatalLogWatch`]) ends the wait at
+/// once, with the line named.
 fn wait_for_vllm_ready(
     child: &mut std::process::Child,
     host: &str,
@@ -885,10 +904,12 @@ fn wait_for_vllm_ready(
     model_ref: &str,
     timeout: Duration,
     log_path: Option<&Path>,
+    reservation: rocm_core::VllmMemoryReservation,
 ) -> Result<()> {
     let start = Instant::now();
     let endpoint = format!("http://{host}:{port}");
     let poll_interval = Duration::from_millis(500);
+    let mut fatal_watch = FatalLogWatch::new(log_path);
 
     loop {
         // Surface an early process exit (bad model ref, missing deps, etc.)
@@ -901,13 +922,21 @@ fn wait_for_vllm_ready(
                 "{}",
                 crate::startup_diagnostics::exited_before_ready_message(
                     &status.to_string(),
-                    log_path
+                    log_path,
+                    reservation
                 )
             );
         }
 
+        if let Some(fatal_line) = fatal_watch.poll() {
+            bail!(
+                "{}",
+                fatal_startup_message(&fatal_line, log_path, reservation)
+            );
+        }
+
         if start.elapsed() > timeout {
-            let log_context = startup_log_context(log_path);
+            let log_context = startup_log_context(log_path, reservation);
             bail!(
                 "vLLM server at {host}:{port} failed to become ready within {} seconds{log_context}",
                 timeout.as_secs()
@@ -1032,7 +1061,9 @@ mod tests {
     fn gpu_required_launch_rejects_no_usable_device() {
         let error = resolve_gpu_indices_against(&[], Some(Vec::new()))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
     #[test]
     fn gpu_required_launch_selects_and_validates_visible_devices() {
@@ -1351,6 +1382,170 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported"));
     }
+    /// The engine core dies and the API server stays up and silent (the
+    /// reported failure): the stand-in writes the fatal line, then sleeps far
+    /// past the readiness timeout. The wait must end on the line, within a poll
+    /// or two, naming it and carrying the log tail, not at the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_fatal_engine_error_ends_the_readiness_wait_at_once() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo 'INFO loading weights'; \
+                 echo '(EngineCore pid=7) ERROR HSA_STATUS_ERROR_EXCEPTION: hardware exception'; \
+                 echo '(EngineCore pid=7) ERROR EngineCore failed to start.'; \
+                 exec sleep 60",
+            ])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let started = Instant::now();
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_mins(1),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        let waited = started.elapsed();
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("a fatal engine error must fail the wait")
+        );
+        assert!(
+            waited < Duration::from_secs(20),
+            "the wait ran {waited:?}, far past the fatal line: {message}"
+        );
+        assert!(
+            message.contains("HSA_STATUS_ERROR_EXCEPTION: hardware exception"),
+            "the first fatal line is the cause the message names: {message}"
+        );
+        assert!(message.contains("Startup log, last"), "{message}");
+        assert!(message.contains("INFO loading weights"), "{message}");
+        assert!(
+            !message.contains("failed to become ready within"),
+            "this is not the timeout path: {message}"
+        );
+    }
+
+    /// A fault raised as a Python exception: vLLM's `logger.exception` writes
+    /// the `EngineCore failed to start.` wrapper first and the traceback with
+    /// the cause after it. The wait must name the cause, not the wrapper that
+    /// precedes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_traceback_after_the_wrapper_names_the_cause_not_the_wrapper() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s\\n' 'INFO loading weights' \
+                    '(EngineCore pid=7) ERROR EngineCore failed to start.' \
+                    'Traceback (most recent call last):' \
+                    'RuntimeError: HIP error: hipErrorIllegalAddress'; \
+                 exec sleep 60",
+            ])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let started = Instant::now();
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_mins(1),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        let waited = started.elapsed();
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!(
+            "{:#}",
+            outcome.expect_err("a fatal engine error must fail the wait")
+        );
+        assert!(waited < Duration::from_secs(20), "{waited:?}: {message}");
+        assert!(
+            message.starts_with(&format!(
+                "{}RuntimeError: HIP error: hipErrorIllegalAddress)",
+                rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX
+            )),
+            "the cause under the wrapper is the line named: {message}"
+        );
+    }
+
+    /// The same child with no fatal line is still waited on: the early exit is
+    /// driven by the line, not by the log having content. A non-regression pin
+    /// (the wait ran to its timeout before the log was followed at all): it
+    /// fails if following the log ever ends the wait on a healthy one.
+    #[cfg(unix)]
+    #[test]
+    fn a_healthy_log_does_not_end_the_readiness_wait() {
+        let dir = tempfile::tempdir().expect("scratch dir");
+        let log = dir.path().join("vllm.log");
+        let log_file = fs::File::create(&log).expect("create log");
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo 'INFO loading weights: 40%'; exec sleep 60"])
+            .stdout(log_file)
+            .spawn()
+            .expect("spawn stand-in server");
+
+        let outcome = wait_for_vllm_ready(
+            &mut child,
+            "127.0.0.1",
+            1,
+            "some/model",
+            Duration::from_secs(2),
+            Some(&log),
+            rocm_core::VllmMemoryReservation::VllmDefault,
+        );
+        child.kill().ok();
+        child.wait().ok();
+
+        let message = format!("{:#}", outcome.expect_err("never ready"));
+        assert!(
+            message.contains("failed to become ready within 2 seconds"),
+            "a healthy log runs the wait to its timeout: {message}"
+        );
+    }
+    #[test]
+    fn a_launch_reports_the_reservation_its_command_line_carries() {
+        let recipe = EngineRecipeHint {
+            required_flags: vec!["--gpu-memory-utilization".to_owned(), "0.3".to_owned()],
+            ..EngineRecipeHint::default()
+        };
+        assert_eq!(
+            launch_reservation(Some(&recipe)),
+            rocm_core::VllmMemoryReservation::Chosen(0.3)
+        );
+        // The argv the engine is started with is where it comes from.
+        let args = vllm_serve_args("m", "127.0.0.1", 8000, false, Some(&recipe), false);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--gpu-memory-utilization", "0.3"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            launch_reservation(None),
+            rocm_core::VllmMemoryReservation::VllmDefault
+        );
+    }
+
     #[test]
     fn vllm_ready_timeout_uses_default_without_override() {
         assert_eq!(resolve_vllm_ready_timeout(None), DEFAULT_VLLM_READY_TIMEOUT);
@@ -1806,6 +2001,37 @@ mod tests {
     #[test]
     fn stop_scope_includes_vllm_workers() {
         assert_eq!(STOP_SCOPE, rocm_core::KillScope::Tree);
+    }
+    #[test]
+    fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
+        // These variables are what the nightly `serve-88` scenario reads back from
+        // the running server process (`vllm_server_env::check_managed_env`).
+        let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
+        let bin = root.join("bin");
+        let runtime = VllmRuntime {
+            sdk_root: Some(root.clone()),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+
+        apply_therock_env_read_only(&mut command, &runtime)?;
+
+        let env_of = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(PathBuf::from))
+        };
+        for name in ["ROCM_SDK_ROOT", "ROCM_PATH", "ROCM_HOME", "HIP_PATH"] {
+            assert_eq!(env_of(name), Some(root.clone()), "{name}");
+        }
+        assert_eq!(env_of("ROCM_CLI_THEROCK_SDK_BIN"), Some(bin));
+        assert_eq!(
+            env_of("ROCM_CLI_THEROCK_RUNTIME_ID"),
+            Some(PathBuf::from(&runtime.runtime_id))
+        );
+        Ok(())
     }
     #[test]
     #[cfg(target_os = "linux")]

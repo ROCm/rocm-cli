@@ -1,8 +1,9 @@
 Feature: GPU detection and system inspection
 
-  # A release tag `vX.Y.Z` is reported as `X.Y.Z (vX.Y.Z, <hash>)`. Any other
-  # resolved ref, including `main`, is reported as `0.0.0-dev` rather than the
-  # unpublished workspace package version. The step checks that shape.
+  # A release tag `vX.Y.Z` is reported as `X.Y.Z (tag vX.Y.Z, commit <hash>)`.
+  # Any other resolved ref, including `main`, is reported as `0.0.0-dev (branch
+  # <ref>, commit <hash>)` rather than the unpublished workspace package
+  # version. The step checks that shape.
   @id:examine-version
   Scenario: examine-01 - The CLI reports its version
     When the user asks for the version through every CLI surface
@@ -29,7 +30,7 @@ Feature: GPU detection and system inspection
   @id:examine-detects-gpu-and-driver @requires-gpu
   Scenario: examine-04 - System inspection detects the GPU and driver
     Given a machine with an AMD GPU
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports which GPU is installed
     And the inspection names the GPU target that the kernel reports
     And the inspection reports that the driver is available
@@ -43,7 +44,7 @@ Feature: GPU detection and system inspection
   # from `examine`, so this is a cross-check and not a tautology.
   @id:examine-reports-host-default-engine
   Scenario: examine-05 - System inspection names the engine this machine serves on
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection names the engine this host serves on by default
 
   # No GPU needed: the install is planted by the harness (`plant_unmanaged_rocm`,
@@ -54,7 +55,7 @@ Feature: GPU detection and system inspection
   @id:examine-distinguishes-unmanaged-rocm
   Scenario: examine-06 - System inspection distinguishes CLI-managed from pre-existing ROCm
     Given a machine with a ROCm install that was not set up by the CLI
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports the install as pre-existing
     And the inspection names that install's version
     And the inspection does not claim nothing is installed
@@ -70,7 +71,7 @@ Feature: GPU detection and system inspection
   # weaker of the two.
   @id:examine-machine-readable-report
   Scenario: examine-07 - What the inspection tells a tool matches what it tells a person
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the machine-readable form states everything the readable one does
 
   # The harness parses the human text rather than this form because of a defect
@@ -86,7 +87,7 @@ Feature: GPU detection and system inspection
   # there, so this runs on WSL2 hosts too and is no longer an expected failure.
   @id:examine-both-forms-agree-on-gpu
   Scenario: examine-08 - Both forms of the inspection agree about the GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then both reports agree on whether this machine has an AMD GPU
     And both reports agree on whether this platform is in scope
 
@@ -95,7 +96,7 @@ Feature: GPU detection and system inspection
   # This is the mock lane's to prove — it is the one lane with nothing to find.
   @id:examine-reports-without-failing
   Scenario: examine-09 - Inspecting a machine reports what it finds without failing
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection completes successfully
     And it states a verdict for this machine
 
@@ -121,7 +122,7 @@ Feature: GPU detection and system inspection
   @id:examine-detects-wsl @requires-wsl
   Scenario: examine-11 - System inspection recognizes a WSL host
     Given the CLI is running in WSL
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection reports Linux as the operating system
     And the inspection reports that the host is WSL
 
@@ -156,7 +157,7 @@ Feature: GPU detection and system inspection
   # list`, leaving this second renderer's legend unexercised end-to-end.
   @id:examine-shows-default-engine-legend
   Scenario: examine-14 - Inspecting the system explains the default-engine marker
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection explains the default-engine marker
     And the host's default engine is marked in the inspection's engine inventory
 
@@ -179,7 +180,7 @@ Feature: GPU detection and system inspection
   @id:examine-framework-names-the-interpreter-that-answered @requires-gpu
   Scenario: examine-15 - The framework report describes the runtime the engines will use
     Given a managed runtime is active
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the framework report names the runtime's interpreter
   # EAI-8950. The text form repairs a lost registry entry from the install tree
   # before rendering (`recover_setup_runtime_registration`), so it names the
@@ -200,7 +201,7 @@ Feature: GPU detection and system inspection
   @id:examine-json-names-the-setup-runtime-folder
   Scenario: examine-16 - The scripting form names the setup runtime folder unaided
     Given setup names a runtime folder the registry has forgotten
-    When the user inspects the system for scripting before reading
+    When the user inspects the system for scripting before reading in full detail
     Then the machine-readable form names the setup runtime folder
     And it does not pass that folder off as the active runtime's
 
@@ -227,7 +228,7 @@ Feature: GPU detection and system inspection
   @id:examine-lists-every-gpu-with-its-address-and-target @requires-gpu
   Scenario: examine-17 - The machine-readable report lists every GPU the kernel sees
     Given a machine with an AMD GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then it lists one AMD GPU per kernel GPU node, each with its PCI address and gfx target
 
   # HIP compiles device code at run time through a library a machine can hold
@@ -450,7 +451,7 @@ Feature: GPU detection and system inspection
   @id:examine-windows-driver-version-date-and-age @requires-os:windows @requires-gpu
   Scenario: examine-29 - On Windows the inspection reports the display driver and judges its age by its date
     Given a machine with an AMD GPU
-    When the user inspects the system both for reading and for scripting
+    When the user inspects the system both in full detail and for scripting
     Then the inspection reports the display driver's version and date as the machine-readable form does
     And the inspection calls the driver old only when its date is before 27 July 2023
 
@@ -792,7 +793,7 @@ Feature: GPU detection and system inspection
   @id:examine-reports-where-the-active-runtime-came-from
   Scenario: examine-54 - Examining the system says where the active runtime came from
     Given the active runtime is a nightly runtime installed for one exact GPU
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the runtime state names the channel, package source, source layout and exact GPU target that runtime was installed from
   # ROCMAI-40. The ROCm runtime can be told to show only some of a machine's
   # GPUs (a visibility mask, for example to hide an integrated GPU), and the
@@ -839,16 +840,17 @@ Feature: GPU detection and system inspection
     Then the integrated GPU is reported with its own architecture and as integrated
     And the integrated GPU is reported with the model name the runtime gave it
 
-  # ROCMAI-40. The PCI scan can only guess a GPU's architecture from its model
-  # name, through a name table, and the guess can be wrong (for Krackan Point
-  # the name table says gfx1150 while the PCI device-id map says gfx1152; which
-  # is right is unconfirmed). The kernel states the architecture of each GPU it
+  # ROCMAI-40. The PCI scan can only look a GPU's architecture up, by its
+  # device id and, for an id it does not know, by its model name, and a lookup
+  # can be wrong (Krackan Point's name used to read as gfx1150, while its
+  # device id says gfx1152). The kernel states the architecture of each GPU it
   # exposes, so where the two disagree at the same PCI address the kernel's is
   # reported, and the integrated/discrete verdict follows it. The machine is
   # simulated so the disagreement does not depend on any one table entry: a
-  # native Linux root whose `lspci` stand-in
-  # lists a "Phoenix1" (which the table reads as gfx1103, integrated) at
-  # 0000:05:00.0, and whose kernel topology has a gfx1100 node at that address.
+  # native Linux root whose `lspci` stand-in lists a "Phoenix2" (a device id
+  # the PCI-id table lacks, whose name the name table reads as gfx1103,
+  # integrated) at 0000:05:00.0, and whose kernel topology has a gfx1100 node
+  # at that address.
   @id:examine-kernel-architecture-outranks-the-name-guess @requires-os:linux
   Scenario: examine-57 - The kernel's architecture is reported over one guessed from the GPU's model name
     Given a machine whose PCI listing names a GPU model the kernel reports as another architecture
@@ -905,7 +907,7 @@ Feature: GPU detection and system inspection
   # fails here.
   @id:examine-reports-this-hosts-rocm-support-level
   Scenario: examine-60 - System inspection says whether this machine's GPU is supported by ROCm
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the inspection states this host's ROCm support level
     And the support level agrees with the GPU the inspection detected
     And the support level leaves a command that fits this host
@@ -923,7 +925,7 @@ Feature: GPU detection and system inspection
   @id:examine-names-the-vulkan-driver-an-unsupported-gpu-can-use @requires-os:linux
   Scenario: examine-61 - A GPU the official stack rejects is told which way it can still run models
     Given a machine whose GPU has no official support but has a working Vulkan driver
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection reports that models can still run through Vulkan
     And the inspection names the Vulkan driver it found
@@ -938,7 +940,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-promise-vulkan-without-a-driver @requires-os:linux
   Scenario: examine-62 - A machine with no way to run models is not told it has one
     Given a machine whose GPU has no official support and no Vulkan driver
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not claim models can run through Vulkan
     And the inspection says no Vulkan driver was found
@@ -950,7 +952,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-count-a-software-renderer-as-a-gpu-path @requires-os:linux
   Scenario: examine-63 - A software renderer does not count as a way to run on the GPU
     Given a machine whose GPU has no official support and only a software renderer
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection does not claim models can run through Vulkan
     And the inspection says the only renderer it found runs on the CPU
 
@@ -969,7 +971,7 @@ Feature: GPU detection and system inspection
   @id:examine-cannot-confirm-vulkan-without-vulkaninfo @requires-os:linux
   Scenario: examine-64 - A machine that cannot be checked for Vulkan is not told either way
     Given a machine whose GPU has no official support and no way to check Vulkan
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not claim models can run through Vulkan
     And the inspection says it could not confirm whether a Vulkan driver is there
@@ -989,7 +991,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-deny-an-installed-vulkan-driver-a-software-renderer-masks @requires-os:linux
   Scenario: examine-65 - An installed GPU driver masked by a software renderer is not reported as missing
     Given a machine whose GPU has no official support and a Vulkan driver masked by a software renderer
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection names the installed Vulkan driver it could not confirm
@@ -1024,7 +1026,7 @@ Feature: GPU detection and system inspection
   @id:examine-names-a-non-amd-enumeration-as-such @requires-os:linux
   Scenario: examine-66 - A machine whose only Vulkan device is not an AMD GPU is told exactly that
     Given a machine whose GPU has no official support and a Vulkan driver that enumerates only non-AMD hardware
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection says none of the enumerated devices is an AMD GPU
@@ -1035,7 +1037,7 @@ Feature: GPU detection and system inspection
   @id:examine-does-not-send-an-answered-host-after-vulkaninfo @requires-os:linux
   Scenario: examine-67 - A machine whose Vulkan driver enumerates nothing is not sent to install vulkaninfo
     Given a machine whose GPU has no official support and a Vulkan driver that enumerates nothing
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection says vulkaninfo ran and listed no device
@@ -1047,7 +1049,7 @@ Feature: GPU detection and system inspection
   @id:examine-asks-an-unanswered-host-to-install-vulkaninfo @requires-os:linux
   Scenario: examine-68 - A machine with a Vulkan driver but no vulkaninfo is asked to install it
     Given a machine whose GPU has no official support and a Vulkan driver but no way to enumerate
-    When the user inspects that machine
+    When the user inspects that machine in full detail
     Then the inspection reports the GPU as unsupported by the official stack
     And the inspection does not say a Vulkan driver is missing
     And the inspection asks for vulkaninfo to confirm
@@ -1080,3 +1082,178 @@ Feature: GPU detection and system inspection
   Scenario: examine-70 - The help tells the two ways of opening a screen apart
     When the user asks for help
     Then running the CLI with no subcommand is not described as the dashboard command
+
+  # Whether a GPU is integrated decides what a user sees: `rocm diagnose`
+  # raises `fix-9-igpu-dgpu` from `is_apu` only on a host with both an
+  # integrated and a discrete AMD GPU, and on a single-GPU host whose target is
+  # an APU family (whose "VRAM" is a BIOS carve-out of system RAM) `rocm serve`
+  # withholds its low-VRAM warning and `rocm diagnose --model` does not judge
+  # the fit against the carve-out; those two ask the same `gfx_is_apu_family`
+  # predicate `is_apu` is derived from. Every AMD GPU on this bus
+  # used to be misreported: the PCI scan ignored the `[1002:xxxx]` device id,
+  # so a GPU `pci.ids` cannot name ("Device") got no architecture; `examine`
+  # kept its own name table, which called Krackan Point gfx1150 (it is gfx1152)
+  # and knew the Renoir codename only as "some APU" and Mendocino not at all;
+  # gfx1037 was not classified as integrated; and neither table named the
+  # Ryzen 9000 desktop's Granite Ridge iGPU (`13c0`) by its device id or its
+  # name, so it read as a discrete card with no architecture. Its row carries
+  # both, as a current `pci.ids` prints it; the unit tests in `gfx_target` and
+  # `examine::linux_gpus` pin each lookup on its own.
+  #
+  # The host is simulated, so this runs on every Linux lane, GPU or not. A
+  # stand-in `lspci` on PATH lists the six GPUs as `lspci -nn -D` prints them,
+  # a stand-in `rocminfo` lists no agents, and the simulated host root has no
+  # kernel topology, so the PCI scan alone names every card. (What `rocminfo`
+  # adds is covered by `examine-55` to `examine-59`.)
+  @id:examine-tells-integrated-gpus-from-discrete-ones @requires-os:linux
+  Scenario: examine-71 - The inspection tells integrated GPUs from discrete ones by the part they are
+    Given a machine whose PCI bus lists a Radeon RX 7900 XTX and five integrated AMD GPUs
+    When the user inspects that machine in machine-readable form
+    Then the inspection names each GPU's architecture and reports only the RX 7900 XTX as discrete
+    And the inspection reports the machine as having both an integrated and a discrete AMD GPU
+
+  # A Raven Ridge or Picasso integrated GPU is named by no lookup table: its
+  # device id is not in the device-id table and `pci.ids`' "Raven Ridge" is not
+  # in the name table. Its architecture reaches the CLI only from the kernel's
+  # GPU topology, which reports gfx902. The report used to take that
+  # architecture but keep the PCI scan's "not an APU" default, so a Raven
+  # laptop with a discrete card reported no integrated GPU and
+  # `fix-9-igpu-dgpu` could not fire on it.
+  #
+  # The host is simulated, so this runs on every Linux lane, GPU or not: a
+  # stand-in `lspci` lists the two GPUs, a stand-in `rocminfo` lists no agents,
+  # and the simulated host root carries a kernel topology node for each card.
+  @id:examine-classifies-an-igpu-from-the-kernel-topology @requires-os:linux
+  Scenario: examine-72 - An integrated GPU that only the kernel identifies is reported as integrated
+    Given a machine with a Raven Ridge integrated GPU and a discrete AMD GPU that only the kernel identifies
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports the Raven Ridge GPU as an integrated gfx902 and the other card as discrete
+    And the inspection reports the machine as having both an integrated and a discrete AMD GPU
+
+  # The same where no PCI scan answers at all: an ordinary ROCm container ships
+  # no `pciutils`, so the kernel's topology is the only list of GPUs, and a
+  # card listed from it alone is integrated when its architecture is in an APU
+  # family and carries no verdict otherwise (the kernel states no packaging).
+  # Mendocino's gfx1037 was in no APU family, so such a host reported no
+  # integrated GPU. Simulated as `examine-72` is, with a stand-in `lspci` that
+  # lists nothing and no PCI address on either topology node.
+  @id:examine-classifies-gpus-only-the-kernel-lists @requires-os:linux
+  Scenario: examine-73 - An integrated GPU that only the kernel lists is reported as integrated
+    Given a machine whose only list of GPUs is the kernel's, naming a Mendocino integrated GPU and a Radeon RX 9070 XT
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports the Mendocino GPU as integrated and makes no claim about the RX 9070 XT
+    And the inspection reports the machine as having an integrated AMD GPU and no discrete one
+
+  # A description longer than the terminal used to wrap back to column 0, so its
+  # tail read as the start of another command. clap's `wrap_help` feature (the
+  # workspace `Cargo.toml`) is what turns on wrapping and the hanging indent. The
+  # longest command row is a little over 100 characters, so examine-74 and
+  # examine-75 are widths at which a description must wrap; without the feature
+  # both fail (nothing wraps, and a row is wider than the terminal). examine-76 is
+  # the control the other way: a terminal wide enough for every row must not be
+  # wrapped, and it passes with or without the feature. `COLUMNS` carries the width
+  # because the harness reads a pipe. One scenario per width, not an outline: the
+  # harness keys results by `@id`.
+  @id:examine-help-wraps-long-descriptions-in-an-80-column-terminal
+  Scenario: examine-74 - A long command description continues under its column in an 80-column terminal
+    Given a terminal 80 columns wide
+    When the user asks for help
+    Then some command descriptions continue on a second line
+    And every continuation line is aligned under the description column
+    And no line of the help is wider than 80 columns
+
+  @id:examine-help-wraps-long-descriptions-in-a-100-column-terminal
+  Scenario: examine-75 - A long command description continues under its column in a 100-column terminal
+    Given a terminal 100 columns wide
+    When the user asks for help
+    Then some command descriptions continue on a second line
+    And every continuation line is aligned under the description column
+    And no line of the help is wider than 100 columns
+
+  @id:examine-help-leaves-descriptions-whole-in-a-200-column-terminal
+  Scenario: examine-76 - A wide terminal shows each command description on one line
+    Given a terminal 200 columns wide
+    When the user asks for help
+    Then no command description continues on a second line
+    And no line of the help is wider than 200 columns
+
+  # ROCMAI-774. `rocm examine` used to print every host detail on every run, so
+  # the answer scrolled off the screen. The default is now a short result, and
+  # the details are behind `--verbose`. The scenarios above that assert on a
+  # detail say "in full detail"; these say "checks", which is the default form.
+  #
+  # The hosts are simulated, so these run on every Linux lane, GPU or not: a
+  # KFD node names the GPU, a stand-in `lspci` lists nothing, and the planted
+  # root carries (or lacks) the `amdgpu` module. A ready machine is the case the
+  # ticket measures; the other two are the ones a bare summary would have
+  # silenced.
+  @id:examine-short-report-for-a-ready-machine @requires-os:linux
+  Scenario: examine-77 - A machine that is ready gets its answer on one screen
+    Given a machine with a supported AMD GPU and a working driver
+    When the user checks the machine
+    Then the short report is printed with a successful exit
+    And the report fits on one screen
+    And the report says the GPU has full ROCm support
+    And the report lists no per-field details
+
+  # The driver line says the driver is not ready; what is missing used to be a
+  # line among sixty. The comparison is with the full report's own reading, so
+  # the short one cannot make up a reason.
+  @id:examine-short-report-says-what-the-driver-lacks @requires-os:linux
+  Scenario: examine-78 - A machine whose driver is not ready is told what is missing
+    Given a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When the user checks the machine and then asks for the full report
+    Then the report says the driver is not ready
+    And the report says what is missing from the driver, as the full report does
+    And the report fits on one screen
+
+  # The `rocm_support` verdict is the one fact in the details a short report
+  # must not lose: the header calls a gfx90c "detected", and only the verdict
+  # says ROCm cannot use it.
+  @id:examine-short-report-keeps-the-support-verdict @requires-os:linux
+  Scenario: examine-79 - A GPU that ROCm cannot use is still called out without the full report
+    Given a machine whose GPU has no official support but has a working Vulkan driver
+    When the user checks the machine and then asks for the full report
+    Then the report says the GPU is not supported by ROCm, as the full report does
+    And the report fits on one screen
+
+  @id:examine-full-report-extends-the-short-one @requires-os:linux
+  Scenario: examine-80 - The full report is the short result followed by every detail
+    Given a machine with a supported AMD GPU and a working driver
+    When the user checks the machine and then asks for the full report
+    Then the full report opens with the lines the short report opens with and goes on to the details
+
+  @id:examine-short-report-says-how-to-get-more
+  Scenario: examine-81 - The short report says how to get the full report
+    When the user checks the machine
+    Then the report names how to get the full report and the machine-readable one
+    And asking for the full report the way the report says gives the full report
+    And asking for the machine-readable report the way the report says gives the machine-readable report
+
+  @id:examine-refuses-the-full-and-machine-readable-reports-together
+  Scenario: examine-82 - Asking for the full report and the machine-readable report together is refused
+    When the user asks for the full report and the machine-readable report together
+    Then the command is refused and the refusal names both options
+
+  # On Windows the report's GPU target comes from the summary's adapter
+  # inventory and the machine-readable list of GPUs from the examination's, two
+  # stacks that read the same adapters, so the target the report names has to be
+  # carried by an AMD GPU in the list. It holds the two level; it does not show
+  # that they share one query (a unit test does). A hosted lane has no GPU, so
+  # this runs on the self-hosted Windows GPU lane only.
+  @id:examine-windows-listed-gpu-matches-the-reported-target @requires-os:windows @requires-gpu
+  Scenario: examine-83 - On Windows the GPU the report names is listed in the machine-readable form
+    Given a machine with an AMD GPU
+    When the user inspects the system both in full detail and for scripting
+    Then the report names the machine's GPU target
+    And the machine-readable form lists an AMD GPU with that same target
+
+  # `rocmd` once printed the frozen workspace package version (0.1.0) while
+  # `rocm` printed its release tag, so one install reported two versions. Both
+  # binaries resolve the version in `build-support/version.rs`; this checks the
+  # supervisor prints the same string as the CLI. It needs the rocmd binary the
+  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY).
+  @id:examine-supervisor-reports-the-cli-version
+  Scenario: examine-84 - The supervisor reports the same version as the CLI
+    When the user asks the CLI and the supervisor for their versions
+    Then the supervisor reports the version string the CLI reports

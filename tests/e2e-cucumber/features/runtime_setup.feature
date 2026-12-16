@@ -28,7 +28,7 @@ Feature: Runtime configuration
   @id:runtime-path-not-nested @requires-gpu
   Scenario: runtime-02 - The managed runtime path is not nested inside another runtime
     Given a managed runtime is active
-    When the user inspects the system
+    When the user inspects the system in full detail
     Then the managed runtime folder path is not recursively nested
 
   # The SDK and the engine share one Python environment and both write torch into
@@ -214,7 +214,7 @@ Feature: Runtime configuration
   @id:runtime-rollback-help-states-single-level-limit
   Scenario: runtime-10 - Stating rollback's single-level limit in --help
     When the user asks for rollback help
-    Then the help states that rollback has no history
+    Then the help states that rollback remembers only one runtime
 
   # Installing over the active default managed runtime must not silently
   # displace it. Outside an interactive terminal (as every e2e invocation
@@ -338,9 +338,13 @@ Feature: Runtime configuration
   # on a real GPU -- this is the one part of that path with no other e2e
   # coverage.
   #
-  # Which route a lane takes depends on its SDK. An SDK older than Lemonade's
-  # packaged pin (ROCm 7.14 against 2026.44.1's 10.1.0) is aligned, and the CLI
-  # says so; an SDK that already is the packaged pin (ROCm 10.1) needs no
+  # Which route a lane takes depends on its SDK. A release SDK other than
+  # Lemonade's packaged pin (2026.47.1's TheRock 10.1.0) is meant to be aligned,
+  # with the CLI saying so. On Windows, the only OS this scenario runs on, that
+  # route has been seen to fail: on the 2026-11-27 nightly's 10.2.0 SDK the
+  # pinned llama.cpp build had no ROCm 10.2 archive, the newest build with one
+  # did not resolve against the SDK, and the install reverted to the packaged
+  # pin. An SDK that already is the packaged pin (ROCm 10.1) needs no
   # alignment and gets none; a nightly SDK is never aligned and keeps the
   # packaged pin. The Then accepts each route and fails a revert, or an
   # alignment the install does not report:
@@ -349,8 +353,12 @@ Feature: Runtime configuration
   # resetting `backend_versions.json` to its pinned defaults, so this does not
   # depend on what an earlier scenario left in a shared runtime tree.
   # `expectations.toml` carries a Windows xfail row for this scenario
-  # (ROCMAI-899), written for Lemonade 11.5.1, which could not fetch a 7.14.x
-  # TheRock tarball; a deterministic XPASS on that lane marks the row stale.
+  # (ROCMAI-899), first written for Lemonade 11.5.1, which could not fetch a
+  # 7.14.x TheRock tarball. It XPASSed on the 2026-11-18 nightly, when the
+  # Windows jobs ran on a 10.1.0 release SDK and a dated nightly SDK, neither of
+  # which is aligned, and failed as expected again on the 2026-11-27 nightly's
+  # 10.2.0 SDK; the comment above the row says why it stays and when to delete
+  # it.
   #
   # `@requires-engine:lemonade` because vLLM shares the SDK's own runtime
   # environment and has no llama.cpp backend to align; `@nightly` for the same
@@ -360,7 +368,9 @@ Feature: Runtime configuration
   # The advice `rocm serve` prints for a missing llama-server is `rocm engines
   # install lemonade --reinstall`. The Givens install Lemonade and delete the
   # selected backend's llama-server, so the last Then can only pass if the
-  # reinstall put it back.
+  # reinstall put it back. Only the selected backend's binary is deleted, so a
+  # general damaged-runtime repair is not tested, and the Linux direct route,
+  # where that advice mostly fires, is not exercised here.
   @id:runtime-lemonade-backend-alignment-reported @requires-gpu @requires-os:windows @requires-engine:lemonade @nightly
   Scenario: runtime-16 - Reinstalling Lemonade pairs its ROCm backend with the active SDK
     Given a managed runtime is active
@@ -428,8 +438,8 @@ Feature: Runtime configuration
   # name gfx90c on its own, the explicit door would keep refusing from its own
   # copy of the target name and this scenario would stay green through exactly
   # the regression it exists to catch. Both halves of that are measured, not
-  # assumed -- see the mutant list under "GPU targets with no ROCm build" in
-  # docs/testing.md. The direct, non-transitive evidence about the mapping is
+  # assumed -- see the mutant list above `gfx_target_has_no_rocm_build_names_only_gfx90c`
+  # in crates/rocm-core/src/gfx_target.rs. The direct, non-transitive evidence about the mapping is
   # the unit tests, and `no_rocm_build_implies_no_therock_family` is what keeps
   # the predicate from drifting away from it.
   #
@@ -475,6 +485,7 @@ Feature: Runtime configuration
     And a machine whose own ROCm install reports a newer version with a packaging build number
     When the user previews a tarball SDK install
     Then the preview explains that the host's newer ROCm is passed over for the selected SDK
+    And the preview installed no runtime
 
   # A host version the CLI cannot read is "can't tell", and "can't tell" is
   # never "newer". The regression this pins: a suffix that merely starts with a
@@ -492,6 +503,7 @@ Feature: Runtime configuration
     When the user previews a tarball SDK install
     Then the preview selects the newest SDK in the catalog
     And the preview does not claim the host's ROCm is newer
+    And the preview installed no runtime
 
   # The `tool_call:` lines `rocm <request>` prints are the command the operator
   # reviews before re-running with `--yes`, and the one that then runs. Their
@@ -556,6 +568,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release
     Then the preview says a real install would prepare a managed Python
     And the preview prepared no Python, as it says
+    And the preview installed no runtime
 
   # A preview must not announce a plan the install would refuse.
   # `ROCM_CLI_MANAGED_PYTHON_VERSION` can name a Python other than the one the
@@ -642,6 +655,7 @@ Feature: Runtime configuration
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview requests the gfx1200 device extras
     And the preview resolved the versions with the uv that was present
+    And the preview installed no runtime
 
   # A preview is a promise that nothing on the machine changes, and runtime-23 held
   # the Python half of it. The other half is `uv`: a preview of a ROCm 10 or newer
@@ -672,6 +686,7 @@ Feature: Runtime configuration
     And a host with no uv and no usable Python
     When the user previews a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview says it did not resolve the ROCm 10 package versions, as it says
+    And the preview installed no runtime
 
   # ROCm 10 installs use Python 3.14 because vLLM, flash-attn and amd-aiter for
   # ROCm 10 exist for it alone, but the SDK and PyTorch wheels are published for
@@ -744,7 +759,10 @@ Feature: Runtime configuration
   # Technical details: the version the alignment targets is overridden to
   # 7.99.0 through the `rocm/e2e-test-hooks` variable
   # ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION, so every tier fails on every lane
-  # without planting a runtime in the shared runtime tree. The Given's reinstall
+  # without planting a runtime in the shared runtime tree. The same variable stops
+  # the engine's lookup of which llama.cpp builds ship an archive from answering:
+  # an honest lookup finds that none ships 7.99.0 and skips the alignment, so no
+  # tier would fail and nothing would be recorded. The Given's reinstall
   # starts from a clean runtime tree; that `--reinstall` removes the record, as
   # the notice says, is unit-tested by
   # `reinstall_removes_the_record_of_a_failed_alignment` in
@@ -761,13 +779,127 @@ Feature: Runtime configuration
     Then the install reuses Lemonade's pinned backend without trying the alignment again
     And the user is told the alignment failed and how to try it again
 
+  # A preview is not allowed to succeed on a plan the real install refuses. A
+  # real wheel install needs the exact `device-<target>` of the GPU it runs on and
+  # refuses without one; the preview used to print a whole plan (carrying
+  # `device-<undetermined>` in its package specs) and exit 0, and the refusal then
+  # sent the user back to `--dry-run`. Now the preview prints the same plan, says a
+  # real install would fail and why, and exits non-zero.
+  #
+  # `@requires-no-gpu`: on a host that detects a GPU the target is determined and
+  # the preview is rightly a success. The real install's refusal text (no
+  # `--dry-run` advice, the command it names is `rocm examine`) is asserted by the
+  # unit test `the_undetermined_target_refusal_offers_no_dead_end` in
+  # `apps/rocm/src/therock.rs`; a real install here would first have to prepare a
+  # Python.
+  @id:runtime-install-preview-refused-without-a-gpu-target @requires-no-gpu
+  Scenario: runtime-34 - Previewing an SDK install on a host with no GPU target fails the way the install would
+    Given a canonical release pip index fixture
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the preview says a real install would fail for want of a GPU target, and still shows the plan
+
+  # ROCMAI-783. On a host where no AMD GPU is visible, a plain `rocm install
+  # sdk` used to open with "Re-run with an explicit package family" and 17
+  # family names, and only a second failure, after the user had picked one,
+  # showed the real cause. The first failure now says that no GPU was detected,
+  # names the likely cause, and points at `rocm diagnose` before it offers any
+  # family.
+  #
+  # The refusal names `rocm diagnose` as the way to find the cause, so the
+  # scenario also runs it and requires a ranked cause: a pointer to a command
+  # that found nothing would not clear what printed it. No `--family` is passed,
+  # so the refusal comes from host detection. `@requires-no-gpu` because a
+  # runner with a GPU resolves a family and never reaches it, and
+  # `@requires-os:linux` because the likely-cause line and `rocm diagnose`'s
+  # ranking are the Linux ones, and `@requires-bare-metal` because a WSL host
+  # with the Windows-side driver reports its gfx target even when the distro has
+  # no path to the device, so the install resolves a family there (the
+  # Strix Halo WSL2 lane did) while the harness counts that host as GPU-less.
+  # The WSL and Windows cause lines are covered by
+  # `no_detected_gpu_message_names_cause_and_diagnose_before_families` in
+  # apps/rocm/src/therock/family.rs only.
+  @id:runtime-install-sdk-without-gpu-names-cause @requires-no-gpu @requires-bare-metal @requires-os:linux
+  Scenario: runtime-35 - An SDK install on a host with no visible GPU says why and points at diagnose
+    When the user installs the SDK without naming a package family
+    Then the install is refused because no AMD GPU was detected
+    And the refusal names the likely cause and `rocm diagnose` before any package family
+    And running `rocm diagnose` reports a ranked cause
+
+  # ROCMAI-783. The second refusal, from a pinned install whose device target
+  # cannot be determined, said to run `rocm examine` and nothing more. When the
+  # cause is that no GPU target was detected it now also names `rocm diagnose`,
+  # and the scenario runs it for a ranked cause. Bare-metal Linux only, for the
+  # reasons runtime-35 gives: a WSL host reports a target of another family, which
+  # `rocm diagnose` does not rank, so that refusal leaves the pointer out
+  # (`the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu` in
+  # `apps/rocm/src/therock.rs`).
+  @id:runtime-install-preview-refusal-points-at-diagnose @requires-no-gpu @requires-bare-metal @requires-os:linux
+  Scenario: runtime-36 - A refused SDK install for want of a GPU target points at diagnose
+    Given a canonical release pip index fixture
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the refusal says no GPU target was detected and points at `rocm diagnose`
+    And running `rocm diagnose` reports a ranked cause
+
+  # ROCMAI-1850. runtime-35 and runtime-36 name `rocm diagnose` and leave the user
+  # to run it. The refusals now also quote the finding it ranks first, with no
+  # prompt: `rocm diagnose` only reads the machine, so there is nothing to ask
+  # consent for, and a script, CI and an agent get the same text as a terminal.
+  # The exit code is unchanged. The quoted line is "ranked first", not "the reason
+  # no GPU was found", because the catalog ranks every finding on the host. The
+  # host is simulated, an empty host root, so this runs on any Linux runner, GPU
+  # or not, and is the guard for the family refusal in
+  # `unresolved_family_message` (apps/rocm/src/therock/family.rs), which no unit
+  # test drives through a real probe. The message's wording and its order are pinned
+  # by `no_detected_gpu_message_quotes_what_diagnose_ranks_first_after_the_pointer`.
+  @id:runtime-install-sdk-without-gpu-quotes-what-diagnose-ranks-first @requires-os:linux
+  Scenario: runtime-37 - An SDK install with no visible GPU quotes the finding diagnose ranks first
+    Given a simulated Linux host that has no AMD GPU and is not WSL2
+    When the user installs the SDK without naming a package family on that host
+    Then the install is refused because no AMD GPU was detected
+    And the refusal quotes what `rocm diagnose` ranks first on that host
+    And the refusal asked no question and still failed
+
+  # ROCMAI-1850. The same for the second refusal, a pinned earlier build whose
+  # device target cannot be determined (`undetermined_target_refusal` in
+  # apps/rocm/src/therock.rs), which the preview reports and a real install makes.
+  @id:runtime-install-preview-quotes-what-diagnose-ranks-first @requires-os:linux
+  Scenario: runtime-38 - A refused SDK preview for want of a GPU target quotes the finding diagnose ranks first
+    Given a canonical release pip index fixture
+    And a simulated Linux host that has no AMD GPU and is not WSL2
+    When the user tries to preview a wheel SDK install for family gfx120X-all pinned to an earlier ROCm 7 release
+    Then the install fails
+    And the refusal says no GPU target was detected and points at `rocm diagnose`
+    And the refusal quotes what `rocm diagnose` ranks first on that host
+    And the refusal asked no question and still failed
+
+  # The install's own output ends in a device check, which shows that torch can
+  # open a GPU, and runtime-01 reads the manifest only for the compiler toolchain.
+  # Nothing asked a fresh runtime what someone using the SDK asks first: does
+  # `rocm_sdk` report a version and the GPU targets it carries, does it find the
+  # HIP and hipBLAS libraries as files on disk, does the manifest say the SDK
+  # imported and name the distributions it is made of, and are PyTorch and the SDK
+  # distributions installed in the runtime's interpreter. The Thens read that
+  # interpreter and the manifest, not the text the install printed, so they hold
+  # when that text is reworded. A real SDK install on a GPU host, on the serialized
+  # nightly lanes with runtime-01.
+  @id:runtime-install-sdk-leaves-a-working-sdk @requires-gpu @nightly
+  Scenario: runtime-39 - A freshly installed SDK runtime resolves its libraries and records what it holds
+    Given a machine with no CLI-managed runtimes
+    When the user installs the SDK
+    Then the runtime's SDK reports a version and its GPU targets
+    And the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk
+    And the runtime's manifest records a working SDK probe and the SDK distributions it installed
+    And the runtime holds torch, torchvision, torchaudio and the SDK distributions
+
   # `install sdk --prefix` uses the folder it is given as-is, and rebuilds the
   # Python environment in it when the one already there no longer runs. That
   # rebuild used to delete the whole folder, whoever made it — reported for a
   # home folder whose `~/bin/python` fails `--version`. The install now refuses
   # a folder ROCm CLI cannot show it created, and the home folder itself before
   # that, as a protected location (`HOME` is this folder, so that is the
-  # refusal asserted here; runtime-36 and the table in
+  # refusal asserted here; runtime-42 and the table in
   # `venv_rebuild_deletes_only_venv_files_and_only_from_an_owned_folder` in
   # `apps/rocm/src/therock/venv.rs` cover the ownership refusal). The second
   # half takes the
@@ -783,7 +915,7 @@ Feature: Runtime configuration
   # decision under test. Linux-only because those fakes and the broken Python
   # are shell scripts.
   @id:runtime-install-sdk-refuses-unowned-prefix @requires-os:linux
-  Scenario: runtime-34 - Installing into a home folder with a broken Python refuses rather than deleting it
+  Scenario: runtime-40 - Installing into a home folder with a broken Python refuses rather than deleting it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's home folder holds their files and a Python that no longer runs
     When the user previews installing the SDK into their home folder
@@ -799,10 +931,10 @@ Feature: Runtime configuration
   # it prints names what it kept — asserted together with the disk. The preview
   # runs nothing from the folder, so it cannot tell reuse from a rebuild; it
   # says so and shows the `uv venv --allow-existing` a rebuild runs. Same hermetic setup and
-  # Linux-only reason as runtime-34; the fake uv refuses a non-empty folder
+  # Linux-only reason as runtime-40; the fake uv refuses a non-empty folder
   # without `--allow-existing` and wipes it on `--clear`, as uv 0.10 does.
   @id:runtime-install-sdk-rebuild-keeps-comfyui-data @requires-os:linux
-  Scenario: runtime-35 - Rebuilding a broken environment ROCm CLI created keeps the ComfyUI data in its folder
+  Scenario: runtime-41 - Rebuilding a broken environment ROCm CLI created keeps the ComfyUI data in its folder
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And a folder ROCm CLI installed into holds ComfyUI models and a Python that no longer runs
     When the user previews installing the SDK into the folder ROCm CLI installed into
@@ -819,12 +951,12 @@ Feature: Runtime configuration
   # the install gives if it is not reused. The planted Python records every
   # run, and the Then checks the record together with the line.
   #
-  # Same hermetic setup and Linux-only reason as runtime-34. The interpreter
+  # Same hermetic setup and Linux-only reason as runtime-40. The interpreter
   # search a preview runs is held to the same rule by the unit test
   # `a_dry_run_runs_no_python_from_the_install_folder_while_searching` in
   # `apps/rocm/src/therock/python.rs`.
   @id:runtime-install-preview-runs-nothing-from-prefix @requires-os:linux
-  Scenario: runtime-36 - Previewing an SDK install into a folder holding another Python environment runs nothing from it
+  Scenario: runtime-42 - Previewing an SDK install into a folder holding another Python environment runs nothing from it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder
@@ -835,10 +967,10 @@ Feature: Runtime configuration
   # `bin/python`; the same holds for one found on `PATH`), the preview stops
   # rather than run it, and says why. The planted Python records every run, and
   # the Then checks the record together with the message. Same hermetic setup
-  # and Linux-only reason as runtime-34; the `PATH` and bare-name cases are unit
+  # and Linux-only reason as runtime-40; the `PATH` and bare-name cases are unit
   # tested by `a_dry_run_runs_no_python_from_the_install_folder_while_searching`.
   @id:runtime-install-preview-stops-at-prefix-python @requires-os:linux
-  Scenario: runtime-37 - Previewing an SDK install whose Python is inside the install folder stops without running it
+  Scenario: runtime-43 - Previewing an SDK install whose Python is inside the install folder stops without running it
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder with that folder's Python as ROCM_CLI_PYTHON
@@ -850,9 +982,9 @@ Feature: Runtime configuration
   # runs nothing from the install folder, so with the opt-out set it says it
   # cannot tell, rather than asking the folder's Python. The planted Python
   # records every run, and the Then checks the record together with the line.
-  # Same hermetic setup and Linux-only reason as runtime-34.
+  # Same hermetic setup and Linux-only reason as runtime-40.
   @id:runtime-install-preview-opt-out-runs-nothing-from-prefix @requires-os:linux
-  Scenario: runtime-38 - Previewing an SDK install with the torch alignment opt-out runs nothing from the install folder
+  Scenario: runtime-44 - Previewing an SDK install with the torch alignment opt-out runs nothing from the install folder
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And the user's folder holds a Python environment ROCm CLI did not make
     When the user previews installing the SDK into that folder with the torch alignment opt-out set
@@ -862,9 +994,9 @@ Feature: Runtime configuration
   # runs the command from. The check that the Python can create a virtual
   # environment starts it in a folder of its own, and a relative path read from
   # there names nothing, so the Python was reported as unusable although it
-  # works. Same hermetic setup and Linux-only reason as runtime-34.
+  # works. Same hermetic setup and Linux-only reason as runtime-40.
   @id:runtime-install-preview-relative-python @requires-os:linux
-  Scenario: runtime-39 - Previewing an SDK install with ROCM_CLI_PYTHON relative to the current folder uses that Python
+  Scenario: runtime-45 - Previewing an SDK install with ROCM_CLI_PYTHON relative to the current folder uses that Python
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     When the user previews installing the SDK into an empty folder with ROCM_CLI_PYTHON relative to the current folder
     Then the preview accepts that Python and plans a new Python environment
@@ -876,12 +1008,12 @@ Feature: Runtime configuration
   # then the proof ROCm CLI made the folder, so a retry rebuilds the venv in
   # place instead of refusing a folder ROCm CLI created. The rebuild line names
   # the marker as kept, asserted together with the disk. Same hermetic setup
-  # and Linux-only reason as runtime-34; the fake uv fails the package step,
+  # and Linux-only reason as runtime-40; the fake uv fails the package step,
   # which is the stop under test. A link by the marker's name is not proof:
   # that row is in `venv_rebuild_deletes_only_venv_files_and_only_from_an_owned_folder`
   # in `apps/rocm/src/therock/venv.rs`.
   @id:runtime-install-sdk-marked-prefix-retry @requires-os:linux
-  Scenario: runtime-40 - Retrying an SDK install whose first attempt stopped rebuilds the environment in the folder it created
+  Scenario: runtime-46 - Retrying an SDK install whose first attempt stopped rebuilds the environment in the folder it created
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     When the user previews installing the SDK into a folder that does not exist yet
     Then the preview plans a new Python environment in a folder that holds only ROCm CLI's marker

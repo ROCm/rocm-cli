@@ -107,7 +107,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
     match action {
         KeyAction::Quit => return request_quit(state),
         KeyAction::SwitchTab(t) => {
-            state.active_tab = t;
+            state.enter_tab(t);
             state.modal = Modal::None;
             // A fresh tab always starts with focus on its Actions list, never
             // stranded in the Details pane from a previous visit.
@@ -219,7 +219,10 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenServeWizard => {
             state.close_overlays();
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::default());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..Default::default()
+            });
         }
         KeyAction::OpenEngineManager => {
             state.close_overlays();
@@ -319,7 +322,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             },
             Modal::Palette => {
                 if let Some((_, tab)) = PALETTE_DESTS.get(state.palette_sel) {
-                    state.active_tab = *tab;
+                    state.enter_tab(*tab);
                 }
                 state.modal = Modal::None;
             }
@@ -769,8 +772,16 @@ pub(crate) fn handle_key(
 /// Map a navigation key to a job-console pan delta `(lines, cols)` while a
 /// console is showing. `None` for non-scroll keys so they fall through to the
 /// console's own action handler (Ctrl+C / q / Esc / Enter). A page is 10 lines.
+///
+/// `End`/`Home` jump to the end/start, the meaning they already carry in the
+/// modal scroller and the row lists. On the console `End` is also how a reader
+/// who scrolled back resumes following in one key, which is what the paused
+/// footer hint names: pointing that hint at `PgDn` would promise a single key
+/// for something that moves ten lines per press.
 pub(crate) const fn console_scroll_delta(code: KeyCode) -> Option<(i16, i16)> {
     match code {
+        KeyCode::End => Some((i16::MAX, 0)),
+        KeyCode::Home => Some((i16::MIN, 0)),
         KeyCode::PageDown => Some((10, 0)),
         KeyCode::PageUp => Some((-10, 0)),
         KeyCode::Down => Some((1, 0)),
@@ -1221,6 +1232,13 @@ mod tests {
         assert_eq!(console_scroll_delta(KeyCode::PageUp), Some((-10, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Down), Some((1, 0)));
         assert_eq!(console_scroll_delta(KeyCode::Right), Some((0, 4)));
+        // `End` is the key the paused footer tells the reader to press to
+        // resume following, so it has to reach the bound in one press — which
+        // is what the saturating `i16::MAX` delta buys. Asserted here because
+        // the footer test only pins the wording, and wording for a key that
+        // does nothing reads as coverage while being the opposite.
+        assert_eq!(console_scroll_delta(KeyCode::End), Some((i16::MAX, 0)));
+        assert_eq!(console_scroll_delta(KeyCode::Home), Some((i16::MIN, 0)));
         // Console action keys are NOT scroll keys (they reach on_console_key).
         assert_eq!(console_scroll_delta(KeyCode::Esc), None);
         assert_eq!(console_scroll_delta(KeyCode::Enter), None);
@@ -1973,6 +1991,7 @@ mod tests {
         let llm = crate::llm::LlmConfig {
             base_url: "http://127.0.0.1:8000".into(),
             model: "m".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
@@ -2000,6 +2019,7 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: Some("k".into()),
             auth_header: Some("Ocp-Apim-Subscription-Key".into()),
         };
@@ -2014,7 +2034,8 @@ mod tests {
         assert!(s.chat_detecting && s.chat_detect_dispatch);
 
         // event_loop reports a detected local engine.
-        let local = crate::llm::detected_llm_config("http://localhost:13305/v1", "Llama-3.2-3B");
+        let local =
+            crate::llm::detected_llm_config("http://localhost:13305/v1", Some("Llama-3.2-3B"));
         s.set_detect_result(Some(local.clone()));
         assert!(!s.chat_detecting);
         assert_eq!(s.chat_detect_offer.as_ref(), Some(&local));
@@ -2025,9 +2046,18 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert!(s.chat_detect_offer.is_none());
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "accept raises the rebuild edge carrying the previous provider"
+        );
+        assert_eq!(
+            s.chat_endpoint_rebuild
+                .as_ref()
+                .and_then(|r| r.llm.as_ref())
+                .map(|c| c.base_url.as_str()),
+            Some("https://gw/OpenAI"),
+            "and the endpoint it replaced, so a failed rebuild can put back \
+             the one the live agent is still built from"
         );
         assert_eq!(s.active_provider, ChatProvider::Local);
     }
@@ -2038,13 +2068,14 @@ mod tests {
         let gw = crate::llm::LlmConfig {
             base_url: "https://gw/OpenAI".into(),
             model: "gpt-4o-mini".into(),
+            model_named: true,
             api_key: None,
             auth_header: None,
         };
         s.set_chat_config(Some(gw.clone()), false);
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:8000/v1",
-            "x",
+            Some("x"),
         )));
         // Dismiss → offer gone, gateway config + Pending consent intact.
         apply_action(&mut s, KeyAction::ChatDetectDismiss);
@@ -2061,13 +2092,13 @@ mod tests {
         s.active_provider = ChatProvider::Openai;
         s.set_detect_result(Some(crate::llm::detected_llm_config(
             "http://localhost:13305/v1",
-            "Llama-3.2-3B",
+            Some("Llama-3.2-3B"),
         )));
         apply_action(&mut s, KeyAction::ChatDetectSave);
         assert_eq!(s.chat_consent, ChatConsent::Accepted);
         assert!(s.chat_persist_dispatch, "save raises the persist edge");
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "save also raises the rebuild edge carrying the previous provider"
         );
@@ -2301,5 +2332,74 @@ mod tests {
         s.on_chat_error(err.to_string());
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Error);
         assert!(!s.chat_sending);
+    }
+
+    /// A chat accepted against a local HTTP endpoint and currently *not* on the
+    /// Chat tab, so arriving there is an arrival.
+    fn ready_to_arrive_at_chat() -> AppState {
+        let mut s = st();
+        s.active_tab = ActiveTab::Home;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: nothing has asked the endpoint yet"
+        );
+        s
+    }
+
+    /// Every production route to the Chat tab goes through `enter_tab`, which
+    /// is what asks the endpoint whether it is still serving. There are four:
+    /// the two covered here (a tab key press and the command palette), bare
+    /// `/chat`, and the startup arrival at `initial_tab` in `event_loop`. The
+    /// first two are this file's, and these are the only tests of them — most
+    /// other tests of the liveness question call `enter_tab` themselves, so
+    /// reverting either call site below to a bare `active_tab` assignment left
+    /// the suite green while no real key press or palette selection ever probed
+    /// again. The other two routes are covered where they live: `slash.rs`
+    /// drives `handle_slash_command` for its own, and `event_loop.rs` the
+    /// startup one.
+    #[test]
+    fn a_key_press_switching_to_chat_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+
+        apply_action(&mut s, KeyAction::SwitchTab(ActiveTab::Chat));
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by key press must ask the endpoint"
+        );
+    }
+
+    #[test]
+    fn choosing_chat_in_the_command_palette_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+        s.modal = Modal::Palette;
+        // Written as a literal rather than searched for in `PALETTE_DESTS`: an
+        // index derived from that table would follow it wherever it moved and
+        // so could never disagree with it.
+        s.palette_sel = 4;
+        assert_eq!(
+            PALETTE_DESTS[s.palette_sel].1,
+            ActiveTab::Chat,
+            "palette entry 4 is Chat"
+        );
+
+        apply_action(&mut s, KeyAction::MenuActivate);
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by palette selection must ask the endpoint"
+        );
     }
 }

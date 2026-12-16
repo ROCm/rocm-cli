@@ -21,7 +21,8 @@ use an in-process axum server; GPU-tier tests run real model serving.
 ## Prerequisites
 
 - Rust toolchain (cargo)
-- For GPU-tier tests: an AMD GPU with ROCm drivers and `rocm` binary on PATH
+- A Linux host, native or WSL2, or a native Windows host; the tags decide which scenarios apply on each ([CI lanes](#tags-and-per-scenario-expectations)). Every Windows CI lane sets `ROCM_CLI_BINARY`, so `cargo xtask e2e`'s own build step is not run on Windows in CI.
+- For GPU-tier tests: an AMD GPU with ROCm drivers ([Running tests](#running-tests) says which `rocm` binary is tested)
 
 ## Directory layout
 
@@ -70,7 +71,11 @@ cargo xtask e2e -- -n "model name"
 # Stop on first failure:
 cargo xtask e2e -- --fail-fast
 
-# With pre-built binaries (skips the build step):
+# With pre-built binaries (skips the build step). Build them with the test
+# hooks, or the scenarios that need them fail for want of them. Without a
+# `-n`/`--tags` filter, `@requires-oom-fault-injection` scenarios skip in this
+# mode whatever the binary carries:
+cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
 ROCM_CLI_BINARY=./target/release/rocm \
 ROCM_CLI_ROCMD_BINARY=./target/release/rocmd \
 cargo xtask e2e
@@ -92,19 +97,66 @@ Run only the matching lifecycle set for the current host through the harness:
 E2E_INCLUDE_LIFECYCLE=1 E2E_ONLY_LIFECYCLE=1 cargo xtask e2e
 ```
 
+To run roughly what [ci.yml](../../.github/workflows/ci.yml)'s `windows-release` job runs, which also folds in
+the non-`@lifecycle` scenarios its `E2E_ALSO_RUN_IDS` names (the step's comment
+says why, and the job's steps are the exact reference), run the following. Like
+that job, it tests the plain release build, without the e2e test hooks:
+
+```powershell
+cargo build --release -p rocm -p rocmd -p rocm-engine-lemonade -p rocm-engine-vllm -p xtask
+$env:ROCM_CLI_BINARY = "$PWD\target\release\rocm.exe"
+$env:ROCM_CLI_ROCMD_BINARY = "$PWD\target\release\rocmd.exe"
+$env:E2E_INCLUDE_LIFECYCLE = "1"
+$env:E2E_ONLY_LIFECYCLE = "1"
+$env:E2E_ALSO_RUN_IDS = "comfyui-uv-install-failure-names-log,comfyui-uv-install-progress-streamed,comfyui-ambiguous-runtime-actionable,serve-vllm-refused-on-native-windows,serve-vllm-install-refused-on-native-windows,serve-vllm-install-with-runtime-refused-on-native-windows,runtime-lifecycle-side-by-side-across-packaging-change,runtime-lifecycle-side-by-side-uninstall-keeps-the-others,runtime-lifecycle-side-by-side-shared-name-refused"
+cargo xtask e2e
+```
+
 A green run does not show that every scenario ran: a scenario that resolves to skip, such as an opt-in set whose variable is not set or a capability the host lacks, leaves the run green. The run writes `results/platform.json` (`PlatformManifest` in [`src/expectation.rs`](src/expectation.rs)) with the probed host capability and every scenario's resolution, so a skipped scenario and its reason can be read there. A `-n`/`--tags` filter bypasses that resolution, as described under "Lane verdict" below, and a run with `ROCM_CLI_BINARY` set tests that prebuilt binary instead of building the change.
 
 ## Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `ROCM_CLI_BINARY` | `rocm` (on PATH) | Path to the rocm binary under test |
+| `ROCM_CLI_BINARY` | set by `cargo xtask e2e` after its release build; otherwise `rocm` on PATH | Path to the rocm binary under test |
 | `ROCM_CLI_ROCMD_BINARY` | set by `cargo xtask e2e` after its release build | Path to the rocmd binary required by rocmd-backed scenarios; explicit in prebuilt mode |
 | `ROCM_CLI_CONFIG_DIR` | (temp dir) | Isolated config directory per scenario |
 | `ROCM_CLI_DATA_DIR` | (temp dir) | Isolated data directory per scenario |
 | `ROCM_CLI_CACHE_DIR` | (temp dir) | Isolated cache directory per scenario |
-| `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run |
+| `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine --verbose`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run. The SDK and engine steps that run an installed runtime's own Python (`python -m rocm_sdk`, the metadata and import probes) use it too, and one that exceeds it fails that step, not the run |
 | `E2E_EXPECT_GPU` | unset (undeclared) | Whether the lane has a GPU: `1` = GPU expected, `0` = deliberately none, unset or empty = no claim; any other value fails the run. Set on every self-hosted CI lane; see "Lane verdict" below |
+| `E2E_PORT_BASE` | unset | First port of the block of 20 consecutive ports this run may bind; see "Ports" below. Whole number from 1024 whose 20 ports all lie below the OS ephemeral port range (at most 32748 with the Linux default range of 32768-60999, read from `/proc/sys/net/ipv4/ip_local_port_range`); anything else fails the run. Unset or empty claims no block |
+
+### Ports
+
+Lanes on one GPU host can share a network namespace (a pod with host
+networking), so two runs that each bind a fixed port collide. A runner that
+shares a host between lanes gives each run a block of 20 consecutive ports
+(`E2E_PORT_BASE` to `E2E_PORT_BASE + 19`), with the bases spaced at least 20
+apart, and the harness stays inside it. No other variable names a block: a lane
+that only knows a single port is not thereby given the 19 after it
+(`PortBlock::parse_below` makes that true; `only_the_runner_base_claims_a_block`
+tests it). With
+`E2E_PORT_BASE` unset the harness uses the ports it always did and frees only
+those (11435 and 8001), so on a host shared between lanes without a block it can
+still collide with another run.
+[port_block.rs](src/port_block.rs) is the one place that turns the base into
+ports, and its module comment has the layout:
+
+| Port | With a block | Without |
+|---|---|---|
+| The port every GPU serve scenario pins; the mock server that stands in for a service on it binds it too | base | 11435 |
+| The port an automatic serve takes when that one is held | base + 1 | 11436 |
+| An explicit `--port` the CLI refuses before it binds | base + 2 | 11500 |
+| `rocm serve`'s automatic scan, set through `ROCM_CLI_SERVE_PORT_RANGE` on every `rocm` the harness starts (the built-in assistant is an automatic serve, so it lands in it) | the whole block | the CLI's own 11435-11535, passed outright so a value in the runner's environment cannot move it |
+| Freed before a serve (listeners killed) | every port of the block | 11435 and 8001 |
+| Every other listener a scenario starts (mock servers, stand-in hubs, the scripted engine) | OS-assigned | OS-assigned |
+
+With a block, the listener kills only ever name ports in the block, so a run
+cannot kill another lane's server. Without one the harness frees 11435 and
+8001, as it always did, and the other ports are the CLI's defaults. The ports
+that scenarios only write into planted service records or text (such as 8000,
+11434 and 13305) are never bound on the host, and are not moved.
 
 ### Lane verdict
 
@@ -115,7 +167,7 @@ scenarios:
 
 - **Before any scenario runs**, it fails when the capability probe could not
   read the binary under test, naming the command and saying why:
-  `rocm examine` or `rocm engines list` could not be started (with the error),
+  `rocm examine --verbose` or `rocm engines list` could not be started (with the error),
   or could not be waited on, exited non-zero (with the exit
   status and the tail of its stderr), printed nothing, was still running after
   `E2E_PROBE_TIMEOUT_SECS` (default 120; it is killed, and the message gives
@@ -127,8 +179,7 @@ scenarios:
   `report.json` is already there, empty, because `run_suite` in
   [`tests/e2e.rs`](tests/e2e.rs) creates it before calling
   `lane_verdict::preflight`, and on every self-hosted lane that ran its suite
-  the results upload step is gated on `always()` (`e2e-gpu`'s also skips a
-  run that found itself stale, which never reaches the suite), so the
+  the results upload step is gated on `always()`, so the
   consolidated report shows the lane as EMPTY.
 - **After the run**, it fails when no scenario executed (for example a `-n`
   filter that matches nothing), and on an `E2E_EXPECT_GPU=1` lane when no
@@ -157,15 +208,18 @@ select scenarios with the gating kept.
 
 ## Tags and per-scenario expectations
 
-Each CI job runs the suite as a whole (`cargo xtask e2e`, no `-t` filter); the
-harness resolves every scenario to **pass / xfail / skip** at runtime from its
-capability tags plus the known-bug matrix, then reconciles the actual result
-against that expectation.
+Without a `-n`/`--tags` filter, the harness resolves every scenario to **pass /
+xfail / skip** at runtime from its capability tags plus the known-bug matrix,
+then reconciles the actual result against that expectation.
 
 Four tags tier the suite at runtime rather than by a `-t` filter, so a scenario
 carrying one runs only where its opt-in is set: `@nightly` (`E2E_INCLUDE_NIGHTLY`),
 `@lifecycle` (`E2E_INCLUDE_LIFECYCLE`), `@requires-docker` (`E2E_INCLUDE_DOCKER`)
 and `@merge-queue` (`E2E_MERGE_QUEUE`).
+
+A green unit or fixture run does not clear a flaky row of a real serving
+scenario in [expectations.toml](expectations.toml): removing the row needs the
+real scenario passing on suitable hardware.
 
 ### Naming
 
@@ -201,16 +255,16 @@ Scenarios carry stable-id and capability tags:
 | `@requires-multi-gpu` | Premise is a job that can reach **more than one** AMD GPU. The gate counts the GPUs the kernel exposes to this job (its KFD GPU nodes; the amdgpu DRM cards only as a hedge where KFD lists no GPU node or its topology cannot be read, and on that fallback the count can describe the whole host), not the cards on the PCI bus, which on a shared runner can list more than the job may use. Resolves to **skip** wherever the probed device count is not known to exceed one: a single-GPU host such as Strix Halo, a host whose kernel exposes no KFD GPU node or amdgpu DRM card (WSL, which reaches its GPU through the `/dev/dxg` passthrough instead, so counts 0 even where `@requires-gpu` passes), and any host whose count could not be read (non-Linux, or a Linux host where `/dev/kfd` exists but neither its KFD topology nor the DRM class can be read). `@requires-gpu` cannot express this — it asks only whether *a* device is usable — so scenarios carry both. The count comes from the capability probe's `amd_gpu_count`, which off WSL mirrors the product's KFD+DRM rule (on WSL the product instead counts one device when the ROCm passthrough is ready, where the probe counts 0) rather than counting `amd-smi list` — the gate must ask the same "how many devices does the kernel expose" question `--gpu` validation is built on, and `amd-smi` is only a best-effort fallback that may be absent or disagree. |
 | `@requires-bare-metal` | Premise is a host running the in-tree amdgpu driver, so it does not hold under WSL2. Resolves to **skip** there. `@requires-os:linux` cannot express this: WSL2 reports an `os_family` of `linux`. |
 | `@requires-wsl` | The inverse: premise **is** a WSL2 host. Resolves to **skip** on native Linux, native Windows, and everything else. |
-| `@requires-no-gpu` | Premise is a host with no usable AMD GPU (e.g. a GPU-required serve that must fail fast). The inverse of `@requires-gpu`: resolves to **skip** on a host that has one, so it runs on the GitHub-hosted mock job. |
+| `@requires-no-gpu` | Premise is a host with no usable AMD GPU (e.g. a GPU-required serve that must fail fast). The inverse of `@requires-gpu`: resolves to **skip** on a host that has one, so it runs on the GitHub-hosted mock job. To run one on a GPU host, mask the GPU so the CLI sees no usable GPU: `HIP_VISIBLE_DEVICES="" cargo xtask e2e -- -n "serve-(67\|68)"`. |
 | `@requires-gfx-target` | Needs a detected chip name but not the GPU itself (e.g. a resolver dry-run). Resolves to **skip** where the probe found no gfx target; unlike `@requires-gpu` it can run on a WSL host whose GPU passthrough is not ready. |
 | `@requires-dir-permissions` | Premise is a directory that refuses new files once its write bits are cleared. Resolves to **skip** for a user those bits do not bind: root, which is what the self-hosted WSL2 guest runs the suite as. The capability probe's `dir_permissions_bind` clears the write bits on a directory under the temp root and tries to create a file in it. `@requires-os:linux` cannot express this: root on Linux is still `linux`, and the scenario would pass without testing anything. Always **skip** on Windows, which has no such bits. |
 | `@requires-case-sensitive-fs` | Premise is two files whose names differ only in letter case. Resolves to **skip** where the scenarios' temp root folds case. The capability probe's `case_sensitive_fs` writes two such names in its own temp dir, which follows `$TMPDIR` like every scenario's isolated root, and checks they stayed two files. `@requires-os:linux` cannot express this: `$TMPDIR` on Linux, WSL2 included, can sit on a casefolded directory or a mounted Windows drive. |
-| `@requires-engine:<vllm\|lemonade>` | Pins the serve engine. Resolves to skip where that engine can't start (e.g. vLLM on a lemonade-only Strix host). |
+| `@requires-engine:<vllm\|lemonade\|aim>` | Names the engine the scenario needs on the host, which its steps may serve with, install or align; the tag does not make them use it. A `@requires-gpu` scenario resolves to **skip** where that engine can't start (`engine_available` in [capability.rs](src/capability.rs)), e.g. vLLM on a lemonade-only Strix host. |
 | `@requires-os:<linux\|windows>` | Premise is OS-specific; skip on other OSes. |
-| `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real. Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. |
+| `@requires-oom-fault-injection` | Needs the `rocm` binary under test to carry the test-only `e2e-oom-fault-injection` hook, which fabricates a managed launch so `rocm serve`'s summary can be verified without a GPU: one that runs out of GPU memory (the OOM guidance), or, in its `ready` mode, one that becomes ready and then fails its smoke test, or one that dies on a vLLM compiled extension that failed to load, or whose engine core died on a GPU fault - and whatever modes are added next (`e2e_simulate_oom_launch` in [readiness.rs](../../apps/rocm/src/service_launch/readiness.rs) is the list). On Linux the same feature also carries a stand-in engine (`ROCM_E2E_SIMULATE_STARTUP_EXIT=1`) that logs a line and exits during startup, so the interactive startup wait's failure path runs for real; with `ROCM_E2E_SIMULATE_STARTUP_EXIT=gpu-fault` its log ends in a GPU fault and the engine core giving up, so a `--wait` whose server died of one runs for real (`serve-73`). Unlike every other capability this one **cannot be probed** — no product command exposes it — so `xtask e2e` reports it via `ROCM_E2E_OOM_FAULT_INJECTION=1`, set only when xtask compiled the binary itself with the feature. A prebuilt `ROCM_CLI_BINARY` (the self-hosted lanes' shipping release build) has the hook compiled out, so these scenarios resolve to **skip** there and run on the mock lane. A `-n` or `name_filter` selection bypasses that skip, so never select one of them by name against a prebuilt binary: it fails for the wrong reason instead of being skipped. `cargo xtask e2e -- -n "serve-41"` without `ROCM_CLI_BINARY` is safe, because xtask then builds the binary with the hook. `-n` matches the scenario name (`serve-41 - ...`), not its `@id:`. |
 | `@serve-timeout:<secs>` | Lengthen the serve-readiness wait for a genuinely slow serve (e.g. a large model). A matching xfail row's `serve_timeout_secs` overrides it, even with a shorter value, which also lowers the CLI's own readiness caps. |
 | `@nightly` | Expensive scenario skipped by default; included when `E2E_INCLUDE_NIGHTLY=1`. |
-| `@lifecycle` | Expensive, OS-mutating release-lifecycle scenario (packaging + real installer + install/uninstall). Skipped by default; included when `E2E_INCLUDE_LIFECYCLE=1`. `E2E_ONLY_LIFECYCLE=1` selects only this set without bypassing expectation resolution. A caller can additionally fold specific non-`@lifecycle` scenarios into that restricted set via `E2E_ALSO_RUN_IDS` (comma-separated `@id`s), without tagging them `@lifecycle` — which would also pull them out of the full-suite lanes that don't set `E2E_INCLUDE_LIFECYCLE`. `ci.yml`'s Windows lane uses this to fold in the hermetic comfyui-01/02/03 scenarios, the native-Windows vLLM refusal scenarios serve-33/34/35, and the side-by-side runtime scenarios runtime-lifecycle-19/20/21. |
+| `@lifecycle` | Expensive, OS-mutating release-lifecycle scenario (packaging + real installer + install/uninstall). Skipped by default; included when `E2E_INCLUDE_LIFECYCLE=1`. `E2E_ONLY_LIFECYCLE=1` selects only this set without bypassing expectation resolution. A caller can additionally fold specific non-`@lifecycle` scenarios into that restricted set via `E2E_ALSO_RUN_IDS` (comma-separated `@id`s), without tagging them `@lifecycle` — which would also pull them out of the full-suite lanes that don't set `E2E_INCLUDE_LIFECYCLE`. `ci.yml`'s `windows-release` job uses this to fold in the hermetic comfyui-01/02/03 scenarios, the native-Windows vLLM refusal scenarios serve-33/34/35, and the side-by-side runtime scenarios runtime-lifecycle-19/20/21. |
 | `@requires-docker` | Premise is a second machine stood up as a container (the successful `rocm remote` paths). Resolves to **skip** unless `E2E_INCLUDE_DOCKER=1` is set, which the GitHub-hosted `E2E tests` lane does, and a container runtime answers. |
 | `@merge-queue` | Heavy real-GPU serve, redundant with a cheaper per-engine canary on the PR path. Resolves to **skip** unless `E2E_MERGE_QUEUE` is set; [`e2e-selfhosted.yml`](../../.github/workflows/e2e-selfhosted.yml) sets it for `merge_group` events only. |
 
@@ -238,55 +292,60 @@ serve does not compete with the first for device memory, and the failure quotes
 the service log tail plus the device's free-VRAM state, which is where the
 engine's own reason for the stall is recorded.
 
-CI runs one job per platform, each executing the full suite. The mock job lives
-in the `CI` workflow (`ci.yml`); the self-hosted GPU jobs live in a separate
+The jobs in the table below run `cargo xtask e2e` over the whole suite. A
+self-hosted dispatch can narrow that with `name_filter`;
+[`e2e-selfhosted.yml`](../../.github/workflows/e2e-selfhosted.yml) declares that
+input and when each self-hosted job runs. Two `ci.yml` jobs outside the table
+run a narrower selection: `build-and-test` only the `@lifecycle` scenarios, and
+`windows-release` those plus the ones its `E2E_ALSO_RUN_IDS` names (the
+`@lifecycle` row above lists them). The blocking mock job (`e2e`) lives in the
+`CI` workflow (`ci.yml`); the self-hosted GPU jobs live in a separate
 `E2E self-hosted` workflow (`e2e-selfhosted.yml`) so a job queued on an offline
 self-hosted runner can never stall `ci.yml`'s merge-required checks:
 
 | Job | Workflow | Platform | Blocking |
 |---|---|---|---|
 | `e2e` | `ci.yml` | Mock (no GPU, GitHub-hosted) | yes |
-| `e2e-gpu` | `e2e-selfhosted.yml` | MI300X (self-hosted) | no |
 | `e2e-gpu-strix-ubuntu` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu (self-hosted) | no |
 | `e2e-gpu-strix-windows` | `e2e-selfhosted.yml` | Strix Halo / Windows (self-hosted) | no |
 | `e2e-wsl` | `e2e-selfhosted.yml` | Strix Halo / Ubuntu under WSL2 (self-hosted) | no |
 
-`e2e-gpu-strix-ubuntu` skips `pull_request` (one Linux GPU
-node and one Windows GPU pool per PR); it also skips `merge_group` and still runs on `push`
-and dispatch. The merge queue therefore has no native Linux GPU lane
-(MI300X skips it too); it runs only Windows Strix and WSL2.
+The table lists the self-hosted lanes, so it has no row for `e2e-gpu-queue`, the
+same workflow's Instinct lane: it runs on an Instinct GPU of the shared GPU queue (the
+report names that cell for the GPU the queue recorded) and is the only Instinct GPU check on a pull request
+from this repository, since the self-hosted MI300X runners are retired. It
+dispatches the queue's own run and publishes that run's release report, so it is
+non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
+reach it (the comment above the job and
+[nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow
 consolidates its own platforms: `ci.yml`'s `e2e-report` the mock platform,
 `e2e-selfhosted.yml`'s `e2e-report` the self-hosted platforms, and
 `nightly.yml`'s `e2e-report-nightly` the nightly lanes below. `e2e-wsl` runs the suite in an
-Ubuntu distro under WSL2 on the Strix Halo box, so it is the only lane that
-exercises `@requires-wsl` scenarios; `@requires-bare-metal` scenarios resolve to
-skip there.
+Ubuntu distro under WSL2 on the Strix Halo box, so `@requires-wsl` scenarios are
+eligible there and `@requires-bare-metal` scenarios resolve to skip.
 
-The nightly workflow runs the MI300X and the Strix Halo hardware from the
-table above as non-blocking lanes (`e2e-gpu-nightly`, `e2e-gpu-nightly-strix`,
+The nightly workflow runs the Strix Halo hardware from the
+table above, in its own lanes (`e2e-gpu-nightly-strix`,
 `e2e-gpu-nightly-strix-windows`, `e2e-wsl-nightly`) with
 `E2E_INCLUDE_NIGHTLY=1`, then consolidates them into the same cross-platform
-grid. R9700, MI350P and W7900 no longer have a self-hosted nightly lane in
+grid. They gate no merge, but a failing lane fails its job, and the Nightly run
+concludes `failure` unless the workflow cancels it, in which case it reads
+`cancelled`.
+MI300X, R9700, MI350P and W7900 no longer have a self-hosted nightly lane in
 `nightly.yml`: they run on the queue ([nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md)),
 and the nightly report adds the queue's lanes to that grid. The shared large-model scenario follows each lane's serve engine: it
 serves `Qwen/Qwen3.6-27B` through vLLM on the Instinct lanes (MI300X, MI350P),
 and the `unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL` checkpoint (hardware-verified
 on Strix Halo) through Lemonade on every other lane (Strix Halo, R9700, W7900).
 
-Use the self-hosted E2E workflow dispatch to run either model independently on a
-ref (the GPU platform / `include_nightly` / `name_filter` inputs live on
+Use the self-hosted E2E workflow dispatch to run the Lemonade model independently
+on a ref (the GPU platform / `include_nightly` / `name_filter` inputs live on
 `e2e-selfhosted.yml`, not `ci.yml`):
 
 ```bash
-# MI300X / vLLM / Qwen3.6-27B
-gh workflow run e2e-selfhosted.yml --ref <ref> \
-  -f platform=app-dev-gpu \
-  -f include_nightly=true \
-  -f name_filter='large platform-specific model'
-
 # Strix Halo Linux / Lemonade / Qwen3.6-35B-A3B-GGUF (UD-Q4_K_XL)
 gh workflow run e2e-selfhosted.yml --ref <ref> \
   -f platform=strix-ubuntu \
@@ -299,6 +358,11 @@ gh workflow run e2e-selfhosted.yml --ref <ref> \
   -f include_nightly=true \
   -f name_filter='large platform-specific model'
 ```
+
+The vLLM model (`Qwen/Qwen3.6-27B`, on the Instinct lanes) has no such dispatch:
+those lanes run on the queue, whose dispatch does not take `include_nightly` or
+`name_filter`. Run it on a gfx942 host with `E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e
+-- --name 'large platform-specific model'`.
 
 ## From scenarios to tests
 
@@ -326,9 +390,23 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
    [`fake-uv`](src/bin/fake-uv.rs), [`fake-python`](src/bin/fake-python.rs),
    [`fake-tailscale`](src/bin/fake-tailscale.rs), and
    [`fake-gh`](src/bin/fake-gh.rs) for the pattern.
-7. If a step asserts a GPU count, compare it against the GPUs the job can
-   reach, not the cards on the PCI bus: see
-   [GPU visibility on the hardware pool](../../docs/ci-hardware-testing.md#gpu-visibility-on-the-hardware-pool).
+7. If a step asserts a GPU count, derive it at run time, as
+   `probe_amd_gpu_count` in [`src/capability.rs`](src/capability.rs) does. Do
+   not assert that this count and the PCI bus count are equal or that either
+   bounds the other: `apply_kernel_gpu_membership` in
+   [`linux_gpus.rs`](../../crates/rocm-core/src/examine/linux_gpus.rs) handles
+   both ways they differ.
+8. In a dashboard scenario, follow a step that ends on a bare Escape (such as
+   `the user presses Escape`) with a `Then` that waits for the screen to show
+   the Escape took effect. crossterm decodes an ESC that arrives in the same
+   read as the next key together with it (ESC ESC is one Esc, ESC `q` is
+   Alt+`q`), so a key sent straight after it can swallow it.
+   [`tests/escape_steps.rs`](tests/escape_steps.rs) names the crossterm code,
+   lists the steps that end on a bare Escape, and fails unless the next step is
+   a `Then` in its `WAITING_THENS` list; a step goes on that list only if its
+   definition waits for something the Escape changes, which the test cannot
+   check. Inside a step, wait for the Escape to take effect before sending
+   anything else.
 
 ## Design principles
 

@@ -1739,6 +1739,7 @@ mod tests {
 
     fn job(cmd: &str, status: JobStatus) -> JobState {
         JobState {
+            run: 1,
             cmd: cmd.into(),
             args: Vec::new(),
             status,

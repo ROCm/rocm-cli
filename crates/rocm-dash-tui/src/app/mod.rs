@@ -60,6 +60,7 @@ mod update_check;
 pub(crate) use actions::request_quit;
 pub use actions::{KeyAction, handle_mouse, tab_bar_hit};
 pub use event_loop::run;
+pub(crate) use scroll::TailViewport;
 pub use terminal::{PreExitHookGuard, set_pre_exit_hook, spawn_termination_watcher};
 pub(crate) use terminal::{
     SHUTTING_DOWN, exit_on_ctrl_c, is_ctrl_c, lock_terminal_writer, restore_terminal,
@@ -78,7 +79,9 @@ pub use types::{
     MENU_ITEMS, MenuItem, Modal, OPTIONS_TABS, PALETTE_DESTS, PaneFocus, PlannedAction,
     ReplayState, ResolvedArgs, ScrollTarget, UpdateStatus, format_mmss,
 };
-pub(crate) use types::{ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest};
+pub(crate) use types::{
+    ChatEndpointRebuild, ChatProbe, ChatProvider, PendingApproval, SlashOutcome, SlashToolRequest,
+};
 
 /// How many snapshots to keep for sparklines.
 ///
@@ -156,6 +159,22 @@ pub struct AppState {
     /// Horizontal scroll offset (columns) of the active job console — log lines
     /// drawn wider than the console wrap off-screen, so the wheel/H-wheel pans.
     pub console_hscroll: u16,
+    /// Last-measured upper bound for `console_scroll`, written back by the
+    /// renderer each frame (see `ui::job_console::draw_job_console`), mirroring
+    /// `chat_max_scroll`. Measured against the viewport, so it is the offset at
+    /// which the newest output line is the last row on screen.
+    pub console_max_scroll: u16,
+    /// Whether the job console keeps itself pinned to the newest output line as
+    /// the job streams. True while an overlay's console is at the tail — which
+    /// is where it opens — and false from the moment the user scrolls back,
+    /// until they return to the bottom.
+    pub console_follow: bool,
+    /// The job id *and run* the console view above currently describes, so a
+    /// manager that swaps or restarts its own `active_job` without reopening
+    /// the overlay gets a reset view rather than the previous run's scroll
+    /// position. The run is what makes a re-run under a stable id (Examine's
+    /// `r`) count as a change. Maintained by `sync_console_to_job`.
+    pub console_job: Option<(String, u64)>,
     /// Monotonic UI repaint counter, incremented once per tick (~250ms). Drives
     /// frame-based animation (e.g. the job-console braille progress spinner)
     /// without threading a clock through the render path.
@@ -195,6 +214,21 @@ pub struct AppState {
     /// Resolved chat endpoint (base_url + model + env api_key). `None` when no
     /// endpoint was detected. `api_key` is never rendered or logged.
     pub chat_llm: Option<crate::llm::LlmConfig>,
+    /// The model id the live chat backend actually sends, mirrored off the
+    /// agent whenever one is built or swapped. `None` when no backend is built.
+    ///
+    /// Not derived from `chat_llm` at render time: a `/provider` switch leaves
+    /// `chat_llm` on the endpoint it replaced, and a backend may resolve a
+    /// default model of its own that never reaches this struct.
+    pub chat_active_model: Option<String>,
+    /// Whether `chat_active_model` is the resolver's stand-in rather than an id
+    /// anything actually named.
+    ///
+    /// Carried rather than recovered by comparing the id against
+    /// `DEFAULT_CHAT_MODEL`: a user may legitimately configure a model whose
+    /// real name is that string, and the comparison alone cannot tell the two
+    /// apart.
+    pub chat_model_is_placeholder: bool,
     /// One-time consent gate for using the detected endpoint.
     pub chat_consent: ChatConsent,
     /// Whether a managed instance has ever been seen serving the chat
@@ -210,6 +244,45 @@ pub struct AppState {
     /// the same port gets a fresh id, and matching by port lets the endpoint
     /// recover on its own instead of pinning a dead one.
     pub(crate) chat_endpoint_managed: bool,
+    /// What the registry said about the chat endpoint's port at the last
+    /// `refresh_chat_endpoint_health`. `None` when no managed instance was on
+    /// that port at all.
+    ///
+    /// The sibling of `chat_endpoint_managed` that tracks the registry's
+    /// opinion *both* ways, so a change in it can be told from an instance that
+    /// has simply stayed put reporting the same thing. Only a change is the
+    /// registry contradicting a silent verdict; re-asking on mere presence
+    /// would re-probe on every snapshot. Holding the whole opinion rather than
+    /// bare presence is what makes `Starting → Ready` — a model asked while it
+    /// was still loading, and silent for that reason — a contradiction too.
+    pub(crate) chat_endpoint_registered: Option<ChatEndpointHealth>,
+    /// What asking the chat endpoint for its served models last established.
+    ///
+    /// Covers the endpoints `chat_endpoint_managed` cannot: one restored from
+    /// config, or an engine started outside the dashboard. Reset to `Unknown`
+    /// by `forget_chat_probe` — wherever `chat_llm` changes, and on every
+    /// `/provider` switch, which deliberately leaves `chat_llm` alone — so a
+    /// verdict never outlives the endpoint or the provider it was about. And
+    /// once more where neither moved: `refresh_chat_endpoint_health` drops a
+    /// `Down` the registry has just contradicted about the same endpoint, then
+    /// re-asks.
+    pub(crate) chat_probe: ChatProbe,
+    /// True while a liveness request to the chat endpoint is in flight.
+    pub(crate) chat_probing: bool,
+    /// Edge flag: set wherever the endpoint is asked — `on_chat_tab_entered`,
+    /// `on_local_provider_restored`, `recheck_unanswered_chat_endpoint` and
+    /// `refresh_chat_endpoint_health` — and consumed once by `event_loop` to
+    /// ask the endpoint for its models off the reducer. Keeps `apply_action`
+    /// I/O-free (it only mutates).
+    pub(crate) chat_probe_dispatch: bool,
+    /// Which question an in-flight liveness answer belongs to.
+    ///
+    /// Advanced by `forget_chat_probe`, so an answer stamped with an earlier
+    /// value is about an endpoint — or a provider — the chat has moved on
+    /// from. `chat_llm`'s `base_url` cannot carry that on its own: a
+    /// `/provider` switch deliberately leaves it pointing at the local
+    /// endpoint it stopped using.
+    pub(crate) chat_probe_epoch: u64,
     /// A locally-detected chat endpoint awaiting the user's use/save/dismiss
     /// choice (the in-TUI "detect a local engine" flow). `None` normally.
     pub chat_detect_offer: Option<crate::llm::LlmConfig>,
@@ -227,14 +300,17 @@ pub struct AppState {
     /// I/O-free.
     pub chat_persist_dispatch: bool,
     /// Edge: raised by `accept_detect_offer` (and thus `save_detect_offer`),
-    /// consumed once by `event_loop`. `Some(previous)` carries the provider that
-    /// was active before the optimistic switch to `Local`.
+    /// consumed once by `event_loop`. `Some(..)` carries everything the
+    /// optimistic switch to the accepted endpoint replaced — see
+    /// [`ChatEndpointRebuild`].
     ///
     /// Rebuilds the live chat `agent` from the newly-accepted `chat_llm` so
     /// submits stop routing to the stale startup backend (e.g. a cloud gateway).
-    /// On rebuild failure the drain reverts `active_provider` to `previous` so
-    /// the displayed provider stays honest. Keeps `apply_action` I/O-free.
-    pub(crate) chat_endpoint_rebuild: Option<ChatProvider>,
+    /// On rebuild failure the drain restores the whole payload, so neither the
+    /// displayed provider nor the endpoint every liveness question is asked
+    /// about can drift from the backend the live agent is still on. Keeps
+    /// `apply_action` I/O-free.
+    pub(crate) chat_endpoint_rebuild: Option<ChatEndpointRebuild>,
     /// Replay scrubber state. `None` when running against a live daemon.
     pub replay: Option<ReplayState>,
     /// Data-honesty flag: `true` when the displayed telemetry is NOT from a live
@@ -309,6 +385,9 @@ pub struct AppState {
     /// Built-in model recipes for the serve wizard's picker. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub model_recipes: Vec<crate::ui::model_picker::ModelRecipeSummary>,
+    /// Serve engines this host has no adapter for, as `(engine, reason)`. Set
+    /// from `ResolvedArgs` in the event loop; empty by default.
+    pub unavailable_engines: Vec<(String, String)>,
     /// Registered ROCm runtimes for the runtime manager. Set from
     /// `ResolvedArgs` in the event loop; empty by default.
     pub runtimes: Vec<crate::ui::runtime_manager::RuntimeSummary>,
@@ -418,6 +497,9 @@ impl AppState {
             instance_detail_max_scroll: 0,
             console_scroll: 0,
             console_hscroll: 0,
+            console_max_scroll: 0,
+            console_follow: true,
+            console_job: None,
             tick_count: 0,
             dock_logs_scroll: 0,
             last_dock_area: None,
@@ -432,8 +514,15 @@ impl AppState {
             chat_max_scroll: 0,
             chat_follow: true,
             chat_llm: None,
+            chat_active_model: None,
+            chat_model_is_placeholder: false,
             chat_consent: ChatConsent::Unavailable,
             chat_endpoint_managed: false,
+            chat_endpoint_registered: None,
+            chat_probe: ChatProbe::default(),
+            chat_probing: false,
+            chat_probe_dispatch: false,
+            chat_probe_epoch: 0,
             chat_detect_offer: None,
             chat_detecting: false,
             chat_detect_dispatch: false,
@@ -465,6 +554,7 @@ impl AppState {
             config_manager: None,
             bench_run: None,
             model_recipes: Vec::new(),
+            unavailable_engines: Vec::new(),
             runtimes: Vec::new(),
             automations: Vec::new(),
             tool_executor: None,
@@ -481,6 +571,30 @@ impl AppState {
             update_status: UpdateStatus::Unknown,
             update_status_pending: false,
             update_check_due_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Make `tab` the active one, running whatever arriving at it requires.
+    ///
+    /// The single way a tab becomes active, so that arrival work cannot be
+    /// skipped by whichever route the user took — the tab keys, the command
+    /// palette, and the tab the dashboard opens on all come through here.
+    /// Arriving at Chat asks the endpoint whether it is still serving, since
+    /// the registry alone cannot tell for an endpoint it never registered.
+    ///
+    /// Deliberately *not* conditioned on the tab having changed: re-entering
+    /// Chat while already on it — its own digit pressed again, the command
+    /// palette, a tab-bar click — asks again. That is accepted, not overlooked.
+    /// The question goes only to an accepted loopback HTTP endpoint, carries no
+    /// credential, is bounded by `MODELS_TIMEOUT`, and `chat_probing` already
+    /// suppresses a second one while the first is in flight; a stale reply is
+    /// discarded by the epoch and `base_url` guards in `set_chat_probe_result`.
+    /// Against that, a changed-tab condition would sit on the one gateway every
+    /// arrival takes, including the tab the dashboard opens on.
+    pub(crate) fn enter_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        if tab == ActiveTab::Chat {
+            self.on_chat_tab_entered();
         }
     }
 
@@ -692,6 +806,10 @@ impl AppState {
 
     fn remove_instance(&mut self, id: &str) {
         self.instances.remove(id);
+        // Not for the `chat_endpoint_managed` latch, which deliberately never
+        // clears — for `chat_endpoint_registered`, which has to see the
+        // instance leave or the restart that follows is not a change.
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 
@@ -722,11 +840,19 @@ impl AppState {
     /// Wipe state derived from past events so a backward replay seek can
     /// repopulate from scratch. Preserves UI scaffolding (theme, tabs,
     /// selectors, modal) so the user's frame of reference doesn't jump.
+    ///
+    /// Clearing `instances` is a change to the registry's opinion of the chat
+    /// port like any other, so it refreshes the chat-endpoint tracking too —
+    /// every other mutator of that map does, and the liveness check now decides
+    /// whether to re-ask a silent endpoint by comparing against that tracked
+    /// state. Left stale, a seek would leave the comparison reading an opinion
+    /// the registry no longer holds.
     pub fn reset_for_seek(&mut self) {
         self.latest = None;
         self.history.clear();
         self.instances.clear();
         self.bench_rows.clear();
+        self.refresh_chat_endpoint_health();
         self.clamp_selectors();
     }
 

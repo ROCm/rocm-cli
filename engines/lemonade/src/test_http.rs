@@ -25,6 +25,15 @@ pub(crate) struct Reply {
     pub(crate) last: bool,
 }
 
+/// The `deadline` for a fixture that must stay up through a whole `serve_http`
+/// attempt, which starts and stops child processes and so takes seconds on an idle
+/// machine and several times that on a loaded one. The deadline only bounds a
+/// fixture nobody stopped: a test that joins the handle ends the thread with a
+/// reply marked `last`, and a test that drops the handle leaves the thread behind
+/// to die with the test process, so a long value adds no wall time.
+#[cfg(target_os = "linux")]
+pub(crate) const SERVE_FIXTURE_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Serve loopback HTTP until `respond` marks a reply as the last one or `deadline`
 /// passes. Returns the port and a handle yielding every request received.
 pub(crate) fn spawn_fixture(

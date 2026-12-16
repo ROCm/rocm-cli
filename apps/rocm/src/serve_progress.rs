@@ -57,7 +57,7 @@ pub(crate) const PIPED_SERVE_STATUS_BUDGET: Duration = Duration::from_secs(45);
 pub(crate) const SILENT_UNREACHABLE: Duration = SILENT_LOAD;
 
 /// A load line that stops changing while the endpoint has not listed the model.
-pub(crate) const SILENT_LOAD: Duration = Duration::from_mins(5);
+pub(crate) const SILENT_LOAD: Duration = rocm_core::SERVE_SILENT_LOAD_LIMIT;
 
 const POLL: Duration = Duration::from_millis(250);
 const LOG_TAIL_LINES: usize = 40;
@@ -1440,12 +1440,14 @@ mod tests {
             // ROCMAI-550: a starting server has not said which backend it is
             // on yet, which is exactly the case the row is omitted for.
             device: None,
+            backend_rocm_version: None,
             status: "starting".to_owned(),
             already_running: false,
             metrics: crate::serve_summary::SmokeMetrics::default(),
             smoke_failure: None,
             api_key: None,
             notes: Vec::new(),
+            ended_launch: None,
         };
         let rendered = crate::serve_summary::render_summary(&summary);
         // The message names only the hint: the rendered summary can carry an

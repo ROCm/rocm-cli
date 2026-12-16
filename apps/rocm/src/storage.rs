@@ -23,15 +23,18 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rocm_core::{AppPaths, RocmCliConfig, require_yes_or_interactive};
+use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, require_yes_or_interactive_with};
 use serde::Serialize;
 
-use crate::cli_report::{JsonOrText, print_json_or_text};
+use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
+use crate::disk_usage::{Measurement, measure_path};
 use crate::runtimes_cmd::{
     ActiveRuntimeMarker, InstallRootDecision, active_runtime_marker_path,
     should_remove_runtime_install_root,
 };
-use crate::uninstall_plan::{UninstallPlan, UninstallPlanEntry, confirm_uninstall, remove_path};
+use crate::uninstall_plan::{
+    UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
+};
 use crate::{StorageCommand, format_bytes, therock};
 
 /// Recent installs kept per retention bucket by default (see
@@ -39,79 +42,6 @@ use crate::{StorageCommand, format_bytes, therock};
 /// natural floor rather than a tuned value — see the maintainer question in the
 /// pull request description.
 pub(crate) const DEFAULT_KEEP: usize = 2;
-
-// ---------------------------------------------------------------------------
-// Best-effort directory sizing
-// ---------------------------------------------------------------------------
-
-/// Result of walking one directory tree.
-///
-/// `complete` is false when any entry below the root could not be read. A
-/// partial or failed measurement is never an error: a user who is out of disk
-/// needs the rest of the report more than they need strictness (same tolerant
-/// posture as `prune_old_logs`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Measurement {
-    pub bytes: u64,
-    pub complete: bool,
-}
-
-/// Walk `path` and total the apparent size of every regular file below it.
-///
-/// Symlinks *below* the root are counted as their own (tiny) size and never
-/// followed, so a symlinked-in model folder is not attributed to the runtime
-/// that points at it. The root itself is resolved with `metadata` rather than
-/// `symlink_metadata`: relocating a cache to a bigger disk by symlinking it is
-/// normal, and measuring the link instead of its target reported a multi-gigabyte
-/// cache as a few bytes, marked complete. This also keeps sizing consistent with
-/// the `Path::exists` gates in [`PathUsage::measure`] and [`build_report`],
-/// which follow the link too.
-pub(crate) fn measure_path(path: &Path) -> Measurement {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Measurement {
-            bytes: 0,
-            complete: false,
-        };
-    };
-    if !metadata.is_dir() {
-        return Measurement {
-            bytes: metadata.len(),
-            complete: true,
-        };
-    }
-
-    let mut total = 0_u64;
-    let mut complete = true;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            complete = false;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                complete = false;
-                continue;
-            };
-            let Ok(metadata) = entry
-                .metadata()
-                .or_else(|_| entry.path().symlink_metadata())
-            else {
-                complete = false;
-                continue;
-            };
-            if metadata.is_dir() && !metadata.is_symlink() {
-                stack.push(entry.path());
-            } else {
-                total = total.saturating_add(metadata.len());
-            }
-        }
-    }
-    Measurement {
-        bytes: total,
-        complete,
-    }
-}
 
 /// One measured location in the report.
 #[derive(Debug, Clone, Serialize)]
@@ -142,13 +72,28 @@ impl PathUsage {
         }
     }
 
+    /// `size_bytes` is `None` exactly when the path does not exist
+    /// (`PathUsage::measure`), so that is all a `None` can mean here.
     fn size_text(&self) -> String {
-        match self.size_bytes {
-            None if !self.exists => "not present".to_owned(),
-            None => "unknown size (unreadable)".to_owned(),
-            Some(bytes) if self.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        }
+        self.size_bytes.map_or_else(
+            || "not present".to_owned(),
+            |bytes| size_or_floor(bytes, self.size_complete, "unknown size (unreadable)"),
+        )
+    }
+}
+
+/// A size as a report words it: the total when it was read in full, a floor
+/// when part of the tree could not be, and `unread` when none of it could
+/// (`Measurement::nothing_read`), since "0 bytes or more" would claim a reading
+/// that never happened.
+fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
+    let measurement = Measurement { bytes, complete };
+    if measurement.nothing_read() {
+        unread.to_owned()
+    } else if complete {
+        format_bytes(bytes)
+    } else {
+        format!("{} or more (part unreadable)", format_bytes(bytes))
     }
 }
 
@@ -326,10 +271,8 @@ pub(crate) fn select_runtimes_to_remove(
     for candidates in groups.values_mut() {
         // Newest first; ties broken by key so the order is deterministic.
         candidates.sort_by(|left, right| {
-            right
-                .installed_at_unix_ms
-                .cmp(&left.installed_at_unix_ms)
-                .then_with(|| left.runtime_key.cmp(&right.runtime_key))
+            crate::runtime_registry::manifest_sort_key(left)
+                .cmp(&crate::runtime_registry::manifest_sort_key(right))
         });
         for (index, manifest) in candidates.iter().enumerate() {
             if index < keep {
@@ -709,11 +652,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for runtime in &report.runtimes {
-        let size = match runtime.size_bytes {
-            None => "unknown size (folder missing or unreadable)".to_owned(),
-            Some(bytes) if runtime.size_complete => format_bytes(bytes),
-            Some(bytes) => format!("{} or more (part unreadable)", format_bytes(bytes)),
-        };
+        let unread = "unknown size (folder missing or unreadable)";
+        let size = runtime.size_bytes.map_or_else(
+            || unread.to_owned(),
+            |bytes| size_or_floor(bytes, runtime.size_complete, unread),
+        );
         let _ = writeln!(
             output,
             "  - {} version={} {size}",
@@ -746,14 +689,11 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         let _ = writeln!(output, "  none");
     }
     for usage in &report.engines {
-        let size = if usage.size_complete {
-            format_bytes(usage.size_bytes)
-        } else {
-            format!(
-                "{} or more (part unreadable)",
-                format_bytes(usage.size_bytes)
-            )
-        };
+        let size = size_or_floor(
+            usage.size_bytes,
+            usage.size_complete,
+            "unknown size (unreadable)",
+        );
         let location = usage.runtime_key.as_deref().map_or_else(
             || "data folder".to_owned(),
             |key| format!("inside ROCm install {key}"),
@@ -779,7 +719,7 @@ pub(crate) fn render_report(report: &StorageReport) -> String {
         if usage.reclaimable {
             let _ = writeln!(
                 output,
-                "      note: reclaimable; Lemonade installs into the active ROCm install's folder, so this copy is only used while no ROCm install is active. Nothing removes it automatically: delete its runtime, downloads and extract folders to free the space"
+                "      note: reclaimable; Lemonade installs into the active ROCm install's folder, so this copy is only used while no ROCm install is active. Nothing removes it automatically: delete its runtime, downloads and extract folders, and the runtime.staging and runtime.previous folders if an interrupted reinstall left them, to free the space"
             );
         } else if usage.status == EngineInstallStatus::Unused {
             let _ = writeln!(
@@ -1111,44 +1051,91 @@ pub(crate) fn render_downloads_plan(plan: &UninstallPlan, dry_run: bool) -> Stri
 /// nobody to answer the prompt, so `--yes` is required (same rule as
 /// `rocm uninstall`).
 fn approved(action: &str, yes: bool) -> Result<bool> {
-    if require_yes_or_interactive(yes, action)? {
+    approved_with(action, yes, interactive_terminal, confirm_proceeding_with)
+}
+
+/// [`approved`] with the terminal probe and the way to ask passed in, so a test
+/// can take either side of the probe and either answer. `confirm` is given
+/// `action`, which is what the question names.
+fn approved_with(
+    action: &str,
+    yes: bool,
+    interactive: impl FnOnce() -> bool,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    if require_yes_or_interactive_with(yes, action, interactive)? {
         return Ok(true);
     }
-    confirm_uninstall()
+    confirm(action)
+}
+
+/// [`approved`], ending a "no" with a line saying nothing was removed and the
+/// declined status, the status `rocm uninstall` and `rocm runtimes uninstall`
+/// end theirs with. The two `rocm storage` removal verbs go through here, so
+/// neither can end a decline differently from the other.
+fn confirm_removal(action: &str, yes: bool) -> Result<()> {
+    end_unless_approved(approved(action, yes)?)
+}
+
+/// What a removal verb does with the answer: carry on when it was yes, otherwise
+/// say nothing was removed and end with the declined status.
+fn end_unless_approved(approved: bool) -> Result<()> {
+    if approved {
+        return Ok(());
+    }
+    println!("nothing was removed");
+    Err(crate::declined())
+}
+
+/// What `rocm storage report` prints, for a caller that hands the output on
+/// instead of printing it: the assistant's in-process read-only commands.
+///
+/// The config is loaded as strictly as [`storage`] loads it, so an unparseable
+/// one is an error here too rather than a report with its runtimes unmarked.
+pub(crate) fn report_output(paths: &AppPaths, json: bool) -> Result<String> {
+    let config = RocmCliConfig::load(paths)?;
+    let report = build_report(paths, &config)?;
+    json_or_text_string(json, &report)
 }
 
 pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
-    let paths = AppPaths::discover()?;
+    storage_at(&AppPaths::discover()?, command, confirm_removal)
+}
+
+/// [`storage`] on `paths`, asking for confirmation through `confirm` (the action
+/// and whether `--yes` was given), so a test can answer without a terminal.
+fn storage_at(
+    paths: &AppPaths,
+    command: Option<StorageCommand>,
+    confirm: impl Fn(&str, bool) -> Result<()>,
+) -> Result<()> {
     // Deliberately not `unwrap_or_default()`. `load` already returns the
     // default for an absent file; an *unparseable* file returns an error, and
     // defaulting it away would silently drop the active, previous and default
     // runtime — every force-keep at once — on the one command here that
     // deletes. Failing loudly is the only safe reading of a corrupt config.
-    let mut config = RocmCliConfig::load(&paths)?;
+    let mut config = RocmCliConfig::load(paths)?;
 
     match command.unwrap_or(StorageCommand::Report { json: false }) {
         StorageCommand::Report { json } => {
-            let report = build_report(&paths, &config)?;
+            let report = build_report(paths, &config)?;
             print_json_or_text(json, &report)?;
         }
         StorageCommand::RemoveOldInstalls { keep, dry_run, yes } => {
-            let plan = build_prune_plan(&paths, &config, keep)?;
+            let plan = build_prune_plan(paths, &config, keep)?;
             print!("{}", render_prune_plan(&plan, keep, dry_run));
             if plan.remove.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing old ROCm installs", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing old ROCm installs", yes)?;
             for entry in &plan.remove {
                 // The plan was built before the confirmation prompt blocked on
                 // stdin, so a runtime could have been activated in another
                 // terminal meanwhile. Re-check the holds against config as it
                 // is now, immediately before deleting. (The ownership guard is
                 // already re-checked inside `uninstall_runtime`.)
-                let manifests = therock::load_runtime_manifests(&paths)?;
-                let marker = read_active_runtime_marker(&paths);
+                let manifests = therock::load_runtime_manifests(paths)?;
+                let marker = read_active_runtime_marker(paths);
                 let inputs = RetentionInputs::from_config(&config, marker.as_ref());
                 let default_key = resolved_default_runtime_key(&manifests, &inputs);
                 if let Some(manifest) = manifests
@@ -1168,7 +1155,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                 // that folded them together would delete a different runtime
                 // than the one the user just confirmed.
                 let result =
-                    crate::runtimes_cmd::uninstall_runtime(&paths, &mut config, &entry.runtime_key)
+                    crate::runtimes_cmd::uninstall_runtime(paths, &mut config, &entry.runtime_key)
                         .with_context(|| format!("failed to remove {}", entry.runtime_key))?;
                 // `uninstall_runtime` re-evaluates ownership itself and can
                 // decline to delete the folder while still clearing the
@@ -1200,7 +1187,7 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
                     );
                 }
                 crate::record_cli_audit_event(
-                    &paths,
+                    paths,
                     "runtime",
                     "storage_remove_old_installs",
                     "info",
@@ -1216,22 +1203,19 @@ pub(crate) fn storage(command: Option<StorageCommand>) -> Result<()> {
             println!("old ROCm installs removed");
         }
         StorageCommand::RemoveDownloads { dry_run, yes } => {
-            let plan = build_downloads_plan(&paths);
+            let plan = build_downloads_plan(paths);
             print!("{}", render_downloads_plan(&plan, dry_run));
             if plan.actions.is_empty() || dry_run {
                 return Ok(());
             }
-            if !approved("removing downloaded files", yes)? {
-                println!("nothing was removed");
-                return Ok(());
-            }
+            confirm("removing downloaded files", yes)?;
             for entry in &plan.actions {
                 remove_path(&entry.path)
                     .with_context(|| format!("failed to remove {}", entry.path.display()))?;
             }
             println!("{} downloaded file(s) removed", plan.actions.len());
             crate::record_cli_audit_event(
-                &paths,
+                paths,
                 "runtime",
                 "storage_remove_downloads",
                 "info",
@@ -1250,7 +1234,137 @@ mod properties;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocm_core::interactive_terminal;
+    use crate::test_support::{PROCESS_ENV_TEST_LOCK, TestRoot};
+
+    /// [`super::build_report`] with the two caches it shares with other tools
+    /// pinned to empty directories, through `UV_CACHE_DIR` and `HF_HOME`.
+    ///
+    /// The report measures those caches, and the real ones under the home
+    /// directory can hold many gigabytes: walking them made these tests take
+    /// minutes on a slow filesystem, and made what they measured depend on
+    /// the host. Every caller in this module goes through here, under
+    /// `PROCESS_ENV_TEST_LOCK`, the lock the crate's other tests that set
+    /// these variables would take.
+    fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<StorageReport> {
+        with_empty_shared_caches(|| super::build_report(paths, config))?
+    }
+
+    /// Runs `body` with the two shared caches pinned to empty directories, under
+    /// `PROCESS_ENV_TEST_LOCK`: the variables are process-wide, so a test that
+    /// measures them must not run beside one that sets them.
+    fn with_empty_shared_caches<T>(body: impl FnOnce() -> T) -> Result<T> {
+        let caches = TestRoot::new("storage-shared-caches");
+        let _lock = PROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = PinnedEnv::set(&[
+            ("UV_CACHE_DIR", caches.join("uv")),
+            ("HF_HOME", caches.join("huggingface")),
+        ])?;
+        Ok(body())
+    }
+
+    /// `rocm storage report` for the assistant: the text the CLI prints, and the
+    /// JSON when `--json` is given. It used to be refused as "unsupported
+    /// in-process" although both classifiers call it read-only.
+    #[test]
+    fn assistant_storage_report_runs_in_process_as_text_and_json() -> Result<()> {
+        let (_root, paths) = test_paths("assistant-storage-report");
+        let run = |items: &[&str]| {
+            let args: Vec<String> = items.iter().map(|item| (*item).to_owned()).collect();
+            crate::chat::run_rocm_read_only_in_process(&paths, &args)
+        };
+
+        with_empty_shared_caches(|| {
+            let text = run(&["storage", "report"]).expect("storage report runs in-process");
+            assert!(
+                text.contains("disk space used by ROCm CLI")
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err(),
+                "not the text form of the storage report:\n{text}"
+            );
+            assert_eq!(
+                run(&["storage"]).expect("bare storage is the report"),
+                text,
+                "`rocm storage` is `rocm storage report`"
+            );
+
+            let json = run(&["storage", "report", "--json"]).expect("the JSON form runs");
+            let document: serde_json::Value =
+                serde_json::from_str(&json).unwrap_or_else(|error| panic!("{error}:\n{json}"));
+            assert!(
+                document["rocm_cli"].is_array() && json.ends_with('\n'),
+                "not the JSON `rocm storage report --json` prints:\n{json}"
+            );
+
+            // The verbs that delete have no arm, and neither does a flag the
+            // report does not have: nothing is guessed at.
+            for items in [
+                &["storage", "remove-downloads"][..],
+                &["storage", "remove-old-installs"],
+                &["storage", "report", "--keep", "2"],
+            ] {
+                let error = run(items).expect_err("not a read-only storage command");
+                assert!(
+                    error.to_string().contains("unsupported in-process"),
+                    "{items:?}: {error:#}"
+                );
+            }
+        })
+    }
+
+    /// The report the assistant gets, through the executor it runs commands with,
+    /// is built from the settings as strictly as the command builds it: a settings
+    /// file that does not parse is an error naming the repair, not a report with
+    /// the runtimes unmarked.
+    #[test]
+    fn the_assistants_storage_report_refuses_an_unparseable_config_like_the_command() -> Result<()>
+    {
+        let (_root, paths) = test_paths("assistant-storage-corrupt-config");
+        let config_path = paths.config_path();
+        std::fs::create_dir_all(config_path.parent().expect("settings file has a folder"))?;
+        std::fs::write(&config_path, "{ this is not json")?;
+
+        let args = vec!["storage".to_owned(), "report".to_owned()];
+        let error =
+            with_empty_shared_caches(|| crate::chat::run_rocm_read_only_in_process(&paths, &args))?
+                .expect_err("a corrupt config must be an error");
+
+        assert!(
+            format!("{error:#}").contains("Repair that file"),
+            "not the settings error `rocm storage` gives: {error:#}"
+        );
+        Ok(())
+    }
+
+    /// Variables set to directories it creates, and restored on drop.
+    struct PinnedEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn set(vars: &[(&'static str, PathBuf)]) -> Result<Self> {
+            let mut pinned = Self(Vec::new());
+            for (key, dir) in vars {
+                std::fs::create_dir_all(dir)?;
+                pinned.0.push((*key, std::env::var_os(key)));
+                unsafe { std::env::set_var(key, dir) };
+            }
+            Ok(pinned)
+        }
+    }
+
+    impl Drop for PinnedEnv {
+        #[allow(unsafe_code)] // std::env::set_var is unsafe in edition 2024
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
 
     fn manifest(
         runtime_key: &str,
@@ -1305,26 +1419,14 @@ mod tests {
         record
     }
 
-    fn test_paths(name: &str) -> (PathBuf, AppPaths) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join(".rocm-work")
-            .join("tests")
-            .join("storage")
-            .join(format!(
-                "rocm-cli-storage-test-{name}-{}",
-                crate::test_support::unique_suffix()
-            ));
-        let _ = std::fs::remove_dir_all(&root);
-        (
-            root.clone(),
-            AppPaths {
-                config_dir: root.join("config"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-            },
-        )
+    fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new(&format!("rocm-cli-storage-test-{name}"));
+        let paths = AppPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        (root, paths)
     }
 
     #[test]
@@ -1715,6 +1817,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
         Ok(())
+    }
+
+    /// A "no" ends both removal verbs as declined, with nothing removed: each
+    /// verb must carry the confirmation's answer out as its own result, which a
+    /// call site that ignored it (and returned success) would not. The answer is
+    /// given by the injected `confirm`, built from the same function the
+    /// command's real confirmation ends with.
+    #[test]
+    fn a_declined_confirmation_ends_both_removal_verbs_as_declined() -> Result<()> {
+        let (root, paths) = test_paths("decline-removals");
+        let old = install_fixture(&paths, manifest("old", "gfx110X-all", "7.10.0", 10), 2048)?;
+        let newer = install_fixture(&paths, manifest("newer", "gfx110X-all", "7.11.0", 20), 1024)?;
+        let download = paths.cache_dir.join("therock").join("sdk.tar.gz");
+        std::fs::create_dir_all(download.parent().expect("a download has a parent"))?;
+        std::fs::write(&download, b"tarball")?;
+        let decline = |_: &str, _: bool| end_unless_approved(false);
+        let declined = |result: Result<()>| {
+            let mut stderr = Vec::new();
+            let code = crate::exit_code_reporting_to(result, &mut stderr);
+            (code, stderr)
+        };
+
+        let (old_installs, old_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveOldInstalls {
+                keep: 1,
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let (downloads, downloads_stderr) = declined(storage_at(
+            &paths,
+            Some(StorageCommand::RemoveDownloads {
+                dry_run: false,
+                yes: false,
+            }),
+            decline,
+        ));
+        let installs_left = newer.install_root.is_dir() && old.install_root.is_dir();
+        let download_left = download.is_file();
+        let _ = std::fs::remove_dir_all(root);
+
+        assert_eq!(old_installs, std::process::ExitCode::from(5));
+        assert_eq!(downloads, std::process::ExitCode::from(5));
+        assert!(
+            old_stderr.is_empty() && downloads_stderr.is_empty(),
+            "a decline prints no error"
+        );
+        assert!(installs_left, "a declined removal deleted an install");
+        assert!(download_left, "a declined removal deleted a download");
+        Ok(())
+    }
+
+    #[test]
+    fn the_answer_to_a_removal_question_is_carried_out_as_its_result() {
+        assert!(end_unless_approved(true).is_ok());
+        let error = end_unless_approved(false).expect_err("a no must end the command");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            crate::exit_code_reporting_to(Err(error), &mut stderr),
+            std::process::ExitCode::from(5)
+        );
     }
 
     #[test]
@@ -2169,15 +2334,33 @@ mod tests {
         Ok(())
     }
 
+    /// A folder that exists but could not be opened at all is measured as an
+    /// incomplete zero (`measure_path`); the report words that as unknown, not
+    /// as "0 bytes or more", the same as the uninstall review does.
     #[test]
-    fn measuring_a_missing_path_reports_an_incomplete_zero() {
-        let measurement = measure_path(Path::new("definitely-not-here-rocm-storage"));
+    fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
+        let usage = |exists, size_bytes, size_complete| PathUsage {
+            label: "cache".to_owned(),
+            path: PathBuf::from("cache"),
+            exists,
+            size_bytes,
+            size_complete,
+            note: None,
+        };
+
         assert_eq!(
-            measurement,
-            Measurement {
-                bytes: 0,
-                complete: false
-            }
+            usage(true, Some(0), false).size_text(),
+            "unknown size (unreadable)"
+        );
+        assert_eq!(
+            usage(true, Some(2048), false).size_text(),
+            "2.0 KiB or more (part unreadable)"
+        );
+        assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        assert_eq!(usage(false, None, false).size_text(), "not present");
+        assert_eq!(
+            size_or_floor(0, false, "unknown size (unreadable)"),
+            "unknown size (unreadable)"
         );
     }
 
@@ -2246,40 +2429,6 @@ mod tests {
         Ok(())
     }
 
-    /// A symlinked cache used to measure as the length of the link itself —
-    /// about 17 bytes, reported as a complete measurement — which is exactly
-    /// backwards for the caches this feature exists to surface.
-    #[cfg(unix)]
-    #[test]
-    fn measuring_a_symlinked_directory_reports_the_target_size() -> Result<()> {
-        let (root, paths) = test_paths("measure-symlink-root");
-        let target = root.join("real-cache");
-        std::fs::create_dir_all(&target)?;
-        std::fs::write(target.join("payload.bin"), vec![0_u8; 4096])?;
-        std::fs::create_dir_all(&paths.cache_dir)?;
-        let link = paths.cache_dir.join("linked");
-        std::os::unix::fs::symlink(&target, &link)?;
-
-        let measurement = measure_path(&link);
-
-        assert!(
-            measurement.bytes >= 4096,
-            "a symlinked cache must measure its target, got {measurement:?}"
-        );
-        assert!(measurement.complete);
-
-        // Symlinks *below* the root are still counted as themselves and never
-        // followed, so a linked-in model folder is not attributed to the
-        // runtime pointing at it.
-        let runtime_root = root.join("runtime");
-        std::fs::create_dir_all(&runtime_root)?;
-        std::os::unix::fs::symlink(&target, runtime_root.join("models"))?;
-        assert!(measure_path(&runtime_root).bytes < 4096);
-
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-
     /// The whole removal path end to end: plan, ownership guard, deletion,
     /// and the config/registry cleanup `uninstall_runtime` owns.
     #[test]
@@ -2343,7 +2492,14 @@ mod tests {
     ///
     /// Two case twins are only two registry files on a case-sensitive
     /// filesystem, so the situation cannot arise — and cannot be staged — on
-    /// Windows, where the second fixture would overwrite the first.
+    /// one that folds case, where the second fixture would overwrite the
+    /// first. That is a property of the directory, not of the platform (a
+    /// Linux host can mount a share that folds case), so the test probes the
+    /// directory it writes to and skips, saying so, where it folds case. Off
+    /// Linux, where the temp dir usually folds case, it is `ignore`d as well,
+    /// a deliberate platform default so the summary shows it did not run
+    /// rather than a pass; a case-sensitive directory there runs it with
+    /// `--ignored`.
     #[cfg_attr(
         not(target_os = "linux"),
         ignore = "needs a case-sensitive filesystem to hold two registry entries differing only in case"
@@ -2351,6 +2507,14 @@ mod tests {
     #[test]
     fn prune_removes_the_install_it_named_and_not_a_case_twin_of_it() -> Result<()> {
         let (root, paths) = test_paths("case-twin");
+        if !rocm_core::test_scratch::dir_is_case_sensitive(&root)? {
+            eprintln!(
+                "skipped: {} folds letter case, so it cannot hold two registry entries \
+                 differing only in case",
+                root.display()
+            );
+            return Ok(());
+        }
         let old = install_fixture(
             &paths,
             manifest("release-wheel-gfx110x-7-9-0", "gfx110X-all", "7.9.0", 5),
@@ -2466,23 +2630,14 @@ mod tests {
         unplanned_but_gone: Vec<String>,
     }
 
-    /// Removes a test root when it goes out of scope, so a case that fails
-    /// part-way through (an early `?`) does not leave its tree behind.
-    struct RemoveOnDrop(PathBuf);
-
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn apply_generated_plan(
         families: &[&str],
         active_index: usize,
         keep: usize,
     ) -> Result<AppliedPlan> {
-        let (root, paths) = test_paths("apply-plan-property");
-        let _cleanup = RemoveOnDrop(root);
+        // Held to the end, so a case that fails part-way through (an early `?`)
+        // still removes its tree.
+        let (_root, paths) = test_paths("apply-plan-property");
         let mut installed = Vec::new();
         for (index, family) in families.iter().enumerate() {
             let record = manifest(
@@ -2592,11 +2747,50 @@ mod tests {
     /// deletion, so it is worth a test of its own.
     #[test]
     fn removal_requires_yes_when_there_is_no_terminal_to_prompt() {
-        assert!(approved("removing old ROCm installs", true).is_ok_and(|approved| approved));
-        if !interactive_terminal() {
-            let error = approved("removing old ROCm installs", false)
-                .expect_err("must refuse without --yes outside a terminal");
-            assert!(error.to_string().contains("requires --yes"));
+        let asked = |_: &str| -> Result<bool> { panic!("nobody is there to ask") };
+        assert!(
+            approved_with("removing old ROCm installs", true, || false, asked)
+                .is_ok_and(|approved| approved)
+        );
+        let error = approved_with("removing old ROCm installs", false, || false, asked)
+            .expect_err("must refuse without --yes outside a terminal");
+        assert!(
+            error
+                .to_string()
+                .contains("requires --yes outside an interactive terminal"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_asks_naming_what_is_removed_and_the_answer_decides() {
+        for (action, answer) in [
+            ("removing old ROCm installs", true),
+            ("removing downloaded files", false),
+        ] {
+            let mut asked_about = None;
+            let approved = approved_with(
+                action,
+                false,
+                || true,
+                |named| {
+                    asked_about = Some(named.to_owned());
+                    Ok(answer)
+                },
+            )
+            .unwrap();
+            assert_eq!(approved, answer);
+            assert_eq!(asked_about.as_deref(), Some(action));
         }
+        // `--yes` approves without probing for a terminal or asking.
+        assert!(
+            approved_with(
+                "removing downloaded files",
+                true,
+                || panic!("--yes must not probe for a terminal"),
+                |_| panic!("--yes must not ask"),
+            )
+            .unwrap()
+        );
     }
 }

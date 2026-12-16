@@ -50,6 +50,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::affected::{self, DEFAULT_BASE, Graph, Selection};
 use crate::prepush_stamp::{self, Lookup, Stamps};
+use crate::test_work_dir;
 
 /// The e2e harness crate. `cargo test` excludes it (its scenarios run through
 /// `cargo xtask e2e`), and its harness target is linted by its own step.
@@ -370,11 +371,41 @@ pub fn execute(
     Ok(())
 }
 
-/// Run `cargo` with `args`, failing when it does.
-fn spawn_cargo(args: &[String]) -> Result<()> {
+/// Run `cargo` with `args`, failing when it does. The `test` step runs in a
+/// fresh test work dir and fails when the tests leave anything in it (see
+/// [`crate::test_work_dir`]); the lint steps write no test scratch.
+///
+/// `work_dir_var` is the caller's `ROCM_TEST_WORK_DIR`, and `spawn` runs cargo
+/// with the work dir to export (see [`spawn_cargo`]); both are parameters so
+/// the routing is tested.
+fn spawn_cargo_for(
+    check: Check,
+    args: &[String],
+    work_dir_var: Option<std::ffi::OsString>,
+    mut spawn: impl FnMut(&[String], Option<&std::path::Path>) -> Result<()>,
+) -> Result<()> {
+    if check != Check::Test {
+        return spawn(args, None);
+    }
+    let parent = test_work_dir::work_dir_parent(work_dir_var)?;
+    test_work_dir::run_in_fresh_work_dir(&parent, |work_dir| spawn(args, Some(work_dir)))
+}
+
+/// The `cargo` command for `args`, with `ROCM_TEST_WORK_DIR` set to
+/// `work_dir` when one is given.
+fn cargo_command(args: &[String], work_dir: Option<&std::path::Path>) -> Command {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(args)
+    let mut command = Command::new(cargo);
+    command.args(args);
+    if let Some(work_dir) = work_dir {
+        command.env(test_work_dir::TEST_WORK_DIR_ENV, work_dir);
+    }
+    command
+}
+
+/// Run [`cargo_command`], failing when cargo does.
+fn spawn_cargo(args: &[String], work_dir: Option<&std::path::Path>) -> Result<()> {
+    let status = cargo_command(args, work_dir)
         .status()
         .context("failed to run cargo")?;
     if !status.success() {
@@ -430,7 +461,14 @@ pub fn run(check: Check, base: Option<String>, dry_run: bool, rerun: bool) -> Re
         },
         affected::load_graph,
         affected::changed_files_between,
-        spawn_cargo,
+        |args: &[String]| {
+            spawn_cargo_for(
+                check,
+                args,
+                std::env::var_os(test_work_dir::TEST_WORK_DIR_ENV),
+                spawn_cargo,
+            )
+        },
         &mut std::io::stdout().lock(),
     )
 }
@@ -498,6 +536,80 @@ mod tests {
             Plan::Skip(reason) => reason,
             Plan::Cargo(args) => panic!("expected a skip, got cargo {}", args.join(" ")),
         }
+    }
+
+    /// The `test` step hands cargo a fresh work dir under the caller's
+    /// `ROCM_TEST_WORK_DIR`; the lint steps hand it none.
+    #[test]
+    fn only_the_test_step_runs_cargo_in_a_fresh_test_work_dir() {
+        // In the test work dir the tests themselves accept, so a `TMPDIR`
+        // under a protected location with `ROCM_TEST_WORK_DIR` set elsewhere
+        // does not refuse this parent.
+        let accepted =
+            rocm_core::test_work_dir_from(std::env::var_os(test_work_dir::TEST_WORK_DIR_ENV))
+                .unwrap();
+        std::fs::create_dir_all(&accepted).unwrap();
+        let parent = tempfile::Builder::new().tempdir_in(&accepted).unwrap();
+        let mut given = Vec::new();
+        for check in [Check::Test, Check::Clippy, Check::ClippyE2e] {
+            spawn_cargo_for(
+                check,
+                &["x".to_string()],
+                Some(parent.path().as_os_str().to_os_string()),
+                |_, work_dir| {
+                    given.push((check, work_dir.map(std::path::Path::to_path_buf)));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        let [(_, test), (_, clippy), (_, clippy_e2e)] = given.as_slice() else {
+            panic!("one spawn per step: {given:?}");
+        };
+        let test = test.as_ref().expect("the test step gets a work dir");
+        assert_eq!(test.parent(), Some(parent.path()));
+        assert_eq!(clippy, &None);
+        assert_eq!(clippy_e2e, &None);
+    }
+
+    /// A work dir the tests would refuse fails the `test` step before cargo
+    /// runs, once, rather than in every test binary.
+    #[test]
+    fn a_refused_test_work_dir_fails_the_test_step_before_cargo_runs() {
+        let mut spawned = false;
+        let error = spawn_cargo_for(
+            Check::Test,
+            &["test".to_string()],
+            Some("relscratch".into()),
+            |_, _| {
+                spawned = true;
+                Ok(())
+            },
+        )
+        .expect_err("a relative work dir is refused");
+        assert!(error.to_string().contains("absolute"), "{error}");
+        assert!(!spawned, "cargo ran despite the refusal");
+    }
+
+    #[test]
+    fn the_cargo_command_exports_the_work_dir_only_when_given_one() {
+        let args = vec!["test".to_string()];
+        let work_dir = std::path::Path::new("/scratch/rocm-cli-pre-push-tests-1");
+        let exported = |command: &Command| {
+            command
+                .get_envs()
+                .find(|(name, _)| *name == std::ffi::OsStr::new(test_work_dir::TEST_WORK_DIR_ENV))
+                .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        };
+        assert_eq!(
+            exported(&cargo_command(&args, Some(work_dir))),
+            Some(work_dir.as_os_str().to_os_string())
+        );
+        assert_eq!(exported(&cargo_command(&args, None)), None);
+        assert_eq!(
+            cargo_command(&args, None).get_args().collect::<Vec<_>>(),
+            ["test"]
+        );
     }
 
     #[test]

@@ -46,8 +46,8 @@
 //! dispatch/call-site re-import contract, but it is this cluster's own type —
 //! returned by `resolve_engine_selection`/`validate_engine_selection_runtime`
 //! and read nowhere else — so it moves with the functions that produce it,
-//! the same way `serve_cmd.rs`'s `ServeEngineSelection` stayed with
-//! `select_serve_engine`.
+//! the same way `ServeEngineSelection` stayed with `select_serve_engine`
+//! when both moved to `serve_engine_select.rs`.
 //!
 //! `resolve_engine_selection` and `validate_engine_selection_runtime` are
 //! `pub(crate)`, read from `engines_cmd.rs` and `serve_cmd.rs` (neither is

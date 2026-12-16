@@ -7,8 +7,8 @@
 # scenarios included, on the one GPU the lane was given, once for each ROCm
 # channel.
 #
-# It mirrors the self-hosted nightly jobs (`e2e-gpu-nightly` in nightly.yml, a
-# matrix over the release and nightly channels) from a cold start: the lane is a
+# It mirrors the self-hosted nightly jobs (`e2e-gpu-nightly-strix` in nightly.yml,
+# a matrix over the release and nightly channels) from a cold start: the lane is a
 # fresh container holding a checkout of the commit under test, with no
 # toolchain, build or runtime cached from an earlier run. The build is shared;
 # each channel gets its own runtimes, its own suite run, and its own directory
@@ -143,15 +143,19 @@ retry() {
 }
 
 # What a cold Ubuntu build needs, as the WSL lane in e2e-selfhosted.yml
-# installs it; the ROCm dev images carry a compiler but not these. The update and
-# the install are retried together: a mirror mid-sync fails either for a few
-# minutes, and an install that fails on a pool that moved since the update needs
-# fresh lists.
+# installs it; the ROCm dev images carry a compiler but not these. A failed
+# install is retried together with the update that precedes it: a mirror
+# mid-sync fails an install for a few minutes, and an install that fails on a
+# pool that moved since the update needs fresh lists.
 # shellcheck disable=SC2329 # run by `retry`, which shellcheck cannot follow
 apt_get_update_and_install() {
-  apt-get update -qq &&
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      pkg-config build-essential libcap-dev >/dev/null
+  # A failed update is no failure: a pocket without a Release file
+  # (security.ubuntu.com, 2026-12-10) makes it exit 100 though the lists that
+  # did load carry these packages. The install decides, and `retry` runs both
+  # again when it fails.
+  apt-get update -qq || echo "apt-get update failed; trying the install" >&2
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    pkg-config build-essential libcap-dev >/dev/null
 }
 if ! command -v pkg-config >/dev/null || [[ ! -e /usr/include/sys/capability.h ]]; then
   retry 4 60 apt_get_update_and_install
@@ -216,8 +220,8 @@ if [[ -z "${host}" ]]; then
 fi
 retry 4 30 cargo fetch --locked --target "${host}"
 
-# The e2e-test-hooks feature must match what `cargo xtask e2e` builds for
-# itself; see the e2e-gpu job in e2e-selfhosted.yml.
+# The e2e-test-hooks feature is the floor a pre-built binary must carry (xtask
+# builds a superset of it); see the e2e-gpu-strix-ubuntu job in e2e-selfhosted.yml.
 cargo build --release -p rocm -p rocmd --features rocm/e2e-test-hooks
 export ROCM_CLI_BINARY="${CARGO_TARGET_DIR}/release/rocm"
 export ROCM_CLI_ROCMD_BINARY="${CARGO_TARGET_DIR}/release/rocmd"

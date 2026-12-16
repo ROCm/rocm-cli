@@ -9,8 +9,9 @@
 //! the reinstall path that replaces ComfyUI's code (see
 //! [`super::source_swap`]) while refusing to do so under a running ComfyUI. The
 //! dependency step pins the runtime's own torch stack with a constraints file so
-//! a transitive dependency cannot replace it with a CUDA build, and streams uv's
-//! output to the install log.
+//! a transitive dependency cannot replace it with a CUDA build, takes the
+//! installed `triton`, which torch requires an exact build of, as that
+//! requirement with an overrides file, and streams uv's output to the install log.
 //!
 //! The manifest, the log paths and the GPU probe stay in the parent module.
 
@@ -255,13 +256,44 @@ pub(crate) fn install(
             // torch out of the direct specs is not enough — the resolver reaches it
             // transitively. A constraint fails loudly on a genuine version conflict,
             // which leaves the runtime intact rather than silently corrupting it.
-            let constraints =
-                torch_stack_constraints(&runtime.python, Some(&runtime_env), &mut log)?;
-            let constraints_path = write_torch_constraints(&app_root, &constraints, &mut log)?;
+            // The packages torch names in an exact requirement of its own are
+            // overridden to what is installed, so a runtime whose engine replaced
+            // one of them (`triton` under vLLM) still resolves; see
+            // `TORCH_STACK_OVERRIDE_PACKAGES`.
+            let pins = torch_stack_pins(&runtime.python, Some(&runtime_env), &mut log)?;
+            if !pins.overrides.is_empty() {
+                let named = requirements_naming_overridden_packages(&packages);
+                if !named.is_empty() {
+                    writeln!(
+                        log,
+                        "ComfyUI's requirements name {}; the override gives them the runtime's installed version.",
+                        named.join(", ")
+                    )?;
+                }
+            }
+            let constraints_path = write_pin_file(
+                &app_root,
+                "torch-constraints.txt",
+                "torch constraints",
+                &pins.constraints,
+                &mut log,
+            )?;
+            let overrides_path = write_pin_file(
+                &app_root,
+                "torch-overrides.txt",
+                "torch overrides",
+                &pins.overrides,
+                &mut log,
+            )?;
             run_uv_logged_command(
                 paths,
                 &uv,
-                uv_install_args(&runtime.python, &packages, constraints_path.as_deref()),
+                uv_install_args(
+                    &runtime.python,
+                    &packages,
+                    constraints_path.as_deref(),
+                    overrides_path.as_deref(),
+                ),
                 Some(&runtime_env),
                 &mut log,
                 &log_path,
@@ -527,6 +559,23 @@ fn filtered_requirement_specs(requirements_path: &Path) -> Result<Vec<String>> {
     Ok(output)
 }
 
+/// The requirement specs that name a package of [`TORCH_STACK_OVERRIDE_PACKAGES`],
+/// which the dependency install resolves to the runtime's installed version whatever
+/// version they ask for.
+fn requirements_naming_overridden_packages(specs: &[String]) -> Vec<&str> {
+    specs
+        .iter()
+        .map(String::as_str)
+        .filter(|spec| {
+            requirement_package_name(spec).is_some_and(|name| {
+                TORCH_STACK_OVERRIDE_PACKAGES
+                    .iter()
+                    .any(|overridden| *overridden == name)
+            })
+        })
+        .collect()
+}
+
 fn requirement_tokens(text: &str) -> Vec<String> {
     text.lines()
         .flat_map(|line| {
@@ -556,11 +605,16 @@ fn uv_install_args(
     venv_python: &Path,
     packages: &[String],
     constraints_path: Option<&Path>,
+    overrides_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = uv_pip_install_base(venv_python);
     args.push("--upgrade".to_owned());
     if let Some(path) = constraints_path {
         args.push("--constraint".to_owned());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    if let Some(path) = overrides_path {
+        args.push("--override".to_owned());
         args.push(path.to_string_lossy().into_owned());
     }
     args.extend(packages.iter().cloned());
@@ -571,24 +625,59 @@ fn uv_install_args(
 /// a ComfyUI dependency install.
 const TORCH_STACK_PACKAGES: [&str; 3] = ["torch", "torchvision", "torchaudio"];
 
+/// The packages the runtime's torch names in an exact requirement of its own, whose
+/// installed version the dependency resolution must take as given.
+///
+/// A managed ROCm torch requires one exact `triton` build (`torch==2.14.0+rocm10.2.0`
+/// requires `triton==3.9.0+git0a6e13e6.rocm10.2.0`), and the runtime can hold another:
+/// the vLLM wheel for ROCm 10.2 requires its own exact `triton`
+/// (`triton==3.8.0+git669b31ac`), so a runtime that has vLLM holds that one. Pinning
+/// torch to its installed version then makes `uv` resolve torch's requirement as
+/// well, and it fails with "no version of triton==..." because the default index
+/// has no such build. An override replaces that requirement with the installed
+/// version, so the install leaves the package where it is. It is the same package
+/// set as `SDK_TORCH_STACK_PACKAGES` less the packages [`TORCH_STACK_PACKAGES`]
+/// already pins by constraint (`pinned_packages_are_the_sdk_torch_stack` checks it).
+///
+/// An override replaces every requirement on the package, not only torch's, so a
+/// ComfyUI requirement that asked for a different `triton` would meet the installed
+/// one without a conflict. ComfyUI's requirements file does not name `triton` at
+/// the time of writing, but the source is the upstream archive
+/// (`COMFYUI_SOURCE_ARCHIVE_URL` in `comfyui.rs`), which can change, so nothing here
+/// relies on it: `requirements_naming_overridden_packages` finds the
+/// requirements that do and the install log records them (see `install`).
+const TORCH_STACK_OVERRIDE_PACKAGES: [&str; 1] = ["triton"];
+
 /// Probe of an installed distribution's version, read from metadata WITHOUT
 /// importing the package (importing torch needs the runtime's native env). Emits
-/// JSON: a map from package name to version string for the ones present.
+/// JSON: a map from package name to version string for the ones present. It reads
+/// every package of [`TORCH_STACK_PACKAGES`] and [`TORCH_STACK_OVERRIDE_PACKAGES`];
+/// `torch_stack_probe_reads_every_pinned_package` ties the two.
 const TORCH_STACK_VERSION_PROBE: &str = "import json,sys\n\
      from importlib import metadata\n\
      out={}\n\
-     for name in ('torch','torchvision','torchaudio'):\n\
+     for name in ('torch','torchvision','torchaudio','triton'):\n\
      \x20 try:\n\
      \x20   out[name]=metadata.version(name)\n\
      \x20 except Exception:\n\
      \x20   pass\n\
      sys.stdout.write(json.dumps(out))\n";
 
+/// What the ComfyUI dependency install holds fixed at the runtime's installed
+/// versions: constraints for the torch stack and overrides for the packages torch
+/// itself requires exactly.
+struct TorchStackPins {
+    constraints: Vec<String>,
+    overrides: Vec<String>,
+}
+
 /// Read the exact installed versions of the managed runtime's torch stack via
 /// dist metadata (no native import). Returns constraint lines (`torch==X`) for
 /// each package currently present, so the ComfyUI dependency resolution is pinned
-/// to them and cannot pull a CUDA build. An absent package yields no line — we
-/// only constrain what the runtime actually ships.
+/// to them and cannot pull a CUDA build, and override lines (`triton==X`) for the
+/// packages torch requires exactly, so that resolution does not try to replace
+/// them (see [`TORCH_STACK_OVERRIDE_PACKAGES`]). An absent package yields no line — we
+/// only pin what the runtime actually ships.
 ///
 /// Constraining only the installed packages is safe here because the full
 /// torch/torchvision/torchaudio trio is an invariant of a managed runtime:
@@ -600,23 +689,33 @@ const TORCH_STACK_VERSION_PROBE: &str = "import json,sys\n\
 /// managed wheel install). So there is no "torch present, torchvision/torchaudio
 /// absent" runtime in which an unpinned CUDA `torchvision` could resolve against
 /// the release part of the pinned ROCm torch and install a mixed CUDA/ROCm stack.
-fn torch_stack_constraints(
+fn torch_stack_pins(
     python: &Path,
     runtime_env: Option<&ComfyUiRuntimeEnvironment>,
     log: &mut fs::File,
-) -> Result<Vec<String>> {
+) -> Result<TorchStackPins> {
     let versions = probe_torch_stack_versions(python, runtime_env)?;
-    let constraints = torch_constraint_lines(&versions);
+    let pins = TorchStackPins {
+        constraints: torch_constraint_lines(&versions),
+        overrides: torch_override_lines(&versions),
+    };
     writeln!(
         log,
         "Pinning managed torch stack: {}",
-        if constraints.is_empty() {
+        if pins.constraints.is_empty() {
             "none found".to_owned()
         } else {
-            constraints.join(", ")
+            pins.constraints.join(", ")
         }
     )?;
-    Ok(constraints)
+    if !pins.overrides.is_empty() {
+        writeln!(
+            log,
+            "Overriding the torch stack's own requirements to the installed: {}",
+            pins.overrides.join(", ")
+        )?;
+    }
+    Ok(pins)
 }
 
 fn probe_torch_stack_versions(
@@ -648,7 +747,17 @@ fn probe_torch_stack_versions(
 /// Build `name==version` constraint lines for the torch-stack packages that were
 /// found, in a stable order. Pure and side-effect free for unit testing.
 fn torch_constraint_lines(versions: &[(String, String)]) -> Vec<String> {
-    TORCH_STACK_PACKAGES
+    pinned_lines(&TORCH_STACK_PACKAGES, versions)
+}
+
+/// Build `name==version` override lines for the packages torch requires exactly
+/// that were found, in a stable order. Pure and side-effect free for unit testing.
+fn torch_override_lines(versions: &[(String, String)]) -> Vec<String> {
+    pinned_lines(&TORCH_STACK_OVERRIDE_PACKAGES, versions)
+}
+
+fn pinned_lines(packages: &[&str], versions: &[(String, String)]) -> Vec<String> {
+    packages
         .iter()
         .filter_map(|package| {
             versions
@@ -659,25 +768,28 @@ fn torch_constraint_lines(versions: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Write the torch-stack constraints to a file uv can read via `--constraint`.
-/// Returns `None` when there is nothing to pin (no constraint file is needed).
-fn write_torch_constraints(
+/// Write `lines` to `file_name` under the app root, for uv to read via
+/// `--constraint` or `--override`. Returns `None` when there is nothing to pin (no
+/// file is needed).
+fn write_pin_file(
     app_root: &Path,
-    constraints: &[String],
+    file_name: &str,
+    description: &str,
+    lines: &[String],
     log: &mut fs::File,
 ) -> Result<Option<PathBuf>> {
-    if constraints.is_empty() {
+    if lines.is_empty() {
         return Ok(None);
     }
-    let path = app_root.join("torch-constraints.txt");
+    let path = app_root.join(file_name);
     fs::create_dir_all(
         path.parent()
-            .context("ComfyUI constraints path has no parent directory")?,
+            .context("ComfyUI pin file path has no parent directory")?,
     )?;
-    let mut contents = constraints.join("\n");
+    let mut contents = lines.join("\n");
     contents.push('\n');
     fs::write(&path, contents).with_context(|| format!("failed to write {}", path.display()))?;
-    writeln!(log, "Wrote torch constraints to {}.", path.display())?;
+    writeln!(log, "Wrote {description} to {}.", path.display())?;
     Ok(Some(path))
 }
 
@@ -812,8 +924,7 @@ mod tests {
     use crate::comfyui::process::ensure_source_is_startable;
     use crate::comfyui::tests::{
         assert_user_files_intact, ready_runtime_manifest, reinstall_fixture, reinstall_options,
-        remove_test_root, spawn_stand_in_process, test_paths, unused_local_port,
-        write_runtime_manifest,
+        spawn_stand_in_process, test_paths, unused_local_port, write_runtime_manifest,
     };
     #[cfg(unix)]
     use crate::comfyui::tests::{plant_cached_source_archive, plant_installable_release};
@@ -872,23 +983,143 @@ mod tests {
     }
 
     #[test]
-    fn uv_install_args_include_constraint_flag_when_pinned() {
+    fn torch_override_lines_pin_the_installed_triton_only() {
+        // torch requires one exact triton build, and the runtime can hold another
+        // (vLLM's). The override names the installed one; the other packages in the
+        // probe output are constraints' business, not overrides'.
+        let versions = vec![
+            ("torch".to_owned(), "2.14.0+rocm10.2.0".to_owned()),
+            ("Triton".to_owned(), "3.8.0+git669b31ac".to_owned()),
+        ];
+        assert_eq!(
+            torch_override_lines(&versions),
+            vec!["triton==3.8.0+git669b31ac".to_owned()]
+        );
+        assert_eq!(
+            torch_constraint_lines(&versions),
+            vec!["torch==2.14.0+rocm10.2.0".to_owned()],
+            "triton is overridden, not constrained"
+        );
+
+        // A runtime without triton gets no override, whatever else it holds.
+        assert!(torch_override_lines(&[]).is_empty());
+        assert!(
+            torch_override_lines(&[("torch".to_owned(), "2.14.0+rocm10.2.0".to_owned())])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn requirements_naming_an_overridden_package_are_found_by_name() {
+        // The override replaces what such a requirement asks for, so the install
+        // log records them. Matching is on the package name, as the torch filter's is.
+        let specs: Vec<String> = [
+            "numpy>=1.25",
+            "triton>=3.0",
+            "Triton==3.9.0",
+            "triton-kernels",
+            "torchsde",
+        ]
+        .iter()
+        .map(|spec| (*spec).to_owned())
+        .collect();
+        assert_eq!(
+            requirements_naming_overridden_packages(&specs),
+            vec!["triton>=3.0", "Triton==3.9.0"]
+        );
+        assert!(requirements_naming_overridden_packages(&[]).is_empty());
+    }
+
+    #[test]
+    fn torch_stack_probe_reads_every_pinned_package() {
+        // The probe script names its packages in its own text, so a package added to
+        // either list without the probe reading it would never be pinned.
+        for package in TORCH_STACK_PACKAGES
+            .iter()
+            .chain(TORCH_STACK_OVERRIDE_PACKAGES.iter())
+        {
+            assert!(
+                TORCH_STACK_VERSION_PROBE.contains(&format!("'{package}'")),
+                "the version probe does not read {package}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_packages_are_the_sdk_torch_stack() {
+        // Every package the SDK installs together with torch is pinned, by constraint
+        // or by override, and none is pinned twice.
+        let mut pinned: Vec<&str> = TORCH_STACK_PACKAGES
+            .iter()
+            .chain(TORCH_STACK_OVERRIDE_PACKAGES.iter())
+            .copied()
+            .collect();
+        pinned.sort_unstable();
+        let mut sdk: Vec<&str> = rocm_core::SDK_TORCH_STACK_PACKAGES.to_vec();
+        sdk.sort_unstable();
+        assert_eq!(pinned, sdk);
+    }
+
+    #[test]
+    fn write_pin_file_writes_the_lines_and_skips_an_empty_set() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-write-pin-file");
+        fs::create_dir_all(&paths.cache_dir)?;
+        let mut log = fs::File::create(paths.cache_dir.join("install.log"))?;
+
+        let written = write_pin_file(
+            &paths.cache_dir,
+            "torch-overrides.txt",
+            "torch overrides",
+            &["triton==3.8.0+git669b31ac".to_owned()],
+            &mut log,
+        )?
+        .expect("a pin file is written when there is a line to pin");
+        assert_eq!(fs::read_to_string(&written)?, "triton==3.8.0+git669b31ac\n");
+
+        let skipped = write_pin_file(
+            &paths.cache_dir,
+            "torch-empty.txt",
+            "torch overrides",
+            &[],
+            &mut log,
+        )?;
+        assert!(skipped.is_none(), "nothing to pin writes no file");
+        assert!(!paths.cache_dir.join("torch-empty.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn uv_install_args_include_constraint_and_override_flags_when_pinned() {
         let python = Path::new("/runtime/bin/python");
         let packages = vec!["numpy".to_owned()];
         let constraints = PathBuf::from("/tmp/torch-constraints.txt");
+        let overrides = PathBuf::from("/tmp/torch-overrides.txt");
 
-        let with_pin = uv_install_args(python, &packages, Some(&constraints));
+        let with_pin = uv_install_args(python, &packages, Some(&constraints), Some(&overrides));
         assert!(
             with_pin
                 .windows(2)
                 .any(|pair| pair == ["--constraint".to_owned(), constraints.display().to_string()]),
             "expected --constraint <path> in {with_pin:?}"
         );
-
-        let without_pin = uv_install_args(python, &packages, None);
         assert!(
-            !without_pin.iter().any(|arg| arg == "--constraint"),
-            "no --constraint expected when nothing to pin: {without_pin:?}"
+            with_pin
+                .windows(2)
+                .any(|pair| pair == ["--override".to_owned(), overrides.display().to_string()]),
+            "expected --override <path> in {with_pin:?}"
+        );
+        assert_eq!(
+            with_pin.last().map(String::as_str),
+            Some("numpy"),
+            "the requirements come after the pin flags"
+        );
+
+        let without_pin = uv_install_args(python, &packages, None, None);
+        assert!(
+            !without_pin
+                .iter()
+                .any(|arg| arg == "--constraint" || arg == "--override"),
+            "no pin flags expected when nothing to pin: {without_pin:?}"
         );
     }
 
@@ -900,7 +1131,7 @@ mod tests {
         // in the error is more precise and needs no second command.
         use rocm_core::fake_executable::write_fake_executable;
 
-        let paths = test_paths("comfyui-uv-failure");
+        let (_root, paths) = test_paths("comfyui-uv-failure");
         fs::create_dir_all(&paths.cache_dir)?;
         let uv_path = paths.cache_dir.join("fake-uv");
         write_fake_executable(&uv_path, "#!/bin/sh\nexit 1\n")?;
@@ -926,13 +1157,12 @@ mod tests {
             "error should name the concrete log path so a failed install's log stays discoverable: {message}"
         );
 
-        fs::remove_dir_all(&paths.cache_dir).ok();
         Ok(())
     }
 
     #[test]
     fn install_dry_run_uses_selected_runtime_folder() -> Result<()> {
-        let paths = test_paths("comfyui-selected-runtime-folder");
+        let (_root, paths) = test_paths("comfyui-selected-runtime-folder");
         let runtime = ready_runtime_manifest(&paths, "selected-runtime")?;
         write_runtime_manifest(&paths, &runtime)?;
         let config = RocmCliConfig {
@@ -1015,11 +1245,7 @@ mod tests {
         });
 
         let url = format!("http://127.0.0.1:{port}/archive.tar.gz");
-        let root = std::env::temp_dir().join(format!(
-            "rocm-cli-comfyui-download-progress-{}",
-            unix_time_millis()
-        ));
-        fs::create_dir_all(&root)?;
+        let root = crate::test_support::TestRoot::new("rocm-cli-comfyui-download-progress");
         let destination = root.join("archive.tar.gz");
 
         let mut calls: Vec<(u64, Option<u64>)> = Vec::new();
@@ -1029,7 +1255,6 @@ mod tests {
         assert_eq!(fs::read(&destination)?, body);
 
         server.join().expect("localhost server thread panicked")?;
-        let _ = fs::remove_dir_all(&root);
 
         let total = Some(body.len() as u64);
         assert!(
@@ -1053,7 +1278,8 @@ mod tests {
     /// the fix the source folder was deleted before anything was fetched.
     #[test]
     fn reinstall_that_cannot_obtain_new_source_changes_nothing() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-failed-source")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-failed-source")?;
         let source = source_path_from_app_root(&app_root);
         // A truncated download: not a gzip stream, so unpacking fails.
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
@@ -1089,7 +1315,6 @@ mod tests {
             "an archive that cannot be unpacked must not be reused by the next attempt"
         );
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1100,7 +1325,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reinstall_from_an_archive_without_main_py_changes_nothing() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-not-comfyui")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-not-comfyui")?;
         let source = source_path_from_app_root(&app_root);
         plant_cached_source_archive(
             &app_root,
@@ -1126,7 +1351,6 @@ mod tests {
             "an archive that is not a ComfyUI release must not be reused"
         );
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1153,7 +1377,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reinstall_replaces_code_and_keeps_user_data() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-keeps-data")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-keeps-data")?;
         let source = source_path_from_app_root(&app_root);
         plant_cached_source_archive(
             &app_root,
@@ -1206,7 +1430,6 @@ mod tests {
         // The release was unpacked into a staging folder; nothing of it is
         // left there once it is installed.
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1215,7 +1438,7 @@ mod tests {
     /// changes.
     #[test]
     fn reinstall_dry_run_names_what_is_replaced_and_kept() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-dry-run")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-dry-run")?;
         let source = source_path_from_app_root(&app_root);
 
         let rendered = install(&paths, &config, reinstall_options(true))?;
@@ -1241,7 +1464,6 @@ mod tests {
         assert!(!rendered.contains("interrupted"), "{rendered}");
         assert_user_files_intact(&source);
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "old main");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1250,7 +1472,7 @@ mod tests {
     /// that was asked for, not the destructive `--reinstall`.
     #[test]
     fn plain_install_dry_run_previews_no_reinstall() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-plain-dry-run")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-plain-dry-run")?;
         let source = source_path_from_app_root(&app_root);
 
         let rendered = install(
@@ -1271,7 +1493,6 @@ mod tests {
         assert!(!command.contains("--reinstall"), "{command}");
         assert!(!rendered.contains("  reinstall:"), "{rendered}");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1280,7 +1501,7 @@ mod tests {
     /// anything in a folder that does not exist.
     #[test]
     fn reinstall_dry_run_without_an_install_previews_no_replacement() -> Result<()> {
-        let paths = test_paths("comfyui-reinstall-dry-run-no-install");
+        let (_root, paths) = test_paths("comfyui-reinstall-dry-run-no-install");
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
         write_runtime_manifest(&paths, &runtime)?;
         let config = RocmCliConfig {
@@ -1295,7 +1516,6 @@ mod tests {
         assert!(!rendered.contains("  reinstall:"), "{rendered}");
         assert!(!rendered.contains("  keeps:"), "{rendered}");
         assert!(!source.exists(), "a dry run creates nothing");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1305,7 +1525,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refusal_just_before_the_swap_changes_nothing() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-refused-before-swap")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-refused-before-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         fs::create_dir_all(app_root.join("logs"))?;
@@ -1325,7 +1545,6 @@ mod tests {
         assert!(!source_swap::swap_interrupted(&source));
         assert_user_files_intact(&source);
         assert_staging_folder_empty(&app_root)?;
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1333,7 +1552,7 @@ mod tests {
     /// rather than reusing the half-replaced folder as it is.
     #[test]
     fn install_after_an_interrupted_reinstall_finishes_it() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-finish-interrupted")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-finish-interrupted")?;
         let source = source_path_from_app_root(&app_root);
         fs::write(source.join(source_swap::SWAP_MARKER), "models\n")?;
         let plain = ComfyUiInstallOptions {
@@ -1380,7 +1599,6 @@ mod tests {
             "{error:#}"
         );
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1389,7 +1607,7 @@ mod tests {
     /// port is closed (ComfyUI exited without `stop`) does not block it.
     #[test]
     fn reinstall_proceeds_over_a_stale_running_state() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-stale-state")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-stale-state")?;
         let source = source_path_from_app_root(&app_root);
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
@@ -1411,7 +1629,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "a stale state must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1419,7 +1636,7 @@ mod tests {
     /// is not affected by replacing this one's code, so it does not block it.
     #[test]
     fn reinstall_proceeds_while_a_comfyui_runs_from_another_folder() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-other-folder")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-reinstall-other-folder")?;
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
             archive_path
@@ -1440,7 +1657,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "a ComfyUI running from another folder must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1485,7 +1701,7 @@ mod tests {
     }
 
     fn reinstall_is_refused_until_stopped(name: &str, answering: bool) -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture(name)?;
+        let (_root, paths, config, app_root) = reinstall_fixture(name)?;
         let source = source_path_from_app_root(&app_root);
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
@@ -1563,7 +1779,6 @@ mod tests {
             "after `stop` the reinstall must no longer be refused: {error:#}"
         );
         drop(listener);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1576,7 +1791,8 @@ mod tests {
     fn a_reinstall_that_cannot_remove_an_entry_names_the_install_that_finishes_it() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-cannot-remove")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-cannot-remove")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let locked = source.join("comfy");
@@ -1587,7 +1803,6 @@ mod tests {
             // `a_reinstall_that_fails_after_the_swap_started_names_the_install_that_finishes_it`.
             eprintln!("skipped: running as root, so a read-only folder cannot make a removal fail");
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
-            remove_test_root(&paths);
             return Ok(());
         }
 
@@ -1630,7 +1845,6 @@ mod tests {
         let manifest = load_manifest(&paths)?.context("manifest")?;
         ensure_source_is_startable(&manifest)?;
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1642,7 +1856,8 @@ mod tests {
     #[test]
     fn a_reinstall_that_fails_after_the_swap_started_names_the_install_that_finishes_it()
     -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-fails-mid-swap")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-fails-mid-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let blocker = source.join(source_swap::RELEASE_RECORD);
@@ -1685,7 +1900,6 @@ mod tests {
         assert!(!source_swap::swap_interrupted(&source));
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1696,7 +1910,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failure_after_the_swap_names_what_it_replaced() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-fails-after-swap")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-fails-after-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
@@ -1741,7 +1956,6 @@ mod tests {
         ensure_source_is_startable(&manifest)?;
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1753,7 +1967,7 @@ mod tests {
     #[test]
     fn only_an_install_that_put_new_code_in_place_names_the_command_that_finishes_it() -> Result<()>
     {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-install-fails-no-swap")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-install-fails-no-swap")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let runtime = ready_runtime_manifest(&paths, "reinstall-runtime")?;
@@ -1787,7 +2001,6 @@ mod tests {
             "{message}"
         );
         assert_eq!(fs::read_to_string(source.join("main.py"))?, "new main");
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1830,7 +2043,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_plain_install_is_not_refused_while_comfyui_runs() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-plain-install-while-running")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-plain-install-while-running")?;
         let source = source_path_from_app_root(&app_root);
         plant_installable_release(&paths, &app_root)?;
         let mut child = spawn_stand_in_process()?;
@@ -1862,7 +2076,6 @@ mod tests {
             "old main",
             "a plain install reuses the existing code"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1872,7 +2085,8 @@ mod tests {
     /// `stop_sets_an_unreadable_record_aside_and_stops_no_process`).
     #[test]
     fn a_reinstall_proceeds_over_an_unreadable_saved_state() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-corrupt-state")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-corrupt-state")?;
         let archive_path = app_root.join("downloads").join(COMFYUI_SOURCE_ARCHIVE_NAME);
         fs::create_dir_all(
             archive_path
@@ -1907,7 +2121,6 @@ mod tests {
             format!("{error:#}").contains("failed to extract"),
             "an unreadable state must not block the reinstall: {error:#}"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -1917,7 +2130,7 @@ mod tests {
     /// can no longer be read at all, stops it.
     #[test]
     fn the_check_before_the_swap_refuses_what_appeared_during_the_download() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-recheck-before-swap")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-recheck-before-swap")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
 
@@ -1944,7 +2157,6 @@ mod tests {
         fs::remove_file(&state)?;
         fs::create_dir_all(state.join("inside"))?;
         let unreadable = recheck_before_swap(&paths, &source, true, &[], &mut io::sink());
-        remove_test_root(&paths);
 
         nothing_saved?;
         plain?;
@@ -1965,7 +2177,7 @@ mod tests {
     /// one already printed is dropped.
     #[test]
     fn the_check_before_the_swap_prints_only_warnings_not_printed_before() -> Result<()> {
-        let (paths, _config, app_root) = reinstall_fixture("comfyui-recheck-warnings")?;
+        let (_root, paths, _config, app_root) = reinstall_fixture("comfyui-recheck-warnings")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
         fs::create_dir_all(state.parent().context("state path has no parent")?)?;
@@ -1987,7 +2199,6 @@ mod tests {
             recheck_before_swap(&paths, &source, true, &[], &mut new)?;
             Ok((warnings, repeated, beside_another, new))
         })();
-        remove_test_root(&paths);
         let (warnings, repeated, beside_another, new) = outcome?;
 
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2022,7 +2233,8 @@ mod tests {
     /// that regressed reads that instead of the network; it stays as planted.
     #[test]
     fn a_reinstall_stops_on_a_saved_state_it_cannot_read() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-reinstall-unreadable-io")?;
+        let (_root, paths, config, app_root) =
+            reinstall_fixture("comfyui-reinstall-unreadable-io")?;
         let source = source_path_from_app_root(&app_root);
         let state = state_path(&paths);
         fs::create_dir_all(state.join("inside"))?;
@@ -2056,7 +2268,6 @@ mod tests {
         let main_py = fs::read_to_string(source.join("main.py"));
         let logs_after = install_logs();
         let archive = fs::read_to_string(&archive_path);
-        remove_test_root(&paths);
 
         assert!(logs_before.is_empty(), "{logs_before:?}");
         assert!(
@@ -2086,7 +2297,7 @@ mod tests {
     /// `user_entry_named_like_new_release_code_is_set_aside` prove them.
     #[test]
     fn reinstall_dry_run_says_whether_a_colliding_entry_is_replaced_or_set_aside() -> Result<()> {
-        let (paths, config, app_root) = reinstall_fixture("comfyui-dry-run-collisions")?;
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-dry-run-collisions")?;
         let source = source_path_from_app_root(&app_root);
 
         let without_record = install(&paths, &config, reinstall_options(true))?;
@@ -2118,7 +2329,6 @@ mod tests {
         );
         assert!(!with_record.contains("  replaces:"), "{with_record}");
         assert_user_files_intact(&source);
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2128,7 +2338,7 @@ mod tests {
     /// runtime the real run will use and leaves the registry as it found it.
     #[test]
     fn dry_run_previews_the_setup_runtime_without_restoring_its_registry_entry() -> Result<()> {
-        let paths = test_paths("comfyui-dry-run-setup-runtime");
+        let (_root, paths) = test_paths("comfyui-dry-run-setup-runtime");
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -2169,7 +2379,6 @@ mod tests {
             Vec::<String>::new(),
             "a preview must not restore the registry entry"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2179,8 +2388,13 @@ mod tests {
     #[cfg(unix)]
     fn setup_runtime_the_registry_forgot(
         name: &str,
-    ) -> Result<(AppPaths, RocmCliConfig, therock::InstalledRuntimeManifest)> {
-        let paths = test_paths(name);
+    ) -> Result<(
+        crate::test_support::TestRoot,
+        AppPaths,
+        RocmCliConfig,
+        therock::InstalledRuntimeManifest,
+    )> {
+        let (root, paths) = test_paths(name);
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -2201,7 +2415,7 @@ mod tests {
             &python,
             "#!/bin/sh\nprintf '%s' '{\"torch_version\": \"2.4.0\", \"torch_cuda_available\": true, \"device_count\": 1, \"devices\": [\"Fake GPU\"]}' > \"$2\"\n",
         )?;
-        Ok((paths, config, manifest))
+        Ok((root, paths, config, manifest))
     }
 
     /// The preview prints the install command it would run, and that command
@@ -2213,7 +2427,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_printed_install_command_works_from_the_state_the_preview_left() -> Result<()> {
-        let (paths, config, manifest) =
+        let (_root, paths, config, manifest) =
             setup_runtime_the_registry_forgot("comfyui-printed-command-setup-runtime")?;
         let options = |runtime_id: Option<String>, dry_run| ComfyUiInstallOptions {
             runtime_id,
@@ -2256,7 +2470,6 @@ mod tests {
             vec![format!("{}.json", manifest.runtime_key)],
             "the real run restores the entry the printed command's runtime needs"
         );
-        remove_test_root(&paths);
         Ok(())
     }
 
@@ -2265,7 +2478,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_restores_the_setup_runtime_registry_entry_the_preview_left_alone() -> Result<()> {
-        let (paths, config, manifest) =
+        let (_root, paths, config, manifest) =
             setup_runtime_the_registry_forgot("comfyui-install-setup-runtime")?;
 
         install(
@@ -2282,7 +2495,6 @@ mod tests {
             crate::test_support::runtime_registry_entry_names(&paths),
             vec![format!("{}.json", manifest.runtime_key)]
         );
-        remove_test_root(&paths);
         Ok(())
     }
 }

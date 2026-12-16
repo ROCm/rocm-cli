@@ -171,11 +171,43 @@ fn evaluate() -> Result<Outcome> {
 /// The whole check on one `cargo metadata --no-deps` document, so a test can feed
 /// it the output for a workspace of its own.
 fn evaluate_metadata(stdout: &[u8]) -> Result<Outcome> {
+    let (_, files) = counted_files(stdout, None)?;
+    outcome_of(&files, MAX_PRODUCTION_LINES)
+}
+
+/// What the walk calls for each source file it counts: the path relative to the
+/// workspace root with `/` separators, and the file's syntax tree.
+pub(crate) type FileSink<'a> = &'a mut dyn FnMut(&str, &syn::File) -> Result<()>;
+
+/// The workspace root and the production line count of every source file the
+/// size check counts, keyed by path relative to the root with `/` separators.
+/// `sink`, when given, is called once with each of those files as the walk
+/// parses it.
+fn counted_files(
+    stdout: &[u8],
+    sink: Option<FileSink<'_>>,
+) -> Result<(PathBuf, Vec<(String, usize)>)> {
     let metadata: Metadata =
         serde_json::from_slice(stdout).context("failed to parse `cargo metadata` output")?;
     let packages: Vec<Package> = metadata.packages.iter().map(Package::from).collect();
-    let files = collect(&metadata.workspace_root, &packages)?;
-    outcome_of(&files, MAX_PRODUCTION_LINES)
+    let files = collect(&metadata.workspace_root, &packages, sink)?;
+    Ok((metadata.workspace_root, files))
+}
+
+/// Calls `visit` once with each source file the size check counts (not
+/// test-gated, not under a `tests`, `benches` or `examples` directory): its
+/// path relative to the workspace root with `/` separators, and its syntax tree.
+/// Returns the workspace root. The duplicate-helper check reads its files here,
+/// so it scans the same set the size check measures and takes the tree the walk
+/// has already parsed instead of parsing every file a second time.
+pub(crate) fn visit_production_files(
+    mut visit: impl FnMut(&str, &syn::File) -> Result<()>,
+) -> Result<PathBuf> {
+    let (root, _) = counted_files(
+        &paths::run_cargo_metadata(&["--no-deps"])?,
+        Some(&mut visit),
+    )?;
+    Ok(root)
 }
 
 /// Checking no files at all means the walk is broken, not that the tree is
@@ -247,15 +279,87 @@ impl From<&MetaPackage> for Package {
     }
 }
 
+/// A package name, and each source file its module tree reaches with whether it
+/// is reached through at least one test gate.
+#[cfg(test)]
+pub(crate) type ReachedPackage = (String, Vec<(PathBuf, bool)>);
+
+/// Every `.rs` file each workspace package's targets reach (test-gated files,
+/// and the files of a package under a `tests/` directory such as
+/// `tests/e2e-cucumber`, included — unlike the size count), by package name,
+/// with whether the file is reached through a test-gated `mod` declaration
+/// (`#[cfg(test)] mod x;`, or any file below one), or through a file whose own
+/// `#![cfg(test)]` gates it: the walk passes that gate on to the file's
+/// children. A file reached both through a gate and without one is listed as
+/// gated. The flag does not reflect a file's own `#![cfg(test)]` on that file
+/// itself: a caller that needs it reads the file's inner attributes. It exists
+/// for the `e2e-test-hooks` contract in `workflow_contract.rs`, which must
+/// follow the module tree this check walks — including `#[path]` modules and
+/// files one package loads from another's directory — rather than guess a
+/// file's package and gating from where it sits.
+///
+/// The walk starts only from library, binary, proc-macro and build-script
+/// targets, so integration tests under a package's `tests/` directory are not
+/// listed.
+#[cfg(test)]
+pub(crate) fn reached_source_files() -> Result<Vec<ReachedPackage>> {
+    reached_source_files_in(&paths::run_cargo_metadata(&["--no-deps"])?)
+}
+
+/// [`reached_source_files`] on one `cargo metadata --no-deps` document, so a
+/// test can feed it a workspace of its own.
+#[cfg(test)]
+fn reached_source_files_in(stdout: &[u8]) -> Result<Vec<ReachedPackage>> {
+    #[derive(Deserialize)]
+    struct NamedPackage {
+        name: String,
+        #[serde(flatten)]
+        package: MetaPackage,
+    }
+    #[derive(Deserialize)]
+    struct NamedMetadata {
+        workspace_root: PathBuf,
+        packages: Vec<NamedPackage>,
+    }
+    let metadata: NamedMetadata =
+        serde_json::from_slice(stdout).context("failed to parse `cargo metadata` output")?;
+    let mut reached = Vec::new();
+    for named in &metadata.packages {
+        let mut walk = Walk {
+            root: normalize(&metadata.workspace_root),
+            counted: Vec::new(),
+            counted_files: BTreeSet::new(),
+            reached_files: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            sink: None,
+        };
+        for target_root in &Package::from(&named.package).roots {
+            walk.visit(target_root, true, false)?;
+        }
+        let mut files: std::collections::BTreeMap<PathBuf, bool> =
+            std::collections::BTreeMap::new();
+        for (file, _, gated) in walk.seen {
+            *files.entry(file).or_default() |= gated;
+        }
+        reached.push((named.name.clone(), files.into_iter().collect()));
+    }
+    Ok(reached)
+}
+
 /// Production line count of every source file in `packages`, keyed by its path
 /// relative to `root` with `/` separators.
-fn collect(root: &Path, packages: &[Package]) -> Result<Vec<(String, usize)>> {
+fn collect(
+    root: &Path,
+    packages: &[Package],
+    sink: Option<FileSink<'_>>,
+) -> Result<Vec<(String, usize)>> {
     let mut walk = Walk {
         root: normalize(root),
         counted: Vec::new(),
         counted_files: BTreeSet::new(),
         reached_files: BTreeSet::new(),
         seen: BTreeSet::new(),
+        sink,
     };
     for package in packages {
         for target_root in &package.roots {
@@ -287,7 +391,7 @@ fn collect(root: &Path, packages: &[Package]) -> Result<Vec<(String, usize)>> {
     Ok(walk.counted)
 }
 
-struct Walk {
+struct Walk<'a> {
     root: PathBuf,
     counted: Vec<(String, usize)>,
     /// Files already counted, so a file loaded twice is charged once.
@@ -299,9 +403,11 @@ struct Walk {
     /// modules resolve differently each way; it can also be declared once behind a
     /// test gate and once not, and must still be counted.
     seen: BTreeSet<(PathBuf, bool, bool)>,
+    /// Called once with each file when it is counted, while its tree is at hand.
+    sink: Option<FileSink<'a>>,
 }
 
-impl Walk {
+impl Walk<'_> {
     /// `file` relative to the workspace root, with `/` separators. A file outside
     /// the root is an error, never a path that is tested as it stands, because
     /// the test-only directory rule reads these components.
@@ -333,13 +439,17 @@ impl Walk {
         let shown = self.relative(&file)?;
         let source =
             fs::read_to_string(&file).with_context(|| format!("failed to read {shown}"))?;
-        let analysis = analyze(&source).with_context(|| format!("failed to parse {shown}"))?;
+        let (parsed, analysis) =
+            analyze_file(&source).with_context(|| format!("failed to parse {shown}"))?;
 
         let gated = gated || analysis.gated_file;
         if !gated && !is_excluded(&shown) && self.counted_files.insert(file.clone()) {
             let total = source.lines().count();
             self.counted
                 .push((shown.clone(), production_lines(total, &analysis)));
+            if let Some(sink) = self.sink.as_mut() {
+                sink(&shown, &parsed)?;
+            }
         }
 
         for child in &analysis.children {
@@ -486,7 +596,13 @@ enum InlineDir {
     Path(String),
 }
 
+#[cfg(test)]
 fn analyze(source: &str) -> Result<Analysis> {
+    analyze_file(source).map(|(_, analysis)| analysis)
+}
+
+/// What parsing `source` yields, and the syntax tree it parsed.
+fn analyze_file(source: &str) -> Result<(syn::File, Analysis)> {
     let file =
         syn::parse_file(source).map_err(|e| anyhow!("{e} (line {})", e.span().start().line))?;
     let mut analysis = Analysis {
@@ -494,7 +610,7 @@ fn analyze(source: &str) -> Result<Analysis> {
         ..Analysis::default()
     };
     walk_items(&file.items, &mut Vec::new(), false, &mut analysis)?;
-    Ok(analysis)
+    Ok((file, analysis))
 }
 
 /// Collect the gated line ranges and the external module declarations under
@@ -600,7 +716,7 @@ fn path_attribute(attrs: &[Attribute]) -> Result<Option<String>> {
 }
 
 /// Whether any attribute makes an item exist only in test builds.
-fn attrs_are_test_gated(attrs: &[Attribute]) -> Result<bool> {
+pub(crate) fn attrs_are_test_gated(attrs: &[Attribute]) -> Result<bool> {
     for attr in attrs {
         let path = attr.path();
         if path.is_ident("cfg") {
@@ -671,7 +787,7 @@ fn cfg_is_test_only(predicate: &CfgTerm) -> Result<bool> {
     Ok(!terms.is_empty())
 }
 
-fn item_attrs(item: &Item) -> &[Attribute] {
+pub(crate) fn item_attrs(item: &Item) -> &[Attribute] {
     match item {
         Item::Const(i) => &i.attrs,
         Item::Enum(i) => &i.attrs,
@@ -692,7 +808,7 @@ fn item_attrs(item: &Item) -> &[Attribute] {
     }
 }
 
-fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
+pub(crate) fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     match item {
         ImplItem::Const(i) => &i.attrs,
         ImplItem::Fn(i) => &i.attrs,
@@ -702,7 +818,7 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
     }
 }
 
-fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
+pub(crate) fn trait_item_attrs(item: &TraitItem) -> &[Attribute] {
     match item {
         TraitItem::Const(i) => &i.attrs,
         TraitItem::Fn(i) => &i.attrs,
@@ -739,7 +855,7 @@ mod tests {
     }
 
     fn counted(root: &Path) -> Result<Vec<(String, usize)>> {
-        collect(root, &lib_package(root))
+        collect(root, &lib_package(root), None)
     }
 
     // --- counting rules -----------------------------------------------------
@@ -1163,7 +1279,7 @@ trait T {
             src_dir: dir.path().join("tests/harness/src"),
             roots: vec![dir.path().join("tests/harness/src/lib.rs")],
         }];
-        assert!(collect(dir.path(), &packages).unwrap().is_empty());
+        assert!(collect(dir.path(), &packages, None).unwrap().is_empty());
     }
 
     #[test]
@@ -1353,9 +1469,81 @@ trait T {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "src/lib.rs", "fn a() {}\n");
         let elsewhere = dir.path().join("elsewhere");
-        let error = collect(&elsewhere, &lib_package(dir.path())).unwrap_err();
+        let error = collect(&elsewhere, &lib_package(dir.path()), None).unwrap_err();
         assert!(
             format!("{error:#}").contains("outside the workspace root"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn the_sink_gets_each_counted_file_once_with_its_own_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "src/lib.rs",
+            "mod a;\nmod b;\n#[path = \"b.rs\"]\nmod b_again;\n#[cfg(test)]\nmod tests;\n",
+        );
+        write(dir.path(), "src/a.rs", "fn one() {}\nfn two() {}\n");
+        write(dir.path(), "src/b.rs", "fn only() {}\n");
+        write(
+            dir.path(),
+            "src/tests.rs",
+            "fn t() {}\nfn u() {}\nfn v() {}\n",
+        );
+
+        let mut seen = Vec::new();
+        let mut sink = |path: &str, file: &syn::File| -> Result<()> {
+            seen.push((path.to_string(), file.items.len()));
+            Ok(())
+        };
+        let counted_paths: Vec<String> =
+            collect(dir.path(), &lib_package(dir.path()), Some(&mut sink))
+                .unwrap()
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+        seen.sort();
+
+        assert_eq!(
+            seen,
+            [
+                ("src/a.rs".to_string(), 2),
+                ("src/b.rs".to_string(), 1),
+                ("src/lib.rs".to_string(), 4),
+            ],
+            "the test-gated file is not handed over and the aliased file is handed over once"
+        );
+        assert_eq!(
+            seen.iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            counted_paths,
+            "the sink sees exactly the files the size check counts"
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_an_error_naming_it_even_with_a_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "mod broken;\n");
+        write(dir.path(), "src/broken.rs", "fn broken( {\n");
+        let mut sink = |_: &str, _: &syn::File| -> Result<()> { Ok(()) };
+        let error = collect(dir.path(), &lib_package(dir.path()), Some(&mut sink)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("failed to parse src/broken.rs"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn an_error_from_the_sink_fails_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/lib.rs", "fn a() {}\n");
+        let mut sink = |_: &str, _: &syn::File| -> Result<()> { bail!("sink refused the file") };
+        let error = collect(dir.path(), &lib_package(dir.path()), Some(&mut sink)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("sink refused the file"),
             "{error:#}"
         );
     }
@@ -1471,6 +1659,93 @@ trait T {
                 path: "big/src/lib.rs".to_string(),
                 lines: 1501,
             }]
+        );
+    }
+
+    /// The gated flag the `e2e-test-hooks` contract reads: true for a file
+    /// reached through a test-gated `mod` declaration and for the files below
+    /// it, false for an ordinary module, false for a file whose only gate is
+    /// its own `#![cfg(test)]`, which the flag does not reflect, true for a
+    /// file below that one, which inherits the gate, and true for a file
+    /// reached both through a gate and without one. `both_a.rs` and
+    /// `both_b.rs` differ in which declaration carries the gate: the plain
+    /// `mod` for one, the `#[path]` alias for the other. So a fold that keeps
+    /// either the first or the last set entry for a file gives `false` on one
+    /// of them. A second package, `user`, loads `demo/src/plain.rs` behind a
+    /// test gate through `#[path]`: each package gets its own list, under its
+    /// own name, so that file is gated for `user` and not for `demo`.
+    #[test]
+    fn reached_source_files_flag_files_reached_through_a_test_gated_mod() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"demo\", \"user\"]\nresolver = \"2\"\n",
+        );
+        write(root, "demo/Cargo.toml", &manifest("demo"));
+        write(
+            root,
+            "demo/src/lib.rs",
+            "mod plain;\nmod own;\n#[cfg(test)]\nmod gated;\n\
+             #[cfg(test)]\nmod both_a;\n#[path = \"both_a.rs\"]\nmod both_a_alias;\n\
+             mod both_b;\n#[cfg(test)]\n#[path = \"both_b.rs\"]\nmod both_b_alias;\n",
+        );
+        write(root, "demo/src/both_a.rs", "fn a() {}\n");
+        write(root, "demo/src/both_b.rs", "fn b() {}\n");
+        write(root, "demo/src/plain.rs", "fn p() {}\n");
+        write(root, "demo/src/own.rs", "#![cfg(test)]\nmod child;\n");
+        write(root, "demo/src/own/child.rs", "fn c() {}\n");
+        write(root, "demo/src/gated.rs", "mod below;\n");
+        write(root, "demo/src/gated/below.rs", "fn b() {}\n");
+        write(root, "user/Cargo.toml", &manifest("user"));
+        write(
+            root,
+            "user/src/lib.rs",
+            "#[cfg(test)]\n#[path = \"../../demo/src/plain.rs\"]\nmod borrowed;\n",
+        );
+
+        let mut reached = reached_source_files_in(&real_metadata(root)).unwrap();
+        reached.sort_by(|a, b| a.0.cmp(&b.0));
+        let root = normalize(root);
+        let flags: Vec<(&str, Vec<(String, bool)>)> = reached
+            .iter()
+            .map(|(name, files)| {
+                let files = files
+                    .iter()
+                    .map(|(file, gated)| {
+                        let relative = file.strip_prefix(&root).unwrap_or(file);
+                        (relative.to_string_lossy().replace('\\', "/"), *gated)
+                    })
+                    .collect();
+                (name.as_str(), files)
+            })
+            .collect();
+        let row = |file: &str, gated: bool| (file.to_string(), gated);
+        assert_eq!(
+            flags,
+            [
+                (
+                    "demo",
+                    vec![
+                        row("demo/src/both_a.rs", true),
+                        row("demo/src/both_b.rs", true),
+                        row("demo/src/gated/below.rs", true),
+                        row("demo/src/gated.rs", true),
+                        row("demo/src/lib.rs", false),
+                        row("demo/src/own/child.rs", true),
+                        row("demo/src/own.rs", false),
+                        row("demo/src/plain.rs", false),
+                    ]
+                ),
+                (
+                    "user",
+                    vec![
+                        row("demo/src/plain.rs", true),
+                        row("user/src/lib.rs", false),
+                    ]
+                ),
+            ]
         );
     }
 

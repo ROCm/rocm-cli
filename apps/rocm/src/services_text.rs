@@ -40,10 +40,11 @@
 //! `render_logs_browser_text`, and `render_logs_text` — re-imported via
 //! `use crate::services_text::{...};`. `services_cmd.rs`'s `services()` calls
 //! `render_services_text`, `render_services_json` and
-//! `render_service_logs_text` through its own imports, and its
-//! `run_approved_service_action` and
-//! `finish_service_action` also read `render_service_action_result`,
-//! `service_stop_unconfirmed` and `validate_service_id`. `service_records.rs`
+//! `render_service_logs_text` through its own imports, its
+//! `service_action_approved` reads `validate_service_id` and
+//! `read_managed_service_manifest`, and its `finish_service_action` reads
+//! `render_service_action_result`, `render_service_action_result_with_helper_note`
+//! and `service_stop_unconfirmed`. `service_records.rs`
 //! reads `validate_service_id` (in `service_record_artifacts` and
 //! `remove_managed_service_record`) and
 //! `load_managed_service` (in `remove_managed_service_record` and
@@ -51,9 +52,9 @@
 //! `load_managed_service` is `pub(crate)` and read from `runtime_services.rs`
 //! (reconciling live servers against a runtime activation), from
 //! `service_control.rs` and from `managed_service_status.rs`'s own test module;
-//! `read_managed_service_manifest`, `internal_stop_server_value` and
-//! `process_check_command` are `pub(crate)` for `service_control.rs` (the last
-//! one only for its tests); `load_managed_service` and
+//! `read_managed_service_manifest` (also read from `services_cmd.rs`),
+//! `internal_stop_server_value` and `process_check_command` are `pub(crate)` for
+//! `service_control.rs` (the last one only for its tests); `load_managed_service` and
 //! `render_service_logs_text` are also what `service_log_follow.rs` calls back
 //! into this module for (the liveness re-read and the snapshot it prints before
 //! the follow starts); `read_log_tail`, `render_logs_text`,
@@ -475,7 +476,8 @@ fn render_services_text_with_devices(
     // Queried live from each engine's `Healthcheck` RPC, not persisted on the
     // record: a persisted value would go stale across a restart or backend
     // realignment, and the whole point is that this matches what the server
-    // actually reports right now. Only asked of engines ready to answer, the
+    // actually reports right now. (The `backend ROCm:` line below is the other
+    // kind: a value the engine publishes once when it is ready, kept on the record.) Only asked of engines ready to answer, the
     // same gate `rocm serve`'s summary uses, and capped in aggregate by
     // `fetch_service_devices` so a long list (or one unresponsive server)
     // cannot turn what used to be a local-only render into a long wait.
@@ -495,6 +497,15 @@ fn render_services_text_with_devices(
         let _ = writeln!(output, "  engine: {}", record.engine);
         if let Some(device) = devices.get(&record.service_id) {
             let _ = writeln!(output, "  device: {device}");
+        }
+        // Read from the record, unlike the device above: the engine publishes the
+        // ROCm version of its backend once, when it reports the server ready, and the
+        // record adopts it, so the line names what this server started on (a later
+        // install does not change a server already running, and a restart publishes
+        // its own). It is the same value `rocm serve` prints in its summary and the
+        // dashboard shows.
+        if let Some(version) = &record.backend_rocm_version {
+            let _ = writeln!(output, "  backend ROCm: {version}");
         }
         let _ = writeln!(output, "  model: {}", record.model_ref);
         let _ = writeln!(output, "  endpoint: {}", record.endpoint_url);
@@ -1120,6 +1131,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::providers;
     use crate::service_control::run_internal_sandbox_tool;
+    use crate::test_support::TestRoot;
     use crate::tests::test_paths;
 
     /// The lines of [`read_log_tail`], for the tests that only look at those.
@@ -1127,12 +1139,12 @@ pub(crate) mod tests {
         Ok(read_log_tail(path, limit, label)?.lines)
     }
 
-    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    /// A log holding `bytes`, in a root the caller holds while it reads it.
+    fn tail_fixture(name: &str, bytes: &[u8]) -> Result<(TestRoot, PathBuf)> {
         let (root, _paths) = test_paths(name);
-        fs::create_dir_all(&root)?;
         let path = root.join("service.log");
         fs::write(&path, bytes)?;
-        Ok(path)
+        Ok((root, path))
     }
 
     /// 5 MiB: a marked first line, 5120 lines of 1 KiB, a marked last line.
@@ -1150,7 +1162,7 @@ pub(crate) mod tests {
     fn read_tail_lines_a_large_file_is_read_through_a_bounded_window() -> Result<()> {
         // A line far outside the tail window is not returned however large the
         // limit: the log is not streamed whole.
-        let log = tail_fixture("services-tail-large", &large_log_with_head_marker())?;
+        let (_log_root, log) = tail_fixture("services-tail-large", &large_log_with_head_marker())?;
 
         let lines = read_tail_lines(&log, 10_000, "service log")?;
         fs::remove_file(&log)?;
@@ -1171,7 +1183,7 @@ pub(crate) mod tests {
         for unit in "[INFO] one\r\n".encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let log = tail_fixture("services-tail-utf16", &bytes)?;
+        let (_log_root, log) = tail_fixture("services-tail-utf16", &bytes)?;
 
         let lines = read_tail_lines(&log, 5, "service log")?;
 
@@ -1184,7 +1196,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_keeps_ansi_colour_codes() -> Result<()> {
-        let log = tail_fixture("services-tail-ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-ansi", b"\x1b[32mgreen\x1b[0m done\n")?;
 
         assert_eq!(
             read_tail_lines(&log, 5, "service log")?,
@@ -1195,7 +1207,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_decodes_invalid_eight_bit_text_lossily() -> Result<()> {
-        let log = tail_fixture("services-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-invalid", b"ok\nbad\xffbyte\nlast\n")?;
 
         let expected = vec![
             "ok".to_owned(),
@@ -1240,7 +1252,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_returns_every_line_when_fewer_than_the_limit() -> Result<()> {
-        let log = tail_fixture("services-tail-few", b"a\nb\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-few", b"a\nb\n")?;
 
         assert_eq!(read_tail_lines(&log, 50, "service log")?, vec!["a", "b"]);
         Ok(())
@@ -1248,7 +1260,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_keeps_a_final_line_without_a_trailing_newline() -> Result<()> {
-        let log = tail_fixture("services-tail-no-newline", b"a\nb\nc")?;
+        let (_log_root, log) = tail_fixture("services-tail-no-newline", b"a\nb\nc")?;
 
         assert_eq!(read_tail_lines(&log, 2, "service log")?, vec!["b", "c"]);
         Ok(())
@@ -1256,7 +1268,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_tail_lines_strips_crlf_line_endings() -> Result<()> {
-        let log = tail_fixture("services-tail-crlf", b"a\r\nb\r\n")?;
+        let (_log_root, log) = tail_fixture("services-tail-crlf", b"a\r\nb\r\n")?;
 
         assert_eq!(read_tail_lines(&log, 5, "service log")?, vec!["a", "b"]);
         Ok(())
@@ -1612,11 +1624,11 @@ pub(crate) mod tests {
     #[test]
     fn read_optional_tail_lines_names_a_log_it_could_not_show_instead_of_returning_nothing()
     -> Result<()> {
-        let over = tail_fixture(
+        let (_over_root, over) = tail_fixture(
             "services-optional-over",
             &line_longer_than_the_read_bound()?,
         )?;
-        let empty = tail_fixture("services-optional-empty", b"")?;
+        let (_empty_root, empty) = tail_fixture("services-optional-empty", b"")?;
 
         assert_eq!(
             read_optional_tail_lines(&over, 5, "CLI action log"),
@@ -1696,8 +1708,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_startup_failure_detail_does_not_call_a_log_with_an_oversized_line_empty() -> Result<()> {
-        let over = tail_fixture("startup-detail-over", &line_longer_than_the_read_bound()?)?;
-        let empty = tail_fixture("startup-detail-empty", b"")?;
+        let (_over_root, over) =
+            tail_fixture("startup-detail-over", &line_longer_than_the_read_bound()?)?;
+        let (_empty_root, empty) = tail_fixture("startup-detail-empty", b"")?;
 
         let detail =
             crate::service_launch::managed_engine_startup_failure_detail(" with status 1", &over);
@@ -1840,6 +1853,131 @@ pub(crate) mod tests {
         assert!(all.contains("- svc-failed"));
         assert!(all.contains("  restart: rocm services restart svc-failed --yes"));
         assert!(!rendered.contains("running servers"));
+        Ok(())
+    }
+
+    /// The version reaches the dashboard through the manifest file alone, so loading
+    /// a ready service whose engine has published one writes it back to disk, and the
+    /// copy a reader of the manifest sees names it. Without this the summary and the
+    /// list would show the version (they refresh in memory) and the dashboard never.
+    #[test]
+    fn loading_a_service_persists_the_backend_rocm_version_its_engine_published() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, paths) = test_paths("services-load-persists-backend-rocm");
+        paths.ensure()?;
+        // A serving endpoint and an already-verified record, so the liveness half of
+        // the load has nothing to change and a write can only come from the adoption.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request)?;
+            let body = r#"{"data":[{"id":"Qwen/Qwen3.5"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+            Ok(())
+        });
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-persist",
+            "lemonade",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.inference_verified_at_unix_ms = Some(1);
+        record.write()?;
+        if let Some(parent) = record.engine_state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            &record.engine_state_path,
+            serde_json::to_vec(&serde_json::json!({
+                "status": "ready",
+                rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            }))?,
+        )?;
+        assert_eq!(
+            read_managed_service_manifest(&paths, "svc-persist")?
+                .0
+                .backend_rocm_version,
+            None,
+            "premise: the manifest names no version before the service is loaded"
+        );
+
+        let loaded = load_managed_service(&paths, "svc-persist")?;
+        server
+            .join()
+            .expect("fake models server should not panic")?;
+        let on_disk = read_managed_service_manifest(&paths, "svc-persist")?.0;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(loaded.status, "ready", "premise: the service stayed ready");
+        assert_eq!(loaded.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        Ok(())
+    }
+
+    /// A backend that fell back to another ROCm version is named in the list, with the
+    /// service that runs on it and no other.
+    #[test]
+    fn render_services_text_shows_the_backend_rocm_version_a_launch_recorded() -> Result<()> {
+        let (root, paths) = test_paths("services-list-backend-rocm");
+        paths.ensure()?;
+        let current_pid = std::process::id();
+        for (service_id, port, version) in [
+            ("svc-fell-back", 11441_u16, Some("7.13.0")),
+            ("svc-plain", 11442_u16, None),
+        ] {
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "lemonade",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                current_pid,
+                Some("therock-release".to_owned()),
+                None,
+                Some("gpu_required".to_owned()),
+            );
+            record.backend_rocm_version = version.map(str::to_owned);
+            record.write()?;
+        }
+
+        let rendered = render_services_text_with_devices(&paths, false, |_| HashMap::new())?;
+        let _ = fs::remove_dir_all(root);
+
+        let fell_back = rendered
+            .split("\n- ")
+            .find(|block| block.starts_with("svc-fell-back"))
+            .expect("the service that fell back is listed");
+        assert!(
+            fell_back.contains("  engine: lemonade\n  backend ROCm: 7.13.0\n  model: "),
+            "the backend version belongs with the engine, above the model:\n{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("  backend ROCm: ").count(),
+            1,
+            "only the service that recorded a version gets a row:\n{rendered}"
+        );
         Ok(())
     }
 

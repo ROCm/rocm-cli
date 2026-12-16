@@ -16,9 +16,8 @@ The AMD WSL path is:
 1. Windows 11 with the AMD Adrenalin WSL-capable driver.
 2. WSL2 with Ubuntu 24.04 or newer. Ubuntu 22.04 is not supported: it ships
    glibc 2.35, below what the Lemonade embeddable build that ROCm CLI pins
-   requires (glibc 2.38 and `GLIBCXX_3.4.32`; newer Lemonade releases need
-   more), so the Lemonade engine cannot start there. Ubuntu 24.04 provides
-   glibc 2.39 and `GLIBCXX_3.4.33`.
+   requires (glibc 2.38 and `GLIBCXX_3.4.32`), so the Lemonade engine cannot
+   start there. Ubuntu 24.04 provides glibc 2.39 and `GLIBCXX_3.4.33`.
 3. ROCDXG (`librocdxg`) installed inside WSL.
 4. A TheRock runtime installed by ROCm CLI into a managed Python venv.
 
@@ -51,8 +50,9 @@ touching anything, installs the release package, runs `ldconfig`, and then
 verifies that `/opt/rocm/lib/librocdxg.so` exists and is visible to the linker.
 No reboot is needed: ROCDXG is userspace.
 
-Confirm afterwards with `rocm examine`, which should report
-`driver_status: wsl_rocdxg_ready`.
+Confirm afterwards with `rocm examine --verbose`, which should report
+`driver_status: wsl_rocdxg_ready`. Plain `rocm examine` says the same in its
+`Driver:` line (`wsl rocdxg ready`).
 
 The download is verified before it is installed. `rocm install driver` carries a
 SHA-256 digest for each published ROCDXG release and checks the `.deb` against
@@ -185,6 +185,68 @@ For `rocm-cli`, the command itself should resolve the managed runtime manifest
 and apply that environment before launching HIP apps such as Lemonade's bundled
 `llama.cpp` backend. Users should not have to hand-export these values.
 
+## Known Issue: ROCm SDK 10.2.0 Loads Models Slowly
+
+On one WSL2 host (a gfx1151 GPU), ROCm SDK 10.2.0 copied pageable host memory to
+the GPU at about 20 MiB/s, where 10.1.0 on the same host managed at least several
+hundred MiB/s.
+Loading a large model, which is mostly such copies, can then take far longer than
+usual, and `rocm serve` stays not-ready while its server is still loading. The
+slowdown is in the runtime rather than in `rocm-cli`; it is tracked in
+[issue 1143](https://github.com/ROCm/rocm-cli/issues/1143). Other GPUs and newer
+10.2.x builds have not been measured.
+
+On that host, with the environment `rocm serve` gives the server, loading
+`gemma-4-26B-A4B` (`Q4_K_M`, 16.9 GB) took about 14 minutes on 10.2.0 and 16 seconds on
+10.1.0. Both 10.2.0 attempts then stopped with a GPU memory fault
+(`illegal memory access`) while the server warmed up, before it ever answered, so
+waiting out the load did not produce a working server. Setting
+`GPU_STAGING_BUFFER_SIZE=256`, which removes the slowdown in a pageable-copy test,
+did not shorten the model load (about 14 minutes with it too). These are two runs
+of one model on one host.
+
+`rocm runtimes activate`, `rocm runtimes rollback`, `rocm update --apply --activate`,
+`rocm install sdk` and a Lemonade `rocm serve` print a `warning:` when the runtime
+they act on is SDK 10.2.0 on a WSL2 host. To move to 10.1.0, run
+`rocm install sdk --version 10.1.0`, or `rocm runtimes activate <runtime_key>` for
+a 10.1.0 runtime that `rocm runtimes list` already shows.
+
+`rocm serve` with a Lemonade `llama-server` that `rocm` starts directly no longer
+gives up on a server after a fixed two minutes. It waits while the server's log
+keeps growing, up to the same 30 minutes the rest of the CLI follows a start for,
+and stops a server whose log has been silent for five minutes, or that has exited.
+The failure says which of those happened, whether the server was still running,
+and quotes the end of its log.
+
+`llama-server` writes nothing to its log while it copies the model to the GPU, so
+a load that is slow enough to take more than five minutes (several GiB at 20 MiB/s)
+is still stopped by that silence limit when the server was started directly. The
+wait that an interactive `rocm serve` shows gives up after the same silence too,
+but it leaves the server running and says so. A model that Lemonade loads through
+its router, which is what a registered name on Windows, or one needing additional
+files or model-specific options, gets, has no such silence limit in `rocm`'s
+engine. The limit is not raised,
+because the measurement above ended in a fault after the load. Moving to 10.1.0 is
+the way past it.
+
+### Where the silence limit is enforced (maintainer note)
+
+The limit is `SERVE_SILENT_LOAD_LIMIT` in
+[endpoint_readiness.rs](../crates/rocm-core/src/endpoint_readiness.rs). The engine
+applies it, and stops the server, only for a server it starts directly: through
+`DIRECT_SERVER_READY_POLICY` in
+[direct_llama.rs](../engines/lemonade/src/direct_llama.rs). The router route in
+[router_serve.rs](../engines/lemonade/src/router_serve.rs) does not read it. The
+interactive wait that `rocm serve` runs applies it to any engine through
+`SILENT_LOAD` in [serve_progress.rs](../apps/rocm/src/serve_progress.rs), and
+`ServeStartupStop::leaves_server_running` there is why that wait leaves a silent
+server running instead of stopping it. The warning text in
+[runtime_advisory.rs](../apps/rocm/src/runtime_advisory.rs) is printed before the
+route is known, so it says only that a server started directly is stopped. Giving
+the router route a stop of its own is a separate change. This subsection is not
+published on the docs site (its include ends before it), because its relative links
+point at source files outside that site.
+
 ## Diagnosing A WSL Host
 
 `rocm diagnose` has a separate set of
@@ -216,12 +278,12 @@ before any other finding, including one that scores higher, such as
 `fix-19-shm-too-small` in a container started without `/dev/dxg`, and the
 closing line names the first one listed.
 
-Nine entries that are not WSL-specific also run on WSL: `fix-1-arch`,
+Ten entries that are not WSL-specific also run on WSL: `fix-1-arch`,
 `fix-2-unset-override`, `fix-6-path`, `fix-8-wheel-rocm`, `fix-16-vllm-oom`,
-`fix-17-torch-dlpack`, `fix-18-comgr-conflict`, `fix-19-shm-too-small`, and
-`fix-23-vllm-extension-load`.
-`fix-16-vllm-oom`, `fix-17-torch-dlpack` and `fix-23-vllm-extension-load` are
-driven by the error text you pass with `--symptom` (or `--symptom-file`) and
+`fix-17-torch-dlpack`, `fix-18-comgr-conflict`, `fix-19-shm-too-small`,
+`fix-23-vllm-extension-load`, and `fix-24-vllm-gpu-memory-fault`.
+`fix-16-vllm-oom`, `fix-17-torch-dlpack`, `fix-23-vllm-extension-load` and
+`fix-24-vllm-gpu-memory-fault` are driven by the error text you pass with `--symptom` (or `--symptom-file`) and
 read nothing from the environment or the ROCm install. `fix-18-comgr-conflict` and
 `fix-19-shm-too-small` apply when you run `rocm diagnose` inside the distro. A
 `--distro` run skips both (see
@@ -329,9 +391,11 @@ Resolve that error first, then run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 
-`rocm examine` detects WSL cheaply and reports the following. The text report
-shows a subset. Four items appear only in `rocm examine --json`, and are marked
-below.
+`rocm examine` detects WSL cheaply and reports the following. The default text
+report is short: the `Driver:` line and, when the driver is not ready, what is
+missing. The full text report (`rocm examine --verbose`) shows a subset of the
+list below, and four items appear only in `rocm examine --json`; they are marked
+below. The names in backticks are the keys of the full text report.
 
 - `wsl: true`
 - WSL distro and version
@@ -425,14 +489,14 @@ say which symbols the runtime needs.
 On WSL `rocm serve` does not look for `/dev/kfd`, which does not exist there.
 Under the default `gpu_required` policy it asks the same question
 `rocm examine` answers, whether the WSL GPU path is ready
-(`driver_status: wsl_rocdxg_ready`): one usable device when it is, none when it
+(`driver_status: wsl_rocdxg_ready` in `rocm examine --verbose`): one usable device when it is, none when it
 is not, with `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES` still applied on
 top. `--gpu auto` therefore selects GPU 0 on a ready host.
 
 When the path is not ready, `serve` refuses with `no usable AMD GPU detected`
-before any engine is prepared. On WSL its advice is to run `rocm examine`, check
-that `driver_status` is `wsl_rocdxg_ready`, and run `rocm diagnose` to see what
-is missing.
+before any engine is prepared. On WSL its advice is to run `rocm examine --verbose`,
+check that `driver_status` is `wsl_rocdxg_ready`, and run `rocm diagnose` to see
+what is missing.
 
 A `librocdxg.so` that the loader finds through `LD_LIBRARY_PATH`, or beside the
 runtime that opens it, counts as ready wherever it lives. A library in a

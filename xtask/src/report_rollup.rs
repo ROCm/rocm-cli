@@ -31,6 +31,23 @@
 //! `Date` is reduced to that week in the adapter, so the time of day, the zone
 //! and the day never reach a count or an output. A report with no usable date is
 //! counted and is in no week; the output says how many.
+//!
+//! Running it. Export each message as an `.eml` file into one directory:
+//! Outlook on the web and the new Outlook save `.eml`, and Graph's
+//! `GET /me/messages/{id}/$value` returns the same bytes. One message per file
+//! is the point: a damaged `.eml` is one unread report, while an mbox can merge
+//! or split messages silently, so `.msg`, `.mbox` and text exports are named as
+//! unsupported. The address is a group, and every member's copy carries the
+//! same `Message-ID`, so exports from several inboxes can share the directory.
+//! Read the tree for the level where one count splits: that field separates the
+//! reports. The `Date` is what the sender's client claims, so one sender can
+//! move a report to another week inside the plausible range (2026-10-05, when
+//! reports first landed, to a day ahead); that is why a rise is printed for a
+//! person and never acted on automatically. `unrecognised` is never flagged, a
+//! problem with no baseline reports is new rather than risen, and the export's
+//! first weeks and an export shorter than `--baseline-weeks` plus two weeks
+//! cannot hold a rise. Never commit the export, and delete it once the rollup
+//! is taken.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -310,7 +327,8 @@ fn collect(paths: &[PathBuf], today: i64) -> Result<Collected> {
     if collected.files == 0 {
         bail!(
             "no .eml or .json files were found in the given paths, so there is nothing to count \
-             (export the mailbox as .eml files; see docs/testing.md, \"Counting received reports\")"
+             (export the mailbox as .eml files; see the module documentation of \
+             xtask/src/report_rollup.rs)"
         );
     }
     Ok(collected)
@@ -941,7 +959,7 @@ mod tests {
     }
 
     /// The smallest value each flag accepts is accepted: a check that is one too
-    /// strict would refuse a value the docs themselves use.
+    /// strict would refuse the smallest value a user can mean.
     #[test]
     fn the_smallest_meaningful_value_of_each_flag_is_accepted() {
         let dir = tempfile::tempdir().unwrap();

@@ -156,6 +156,7 @@ Feature: Uninstall
     When the assistant previews an uninstall
     Then the preview succeeds
     And the preview lists the config folder
+    And the preview shows how much space the config folder holds
     And the preview says removal needs approval
     And the config folder still holds the user's files
 
@@ -166,12 +167,18 @@ Feature: Uninstall
   # pseudo-terminal. An answer that is neither yes nor no used to be declined with
   # no sign it was not understood, and ending the input (Ctrl-D) left the
   # cancellation on the prompt line because no newline had been echoed.
+  # A no also ends the command with the declined status (exit 5, the code `rocm fix`
+  # publishes as `declined`), which each of these asserts beside the state it leaves.
+  # `rocm runtimes uninstall` and `rocm storage remove-downloads` and `remove-old-installs` end a no the same way
+  # (runtime-lifecycle-37, storage-05, storage-07). The SDK-overwrite prompt does not yet: its decline
+  # returns a plan result from `rocm install sdk`, so no scenario asserts a status for it.
   @id:uninstall-unrecognized-answer-is-declined-and-said-so @requires-os:linux
   Scenario: uninstall-13 - An answer that is neither yes nor no is declined, and the user is told so
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and types an answer that is neither yes nor no
     Then the user is told the answer was not understood and is treated as no
     And the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   @id:uninstall-end-of-input-cancels-on-a-fresh-line @requires-os:linux
@@ -179,6 +186,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and ends the input instead of answering
     Then the cancellation is reported on its own line, not on the prompt line
+    And the command ends with the status for a declined confirmation, not the one for success
     And the config folder still holds the user's files
 
   # The other side of uninstall-13: a deliberate no is not an error to explain.
@@ -187,6 +195,7 @@ Feature: Uninstall
     Given the config folder holds the user's files
     When the user is asked to confirm an uninstall on a real terminal and types no
     Then the uninstall is reported as cancelled
+    And the command ends with the status for a declined confirmation, not the one for success
     And the user is not told the answer was misunderstood
     And the config folder still holds the user's files
 
@@ -353,3 +362,94 @@ Feature: Uninstall
     When the user dry-runs an uninstall from the copy in the plain install folder
     Then the uninstall plans to remove the binary
     And the copy in the plain install folder is still there
+
+  # The Python `uv` installs for an SDK install lives in the data folder, in
+  # `python`, not in uv's own default folder under the home folder. It once went
+  # to the home folder, so deleting an isolated data folder, or running
+  # `rocm uninstall`, left an interpreter of several hundred megabytes behind that
+  # nothing named. The promise is the placement and what uninstall does with it,
+  # held together: a real `rocm install sdk` has `uv` put its interpreter inside
+  # the data folder, `--keep-data` leaves it and a full uninstall removes it.
+  #
+  # Technical details: `fake-uv` makes the interpreter folder where the CLI says
+  # (`UV_PYTHON_INSTALL_DIR`) and, were the CLI to say nothing, in uv's default
+  # folder inside the scenario's home. It cannot supply a usable interpreter, so the
+  # install stops once `uv python find` names none; that is after the Python step,
+  # which is all this scenario needs of it. Linux only, for the same empty-`PATH`
+  # host as runtime-23. Runs on the mock `e2e` job. The environment the CLI gives
+  # `uv` is also unit-tested on every platform, including the launcher and registry
+  # switches (`python_install_env_turns_launchers_and_registry_off_on_every_platform`
+  # in `apps/rocm/src/therock/python.rs`): that proves the switches are handed to
+  # `uv`, not that a real `uv` honours them, which `fake-uv` does not read.
+  @id:uninstall-managed-python-lives-in-the-data-folder @requires-os:linux
+  Scenario: uninstall-28 - The Python uv installs goes into the data folder, which --keep-data keeps and a full uninstall removes
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv puts an interpreter where the CLI tells it to
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And uv was asked to install a managed Python
+    And the interpreter uv installed is inside the data folder and not in uv's own default folder
+    When the user uninstalls keeping the data folder
+    Then the uninstall succeeds
+    And the interpreter uv installed is still there
+    When the user uninstalls
+    Then the uninstall succeeds
+    And the interpreter uv installed is gone
+
+  # The question is only answerable if the review shows what is being decided
+  # on. The size is the apparent size of the files below each listed folder
+  # (`measure_path` in `disk_usage.rs`, the walk `rocm storage` also uses). One
+  # round figure, not the whole tree's exact byte count, so nothing else in the
+  # folder moves it. The progress spinner shown while sizes are measured goes to
+  # stderr and is cleared before the review prints, and on the trees a scenario
+  # plants the walk ends in milliseconds, so no scenario can catch it on screen:
+  # its lifecycle is unit-tested in `uninstall_plan.rs`
+  # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
+  # spinner itself in `cli_progress.rs`.
+  # Linux only like the rest of this file: the size is platform-neutral code,
+  # but nothing here has been run on Windows, so the claim is not made there.
+  @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
+  Scenario: uninstall-29 - The review shows how much space an entry holds
+    Given the config folder holds a file of two mebibytes
+    When the user previews an uninstall
+    Then the review shows the config folder holds 2.0 MiB
+
+  # The sentence is only true because removal deletes and keeps no copy, which
+  # the property test `uninstall_removes_exactly_what_the_review_lists`
+  # (`apps/rocm/src/deletion_properties.rs`) proves against a real sandbox; this
+  # scenario answers no, so it pins only the text and its order. The terminal is
+  # the only place a question follows, so this is where the order is checked.
+  @id:uninstall-review-says-removal-is-permanent @requires-os:linux
+  Scenario: uninstall-30 - The user is told removal cannot be undone before being asked
+    Given the config folder holds the user's files
+    When the user is asked to confirm an uninstall on a real terminal and types no
+    Then the review says removal cannot be undone before the question is asked
+    And the config folder still holds the user's files
+
+  # Removal unlinks a link and never follows it (uninstall-01 proves that), so
+  # crediting the link with its target's size would overstate what goes. The line
+  # says what this entry does and promises nothing about the target, because
+  # whether the target survives depends on the other entries (uninstall-33).
+  @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
+  Scenario: uninstall-31 - A linked cache folder is shown as a link that is unlinked, not as its target's size
+    Given the cache folder is a link to another folder holding the user's files
+    When the user previews an uninstall of only the cache
+    Then the review shows the cache as a link that is unlinked and not followed
+
+  # The same line when the link points into the config folder, which the
+  # uninstall removes whole: the review must not tell the user the target is
+  # kept, and uninstall-33 shows it is not.
+  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config @requires-os:linux
+  Scenario: uninstall-32 - A cache link into the config folder is not said to keep its target
+    Given the cache folder is a link to a folder inside the config folder
+    When the user previews an uninstall of the config and the linked cache
+    Then the review shows the linked cache as a link that is unlinked and not followed
+    And the review does not say what the link points to is kept
+
+  @id:uninstall-link-target-inside-the-config-goes-with-it @requires-os:linux
+  Scenario: uninstall-33 - A folder a cache link points to inside the config folder is removed with the config folder
+    Given the cache folder is a link to a folder inside the config folder
+    When the user uninstalls the config and the linked cache
+    Then the uninstall succeeds
+    And the folder inside the config folder that the link pointed to is gone

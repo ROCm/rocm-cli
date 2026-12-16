@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn default_runtime_selection_uses_single_ready_runtime() -> Result<()> {
-        let paths = test_paths("comfyui-single-ready-runtime");
+        let (_root, paths) = test_paths("comfyui-single-ready-runtime");
         let runtime_root = paths.data_dir.join("runtimes").join("default");
         let python = runtime_python_executable_in_env(&runtime_root);
         let python_bin = python
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn ambiguous_ready_runtimes_name_flag_and_list_keys() -> Result<()> {
-        let paths = test_paths("comfyui-ambiguous-ready-runtimes");
+        let (_root, paths) = test_paths("comfyui-ambiguous-ready-runtimes");
         let release = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let nightly = ready_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
 
@@ -640,7 +640,7 @@ mod tests {
         // The "none ready" branch used to duplicate the zero-runtime advice and
         // drop the reason each runtime is unusable. It must now name the key and
         // surface the reason `runtime_usability_status` already computed.
-        let paths = test_paths("comfyui-no-ready-runtime");
+        let (_root, paths) = test_paths("comfyui-no-ready-runtime");
         let unusable = unusable_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
 
         let manifests = [unusable];
@@ -714,7 +714,7 @@ mod tests {
         // `test_paths` never creates the runtime registry directory, so
         // `load_runtime_manifests` returns empty and both zero-runtime branches
         // are the ones under test.
-        let paths = test_paths("comfyui-zero-runtime-setup-pointers");
+        let (_root, paths) = test_paths("comfyui-zero-runtime-setup-pointers");
 
         // `render_status`' "ROCm" note (the zero-runtime arm of `render_status`).
         let status = render_status(&paths, &RocmCliConfig::default())?;
@@ -748,7 +748,7 @@ mod tests {
         // ready and one unusable runtime: a bare key list here would advise
         // `rocm runtimes activate` on the unusable one and land the user on a
         // second error, so each entry must carry its status.
-        let paths = test_paths("comfyui-default-not-found");
+        let (_root, paths) = test_paths("comfyui-default-not-found");
         let ready = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let unusable = unusable_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
 
@@ -780,7 +780,7 @@ mod tests {
         // so a configured default resolving to that id matches both entries and
         // exercises `select_default_runtime`'s own ambiguity arm (distinct from
         // the single-ready arm the other test hits).
-        let paths = test_paths("comfyui-default-ambiguous");
+        let (_root, paths) = test_paths("comfyui-default-ambiguous");
         let release = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let nightly = ready_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
 
@@ -804,7 +804,7 @@ mod tests {
         // has a missing install root. A bare key list would tell the user to
         // `rocm runtimes activate` it and land them on a second error, so each
         // match must carry the status `runtime_usability_status` computes.
-        let paths = test_paths("comfyui-default-ambiguous-unusable");
+        let (_root, paths) = test_paths("comfyui-default-ambiguous-unusable");
         let ready = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let unusable = unusable_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
         assert_eq!(
@@ -837,7 +837,7 @@ mod tests {
     #[test]
     fn unknown_selector_is_actionable() -> Result<()> {
         // Whole-registry list again — see `configured_default_not_found_is_actionable`.
-        let paths = test_paths("comfyui-selector-not-found");
+        let (_root, paths) = test_paths("comfyui-selector-not-found");
         let ready = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let unusable = unusable_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
 
@@ -868,7 +868,7 @@ mod tests {
         // Both manifests share runtime_id `therock-release:gfx120X-all`; neither
         // runtime_key equals it, so selection falls through to the id filter and
         // matches both, hitting `select_runtime_by_selector`'s ambiguity arm.
-        let paths = test_paths("comfyui-selector-ambiguous");
+        let (_root, paths) = test_paths("comfyui-selector-ambiguous");
         let release = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let nightly = ready_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
 
@@ -891,7 +891,7 @@ mod tests {
         // the selector falls through to the `runtime_id` filter, which is not a
         // readiness check, so the unusable match must be rendered with its
         // reason rather than as a bare activatable key.
-        let paths = test_paths("comfyui-selector-ambiguous-unusable");
+        let (_root, paths) = test_paths("comfyui-selector-ambiguous-unusable");
         let ready = ready_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         let unusable = unusable_runtime_manifest(&paths, "nightly-wheel-gfx94x-dcgpu-7-14-0")?;
         assert_eq!(
@@ -931,7 +931,7 @@ mod tests {
         // `validate_wheel_runtime_manifest` already rejects a ready wheel runtime
         // whose python is missing, so any such runtime lands on this not-ready
         // arm — carrying the reason — rather than on the no-python arm.
-        let paths = test_paths("comfyui-selected-unusable");
+        let (_root, paths) = test_paths("comfyui-selected-unusable");
         let unusable = unusable_runtime_manifest(&paths, "release-wheel-gfx94x-dcgpu-7-13-0")?;
         write_runtime_manifest(&paths, &unusable)?;
 
@@ -956,7 +956,7 @@ mod tests {
 
     #[test]
     fn runtime_environment_preloads_managed_rocm_paths() -> Result<()> {
-        let paths = test_paths("comfyui-runtime-env");
+        let (_root, paths) = test_paths("comfyui-runtime-env");
         let env_root = paths.data_dir.join("envs").join("therock");
         let python = runtime_python_executable_in_env(&env_root);
         let python_bin = python
@@ -1051,7 +1051,7 @@ mod tests {
     #[test]
     fn comfyui_selection_with_no_registered_runtime_says_to_install_rocm_and_writes_nothing()
     -> Result<()> {
-        let paths = test_paths("comfyui-selection-none-registered");
+        let (_root, paths) = test_paths("comfyui-selection-none-registered");
 
         let message = persisting_select_runtime(&paths, &RocmCliConfig::default(), None)
             .expect_err("no registered runtime means no selection")
@@ -1069,7 +1069,7 @@ mod tests {
     /// One ready runtime and nothing chosen: it is the selection.
     #[test]
     fn comfyui_selection_with_one_ready_runtime_selects_it() -> Result<()> {
-        let paths = test_paths("comfyui-selection-one-ready");
+        let (_root, paths) = test_paths("comfyui-selection-one-ready");
         let manifest = write_test_pip_runtime(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1093,7 +1093,7 @@ mod tests {
     /// back) is what clears it.
     #[test]
     fn comfyui_selection_with_only_an_unusable_runtime_clears_once_it_is_fixed() -> Result<()> {
-        let paths = test_paths("comfyui-selection-none-ready");
+        let (_root, paths) = test_paths("comfyui-selection-none-ready");
         let manifest = write_test_pip_runtime(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1135,7 +1135,7 @@ mod tests {
     /// `activate_runtime`, its implementation, and `--runtime-id` as the selector.
     #[test]
     fn comfyui_selection_with_several_ready_runtimes_names_remedies_that_clear_it() -> Result<()> {
-        let paths = test_paths("comfyui-selection-several-ready");
+        let (_root, paths) = test_paths("comfyui-selection-several-ready");
         let first = write_test_pip_runtime(
             &paths,
             "release-pip-gfx120x-all-7-13-0",
@@ -1180,7 +1180,7 @@ mod tests {
     /// registry entry, so the selection names a key `rocm runtimes list` shows.
     #[test]
     fn comfyui_selection_recovers_the_setup_runtime_the_registry_lost() -> Result<()> {
-        let paths = test_paths("comfyui-selection-setup-recovery");
+        let (_root, paths) = test_paths("comfyui-selection-setup-recovery");
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1208,7 +1208,7 @@ mod tests {
     /// named, with the reason, and nothing is written to the registry.
     #[test]
     fn comfyui_selection_reports_a_setup_runtime_that_is_no_longer_usable() -> Result<()> {
-        let paths = test_paths("comfyui-selection-setup-unusable");
+        let (_root, paths) = test_paths("comfyui-selection-setup-unusable");
         let manifest = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1262,7 +1262,7 @@ mod tests {
         ];
         for (label, choice) in choices {
             for recovery in [SetupRecovery::PreviewOnly, SetupRecovery::Persist] {
-                let paths = test_paths(&format!(
+                let (_root, paths) = test_paths(&format!(
                     "comfyui-choice-setup-{}-{recovery:?}",
                     label.replace(' ', "-")
                 ));
@@ -1325,7 +1325,7 @@ mod tests {
             ("no choice", |_, _| None),
         ];
         for (label, choice) in choices {
-            let paths = test_paths(&format!(
+            let (_root, paths) = test_paths(&format!(
                 "comfyui-choice-unwritable-{}",
                 label.replace(' ', "-")
             ));
@@ -1385,7 +1385,7 @@ mod tests {
         use crate::runtimes_cmd::runtime_registry_dir;
         use std::os::unix::fs::PermissionsExt;
 
-        let paths = test_paths("comfyui-choice-read-only-registry");
+        let (_root, paths) = test_paths("comfyui-choice-read-only-registry");
         let setup = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1446,7 +1446,7 @@ mod tests {
     /// it with an error about a runtime the user did not ask for.
     #[test]
     fn recovering_the_setup_runtime_does_not_change_the_answer_for_other_choices() -> Result<()> {
-        let paths = test_paths("comfyui-choice-other-than-setup");
+        let (_root, paths) = test_paths("comfyui-choice-other-than-setup");
         let setup = crate::test_support::write_test_setup_runtime_missing_from_registry(
             &paths,
             "release-pip-gfx120x-all-7-14-0",
@@ -1613,7 +1613,7 @@ mod tests {
                             let row = format!(
                                 "{chosen:?}, {ready} ready, setup {setup:?}, writable {registry_writable}, {recovery:?}"
                             );
-                            let paths = test_paths(&format!(
+                            let (_root, paths) = test_paths(&format!(
                                 "comfyui-selection-matrix-{}",
                                 rows_run + rows_skipped
                             ));
@@ -1914,7 +1914,8 @@ mod tests {
                 }
                 Ok(())
             };
-            let comfyui_paths = test_paths(&format!("comfyui-engine-agree-{label}-comfyui"));
+            let (_comfyui_root, comfyui_paths) =
+                test_paths(&format!("comfyui-engine-agree-{label}-comfyui"));
             plant_state(&comfyui_paths)?;
             let comfyui = persisting_select_runtime(
                 &comfyui_paths,
@@ -1923,7 +1924,8 @@ mod tests {
             )
             .ok()
             .map(|selected| selected.manifest.runtime_key);
-            let engine_paths = test_paths(&format!("comfyui-engine-agree-{label}-engine"));
+            let (_engine_root, engine_paths) =
+                test_paths(&format!("comfyui-engine-agree-{label}-engine"));
             plant_state(&engine_paths)?;
             let engine = validate_engine_selection_runtime(
                 &engine_paths,
@@ -1982,7 +1984,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn runtime_environment_carries_the_amd_smi_link_dir() -> Result<()> {
-        let paths = test_paths("comfyui-amd-smi-link");
+        let (_root, paths) = test_paths("comfyui-amd-smi-link");
         let venv_root = paths.data_dir.join("venv");
         let sdk_lib = paths.data_dir.join("sdk-lib");
         fs::create_dir_all(&sdk_lib)?;

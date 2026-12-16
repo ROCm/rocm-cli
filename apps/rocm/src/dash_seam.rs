@@ -21,6 +21,16 @@ pub(crate) struct BinToolExecutor {
     paths: AppPaths,
 }
 
+/// What the dashboard is shown for a failed call: the whole chain of causes, not
+/// only the outermost context. `to_string()` keeps just that context, which
+/// would drop the cause (a corrupt settings file's path and repair advice, the
+/// reason a build date was refused) from what the operator and the model see.
+/// Every error this seam reports goes through here, so the same refusal reads
+/// the same before and after approval.
+fn failure_text(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
 impl BinToolExecutor {
     pub(crate) const fn new(paths: AppPaths) -> Self {
         Self { paths }
@@ -35,12 +45,12 @@ impl RocmToolExecutor for BinToolExecutor {
             arguments: args.clone(),
         };
         if let Err(e) = chat::validate_chat_tool_call(&call) {
-            return RocmToolOutcome::Error(e.to_string());
+            return RocmToolOutcome::Error(failure_text(&e));
         }
         if chat::chat_tool_call_is_read_only(&call) {
             match chat::run_internal_mcp_call(&self.paths, name, args.clone(), false) {
                 Ok(v) => RocmToolOutcome::Result(v),
-                Err(e) => RocmToolOutcome::Error(e.to_string()),
+                Err(e) => RocmToolOutcome::Error(failure_text(&e)),
             }
         } else {
             match chat::chat_tool_approval_request(&call, None) {
@@ -56,7 +66,7 @@ impl RocmToolExecutor for BinToolExecutor {
                     name: name.to_owned(),
                     arguments: args.clone(),
                 }),
-                Err(e) => RocmToolOutcome::Error(e.to_string()),
+                Err(e) => RocmToolOutcome::Error(failure_text(&e)),
             }
         }
     }
@@ -75,7 +85,7 @@ impl RocmToolExecutor for BinToolExecutor {
         if let Err(e) = chat::validate_chat_tool_call(&call)
             .and_then(|()| chat::validate_model_chosen_tool_call(&call))
         {
-            return RocmToolOutcome::Error(e.to_string());
+            return RocmToolOutcome::Error(failure_text(&e));
         }
         let outcome = self.execute(name, args);
         // The plan for a request the model wrote holds values the model chose
@@ -84,7 +94,7 @@ impl RocmToolExecutor for BinToolExecutor {
             && let RocmToolOutcome::Result(value) = &outcome
             && let Err(e) = chat::validate_model_chosen_plan_result(value)
         {
-            return RocmToolOutcome::Error(e.to_string());
+            return RocmToolOutcome::Error(failure_text(&e));
         }
         outcome
     }
@@ -107,8 +117,11 @@ impl RocmToolExecutor for BinToolExecutor {
             // below, which drives this function against a real `rocm`
             // subprocess that exits non-zero; the collapsing half is pinned by
             // `approved_command_failure_stays_a_collapsed_envelope` in
-            // `crates/rocm-dash-tui/src/app/tool_approval.rs`.
-            Err(e) => RocmToolOutcome::Error(e.to_string()),
+            // `crates/rocm-dash-tui/src/app/tool_approval.rs`. [`failure_text`] renders
+            // the whole chain, so a failure of the capture itself shows its cause
+            // and not only that the program failed to run (`capture_program` in
+            // `rocm-core`'s `command_capture.rs` adds that context).
+            Err(e) => RocmToolOutcome::Error(failure_text(&e)),
         }
     }
 }
@@ -117,31 +130,25 @@ impl RocmToolExecutor for BinToolExecutor {
 mod tests {
     use super::*;
     use rocm_core::AppPaths;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// A hermetic `AppPaths` rooted under the OS temp dir so tests never touch
-    /// real home. Built directly (no env mutation) so it stays unsafe-free and
-    /// safe under test parallelism.
-    fn temp_paths() -> AppPaths {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "rocm-dash-seam-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        AppPaths {
+    /// A hermetic `AppPaths` in a test root outside the checkout, so tests
+    /// never touch the real home. Built directly (no env mutation) so it stays
+    /// unsafe-free and safe under test parallelism. Hold the root for as long
+    /// as the paths are used.
+    fn temp_paths() -> (crate::test_support::TestRoot, AppPaths) {
+        let root = crate::test_support::TestRoot::new("rocm-dash-seam");
+        let paths = AppPaths {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
             cache_dir: root.join("cache"),
-        }
+        };
+        (root, paths)
     }
 
     #[test]
     fn seam_read_only_intent_returns_json() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute("engines", &serde_json::json!({}));
         match outcome {
             RocmToolOutcome::Result(v) => {
@@ -157,9 +164,92 @@ mod tests {
         }
     }
 
+    /// A read-only command that fails reports the cause to the dashboard, not
+    /// only the command that was run: the settings file a corrupt config names,
+    /// and the way to repair it, are what the operator and the model need.
+    #[test]
+    fn seam_read_only_failure_keeps_the_underlying_cause() {
+        let (_root, paths) = temp_paths();
+        let config_path = paths.config_path();
+        std::fs::create_dir_all(config_path.parent().expect("settings file has a folder"))
+            .expect("create the config folder");
+        std::fs::write(&config_path, "{ this is not json").expect("write a corrupt config");
+        let exec = BinToolExecutor::new(paths);
+
+        let outcome = exec.execute(
+            "rocm_command",
+            &serde_json::json!({ "args": ["storage", "report"] }),
+        );
+
+        match outcome {
+            RocmToolOutcome::Error(message) => {
+                assert!(
+                    message.contains("read-only assistant command failed: rocm storage report"),
+                    "the failure does not name the command that ran: {message}"
+                );
+                assert!(
+                    message.contains("Repair that file"),
+                    "the dashboard was not given the cause: {message}"
+                );
+                assert!(
+                    message.contains(&config_path.display().to_string()),
+                    "the settings file the error names is missing: {message}"
+                );
+            }
+            other => panic!("expected Error for a corrupt config, got {other:?}"),
+        }
+    }
+
+    /// An `install_sdk` call with a build date that is not a date, the way the
+    /// seam sees it: the reason is two contexts down, behind "invalid TheRock
+    /// build date".
+    const INVALID_BUILD_DATE_CALL: &str = r#"{"channel":"release","format":"wheel","prefix":"/tmp/therock","build_date":"2025-13-01"}"#;
+
+    /// A call refused by validation, before it is shown for approval, gives the
+    /// dashboard the reason and not only what was refused.
+    #[test]
+    fn seam_validation_failure_keeps_the_underlying_cause() {
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
+        let args: serde_json::Value =
+            serde_json::from_str(INVALID_BUILD_DATE_CALL).expect("the call is JSON");
+
+        for outcome in [
+            exec.execute("install_sdk", &args),
+            exec.execute_model_call("install_sdk", &args),
+        ] {
+            match outcome {
+                RocmToolOutcome::Error(message) => assert!(
+                    message.contains("month must be between 1 and 12"),
+                    "the refusal does not say why: {message}"
+                ),
+                other => panic!("expected Error for an invalid build date, got {other:?}"),
+            }
+        }
+    }
+
+    /// The same refusal on the approved replay reads the same as before
+    /// approval, reason included.
+    #[test]
+    fn seam_approved_replay_failure_keeps_the_underlying_cause() {
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
+        let args: serde_json::Value =
+            serde_json::from_str(INVALID_BUILD_DATE_CALL).expect("the call is JSON");
+
+        match exec.execute_approved("install_sdk", &args) {
+            RocmToolOutcome::Error(message) => assert!(
+                message.contains("month must be between 1 and 12"),
+                "the refusal does not say why: {message}"
+            ),
+            other => panic!("expected Error for an invalid build date, got {other:?}"),
+        }
+    }
+
     #[test]
     fn seam_mutating_intent_returns_approval() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "install_sdk",
             &serde_json::json!({
@@ -193,7 +283,8 @@ mod tests {
     /// plan with nothing unsafe in it is shown.
     #[test]
     fn seam_passes_a_safe_model_call_through_like_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         match exec.execute_model_call("engines", &serde_json::json!({})) {
             RocmToolOutcome::Result(v) => assert!(
                 v.pointer("/structuredContent/engines")
@@ -228,7 +319,8 @@ mod tests {
     /// goes through `execute`) is theirs and is staged for approval.
     #[test]
     fn seam_refuses_a_model_chosen_value_but_not_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let args = serde_json::json!({
             "channel": "release",
             "format": "wheel",
@@ -259,7 +351,8 @@ mod tests {
     /// same request typed by the operator (`/plan`, through `execute`) is not.
     #[test]
     fn seam_refuses_a_plan_for_a_model_request_but_not_the_operators_own() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let args = serde_json::json!({ "request": "install therock into /mnt/R&D/rocm" });
         match exec.execute_model_call("natural_language_plan", &args) {
             RocmToolOutcome::Error(error) => assert!(
@@ -282,7 +375,8 @@ mod tests {
     fn seam_execute_rejects_public_bind_before_approval() {
         // (d) an UNSAFE mutating call fails validation in execute() → Error, NOT
         // ApprovalRequired. The approval modal never opens for a rejected call.
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "0.0.0.0" }),
@@ -295,7 +389,8 @@ mod tests {
 
     #[test]
     fn seam_execute_rejects_cpu_device_before_approval() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "127.0.0.1", "device": "cpu" }),
@@ -314,7 +409,8 @@ mod tests {
     /// which is what an executed command looks like.
     #[test]
     fn seam_rejects_mutating_rocm_command() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
 
         let outcome = exec.execute("rocm_command", &serde_json::json!({ "args": ["serve"] }));
         assert!(
@@ -373,7 +469,9 @@ mod tests {
             return;
         }
 
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute_approved(
             "rocm_command",
             &serde_json::json!({
@@ -429,7 +527,8 @@ mod tests {
     fn seam_execute_approved_rejects_unsafe_call_via_validator() {
         // execute_approved re-validates: a public-bind launch_server is rejected
         // (the validators stay the single gate even on the approved path).
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute_approved(
             "launch_server",
             &serde_json::json!({ "model": "m", "host": "0.0.0.0" }),
@@ -531,7 +630,8 @@ mod tests {
     /// `chat/mcp_bridge.rs`.
     #[test]
     fn seam_approval_card_matches_the_command_approval_runs() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let mut disagreements = Vec::new();
         for (name, payload) in nested_arguments_calls() {
             match exec.execute(name, &payload) {
@@ -559,7 +659,8 @@ mod tests {
     /// test above could pass by refusing every call.
     #[test]
     fn seam_approval_card_matches_the_command_for_plain_calls() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         for (name, mut payload) in nested_arguments_calls() {
             payload
                 .as_object_mut()
@@ -587,7 +688,8 @@ mod tests {
     /// intent assembled some other way still cannot run the inner payload.
     #[test]
     fn seam_refuses_nested_arguments_before_approval_and_on_replay() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         for (name, payload) in nested_arguments_calls() {
             match exec.execute(name, &payload) {
                 RocmToolOutcome::Error(e) => assert!(
@@ -612,7 +714,8 @@ mod tests {
     /// model must describe the call the model made, not an object inside it.
     #[test]
     fn seam_refuses_nested_arguments_on_read_only_tools() {
-        let exec = BinToolExecutor::new(temp_paths());
+        let (_root, paths) = temp_paths();
+        let exec = BinToolExecutor::new(paths);
         let outcome = exec.execute(
             "rocm_command",
             &serde_json::json!({

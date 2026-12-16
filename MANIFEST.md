@@ -9,7 +9,9 @@ SPDX-License-Identifier: MIT
 ## Application
 
 - **Name**: rocm-cli
-- **Version**: 0.1.0
+- **Version**: the version of the release tag this file is published with (the
+  workspace version in `Cargo.toml` is a shared placeholder that no release
+  bumps)
 - **License**: MIT
 - **Copyright**: Copyright Advanced Micro Devices, Inc.
 - **Repository**: https://github.com/ROCm/rocm-cli
@@ -46,8 +48,8 @@ repository.
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 |
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 |
-| apple-native-keyring-store | 1.0.2 | MIT OR Apache-2.0 |
+| anyhow | 1.0.105 | MIT OR Apache-2.0 |
+| apple-native-keyring-store | 1.0.3 | MIT OR Apache-2.0 |
 | approx | 0.5.1 | Apache-2.0 |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
 | as-any | 0.3.2 | MIT OR Apache-2.0 |
@@ -72,6 +74,7 @@ repository.
 | axum | 0.8.9 | MIT |
 | axum-core | 0.5.6 | MIT |
 | backtrace | 0.3.76 | MIT OR Apache-2.0 |
+| base16ct | 1.0.0 | Apache-2.0 OR MIT |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | base64 | 0.23.1 | MIT OR Apache-2.0 |
 | base64ct | 1.8.3 | Apache-2.0 OR MIT |
@@ -80,10 +83,11 @@ repository.
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.0 | MIT OR Apache-2.0 |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 |
+| block-buffer | 0.12.2 | MIT OR Apache-2.0 |
 | block-padding | 0.3.3 | MIT OR Apache-2.0 |
 | blocking | 1.6.2 | Apache-2.0 OR MIT |
-| bollard | 0.21.1 | Apache-2.0 |
-| bollard-stubs | 1.53.1-rc.29.3.1 | Apache-2.0 |
+| bollard | 0.22.0 | Apache-2.0 |
+| bollard-stubs | 1.57.0-rc.29.10.0 | Apache-2.0 |
 | bstr | 1.12.3 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 |
 | by_address | 1.2.1 | MIT OR Apache-2.0 |
@@ -93,19 +97,20 @@ repository.
 | bytes | 1.12.0 | MIT |
 | castaway | 0.2.4 | MIT |
 | cbc | 0.1.2 | MIT OR Apache-2.0 |
-| cc | 1.11.0 | MIT OR Apache-2.0 |
+| cc | 1.13.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.1.1 | MIT |
 | cfg_aliases | 0.2.1 | MIT |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 |
 | chrono | 0.4.45 | MIT OR Apache-2.0 |
 | cipher | 0.4.4 | MIT OR Apache-2.0 |
-| clap | 4.6.7 | MIT OR Apache-2.0 |
-| clap_builder | 4.6.7 | MIT OR Apache-2.0 |
-| clap_complete | 4.6.11 | MIT OR Apache-2.0 |
-| clap_derive | 4.6.7 | MIT OR Apache-2.0 |
+| clap | 4.6.10 | MIT OR Apache-2.0 |
+| clap_builder | 4.6.10 | MIT OR Apache-2.0 |
+| clap_complete | 4.6.12 | MIT OR Apache-2.0 |
+| clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.0 | MIT OR Apache-2.0 |
 | cmake | 0.1.58 | MIT OR Apache-2.0 |
+| cmov | 0.5.4 | Apache-2.0 OR MIT |
 | color-eyre | 0.6.5 | MIT OR Apache-2.0 |
 | color-spantrace | 0.3.0 | MIT OR Apache-2.0 |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 |
@@ -113,12 +118,14 @@ repository.
 | compact_str | 0.9.1 | MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
 | console | 0.16.4 | MIT |
-| const-oid | 0.9.6 | Apache-2.0 OR MIT |
+| const-oid | 0.10.3 | Apache-2.0 OR MIT |
+| constant_time_eq | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | convert_case | 0.10.0 | MIT |
 | core-foundation | 0.9.4 | MIT OR Apache-2.0 |
 | core-foundation | 0.10.1 | MIT OR Apache-2.0 |
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core_detect | 1.0.0 | MIT/Apache-2.0 |
+| cpubits | 0.1.1 | MIT OR Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.0 | MIT OR Apache-2.0 |
@@ -129,10 +136,14 @@ repository.
 | crossbeam-utils | 0.8.21 | MIT OR Apache-2.0 |
 | crossterm | 0.29.0 | MIT |
 | crossterm_winapi | 0.9.1 | MIT |
+| crypto-bigint | 0.7.12 | Apache-2.0 OR MIT |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 |
+| crypto-common | 0.2.2 | MIT OR Apache-2.0 |
+| crypto-primes | 0.7.2 | Apache-2.0 OR MIT |
 | csscolorparser | 0.6.2 | MIT OR Apache-2.0 |
 | csv | 1.4.0 | Unlicense/MIT |
 | csv-core | 0.1.13 | Unlicense/MIT |
+| ctutils | 0.4.9 | Apache-2.0 OR MIT |
 | cucumber | 0.23.0 | MIT OR Apache-2.0 |
 | cucumber-codegen | 0.23.0 | MIT OR Apache-2.0 |
 | cucumber-expressions | 0.5.0 | MIT OR Apache-2.0 |
@@ -143,12 +154,13 @@ repository.
 | deadpool | 0.12.3 | MIT OR Apache-2.0 |
 | deadpool-runtime | 0.1.4 | MIT OR Apache-2.0 |
 | deltae | 0.3.2 | MIT |
-| der | 0.7.10 | Apache-2.0 OR MIT |
+| der | 0.8.3 | Apache-2.0 OR MIT |
 | deranged | 0.5.8 | MIT OR Apache-2.0 |
 | derive-getters | 0.5.0 | MIT |
 | derive_more | 2.1.1 | MIT |
 | derive_more-impl | 2.1.1 | MIT |
 | digest | 0.10.7 | MIT OR Apache-2.0 |
+| digest | 0.11.3 | MIT OR Apache-2.0 |
 | directories | 6.0.0 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
@@ -175,13 +187,13 @@ repository.
 | fastrand | 2.4.1 | Apache-2.0 OR MIT |
 | filedescriptor | 0.8.3 | MIT |
 | filetime | 0.2.29 | MIT/Apache-2.0 |
-| find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
+| find-msvc-tools | 0.1.17 | MIT OR Apache-2.0 |
 | finl_unicode | 1.4.0 | (MIT OR Apache-2.0) AND Unicode-DFS-2016 |
 | fixedbitset | 0.4.2 | MIT/Apache-2.0 |
-| flate2 | 1.1.10 | MIT OR Apache-2.0 |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 |
 | fnv | 1.0.7 | Apache-2.0 / MIT |
 | foldhash | 0.2.0 | Zlib |
-| form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
 | fs_extra | 1.3.0 | MIT |
 | futures | 0.3.34 | MIT OR Apache-2.0 |
 | futures-channel | 0.3.34 | MIT OR Apache-2.0 |
@@ -211,15 +223,17 @@ repository.
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hkdf | 0.12.4 | MIT OR Apache-2.0 |
 | hmac | 0.12.1 | MIT OR Apache-2.0 |
-| http | 1.5.0 | MIT OR Apache-2.0 |
+| hmac | 0.13.0 | MIT OR Apache-2.0 |
+| http | 1.6.0 | MIT OR Apache-2.0 |
 | http-body | 1.0.1 | MIT |
 | http-body-util | 0.1.3 | MIT |
 | http-range-header | 0.4.2 | MIT |
 | httparse | 1.10.1 | MIT OR Apache-2.0 |
 | httpdate | 1.0.3 | MIT OR Apache-2.0 |
 | humantime | 2.4.0 | MIT OR Apache-2.0 |
+| hybrid-array | 0.4.15 | MIT OR Apache-2.0 |
 | hyper | 1.10.1 | MIT |
-| hyper-named-pipe | 0.1.0 | Apache-2.0 |
+| hyper-named-pipe | 0.1.1 | Apache-2.0 |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT |
 | hyper-util | 0.1.20 | MIT |
 | hyperlocal | 0.9.1 | MIT |
@@ -255,7 +269,7 @@ repository.
 | js-sys | 0.3.102 | MIT OR Apache-2.0 |
 | junit-report | 0.9.0 | MIT |
 | kasuari | 0.4.12 | MIT OR Apache-2.0 |
-| keyring-core | 1.0.1 | MIT OR Apache-2.0 |
+| keyring-core | 1.1.0 | MIT OR Apache-2.0 |
 | lab | 0.11.0 | MIT |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
@@ -296,7 +310,6 @@ repository.
 | nu-ansi-term | 0.50.3 | MIT |
 | num | 0.4.3 | MIT OR Apache-2.0 |
 | num-bigint | 0.4.6 | MIT OR Apache-2.0 |
-| num-bigint-dig | 0.8.6 | MIT/Apache-2.0 |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
 | num-derive | 0.4.2 | MIT OR Apache-2.0 |
@@ -309,6 +322,7 @@ repository.
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-io-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | object | 0.37.3 | Apache-2.0 OR MIT |
+| object | 0.41.1 | Apache-2.0 OR MIT |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
 | openssl-probe | 0.1.6 | MIT/Apache-2.0 |
@@ -326,7 +340,7 @@ repository.
 | peg | 0.6.3 | MIT |
 | peg-macros | 0.6.3 | MIT |
 | peg-runtime | 0.6.3 | MIT |
-| pem-rfc7468 | 0.7.0 | Apache-2.0 OR MIT |
+| pem-rfc7468 | 1.0.0 | Apache-2.0 OR MIT |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 |
 | pest | 2.8.6 | MIT OR Apache-2.0 |
 | pest_derive | 2.8.6 | MIT OR Apache-2.0 |
@@ -341,8 +355,8 @@ repository.
 | pin-project-internal | 1.1.13 | Apache-2.0 OR MIT |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | piper | 0.2.5 | MIT OR Apache-2.0 |
-| pkcs1 | 0.7.5 | Apache-2.0 OR MIT |
-| pkcs8 | 0.10.2 | Apache-2.0 OR MIT |
+| pkcs1 | 0.8.0 | Apache-2.0 OR MIT |
+| pkcs8 | 0.11.0 | Apache-2.0 OR MIT |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 |
 | polling | 3.11.0 | Apache-2.0 OR MIT |
 | portable-atomic | 1.13.1 | Apache-2.0 OR MIT |
@@ -358,12 +372,12 @@ repository.
 | quinn | 0.11.11 | MIT OR Apache-2.0 |
 | quinn-proto | 0.11.15 | MIT OR Apache-2.0 |
 | quinn-udp | 0.5.14 | MIT OR Apache-2.0 |
-| quote | 1.0.46 | MIT OR Apache-2.0 |
+| quote | 1.0.47 | MIT OR Apache-2.0 |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | r-efi | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later |
 | rand | 0.8.7 | MIT OR Apache-2.0 |
 | rand | 0.9.5 | MIT OR Apache-2.0 |
-| rand | 0.10.3 | MIT OR Apache-2.0 |
+| rand | 0.10.4 | MIT OR Apache-2.0 |
 | rand_chacha | 0.3.1 | MIT OR Apache-2.0 |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 |
 | rand_core | 0.6.4 | MIT OR Apache-2.0 |
@@ -381,15 +395,15 @@ repository.
 | redox_users | 0.5.2 | MIT |
 | ref-cast | 1.0.25 | MIT OR Apache-2.0 |
 | ref-cast-impl | 1.0.25 | MIT OR Apache-2.0 |
-| regex | 1.13.1 | MIT OR Apache-2.0 |
-| regex-automata | 0.4.18 | MIT OR Apache-2.0 |
-| regex-syntax | 0.8.11 | MIT OR Apache-2.0 |
+| regex | 1.13.2 | MIT OR Apache-2.0 |
+| regex-automata | 0.4.19 | MIT OR Apache-2.0 |
+| regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
 | reqwest | 0.12.28 | MIT OR Apache-2.0 |
 | reqwest | 0.13.4 | MIT OR Apache-2.0 |
 | rig-core | 0.38.1 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
-| rpassword | 7.5.4 | Apache-2.0 |
-| rsa | 0.9.10 | MIT OR Apache-2.0 |
+| rpassword | 7.5.5 | Apache-2.0 |
+| rsa | 0.10.0 | MIT OR Apache-2.0 |
 | rtoolbox | 0.0.5 | Apache-2.0 |
 | rustc-demangle | 0.1.27 | MIT/Apache-2.0 |
 | rustc-hash | 2.1.2 | Apache-2.0 OR MIT |
@@ -421,16 +435,18 @@ repository.
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive_internals | 0.29.1 | MIT OR Apache-2.0 |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.20 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 |
 | serde_with | 3.21.0 | MIT OR Apache-2.0 |
 | serde_with_macros | 3.21.0 | MIT OR Apache-2.0 |
+| serdect | 0.4.3 | Apache-2.0 OR MIT |
 | serial2 | 0.2.37 | BSD-2-Clause OR Apache-2.0 |
 | sha1 | 0.10.6 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 |
 | sharded-slab | 0.1.7 | MIT |
 | shared_library | 0.1.9 | Apache-2.0/MIT |
 | shell-words | 1.1.1 | MIT/Apache-2.0 |
@@ -438,7 +454,7 @@ repository.
 | signal-hook | 0.3.18 | Apache-2.0/MIT |
 | signal-hook-mio | 0.2.5 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
-| signature | 2.2.0 | Apache-2.0 OR MIT |
+| signature | 3.0.0 | Apache-2.0 OR MIT |
 | simd-adler32 | 0.3.9 | MIT |
 | simd_cesu8 | 1.1.1 | Apache-2.0 OR MIT |
 | simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
@@ -448,8 +464,7 @@ repository.
 | smart-default | 0.7.1 | MIT |
 | smawk | 0.3.3 | MIT |
 | socket2 | 0.6.4 | MIT OR Apache-2.0 |
-| spin | 0.9.8 | MIT |
-| spki | 0.7.3 | Apache-2.0 OR MIT |
+| spki | 0.8.1 | Apache-2.0 OR MIT |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
 | strsim | 0.11.1 | MIT |
@@ -459,13 +474,13 @@ repository.
 | symlink | 0.1.0 | MIT/Apache-2.0 |
 | syn | 1.0.109 | MIT OR Apache-2.0 |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
-| syn | 3.0.9 | MIT OR Apache-2.0 |
+| syn | 3.0.10 | MIT OR Apache-2.0 |
 | sync_wrapper | 1.0.2 | Apache-2.0 |
 | synstructure | 0.13.2 | MIT |
 | synthez | 0.4.0 | BlueOak-1.0.0 |
 | synthez-codegen | 0.4.0 | BlueOak-1.0.0 |
 | synthez-core | 0.4.0 | BlueOak-1.0.0 |
-| sysinfo | 0.40.1 | MIT |
+| sysinfo | 0.40.5 | MIT |
 | system-configuration | 0.7.0 | MIT OR Apache-2.0 |
 | system-configuration-sys | 0.6.0 | MIT OR Apache-2.0 |
 | tar | 0.4.46 | MIT OR Apache-2.0 |
@@ -492,10 +507,10 @@ repository.
 | tokio-rustls | 0.26.4 | MIT OR Apache-2.0 |
 | tokio-tungstenite | 0.28.0 | MIT |
 | tokio-util | 0.7.20 | MIT |
-| toml | 1.1.8+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_datetime | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_edit | 0.25.12+spec-1.1.0 | MIT OR Apache-2.0 |
-| toml_parser | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 |
+| toml_parser | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 |
 | toml_writer | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 |
 | tower | 0.5.3 | MIT |
 | tower-http | 0.6.11 | MIT |
@@ -529,7 +544,7 @@ repository.
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
 | untrusted | 0.9.0 | ISC |
 | ureq | 2.12.1 | MIT OR Apache-2.0 |
-| url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.9 | MIT OR Apache-2.0 |
 | utf-8 | 0.7.6 | MIT OR Apache-2.0 |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
@@ -571,6 +586,7 @@ repository.
 | windows-implement | 0.60.2 | MIT OR Apache-2.0 |
 | windows-interface | 0.59.3 | MIT OR Apache-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
+| windows-link | 0.101.0 | MIT OR Apache-2.0 |
 | windows-native-keyring-store | 1.1.0 | MIT OR Apache-2.0 |
 | windows-numerics | 0.3.1 | MIT OR Apache-2.0 |
 | windows-registry | 0.6.1 | MIT OR Apache-2.0 |
@@ -580,6 +596,7 @@ repository.
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 |
 | windows-sys | 0.60.2 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
+| windows-sys | 0.101.0 | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 |
 | windows-targets | 0.53.5 | MIT OR Apache-2.0 |
 | windows-threading | 0.2.1 | MIT OR Apache-2.0 |
@@ -616,10 +633,11 @@ repository.
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.7 | Unicode-3.0 |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.4 | Unicode-3.0 |
 | zerovec | 0.11.6 | Unicode-3.0 |
 | zerovec-derive | 0.11.3 | Unicode-3.0 |
-| zip | 9.3.0 | MIT |
+| zip | 9.9.0 | MIT |
 | zlib-rs | 0.6.7 | Zlib |
 | zmij | 1.0.21 | MIT |
 | zopfli | 0.8.3 | Apache-2.0 |
@@ -647,8 +665,14 @@ toolchain (see `rust-toolchain.toml` for the pinned toolchain version).
 
 ## Runtime-Downloaded Assets
 
-rocm-cli downloads two categories of assets at runtime, on demand, not bundled
-in the repository:
+rocm-cli downloads the assets below at runtime, on demand, not bundled in the
+repository. `cargo test -p xtask` fails when a URL in production Rust code
+names a host, or a GitHub repository, that this section does not name and that
+[`manifest_downloads_contract.rs`](xtask/src/manifest_downloads_contract.rs)
+does not list with the reason it is not a download. That check reads URL
+literals only: a source whose address is assembled at runtime, set by the user
+or a model recipe, or held in a script such as `install.sh` is named here by
+hand.
 
 ### TheRock ROCm SDK
 
@@ -711,8 +735,10 @@ to the rocm-cli managed data directory and is reused for subsequent
 distribution; no Python packages are installed for Lemonade by rocm-cli.
 On Linux/WSL and Windows, `rocm engines install lemonade` may also list
 `https://api.github.com/repos/lemonade-sdk/llama.cpp/releases` (the 30 newest
-releases, one unauthenticated call) while aligning Lemonade's `llamacpp:rocm`
-backend to the active ROCm SDK version; see
+releases, one unauthenticated call, plus one more for the release at
+`.../releases/tags/<tag>` when Lemonade's pinned build is older than those 30)
+while aligning Lemonade's `llamacpp:rocm` backend to the active ROCm SDK
+version; see
 [Lemonade backend alignment on engine install](docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install).
 Lemonade itself then downloads the llama.cpp backend it installs from the
 `lemonade-sdk/llama.cpp` GitHub releases, and the ROCm runtime that backend
@@ -720,14 +746,89 @@ runs on from AMD's ROCm package repository (as Python wheels into a virtual
 environment of Lemonade's own, or as a TheRock tarball); those downloads are
 Lemonade's, not rocm-cli's.
 
+### ComfyUI
+
+When `rocm comfyui install` is run, the CLI downloads the ComfyUI source as a
+tarball of the upstream `master` branch from
+`https://github.com/comfyanonymous/ComfyUI/archive/refs/heads/master.tar.gz`
+and extracts it into the rocm-cli managed data directory. The Python packages
+named in its `requirements.txt`, except `torch`, `torchvision` and `torchaudio`
+(which stay at the runtime's installed versions), are then installed through
+`uv`. Packages come from `uv`'s default package index, public PyPI unless the
+user's `uv` configuration says otherwise, and from any other index or direct
+URL that the downloaded `requirements.txt` names, which rocm-cli passes on
+without checking. The archive is not
+pinned to a tag or commit, so its content changes whenever upstream's `master`
+does, and rocm-cli checks no digest or signature of it. A copy already
+downloaded into the managed `downloads` directory is reused instead of fetched
+again.
+
+### AIM Engine Container Images
+
+The AIM engine runs each model in a container image that Docker pulls on first
+use (`docker pull`) when the image is not already present. A bare image name
+resolves to the `amdenterpriseai` organization on Docker Hub; a full reference
+names its own registry. rocm-cli passes the reference to Docker and does not
+verify the image itself: integrity is whatever Docker verifies, which is the
+content digest of the layers, and a reference that carries an `@sha256:` digest
+pins the image. Before a pull, the engine may also read the image's metadata
+from Docker Hub's registry API (`https://registry-1.docker.io`, with an
+anonymous pull token from `https://auth.docker.io`) as a best-effort hint, and
+ignores a failure to do so.
+
 ### Engine-Specific Python Dependencies
 
 The vLLM engine manages Python packages through the `uv` binary described
 above, installed from the TheRock PyPI index and, where applicable, from public
-PyPI (`https://pypi.org`). No Python packages are bundled in the repository. The
-vLLM engine can also record an externally-provided runtime supplied by the user
-instead of installing one. Lemonade ships as a self-contained embeddable
-distribution and installs no Python packages through rocm-cli.
+PyPI (`https://pypi.org`). The vLLM wheels themselves are resolved from
+`https://wheels.vllm.ai/rocm`, and, for the ROCm lines that use live wheel
+discovery, from AMD's framework indexes at `https://rocm.frameworks.amd.com`
+and `https://rocm.frameworks-prereleases.amd.com`. No Python packages are
+bundled in the repository. The vLLM engine can also record an
+externally-provided runtime supplied by the user instead of installing one.
+Lemonade ships as a self-contained embeddable distribution and installs no
+Python packages through rocm-cli.
+
+### Model Files
+
+Models come from Hugging Face (`https://huggingface.co`, or the mirror named in
+`HF_ENDPOINT`). When a model reference names a GGUF file, the CLI reads only the
+file's header, with HTTP range requests, to estimate whether it fits the host;
+it does not download the weights for that. The `prefetch_artifact` tool of the
+daemon downloads a model artifact only with approval, and refuses one whose
+recipe carries no sha256, which the download then checks. A recipe whose source
+policy is `direct_https_sha256` may name any HTTPS address for its artifact; the
+checksum is the only integrity check there too. A recipe that declares no
+source policy may name an HTTP or HTTPS address for its artifact, and its
+download still requires the recipe's sha256 and size.
+
+### Driver Packages
+
+`rocm install driver` prints a plan and runs it only with `--yes`. On Linux the
+plan adds AMD's driver package repository at `https://repo.radeon.com`, with its
+signing key from the same host, to the system's package manager. On WSL it
+downloads the `librocdxg` package from the `ROCm/librocdxg` GitHub releases
+(`https://github.com/ROCm/librocdxg/releases/`) and installs it only after its
+sha256 matches the digest pinned in the CLI or supplied through
+`ROCM_CLI_ROCDXG_SHA256`; `ROCM_CLI_ROCDXG_ALLOW_UNVERIFIED` opts out of that
+check.
+
+### Remote Provisioning
+
+When `rocm remote` puts the CLI on another machine, that machine fetches the
+project's installer script,
+`https://raw.githubusercontent.com/ROCm/rocm-cli/main/install.sh`, with `curl`
+and runs it. The script is the one in this repository's `main` branch, not one
+pinned to the running CLI's release. It downloads the release archive, its
+`.sha256` sidecar and its `.sig` signature from the GitHub releases of this
+repository (`https://github.com/ROCm/rocm-cli/releases/`) and checks the
+checksum and, against the release public key pinned in the script, the
+signature, on the remote. The exception is a `pr-<number>` channel, which
+installs the unsigned bundle CI built for a pull request instead, with no
+signature check unless a key is supplied. When that command fails for any
+reason on a release channel, the CLI fetches a release artifact for the
+remote's platform itself and pushes it, with the installer copy embedded in the
+binary; a `pr-<number>` channel has no such fallback.
 
 ## Repository Structure Notes
 

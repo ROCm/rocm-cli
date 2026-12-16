@@ -102,7 +102,10 @@ pub(super) fn open_overlay_for_focus(
             Vec::new()
         }
         Focus::Serve => {
-            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState::focused_host());
+            state.serve_wizard = Some(crate::ui::serve_wizard::ServeWizardState {
+                unavailable_engines: state.unavailable_engines.clone(),
+                ..crate::ui::serve_wizard::ServeWizardState::focused_host()
+            });
             Vec::new()
         }
         Focus::Examine => {

@@ -931,7 +931,7 @@ fn ensure_default_engine(
         // which the report then shows as not applicable, rather than running
         // each into the same refusal.
         let reason = format!(
-            "{engine} publishes no build for this unpinned nightly SDK yet, so `rocm engines \
+            "{engine} has no install route for this unpinned nightly SDK yet, so `rocm engines \
              install {engine}` refuses it"
         );
         println!("::notice::pre-warm: {reason}; its scenarios are not applicable on this lane");
@@ -977,15 +977,15 @@ fn write_engine_marker(runtimes_dir: &Path, reason: &str) -> Result<()> {
 /// refusing an UNPINNED nightly SDK because its major release has no static
 /// build pin (`engines/vllm/src/wheel_builds.rs`).
 ///
-/// Narrow on purpose, and temporary: nightly SDKs carry a 10.3 version, vLLM
-/// has no 10.3 wheels, and the discover table in
+/// Narrow on purpose, and temporary: nightly SDKs carry a 10.3 version, no 10.3
+/// vLLM build has been verified for the nightly SDK, and the discover table in
 /// `engines/vllm/src/discover_builds.rs` has no row for it (its newest is 10.2), so
 /// the refusal has hit every MI lane's nightly channel since #1033 pointed the
 /// unpinned nightly at the nightly index. REMOVE this, the marker and its
-/// reader once vLLM wheels for the 10.3 SDK are published and that table has a
-/// 10.3 row; from then on the same refusal is a real failure again. A pin
-/// (`--version`/`--build-date`) is a request for one exact SDK, so a refusal of
-/// it stays fatal, as does any other engine's or any other reason.
+/// reader once that table has a 10.3 row; from then on the same refusal is a
+/// real failure again. A pin (`--version`/`--build-date`) is a request for one
+/// exact SDK, so a refusal of it stays fatal, as does any other engine's or any
+/// other reason.
 fn engine_is_not_applicable(engine: &str, channel: &str, pin: Option<&str>, stderr: &str) -> bool {
     engine == "vllm"
         && channel == "nightly"

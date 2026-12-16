@@ -72,6 +72,9 @@ Feature: Working with GPU machines over a private network
   # A working daemon is not enough on its own: the self-hosted GPU runners have
   # one but cannot reach the package mirror the fixture image builds from, so
   # they skip these rather than failing on an image they could never build.
+  # Locally: `E2E_INCLUDE_DOCKER=1 cargo xtask e2e`; on a network that
+  # intercepts TLS, set ROCM_TEST_APK_REPOS to plain-HTTP Alpine mirrors
+  # (`--repository http://dl-cdn.alpinelinux.org/alpine/v3.20/main ...`).
 
   @id:remote-serve-publishes-endpoint @requires-docker
   Scenario: remote-10 - Serving a model on another machine gives back a usable endpoint
@@ -146,7 +149,9 @@ Feature: Working with GPU machines over a private network
 
   # The same refusal without a machine: a record already on disk that names a
   # remote command this tool never writes. Runs on every lane, because nothing
-  # here reaches the network.
+  # here reaches the network. Refusing records and session directories owned by
+  # another user is unit-tested only: a scenario cannot create a file another
+  # user owns without privileges.
   @id:remote-status-counts-refused-record
   Scenario: remote-17 - A refused session record is counted, not reported as no sessions
     Given a session record on this machine that names a remote command this tool never writes
@@ -195,3 +200,15 @@ Feature: Working with GPU machines over a private network
     When the user asks to stop the session on that machine by the name "gpu-box.example-tailnet.ts.net"
     Then the user is told "gpu-box.example-tailnet.ts.net" also matches the refused record
     And both session records are left in place
+
+  # `remote doctor` changes nothing, but it opens an ssh session to a machine
+  # the model named, so the assistant has to be approved before it runs it. Called
+  # here without approval, through the hidden `rocm mcp-call` the chat and the
+  # dashboard use for the assistant's `rocm_command` tool, it is refused. That
+  # `remote targets` and `remote status` are still read-only for the classifiers
+  # and not run by the assistant is held by the table in
+  # `apps/rocm/src/tool_policy.rs`, not by a scenario.
+  @id:remote-assistant-doctor-needs-approval
+  Scenario: remote-23 - The assistant has to be approved before it checks a remote machine
+    When the assistant asks to check the health of a remote machine
+    Then the call is refused as needing approval

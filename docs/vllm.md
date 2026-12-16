@@ -6,12 +6,14 @@ SPDX-License-Identifier: MIT
 
 # vLLM adapter
 
-`rocm-engine-vllm` is a first-party adapter around an existing vLLM
-installation. It is intended for Linux and WSL ROCm GPU serving.
+`rocm-engine-vllm` is a first-party adapter for vLLM. It is intended for Linux
+and WSL ROCm GPU serving.
 
-The adapter does not install vLLM automatically and does not run CPU mode.
-Install or build vLLM in a ROCm-capable Python environment first, then make the
-`vllm` command visible to ROCm CLI.
+`rocm engines install vllm` installs vLLM into a ROCm CLI-managed runtime.
+`rocm serve --engine vllm` never installs it, and the adapter does not run CPU
+mode. To serve with a vLLM that you installed or built yourself, make the
+`vllm` command visible to ROCm CLI: put it on `PATH`, or set
+`ROCM_CLI_VLLM_COMMAND` or `ROCM_CLI_VLLM_PYTHON`.
 
 Native Windows vLLM serving is skipped in this adapter. On native Windows,
 `rocm serve --engine vllm`, `rocm engines install vllm` and
@@ -19,6 +21,21 @@ Native Windows vLLM serving is skipped in this adapter. On native Windows,
 runtime check, download, or launch; `rocm engines list` shows the same decision
 as `runtime: unsupported_native_windows`. Use WSL or Linux for vLLM ROCm
 serving, or the Lemonade engine (`--engine lemonade`). No CPU fallback is used.
+
+The `rocm dash` serve wizard honours the same decision rather than offering a
+choice the launch would then refuse. Its model picker marks a recipe this host
+cannot serve, sorts it below the servable ones, and names the reason instead of
+a preferred engine; choosing one explains why rather than staging a launch. Its
+Engine field still lists every engine, but a gated one shows `unavailable: …`
+and Launch refuses with the same WSL-or-Linux guidance. Which recipes those are
+is not read off the catalog's `preferred_engines`: the wizard asks the same
+resolver `rocm serve` uses, so a recipe listing `aim` then `vllm` — which falls
+past both on native Windows and lands on Lemonade — stays available.
+
+That verdict is taken once, when the dash starts. The host's OS cannot change
+under it, but a configured `default_engine` can: setting one from the dash's
+own engine manager does not re-mark the list, so restart `rocm dash` after
+changing it to see the result.
 
 On Linux and WSL, an installed vLLM is also checked by importing its compiled
 extensions (`vllm._C`, `vllm._rocm_C`, `vllm._C_stable_libtorch`) after `torch`,
@@ -32,10 +49,13 @@ best-effort and reports nothing when it cannot run (a vLLM found through
 `torch` that does not import, a probe that fails for another reason
 or exceeds one minute); an extension absent from the wheel is not a failure.
 
-For ROCm CLI-managed TheRock runtimes, prefer building vLLM from source against
-the existing TheRock PyTorch stack. A prebuilt vLLM ROCm wheel can replace the
-TheRock torch packages or target a different ROCm soname set; that is not a
-valid no-fallback setup for ROCm CLI GPU serving.
+If you install vLLM into a ROCm CLI-managed TheRock runtime yourself instead of
+with `rocm engines install vllm`, build it from source against that runtime's
+TheRock PyTorch stack. A prebuilt vLLM ROCm wheel that you install by hand can
+replace the TheRock torch packages or target a different ROCm soname set; that
+is not a valid no-fallback setup for ROCm CLI GPU serving.
+`rocm engines install vllm` handles the torch packages itself (see "Torch
+alignment on engine install").
 
 Building from source compiles HIP sources, so it needs the ROCm compiler
 toolchain. That is opt-in: install the runtime with `rocm install sdk --devel`,
@@ -131,13 +151,14 @@ discover through *different* rows, each pinning its own vLLM minor. `10.0.0` rea
 vLLM from the production index; `10.1.0` and `10.2.0` read it from a separate
 staging host, where AMD stages their vLLM builds.
 
-The `10.0.0` and `10.1.0` rows take their torch stack from the stable `whl-next`
-index, which is also where `rocm install sdk` resolves those SDKs' own
-`+rocmX.Y` torch from. For those two rows vLLM's discovery is independent of the
-SDK install: it resolves its own torch, torchvision, and torchaudio pins fresh
-from the row's own static version prefixes, instead of reusing what the SDK
-install resolved. The SDK install might have resolved a different torch version
-than the row pins.
+The `10.0.0` row takes its torch stack from the stable `whl-next` index.
+
+The `10.1.0` row does not discover its torch stack by series anymore. It keeps
+the torch, torchvision and torchaudio the SDK install already resolved, checks
+them against the row's series and the SDK's ROCm line, and then realigns to
+those exact builds from the index the runtime manifest recorded. When no
+manifest for the SDK's interpreter recorded an index, it falls back to the
+row's stable `whl-next` index.
 
 The `10.2.0` row does not discover its torch stack. It keeps the torch,
 torchvision and torchaudio the SDK install already resolved (`torch 2.14.*`,
@@ -159,7 +180,9 @@ The row has been installed and imported (`import vllm._C`) against a 10.2 SDK.
 A GPU serve has been run on WSL2 only, with the runtime linked to its own
 `librocdxg.so`, and never against a release SDK. The 10.2 vLLM wheel is
 published for `linux_x86_64` only. The nightly channel resolves to ROCm 10.3,
-which has no vLLM build and no row.
+which has no row, so vLLM does not install on it. The staging host does publish
+10.3 vLLM builds (`.rocm103`), in the same `0.32` series as the 10.2 ones
+(`.rocm102`).
 
 One value flows the other way. A row's exact torchaudio pin, where it has one
 instead of a series, is also the hardware-verified build `rocm install sdk` pins
@@ -182,6 +205,23 @@ Every resolved pin that carries a `+rocmX.Y` local version is checked against
 the SDK's own major.minor before installing, so an index that happens to serve
 more than one ROCm line at once cannot silently install the wrong line's wheel
 onto this SDK.
+
+For `vllm`, the series match takes the highest version in the series, which
+can be a build for another ROCm line when one index serves two lines in one
+series. When the build that discovery finds names another ROCm line, the
+installer excludes that exact build (`vllm==<series>.*,!=<version>+<local>`)
+and asks again, until it finds a build for the SDK's own line. A build found
+that way whose local version names no ROCm line (a plain, `+cpu` or git-only
+build) is refused rather than installed. The install output notes the builds it
+skipped. Past a fixed number of exclusions it stops, and the error still names
+the cross-line build. When nothing for the SDK's line is left in the series,
+the error lists the builds it excluded, followed by `uv`'s own error.
+
+For `flash-attn` and `amd-aiter`, when discovery sees a pin whose
+`+rocmX.Y` local tag names another ROCm line but the same index also serves a
+plain wheel for that release, the installer retries that release as
+`pkg===<release>` (no local tag) from the same index and uses it if it matches.
+If that retry is unavailable, the original cross-line pin is still refused.
 
 If AMD's index has no compatible build for a package, the resolver fails and the
 install fails instead of falling back to an unpinned or CPU install.
@@ -237,6 +277,23 @@ The check has two side effects:
   left as it is.
 
 The probe and the upgrade each have a five-minute timeout.
+
+When the install discovered a `flash-attn` build (including the plain wheel
+that replaces a cross-line one), it then checks that the wheel loads. The
+check runs in the runtime's own interpreter, under the environment the server
+is launched with. It imports `flash_attn_2_cuda` and runs a small fp16
+`flash_attn_func` forward on a visible GPU. An import or forward that fails
+fails the install, and the message names the wheel file. The index serves
+`flash-attn` without a ROCm local version, so a rebuild of the same release
+replaces the wheel under the same name; this check is what notices one that no
+longer loads. The same check runs on a repeat `rocm engines install vllm`
+against a runtime on a discovery line that needs no install, so a wheel that
+failed once is not reported as installed on the next run. With no GPU visible, or a torch that does not import, the
+install keeps going with a warning that the wheel was not exercised. The
+check never runs the forward on the CPU. The install warnings also name the
+wheel file, the sha256 the index lists for that file (or why it is
+unavailable), and whether the version carries a ROCm tag. The check pins no
+hash and refuses no wheel.
 
 `flash-attn` and `amd-aiter` are the exception to the per-package series match
 above. The vLLM wheel declares the exact builds of both that it was built
@@ -307,32 +364,32 @@ Useful checks:
 rocm-engine-vllm detect
 rocm-engine-vllm capabilities
 rocm-engine-vllm resolve-model Qwen/Qwen3.5-4B --device-policy gpu_required
-python scripts/vllm_therock_gpu_test.py --self-test
 ```
 
 ## GPU acceptance check
 
-Run the acceptance script against a built adapter:
+On a Linux or WSL host with a GPU and a ROCm CLI-managed TheRock runtime that
+has vLLM installed, run the nightly scenario that serves a model and inspects
+the running server:
 
 ```bash
-python3 scripts/vllm_therock_gpu_test.py \
-  --engine target/debug/rocm-engine-vllm \
-  --model facebook/opt-125m
+E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n serve-88
 ```
 
-The acceptance script is Linux or WSL only. It does the following:
+The scenario is `serve-88` in `tests/e2e-cucumber/features/model_serving.feature`.
+It does the following:
 
-- Requires vLLM to be discoverable through a ROCm CLI-managed TheRock runtime
-  manifest.
-- Launches with `gpu_required`.
-- Checks `/health` and `/v1/completions`.
-- Verifies that loaded ROCm libraries come from the managed TheRock SDK wheel
-  directories.
-- Rejects external vLLM command overrides.
-- Does not allow CPU fallback.
+- Serves a model on the GPU through `rocm serve` with the active runtime.
+- Reads the running vLLM server's process from `rocm services list --json` and
+  the engine state file it points at.
+- Checks that the server process environment points at the managed TheRock SDK
+  and carries the runtime id the service was started for.
+- Checks that the ROCm libraries the server process loaded (the HIP runtime and
+  the BLAS libraries) come from the managed SDK directories.
 
-The script defaults to the active exact runtime key. If you pass `--runtime-id`,
-use an exact runtime key or an unambiguous runtime id.
+Whether the server answers `/health` and a completion request is covered by the
+other serving scenarios, and the GPU-required policy (no CPU fallback) by the
+engine's own tests; this scenario adds the process-level checks.
 
 ### Source build notes
 
@@ -384,9 +441,10 @@ vLLM claims a fixed fraction of each GPU's **total** video RAM (VRAM) for
 weights plus KV cache. The fraction is not based on the free VRAM, and it is not
 scaled to the model. On a large card, a small model therefore still reserves a large slice.
 
-ROCm CLI sets no `--gpu-memory-utilization` of its own, so vLLM's own default
-applies unless a value comes from somewhere else: either a model's catalog
-recipe or, taking precedence over it, the flag below:
+ROCm CLI sets no `--gpu-memory-utilization` of its own on a discrete GPU, so
+vLLM's own default applies unless a value comes from somewhere else: either a
+model's catalog recipe or, taking precedence over it, the flag below. The one
+exception is an APU whose GPU shares system memory, described next:
 
 ```bash
 rocm serve <model> --engine vllm --gpu-memory-utilization 0.3 --managed
@@ -399,8 +457,80 @@ serve output, for other engines. An out-of-range or unparsable value fails the
 command instead of falling back silently.
 
 Earlier releases pinned this to `0.80` to leave display or WSL headroom. That
-pin is gone, so an unchanged command now reserves vLLM's own (higher) default.
-Pass `--gpu-memory-utilization 0.8` to restore the previous reservation.
+pin is gone, so on a discrete GPU an unchanged command now reserves vLLM's own
+(higher) default; on an APU it reserves 0.3 (see below). Pass
+`--gpu-memory-utilization 0.8` to restore the previous reservation.
+
+### APUs whose GPU shares system memory
+
+On a unified-memory APU (Strix Halo, for example) vLLM's default is a share of
+the machine's memory, not of a card's own: on a 108 GiB device it sized a ~98 GiB
+KV cache for a 0.6B model, and on a Strix Halo under WSL2 that crashed the engine
+during startup in 3 of 4 runs at the default, with
+`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (see
+[#1132](https://github.com/ROCm/rocm-cli/issues/1132)). The same host served in both
+runs it was given `--gpu-memory-utilization 0.3`. That is one report, the one
+[GPU memory faults while the KV cache is filled](#gpu-memory-faults-while-the-kv-cache-is-filled)
+describes below: its "three of three later runs" are three of those four, the
+fourth being an earlier immediate retry that passed.
+
+So when the host's GPU is an APU part and you pass no `--gpu-memory-utilization`
+(and the model's recipe sets none), `rocm serve` starts vLLM with 0.3 and prints
+a `note:` saying it did. This is a workaround for that fault, not a tuned value:
+the fault is not proven to depend on the size, and 0.3 is the only fraction that
+was reported to work. Pass `--gpu-memory-utilization 0.8` (or any fraction in
+`(0, 1]`) to choose your own; an explicit value is never changed.
+
+The reservation covers the weights plus the KV cache, so 0.3 of the machine's
+memory is also a ceiling on the model: a model larger than that share (a 32B
+FP8 model on a 108 GiB pool, for example) fails to start under the default.
+Raise the value with `--gpu-memory-utilization` for such a model; the `note:`
+`rocm serve` prints about the default says so. The out-of-memory advice shown
+after a failed start follows what the launch ran with: for a launch that
+`rocm serve` limited to 0.3 it says so and suggests a value below 0.3, or freeing
+memory other applications hold, instead of describing vLLM's own ~90% default.
+
+A vLLM server for the same model that is already running with the recipe you
+ask for, for example one started before this default existed, is reused as it is:
+the default is not added to the request, so it cannot make `rocm serve` refuse
+the running server over "different serve options". Whether the default is added
+is settled from the matching server the launch finds while it holds the launch
+lock, in the same step that decides between reusing a server and spawning one
+(`apps/rocm/src/service_launch/launch_recipe.rs`), and not from an earlier look: a server that
+exits after `rocm serve` starts but before the lock is taken does not cost the
+new launch its default.
+
+It applies only when `rocm serve` can attribute the APU to the server's GPU. The
+host's one detected target names a part (the lowest-numbered GPU in the kernel's
+compute topology, read without any GPU visibility mask), not necessarily the GPU
+the server will use, so the default is not applied, and vLLM keeps its own, in
+either of these cases:
+
+- More than one GPU is usable (a discrete GPU beside the APU). "Usable" is
+  `rocm_core::usable_amd_gpu_indices`: the GPUs in the kernel's compute topology
+  after the visibility mask. Pinning the launch with `--gpu <index>` does not
+  change the count: on a host with an APU and a discrete card and no mask, that
+  launch keeps vLLM's default even when the index is the APU's, because nothing
+  here says which of the usable GPUs the detected target names.
+- `HIP_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` is set, whatever it leaves.
+  On an APU beside a discrete card, a mask keeping only the discrete card also
+  leaves one usable GPU while the target still names the APU, so one GPU after the
+  mask does not say which GPU it is, and applying the default would cap a discrete
+  card at the APU's share. Telling the two apart would mean re-applying the mask to
+  the topology in HIP order, which `rocm serve` does not do. The cost is that an
+  APU-only host that sets a mask keeps vLLM's default too; pass
+  `--gpu-memory-utilization` there to choose a value.
+
+When the usable set cannot be read at all and no mask is set, it counts as one GPU
+and the default is applied: `rocm serve` fails open there, because the APU target
+is then the only evidence it has. In practice that is a Linux host whose kernel
+compute topology and DRM devices are both unreadable. Native Windows, the other
+platform without the topology, does not reach this decision: `rocm serve` refuses
+vLLM there before the usable GPUs are read, and WSL2 reads them through its own
+probe.
+
+The default is also not added when the model's catalog recipe already sets
+`--gpu-memory-utilization`: the recipe's value is kept, as an explicit flag's is.
 
 ### Shared or busy GPUs
 
@@ -423,7 +553,17 @@ a tiny model. ROCm CLI helps in three ways:
 - **Out-of-memory (OOM) failures hint the workaround.** When a startup failure log shows an
   out-of-memory error, the failure message suggests retrying with a smaller
   reservation, such as `--gpu-memory-utilization 0.5`, or targeting a less busy
-  GPU with `--gpu <index>`. It also points to `rocm diagnose --symptom '<the
+  GPU with `--gpu <index>`. That wording is for a launch on vLLM's own default
+  reservation. A launch that carried a reservation is told the fraction it had
+  and to go below it. The summary `rocm serve` prints says that `rocm-cli`
+  applied the fraction when it did so itself on a GPU that shares system memory,
+  once, in the note announcing the default, which its out-of-memory note then
+  does not repeat;
+  the vLLM engine's own failure message reads only its argv and cannot tell a
+  default from a chosen value, so it states that the launch ran with the fraction
+  and not who chose it. `rocm diagnose`, which reads a
+  pasted error and not a launch, adds that on such a GPU `rocm serve` already
+  reserves 0.3. It also points to `rocm diagnose --symptom '<the
   error>'` for the full conditional remediation (busy GPU versus a model that
   does not fit). "Shows an out-of-memory error" means a line carrying an allocator-shaped
   signature: `HIP out of memory`, `CUDA out of memory`, `hipErrorOutOfMemory`,
@@ -591,6 +731,101 @@ On Linux and WSL that command matches `fix-23-vllm-extension-load`. The fix is
 print-only: `rocm fix` prints a plan that imports each extension inside
 `rocm engines shell vllm` to name the one that fails and why, and does not
 change anything.
+
+## Fatal engine errors during startup
+
+vLLM's API-server process stays alive and silent after its engine core dies, so
+a readiness wait that only watched the process would find out at its timeout.
+The engine's readiness wait follows the startup log too and stops at the first
+line that contains one of these, compared without regard to case (the list is
+`FATAL_STARTUP_MARKERS` in
+`crates/rocm-core/src/vllm_fatal.rs`; this is the one place
+the user-facing docs spell it out):
+
+- `EngineCore failed to start`, the wrapper vLLM logs when the engine core gives up
+- `HSA_STATUS_ERROR_`
+- `GPU stall detected`
+- `hipErrorIllegalAddress`
+- `illegal memory access`
+
+The line named is the first one that carries one of the four specific markers,
+wherever the wrapper is: vLLM logs the wrapper with `logger.exception`, which
+writes it before the traceback, so for a fault raised as a Python exception the
+cause (for example `RuntimeError: HIP error: hipErrorIllegalAddress`) comes after
+the wrapper, while a fault the GPU runtime aborts on is printed before it. The
+wrapper is named only when no other marker is in the log. The wait therefore
+holds a wrapper found with no cause beside it for one more poll, to give the
+traceback that follows it the chance to arrive, before it names the wrapper. A
+line longer than 300 characters is cut. The `Detected a fatal engine error (` message
+the wait fails with, which the supervisor writes back into the same log, is not
+read as a second failure.
+
+The line is matched as a substring with no log-level check, so a line that
+carries one of those strings from a launch that would have recovered also ends
+the wait. The wrapper marker covers any engine core death, not only a GPU fault.
+
+The engine's wait stops within its 500 ms poll of the line (a wrapper alone one
+poll later). `rocm serve --wait` does not see it that fast: it checks that the
+server is still running only between its 45-second readiness passes, so its
+failure can arrive up to about 45 seconds after the line.
+
+When the launch failed to become ready, `rocm serve` adds a note quoting that
+line, saying the server cannot recover so a longer wait or readiness timeout will
+not help, and pointing at `rocm examine` for the GPU and driver state. A
+`--wait` that ends on the server's death then omits the readiness-timeout advice
+it gives for other deaths. The note shares the memory note's gates (vLLM, this
+invocation launched the process, the line within the log tail it reads) and is
+printed instead of it: a log with an allocator failure (see
+[GPU memory](#gpu-memory)) gets the memory note, and its `--wait` failure keeps
+the readiness-timeout advice, even though the engine core also logs the wrapper
+after it. That advice is the wording every `--wait` death had before the fatal
+note existed; the memory note beside it names the fix for that death.
+
+The deployment summary that `rocm serve` prints for a launch that is not ready
+carries the note in place of its generic "may still be loading" explanation,
+which tells the user the server may recover: a launch whose log says what it died
+of is not still loading. Its heading and `status` row say so too, reading
+`Deployment summary (failed to start)` and `failed to start` rather than
+`not ready yet` and `starting`. This holds for the memory note too. A `--wait` on a
+server an earlier `rocm serve` launched names no cause when it dies, because the
+note is attributed only to the invocation that launched the process.
+
+## GPU memory faults while the KV cache is filled
+
+On a unified-memory GPU such as Strix Halo, vLLM's default reservation is a large
+share of the machine's memory: about 98 GiB of KV cache on a 108 GiB device, for a
+0.6B model. On one WSL2/ROCDXG host with a ROCm 10.2 nightly runtime, that fill
+intermittently crashed the engine right after `GPU KV cache size: ...`, with
+`GPU stall detected ... possible device memory fault`,
+`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` in the KV-cache zero fill and
+`torch.AcceleratorError: illegal memory access` in `create_kv_cache_views`.
+Three of three later runs failed at the default (an earlier immediate retry had
+passed, so 3 of 4 in all) and two of two passed with
+`--gpu-memory-utilization 0.3`. This is the report that [APUs whose GPU shares
+system memory](#apus-whose-gpu-shares-system-memory) turns into a default. The
+cause is not established; it is thought to be
+in the runtime's memory mapping or the torch/HIP build, not in rocm-cli.
+
+The `GPU stall detected`, `HSA_STATUS_ERROR_` and `illegal memory access` lines are
+also among the markers that end `rocm serve`'s readiness wait early (see [Fatal engine errors during startup](#fatal-engine-errors-during-startup)),
+so a launch that hits this fault fails with the named line instead of at its timeout.
+
+`rocm diagnose --symptom '<those lines>'` matches `fix-24-vllm-gpu-memory-fault`
+on Linux and WSL. The text must also identify vLLM (the word `vllm`, the
+`EngineCore` process prefix, or `create_kv_cache_views`), because the HSA and
+torch lines on their own are what any ROCm program prints when it faults. Naming
+the engine with `--engine vllm` stands in for that text on this entry, as it does
+on `fix-16-vllm-oom`: you have said the paste is vLLM's, so the fault line alone is
+enough. It does not on `fix-23-vllm-extension-load`. Without `--engine`, the word
+is looked for anywhere in the paste, not on the fault line itself, so a paste that
+mentions vLLM and also holds another program's fault gets the same verdict. The fix
+is print-only: `rocm fix fix-24-vllm-gpu-memory-fault` prints
+`rocm serve <model> --engine vllm --gpu-memory-utilization 0.3` and changes
+nothing. That is a workaround that asks for less memory. On a GPU that shares
+system memory `rocm serve` already applies 0.3 when you chose no value, so there
+the plan also prints a command with a smaller fraction to try. If the engine still
+faults at a small value, the fault is below vLLM, so report it with the runtime
+version and the full log.
 
 ## Tool calling
 

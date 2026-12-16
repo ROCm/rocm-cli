@@ -108,9 +108,18 @@ pub(crate) fn prepare_llamacpp_backend_for_active_rocm(
                 target_version,
                 pinned_version,
                 disabled,
-                try_llamacpp_backend_alignment,
+                |manifest, target_version, force_reinstall, attempt_label| {
+                    try_llamacpp_backend_alignment(
+                        manifest,
+                        target_version,
+                        force_reinstall,
+                        attempt_label,
+                        install_best_llamacpp_backend,
+                        &mut |message| eprintln!("Warning: {message}"),
+                    )
+                },
                 install_best_llamacpp_backend,
-                newest_llamacpp_rocm_stable_tag_for,
+                llamacpp_builds_for,
                 SystemTime::now,
                 &mut |message| eprintln!("Warning: {message}"),
             )
@@ -302,7 +311,9 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 
 /// Install the backend `backend_versions.json` already pins. When that fails,
 /// put the pin file back to what the embeddable ships and install once more
-/// against it.
+/// against it, unless the install client reports that it failed after Lemonade said
+/// it was complete: a second request for the same backend can then be answered as
+/// done from the runtime already in place, so the failure is returned as it is.
 ///
 /// This is the recovery for a pin an earlier alignment kept and that can no
 /// longer be installed. It is deliberately a no-op when the file already holds
@@ -351,9 +362,10 @@ fn prepare_llamacpp_backend_for_active_rocm_impl(
 ///   user can act on;
 /// - a failed retry reports the retry's error (the first error was already
 ///   printed in the warning), puts the backend directories back, and puts the
-///   previous pin file back. Any install failure starts a restore, including a
-///   transient network or disk error, so a pin that was fine must not stay
-///   discarded by a retry that failed for another reason.
+///   previous pin file back. Any install failure but the after-`complete` one
+///   starts a restore, including a transient network or disk error, so a pin
+///   that was fine must not stay discarded by a retry that failed for another
+///   reason.
 ///
 /// `warn` receives each message printed to the user, so the message and the
 /// resulting pin-file state are asserted together in the tests.
@@ -367,6 +379,20 @@ fn install_pinned_backend_or_restore_packaged_pins(
     let Err(install_error) = fallback_install(manifest, false) else {
         return Ok(None);
     };
+    // The install client says a second request for the same backend can be answered
+    // as done for an install that failed after `complete` (`NotRetried` in
+    // `backend_install.rs`). Whether restored pins would make it do the runtime step
+    // again is not established, so that failure is returned as it is. The other
+    // `NotRetried` case, an
+    // install that may still be running, cannot hold here: `fallback_install` runs
+    // each install in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`) force-stops and waits for before it returns.
+    if install_error
+        .downcast_ref::<crate::backend_install::NotRetried>()
+        .is_some_and(crate::backend_install::NotRetried::after_complete)
+    {
+        return Err(install_error);
+    }
     match restore_packaged_pins(manifest) {
         Ok(Some(backup)) => {
             // The root cause, not the whole chain: the chain carries the advice to
@@ -436,7 +462,11 @@ fn install_pinned_backend_or_restore_packaged_pins(
 /// A revert whose fallback install succeeds records the failure
 /// ([`crate::alignment_record`]), stamped with `now`, so the next install does not
 /// repeat it; a verified alignment removes any such record. `warn` receives the
-/// warning printed when either fails, so a test asserts it with the file state.
+/// fallback announcement (made once the pin is back on the pinned version, so the
+/// install it describes is for that version), the warning printed when a record
+/// write fails, and the warning printed when clearing the record of an earlier
+/// failed alignment fails ([`forget_alignment_failure`]), so a test asserts them
+/// with the file state.
 #[allow(clippy::too_many_arguments)]
 fn align_llamacpp_backend_to_version(
     manifest: &mut LemonadeInstallManifest,
@@ -446,7 +476,7 @@ fn align_llamacpp_backend_to_version(
     disabled: bool,
     mut align: impl FnMut(&mut LemonadeInstallManifest, &str, bool, &str) -> bool,
     mut fallback_install: impl FnMut(&mut LemonadeInstallManifest, bool) -> Result<()>,
-    mut newest_tag_with_asset: impl FnMut(&str) -> Result<String>,
+    mut lookup_builds: impl FnMut(&str, Option<&str>) -> Result<LlamacppBuilds>,
     now: impl Fn() -> SystemTime,
     warn: &mut impl FnMut(String),
 ) -> Result<Option<String>> {
@@ -454,6 +484,58 @@ fn align_llamacpp_backend_to_version(
         fallback_install(manifest, false)?;
         return Ok(None);
     }
+    // Ask the release listing what exists before downloading anything: a download
+    // of an archive the listing shows is absent only 404s, and Lemonade's installer
+    // retries it (and rocm-cli retries the whole install once more) before giving up.
+    let pinned_tag = read_backend_versions_llamacpp_tag(backend_versions_path);
+    let builds = match lookup_builds(target_version, pinned_tag.as_deref()) {
+        Ok(builds) => Some(builds),
+        Err(error) => {
+            eprintln!(
+                "Warning: could not look up a llama.cpp build that ships an archive for ROCm \
+                 {target_version}: {error:#}"
+            );
+            None
+        }
+    };
+    // Tier 1 is skipped only on the listing's word that the pinned build lacks the
+    // archive. A build the listing does not show, or no listing at all, is still
+    // attempted, as before.
+    let tier1_known_missing = builds
+        .as_ref()
+        .is_some_and(|builds| builds.pinned_build_ships_asset == Some(false));
+    let newest = builds.map(|builds| builds.newest_with_asset);
+    let latest_tag = newest
+        .as_ref()
+        .and_then(|found| found.as_ref().ok().cloned());
+    let tier2_tag = match newest {
+        Some(Ok(tag)) if pinned_tag.as_deref() != Some(tag.as_str()) => Some(tag),
+        // The pinned tag already is that build; Tier 1 is trying it.
+        Some(Ok(_)) | None => None,
+        Some(Err(error)) => {
+            if tier1_known_missing {
+                eprintln!(
+                    "Warning: no llama.cpp build ships a ROCm {target_version} backend yet \
+                     ({error:#}); keeping Lemonade's pinned ROCm {pinned_version} backend."
+                );
+            } else {
+                eprintln!(
+                    "Warning: could not look up a llama.cpp build that ships an archive for \
+                     ROCm {target_version}: {error:#}"
+                );
+            }
+            None
+        }
+    };
+    if tier1_known_missing && tier2_tag.is_none() {
+        // Neither tier has a build to download, so the pin is left as it is and the
+        // pinned backend installs unforced, as on every path that skips alignment.
+        // The warning above says so; `align_downloads_nothing_when_the_listing_shows_no_build_ships_the_archive`
+        // asserts both the unchanged pin files and the single unforced install.
+        fallback_install(manifest, false)?;
+        return Ok(None);
+    }
+
     if let Err(error) =
         write_backend_versions_therock_version(backend_versions_path, target_version)
     {
@@ -468,7 +550,13 @@ fn align_llamacpp_backend_to_version(
     // only runs when the pin actually changed (the `pinned_version == target_version`
     // check above), so a backend already on disk was installed against the OLD
     // pin and must not be trusted just because it happens to still resolve.
-    if align(manifest, target_version, true, "its pinned llama.cpp build") {
+    if tier1_known_missing {
+        eprintln!(
+            "Lemonade's pinned llama.cpp build {} ships no archive for ROCm {target_version}; \
+             trying the newest build that does.",
+            pinned_tag.as_deref().unwrap_or("(none)")
+        );
+    } else if align(manifest, target_version, true, "its pinned llama.cpp build") {
         forget_alignment_failure(manifest, warn);
         return Ok(Some(target_version.to_owned()));
     }
@@ -480,30 +568,17 @@ fn align_llamacpp_backend_to_version(
     // cut) does not track that. Point at the newest build that actually ships an
     // archive for the active ROCm version instead, still paired with that version,
     // forcing a real reinstall attempt regardless of whatever Tier 1 left on disk.
-    let pinned_tag = read_backend_versions_llamacpp_tag(backend_versions_path);
-    let found_tag_lookup = newest_tag_with_asset(target_version);
-    let found_tag_applied = match &found_tag_lookup {
-        Ok(tag) if pinned_tag.as_deref() != Some(tag.as_str()) => {
-            match write_backend_versions_llamacpp_tag(backend_versions_path, tag) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!(
-                        "Warning: could not pin Lemonade's backend to llama.cpp {tag}: \
-                         {error:#}"
-                    );
-                    false
-                }
+    let found_tag_applied = match tier2_tag {
+        Some(tag) => match write_backend_versions_llamacpp_tag(backend_versions_path, &tag) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "Warning: could not pin Lemonade's backend to llama.cpp {tag}: {error:#}"
+                );
+                false
             }
-        }
-        // The pinned tag already is that build — Tier 1 already tried it.
-        Ok(_) => false,
-        Err(error) => {
-            eprintln!(
-                "Warning: could not look up a llama.cpp build that ships an archive for ROCm \
-                 {target_version}: {error:#}"
-            );
-            false
-        }
+        },
+        None => false,
     };
     if found_tag_applied
         && align(
@@ -524,17 +599,14 @@ fn align_llamacpp_backend_to_version(
     // restore the pin still lets the fallback install run rather than hard-failing
     // the whole install, though it does leave the pin holding the unverified
     // target version until a later run corrects it.
-    eprintln!(
-        "Warning: could not align Lemonade's ROCm backend to {target_version}; reverting to the \
-         default pinned version."
-    );
-    if let Err(error) =
-        write_backend_versions_therock_version(backend_versions_path, pinned_version)
-    {
-        eprintln!(
+    match write_backend_versions_therock_version(backend_versions_path, pinned_version) {
+        // Said once the pin names that version, so the install below is for the
+        // version the message gives. Before the install starts, as what is being done.
+        Ok(()) => warn(alignment_fallback(target_version, pinned_version)),
+        Err(error) => eprintln!(
             "Warning: could not restore Lemonade's default pinned backend version \
              ({pinned_version}): {error:#}"
-        );
+        ),
     }
     if found_tag_applied {
         // Best-effort, matching the therock.version restore above: a failure here
@@ -562,7 +634,7 @@ fn align_llamacpp_backend_to_version(
                 target_rocm_version: target_version.to_owned(),
                 pinned_rocm_version: pinned_version.to_owned(),
                 pinned_llamacpp_tag: pinned_tag,
-                latest_llamacpp_tag: found_tag_lookup.ok(),
+                latest_llamacpp_tag: latest_tag,
                 lemonade_version: manifest.version.clone(),
                 failed_at_unix_secs: unix_secs(now()),
             };
@@ -617,19 +689,32 @@ fn forget_alignment_failure(manifest: &LemonadeInstallManifest, warn: &mut impl 
 /// installed" reinstall would leave a stale, pre-alignment binary that can still
 /// pass the `ldd`-resolves check below, reporting success for a version that was
 /// never actually installed. Returns whether a verified backend is now in place; on
-/// success, `manifest.backend_name` is updated to match it.
+/// success, `manifest.backend_name` is updated to match it. `install` is the backend
+/// install and `warn` receives what the user is told when the attempt does not
+/// produce a verified backend, so a test asserts that text where it is printed.
 fn try_llamacpp_backend_alignment(
     manifest: &mut LemonadeInstallManifest,
     target_version: &str,
     force_reinstall: bool,
     attempt_label: &str,
+    install: impl FnOnce(&mut LemonadeInstallManifest, bool) -> Result<()>,
+    warn: &mut impl FnMut(String),
 ) -> bool {
     debug_assert!(
         force_reinstall,
         "every alignment attempt must force a reinstall; see the doc comment above"
     );
     let aside_dirs = set_aside_rocm_llamacpp_backend_dirs(manifest);
-    let install_result = install_best_llamacpp_backend(manifest, force_reinstall);
+    // No `NotRetried` check here, unlike `install_pinned_backend_or_restore_packaged_pins`:
+    // every install runs in its own `lemond`, which `install_best_llamacpp_backend`
+    // (`llamacpp_backend.rs`, the `install` every caller outside the tests passes)
+    // force-stops and waits for before it returns, so a later attempt cannot overlap this
+    // one. A later request answered `complete` for an install that failed after it
+    // (`NotRetried` in `backend_install.rs`) is not guarded against here either;
+    // `llamacpp_backend_alignment_succeeded` only requires that the backend binary found
+    // resolves against the active ROCm SDK, which says nothing about whether Lemonade's
+    // own runtime step finished.
+    let install_result = install(manifest, force_reinstall);
     // `ensure_best_llamacpp_backend` records the backend it attempted into
     // `manifest.backend_name` before the fallible install step runs, so this is accurate
     // even when `install_result` is `Err` below. Scoping to it — rather than scanning
@@ -645,24 +730,59 @@ fn try_llamacpp_backend_alignment(
     let succeeded = llamacpp_backend_alignment_succeeded(&install_result, has_usable_binary);
     resolve_rocm_llamacpp_backend_dirs_aside(manifest, &aside_dirs, succeeded);
     if !succeeded {
-        match install_result {
-            Ok(()) => eprintln!(
-                "Warning: {attempt_label} installed for ROCm {target_version}, but its GPU \
-                 backend does not resolve against rocm-cli's active ROCm SDK; not using it."
-            ),
-            Err(error) if has_usable_binary => eprintln!(
-                "Warning: could not install {attempt_label} for ROCm {target_version} \
-                 ({error:#}); a backend binary is present but may predate this alignment \
-                 attempt, so it is not trusted without a completed install."
-            ),
-            Err(error) => eprintln!(
-                "Warning: could not install {attempt_label} for ROCm {target_version}: {error:#}"
-            ),
-        }
+        warn(alignment_attempt_failure(
+            attempt_label,
+            target_version,
+            &install_result,
+            has_usable_binary,
+        ));
         return false;
     }
     eprintln!("Aligned Lemonade's ROCm backend to {target_version} using {attempt_label}.");
     true
+}
+
+/// What an alignment attempt that did not produce a verified backend tells the
+/// user. The reason is the install's error without the advice to run `--reinstall`
+/// and retry that its outermost layer carries (see `BACKEND_INSTALL_RETRY_FAILED`):
+/// that advice is right when nothing follows but contradicts a CLI that moves on to
+/// the next attempt or the pinned backend by itself. The rest of the chain stays, so
+/// a failure to reach Lemonade still says at which address.
+fn alignment_attempt_failure(
+    attempt_label: &str,
+    target_version: &str,
+    install_result: &Result<()>,
+    has_usable_binary: bool,
+) -> String {
+    match install_result {
+        Ok(()) => format!(
+            "{attempt_label} installed for ROCm {target_version}, but its GPU backend does not \
+             resolve against rocm-cli's active ROCm SDK; not using it."
+        ),
+        Err(error) if has_usable_binary => format!(
+            "could not install {attempt_label} for ROCm {target_version} ({}); a backend binary \
+             is present but may predate this alignment attempt, so it is not trusted without a \
+             completed install.",
+            crate::llamacpp_backend::without_retry_advice(error)
+        ),
+        Err(error) => format!(
+            "could not install {attempt_label} for ROCm {target_version}: {}",
+            crate::llamacpp_backend::without_retry_advice(error)
+        ),
+    }
+}
+
+/// What the user is told when no alignment attempt produced a verified backend
+/// and the install goes on to the backend pinned for another ROCm version. It names
+/// that version, because the backend that ends up serving is for it and not for the
+/// active runtime. Said before that install starts, as what is being done: whether
+/// it finishes is the install's own result, and a failure there is reported with its
+/// own advice.
+fn alignment_fallback(target_version: &str, pinned_version: &str) -> String {
+    format!(
+        "could not align Lemonade's ROCm backend to {target_version}; falling back to the \
+         backend pinned for ROCm {pinned_version}."
+    )
 }
 
 /// Whether an alignment attempt counts as a verified success: the install must
@@ -748,50 +868,148 @@ fn newest_llamacpp_tag_with_asset(
         .map(|(_, tag)| tag.to_owned())
 }
 
-/// The newest [`LLAMACPP_ROCM_STABLE_REPO`] build that ships an archive for
-/// `rocm_version` on this platform (e.g. `b12003`), queried directly rather than
-/// assumed — the whole reason Tier 2 exists is that the embeddable's own pinned
-/// tag cannot be trusted to have a matching-ROCm-version asset.
-fn newest_llamacpp_rocm_stable_tag_for(rocm_version: &str) -> Result<String> {
-    newest_llamacpp_rocm_stable_tag_via(rocm_version, fetch_github_json)
+/// What the [`LLAMACPP_ROCM_STABLE_REPO`] release listing says about the archives
+/// alignment could download for one ROCm version on this platform.
+struct LlamacppBuilds {
+    /// The newest build that ships the archive (e.g. `b12003`); the error says
+    /// that none of the listed releases does.
+    newest_with_asset: Result<String>,
+    /// Whether the build `backend_versions.json` pins ships the archive, from the
+    /// listing or, for a build older than the listing reaches, from a lookup of
+    /// that release by tag. `None` when nothing is pinned or that lookup failed:
+    /// only `Some(false)` is GitHub's word that a download of it would 404.
+    pinned_build_ships_asset: Option<bool>,
 }
 
-/// GET `url` from the GitHub API and parse the body as JSON.
-fn fetch_github_json(url: &str) -> Result<Value> {
+/// Whether one GitHub release object lists `asset` as uploaded.
+fn release_has_asset(release: &Value, asset: &str) -> bool {
+    release
+        .get("assets")
+        .and_then(Value::as_array)
+        .is_some_and(|assets| {
+            assets.iter().any(|candidate| {
+                candidate.get("name").and_then(Value::as_str) == Some(asset)
+                    && candidate.get("state").and_then(Value::as_str) == Some("uploaded")
+            })
+        })
+}
+
+/// Whether the release tagged `tag` in a GitHub release listing ships `asset`;
+/// `None` when the listing has no such release.
+///
+/// Unlike [`newest_llamacpp_tag_with_asset`] this does not skip drafts and
+/// prereleases: Lemonade downloads by tag, so a prerelease the pin names is
+/// downloadable.
+fn release_ships_asset(releases: &Value, tag: &str, asset: &str) -> Option<bool> {
+    let release = releases
+        .as_array()?
+        .iter()
+        .find(|release| release.get("tag_name").and_then(Value::as_str) == Some(tag))?;
+    Some(release_has_asset(release, asset))
+}
+
+/// Query [`LLAMACPP_ROCM_STABLE_REPO`]'s releases for the archives alignment to
+/// `rocm_version` could use: the newest build that ships one (queried directly
+/// rather than assumed, since the embeddable's own pinned tag cannot be trusted to
+/// have a matching-ROCm-version asset, which is the whole reason Tier 2 exists),
+/// and whether `pinned_tag` itself does.
+fn llamacpp_builds_for(rocm_version: &str, pinned_tag: Option<&str>) -> Result<LlamacppBuilds> {
+    llamacpp_builds_unless_hooked(
+        rocm_version,
+        pinned_tag,
+        alignment_target_is_hooked(),
+        fetch_github_json,
+    )
+}
+
+/// [`llamacpp_builds_for`] with the GitHub fetch injected and the e2e target hook
+/// resolved by the caller, so a test reaches both without the network or the
+/// process environment.
+///
+/// When `hooked`, the lookup reports that it cannot vouch, which is what it does for
+/// a rate limit or an offline host: [`align_llamacpp_backend_to_version`] then
+/// attempts its tiers as it did before the lookup existed. A black-box scenario that
+/// names a ROCm version no build ships (`runtime-33`) needs that attempt to fail so
+/// the failure is recorded; an honest lookup shows that no build ships the version,
+/// so alignment is skipped with no attempt, no revert and no record.
+fn llamacpp_builds_unless_hooked(
+    rocm_version: &str,
+    pinned_tag: Option<&str>,
+    hooked: bool,
+    fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<LlamacppBuilds> {
+    if hooked {
+        anyhow::bail!("skipped, because the e2e test hook that names the alignment target is set");
+    }
+    llamacpp_builds_via(rocm_version, pinned_tag, fetch)
+}
+
+/// GET `url` from the GitHub API and parse the body as JSON; `None` for a 404.
+fn fetch_github_json(url: &str) -> Result<Option<Value>> {
     // `timeout_connect` takes precedence over `timeout` and defaults to 30s, so without
     // it a host that blackholes rather than refuses would stall well past the intended
     // ceiling. The overall timeout also covers reading the listing.
-    let agent = ureq::AgentBuilder::new()
+    let agent = rocm_core::http_proxy::agent_builder(url)
         .timeout_connect(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .build();
-    let response = agent
-        .get(url)
-        .set("User-Agent", "rocm-cli")
-        .call()
-        .with_context(|| format!("failed to query {url}"))?;
+    let response = match agent.get(url).set("User-Agent", "rocm-cli").call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("failed to query {url}")),
+    };
     response
         .into_json()
+        .map(Some)
         .with_context(|| format!("failed to parse response from {url}"))
 }
 
-/// [`newest_llamacpp_rocm_stable_tag_for`] with the listing fetch injected, so
+/// [`llamacpp_builds_for`] with the GitHub fetch injected (`None` for a 404), so
 /// a test reaches the host-platform choice without the network.
-fn newest_llamacpp_rocm_stable_tag_via(
+fn llamacpp_builds_via(
     rocm_version: &str,
-    fetch: impl FnOnce(&str) -> Result<Value>,
-) -> Result<String> {
+    pinned_tag: Option<&str>,
+    mut fetch: impl FnMut(&str) -> Result<Option<Value>>,
+) -> Result<LlamacppBuilds> {
     let url = format!(
         "https://api.github.com/repos/{LLAMACPP_ROCM_STABLE_REPO}/releases?per_page={LLAMACPP_RELEASES_SEARCHED}"
     );
-    let body = fetch(&url)?;
+    let body = fetch(&url)?.with_context(|| format!("{url} not found"))?;
     let windows = runtime_is_windows();
-    newest_llamacpp_tag_with_asset(&body, rocm_version, windows).with_context(|| {
-        format!(
-            "none of the {LLAMACPP_RELEASES_SEARCHED} newest {LLAMACPP_ROCM_STABLE_REPO} \
-             releases ships {}",
-            llamacpp_rocm_stable_asset_name("<tag>", rocm_version, windows)
-        )
+    let newest_with_asset = newest_llamacpp_tag_with_asset(&body, rocm_version, windows)
+        .with_context(|| {
+            format!(
+                "none of the {LLAMACPP_RELEASES_SEARCHED} newest {LLAMACPP_ROCM_STABLE_REPO} \
+                 releases ships {}",
+                llamacpp_rocm_stable_asset_name("<tag>", rocm_version, windows)
+            )
+        });
+    let pinned_build_ships_asset = pinned_tag.and_then(|tag| {
+        let asset = llamacpp_rocm_stable_asset_name(tag, rocm_version, windows);
+        release_ships_asset(&body, tag, &asset).or_else(|| {
+            // Releases are published about twice a day, so the build an embeddable
+            // pins is usually older than the listing reaches; look that one up by tag.
+            // A tag from a hand-edited pin file is only put in a URL when it is plain.
+            if !tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                return None;
+            }
+            let url = format!(
+                "https://api.github.com/repos/{LLAMACPP_ROCM_STABLE_REPO}/releases/tags/{tag}"
+            );
+            match fetch(&url) {
+                Ok(Some(release)) => Some(release_has_asset(&release, &asset)),
+                // No release by that tag, so no archive to download from it.
+                Ok(None) => Some(false),
+                Err(_) => None,
+            }
+        })
+    });
+    Ok(LlamacppBuilds {
+        newest_with_asset,
+        pinned_build_ships_asset,
     })
 }
 
@@ -862,9 +1080,23 @@ fn active_rocm_sdk_version_for_alignment(paths: &AppPaths) -> Result<Option<Stri
 }
 
 /// Test-only override of the ROCm version [`active_rocm_sdk_version_for_alignment`]
-/// reports.
+/// reports. Setting it also stops the release lookup from answering; see
+/// [`alignment_target_is_hooked`].
 #[cfg(feature = "e2e-test-hooks")]
 const ALIGNMENT_TARGET_TEST_ENV: &str = "ROCM_E2E_LEMONADE_ALIGNMENT_TARGET_VERSION";
+
+/// Whether the e2e target override is set, which also stops the release lookup
+/// from vouching that no build ships the target; see [`llamacpp_builds_unless_hooked`].
+/// Always `false` in a build without `rocm/e2e-test-hooks`.
+#[cfg(feature = "e2e-test-hooks")]
+fn alignment_target_is_hooked() -> bool {
+    std::env::var_os(ALIGNMENT_TARGET_TEST_ENV).is_some()
+}
+
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn alignment_target_is_hooked() -> bool {
+    false
+}
 
 /// Whether `version` is a plain `major.minor.patch` string with no build/date suffix
 /// (e.g. `10.0.0`, not `7.14.0a20260601`).
@@ -886,6 +1118,32 @@ fn read_backend_versions_therock_version(path: &Path) -> Option<String> {
         .get("version")?
         .as_str()
         .map(str::to_owned)
+}
+
+/// The ROCm version the ROCm llama.cpp backend of `manifest`'s runtime was fetched
+/// for: the `therock.version` pin named in its `backend_versions.json`, when
+/// `backend` is in the ROCm family (`rocm`, or a build channel such as `rocm-stable`
+/// or `rocm-nightly`, which the direct route passes as the directory it found the
+/// server in; [`crate::device_policy::reported_backend`] folds them the same way for
+/// the `device:` row). `None` for any other backend, which has no such version, and
+/// when the pin cannot be read.
+///
+/// What the engine publishes when it reports the server ready (ROCMAI-790), so
+/// `rocm serve` can say which ROCm version inference runs on, which is Lemonade's own
+/// pinned version and not the active runtime's after a fallback. It is the version
+/// the pin named when the server became ready, not a measurement of the backend on
+/// disk. `align_llamacpp_backend_to_version` writes the pin before it installs and
+/// puts it back before a fallback install, so the pin names the installed backend
+/// once an install has finished; where that restore fails, the pin keeps the target
+/// that failed verification (the comment at that restore says so) and this names it.
+pub(crate) fn backend_rocm_version(
+    manifest: &LemonadeInstallManifest,
+    backend: &str,
+) -> Option<String> {
+    if crate::device_policy::reported_backend(backend) != ROCM_BACKEND_NAME {
+        return None;
+    }
+    read_backend_versions_therock_version(&manifest.runtime_dir.join(BACKEND_VERSIONS_RESOURCE))
 }
 
 /// Overwrite `resources/backend_versions.json`'s `therock.version` in place,
@@ -1229,7 +1487,7 @@ mod tests {
     use super::*;
     use crate::LLAMACPP_RECIPE;
     use crate::install::platform_binary_name;
-    use crate::test_support::scratch_dir;
+    use crate::test_support::{TestRoot, scratch_dir};
     use anyhow::{anyhow, bail};
     use serde_json::json;
     use std::fs;
@@ -1523,7 +1781,7 @@ mod tests {
     #[test]
     fn align_honors_the_disabled_flag_without_touching_the_pin_or_the_injected_steps() {
         // This pins `align`'s own half of the opt-out contract in isolation: the pin
-        // and llama.cpp tag stay byte-identical and `align`/`newest_tag_with_asset` are never
+        // and llama.cpp tag stay byte-identical and `align`/`lookup_builds` are never
         // called. The real production gate -- whether this function is even reached
         // with `disabled == true` in the first place -- lives one level up, in
         // `prepare_llamacpp_backend_for_active_rocm_impl`; see
@@ -1532,7 +1790,7 @@ mod tests {
         let dir = scratch_dir("align-disabled");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -1550,7 +1808,7 @@ mod tests {
                 );
                 Ok(())
             },
-            |_target| panic!("disabled means tier 2's tag lookup must not run either"),
+            |_target, _pinned| panic!("disabled means the release lookup must not run either"),
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -1678,6 +1936,10 @@ mod tests {
     /// `prepare_llamacpp_backend_for_active_rocm_impl` with scripted install and
     /// restore steps, returning the result and the `force_reinstall` flag of every
     /// install attempt in order.
+    ///
+    /// No scenario does the restore: it needs a runtime tree that already holds
+    /// a stale pin and a live backend download that fails, and no scenario sets
+    /// that up, so a green lane does not show that the restore works.
     fn prepare_with_equal_pin(
         mut installs: Vec<Result<()>>,
         restore: Result<bool>,
@@ -1795,7 +2057,7 @@ mod tests {
         installs.reverse();
         let mut attempts = Vec::new();
         let mut warnings = Vec::new();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let result = install_pinned_backend_or_restore_packaged_pins(
             &mut manifest,
             &mut |_manifest, force| {
@@ -1857,6 +2119,52 @@ mod tests {
         assert_eq!(content, "KEPT", "the message says put back, so it is");
     }
 
+    #[test]
+    fn a_failure_after_complete_is_not_repeated_by_the_pin_restore() {
+        let flow = restore_flow(
+            vec![Err(crate::backend_install::NotRetried::new(
+                "disk full",
+                crate::backend_install::NOT_RETRIED_AFTER_COMPLETE,
+            )
+            .into())],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_err());
+        assert_eq!(
+            flow.attempts,
+            [false],
+            "one install request, and no forced second one"
+        );
+        assert!(flow.warnings.is_empty(), "{:?}", flow.warnings);
+        assert_eq!(
+            flow.pin_file, "KEPT",
+            "the restore is skipped, so the pins stay as they were"
+        );
+        fs::remove_dir_all(&flow.dir).ok();
+    }
+
+    #[test]
+    fn a_lost_install_stream_is_followed_by_the_pin_restore_and_a_forced_install() {
+        // The install ran in a `lemond` that was stopped before the error got here,
+        // so the forced install cannot overlap it.
+        let flow = restore_flow(
+            vec![
+                Err(crate::backend_install::NotRetried::new(
+                    "stream lost",
+                    crate::backend_install::NOT_RETRIED_STREAM_LOST,
+                )
+                .into()),
+                Ok(()),
+            ],
+            restore_writing_packaged,
+        );
+
+        assert!(flow.result.is_ok(), "{:?}", flow.result);
+        assert_eq!(flow.attempts, [false, true]);
+        fs::remove_dir_all(&flow.dir).ok();
+    }
+
     /// What `restore_flow` observed.
     struct RestoreFlow {
         result: Result<Option<String>>,
@@ -1866,7 +2174,7 @@ mod tests {
         /// During the forced retry, the existing ROCm backend directory was
         /// moved aside and nothing stood in its place yet.
         aside_during_retry: bool,
-        dir: PathBuf,
+        dir: TestRoot,
     }
 
     /// Drives `install_pinned_backend_or_restore_packaged_pins` against a real
@@ -1902,7 +2210,7 @@ mod tests {
         let mut warnings = Vec::new();
         let mut aside_during_retry = false;
         let mut restore = Some(restore);
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let result = install_pinned_backend_or_restore_packaged_pins(
             &mut manifest,
             &mut |_manifest, force| {
@@ -2098,6 +2406,178 @@ mod tests {
         fs::remove_dir_all(&flow.dir).ok();
     }
 
+    fn runtime_pinning(version: &str, backend: &str) -> (TestRoot, LemonadeInstallManifest) {
+        let dir = scratch_dir("backend-rocm-version");
+        fs::create_dir_all(dir.join("resources")).unwrap();
+        fs::write(
+            dir.join("resources/backend_versions.json"),
+            format!(r#"{{"therock":{{"version":"{version}"}}}}"#),
+        )
+        .unwrap();
+        let mut manifest = test_manifest(dir.to_path_buf());
+        manifest.backend_name = backend.to_owned();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn the_backend_rocm_version_is_the_pin_in_effect_for_the_rocm_backend() {
+        // After a fallback the pin is Lemonade's own, not the active runtime's, which
+        // is the case `rocm serve` has to name.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        assert_eq!(
+            backend_rocm_version(&manifest, ROCM_BACKEND_NAME).as_deref(),
+            Some("7.13.0")
+        );
+    }
+
+    #[test]
+    fn the_rocm_build_channels_have_the_rocm_version_too() {
+        // The direct route passes the name of the directory it found the server in,
+        // which is a build channel in practice, so `rocm` alone would leave the
+        // default Linux route without a version.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        for channel in ["rocm-stable", "rocm-nightly"] {
+            assert_eq!(
+                backend_rocm_version(&manifest, channel).as_deref(),
+                Some("7.13.0"),
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backend_that_is_not_the_rocm_one_has_no_rocm_version() {
+        // The backend that serves decides, not the one the install recorded: Lemonade
+        // can serve on Vulkan from a runtime whose manifest names ROCm.
+        let (_dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        assert_eq!(backend_rocm_version(&manifest, "vulkan"), None);
+    }
+
+    #[test]
+    fn an_unreadable_pin_file_reports_no_version_rather_than_a_guess() {
+        let (dir, manifest) = runtime_pinning("7.13.0", ROCM_BACKEND_NAME);
+        fs::write(dir.join("resources/backend_versions.json"), "not json").unwrap();
+        assert_eq!(backend_rocm_version(&manifest, ROCM_BACKEND_NAME), None);
+        fs::remove_file(dir.join("resources/backend_versions.json")).unwrap();
+        assert_eq!(backend_rocm_version(&manifest, ROCM_BACKEND_NAME), None);
+    }
+
+    /// The error an install gives after its one retry also failed, as the real
+    /// install path builds it.
+    fn exhausted_install(reason: &str) -> Result<()> {
+        Err(anyhow!("{reason}")
+            .context("Lemonade backend install of llamacpp:rocm failed")
+            .context(crate::llamacpp_backend::BACKEND_INSTALL_RETRY_FAILED))
+    }
+
+    #[test]
+    fn a_failed_attempt_names_what_failed_and_gives_no_advice_the_cli_is_already_following() {
+        let reason = "Download failed after 6 attempts. Last error: HTTP error 404";
+        let attempt = |has_usable_binary| {
+            alignment_attempt_failure(
+                "its pinned llama.cpp build",
+                "10.1.0",
+                &exhausted_install(reason),
+                has_usable_binary,
+            )
+        };
+        assert_eq!(
+            attempt(false),
+            format!(
+                "could not install its pinned llama.cpp build for ROCm 10.1.0: Lemonade backend \
+                 install of llamacpp:rocm failed: {reason}"
+            )
+        );
+        assert_eq!(
+            attempt(true),
+            format!(
+                "could not install its pinned llama.cpp build for ROCm 10.1.0 (Lemonade backend \
+                 install of llamacpp:rocm failed: {reason}); a backend binary is present but may \
+                 predate this alignment attempt, so it is not trusted without a completed install."
+            )
+        );
+        for message in [attempt(false), attempt(true)] {
+            assert!(
+                !message.contains("--reinstall") && !message.contains("retry `rocm serve`"),
+                "the CLI goes on by itself, so the message must not tell the user to retry: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_is_printed_with_its_reason_and_no_retry_advice() {
+        // The text is asserted where the attempt prints it, with the state the attempt
+        // leaves: `try_llamacpp_backend_alignment` is the only production caller of
+        // `alignment_attempt_failure`, so a print that bypassed the helper (and its
+        // `--reinstall` filtering) would pass the tests of the helper alone.
+        let dir = scratch_dir("attempt-failure-printed");
+        let mut manifest = test_manifest(dir.to_path_buf());
+        let reason = "Download failed after 6 attempts. Last error: HTTP error 404";
+        let mut warnings = Vec::new();
+
+        let aligned = try_llamacpp_backend_alignment(
+            &mut manifest,
+            "10.1.0",
+            true,
+            "its pinned llama.cpp build",
+            |_manifest, force| {
+                assert!(force, "an alignment attempt forces a reinstall");
+                exhausted_install(reason)
+            },
+            &mut |message| warnings.push(message),
+        );
+
+        assert!(!aligned);
+        assert_eq!(
+            warnings,
+            [format!(
+                "could not install its pinned llama.cpp build for ROCm 10.1.0: Lemonade backend \
+                 install of llamacpp:rocm failed: {reason}"
+            )]
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|w| !w.contains("--reinstall") && !w.contains("failed again")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_failure_to_reach_lemonade_keeps_the_address_that_was_tried() {
+        // The root cause alone would read "connection refused" and lose the address.
+        let error = Err(anyhow::Error::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        ))
+        .context("could not reach Lemonade at http://127.0.0.1:8000/api/v1/install")
+        .context(crate::llamacpp_backend::BACKEND_INSTALL_RETRY_FAILED));
+        let message =
+            alignment_attempt_failure("the latest llama.cpp build", "10.1.0", &error, false);
+        assert!(
+            message.contains("could not reach Lemonade at http://127.0.0.1:8000/api/v1/install: "),
+            "{message}"
+        );
+        assert!(!message.contains("--reinstall"), "{message}");
+    }
+
+    #[test]
+    fn an_installed_backend_that_does_not_resolve_says_so_without_a_reason() {
+        assert_eq!(
+            alignment_attempt_failure("the latest llama.cpp build", "10.1.0", &Ok(()), false),
+            "the latest llama.cpp build installed for ROCm 10.1.0, but its GPU backend does not \
+             resolve against rocm-cli's active ROCm SDK; not using it."
+        );
+    }
+
+    #[test]
+    fn the_fallback_names_the_rocm_version_of_the_backend_that_will_serve() {
+        assert_eq!(
+            alignment_fallback("10.1.0", "7.13.0"),
+            "could not align Lemonade's ROCm backend to 10.1.0; falling back to the backend \
+             pinned for ROCm 7.13.0."
+        );
+    }
+
     #[test]
     fn the_restored_warning_names_the_root_cause_not_the_reinstall_advice() {
         // The install path wraps its error in advice to run `--reinstall`; the
@@ -2141,7 +2621,7 @@ mod tests {
         let dir = scratch_dir("align-tier1-success");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2157,7 +2637,12 @@ mod tests {
                 true
             },
             |_manifest, _force_reinstall| panic!("tier 1 succeeded; no fallback install"),
-            |_target| panic!("tier 1 succeeded; tier 2's tag lookup must not run"),
+            |target, pinned| {
+                // The listing is read before any download, to tell Tier 1 whether
+                // the pinned build can 404; here it ships the archive, so Tier 1 runs.
+                assert_eq!((target, pinned), ("7.14.0", Some("b11580")));
+                listed_builds(Ok("b12003"), Some(true))
+            },
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -2168,6 +2653,20 @@ mod tests {
             Some("7.14.0".to_owned())
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What the injected release lookup returns: the newest build shipping the
+    /// archive (or the reason none does) and whether the pinned build ships it.
+    fn listed_builds(
+        newest_with_asset: std::result::Result<&str, &str>,
+        pinned_build_ships_asset: Option<bool>,
+    ) -> Result<LlamacppBuilds> {
+        Ok(LlamacppBuilds {
+            newest_with_asset: newest_with_asset
+                .map(str::to_owned)
+                .map_err(|reason| anyhow!("{reason}")),
+            pinned_build_ships_asset,
+        })
     }
 
     /// One `GET /repos/lemonade-sdk/llama.cpp/releases` entry, trimmed to the
@@ -2347,29 +2846,109 @@ mod tests {
             llamacpp_release("b11945", "2026-10-28T00:47:33Z", &[this_host]),
         ]);
         let mut requested = String::new();
-        let tag = newest_llamacpp_rocm_stable_tag_via("10.1.0", |url| {
+        let builds = llamacpp_builds_via("10.1.0", Some("b11960"), |url| {
             requested = url.to_owned();
-            Ok(releases)
+            Ok(Some(releases.clone()))
         })
         .unwrap();
-        assert_eq!(tag, "b11945");
+        assert_eq!(builds.newest_with_asset.unwrap(), "b11945");
+        assert_eq!(
+            builds.pinned_build_ships_asset,
+            Some(false),
+            "the pinned build is listed, and ships only the other platform's archive"
+        );
         assert_eq!(
             requested,
             "https://api.github.com/repos/lemonade-sdk/llama.cpp/releases?per_page=30"
         );
 
-        let missing = newest_llamacpp_rocm_stable_tag_via("7.13.0", |_| {
-            Ok(json!([llamacpp_release(
+        let missing = llamacpp_builds_via("7.13.0", Some("b11945"), |_| {
+            Ok(Some(json!([llamacpp_release(
                 "b11945",
                 "2026-10-28T00:47:33Z",
                 &[this_host]
-            )]))
+            )])))
         })
-        .unwrap_err();
-        assert!(format!("{missing:#}").contains("rocm-7.13"), "{missing:#}");
-        let failed =
-            newest_llamacpp_rocm_stable_tag_via("10.1.0", |_| Err(anyhow!("offline"))).unwrap_err();
+        .unwrap();
+        let reason = missing.newest_with_asset.unwrap_err();
+        assert!(format!("{reason:#}").contains("rocm-7.13"), "{reason:#}");
+        assert_eq!(missing.pinned_build_ships_asset, Some(false));
+        let failed = llamacpp_builds_via("10.1.0", None, |_| Err(anyhow!("offline")))
+            .map(|_| ())
+            .unwrap_err();
         assert!(format!("{failed:#}").contains("offline"), "{failed:#}");
+    }
+
+    #[test]
+    fn a_pinned_build_older_than_the_listing_is_looked_up_by_tag() {
+        // Issue 1158: the embeddable's pin (b11580) was days older than the 30 newest
+        // releases, so the listing alone could never say its archive was missing and
+        // Tier 1 still downloaded it. Such a build is asked about by tag.
+        let this_host_asset =
+            llamacpp_rocm_stable_asset_name("b11580", "10.2.0", runtime_is_windows());
+        let listing = json!([llamacpp_release(
+            "b12120",
+            "2026-11-05T04:35:00Z",
+            &["llama-b12120-bin-ubuntu-rocm-10.1-x64.tar.gz"]
+        )]);
+        let lookup = |tag: &str, by_tag: Result<Option<Value>>| {
+            let mut requested = Vec::new();
+            let mut by_tag = Some(by_tag);
+            let builds = llamacpp_builds_via("10.2.0", Some(tag), |url| {
+                requested.push(url.to_owned());
+                if url.contains("/releases/tags/") {
+                    by_tag.take().expect("the tag is asked about once")
+                } else {
+                    Ok(Some(listing.clone()))
+                }
+            })
+            .unwrap();
+            (builds.pinned_build_ships_asset, requested)
+        };
+
+        let (ships, requested) = lookup(
+            "b11580",
+            Ok(Some(llamacpp_release(
+                "b11580",
+                "2026-10-01T00:00:00Z",
+                &[&this_host_asset],
+            ))),
+        );
+        assert_eq!(ships, Some(true));
+        assert_eq!(
+            requested[1],
+            "https://api.github.com/repos/lemonade-sdk/llama.cpp/releases/tags/b11580"
+        );
+        let (ships, _) = lookup(
+            "b11580",
+            Ok(Some(llamacpp_release(
+                "b11580",
+                "2026-10-01T00:00:00Z",
+                &["llama-b11580-bin-ubuntu-rocm-10.1-x64.tar.gz"],
+            ))),
+        );
+        assert_eq!(
+            ships,
+            Some(false),
+            "the release exists without the 10.2 archive"
+        );
+        let (ships, _) = lookup("b11580", Ok(None));
+        assert_eq!(
+            ships,
+            Some(false),
+            "no release by that tag: a download 404s"
+        );
+        let (ships, _) = lookup("b11580", Err(anyhow!("rate limited")));
+        assert_eq!(ships, None, "a failed lookup cannot vouch either way");
+
+        // A build the listing already shows is not asked about again, and a tag that
+        // is not plain is never put in a URL.
+        let (ships, requested) = lookup("b12120", Err(anyhow!("must not be asked")));
+        assert_eq!(ships, Some(false));
+        assert_eq!(requested.len(), 1);
+        let (ships, requested) = lookup("b1/../x", Err(anyhow!("must not be asked")));
+        assert_eq!(ships, None);
+        assert_eq!(requested.len(), 1);
     }
 
     #[test]
@@ -2377,7 +2956,7 @@ mod tests {
         let dir = scratch_dir("align-tier2-success");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut align_calls = 0;
 
         let result = align_llamacpp_backend_to_version(
@@ -2398,12 +2977,12 @@ mod tests {
                 align_calls > 1
             },
             |_manifest, _force_reinstall| panic!("tier 2 succeeded; no fallback install"),
-            |target| {
+            |target, _pinned| {
                 assert_eq!(
                     target, "7.14.0",
                     "tier 2 looks for a build that ships the active ROCm version's archive"
                 );
-                Ok("b12003".to_owned())
+                listed_builds(Ok("b12003"), Some(true))
             },
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
@@ -2432,7 +3011,7 @@ mod tests {
         let dir = scratch_dir("align-revert-restores-tag");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2445,7 +3024,7 @@ mod tests {
                 assert!(force_reinstall);
                 Ok(())
             },
-            |_target| Ok("b12003".to_owned()),
+            |_target, _pinned| listed_builds(Ok("b12003"), Some(true)),
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -2480,7 +3059,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
 
         let result = align_llamacpp_backend_to_version(
             &mut manifest,
@@ -2493,7 +3072,7 @@ mod tests {
                 assert!(force_reinstall);
                 Ok(())
             },
-            |_target| Ok("b12003".to_owned()),
+            |_target, _pinned| listed_builds(Ok("b12003"), Some(true)),
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -2512,7 +3091,7 @@ mod tests {
         let dir = scratch_dir("align-tier2-tag-unchanged");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut align_calls = 0;
 
         let result = align_llamacpp_backend_to_version(
@@ -2534,7 +3113,7 @@ mod tests {
             },
             // The pinned tag is the build Tier 2 found, which Tier 1 already tried:
             // Tier 2's own reinstall must not be attempted.
-            |_target| Ok("b11580".to_owned()),
+            |_target, _pinned| listed_builds(Ok("b11580"), Some(true)),
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -2550,6 +3129,296 @@ mod tests {
     }
 
     #[test]
+    fn align_downloads_nothing_when_the_listing_shows_no_build_ships_the_archive() {
+        // The bug this guards (issue 1158): with no 10.2 build published, Tier 1 still
+        // downloaded the pinned build's 10.2 archive, which 404s, and every download
+        // is retried. When the listing shows the pinned build lacks the archive and no
+        // other build has it, no install of any kind may be attempted beyond the
+        // ordinary unforced one, and the pin files stay as shipped.
+        let dir = scratch_dir("align-nothing-published");
+        let path = dir.join("backend_versions.json");
+        write_backend_versions_fixture(&path, "10.1.0", "b11580");
+        let shipped = fs::read(&path).unwrap();
+        let mut manifest = test_manifest(dir.to_path_buf());
+        let mut fallback_installs = Vec::new();
+
+        let result = align_llamacpp_backend_to_version(
+            &mut manifest,
+            &path,
+            "10.2.0",
+            "10.1.0",
+            false,
+            |_manifest, _target, _force_reinstall, label| {
+                panic!("a download of a build the listing lacks was attempted: {label}")
+            },
+            |_manifest, force_reinstall| {
+                fallback_installs.push(force_reinstall);
+                Ok(())
+            },
+            |_target, _pinned| {
+                listed_builds(
+                    Err("none of the 30 newest releases ships the archive"),
+                    Some(false),
+                )
+            },
+            || SystemTime::UNIX_EPOCH,
+            &mut |_| {},
+        );
+
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(fallback_installs, [false], "one ordinary, unforced install");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            shipped,
+            "the pin must not be rewritten for a build that cannot be downloaded"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn align_goes_straight_to_tier2_when_the_pinned_build_lacks_the_archive() {
+        let dir = scratch_dir("align-pinned-build-lacks-archive");
+        let path = dir.join("backend_versions.json");
+        write_backend_versions_fixture(&path, "10.1.0", "b11580");
+        let mut manifest = test_manifest(dir.to_path_buf());
+        let mut labels = Vec::new();
+
+        let result = align_llamacpp_backend_to_version(
+            &mut manifest,
+            &path,
+            "10.2.0",
+            "10.1.0",
+            false,
+            |_manifest, _target, _force_reinstall, label| {
+                labels.push(label.to_owned());
+                true
+            },
+            |_manifest, _force_reinstall| panic!("tier 2 succeeded; no fallback install"),
+            |_target, _pinned| listed_builds(Ok("b12100"), Some(false)),
+            || SystemTime::UNIX_EPOCH,
+            &mut |_| {},
+        );
+
+        assert_eq!(result.unwrap(), Some("10.2.0".to_owned()));
+        assert_eq!(
+            labels,
+            ["the newest llama.cpp build for this ROCm version"],
+            "the pinned build is known to 404, so only the newer build is downloaded"
+        );
+        assert_eq!(
+            read_backend_versions_llamacpp_tag(&path),
+            Some("b12100".to_owned())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn align_reverts_both_pins_when_tier2_alone_fails_after_tier1_was_skipped() {
+        let dir = scratch_dir("align-tier1-skipped-tier2-fails");
+        let path = dir.join("backend_versions.json");
+        write_backend_versions_fixture(&path, "10.1.0", "b11580");
+        let mut manifest = test_manifest(dir.to_path_buf());
+        let mut align_calls = 0;
+
+        let result = align_llamacpp_backend_to_version(
+            &mut manifest,
+            &path,
+            "10.2.0",
+            "10.1.0",
+            false,
+            |_manifest, _target, _force_reinstall, _label| {
+                align_calls += 1;
+                false
+            },
+            |_manifest, force_reinstall| {
+                assert!(force_reinstall, "the revert fallback always forces");
+                Ok(())
+            },
+            |_target, _pinned| listed_builds(Ok("b12100"), Some(false)),
+            || SystemTime::UNIX_EPOCH,
+            &mut |_| {},
+        );
+
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(align_calls, 1, "tier 1 was skipped; only tier 2 ran");
+        assert_eq!(
+            read_backend_versions_therock_version(&path),
+            Some("10.1.0".to_owned())
+        );
+        assert_eq!(
+            read_backend_versions_llamacpp_tag(&path),
+            Some("b11580".to_owned())
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn align_still_tries_tier1_when_the_listing_cannot_vouch_either_way() {
+        // Only `Some(false)` is the listing's word that Tier 1 would 404. A pinned
+        // build older than the listing reaches (`None`), and a listing that could
+        // not be fetched at all, must behave as before: Tier 1 is attempted.
+        let lookups: [fn() -> Result<LlamacppBuilds>; 2] = [
+            || listed_builds(Err("none of the 30 newest releases ships it"), None),
+            || bail!("offline"),
+        ];
+        for lookup in lookups {
+            let dir = scratch_dir("align-listing-cannot-vouch");
+            let path = dir.join("backend_versions.json");
+            write_backend_versions_fixture(&path, "10.1.0", "b11580");
+            let mut manifest = test_manifest(dir.to_path_buf());
+            let mut labels = Vec::new();
+
+            let result = align_llamacpp_backend_to_version(
+                &mut manifest,
+                &path,
+                "10.2.0",
+                "10.1.0",
+                false,
+                |_manifest, _target, _force_reinstall, label| {
+                    labels.push(label.to_owned());
+                    true
+                },
+                |_manifest, _force_reinstall| panic!("tier 1 succeeded; no fallback install"),
+                |_target, _pinned| lookup(),
+                || SystemTime::UNIX_EPOCH,
+                &mut |_| {},
+            );
+
+            assert_eq!(result.unwrap(), Some("10.2.0".to_owned()));
+            assert_eq!(labels, ["its pinned llama.cpp build"]);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// The GitHub answers for a ROCm version no build ships: the listing carries no
+    /// archive for it, and the pinned build's release lacks it too (404 by tag).
+    fn github_with_no_build_for_the_target(url: &str) -> Result<Option<Value>> {
+        if url.contains("/releases/tags/") {
+            Ok(None)
+        } else {
+            Ok(Some(llamacpp_releases_fixture()))
+        }
+    }
+
+    #[test]
+    fn the_e2e_target_hook_makes_the_lookup_decline_without_asking_github() {
+        let error = llamacpp_builds_unless_hooked("7.99.0", Some("b11580"), true, |url| {
+            panic!("the hooked lookup asked GitHub for {url}")
+        })
+        .err()
+        .expect("a hooked lookup must not vouch for anything");
+
+        assert!(
+            format!("{error:#}").contains("e2e test hook"),
+            "the warning alignment prints must name why the lookup was skipped: {error:#}"
+        );
+    }
+
+    #[test]
+    fn without_the_hook_the_lookup_still_reads_the_listing() {
+        let builds = llamacpp_builds_unless_hooked(
+            "7.99.0",
+            Some("b11580"),
+            false,
+            github_with_no_build_for_the_target,
+        )
+        .expect("an unhooked lookup reads the listing");
+
+        assert!(builds.newest_with_asset.is_err(), "no build ships 7.99.0");
+        assert_eq!(builds.pinned_build_ships_asset, Some(false));
+    }
+
+    #[test]
+    fn a_version_no_build_ships_fails_and_is_recorded_only_when_the_lookup_is_hooked() {
+        // runtime-33 names ROCm 7.99.0 and needs the alignment to fail so the next
+        // install has a failure to remember. Once the lookup could tell that no
+        // build ships a version (issue 1158), the unhooked path skips the alignment
+        // without an attempt, a revert or a record, and the scenario's first install
+        // no longer printed "could not align". The hook has to keep that lookup
+        // from vouching.
+        for (hooked, attempts, installs, recorded) in
+            [(false, 0, vec![false], false), (true, 1, vec![true], true)]
+        {
+            let dir = scratch_dir("align-hooked-target");
+            let path = dir.join("backend_versions.json");
+            write_backend_versions_fixture(&path, "10.1.0", "b11580");
+            let mut manifest = test_manifest(dir.to_path_buf());
+            let mut attempted = 0;
+            let mut fallback_installs = Vec::new();
+
+            let result = align_llamacpp_backend_to_version(
+                &mut manifest,
+                &path,
+                "7.99.0",
+                "10.1.0",
+                false,
+                |_manifest, _target, _force_reinstall, _label| {
+                    attempted += 1;
+                    false
+                },
+                |_manifest, force_reinstall| {
+                    fallback_installs.push(force_reinstall);
+                    Ok(())
+                },
+                |target, pinned| {
+                    llamacpp_builds_unless_hooked(
+                        target,
+                        pinned,
+                        hooked,
+                        github_with_no_build_for_the_target,
+                    )
+                },
+                || SystemTime::UNIX_EPOCH,
+                &mut |_| {},
+            );
+
+            assert_eq!(result.unwrap(), None, "hooked: {hooked}");
+            assert_eq!(attempted, attempts, "alignment attempts, hooked: {hooked}");
+            assert_eq!(fallback_installs, installs, "installs, hooked: {hooked}");
+            assert_eq!(
+                crate::alignment_record::alignment_failure_path(&dir).is_file(),
+                recorded,
+                "the failure record, hooked: {hooked}"
+            );
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn release_ships_asset_distinguishes_missing_from_unlisted() {
+        let mut unfinished = llamacpp_release("b3", "2026-11-03T00:00:00Z", &["llama-b3.tar.gz"]);
+        unfinished["prerelease"] = json!(true);
+        unfinished["assets"][0]["state"] = json!("open");
+        let releases = json!([
+            llamacpp_release("b1", "2026-11-01T00:00:00Z", &["llama-b1.tar.gz"]),
+            llamacpp_release("b2", "2026-11-02T00:00:00Z", &["other.tar.gz"]),
+            unfinished,
+        ]);
+        assert_eq!(
+            release_ships_asset(&releases, "b1", "llama-b1.tar.gz"),
+            Some(true)
+        );
+        assert_eq!(
+            release_ships_asset(&releases, "b2", "llama-b2.tar.gz"),
+            Some(false)
+        );
+        assert_eq!(
+            release_ships_asset(&releases, "b3", "llama-b3.tar.gz"),
+            Some(false),
+            "an asset not reported as uploaded cannot be downloaded"
+        );
+        assert_eq!(
+            release_ships_asset(&releases, "b0", "llama-b0.tar.gz"),
+            None,
+            "a build the listing does not reach is unknown, not missing"
+        );
+        assert_eq!(
+            release_ships_asset(&json!({}), "b1", "llama-b1.tar.gz"),
+            None
+        );
+    }
+
+    #[test]
     fn align_reverts_and_still_runs_fallback_when_the_restore_write_fails() {
         // Regression test: a failure while restoring the original pinned version must
         // not abort the install — the fallback reinstall below it is the recovery
@@ -2557,8 +3426,9 @@ mod tests {
         let dir = scratch_dir("align-revert-write-fails");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut fallback_called = false;
+        let mut warnings = Vec::new();
 
         // Corrupt the file's `therock` object between tier attempts and the revert, so
         // the revert's own write fails.
@@ -2581,9 +3451,9 @@ mod tests {
                 assert!(force_reinstall);
                 Ok(())
             },
-            |_target| bail!("network unavailable"),
+            |_target, _pinned| bail!("network unavailable"),
             || SystemTime::UNIX_EPOCH,
-            &mut |_| {},
+            &mut |message| warnings.push(message),
         );
 
         assert_eq!(
@@ -2592,6 +3462,11 @@ mod tests {
             "never propagates the restore-write failure"
         );
         assert!(fallback_called, "the fallback reinstall still ran");
+        assert!(
+            warnings.is_empty(),
+            "the pin was not restored, so the install is not for the pinned version and the \
+             fallback announcement (which names it) is not made: {warnings:?}"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -2605,7 +3480,7 @@ mod tests {
         let dir = scratch_dir("align-revert-fallback-install-fails");
         let path = dir.join("backend_versions.json");
         write_backend_versions_fixture(&path, "10.1.0", "b11580");
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let llamacpp = dir.join("bin").join("llamacpp");
         let server = platform_binary_name("llama-server");
         let rocm_dir = llamacpp.join("rocm");
@@ -2623,7 +3498,7 @@ mod tests {
                 assert!(force_reinstall);
                 bail!("network unavailable")
             },
-            |_target| Ok("b12003".to_owned()),
+            |_target, _pinned| listed_builds(Ok("b12003"), Some(true)),
             || SystemTime::UNIX_EPOCH,
             &mut |_| {},
         );
@@ -2794,7 +3669,7 @@ mod tests {
     }
 
     /// A runtime directory whose `backend_versions.json` pins [`RECORD_PIN`].
-    fn runtime_dir_with_packaged_pin(tag: &str) -> (PathBuf, PathBuf) {
+    fn runtime_dir_with_packaged_pin(tag: &str) -> (TestRoot, PathBuf) {
         let dir = scratch_dir(tag);
         let pin_file = dir.join(BACKEND_VERSIONS_RESOURCE);
         fs::create_dir_all(pin_file.parent().unwrap()).unwrap();
@@ -2892,7 +3767,9 @@ mod tests {
         let (dir, pin_file) = runtime_dir_with_packaged_pin("record-not-repeated");
         let mut tier_attempts = 0;
         let mut first_installs = Vec::new();
-        let mut manifest = test_manifest(dir.clone());
+        let mut first_warnings = Vec::new();
+        let mut pin_the_fallback_installed_against = None;
+        let mut manifest = test_manifest(dir.to_path_buf());
         let first = prepare_llamacpp_backend_for_active_rocm_impl(
             &mut manifest,
             false,
@@ -2917,15 +3794,27 @@ mod tests {
                     },
                     |_manifest, force_reinstall| {
                         first_installs.push(force_reinstall);
+                        pin_the_fallback_installed_against =
+                            read_backend_versions_therock_version(&pin_file);
                         Ok(())
                     },
-                    |_target| Ok("b10952".to_owned()),
+                    |_target, _pinned| listed_builds(Ok("b10952"), Some(true)),
                     || at(FAILED_AT),
-                    &mut |message| panic!("the record is writable: {message}"),
+                    &mut |message| first_warnings.push(message),
                 )
             },
         );
         assert_eq!(first.unwrap(), None);
+        assert_eq!(
+            first_warnings,
+            [alignment_fallback(RECORD_TARGET, RECORD_PIN)],
+            "the record is writable, so the fallback is the only thing said"
+        );
+        assert_eq!(
+            pin_the_fallback_installed_against.as_deref(),
+            Some(RECORD_PIN),
+            "the install the announcement describes runs against the pin it names"
+        );
         assert_eq!(tier_attempts, 2, "the first install tries both tiers");
         assert_eq!(
             first_installs,
@@ -3003,7 +3892,7 @@ mod tests {
         let (dir, _) = runtime_dir_with_packaged_pin("record-corrupt-before-probe");
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::write(&record_path, b"{ torn").unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let notices = std::cell::RefCell::new(Vec::new());
         let mut probe_calls = 0;
         let mut align_calls = 0;
@@ -3199,7 +4088,7 @@ mod tests {
             let (dir, _) = runtime_dir_with_packaged_pin("record-corrupt-early-exit");
             let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
             fs::write(&record_path, b"{ torn").unwrap();
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut notices = Vec::new();
             let mut installs = Vec::new();
 
@@ -3430,7 +4319,7 @@ mod tests {
             let failure = recorded_failure(RECORD_TARGET, FAILED_AT);
             write_alignment_failure(&dir, &failure).unwrap();
             let clock = std::cell::Cell::new(FAILED_AT + HOUR);
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut notices = Vec::new();
             let mut align_calls = 0;
 
@@ -3504,7 +4393,7 @@ mod tests {
         for tier2 in [false, true] {
             let (dir, pin_file) = runtime_dir_with_packaged_pin("record-cleared");
             write_alignment_failure(&dir, &recorded_failure(RECORD_TARGET, FAILED_AT)).unwrap();
-            let mut manifest = test_manifest(dir.clone());
+            let mut manifest = test_manifest(dir.to_path_buf());
             let mut attempts = 0;
             let mut warnings = Vec::new();
 
@@ -3519,7 +4408,7 @@ mod tests {
                     !tier2 || attempts == 2
                 },
                 |_manifest, _force| panic!("a verified alignment needs no fallback install"),
-                |_target| Ok("b10952".to_owned()),
+                |_target, _pinned| listed_builds(Ok("b10952"), Some(true)),
                 || at(FAILED_AT + 25 * HOUR),
                 &mut |message| warnings.push(message),
             );
@@ -3543,7 +4432,7 @@ mod tests {
         // directory, empty or not.
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::create_dir_all(&record_path).unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut warnings = Vec::new();
 
         let result = align_llamacpp_backend_to_version(
@@ -3554,7 +4443,7 @@ mod tests {
             false,
             |_manifest, _target, _force, _label| true,
             |_manifest, _force| panic!("a verified alignment needs no fallback install"),
-            |_target| panic!("tier 1 succeeded; tier 2's tag lookup must not run"),
+            |_target, _pinned| listed_builds(Ok("b10952"), Some(true)),
             || at(FAILED_AT),
             &mut |message| warnings.push(message),
         );
@@ -3585,7 +4474,7 @@ mod tests {
         // A non-empty directory where the record file goes: no write can replace it.
         let record_path = dir.join(crate::alignment_record::ALIGNMENT_FAILURE_RECORD);
         fs::create_dir_all(record_path.join("occupied")).unwrap();
-        let mut manifest = test_manifest(dir.clone());
+        let mut manifest = test_manifest(dir.to_path_buf());
         let mut installs = Vec::new();
         let mut warnings = Vec::new();
 
@@ -3600,17 +4489,22 @@ mod tests {
                 installs.push(force_reinstall);
                 Ok(())
             },
-            |_target| Ok("b10952".to_owned()),
+            |_target, _pinned| listed_builds(Ok("b10952"), Some(true)),
             || at(FAILED_AT),
             &mut |message| warnings.push(message),
         );
 
         assert_eq!(result.unwrap(), None, "the install itself succeeded");
         assert_eq!(installs, [true]);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            alignment_fallback(RECORD_TARGET, RECORD_PIN),
+            "the fallback is announced, naming the pinned version it falls back to"
+        );
         assert!(
-            warnings[0].contains("could not record")
-                && warnings[0].contains("the next install tries it again"),
+            warnings[1].contains("could not record")
+                && warnings[1].contains("the next install tries it again"),
             "{warnings:?}"
         );
         assert!(

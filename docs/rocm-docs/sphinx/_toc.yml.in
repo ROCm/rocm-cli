@@ -8,11 +8,19 @@ subtrees:
       - file: install/installation
       - file: install/wsl
         title: ROCm CLI on WSL2
+      - file: compatibility
+        title: Compatibility matrix
       - file: getting-started
   - caption: Reference
     entries:
       - file: commands
         title: Command reference
+      - file: commands/comfyui
+        title: ComfyUI
+      - file: agent-interfaces
+        title: Plain-language requests, MCP, and telemetry
+      - file: environment-variables
+        title: Environment variables
       - file: engines/vllm
         title: vLLM adapter
   - caption: About

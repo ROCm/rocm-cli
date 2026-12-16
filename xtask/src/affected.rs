@@ -42,8 +42,9 @@ use serde::Deserialize;
 
 use crate::cross_crate_reads;
 
-/// Default base ref used when none is supplied on the command line. Matches
-/// [`crate::verify_commits`] so both commands diff against the same point.
+/// Default base ref used when none is supplied on the command line. Always
+/// plain `origin/main`; `verify-commits` may instead pick a closer
+/// `origin/release/*` base (see its `detect_base`).
 pub(crate) const DEFAULT_BASE: &str = "origin/main";
 
 /// The workspace dependency graph, reduced to what selection needs: each
@@ -136,7 +137,7 @@ pub fn reverse_closure(
 /// `Selection::Empty`). Each also belongs in the `rust` path filter of
 /// `.github/actions/classify-changes/action.yml`, or the rust-gated jobs do not
 /// run at all for that edit, and in the "doc an xtask test reads" sentence in
-/// `docs/testing.md`. `every_cross_crate_read_is_in_the_rust_filter`
+/// `docs/testing/ci-test-selection.md`. `every_cross_crate_read_is_in_the_rust_filter`
 /// (workflow_contract.rs) checks this list against the filter, and
 /// `each_doc_an_xtask_test_reads_selects_the_whole_workspace` against that
 /// sentence and the selection. Without them the test that reads the file
@@ -146,12 +147,13 @@ pub fn reverse_closure(
 ///   `pinned_tool_versions_match_across_docs_and_workflows` (xtask) reads.
 /// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
 ///   test reads.
-/// - `docs/ci-hardware-testing.md` and `tests/e2e-cucumber/README.md`: both
-///   read by `hardware_testing_docs_cover_all_self_hosted_platforms` (xtask).
+/// - `tests/e2e-cucumber/README.md`: read by
+///   `e2e_readme_lane_lists_match_the_workflows` and
+///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
+///   (both xtask).
 pub(crate) const XTASK_READ_DOCS: &[&str] = &[
     "MANIFEST.md",
     "CONTRIBUTING.md",
-    "docs/ci-hardware-testing.md",
     "tests/e2e-cucumber/README.md",
 ];
 
@@ -614,24 +616,12 @@ mod tests {
     }
 
     #[test]
-    fn select_hardware_testing_docs_forces_workspace() {
-        // docs/ci-hardware-testing.md is read by
-        // hardware_testing_docs_cover_all_self_hosted_platforms; unlike
-        // ordinary docs/ Markdown (see select_docs_only_is_empty) it must
-        // force a full run, not resolve to `Selection::Empty`.
-        let g = graph();
-        assert_eq!(
-            select(&["docs/ci-hardware-testing.md".to_string()], &g),
-            Selection::Workspace
-        );
-    }
-
-    #[test]
     fn select_e2e_cucumber_readme_forces_workspace() {
-        // tests/e2e-cucumber/README.md is read by the same
-        // hardware_testing_docs_cover_all_self_hosted_platforms test as
-        // docs/ci-hardware-testing.md above, for its lane lists; it must get
-        // the same treatment, not resolve to `Selection::Empty`.
+        // tests/e2e-cucumber/README.md is read by
+        // e2e_readme_lane_lists_match_the_workflows for its lane lists and by
+        // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
+        // unlike ordinary Markdown (see select_docs_only_is_empty) it must
+        // force a full run, not resolve to `Selection::Empty`.
         let g = graph();
         assert_eq!(
             select(&["tests/e2e-cucumber/README.md".to_string()], &g),
@@ -672,11 +662,17 @@ mod tests {
         assert_eq!(sel, Selection::Packages(want));
     }
 
-    /// A graph with the two crates whose tests read docs and skills from outside
-    /// their own directory, and a leaf that reads nothing.
+    /// A graph with the crates whose tests read docs and skills from outside
+    /// their own directory, and a leaf that reads nothing. `rocm-core` is one of
+    /// them, for `README.md` alone, and has to exist here: a declared reader the
+    /// graph does not know widens the selection to the whole workspace, so
+    /// leaving it out would fail these tests against `Selection::Workspace`
+    /// instead of the package set they name -- a confusing failure about this
+    /// fixture rather than about the behaviour under test.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),
+            ("rocm-core".to_string(), "crates/rocm-core".to_string()),
             ("xtask".to_string(), "xtask".to_string()),
             ("leaf".to_string(), "crates/leaf".to_string()),
         ];
@@ -701,7 +697,6 @@ mod tests {
         for path in [
             "docs/nightly-on-the-queue.md",
             "docs/testing.md",
-            "README.md",
             "skills/rocm-cli-assistant/SKILL.md",
         ] {
             assert_eq!(
@@ -710,6 +705,14 @@ mod tests {
                 "{path}"
             );
         }
+        // The README has a third reader: `rocm-core` holds the quantization cap
+        // the README prints. Asserted apart from the others so that the extra
+        // crate is this file's claim about the README specifically, rather than
+        // something every doc quietly drags in.
+        assert_eq!(
+            select_with_readers(&["README.md".to_string()], &reader_graph()),
+            Selection::Packages(names(&["rocm", "rocm-core", "xtask"]))
+        );
     }
 
     /// The widening adds to the directory-based selection and keeps its other
@@ -901,7 +904,7 @@ mod tests {
         );
     }
 
-    /// Every doc in [`XTASK_READ_DOCS`] is the one `docs/testing.md` names as "a
+    /// Every doc in [`XTASK_READ_DOCS`] is the one `docs/testing/ci-test-selection.md` names as "a
     /// doc an xtask test reads", and an edit to it alone runs the whole
     /// workspace through [`select_with_readers`], so a doc dropped from the
     /// list (and left to `is_ignorable`) fails here.
@@ -910,9 +913,9 @@ mod tests {
         let testing = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
-                .join("docs/testing.md"),
+                .join("docs/testing/ci-test-selection.md"),
         )
-        .expect("read docs/testing.md");
+        .expect("read docs/testing/ci-test-selection.md");
         let marker = "a doc an xtask test reads \u{2014}";
         let start = testing.find(marker).expect("the sentence naming the docs") + marker.len();
         let sentence = &testing[start..start + testing[start..].find(')').expect("its end")];
@@ -920,7 +923,10 @@ mod tests {
         named.sort_unstable();
         let mut listed = XTASK_READ_DOCS.to_vec();
         listed.sort_unstable();
-        assert_eq!(listed, named, "XTASK_READ_DOCS against docs/testing.md");
+        assert_eq!(
+            listed, named,
+            "XTASK_READ_DOCS against docs/testing/ci-test-selection.md"
+        );
         for doc in named {
             assert_eq!(
                 select_with_readers(&[doc.to_string()], &graph()),

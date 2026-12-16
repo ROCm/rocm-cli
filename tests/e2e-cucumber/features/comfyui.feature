@@ -15,8 +15,9 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # This scenario and comfyui-02/-03 below are hermetic and Windows-portable
   # (no `@requires-os:linux`), but nothing in required CI ran them on Windows
   # until the `windows-release` job of the required `windows-build-and-test` lane
-  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see
-  # `docs/testing.md`'s "Install lifecycle" section) — before that, Windows
+  # started selecting their ids explicitly via `E2E_ALSO_RUN_IDS` (see the
+  # comment on that job's `Acceptance install lifecycle` step in `ci.yml`, and
+  # tests/e2e-cucumber/README.md to run it locally) — before that, Windows
   # coverage depended entirely on the optional, self-hosted
   # `e2e-selfhosted.yml` lane.
   @id:comfyui-uv-install-failure-names-log
@@ -97,9 +98,10 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # test for that.
   # The fixture also switches the CLI's startup update check off. The planted
   # runtime would otherwise make the check run first, before the install
-  # reaches its download: it fetches `uv` and a managed Python from the network
-  # and prints that progress on this terminal, and on a slow network it
-  # outlasts the 30s wait for the intermediate frame.
+  # reaches its download: it searches for a Python on the PATH and queries the
+  # package index (each request waits up to 2s, and on the ROCm 10 layout it
+  # can also fetch `uv`), and on a slow network that eats into the 30s wait for
+  # the intermediate frame.
   # Linux-only: this scenario drives `rocm` under a real PTY, the same
   # suite-wide limitation `dash.feature`'s header comment documents
   # (portable-pty compiles on Windows via ConPTY, but that path isn't yet
@@ -293,7 +295,12 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   #
   # The contract: after installing an optional app, the machine's ROCm runtime must
   # still be a ROCm runtime — its torch, torchvision and torchaudio versions are unchanged and
-  # no `nvidia-*` CUDA distributions appear in it. Since #298 the install exits 0,
+  # no `nvidia-*` CUDA distribution is ADDED to it. The runtime may already carry
+  # `nvidia-*` wheels before the install (the gfx942/gfx950 lanes hold 15, issue
+  # #1154), so the scenario records that baseline and compares against it instead of
+  # requiring none. The consequence is a gap on such a runtime: a CUDA torch whose
+  # `nvidia-*` dependencies are names the baseline already has adds none, so there the
+  # exact torch-stack version comparison is the check that catches it. Since #298 the install exits 0,
   # so the scenario also requires that. It is also the step that catches a revert
   # of #298 (the post-install GPU probe then bails and the install exits non-zero),
   # so do not relax it as a mere premise: a bail-out (no runtime, download failure)
@@ -325,10 +332,16 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # tracks lifting that gate. Separately, if Windows is ever admitted, note the
   # `nvidia-*` check has no teeth there (PyPI's Windows torch wheels are CPU
   # builds).
+  #
+  # Never select it with `-n`/`--name` or the self-hosted dispatch's
+  # `name_filter`: either bypasses every gate above, so on WSL2, Windows or a
+  # host with no GPU it would still run the real install. Run it through the
+  # nightly opt-in (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e`) on a bare-metal
+  # Linux AMD GPU host.
   @id:comfyui-install-preserves-the-rocm-runtime @requires-gpu @nightly @requires-os:linux @requires-bare-metal
   Scenario: comfyui-14 - Installing ComfyUI does not replace the ROCm runtime with a CUDA one
     Given a machine with a managed ROCm runtime
-    And the runtime has torch and no CUDA packages
+    And the runtime has torch
     When the user installs ComfyUI without choosing a runtime
     Then the ComfyUI install succeeds
     And ComfyUI's dependencies were installed into the runtime
@@ -484,3 +497,26 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Given something answers on ComfyUI's default address
     When the user asks the assistant about ComfyUI while no assistant model is running
     Then the assistant's summary says ComfyUI is running but was not started by rocm-cli
+
+  # `rocm comfyui install` pins the runtime's torch stack to its installed versions
+  # (comfyui-14) by handing `uv` a constraint file. A managed ROCm torch also
+  # requires one exact `triton` build, and a runtime that has vLLM holds the
+  # `triton` vLLM requires instead, so `uv` had to resolve torch's own requirement
+  # for a `triton` no index serves and the install failed with "no version of
+  # triton" on every Instinct GPU lane (comfyui-14 there). The CLI now also hands
+  # `uv` an override that names the installed `triton`, so the install leaves it
+  # where it is. An override also replaces any other requirement on `triton`, such
+  # as one ComfyUI's own requirements file may come to make, so the install log
+  # records such a requirement. This scenario checks what the CLI hands `uv`, what
+  # it leaves on disk and what it logs; that `uv` then resolves is what comfyui-14
+  # checks on a real runtime, which only a GPU host with vLLM has, behind @nightly.
+  @id:comfyui-install-keeps-the-triton-the-runtime-holds
+  Scenario: comfyui-23 - A ComfyUI install keeps the triton a runtime holds when torch requires another
+    Given a ready ROCm runtime with a ComfyUI checkout pending dependencies
+    And the runtime holds torch 2.14.0 and a triton other than the one torch requires
+    And ComfyUI's requirements ask for a triton version
+    And the ComfyUI dependency install with uv records its arguments and succeeds
+    When the user installs ComfyUI
+    Then the CLI succeeds
+    And uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement
+    And the install log records the requirement the override replaced

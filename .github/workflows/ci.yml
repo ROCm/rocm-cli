@@ -142,6 +142,12 @@ jobs:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
           persist-credentials: false
+      # The hint is `cargo xtask xfail-hint`, so this job builds xtask.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -152,7 +158,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git log --format=%B "$BASE_SHA..$HEAD_SHA" > /tmp/pr-commits.txt || true
-          python3 scripts/xfail_expectations_hint.py \
+          cargo xtask xfail-hint \
             --title "$PR_TITLE" \
             --body "$PR_BODY" \
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
@@ -345,7 +351,6 @@ jobs:
         run: |
           python scripts/comfyui_therock_gpu_test.py --self-test
           python scripts/local_assistant_therock_gpu_test.py --self-test
-          python scripts/vllm_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -366,18 +371,6 @@ jobs:
           bash scripts/reclaim-gpu.sh --self-test
           mkdir -p "${RUNNER_TEMP}/redirected-tmp"
           TMPDIR="${RUNNER_TEMP}/redirected-tmp" bash scripts/reclaim-gpu.sh --self-test
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/build_wheel.py --self-test
-
-      - name: Nightly canary self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/nightly_canary.py --self-test
 
       - name: Issue triage self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -414,7 +407,8 @@ jobs:
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
   # for only the crates a change can reach — the changed crates, the crates
   # whose tests read a changed file from outside their own directory (any Rust
-  # file adds xtask; README.md, docs/ and skills/ add rocm and xtask; see
+  # file adds xtask; docs/ and skills/ add rocm and xtask; README.md adds
+  # rocm, rocm-core and xtask; see
   # CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs), plus their transitive
   # dependents, computed by `cargo xtask affected` from the workspace
   # dependency graph — instead of the whole workspace.
@@ -479,7 +473,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest
 
@@ -509,12 +503,14 @@ jobs:
 
       - name: Test rocm-core with e2e-test-hooks
         # The simulated-host-root tests (`hardware_root.rs`, and the planted-root
-        # probe tests in `examine.rs`) only exist with this feature, which no
-        # other unit-test, nextest or clippy invocation enables. Without this
-        # step they are not even compiled in CI, so a probe reverted to a raw
-        # path would pass everything automated. Runs only when rocm-core is in
-        # the affected selection (or the whole workspace is), since nothing
-        # outside the crate can change these results.
+        # probe tests in `examine.rs`) only exist with this feature, which the
+        # plain nextest step above does not enable. The `rocm` step below
+        # turns it on in rocm-core too but runs only rocm's own tests, and the
+        # feature-on clippy step compiles these tests without running them, so
+        # without this step a probe reverted to a raw path would pass
+        # everything automated. Runs only when rocm-core is in the affected
+        # selection (or the whole workspace is), since nothing outside the
+        # crate can change these results.
         #
         # This is a sample, not full coverage of the routed reads. The probe
         # tests assert only the KFD topology (GPU node count and gfx target),
@@ -543,6 +539,26 @@ jobs:
           && (steps.sel.outputs.sel == '--workspace'
               || contains(format('{0} ', steps.sel.outputs.sel), '-p rocm-core '))
         run: cargo nextest run --locked -p rocm-core --lib --features e2e-test-hooks
+
+      - name: Test rocm with e2e-test-hooks
+        # Runs the whole rocm suite with the feature on, not only the tests
+        # that exist only with it (the low-VRAM hook in `gpu_policy.rs`, and
+        # the `system_packages.rs` tests that plant a simulated host root),
+        # which the feature-on clippy step compiles but only this step runs.
+        # Tests gated on the feature being off (`cfg(not(..))`, as in
+        # `dash.rs`) are not built here; the plain nextest step runs them.
+        # The selection gate is the rocm-core step's: the trailing space stops
+        # `-p rocm-core` from satisfying a check for `-p rocm `. The step uses
+        # nextest so that each test is its own process: the feature-only tests
+        # set process-wide variables the hooks read (`ROCM_E2E_FORCE_LOW_VRAM`,
+        # and the simulated host root) while holding `ScopedTestEnv`'s lock,
+        # but the hooks read them without it, so under a threaded `cargo test`
+        # another test reaching a hook in that window could see them.
+        if: >-
+          needs.changes.outputs.rust == 'true'
+          && (steps.sel.outputs.sel == '--workspace'
+              || contains(format('{0} ', steps.sel.outputs.sel), '-p rocm '))
+        run: cargo nextest run --locked -p rocm --features rocm/e2e-test-hooks
 
   # The Windows lane is two parallel jobs (`windows-debug`, `windows-release`)
   # joined by `windows-build-and-test` below. One serial job was the longest pole
@@ -663,9 +679,12 @@ jobs:
       # of every platform conditional and never sees the `cfg(windows)` side.
       # Windows-gated code was therefore outside the warnings-as-errors gate
       # entirely — not merely under-linted — so a lint could land there and no
-      # check in the set could fail. This mirrors the two invocations the Linux
-      # `clippy` job runs; the second is separate because the `e2e` target sets
-      # `test = false`, so `--all-targets` does not build it.
+      # check in the set could fail. This mirrors the Linux `clippy` job's
+      # plain workspace pass and its e2e-harness pass. The e2e-harness pass is
+      # separate because the `e2e` target sets `test = false`, so
+      # `--all-targets` does not build it. The `e2e-test-hooks` feature-on
+      # pass runs on Linux only, so the feature's code as compiled for Windows
+      # is not linted by any CI clippy step.
       #
       # Runs before the build so a lint failure costs seconds rather than the
       # full build and test cycle.
@@ -692,6 +711,16 @@ jobs:
       - name: Test
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
+        # Test scratch directories (rocm_core::test_scratch::TestRoot) go in the
+        # system temp dir unless ROCM_TEST_WORK_DIR says otherwise. On this
+        # runner that is %TEMP% on the system drive; with the scratch there, the
+        # rocm binary's tests took 221 s in one run against 143-175 s on main,
+        # and the wall-clock bound in service_control.rs's
+        # restart_gives_up_on_a_stuck_launch_lock_and_says_the_service_is_stopped
+        # tipped over. runner.temp is on the work drive, where the scratch was
+        # before it moved out of the checkout.
+        env:
+          ROCM_TEST_WORK_DIR: ${{ runner.temp }}
         run: cargo test --workspace --all-targets
 
       # Surface the cache hit rate for the workspace build/test so the effect is
@@ -724,18 +753,13 @@ jobs:
         shell: pwsh
         run: python .\scripts\local_assistant_therock_gpu_test.py --self-test
 
-      - name: Acceptance harness self-test (vLLM)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\vllm_therock_gpu_test.py --self-test
-
   # Release side of the Windows lane. It builds the optimised binaries, and the
-  # install lifecycle and the PR bundle consume them. The release-readiness
-  # self-test and the installer syntax check need no binaries and sit here to even
-  # out the two jobs' length (cold, this side is still the longer one). The
-  # pinned-key check runs through the `cargo xtask` alias, which runs the
-  # release-profile xtask that `Build (release)` also builds; it sits here next to
-  # that build, though on a cold cache it took minutes, so it may still compile. See
+  # install lifecycle and the PR bundle consume them. The installer syntax check
+  # needs no binaries and sits here to even out the two jobs' length (cold, this
+  # side is still the longer one). The pinned-key check runs through the `cargo
+  # xtask` alias, which runs the release-profile xtask that `Build (release)` also
+  # builds; it sits here next to that build, though on a cold cache it took
+  # minutes, so it may still compile. See
   # `windows-debug` for why the lane is split. The sccache key prefix below is
   # deliberately the same as that job's (and the pre-split job's), which keeps the
   # entries written before the split valid for both. Debug and release builds pass
@@ -853,16 +877,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true' && steps.sccache_probe.outputs.active == 'true'
         shell: pwsh
         run: sccache --show-stats
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
@@ -1200,7 +1214,7 @@ jobs:
       # commit whose checksum map already has an entry for the prek version below
       # — an earlier commit lacking that entry would make the action skip the
       # check instead of failing closed.
-      - uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+      - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
         with:
           prek-version: 0.4.5
           extra-args: --all-files --no-group local-tools
@@ -1362,6 +1376,17 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # A second pass, not a replacement: each `e2e-test-hooks` seam has a
+      # feature-off half (the `cfg(not(..))` fallbacks in, e.g., comfyui.rs,
+      # service_control.rs, amd_smi.rs and hardware_root.rs) that only the run
+      # above compiles, and a feature-on half, including the tests that exist
+      # only with the feature, that only this one does. Enabling it on `rocm`
+      # turns it on in rocm-core and the engine crates as well, so the
+      # rocm-core and Lemonade seams are linted here too.
+      - name: Clippy (e2e-test-hooks)
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked --workspace --all-targets --features rocm/e2e-test-hooks -- -D warnings
+
       # The e2e-cucumber `e2e` target sets `test = false` (so nextest/`cargo test
       # --all-targets` skip the custom harness), which also excludes it from
       # `clippy --all-targets` above — leaving the ~1.6k lines of harness + step
@@ -1397,6 +1422,13 @@ jobs:
       - name: Source files are within the module-size limit
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-module-size
+
+      # Blocking, like the module-size step above: a helper copied into a second
+      # file, or a listed copy that is gone, fails this job (a required check),
+      # and `merge_group` runs it too.
+      - name: Helper functions are not duplicated beyond duplicate-helpers.toml
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo xtask check-duplicate-helpers
 
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this
@@ -1486,7 +1518,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov
 
@@ -1557,11 +1589,11 @@ jobs:
         if: needs.changes.outputs.lint == 'true'
         run: cargo xtask powershell-lint --shell powershell
 
-  # Grades the published Agent Skills under skills/ with AMD's skillscope
+  # Grades the published Agent Skills under skills/ with AMD's skillgauge
   # harness. Only the `structural` command runs: it needs no agent, no API key
   # and no network beyond the install, so a red run is never wrong for a
   # reason of its own. It is advisory today, not blocking: `Skill checks
-  # (skillscope)` (this job's `name:`, not the `skill-evals` job id) is not a
+  # (skillgauge)` (this job's `name:`, not the `skill-evals` job id) is not a
   # required status check in branch protection, so a failing run does not
   # stop a merge. An admin must add that exact context to make it blocking.
   # It checks the frontmatter an agent runtime
@@ -1582,7 +1614,7 @@ jobs:
   # frontmatter this check requires would inject that frontmatter into a live
   # prompt.
   skill-evals:
-    name: Skill checks (skillscope)
+    name: Skill checks (skillgauge)
     runs-on: ubuntu-24.04 # one LTS: lint/hygiene only, nothing here depends on the image
     timeout-minutes: 10
     needs: changes
@@ -1593,12 +1625,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # The `skillscope` step below names skills/rocm-doctor explicitly, so a
+      # The `skillgauge` step below names skills/rocm-doctor explicitly, so a
       # third skills/<name>/ folder added later would pass this job green
       # while never being graded -- the same silent-non-grading failure this
       # job exists to catch, just one level deeper. Fail loudly instead: any
-      # directory under skills/ that isn't graded above or excluded by design
-      # (rocm-cli-assistant -- see AGENTS.md #7) forces a deliberate edit here.
+      # directory under skills/ that isn't graded or excluded by design
+      # (rocm-cli-assistant -- see the job comment above) forces a deliberate edit here.
       - name: Guard against an ungraded skills/ directory
         run: |
           set -euo pipefail
@@ -1616,24 +1648,30 @@ jobs:
             case " $known " in
               *" $name "*) ;;
               *)
-                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillscope step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
+                echo "::error::skills/$name is neither graded by skill-evals nor excluded by design ($known). Add it to the skillgauge step's 'skills:' input, or add it to this guard's exclusion list with the reason, before merging." >&2
                 exit 1
                 ;;
             esac
           done
 
-      # The action is only a launcher: it sets up Python and uv, resolves which
-      # build of the harness to run, and execs it. It imports nothing from
-      # skillscope, so pinning it to a release SHA cannot break on a payload
-      # version it predates. What the pin does NOT cover: the composite's own
-      # steps (setup-python, setup-uv, setup-node) are on their own moving
-      # tags, and the harness itself is resolved at runtime via
-      # `uvx --from git+.../skillscope@<ref>` with no lockfile. Unlike this
-      # repo's usual SHA pin (AGENTS.md #6), this one does not reach the code
-      # that actually runs. install-claude stays off; structural needs no
-      # agent.
+      # The action is a launcher: it installs the harness and runs it. Nothing
+      # in this step names a harness version, so the launcher installs the
+      # harness at the action's own ref, and the SHA below pins the harness as
+      # well as the launcher (`SKILLSCOPE_DEFAULT` in the action's action.yml
+      # is the action's own ref, which resolve() in its
+      # bootstrap/resolve_version.py takes last). The pin does not reach the
+      # composite action's own steps (setup-python, setup-uv) or the
+      # harness's dependencies, which resolve with no lockfile.
+      # install-claude stays off; structural needs no agent.
+      #
+      # To reproduce this check locally, run the `uvx` command line the action
+      # prints in this step's log, from the repository root, with `--skills-dir`
+      # added and set to the `skills:` input below: that input reaches the
+      # harness as an environment variable, which the printed line does not
+      # show. Add `--external` to check outbound URLs too; CI leaves it off
+      # because a rate-limited host is not a broken link.
       - name: Check skill structure, dataset, and references
-        uses: amd/skillscope@6dde8e8a34ad5456d3c2ff3418bc81c2cd9d5d69 # v0.1.0
+        uses: amd/skillgauge@c526ceac7b9490718b7eb2a4c35c7d236ac4611d # v0.2.0
         with:
           command: structural
           skills: skills/rocm-doctor
@@ -1786,14 +1824,14 @@ jobs:
         run: cargo xtask verify-commits --base "$BASE" --require-verified
 
   # Hardware (real AMD GPU) smoke tests run on dedicated self-hosted runners in a
-  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu, e2e-gpu-strix-ubuntu,
-  # e2e-gpu-strix-windows). They live there — not here — so a job queued on an
+  # SEPARATE workflow, e2e-selfhosted.yml (jobs e2e-gpu-strix-ubuntu,
+  # e2e-gpu-strix-windows, e2e-wsl). They live there — not here — so a job queued on an
   # offline self-hosted runner (which GitHub cannot cancel) can never hold this
   # workflow's concurrency group and stall its merge-required checks (EAI-7548).
   # They are non-blocking (none is a required check) and fork-restricted: GitHub does
   # not start self-hosted jobs from an external fork's pull_request run without
   # approval (whether that is every fork run or only a first-time contributor's
-  # is a repository setting). See docs/ci-hardware-testing.md.
+  # is a repository setting).
 
   # ── E2E tests (cucumber-rs) ───────────────────────────────────────────────
   #

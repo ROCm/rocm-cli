@@ -18,15 +18,6 @@ commands that do not have it yet.
   progress and warnings go to stderr. A command that has no single document to
   print is listed below as unsupported rather than given a `--json` that mixes
   the two.
-
-  One known exception, tracked as a follow-up: the startup update check that
-  runs before most commands can print a progress line on stdout ahead of the
-  document, such as `Python from PATH is not usable for this ROCm install`.
-  It runs at most once per check interval, and prints only when the runtime it
-  checks is a wheel install whose recorded Python is not usable and a Python
-  it finds instead (on `PATH`, or a saved managed one) does not fit. Setting
-  `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` turns the check off, and with it the
-  line.
 - **Errors are not JSON today.** A command that fails with `--json` prints its
   error to stderr, prints nothing on stdout, and exits 1, unless the command
   documents its own code, as `rocm fix` does. Command lines the argument parser
@@ -63,12 +54,12 @@ commands that do not have it yet.
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
 | `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract` |
-| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03` |
+| `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`, `diagnose-138` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
 | `rocm services list` | supported; pretty JSON. `rocm remote` reads it back over its control channel | supported | `services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table`; exercised indirectly by `remote-15` (`@requires-docker`), whose `rocm remote` reads it back |
-| `rocm runtimes list` | supported; pretty JSON through `JsonOrText` | supported, additive-only, no version field yet | `runtime-lifecycle-23` to `runtime-lifecycle-31` and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`; what each covers is in [testing.md](testing.md#runtime-selection-and-activation) |
+| `rocm runtimes list` | supported; pretty JSON through `JsonOrText` | supported, additive-only, no version field yet | `runtime-lifecycle-23` to `runtime-lifecycle-31` and `runtimes_list_json_has_exactly_the_documented_fields_newest_install_first`; what each covers is in [runtime_lifecycle.feature](../tests/e2e-cucumber/features/runtime_lifecycle.feature) |
 | `rocm runtimes activate`, `rollback`, `uninstall`, `import`, `adopt` | none | follow-up: they change state, so they need the envelope's result and refusal shapes | — |
 | `rocm services logs` | none | intentionally unsupported: streamed text, and `-f` never ends | — |
 | `rocm services stop`, `restart`, `remove`, `prune` | none | follow-up: needs the envelope, including the refusal path | — |

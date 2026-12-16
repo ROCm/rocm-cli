@@ -15,7 +15,20 @@
 //! interesting region — ties, duplicate timestamps, shared `runtime_id`s and
 //! near-miss versions have to occur on nearly every draw for these properties
 //! to be worth running. `generator_reach_report` measures that and prints the
-//! rates.
+//! rates (run it with `-- --nocapture`), failing when a rate it holds a floor
+//! for is at or below that floor, and when a generated manifest set holds a
+//! duplicate key (`set_with_duplicate_key`, which is not a reach floor).
+//!
+//! The PEP 440 order (`7.9` < `7.10.0`, `7.0.0b1` < `7.0.0rc1` < `7.0.0` <
+//! `7.0.0.post1`, `7.2.4.70204` above `7.2.4`) does not decide every pick on
+//! its own: tarball builds are picked by upload time first, and with no version
+//! requested the release channel only considers a strict `X.Y.Z` version, so
+//! `7.2.4.70204` is not picked there (`select_rocm_version` in
+//! resolve/wheel.rs). Two spellings of one version (`7.0.0-rc1`, `7.0.0rc1`) are not
+//! an update for a tarball runtime, but a wheel runtime for an exact device
+//! target installed under one spelling can still report `repair_available`
+//! against an index that publishes the other, because its runtime key and
+//! package specs carry the index's spelling.
 
 use std::cmp::Ordering;
 
@@ -1285,8 +1298,9 @@ fn runtime_freshness_follows_the_version_order() {
 /// these properties are about.
 ///
 /// Printed with `cargo test -- --nocapture`. This is a measurement, not an
-/// assertion about the code under test; it fails only if the generator stops
-/// reaching the cases the other properties in this file depend on.
+/// assertion about the code under test; it fails when a rate it holds a floor
+/// for is at or below that floor, or when the generator produces a set with a
+/// duplicate key. Some counts it prints have no floor.
 ///
 /// The RNG is a fixed, deterministic one (not seeded from the environment),
 /// so these floors cannot flake from run to run.

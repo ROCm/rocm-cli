@@ -115,9 +115,9 @@ vllm:num_requests_running{{model=\"mock\"}} {running}
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -125,10 +125,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -149,10 +149,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
                 ))
             }
@@ -168,9 +168,9 @@ vllm:num_requests_running{model=\"mock\"} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model=\"mock\"} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{model=\"mock\"} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model=\"mock\"} 0.25
 "
                     .to_string(),
                 )
@@ -200,10 +200,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {n}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {tick}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tick}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tick}
 "
                 ))
             }
@@ -341,6 +341,11 @@ mod scripted_metrics_tests {
 #[derive(Clone)]
 struct ServerState {
     model_name: String,
+    /// Extra ids `/v1/models` lists *before* `model_name`, so a scenario can
+    /// simulate a Lemonade server that lists every model it has downloaded
+    /// rather than the one it has loaded. Empty for every server that does not
+    /// care, which lists `model_name` alone.
+    models_listed_before: Vec<String>,
     /// `Some` only when this server was started via
     /// [`MockServer::start_with_metrics`]; drives the `/metrics` route. Kept as
     /// an `Option` (rather than always registering the route) so a plain
@@ -383,6 +388,11 @@ struct ServerState {
     /// after the request has been recorded, so the history still holds what the
     /// client sent.
     chat_refusal: Option<Arc<Value>>,
+    /// `true` only when started via [`MockServer::start_reporting_no_model`]:
+    /// `/v1/models` lists zero entries while every other route answers
+    /// normally, simulating an endpoint that is reachable and can serve chat
+    /// but never says which model it is running.
+    models_hidden: bool,
 }
 
 /// A tool call the mock model makes in reply to a user turn containing
@@ -491,9 +501,9 @@ vllm:num_requests_running{{model=\"mock\"}} 1
 # HELP vllm:num_requests_waiting Number of requests waiting to be processed.
 # TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{{model=\"mock\"}} 0
-# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
-# TYPE vllm:gpu_cache_usage_perc gauge
-vllm:gpu_cache_usage_perc{{model=\"mock\"}} 0.25
+# HELP vllm:kv_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{{model=\"mock\"}} 0.25
 # HELP vllm:generation_tokens_total Number of generation tokens processed.
 # TYPE vllm:generation_tokens_total counter
 vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
@@ -501,10 +511,10 @@ vllm:generation_tokens_total{{model=\"mock\"}} {gen_tokens_total}
 # TYPE vllm:time_to_first_token_seconds histogram
 vllm:time_to_first_token_seconds_sum{{model=\"mock\"}} {ttft_sum_s}
 vllm:time_to_first_token_seconds_count{{model=\"mock\"}} {ttft_count}
-# HELP vllm:time_per_output_token_seconds Histogram of time per output token.
-# TYPE vllm:time_per_output_token_seconds histogram
-vllm:time_per_output_token_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
-vllm:time_per_output_token_seconds_count{{model=\"mock\"}} {tpot_count}
+# HELP vllm:inter_token_latency_seconds Histogram of time per output token.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_sum{{model=\"mock\"}} {tpot_sum_s}
+vllm:inter_token_latency_seconds_count{{model=\"mock\"}} {tpot_count}
 "
         )
     }
@@ -539,6 +549,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -547,6 +558,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -585,6 +597,7 @@ impl MockServer {
         let scripted = Arc::new(ScriptedMetrics::new());
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: Some(Arc::clone(&scripted)),
             last_chat_request: Arc::clone(&last_chat_request),
@@ -593,6 +606,7 @@ impl MockServer {
             chat_script: None,
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -659,6 +673,26 @@ impl MockServer {
         .await
     }
 
+    /// A server that lists `models_listed_before` ahead of `model_name` on
+    /// `/v1/models`, as Lemonade does when the host has several models
+    /// downloaded: the listing is the catalogue on disk, not the loaded model,
+    /// so the served one need not be first.
+    pub async fn start_listing_other_models_first(
+        model_name: &str,
+        models_listed_before: &[&str],
+    ) -> Self {
+        Self::spawn_listing(
+            model_name,
+            models_listed_before
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect(),
+            false,
+            None,
+        )
+        .await
+    }
+
     async fn spawn(model_name: &str, with_metrics: bool) -> Self {
         Self::spawn_with(model_name, with_metrics, None).await
     }
@@ -668,11 +702,21 @@ impl MockServer {
         with_metrics: bool,
         tool_call: Option<Arc<ScriptedToolCall>>,
     ) -> Self {
+        Self::spawn_listing(model_name, Vec::new(), with_metrics, tool_call).await
+    }
+
+    async fn spawn_listing(
+        model_name: &str,
+        models_listed_before: Vec<String>,
+        with_metrics: bool,
+        tool_call: Option<Arc<ScriptedToolCall>>,
+    ) -> Self {
         let last_chat_request = Arc::new(Mutex::new(None));
         let chat_paths = Arc::new(Mutex::new(Vec::new()));
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before,
             metrics: with_metrics.then(|| Arc::new(MetricsCounter::new())),
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -681,6 +725,7 @@ impl MockServer {
             chat_script: None,
             tool_call,
             chat_refusal: None,
+            models_hidden: false,
         };
 
         let mut app = Router::new()
@@ -722,6 +767,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -730,6 +776,7 @@ impl MockServer {
             chat_script: Some(Arc::new(script)),
             tool_call: None,
             chat_refusal: None,
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -787,9 +834,10 @@ impl MockServer {
     /// and the model would be demoted before the scenario starts.
     ///
     /// The body shape is a real one, not an invention -- it is the body behind
-    /// `CONTEXT_OVERFLOW_ERROR` in
-    /// `crates/rocm-dash-tui/src/app/chat_runtime.rs`, whose unit tests
-    /// fabricate it instead of receiving it. Change the two together.
+    /// `CONTEXT_OVERFLOW_ERROR` in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`, and behind
+    /// `LOCAL_CONTEXT_OVERFLOW_BODY` in `apps/rocm/src/providers.rs`, whose
+    /// unit tests fabricate it instead of receiving it. Change them together.
     pub async fn start_refusing_as_context_overflow(
         model_name: &str,
         prompt_tokens: u64,
@@ -800,6 +848,7 @@ impl MockServer {
         let completion_requests = Arc::new(Mutex::new(Vec::new()));
         let state = ServerState {
             model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
             metrics: None,
             scripted_metrics: None,
             last_chat_request: Arc::clone(&last_chat_request),
@@ -819,6 +868,7 @@ impl MockServer {
                     "n_ctx": context_tokens,
                 }
             }))),
+            models_hidden: false,
         };
         let app = Router::new()
             .route("/v1/models", get(handle_models))
@@ -857,6 +907,48 @@ impl MockServer {
             chat_paths: Arc::new(Mutex::new(Vec::new())),
             completion_requests: Arc::new(Mutex::new(Vec::new())),
             scripted: None,
+        }
+    }
+
+    /// Like [`Self::start`], but `/v1/models` lists zero entries while chat
+    /// completions still answer normally — an endpoint that is reachable and
+    /// can serve, but never says which model it is running (distinct from
+    /// [`Self::start_rejecting`], where nothing answers at all). `model_name`
+    /// only labels the fixture for the caller; it never reaches a client over
+    /// HTTP through this constructor. `/v1/models` stays an empty list
+    /// unconditionally (`models_hidden`, `handle_models`), so the one place
+    /// `model_name` would otherwise appear in that listing is unreachable
+    /// here, and `/v1/chat/completions`'s reply echoes back whatever `model`
+    /// the client's own request body named (`handle_chat`), never this field.
+    pub async fn start_reporting_no_model(model_name: &str) -> Self {
+        let last_chat_request = Arc::new(Mutex::new(None));
+        let chat_paths = Arc::new(Mutex::new(Vec::new()));
+        let completion_requests = Arc::new(Mutex::new(Vec::new()));
+        let state = ServerState {
+            model_name: model_name.to_string(),
+            models_listed_before: Vec::new(),
+            metrics: None,
+            scripted_metrics: None,
+            last_chat_request: Arc::clone(&last_chat_request),
+            chat_paths: Arc::clone(&chat_paths),
+            completion_requests: Arc::clone(&completion_requests),
+            chat_script: None,
+            tool_call: None,
+            chat_refusal: None,
+            models_hidden: true,
+        };
+        let app = Router::new()
+            .route("/v1/models", get(handle_models))
+            .route("/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat))
+            .route("/chat/completions", post(handle_chat))
+            .with_state(state);
+        Self {
+            server: http_server::spawn(app).await,
+            scripted: None,
+            last_chat_request,
+            chat_paths,
+            completion_requests,
         }
     }
 
@@ -997,6 +1089,17 @@ pub struct ServiceRecordOptions {
     /// that probe, so the first scripted reply goes to the request the scenario
     /// is about instead of being consumed by readiness.
     pub inference_verified: bool,
+    /// The engine recipe the service recorded when it was launched, as the JSON
+    /// string `rocm serve` writes (`engine_recipe_json`). `None` (the default)
+    /// keeps the historical `null`, a service launched with no recipe. Reuse
+    /// requires it to equal the requested recipe, so a scenario about reusing a
+    /// server started with a recipe sets it.
+    pub engine_recipe_json: Option<&'static str>,
+    /// The ROCm version of the engine's GPU backend, as the record carries it once
+    /// an engine has published one (`backend_rocm_version` on disk). `None` (the
+    /// default) writes `null`, the record of an engine that publishes none or a
+    /// server that is not ready yet.
+    pub backend_rocm_version: Option<&'static str>,
 }
 
 impl Default for ServiceRecordOptions {
@@ -1011,6 +1114,8 @@ impl Default for ServiceRecordOptions {
             runtime_id: None,
             host: None,
             inference_verified: false,
+            engine_recipe_json: None,
+            backend_rocm_version: None,
         }
     }
 }
@@ -1063,10 +1168,11 @@ pub fn write_service_record_with(
         "engine_pid": options.engine_pid,
         "runtime_id": options.runtime_id,
         "inference_verified_at_unix_ms": options.inference_verified.then_some(1_u64),
+        "backend_rocm_version": options.backend_rocm_version,
         "env_id": null,
         "device_policy": null,
         "gpu_indices": [],
-        "engine_recipe_json": null,
+        "engine_recipe_json": options.engine_recipe_json,
         "restart_count": 0,
         "last_restart_unix_ms": null,
         "manifest_path": services_dir.join("e2e-mock.json"),
@@ -1082,10 +1188,19 @@ pub fn write_service_record_with(
 }
 
 async fn handle_models(State(state): State<ServerState>) -> Json<Value> {
-    Json(json!({
-        "object": "list",
-        "data": [{"id": state.model_name, "object": "model"}]
-    }))
+    // An endpoint started via `start_reporting_no_model` is reachable and can
+    // still serve chat completions, but never says which model it is running —
+    // the listing itself is the thing being withheld, not a failure response.
+    if state.models_hidden {
+        return Json(json!({"object": "list", "data": []}));
+    }
+    let data = state
+        .models_listed_before
+        .iter()
+        .chain(std::iter::once(&state.model_name))
+        .map(|id| json!({"id": id, "object": "model"}))
+        .collect::<Vec<_>>();
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn handle_metrics(State(state): State<ServerState>) -> String {

@@ -9,6 +9,7 @@
 
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{MetricsMode, MockServer, ServiceRecordOptions, chat_message_text};
+use e2e_cucumber::polled_deadline::replay_entries_outlasting_cap;
 use std::time::{Duration, Instant};
 
 use crate::E2eWorld;
@@ -485,7 +486,7 @@ async fn running_managed_model(world: &mut E2eWorld) {
 /// together, so they cannot drift apart silently.
 const OVERFLOW_PROMPT_TOKENS: u64 = 53_820;
 const OVERFLOW_CONTEXT_TOKENS: u64 = 32_768;
-const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
+pub(crate) const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
 
 #[given("a running managed model that refuses a request larger than its context window")]
 async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
@@ -507,6 +508,65 @@ async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
         inference_verified: true,
         ..ServiceRecordOptions::default()
     });
+}
+
+/// The id listed ahead of the served one. It sorts first, as the model that
+/// shadows the served one on a real host does.
+const UNSERVED_MODEL_LISTED_FIRST: &str = "AnotherModel/E2E-0.5B";
+
+#[given("a running managed model whose server lists another model first")]
+async fn managed_model_listing_another_first(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock =
+        MockServer::start_listing_other_models_first(model, &[UNSERVED_MODEL_LISTED_FIRST]).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
+    // The service record is what names the served model, so the chat has
+    // something to prefer over the first id the listing offers.
+    world.register_mock_service_with(ServiceRecordOptions {
+        inference_verified: true,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[then("the chat request names the model the service was launched with")]
+async fn chat_request_names_the_served_model(world: &mut E2eWorld) {
+    // Wait for the user's own turn, not merely for a request: the local-endpoint
+    // detection probe (`Say ok.`) is itself a chat request and lands first, so
+    // reading the newest body without matching races the TUI's async send and
+    // can assert against the probe instead.
+    let body = world
+        .mock
+        .as_ref()
+        .expect("no mock server running")
+        .wait_for_chat_request_where(default_timeout(), |body| {
+            body.get("messages")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|messages| {
+                    messages.iter().any(|m| {
+                        m.get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|c| c.contains(MANAGED_MODEL_PROMPT))
+                    })
+                })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the user's chat turn never reached the endpoint: {e}"));
+    let sent = body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("chat request carried no model field:\n{body}"));
+    let served = world
+        .model_name
+        .as_deref()
+        .expect("the scenario recorded no served model");
+    assert_eq!(
+        sent, served,
+        "the chat asked for {sent:?}; the service was launched with {served:?}. Requesting a \
+         model the server merely lists makes Lemonade evict the served one and reload at its \
+         own default context window."
+    );
 }
 
 #[given(
@@ -531,6 +591,110 @@ async fn managed_model_with_two_argument_sets(world: &mut E2eWorld) {
     world.model_name = Some(model.to_string());
     world.mock = Some(mock);
     world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Model id the second local engine in chat-33 reports — distinct from
+/// `setup_managed_model`'s `"TestModel/E2E-1B"` so a renamed tab is
+/// unambiguous evidence of the switch, not a coincidence.
+const SWITCHED_LOCAL_ENGINE_MODEL: &str = "OtherEngine/E2E-2B";
+
+#[given("a different local engine is now available")]
+async fn different_local_engine_available(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain path (`running_managed_model`):
+    // a mock on an OS-assigned port, registered as a managed service.
+    // `write_service_record_with` always writes the one file `e2e-mock.json`,
+    // so this *replaces* the first engine's record rather than adding a
+    // second one — which is exactly what makes `/detect`'s registry-first
+    // lookup (`detect_managed_chat` in `crates/rocm-dash-tui/src/app/chat.rs`)
+    // find THIS engine. Deliberately not a `MockServer::start_on_port` bind to
+    // a well-known port: that would make `/detect` reach its TCP-probe
+    // fallback instead, which risks colliding with whatever a real host
+    // already has listening on one of those (Lemonade's :13305, vLLM's
+    // :8000) — a registry-only switch exercises the same
+    // detect-and-rename behavior without that hazard.
+    let mock = MockServer::start(SWITCHED_LOCAL_ENGINE_MODEL).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(SWITCHED_LOCAL_ENGINE_MODEL.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Long enough that, even at the pty's ordinary 80-column geometry
+/// (`tui_driver.rs`'s default `COLS`), `transcript_title`'s width budget
+/// (`crates/rocm-dash-tui/src/ui/tabs/chat.rs`) already cannot fit it, forcing
+/// the ellipsis branch instead of the full id — so no resize is needed for
+/// this scenario.
+const OVERLONG_MODEL_NAME: &str =
+    "TestOrg/an-extremely-long-model-identifier-that-will-not-fit-the-chat-panel-title-row";
+
+#[given("a running managed model whose name is longer than the chat panel is wide")]
+async fn running_managed_model_with_long_name(world: &mut E2eWorld) {
+    // Same shape as `setup_managed_model`'s plain (no-metrics) path — see
+    // `running_managed_model` — with a model id chosen for its length.
+    let mock = MockServer::start(OVERLONG_MODEL_NAME).await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(OVERLONG_MODEL_NAME.to_string());
+    world.mock = Some(mock);
+    world.register_mock_service_with(ServiceRecordOptions::default());
+}
+
+/// Merge `{"dashboard": {"tui": {...}}}` into the scenario's isolated
+/// `config.json`, preserving whatever an earlier step (or
+/// `disable_lemonade_discovery_by_default`, called by `open_chat` itself)
+/// already wrote under `dashboard.daemon`. Mirrors `write_dashboard_config`'s
+/// read-merge-write shape, but for the `tui` subtree that helper does not
+/// touch (it asserts its update carries `dashboard.daemon` keys).
+fn write_dashboard_tui_config(world: &E2eWorld, chat_url: &str) {
+    let root = world.isolated_root.as_ref().expect("isolated root").path();
+    let dir = root.join("config");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    let path = dir.join("config.json");
+    let mut doc: serde_json::Map<String, serde_json::Value> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let dashboard = doc
+        .entry("dashboard".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !dashboard.is_object() {
+        *dashboard = serde_json::Value::Object(serde_json::Map::new());
+    }
+    let tui = dashboard
+        .as_object_mut()
+        .expect("dashboard is an object")
+        .entry("tui".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !tui.is_object() {
+        *tui = serde_json::Value::Object(serde_json::Map::new());
+    }
+    tui.as_object_mut().expect("tui is an object").insert(
+        "chat_url".to_string(),
+        serde_json::Value::String(chat_url.to_string()),
+    );
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::Value::Object(doc)).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[given("a local endpoint that never reports which model it is serving")]
+async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
+    let model = "Silent/E2E-Engine";
+    let mock = MockServer::start_reporting_no_model(model).await;
+    // Wired in through the configured `chat_url`, not `OPENAI_BASE_URL`: the
+    // pty driver (`tui_driver.rs`) deliberately strips that and every other
+    // provider-credential env var on every spawn, so these interactive
+    // journeys can never pick up a cloud backend by accident. No
+    // managed-service record is registered either, so startup resolves
+    // through the *configured*-endpoint path
+    // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
+    // managed-service discovery — which is the precondition this scenario is
+    // actually about.
+    write_dashboard_tui_config(world, &mock.base_url());
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some(model.to_string());
+    world.mock = Some(mock);
 }
 
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
@@ -714,11 +878,20 @@ fn replay_idle_host(world: &mut E2eWorld, cores: usize, file_name: &str) {
 /// one screen row inside the popup and is found by a plain substring match.
 const RECORDED_WARNING: &str = "amd-smi unavailable (GPU device inaccessible)";
 
+/// Gap between the entries of a recording [`replay_recorded_snapshots_with_host`]
+/// writes, in microseconds. Replay caps the wait between entries at two seconds
+/// (`MAX_GAP_MS` in `crates/rocm-dash-tui/src/replay.rs`): change the two
+/// together, or the recording plays for less than its entry count says.
+const REPLAY_ENTRY_GAP_US: u64 = 2_000_000;
+
 /// Spawn `dash --replay` on a recording of identical snapshots. The dashboard
 /// forgets its latest snapshot the moment a replay ends, and replay caps the wait
 /// between entries at two seconds, so a single line would be gone before a
-/// scenario looked at it. Sixty entries two seconds apart keep the recording
-/// playing for two minutes, far longer than any scenario runs. `gpus`,
+/// scenario looked at it. The entries are two seconds apart and numerous enough
+/// to keep the recording playing for longer than one retry wait can last, which
+/// is far more than the wait's own timeout: nothing runs a wait while the
+/// suite's other steps hold the thread it is polled on (see
+/// `WALL_CLOCK_CAP_FACTOR` in `e2e_cucumber::polled_deadline`). `gpus`,
 /// `instances` and `warnings` are the JSON array bodies (without brackets) of
 /// the snapshot's fields of those names.
 fn replay_recorded_snapshots(
@@ -773,8 +946,11 @@ fn replay_recorded_snapshots_with_host(
             warnings = warnings
         )
     };
-    let recording_text: String = (0..60u64)
-        .map(|i| snapshot(1_700_000_000_000_000 + i * 2_000_000) + "\n")
+    let recording_text: String = (0..replay_entries_outlasting_cap(
+        default_timeout(),
+        Duration::from_micros(REPLAY_ENTRY_GAP_US),
+    ))
+        .map(|i| snapshot(1_700_000_000_000_000 + i * REPLAY_ENTRY_GAP_US) + "\n")
         .collect();
     let root = world
         .isolated_root
@@ -952,16 +1128,28 @@ async fn open_dashboard_in_whitespace_named_folder(world: &mut E2eWorld) {
 
 #[when("the user opens interactive chat")]
 async fn open_chat(world: &mut E2eWorld) {
-    let args: &[&str] = if world.chat_use_mock {
-        &["chat", "--chat-mock"]
-    } else {
-        &["chat"]
-    };
+    open_chat_with_flags(world, &[]);
+}
+
+#[when("the user opens interactive chat naming the Anthropic provider")]
+async fn open_chat_naming_a_provider(world: &mut E2eWorld) {
+    // The flag the interactive chat does not apply.
+    open_chat_with_flags(world, &["--provider", "anthropic"]);
+}
+
+/// `rocm chat`, with `--chat-mock` when the scenario asked for the offline
+/// assistant, then `flags`, under a pseudo-terminal.
+fn open_chat_with_flags(world: &mut E2eWorld, flags: &[&str]) {
+    let mut args = vec!["chat"];
+    if world.chat_use_mock {
+        args.push("--chat-mock");
+    }
+    args.extend_from_slice(flags);
     // `rocm chat` starts the embedded daemon too, and discovery is on by default.
     if world.isolated_root.is_some() {
         disable_lemonade_discovery_by_default(world);
     }
-    let session = TuiSession::spawn(world, args)
+    let session = TuiSession::spawn(world, &args)
         .unwrap_or_else(|e| panic!("failed to open interactive chat: {e}"));
     world.tui = Some(session);
 }
@@ -1134,6 +1322,8 @@ async fn external_lifecycle_keys_do_nothing(world: &mut E2eWorld) {
     // One Escape closes the list only if neither key staged an approval or a
     // lifecycle console. In either modal, it dismisses that modal instead and
     // leaves the Services overlay open, which the next step then catches.
+    // Ends on a bare ESC without waiting, so `tests/escape_steps.rs` holds the
+    // step after it to the same rule as after `press_escape`.
     tui.send("\u{1b}").expect("close Services list");
 }
 
@@ -1342,6 +1532,13 @@ async fn open_services_manager_caps_lock(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to open the services manager: {e}"));
 }
 
+/// Sends one bare ESC and does not wait. The step after it must wait for the
+/// screen to show the Escape took effect before any further key is sent: an
+/// ESC that reaches the dashboard in the same read as the next key is decoded
+/// together with it (ESC ESC as one Esc, ESC `q` as Alt+`q`), so a key sent
+/// straight after this one can swallow it. `tests/escape_steps.rs` names the
+/// crossterm code that does this, and fails unless the next step in a feature
+/// file is one of the `Then` steps in its `WAITING_THENS` list.
 #[when("the user presses Escape")]
 async fn press_escape(world: &mut E2eWorld) {
     session(world)
@@ -1482,17 +1679,26 @@ async fn type_into_serve_wizard(world: &mut E2eWorld, text: String) {
 
 #[then("the serve wizard is still open with the host unchanged")]
 async fn serve_wizard_still_open_host_unchanged(world: &mut E2eWorld) {
-    let tui = session(world);
-    tui.wait_until_gone("editing host", default_timeout())
-        .await
-        .unwrap_or_else(|e| panic!("Host edit was not cancelled by Escape: {e}"));
-    let screen = tui.screen_text();
-    assert!(
-        screen.contains("Serve a model")
-            && screen.contains("[127.0.0.1]")
-            && !screen.contains("editing host"),
-        "Escape did not cleanly cancel the Host edit:\n{screen}"
-    );
+    // Every part is read from the one frame that ended the wait rather than
+    // from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its Host edit cancelled",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("editing host") {
+                missing.push("the Host edit cancelled".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            if !screen.contains("[127.0.0.1]") {
+                missing.push("\"[127.0.0.1]\" (the host unchanged)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[when(expr = "the user presses Down {int} times in the serve wizard")]
@@ -1509,6 +1715,53 @@ async fn press_enter_in_serve_wizard(world: &mut E2eWorld) {
     session(world)
         .send("\r")
         .unwrap_or_else(|e| panic!("failed to press Enter in the serve wizard: {e}"));
+}
+
+#[when(expr = "the user presses Right {int} times in the serve wizard")]
+async fn press_right_in_serve_wizard(world: &mut E2eWorld, times: u32) {
+    for _ in 0..times {
+        session(world)
+            .send("\x1b[C")
+            .unwrap_or_else(|e| panic!("failed to cycle right in the serve wizard: {e}"));
+    }
+}
+
+// Enter on the Model field (where the wizard opens focused) is what opens the
+// recipe picker, so this step deliberately does no navigation first.
+#[when("the user opens the model list")]
+async fn open_model_list(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to open the model list: {e}"));
+    tui.wait_for_screen("Pick a model recipe", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the model list did not open: {e}"));
+}
+
+#[then(expr = "the model list offers {string} normally")]
+async fn model_list_offers_normally(world: &mut E2eWorld, model: String) {
+    let tui = session(world);
+    tui.wait_for_screen(&model, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("{model} is not listed: {e}"));
+    let screen = tui.screen_text();
+    let row = screen
+        .lines()
+        .find(|line| line.contains(&model))
+        .unwrap_or_else(|| panic!("no row for {model}:\n{screen}"));
+    assert!(
+        !row.contains("unavailable:"),
+        "{model} is wrongly marked unavailable:\n{row}"
+    );
+}
+
+#[then("the model list marks nothing as unavailable")]
+async fn model_list_marks_nothing(world: &mut E2eWorld) {
+    let screen = session(world).screen_text();
+    assert!(
+        !screen.contains("unavailable:"),
+        "a host that can serve every engine marked something:\n{screen}"
+    );
 }
 
 // The approval card is what the user is asked to approve, so the staged
@@ -1530,23 +1783,50 @@ async fn serve_wizard_asks_to_approve_automatic(world: &mut E2eWorld, command: S
     );
 }
 
-#[then("the serve wizard approval closes and the wizard stays open")]
-async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
-    // Waiting for the approval to clear between two Escapes keeps them from
-    // coalescing into one in the same PTY read, and shows the first one closed
-    // only the approval.
+/// The approval card is up AND carries `--engine <engine>`.
+///
+/// Pins the key arithmetic the Windows-only engine-gate scenarios depend on:
+/// if cycling or the walk to Launch were off by one, Enter would do something
+/// else and no approval would be staged — which on the Windows lane would look
+/// identical to the refusal those scenarios are asserting.
+#[then(expr = "the serve wizard stages a launch on {string}")]
+async fn serve_wizard_stages_launch_on(world: &mut E2eWorld, engine: String) {
     let tui = session(world);
-    tui.wait_until_gone(
+    tui.wait_for_screen(
         "Port: automatic; endpoint shown after launch",
         default_timeout(),
     )
     .await
-    .unwrap_or_else(|e| panic!("the serve approval did not close: {e}"));
+    .unwrap_or_else(|e| panic!("the serve wizard did not stage an approval: {e}"));
     let screen = tui.screen_text();
+    let flag = format!("--engine {engine}");
     assert!(
-        screen.contains("Serve a model"),
-        "Escape on the approval closed the whole wizard:\n{screen}"
+        screen.contains(&flag),
+        "expected the staged command to carry `{flag}`:\n{screen}"
     );
+}
+
+#[then("the serve wizard approval closes and the wizard stays open")]
+async fn serve_wizard_approval_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the approval to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the approval. Both halves are read from the one frame that ended
+    // the wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its approval closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Port: automatic; endpoint shown after launch") {
+                missing.push("the serve approval closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[then(expr = "the serve wizard refuses to launch and says {string}")]
@@ -1560,6 +1840,29 @@ async fn serve_wizard_refuses_to_launch(world: &mut E2eWorld, message: String) {
         screen.contains("Serve a model") && !screen.contains("Port: automatic;"),
         "a refused launch must leave the form open and stage nothing:\n{screen}"
     );
+}
+
+#[then("the model list closes and the serve wizard stays open")]
+async fn model_list_closes_wizard_stays(world: &mut E2eWorld) {
+    // Waiting for the list to clear between two Escapes keeps them from
+    // coalescing into one in the same PTY read, and shows the first one closed
+    // only the list. Both halves are read from the one frame that ended the
+    // wait rather than from a second read of the screen.
+    wait_for_frame(
+        session(world),
+        "the serve wizard with its model list closed",
+        |screen| {
+            let mut missing = Vec::new();
+            if screen.contains("Pick a model recipe") {
+                missing.push("the model list closed".to_owned());
+            }
+            if !screen.contains("Serve a model") {
+                missing.push("\"Serve a model\" (the wizard still open)".to_owned());
+            }
+            missing
+        },
+    )
+    .await;
 }
 
 #[then("the serve wizard is closed")]
@@ -1731,6 +2034,27 @@ async fn accept_local_endpoint(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("local endpoint consent did not appear: {e}"));
     tui.send("y")
         .unwrap_or_else(|e| panic!("failed to accept local endpoint: {e}"));
+}
+
+/// Mid-session re-detect-and-accept, through the `/detect` slash command
+/// (`crates/rocm-dash-tui/src/app/slash.rs`) — the only way to swap the local
+/// engine once chat is already accepted (the pre-accept gate's `d`/`y` keys no
+/// longer apply). Accepting consent already focused the input (see
+/// `send_managed_model_message`), so this types straight into it.
+#[when("the user detects and accepts a local engine")]
+async fn detect_and_accept_local_engine(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.send("/detect")
+        .unwrap_or_else(|e| panic!("failed to type /detect: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect: {e}"));
+    tui.wait_for_screen("Detected a local engine:", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the local-engine detection offer never appeared: {e}"));
+    tui.send("/detect accept")
+        .unwrap_or_else(|e| panic!("failed to type /detect accept: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit /detect accept: {e}"));
 }
 
 #[when("the user sends a message to the managed model")]
@@ -3097,25 +3421,172 @@ async fn managed_model_response_displayed(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("the managed model's response did not appear: {e}"));
 }
 
+/// The transcript panel's title prefix, copied from `TITLE_PREFIX` and the
+/// separator in `transcript_title` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs` because this crate does not
+/// depend on the TUI. Change them together. The separator is an em dash (U+2014)
+/// with a space either side, as the panel renders it.
+const CHAT_TITLE_NAMING: &str = "Chat — ";
+
+#[then("the chat names the model that is answering")]
+async fn chat_names_the_answering_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record which model is served");
+    let tui = session(world);
+    // The pre-accept consent gate already prints the bare model id (it echoes
+    // `{base_url}  (model: {model})`), so waiting on the id alone would be
+    // satisfied by a frame drawn *before* the title this scenario is about —
+    // exactly the failure `wait_for_screen`'s own doc comment warns of, since
+    // `accept_local_endpoint` returns without waiting for the gate to go.
+    // So wait the gate out first, then assert on the rendered title, whose
+    // `"Chat — <model>"` shape the gate never produces (its own title is
+    // `"Chat — use this endpoint?"`).
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never named the model it is connected to ({title:?}): {e}")
+        });
+}
+
+#[then("the chat names the newly connected model")]
+async fn chat_names_the_newly_connected_model(world: &mut E2eWorld) {
+    let model = world
+        .model_name
+        .clone()
+        .expect("the scenario's Given must record the newly detected model");
+    let tui = session(world);
+    // No gate to wait out here (chat was already accepted before the
+    // mid-session `/detect accept`), so the rendered title is the only place
+    // this model id appears — unlike `chat_names_the_answering_model`'s first
+    // accept, which also has the pre-accept gate's bare echo to get past.
+    let title = format!("{CHAT_TITLE_NAMING}{model}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never renamed itself to the newly connected model ({title:?}): {e}")
+        });
+}
+
+/// Copied from `crate::llm::DEFAULT_CHAT_MODEL` in
+/// `crates/rocm-dash-tui/src/llm.rs` because this crate does not depend on the
+/// TUI. Change them together.
+const UNRESOLVED_MODEL_PLACEHOLDER: &str = "local-model";
+
+/// Copied from `UNRESOLVED_MODEL_SUFFIX` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SUFFIX: &str = " (endpoint reported no model)";
+
+/// Copied from `UNRESOLVED_MODEL_SHORT` in
+/// `crates/rocm-dash-tui/src/ui/tabs/chat.rs`. Change them together.
+const UNRESOLVED_MODEL_SHORT: &str = "(model unknown)";
+
+#[then("the chat captions the connection as a model the endpoint never named")]
+async fn chat_captions_unresolved_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Same hazard as `chat_names_the_answering_model`: the pre-accept gate
+    // echoes the endpoint's own bare config first, so wait it out before
+    // reading the rendered title.
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    let title =
+        format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_PLACEHOLDER}{UNRESOLVED_MODEL_SUFFIX}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the chat never captioned the connection as unresolved ({title:?}): {e}")
+        });
+}
+
+#[when("the user shrinks the terminal until the chat title narrows")]
+async fn shrink_until_chat_title_narrows(world: &mut E2eWorld) {
+    // Only resizes; the `Then` step after this gates on a post-resize frame,
+    // for the reason `shrink_until_detail_overflows` spells out.
+    session(world)
+        .use_narrow_chat_size()
+        .unwrap_or_else(|e| panic!("failed to narrow the chat panel: {e}"));
+}
+
+#[then("the chat's caption narrows but still never names a model")]
+async fn chat_narrows_caption_to_unresolved_stand_in(world: &mut E2eWorld) {
+    let tui = session(world);
+    // The exact stand-in string is itself the proof the placeholder id was
+    // dropped: `transcript_title` draws this title as one literal
+    // replacement for the full caption, never alongside it, so a frame
+    // containing this exact string cannot also carry the stranded
+    // placeholder id — a separate "frame excludes the placeholder" assertion
+    // on top of this wait could never fail.
+    let title = format!("{CHAT_TITLE_NAMING}{UNRESOLVED_MODEL_SHORT}");
+    tui.wait_for_screen(&title, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the chat never narrowed the caption to the unresolved stand-in ({title:?}): {e}"
+            )
+        });
+}
+
+#[then("the chat names a shortened form of the model, not its full name")]
+async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
+    let tui = session(world);
+    tui.wait_until_gone("Your request only leaves this machine", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the consent gate is still up after accepting it: {e}"));
+    // Comfortably inside the cut `transcript_title`'s ellipsis branch keeps —
+    // see `OVERLONG_MODEL_NAME`'s own doc comment — so this does not depend on
+    // the exact column the cut lands on, only that it lands past this prefix.
+    let prefix = format!("{CHAT_TITLE_NAMING}{}", &OVERLONG_MODEL_NAME[..30]);
+    let frame = wait_for_frame(tui, "a shortened model title", move |screen| {
+        if screen.contains(&prefix) {
+            Vec::new()
+        } else {
+            vec![format!("{prefix:?}")]
+        }
+    })
+    .await;
+    assert!(
+        !frame.contains(OVERLONG_MODEL_NAME),
+        "the full model name must not reach the screen once the title shortens it: {frame:?}"
+    );
+}
+
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
-/// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
-/// depend on the TUI. Change them together. Squashed before matching: it wraps
+/// `crates/rocm-dash-core/src/chat_error.rs` because `e2e-cucumber` does not
+/// depend on `rocm-dash-core`. Change them together. Squashed before matching: it wraps
 /// across transcript rows, possibly at a space (see [`squash`]).
-const CONTEXT_OVERFLOW_SENTENCE: &str = "This request is larger than the model's context window";
-const CONTEXT_OVERFLOW_CAUSES: &str =
+///
+/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-39). One
+/// copy, deliberately: the whole point of the shared rewrite is that both front
+/// ends say the identical thing, so two scenarios asserting two copies of the
+/// sentence could pass while the front ends disagreed.
+pub(crate) const CONTEXT_OVERFLOW_SENTENCE: &str =
+    "This request is larger than the model's context window";
+pub(crate) const CONTEXT_OVERFLOW_CAUSES: &str =
     "The assistant's built-in instructions and any long ROCm check result both count toward it.";
-const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
+pub(crate) const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
 
-/// The provider's own wire detail, which the transcript used to show verbatim
-/// and must not show now. Deliberately not `400`, which a port or a byte count
-/// elsewhere on screen could supply.
-const PROVIDER_WIRE_DETAIL: [&str; 4] = [
-    "exceed_context_size_error",
-    "n_prompt_tokens",
-    "n_ctx",
-    "HttpError",
-];
+/// The refusal body's own wire detail, which either front end would leak if it
+/// showed the engine's body instead of the rewrite, so both assert against it.
+/// Deliberately not `400`, which a port or a byte count elsewhere on screen
+/// could supply.
+pub(crate) const REFUSAL_BODY_WIRE_DETAIL: [&str; 3] =
+    ["exceed_context_size_error", "n_prompt_tokens", "n_ctx"];
+
+/// The chat backend's own transport wrapper, which only the Chat tab's error
+/// text can carry: the TUI reaches the provider through `rig`, whose failure
+/// reads `CompletionError: HttpError: …`, while the CLI's funnel has no such
+/// layer and refuses as `local provider returned …`. Kept apart from
+/// [`REFUSAL_BODY_WIRE_DETAIL`] rather than folded in, because a marker
+/// asserted absent from text that could never contain it is a check that
+/// cannot fail.
+pub(crate) const TUI_TRANSPORT_WIRE_DETAIL: &str = "HttpError";
 
 #[then(
     "the user is told the request is larger than the model's context window and what counts toward it"
@@ -3134,6 +3605,169 @@ async fn assert_context_overflow_explained(world: &mut E2eWorld) {
     ];
     let tui = session(world);
     wait_for_frame(tui, "the context-overflow explanation", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// Stop the server backing the chat endpoint, leaving its managed-service
+/// record in place.
+///
+/// Dropping the handle shuts the server down (`ServerHandle`'s `Drop`). The
+/// record deliberately stays: a dashboard that noticed only because the
+/// registry changed would pass this while the reported defect — an endpoint the
+/// registry cannot see going quiet — stayed broken.
+#[when("the served model stops")]
+async fn served_model_stops(world: &mut E2eWorld) {
+    drop(world.mock.take().expect("scenario has no mock server"));
+}
+
+#[when("the user leaves the Chat view and returns to it")]
+async fn leave_and_return_to_chat(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Accepting the endpoint focused the input, so a tab digit would be typed
+    // into the message rather than switching tabs. Esc leaves insert mode, but
+    // it is NOT safe to resend: a second Esc on an unfocused tab opens the Esc
+    // menu. Plain `send` plus a wait, as `open_instance_detail` does for the
+    // same reason. An idle hint is the marker rather than the panel title,
+    // which reads "Message" focused or not.
+    //
+    // EITHER idle hint, because which one is drawn depends on the liveness
+    // verdict (`draw_input` in `crates/rocm-dash-tui/src/ui/tabs/chat.rs`) and
+    // the verdict is not settled here. Accepting the endpoint can itself ask —
+    // `accept_chat_consent` does whenever no managed instance holds the chat
+    // port yet, which depends on whether the daemon's first instance snapshot
+    // has landed — so waiting on the healthy hint alone makes this step race
+    // that snapshot. Both hints mean the same thing about the input, which is
+    // all this wait is for: unfocused, and still empty.
+    tui.send("\u{1b}")
+        .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
+    tui.wait_for_screen_where(
+        "the chat input shows an idle hint",
+        |screen| screen.contains("press i to type") || screen.contains("model stopped — /detect"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));
+    // The return half is exactly the existing step; call it rather than keep a
+    // second copy of "send 5, wait for ● Chat" here to drift from it.
+    open_chat_view(world).await;
+}
+
+/// Wait until the liveness verdict has actually reached the screen.
+///
+/// The question is asked on arrival and answered off the reducer, so the tab
+/// round-trip returning — which only waits for the `● Chat` marker — does not
+/// mean the endpoint has been found silent yet. Everything that acts on the
+/// verdict waits here first: asserting it, and sending a message that has to
+/// be refused. Without the wait the keystrokes can land while the answer is
+/// still in flight, the send dispatches for real, and the scenario fails on a
+/// timeout that says nothing about the behaviour under test.
+async fn await_stopped_model_notice(world: &mut E2eWorld) {
+    let markers = [squash("Message (model stopped)")];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-model notice", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// The input row titles itself for the stopped endpoint and the hint names the
+/// way back, so the user learns the model is gone on arrival rather than from a
+/// failed message.
+#[then("the Chat view reports that the model is no longer served")]
+async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+}
+
+/// Type and submit a message after the round trip away from the tab.
+///
+/// Differs from `send_managed_model_message` twice over. It does not wait for
+/// "No messages yet.", which is gone by now — finding the endpoint silent also
+/// starts a search for a live one, and that search reports itself into the
+/// transcript. And it does press `i`, because leaving the tab required leaving
+/// insert mode first, so the input is no longer focused.
+#[when("the user sends a message to the stopped model")]
+async fn send_message_to_stopped_model(world: &mut E2eWorld) {
+    // The verdict is answered asynchronously; sending before it lands would
+    // dispatch the message for real.
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    // A single `i`, not `send_until`: once the endpoint is known down the panel
+    // title is "Message (model stopped)" whether or not the input has focus, so
+    // there is no focus marker to wait on. One press is still deterministic —
+    // the step before this left insert mode, so `i` is read as the focus
+    // gesture, and keys on one stream are handled in order.
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(MANAGED_MODEL_PROMPT)
+        .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
+}
+
+/// The same send through `/chat <prompt>`, which is a separate dispatch site:
+/// the slash branch returns `Handled` before `submit_chat` reaches its refusal,
+/// so this route had to carry the guard itself. Identical to the step above
+/// except for the leading `/chat `, so the two differ only in the thing under
+/// test.
+#[when("the user sends a message to the stopped model with the /chat command")]
+async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(&format!("/chat {MANAGED_MODEL_PROMPT}"))
+        .unwrap_or_else(|e| panic!("failed to type the /chat command: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the /chat command: {e}"));
+}
+
+/// The refusal replaces the raw transport error the send used to produce, so
+/// both halves matter: the plain-language explanation, and the command that
+/// picks up another engine.
+///
+/// Matched as **one contiguous span** of `ENDPOINT_DOWN_MSG`
+/// (`crates/rocm-dash-tui/src/app/chat_state.rs`) rather than as two
+/// independent markers, so the explanation and the command are pinned to the
+/// same string rather than to any two places on screen that happen to carry
+/// them. `squash_frame` removes all whitespace, so the TUI's wrapping of this
+/// sentence across rows does not break the span.
+///
+/// The hazard this guards against is real but is *not* currently live, and the
+/// difference is worth recording so nobody re-derives it wrongly. `draw_input`
+/// (`ui/tabs/chat.rs`) has its own idle hint, "model stopped — /detect to
+/// reconnect", which would satisfy a bare `"/detect"` marker on its own. It is
+/// drawn only in the unfocused-and-empty branch, and both scenarios using this
+/// step send a message first, which leaves the input focused — so the hint is
+/// off screen here and the old two-marker form did still fail when `/detect`
+/// was renamed in `ENDPOINT_DOWN_MSG` alone (checked by running exactly that
+/// mutation against both forms). The contiguous span keeps it that way if the
+/// step is ever reused from an unfocused state.
+///
+/// Keep this in step with `ENDPOINT_DOWN_MSG`; this crate cannot depend on
+/// `rocm-dash-tui`, so the text is copied, as elsewhere in this file.
+#[then("the user is told the model is no longer served and how to reconnect")]
+async fn assert_stopped_model_refusal(world: &mut E2eWorld) {
+    let markers = [squash(
+        "no longer being served — start it again and this tab will pick it up, \
+         or use `/detect`",
+    )];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-endpoint refusal", move |screen| {
         let squashed = squash_frame(screen);
         markers
             .iter()
@@ -3168,7 +3802,13 @@ async fn assert_no_provider_wire_detail(world: &mut E2eWorld) {
     // Squashed, so a token the panel wrapped across two rows is still caught:
     // read raw, `n_prompt_tokens` broken over a border would pass this.
     let squashed = squash_frame(&frame);
-    for noise in PROVIDER_WIRE_DETAIL {
+    // The transport wrapper only this front end's error carries is asserted
+    // here and nowhere else, for the reason its own comment gives.
+    for noise in REFUSAL_BODY_WIRE_DETAIL
+        .iter()
+        .copied()
+        .chain([TUI_TRANSPORT_WIRE_DETAIL])
+    {
         assert!(
             !squashed.contains(&squash(noise)),
             "`{noise}` leaked into the transcript:\n{frame}"
@@ -3920,6 +4560,32 @@ async fn interactive_chat_exited(world: &mut E2eWorld) {
     assert_tui_opened(world);
 }
 
+/// The note is written to standard error before the chat takes over the
+/// terminal, so the user reads it once the chat has closed and the terminal is
+/// back on its normal screen; this reads that screen after the exit. Whitespace
+/// is normalised because the 80-column terminal wraps the line. This pins the
+/// wording as the user sees it; that the interactive route is the one that
+/// drops `--provider` is proven by
+/// `chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it`, and
+/// that `/provider <name>` switches the provider by
+/// `slash_provider_switches_backend` in `rocm-dash-tui`'s `app/slash.rs`.
+#[then("the terminal shows that --provider was not applied and how to switch")]
+async fn terminal_shows_provider_note(world: &mut E2eWorld) {
+    let screen = session(world).drain_final_screen().await;
+    let seen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        seen.contains(
+            "note: --provider is not applied in the interactive chat, which chooses its own \
+             provider; switch with /provider <name>"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .as_str()
+        ),
+        "the note was not on the terminal after the chat closed:\n{screen}"
+    );
+}
+
 // ── Then: chat privacy consent gate (real endpoint) ──
 
 #[then("the local endpoint is shown for confirmation")]
@@ -4618,4 +5284,176 @@ async fn close_diagnose_screen(world: &mut E2eWorld) {
     tui.wait_until_gone(DIAGNOSE_SCREEN_TITLE, default_timeout())
         .await
         .unwrap_or_else(|e| panic!("the Diagnose screen is still open after Escape: {e}"));
+}
+
+// ---------------------------------------------------------------------------
+// ROCMAI-1476 — a streaming dialog follows its job's newest output.
+// ---------------------------------------------------------------------------
+
+/// The Logs dialog's search-box footer, on screen exactly while the dialog is
+/// still asking for a search term. Its disappearance is what says the job
+/// console has replaced it — a marker that holds whether or not the job is
+/// still running, unlike the console's own footer, which rewords the moment
+/// `rocm logs` exits.
+const LOGS_SEARCH_FOOTER: &str = "type to search · Enter view · Esc close";
+
+/// The first thing `rocm logs` prints after its title. A dialog showing it is a
+/// dialog sitting at the start of the output; a dialog that followed its job to
+/// the newest line has scrolled it off the top.
+///
+/// Chosen over naming a planted log line because the tail of `rocm logs` is
+/// assembled from several sources whose order is the command's business, while
+/// this block is unconditionally first.
+const LOGS_OUTPUT_HEAD: &str = "File locations:";
+
+/// Pages of scrolling sent by the two scroll steps. A page is ten lines
+/// (`console_scroll_delta`), so this clears any `rocm logs` output the dialog
+/// can hold in either direction, and paging past either end is a no-op — so
+/// overshooting is safe and the steps need no assertion of their own.
+const SCROLL_PAGES: usize = 15;
+
+/// Planted lines. `rocm logs` reads only the last twelve of any one command
+/// log and then pages the result, so most of these never reach the screen —
+/// the overflow the scenario needs comes from the command's own header block
+/// plus that page, not from this count. It is set well above twelve so the
+/// tail the dialog *does* show is unambiguously ours.
+const PLANTED_LOG_LINES: usize = 40;
+
+/// A line from the matching-lines block `rocm logs` prints last. On screen
+/// only once the output has arrived *and* the dialog is showing its end, which
+/// is what makes it a positive anchor rather than an absence that is also true
+/// of a console that has not printed anything yet.
+///
+/// Deliberately the entry's source prefix rather than the planted text after
+/// it: the console pans horizontally instead of wrapping, so at this width
+/// every entry is cut off long before its line number. The header block names
+/// the same file as `cli/e2e-dialog-scroll.log`, a different string, so this
+/// cannot match up there.
+const LOGS_OUTPUT_TAIL: &str = "command log e2e-dialog-scroll.log:";
+
+#[given("recorded command logs with more output than a dialog window can show")]
+async fn plant_logs_longer_than_a_dialog(world: &mut E2eWorld) {
+    use std::fmt::Write as _;
+
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root for the planted logs");
+    let cli_logs = root.path().join("data").join("logs").join("cli");
+    std::fs::create_dir_all(&cli_logs).expect("failed to create the cli logs dir");
+    let mut body = String::new();
+    for i in 1..=PLANTED_LOG_LINES {
+        let _ = writeln!(body, "2026-01-01T00:00:00 planted dialog log line {i:03}");
+    }
+    std::fs::write(cli_logs.join("e2e-dialog-scroll.log"), body)
+        .expect("failed to write the planted log file");
+}
+
+#[when("the user shrinks the terminal so the dialog cannot show everything")]
+async fn shrink_for_the_dialog(world: &mut E2eWorld) {
+    // Deliberately after the dialog is already streaming, not before: a
+    // resize is followed by a redraw the harness cannot gate on, so a bare
+    // keystroke sent immediately after one can be swallowed. Resizing here
+    // leaves only a polling `Then` behind it, and it exercises the more
+    // interesting path anyway — the console has to re-measure its viewport
+    // and re-pin to the tail at the new geometry.
+    session(world)
+        .use_overflow_size()
+        .unwrap_or_else(|e| panic!("failed to shrink the terminal: {e}"));
+}
+
+#[when("the user opens the logs dialog")]
+async fn open_logs_dialog(world: &mut E2eWorld) {
+    let tui = session(world);
+    // `l` opens the Logs dialog, but only from the Observe tab, so the step
+    // before this one is load-bearing. Idempotent while the search box has
+    // focus — a printable key there only appends to the search term, and `l`
+    // appended twice still runs `rocm logs --search ll`, so this is sent once
+    // and waited on rather than resent.
+    tui.send("l")
+        .unwrap_or_else(|e| panic!("failed to send the logs dialog key: {e}"));
+    tui.wait_for_screen(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs dialog did not open: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to run the logs search: {e}"));
+    tui.wait_until_gone(LOGS_SEARCH_FOOTER, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("the logs console never replaced the search box: {e}"));
+}
+
+#[then("the dialog is showing the end of the output rather than its beginning")]
+async fn dialog_shows_the_end_of_the_output(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Anchored on a positive marker before the negative one, because an
+    // absence is trivially true of a marker that never appeared — and there
+    // is a real window where that holds: the Logs dialog sets its `active_job`
+    // in the same tick as `StartJob`, so the console renders an empty ring
+    // before the subprocess writes a line, and "the head is not on screen" is
+    // satisfied by a console showing nothing at all. The driver's own
+    // `wait_until_gone` carries the same warning.
+    //
+    // `LOGS_OUTPUT_TAIL` is the last line `rocm logs` prints here, so it is on
+    // screen only once the output has arrived AND the view is at its end. The
+    // absence below then says the view is not *also* showing the start, which
+    // is what distinguishes a followed console from a short one.
+    tui.wait_for_screen_where(
+        "the dialog shows the last line of its job's output",
+        |screen| screen.contains(LOGS_OUTPUT_TAIL),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "the dialog never showed the end of its job's output, so it is \
+             still parked where it opened: {e}"
+        )
+    });
+    let screen = tui.screen_text();
+    assert!(
+        !screen.contains(LOGS_OUTPUT_HEAD),
+        "the dialog is showing the start of the output as well as the end, so \
+         it has not moved:\n{screen}"
+    );
+}
+
+#[when("the user scrolls the dialog back to the beginning")]
+async fn scroll_the_dialog_back(world: &mut E2eWorld) {
+    // A fixed burst of PgUp, with no assertion in it. `send_until` is the
+    // obvious tool and is wrong here: it returns only once its marker is on
+    // screen, so driving on the marker the following `Then` reads makes that
+    // assertion true by construction — `tui_driver`'s own docs call a step
+    // that re-waits on an already-awaited marker "a silent no-op, not a
+    // barrier". Leaving the waiting to the `Then` is what lets it fail.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[5~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog back: {e}"));
+    }
+}
+
+#[then("the dialog is showing the beginning of the output")]
+async fn dialog_shows_the_beginning_of_the_output(world: &mut E2eWorld) {
+    // Polls rather than reading once, symmetric with its sibling below: the
+    // keystrokes before it are raw writes that confirm nothing, so a single
+    // synchronous read races the redraw they provoke. The failure that would
+    // cause is a false alarm rather than a false pass, but a scenario that
+    // goes red on a loaded runner is one people learn to re-run.
+    session(world)
+        .wait_for_screen(LOGS_OUTPUT_HEAD, default_timeout())
+        .await
+        .unwrap_or_else(|e| {
+            panic!("the dialog should have stayed where the reader scrolled it: {e}")
+        });
+}
+
+#[when("the user scrolls the dialog to the end")]
+async fn scroll_the_dialog_to_the_end(world: &mut E2eWorld) {
+    // A fixed burst of PgDn, with no assertion in the loop condition, for the
+    // same reason as the scroll-back step above.
+    let tui = session(world);
+    for _ in 0..SCROLL_PAGES {
+        tui.send("\x1b[6~")
+            .unwrap_or_else(|e| panic!("failed to scroll the dialog down: {e}"));
+    }
 }

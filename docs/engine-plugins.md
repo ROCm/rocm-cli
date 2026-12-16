@@ -44,7 +44,7 @@ shared by `rocm` and `rocmd`; the version rule is in
 **Every envelope names its protocol.** Requests and responses carry
 `protocol_version`, the `MAJOR.MINOR.PATCH` version of the engine protocol the
 side that wrote it speaks (`ENGINE_PROTOCOL_VERSION`, `0.1.0` today; `rocm
-examine` prints it as `protocol:`). `0.1.0` is the baseline: the release that
+examine --verbose` prints it as `protocol:`). `0.1.0` is the baseline: the release that
 introduced the field speaks the same format as the messages written before it.
 So an envelope without the field is read as `0.1.0`, and an adapter or a daemon
 from an earlier release keeps working with this one.
@@ -120,10 +120,10 @@ first-party adapters do not hold it everywhere yet. Known cases where a child
 process they start can write to the adapter's stdout:
 
 - `aim` runs `docker pull` with inherited stdout when it starts a container.
-- `lemonade` runs its llama.cpp backend install with inherited stdout. When
-  it is given no log file, the Lemonade server it starts, the Lemonade CLI it
-  runs to pull or load a model, and a packaged `llama-server` it runs directly
-  on a GGUF file all inherit stdout too.
+- `lemonade`, when it is given no log file, lets the Lemonade server it starts,
+  the Lemonade CLI it runs to pull or load a model, and a packaged `llama-server`
+  it runs directly on a GGUF file inherit stdout. Its llama.cpp backend install
+  is an HTTP request to that server, and the progress it prints goes to stderr.
 - `vllm` leaves the server's stdout inherited when it is given no log file.
 
 These are known and not yet changed.
@@ -146,21 +146,35 @@ Lemonade would select `llamacpp:vulkan` instead of `llamacpp:rocm` regardless
 (WSL2 being the documented case, and also the fallback if that probe itself
 fails), since no rewrite can make an unsupported ROCm build resolve there.
 
+Before it downloads anything, the rewrite lists the 30 newest
+`lemonade-sdk/llama.cpp` releases on GitHub (an unauthenticated
+`api.github.com` call, subject to GitHub's public rate limit) to learn which
+builds ship the archive for the active ROCm version, so it does not download
+an archive that is not there (each such download would 404 and be retried).
+
 The rewrite tries two builds in order. The first keeps Lemonade's own pinned
 llama.cpp release and just repoints it at the active ROCm version — a
-deliberate, reproducible pin. If that attempt fails to resolve against the
+deliberate, reproducible pin. It is skipped when GitHub shows that release
+ships no archive for the active ROCm version: from the listing, or, since
+Lemonade's pin is usually older than the 30 newest releases, from one more
+`api.github.com` call for the release with that tag (no such release counts as
+no archive). It is still attempted when neither the listing nor that call can be
+fetched. If that attempt fails to resolve against the
 installed backend's shared libraries — for example because that release never
-shipped an asset for the active ROCm version — the second lists the 30 newest
-`lemonade-sdk/llama.cpp` releases on GitHub (an unauthenticated
-`api.github.com` call, subject to GitHub's public rate limit) and installs the
-most recently published one that ships the llama.cpp archive for the active
+shipped an asset for the active ROCm version — the second installs the
+most recently published listed release that ships the llama.cpp archive for the active
 ROCm version's `major.minor` on this platform
 (`llama-<tag>-bin-ubuntu-rocm-<major.minor>-x64.tar.gz` on Linux,
 `llama-<tag>-bin-win-rocm-<major.minor>-x64.zip` on Windows). The newest
 release alone is not used, because a release can be published without its
 ROCm archives. The second attempt is skipped when none of the 30 ships that
 archive, when the listing cannot be fetched, and when the build it finds is the
-one Lemonade already pins (the first attempt tried that build). That second
+one Lemonade already pins (the first attempt tried that build). When the first
+attempt is skipped and the second has no build either, because upstream has not
+published an archive for that ROCm version yet, no backend is downloaded for the
+alignment: a warning says so, `backend_versions.json` is left as it is, and the
+backend Lemonade pins installs as it would without alignment. The pin follows the
+SDK on a later install once a build ships. That second
 build is a moving target, not a pin: which llama.cpp commit actually gets
 installed depends on when the install ran, and the version installed is not
 recorded anywhere `rocm examine`/`rocm version` report. An attempt that cannot
@@ -223,17 +237,19 @@ that the same install verified a moment earlier (under `downloads/` next to the
 runtime tree). If that copy is gone or no longer matches its digest, the restore
 is skipped, a warning says why, and the original install error is reported. The
 same applies when the pin file exists but cannot be read (it is left as it is,
-never treated as absent), when the pins already hold the packaged values, or when the
-restore fails for any other reason: there is no second attempt and the original
-install error is reported unchanged.
+never treated as absent), when the pins already hold the packaged values, when the
+install failed after Lemonade had said it was complete (a second request for the
+same backend can be answered as done from the runtime already in place), or when
+the restore fails for any other reason: there is no second attempt and the
+original install error is reported unchanged.
 
 The retry is a forced reinstall of the selected backend into the shared tree.
 Like alignment's own revert, it sets the existing ROCm backend directories aside
 first and puts them back if the retry fails. The ROCm backend entries are listed
 before the first attempt, and after a failed retry anything that was not in that
 list (a partial build the failed attempts left) is removed once the directories
-are back. Any install failure starts the restore, including a transient network
-or disk error, so when the second attempt fails too, its error is reported (the
+are back. Any install failure but one after Lemonade said it was complete starts
+the restore, including a transient network or disk error, so when the second attempt fails too, its error is reported (the
 first error is in the warning) and the previous `backend_versions.json` is put
 back.
 
@@ -264,7 +280,65 @@ ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT=1 rocm engines install lemonade --ye
 
 Use it if you have hand-edited `backend_versions.json` to pin a specific
 version, matching that file's own documented use as a first-party
-customization point.
+customization point. It does not change whether the SDK is offered to Lemonade
+(next section); with the pin left where it is, the SDK is reused only when its
+version matches that pin.
+
+## Lemonade and the active ROCm SDK
+
+Lemonade's `llamacpp:rocm` backend install downloads a ROCm runtime of its own
+(TheRock wheels, or a tarball where Python is not usable) unless
+`BackendUtils::resolve_rocm_root` finds a ROCm root it accepts. It reads
+`ROCM_PATH` first, takes a root with a HIP runtime library in it, and then
+`has_matching_system_rocm_runtime` accepts that root when the root's version
+file (`.info/version`, `share/rocm/version` or `version`) names the same
+`major.minor` as `backend_versions.json`'s `therock.version`, or when the root
+has no version file. The engine sets `ROCM_PATH` for every process it starts
+for Lemonade (`lemonade_process_environment_vars` in
+[process.rs](../engines/lemonade/src/process.rs)), except the Windows `lemond`
+start that logs its output (see below), and the alignment above sets
+the pin to the SDK's version, so the managed SDK is reused whenever the two
+versions match. [sdk_root.rs](../engines/lemonade/src/sdk_root.rs) covers the
+one part of the probe the SDK does not meet:
+
+- On Windows the SDK root's `bin` holds `amdhip64_7.dll`, which the probe
+  accepts, so `ROCM_PATH` is the SDK root itself for the install.
+- On Linux the probe wants an unversioned `libamdhip64.so` in `lib` or `lib64`
+  and the wheel layout has only `libamdhip64.so.7`. The engine stages
+  `<data>/engines/lemonade/sdk-root/<digest of the SDK root>/` with
+  `lib/libamdhip64.so` linking to the SDK's library and `.info/version` copied
+  from the SDK, and sets `ROCM_PATH` to it. Nothing else is read from that
+  folder: the libraries llama.cpp loads come from the SDK through the loader
+  paths the engine sets (`LD_LIBRARY_PATH` on Linux, `PATH` on Windows).
+- An SDK with no readable version file is not staged, because a root with none
+  is accepted for any version. An SDK for which no root can be staged, or
+  staging fails, leaves `ROCM_PATH` at the SDK root and Lemonade downloads its
+  own runtime, as it did before.
+
+A different `major.minor` is not reused: Lemonade downloads its own runtime
+(measured on Linux with a 10.2.0 SDK against the 10.1 pin when the alignment
+could not find a 10.2 llama.cpp build). Only the SDK's own `_rocm_sdk_core`
+version file is read for the comparison, so a nightly SDK whose build string
+carries a date suffix compares by what that file records (`10.1.0` for
+`10.1.0a20260822`).
+
+Since the check is Lemonade's, the engine does not duplicate it: the install
+notice says the SDK is offered and what happens when its version does not
+match, and the `[1/1]` or `[2/2]` in the backend install's progress lines shows
+which happened.
+On Windows the SDK's `amdhip64_7.dll` and `amd_comgr_3.dll` are not copied next
+to Lemonade's server as Lemonade does for its own runtime, so the driver's
+copies in `System32` load; the other libraries come from the SDK.
+
+The Windows `lemond` start that logs its output, which is how `rocm serve`
+starts the Lemonade server on the router route, is given `HIP_VISIBLE_DEVICES` and `LEMONADE_API_KEY` (it was
+given no variables at all before) but not `ROCM_PATH` or the SDK's `PATH`
+entries. With `ROCM_PATH` set, `lemond` 2026.44.1 took the SDK as its ROCm
+runtime and refused to load a model from a runtime directory longer than the SDK
+install allows (155 characters against a limit of 117 in the Windows end-to-end
+job), which the same job did not hit without it. Until that limit is understood
+the serving `lemond` runs with the parent's environment for the SDK, as it did
+before; the install still offers the SDK as described above.
 
 ## Pinned runtime versions
 
@@ -280,7 +354,11 @@ checked against them, and a digest cannot be derived from the version. It also
 re-reads what the new Linux `lemond` needs from the host, the newest `GLIBC_*`
 and `OPENSSL_*` versions `objdump -T lemond` lists, into `LINUX_LEMOND_NEEDS`
 beside those digests; a unit test fails until that record names the new Linux
-archive. On Linux, `rocm engines install lemonade` refuses a host whose glibc
+archive. A bump also means re-reading the `POST /api/v1/install` request and the
+`progress`, `complete` and `error` events that
+[backend_install.rs](../engines/lemonade/src/backend_install.rs) sends and follows
+itself: nothing fails if a newer release changes them. On Linux,
+`rocm engines install lemonade` refuses a host whose glibc
 or OpenSSL is older than that before downloading anything, and the engine
 refuses to start that `lemond` on such a host
 ([host_libraries.rs](../engines/lemonade/src/host_libraries.rs)). For each
@@ -295,10 +373,11 @@ cache is read, a host that provides OpenSSL 3 or glibc outside it
 (`LD_LIBRARY_PATH`, a Nix or Guix profile, a user prefix, a stale cache) is
 refused although `lemond` could load there; setting
 `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK` (any value) turns both refusals
-into a warning, and the refusal message names it. Lemonade
-2026.44.1, the current pin, needs glibc 2.38 and OpenSSL 3.0.0, which Ubuntu
-24.04 meets; 2026.45.3's `lemond` needs glibc 2.43 and OpenSSL 3.2.0, which it
-does not.
+into a warning, and the refusal message names it. The pinned
+Lemonade release needs glibc 2.38 and OpenSSL 3.0.0, which Ubuntu
+24.04 meets; the `lemond` of 2026.45.3 and 2026.46.2 needs glibc 2.43 and
+OpenSSL 3.2.0, which it does not, so the pin went from 2026.44.1 straight to
+2026.47.1.
 
 `rocm engines list` shows the exact plugin directories for the current host.
 The same output is available in the TUI with `/engine`.
