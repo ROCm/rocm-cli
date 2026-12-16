@@ -9,9 +9,11 @@
 //! preview). They differ in `PythonAccess`: given a wheel runtime that records
 //! no usable Python, the plan prepares a managed Python (an apply needs one),
 //! while the check works the wheel tag out from the interpreter the layout
-//! requires and carries a `python_note` saying the preparation was left undone
+//! requires and carries a `python_note` saying the preparation was left undone.
+//! The startup check differs in `UvFetch` too: it never downloads `uv`.
 //! (`resolve_latest_for_manifest` re-resolves a wheel runtime through
-//! `resolve_pip_runtime_with_timeout` and a tarball one through
+//! `resolve_pip_runtime_with_timeout`, or through
+//! `resolve_pip_runtime_present_uv_with_timeout` under `UvFetch::Never`, and a tarball one through
 //! `resolve_tarball_artifact_with_timeout`, on the layout the runtime was
 //! installed from) and `runtime_freshness` classifies it (`RuntimeFreshness`:
 //! up to date, update available, repair available, or ahead of the index) into
@@ -583,8 +585,9 @@ fn resolve_pip_runtime_for_check(
             download_timeout_secs,
         )? {
             PipRuntimePlan::Resolved(resolution) => Ok(resolution),
-            PipRuntimePlan::NeedsUv(_) => bail!(
-                "the latest ROCm 10 version needs uv, which is not installed; the startup check does not download it (`rocm update` does)"
+            PipRuntimePlan::NeedsUv(unresolved) => bail!(
+                "ROCm {} needs uv, and no managed uv is installed; the startup check does not download it (`rocm update` does)",
+                unresolved.rocm_version
             ),
         },
     }

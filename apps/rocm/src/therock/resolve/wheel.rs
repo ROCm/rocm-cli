@@ -757,7 +757,7 @@ pub(in crate::therock) fn resolve_pip_runtime_present_uv_with_timeout(
 
 /// [`resolve_pip_runtime`] for a preview: never downloads `uv` or creates the
 /// folders that hold it. A `uv` that is already there is used; with none, a ROCm 10
-/// request comes back as [`PipRuntimePlan::NeedsUv`].
+/// request comes back as [`PipRuntimePlan::NeedsUv`]. It sets no download timeout.
 pub(in crate::therock) fn preview_pip_runtime(
     paths: &AppPaths,
     channel: TheRockChannel,
@@ -767,7 +767,7 @@ pub(in crate::therock) fn preview_pip_runtime(
     layout_override: Option<SourceLayout>,
     include_devel: bool,
 ) -> Result<PipRuntimePlan> {
-    resolve_pip_runtime_plan(
+    resolve_pip_runtime_present_uv_with_timeout(
         paths,
         channel,
         family_override,
@@ -776,7 +776,6 @@ pub(in crate::therock) fn preview_pip_runtime(
         layout_override,
         include_devel,
         None,
-        UvAccess::PresentOnly,
     )
 }
 
