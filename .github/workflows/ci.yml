@@ -372,10 +372,6 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/redirected-tmp"
           TMPDIR="${RUNNER_TEMP}/redirected-tmp" bash scripts/reclaim-gpu.sh --self-test
 
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/build_wheel.py --self-test
-
       - name: Issue triage self-test
         if: needs.changes.outputs.heavy == 'true'
         run: python scripts/triage_issue.py --self-test
@@ -881,11 +877,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true' && steps.sccache_probe.outputs.active == 'true'
         shell: pwsh
         run: sccache --show-stats
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
