@@ -1314,3 +1314,21 @@ Feature: GPU detection and system inspection
     When the user inspects the system in full detail
     Then the support level agrees with the GPU the inspection detected
     And the support level leaves a command that fits this host
+
+  # The `Driver:` line says in plain words how far the distro's GPU setup goes,
+  # for each of the three WSL statuses. The one for a ROCDXG library that is
+  # missing or not usable is pinned by the scenario that sends such a machine to
+  # `rocm diagnose`; these two pin the other two, for a machine whose setup is
+  # complete and for one with no GPU device or library at all.
+  @id:examine-driver-line-says-the-wsl-setup-is-complete @requires-os:linux
+  Scenario: examine-91 - A WSL machine whose GPU setup is complete says so in plain words
+    Given a WSL machine whose ROCDXG library is on LD_LIBRARY_PATH but not in the linker cache
+    When the user checks the machine
+    Then the driver line says "WSL GPU setup complete"
+
+  @id:examine-driver-line-says-the-wsl-gpu-device-or-library-is-missing @requires-os:linux
+  Scenario: examine-92 - A WSL machine with no GPU device or library says so in plain words
+    Given a WSL machine with no GPU device or library
+    When the user checks the machine
+    Then the driver line says "WSL GPU setup incomplete: GPU device or library missing"
+    And the report ends by telling the user to run "rocm diagnose"

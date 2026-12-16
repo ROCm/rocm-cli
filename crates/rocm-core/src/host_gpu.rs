@@ -849,8 +849,8 @@ mod tests {
         for not_ready in [
             "not_detected",
             "unsupported_platform",
-            "wsl_rocdxg_missing",
-            "wsl_gpu_plumbing_missing",
+            WSL_ROCDXG_MISSING,
+            WSL_GPU_PLUMBING_MISSING,
             "a_status_added_later",
         ] {
             assert!(!driver(not_ready).is_ready(), "{not_ready} needs attention");

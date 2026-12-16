@@ -2984,6 +2984,28 @@ async fn wsl_machine_with_rocdxg_nowhere_the_loader_looks(world: &mut E2eWorld) 
     plant_wsl_machine_with_unregistered_rocdxg(world, "");
 }
 
+/// A WSL machine with no GPU device and no dxcore library: the kernel's own
+/// build string says WSL2 (`wsl_signals_indicate_wsl` trusts it on its own) and
+/// nothing else is planted, so the distro has no path to the GPU at all.
+#[given("a WSL machine with no GPU device or library")]
+async fn wsl_machine_with_no_gpu_device_or_library(world: &mut E2eWorld) {
+    let host_root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::create_dir_all(host_root.join("proc")).expect("failed to create planted /proc");
+    std::fs::write(
+        host_root.join("proc/version"),
+        "Linux version 6.6.87.2-microsoft-standard-WSL2 (root@build) (gcc) #1 SMP\n",
+    )
+    .expect("failed to plant /proc/version");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+}
+
 #[given(
     "a WSL machine whose ROCDXG library sits beside the ROCm runtime but is in neither the linker cache nor LD_LIBRARY_PATH"
 )]
