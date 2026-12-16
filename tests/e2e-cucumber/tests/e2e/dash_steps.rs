@@ -691,10 +691,50 @@ async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
     // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
     // managed-service discovery — which is the precondition this scenario is
     // actually about.
+    wire_configured_endpoint(world, model, mock);
+}
+
+/// Make `mock` the chat's endpoint through the configured `chat_url`, with no
+/// managed-service record naming it.
+fn wire_configured_endpoint(world: &mut E2eWorld, model: &str, mock: MockServer) {
     write_dashboard_tui_config(world, &mock.base_url());
     world.endpoint = Some(mock.base_url());
     world.model_name = Some(model.to_string());
     world.mock = Some(mock);
+}
+
+/// A reachable local model server that no managed-service record names, wired in
+/// through the configured `chat_url` like `endpoint_with_hidden_model`.
+///
+/// For the scenarios that stop the server under an open chat. A planted record
+/// cannot stand in for it: `register_mock_service_with` points the record's
+/// supervisor and engine at this test process, which stays alive. Once the
+/// server is gone, loading the service records runs
+/// `refresh_managed_service_runtime_liveness_with`
+/// (`apps/rocm/src/managed_service_status.rs`), which finds the endpoint
+/// silent and the process alive and rewrites `ready` to `starting` — the
+/// dashboard's own detect (`detect_managed_chat` in
+/// `crates/rocm-dash-tui/src/app/chat.rs`) does that load after the first
+/// silent answer — and the daemon's next discovery tick
+/// (`discover_managed_services` in `crates/rocm-dash-daemon/src/registry.rs`)
+/// reports `Starting`. A `Starting` registry outranks the dashboard's own "did
+/// it answer" verdict (`chat_endpoint_health` in
+/// `crates/rocm-dash-tui/src/app/chat_state.rs`), so the stopped-model notice
+/// would be on screen only until then, and a screen read that the
+/// single-threaded harness delays past that never sees it (`main` drives every
+/// scenario from one `block_on`, so another scenario's synchronous wait stalls
+/// a step). The unit test
+/// `a_ready_service_whose_endpoint_went_silent_is_demoted_to_starting_while_its_process_lives`
+/// pins the demotion.
+///
+/// Without a record the registry has no opinion, so the verdict stands for as
+/// long as the server stays down — the case the liveness check exists for: an
+/// endpoint the registry cannot see.
+#[given("a local model server started outside the CLI")]
+async fn unregistered_local_model_server(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start(model).await;
+    wire_configured_endpoint(world, model, mock);
 }
 
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
@@ -3615,12 +3655,13 @@ async fn assert_context_overflow_explained(world: &mut E2eWorld) {
     .await;
 }
 
-/// Stop the server backing the chat endpoint, leaving its managed-service
-/// record in place.
+/// Stop the server backing the chat endpoint.
 ///
 /// Dropping the handle shuts the server down (`ServerHandle`'s `Drop`). The
-/// record deliberately stays: a dashboard that noticed only because the
-/// registry changed would pass this while the reported defect — an endpoint the
+/// scenarios that use this give the chat an endpoint no managed-service record
+/// names (`a local model server started outside the CLI`, which says why a
+/// planted record would not do): a dashboard that noticed only because the
+/// registry changed would pass them while the reported defect — an endpoint the
 /// registry cannot see going quiet — stayed broken.
 #[when("the served model stops")]
 async fn served_model_stops(world: &mut E2eWorld) {
@@ -3639,12 +3680,13 @@ async fn leave_and_return_to_chat(world: &mut E2eWorld) {
     //
     // EITHER idle hint, because which one is drawn depends on the liveness
     // verdict (`draw_input` in `crates/rocm-dash-tui/src/ui/tabs/chat.rs`) and
-    // the verdict is not settled here. Accepting the endpoint can itself ask —
+    // the verdict is not settled here. Accepting the endpoint itself asks —
     // `accept_chat_consent` does whenever no managed instance holds the chat
-    // port yet, which depends on whether the daemon's first instance snapshot
-    // has landed — so waiting on the healthy hint alone makes this step race
-    // that snapshot. Both hints mean the same thing about the input, which is
-    // all this wait is for: unfocused, and still empty.
+    // port, and none does for the endpoint these scenarios configure through
+    // `chat_url` — and the stop just before this step can land ahead of that
+    // answer, so the input may already read stopped; waiting on the healthy
+    // hint alone would race it. Both hints mean the same thing about the input,
+    // which is all this wait is for: unfocused, and still empty.
     tui.send("\u{1b}")
         .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
     tui.wait_for_screen_where(
@@ -4591,8 +4633,9 @@ async fn terminal_shows_provider_note(world: &mut E2eWorld) {
 #[then("the local endpoint is shown for confirmation")]
 async fn local_endpoint_shown(world: &mut E2eWorld) {
     // The consent gate echoes the detected endpoint; its port is the mock's
-    // OS-assigned one, proving the CLI discovered the planted managed service
-    // (not a hard-coded default) before offering it.
+    // OS-assigned one, proving the CLI offered the endpoint the scenario set up
+    // (a planted managed service or the configured `chat_url`), not a
+    // hard-coded default.
     let port = world
         .mock
         .as_ref()

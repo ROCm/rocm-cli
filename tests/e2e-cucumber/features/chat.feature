@@ -547,12 +547,18 @@ Feature: Chat and endpoint detection
   # registry, which is blind to an endpoint it never registered — one restored
   # from config, or an engine started outside the CLI. For those the tab kept
   # presenting a usable chat surface after the model stopped, and only the
-  # transport error from a sent message revealed it. The model here is stopped
-  # by stopping the server itself rather than by removing its record, so the
-  # registry cannot be what notices.
+  # transport error from a sent message revealed it. The server here is one the
+  # managed-service registry has no record of, wired in through
+  # `dashboard.tui.chat_url`, and it is stopped by stopping the server itself, so
+  # the registry cannot be what notices. A planted record would not do: its
+  # supervisor is the test process, which stays alive, so the CLI's
+  # service-record load rewrites the record to `starting` shortly after the
+  # server stops, and a `Starting` registry outranks the dashboard's own
+  # verdict. The step that plants the server
+  # (`a local model server started outside the CLI`) names the code.
   @id:chat-stopped-model-reported-on-return @requires-os:linux
   Scenario: chat-36 - Returning to the Chat view reports a model that stopped while the user was away
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
@@ -564,7 +570,7 @@ Feature: Chat and endpoint detection
 
   @id:chat-stopped-model-refuses-the-message @requires-os:linux
   Scenario: chat-37 - A message to a stopped model is refused rather than failing against it
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
@@ -583,7 +589,7 @@ Feature: Chat and endpoint detection
   # so asserting it again there would pass whatever this route did.
   @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
   Scenario: chat-38 - A /chat command to a stopped model is refused like any other message
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
