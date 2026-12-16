@@ -237,12 +237,15 @@ Feature: Chat and endpoint detection
   # the answer named nothing that fits. The block names the ~4 GiB local
   # assistant by name, and this drives the real `rocm chat` turn end to end:
   # the CLI's own fallback runs the model tool, so a regression in either the
-  # tool's renderer or the summary's gate shows up here.
+  # tool's renderer or the summary's gate shows up here. The same turn must also
+  # list the check it ran under "ROCm checks used": the live assistant's chat-40
+  # cannot say so, since its model chooses whether to ask for a tool.
   @id:chat-model-question-shows-the-rocm-cli-summary
   Scenario: chat-20 - Asking what models this machine can run shows the deterministic ROCm CLI summary
     Given a local chat assistant that answers a model question in words
     When the user asks in one-shot chat which models this machine can run
     Then the chat shows a ROCm CLI summary naming the low-VRAM local assistant
+    And the chat lists the ROCm check it ran
 
   # A reply is model output, and model output is not trusted: it may carry
   # terminal escape sequences that conceal part of a line, retitle the window
@@ -621,3 +624,28 @@ Feature: Chat and endpoint detection
     Then the CLI fails and nothing is printed to standard output
     And the one-shot chat error says the request is larger than the model's context window and what counts toward it
     And the one-shot chat error shows none of the provider's wire detail
+
+  # The live half of the local assistant: chat-26 .. chat-30 and chat-39 show how
+  # `rocm chat --provider local` fails and what it says, against a mock; this is
+  # the turn that works, against the real built-in assistant. A Lemonade server is
+  # started for it under the `gpu_required` policy, and the scenario checks that
+  # the record it left says so, that the server itself lists the model loaded on a
+  # GPU backend (ROCm or Vulkan, never the CPU), and that `rocm chat --tools
+  # --provider local` answers from it: the reply carries the provider and the
+  # tools-on status rows and none of the CLI's "nothing is serving" messages nor
+  # a CPU path. Stopping the server is the scenario teardown's.
+  #
+  # Not asserted: that the model asks for a ROCm tool. It is the model's choice, so
+  # the reply may say "none requested". That the turn lists the checks it ran is
+  # chat-20's, where a mock makes the tool call certain. It serves the real 4B
+  # assistant model, so it runs at night on a GPU host (`@nightly`), and a cold
+  # download gets the long serve timeout. Run it alone with
+  # `E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n chat-40`.
+  @id:chat-local-assistant-answers-from-a-gpu-service @requires-gpu @requires-engine:lemonade @nightly @serve-timeout:1200
+  Scenario: chat-40 - ROCm-tool chat is answered by the built-in assistant served on the GPU
+    Given a managed runtime is active
+    And the built-in assistant is being served on lemonade under the GPU-required policy
+    Then the built-in assistant's service record shows a ready lemonade server under the GPU-required policy
+    And the lemonade server reports the built-in assistant's model loaded on a GPU backend
+    When the user sends a one-shot chat prompt with ROCm tools through the CLI to the built-in assistant on the GPU
+    Then the reply comes from the local provider with ROCm tools enabled and names no CPU path

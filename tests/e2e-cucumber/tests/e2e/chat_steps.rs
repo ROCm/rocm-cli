@@ -2,10 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
+use std::time::{Duration, Instant};
+
 use cucumber::{given, then, when};
+use e2e_cucumber::local_assistant::{
+    Listing, Loaded, RecordStatus, api_root, check_chat_output, check_gpu_backend,
+    check_service_record, check_tool_results_listed, loaded_model, record_status,
+};
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
 };
+use serde_json::Value;
 
 use crate::E2eWorld;
 
@@ -393,6 +400,12 @@ async fn chat_shows_the_rocm_cli_summary(world: &mut E2eWorld) {
         )) && stdout.contains("Fit: needs about 4 GiB GPU memory."),
         "the summary does not name the low-VRAM assistant and its fit:\n{stdout}"
     );
+}
+
+#[then("the chat lists the ROCm check it ran")]
+async fn chat_lists_the_rocm_check_it_ran(world: &mut E2eWorld) {
+    let stdout = world.cli_output.as_deref().unwrap_or_default();
+    check_tool_results_listed(stdout).unwrap_or_else(|why| panic!("{why}:\n{stdout}"));
 }
 
 // ── Model output reaching the terminal (chat-21, chat-22, chat-23) ──
@@ -901,4 +914,200 @@ async fn served_model_never_received_the_prompt(world: &mut E2eWorld) {
         sent.is_empty(),
         "nothing may be sent to the model, but it received {sent:?}"
     );
+}
+
+// ── A live local assistant on the GPU (chat-40) ─────────────────────
+
+/// The prompt chat-40 sends, asking for the ROCm tools: the one the manual
+/// acceptance script this scenario replaced used.
+const LOCAL_ASSISTANT_PROMPT: &str =
+    "Use ROCm tools to check this computer and summarize the setup.";
+
+/// How long `rocm chat` may take to answer from the real model.
+const LOCAL_ASSISTANT_CHAT_BUDGET: Duration = Duration::from_mins(6);
+
+/// How long the record and the endpoint may take to settle once the serve step
+/// has returned: it waited for the model to be listed loaded, so what is left is
+/// the record adopting the engine's state and the backend appearing in a listing.
+const LOCAL_ASSISTANT_SETTLE: Duration = Duration::from_mins(2);
+
+/// The service record of the Lemonade server holding the built-in assistant,
+/// once `rocm services list --json` reports it ready. A status that cannot
+/// recover ends the wait at once, naming it.
+async fn built_in_assistant_record(world: &mut E2eWorld) -> Value {
+    let deadline = Instant::now() + LOCAL_ASSISTANT_SETTLE;
+    loop {
+        let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--json"]);
+        assert_eq!(rc, 0, "`rocm services list --json` failed:\n{stderr}");
+        let records: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
+        let record = records.as_array().into_iter().flatten().find(|record| {
+            record.get("engine").and_then(Value::as_str) == Some("lemonade")
+                && record
+                    .get("canonical_model_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|model| model.eq_ignore_ascii_case(BUILTIN_ASSISTANT_MODEL_ID))
+        });
+        let seen = match record {
+            Some(record) => match record_status(record) {
+                RecordStatus::Ready => return record.clone(),
+                RecordStatus::Failed(status) => {
+                    panic!("the assistant's service reached `{status}`:\n{record}")
+                }
+                RecordStatus::Waiting(status) => format!("status `{status}`:\n{record}"),
+            },
+            None => format!("no lemonade service for {BUILTIN_ASSISTANT_MODEL_ID} in:\n{stdout}"),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "after {}s the assistant's service was still not ready; last seen {seen}",
+            LOCAL_ASSISTANT_SETTLE.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// The backend the engine recorded for the server it launched, from the state
+/// file the service record names: what a direct `llama-server` route reports in
+/// place of a backend in its model listing.
+fn recorded_backend(record: &Value) -> Option<String> {
+    let path = record.get("engine_state_path").and_then(Value::as_str)?;
+    let state: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    state
+        .get("backend_requested")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[given("the built-in assistant is being served on lemonade under the GPU-required policy")]
+async fn setup_built_in_assistant_on_the_gpu(world: &mut E2eWorld) {
+    // The command the CLI itself advises for the assistant
+    // (`apps/rocm/src/chat/intent.rs`), with the policy spelled out, as the
+    // manual script spelled it, though it is also the default.
+    crate::e2e::serving_steps::serve_and_wait(
+        world,
+        &[
+            "serve",
+            "qwen",
+            "--engine",
+            "lemonade",
+            "--device",
+            "gpu_required",
+            "--managed",
+        ],
+        BUILTIN_ASSISTANT_MODEL_ID,
+        "Qwen3-4B",
+    )
+    .await;
+}
+
+#[then(
+    "the built-in assistant's service record shows a ready lemonade server under the GPU-required policy"
+)]
+async fn built_in_assistant_record_is_a_gpu_required_lemonade_server(world: &mut E2eWorld) {
+    let record = built_in_assistant_record(world).await;
+    check_service_record(&record)
+        .unwrap_or_else(|why| panic!("the assistant's service record is wrong: {why}\n{record}"));
+}
+
+#[then("the lemonade server reports the built-in assistant's model loaded on a GPU backend")]
+async fn lemonade_reports_the_assistant_loaded_on_a_gpu_backend(world: &mut E2eWorld) {
+    let record = built_in_assistant_record(world).await;
+    let endpoint = record
+        .get("endpoint_url")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("the service record names no endpoint:\n{record}"));
+    let root = api_root(endpoint);
+    // The model is matched by the id it was served under, not by the `qwen`
+    // alias, which any Qwen model's name would also contain.
+    let mut names = vec![BUILTIN_ASSISTANT_MODEL_ID];
+    if let Some(served) = record.get("served_model_id").and_then(Value::as_str) {
+        names.push(served);
+    }
+    let recorded = recorded_backend(&record);
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + LOCAL_ASSISTANT_SETTLE;
+    let mut last = "the endpoint was not asked".to_owned();
+    loop {
+        for (listing, path) in [(Listing::Health, "health"), (Listing::Models, "models")] {
+            let url = format!("{root}/{path}");
+            let body = match client
+                .get(&url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => {
+                    response.text().await.unwrap_or_default()
+                }
+                Ok(response) => {
+                    last = format!("HTTP {} from {url}", response.status());
+                    continue;
+                }
+                Err(error) => {
+                    last = format!("{url}: {error}");
+                    continue;
+                }
+            };
+            match loaded_model(&body, &names, listing) {
+                Loaded::NotListed => last = format!("{url} does not list {names:?} as loaded"),
+                Loaded::Listed(backend) => {
+                    match check_gpu_backend(backend.as_deref(), recorded.as_deref(), listing) {
+                        Ok(_) => return,
+                        Err(why) => last = format!("{url}: {why}"),
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after {}s the endpoint still did not report the assistant's model loaded on a GPU \
+             backend; last: {last}",
+            LOCAL_ASSISTANT_SETTLE.as_secs()
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+#[when(
+    "the user sends a one-shot chat prompt with ROCm tools through the CLI to the built-in assistant on the GPU"
+)]
+async fn user_sends_a_tools_chat_to_the_built_in_assistant(world: &mut E2eWorld) {
+    // `--model` names the service's canonical id, as the manual script did. With
+    // `--tools` the CLI uses the built-in assistant whatever it says (see
+    // `TOOLS_USE_ONLY_BUILTIN_ASSISTANT` in `apps/rocm/src/chat/turn.rs`).
+    let model = built_in_assistant_record(world)
+        .await
+        .get("canonical_model_id")
+        .and_then(Value::as_str)
+        .map_or_else(|| BUILTIN_ASSISTANT_MODEL_ID.to_owned(), str::to_owned);
+    let (stdout, stderr, rc) = crate::run_rocm_bounded_with_env(
+        world,
+        &[
+            "chat",
+            "--tools",
+            "--provider",
+            "local",
+            "--model",
+            &model,
+            "--prompt",
+            LOCAL_ASSISTANT_PROMPT,
+        ],
+        &[],
+        LOCAL_ASSISTANT_CHAT_BUDGET,
+    );
+    world.cli_output = Some(stdout.clone());
+    world.cli_stderr = Some(stderr.clone());
+    world.cli_rc = Some(rc);
+    assert_eq!(rc, 0, "rocm chat failed (rc={rc}):\n{stdout}\n{stderr}");
+}
+
+#[then("the reply comes from the local provider with ROCm tools enabled and names no CPU path")]
+async fn the_reply_is_the_local_assistants(world: &mut E2eWorld) {
+    let stdout = world.cli_output.as_deref().expect("no command was run");
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    // Both streams, since the CLI prints its own refusals on stderr.
+    let output = format!("{stdout}{stderr}");
+    check_chat_output(&output)
+        .unwrap_or_else(|why| panic!("{why}:\n{stdout}\n--- stderr ---\n{stderr}"));
 }

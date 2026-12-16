@@ -1,0 +1,444 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates.
+//
+// SPDX-License-Identifier: MIT
+
+//! The rules `chat-40` in `chat.feature` judges a live local assistant by.
+//!
+//! They cover the service record it started, the backend its Lemonade server
+//! loaded the model on, and what `rocm chat --tools --provider local` printed.
+//! The steps fetch the record, the endpoint payloads and the command output;
+//! these functions decide whether they are right, so that every rule, and the
+//! way each can fail, has a test that needs no GPU.
+
+use serde_json::Value;
+
+use crate::model_id::model_ids_match;
+
+/// What a chat reply from the local provider with ROCm tools on must contain.
+pub const REQUIRED_CHAT_MARKERS: [&str; 3] =
+    ["chat response", "provider: local", "rocm tools: enabled"];
+
+/// What no reply may contain.
+///
+/// That is the CLI's two "nothing is serving" messages, and the two spellings of
+/// a CPU path. The local assistant never falls back to the CPU, so a reply that
+/// names one is a failure whatever else it says.
+pub const FORBIDDEN_CHAT_MARKERS: [&str; 4] = [
+    "No local assistant is running yet",
+    "local provider has no ready managed service",
+    "CPU fallback",
+    "cpu_only",
+];
+
+/// The heading of the block a tools-on chat turn prints for the ROCm checks it
+/// ran, and what that block says when the assistant requested none.
+const TOOL_RESULTS_HEADING: &str = "ROCm checks used";
+const NO_TOOL_REQUESTED: &str = "none requested";
+
+/// A service record status that will not become ready by itself.
+const FAILED_STATUSES: [&str; 3] = ["failed", "exited", "unreachable"];
+
+/// Whether a chat reply is the one a working local assistant gives.
+///
+/// `output` is the command's stdout and stderr together, so a message printed on
+/// either stream is seen.
+pub fn check_chat_output(output: &str) -> Result<(), String> {
+    for marker in REQUIRED_CHAT_MARKERS {
+        if !output.contains(marker) {
+            return Err(format!("the chat output did not contain `{marker}`"));
+        }
+    }
+    for marker in FORBIDDEN_CHAT_MARKERS {
+        if output.contains(marker) {
+            return Err(format!(
+                "the chat output contained the forbidden `{marker}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a tools-on chat turn ran at least one ROCm check and listed it: the
+/// "ROCm checks used" block is there and does not say none was requested.
+pub fn check_tool_results_listed(output: &str) -> Result<(), String> {
+    if !output.contains(TOOL_RESULTS_HEADING) {
+        return Err(format!(
+            "the chat output has no `{TOOL_RESULTS_HEADING}` block"
+        ));
+    }
+    if output.contains(NO_TOOL_REQUESTED) {
+        return Err(format!(
+            "the `{TOOL_RESULTS_HEADING}` block says `{NO_TOOL_REQUESTED}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Where a service record stands: serving, still starting, or past saving.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecordStatus {
+    Ready,
+    Waiting(String),
+    Failed(String),
+}
+
+/// The record's `status`, sorted into what a poll should do about it.
+pub fn record_status(record: &Value) -> RecordStatus {
+    let status = record
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    if status == "ready" {
+        RecordStatus::Ready
+    } else if FAILED_STATUSES.contains(&status) {
+        RecordStatus::Failed(status.to_owned())
+    } else {
+        RecordStatus::Waiting(status.to_owned())
+    }
+}
+
+/// Whether a service record is a Lemonade server started under the
+/// `gpu_required` policy, with an endpoint and a model to serve.
+///
+/// A record that says anything else is not a GPU-required assistant, however
+/// well it answers: the policy is what refuses a CPU path.
+pub fn check_service_record(record: &Value) -> Result<(), String> {
+    let engine = record.get("engine").and_then(Value::as_str);
+    if engine != Some("lemonade") {
+        return Err(format!("expected a lemonade service, got {engine:?}"));
+    }
+    let policy = record.get("device_policy").and_then(Value::as_str);
+    if policy != Some("gpu_required") {
+        return Err(format!(
+            "the service did not record the gpu_required device policy, got {policy:?}"
+        ));
+    }
+    let endpoint = record.get("endpoint_url").and_then(Value::as_str);
+    if !endpoint.is_some_and(|url| url.starts_with("http://")) {
+        return Err(format!("the service endpoint is invalid: {endpoint:?}"));
+    }
+    let model = record.get("canonical_model_id").and_then(Value::as_str);
+    if model.is_none_or(|model| model.trim().is_empty()) {
+        return Err("the service record has no canonical_model_id".to_owned());
+    }
+    Ok(())
+}
+
+/// The `/v1` root of a service's endpoint, which is where Lemonade serves
+/// `/health` and `/models` from.
+pub fn api_root(endpoint_url: &str) -> String {
+    let endpoint = endpoint_url.trim_end_matches('/');
+    if endpoint.ends_with("/v1") {
+        endpoint.to_owned()
+    } else {
+        format!("{endpoint}/v1")
+    }
+}
+
+/// Which of a Lemonade server's two listings a payload came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// `/v1/health`: its `all_models_loaded` array is the models in memory.
+    Health,
+    /// `/v1/models`: its `data` array, where a direct `llama-server` route
+    /// reports no backend of its own.
+    Models,
+}
+
+/// What a listing says about the model the scenario served.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Loaded {
+    /// The payload does not list the model, or is not readable.
+    NotListed,
+    /// The model is listed, on the backend the entry names, if it names one.
+    Listed(Option<String>),
+}
+
+/// The entry in `body` for any of `model_names`, and the backend it names.
+///
+/// An entry's names are compared as the harness compares every served model
+/// ([`model_ids_match`]): Lemonade may list the GGUF file, not the id it was
+/// asked for. The backend is `recipe_options.llamacpp_backend`, or the same key
+/// on the entry itself.
+pub fn loaded_model(body: &str, model_names: &[&str], listing: Listing) -> Loaded {
+    let Ok(payload) = serde_json::from_str::<Value>(body) else {
+        return Loaded::NotListed;
+    };
+    let key = match listing {
+        Listing::Health => "all_models_loaded",
+        Listing::Models => "data",
+    };
+    let Some(entries) = payload.get(key).and_then(Value::as_array) else {
+        return Loaded::NotListed;
+    };
+    entries
+        .iter()
+        .find(|entry| entry_is_for(entry, model_names))
+        .map_or(Loaded::NotListed, |entry| {
+            Loaded::Listed(entry_backend(entry))
+        })
+}
+
+fn entry_is_for(entry: &Value, model_names: &[&str]) -> bool {
+    ["model_name", "id", "model", "name"]
+        .into_iter()
+        .filter_map(|field| entry.get(field).and_then(Value::as_str))
+        .any(|loaded| {
+            model_names
+                .iter()
+                .any(|expected| model_ids_match(loaded, expected))
+        })
+}
+
+fn entry_backend(entry: &Value) -> Option<String> {
+    entry
+        .get("recipe_options")
+        .and_then(|options| options.get("llamacpp_backend"))
+        .or_else(|| entry.get("llamacpp_backend"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The GPU backend family a backend name belongs to: `rocm` for `rocm`,
+/// `rocm-stable` and the like, `vulkan` for Vulkan, and nothing for the CPU or
+/// any name this does not know.
+pub fn gpu_backend_family(backend: &str) -> Option<&'static str> {
+    let backend = backend.trim().to_ascii_lowercase();
+    if backend.starts_with("rocm") {
+        Some("rocm")
+    } else if backend.starts_with("vulkan") {
+        Some("vulkan")
+    } else {
+        None
+    }
+}
+
+/// Whether the backend a listing reports for the model is a GPU backend, and
+/// which one.
+///
+/// `/v1/health` must name it itself. A `/v1/models` entry of a direct
+/// `llama-server` route names none, so there the engine's own record of the
+/// backend it launched (`backend_requested` in its state file, `recorded`) is
+/// what is judged. In both, the CPU is a failure: a `gpu_required` serve that
+/// loaded the model there fell back, which the policy exists to refuse.
+pub fn check_gpu_backend(
+    entry_backend: Option<&str>,
+    recorded: Option<&str>,
+    listing: Listing,
+) -> Result<&'static str, String> {
+    let backend = match (entry_backend, listing) {
+        (Some(backend), _) => backend,
+        (None, Listing::Models) => recorded.ok_or_else(|| {
+            "the model is listed with no backend and the engine recorded none".to_owned()
+        })?,
+        (None, Listing::Health) => {
+            return Err("the health report lists the model with no backend".to_owned());
+        }
+    };
+    gpu_backend_family(backend)
+        .ok_or_else(|| format!("the model is loaded on the `{backend}` backend, not a GPU one"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const MODEL: &str = "Qwen3-4B-Instruct-2507-GGUF";
+
+    fn health(backend: &str) -> String {
+        json!({"all_models_loaded": [{
+            "model_name": MODEL,
+            "recipe_options": {"llamacpp_backend": backend},
+        }]})
+        .to_string()
+    }
+
+    fn record() -> Value {
+        json!({
+            "engine": "lemonade",
+            "status": "ready",
+            "device_policy": "gpu_required",
+            "endpoint_url": "http://127.0.0.1:11442/v1",
+            "canonical_model_id": MODEL,
+        })
+    }
+
+    #[test]
+    fn a_reply_with_the_three_markers_and_none_forbidden_passes() {
+        let reply =
+            "chat response\n  provider: local\n  model: qwen\n  rocm tools: enabled\n\nhello";
+        assert_eq!(check_chat_output(reply), Ok(()));
+    }
+
+    #[test]
+    fn a_reply_missing_any_one_required_marker_fails_naming_it() {
+        let reply = "chat response\n  provider: local\n  model: qwen\n  rocm tools: enabled\n";
+        for marker in REQUIRED_CHAT_MARKERS {
+            let err = check_chat_output(&reply.replace(marker, "")).unwrap_err();
+            assert!(err.contains(marker), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_reply_holding_any_one_forbidden_marker_fails_naming_it() {
+        let reply = "chat response\n  provider: local\n  rocm tools: enabled\n";
+        for marker in FORBIDDEN_CHAT_MARKERS {
+            let err = check_chat_output(&format!("{reply}\n{marker}\n")).unwrap_err();
+            assert!(err.contains(marker), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_ran_a_check_lists_it_and_one_that_ran_none_does_not() {
+        let ran = "chat response\n\nROCm checks used\n  Model catalog: ok\n";
+        assert_eq!(check_tool_results_listed(ran), Ok(()));
+        let none = "chat response\n\nROCm checks used\n  none requested\n";
+        assert!(check_tool_results_listed(none).is_err());
+        assert!(check_tool_results_listed("chat response\n\nhello").is_err());
+    }
+
+    #[test]
+    fn a_ready_lemonade_record_under_gpu_required_passes() {
+        assert_eq!(check_service_record(&record()), Ok(()));
+        assert_eq!(record_status(&record()), RecordStatus::Ready);
+    }
+
+    #[test]
+    fn a_record_that_is_not_a_gpu_required_lemonade_service_is_refused() {
+        let cases = [
+            ("engine", json!("vllm")),
+            ("device_policy", json!("cpu_only")),
+            ("device_policy", Value::Null),
+            ("endpoint_url", json!("https://127.0.0.1:1/v1")),
+            ("endpoint_url", Value::Null),
+            ("canonical_model_id", json!("  ")),
+            ("canonical_model_id", Value::Null),
+        ];
+        for (field, value) in cases {
+            let mut broken = record();
+            broken[field] = value.clone();
+            let err = check_service_record(&broken).unwrap_err();
+            assert!(
+                !err.is_empty(),
+                "`{field}` = {value} must be refused, got Ok"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_is_sorted_into_ready_waiting_or_failed() {
+        for (status, expected) in [
+            ("ready", RecordStatus::Ready),
+            ("starting", RecordStatus::Waiting("starting".to_owned())),
+            ("failed", RecordStatus::Failed("failed".to_owned())),
+            ("exited", RecordStatus::Failed("exited".to_owned())),
+            (
+                "unreachable",
+                RecordStatus::Failed("unreachable".to_owned()),
+            ),
+        ] {
+            let mut record = record();
+            record["status"] = json!(status);
+            assert_eq!(record_status(&record), expected, "status {status}");
+        }
+        assert_eq!(
+            record_status(&json!({})),
+            RecordStatus::Waiting("<missing>".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_api_root_ends_in_v1_whether_or_not_the_endpoint_does() {
+        assert_eq!(api_root("http://127.0.0.1:1/v1"), "http://127.0.0.1:1/v1");
+        assert_eq!(api_root("http://127.0.0.1:1/v1/"), "http://127.0.0.1:1/v1");
+        assert_eq!(api_root("http://127.0.0.1:1"), "http://127.0.0.1:1/v1");
+    }
+
+    #[test]
+    fn a_health_entry_names_the_backend_the_model_loaded_on() {
+        assert_eq!(
+            loaded_model(&health("rocm"), &["qwen", MODEL], Listing::Health),
+            Loaded::Listed(Some("rocm".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_model_is_found_under_the_file_name_lemonade_lists_it_by() {
+        let body = json!({"all_models_loaded": [{
+            "model_name": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            "llamacpp_backend": "vulkan",
+        }]})
+        .to_string();
+        assert_eq!(
+            loaded_model(&body, &[MODEL], Listing::Health),
+            Loaded::Listed(Some("vulkan".to_owned()))
+        );
+    }
+
+    #[test]
+    fn another_model_a_wrong_listing_or_a_body_that_is_not_json_is_not_listed() {
+        let other = json!({"all_models_loaded": [{
+            "model_name": "Qwen3-0.6B-GGUF",
+            "recipe_options": {"llamacpp_backend": "rocm"},
+        }]})
+        .to_string();
+        assert_eq!(
+            loaded_model(&other, &[MODEL], Listing::Health),
+            Loaded::NotListed
+        );
+        assert_eq!(
+            loaded_model(&health("rocm"), &[MODEL], Listing::Models),
+            Loaded::NotListed
+        );
+        assert_eq!(
+            loaded_model("not json", &[MODEL], Listing::Health),
+            Loaded::NotListed
+        );
+    }
+
+    #[test]
+    fn a_models_entry_with_no_recipe_options_is_listed_with_no_backend() {
+        let body = json!({"data": [{"id": MODEL}]}).to_string();
+        assert_eq!(
+            loaded_model(&body, &[MODEL], Listing::Models),
+            Loaded::Listed(None)
+        );
+    }
+
+    #[test]
+    fn a_rocm_or_vulkan_backend_passes_and_a_cpu_backend_is_refused() {
+        for (backend, family) in [
+            ("rocm", "rocm"),
+            ("ROCm-Stable", "rocm"),
+            (" rocm-nightly ", "rocm"),
+            ("vulkan", "vulkan"),
+        ] {
+            assert_eq!(
+                check_gpu_backend(Some(backend), None, Listing::Health),
+                Ok(family),
+                "backend {backend:?}"
+            );
+        }
+        for backend in ["cpu", "CPU", "metal", ""] {
+            assert!(
+                check_gpu_backend(Some(backend), None, Listing::Health).is_err(),
+                "backend {backend:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn health_must_name_the_backend_but_models_may_fall_back_to_the_record() {
+        assert!(check_gpu_backend(None, Some("rocm"), Listing::Health).is_err());
+        assert_eq!(
+            check_gpu_backend(None, Some("rocm-stable"), Listing::Models),
+            Ok("rocm")
+        );
+        assert!(check_gpu_backend(None, Some("cpu"), Listing::Models).is_err());
+        assert!(check_gpu_backend(None, None, Listing::Models).is_err());
+        // The entry's own backend wins over the record's.
+        assert!(check_gpu_backend(Some("cpu"), Some("rocm"), Listing::Models).is_err());
+    }
+}
