@@ -2916,7 +2916,7 @@ fn holds_root_marker(folder: &Path) -> bool {
 #[when("the user previews installing the SDK into a folder that does not exist yet")]
 async fn preview_sdk_install_into_new_prefix(world: &mut E2eWorld) {
     let folder = new_prefix_folder(world);
-    run_sdk_install_into(world, &folder, true);
+    run_sdk_install_into(world, &folder, true).await;
 }
 
 #[then("the preview plans a new Python environment in a folder that holds only ROCm CLI's marker")]
@@ -2942,7 +2942,7 @@ async fn preview_plans_marked_new_prefix(world: &mut E2eWorld) {
 #[when("the user installs the SDK into the folder that did not exist")]
 async fn install_sdk_into_new_prefix(world: &mut E2eWorld) {
     let folder = new_prefix_folder(world);
-    install_sdk_into(world, &folder);
+    install_sdk_into(world, &folder).await;
 }
 
 #[then(
@@ -3075,21 +3075,21 @@ fn assert_no_prefix_python_ran(world: &E2eWorld, reported: &str) {
 ///
 /// `HOME` is the user's home folder from runtime-40 throughout, so the CLI sees
 /// the same home the user would.
-fn install_sdk_into(world: &mut E2eWorld, folder: &Path) {
-    run_sdk_install_into(world, folder, false);
+async fn install_sdk_into(world: &mut E2eWorld, folder: &Path) {
+    run_sdk_install_into(world, folder, false).await;
 }
 
-fn run_sdk_install_into(world: &mut E2eWorld, folder: &Path, dry_run: bool) {
+async fn run_sdk_install_into(world: &mut E2eWorld, folder: &Path, dry_run: bool) {
     let launcher = root(world).join("fake-python").join("python3.14");
     write_executable(
         &launcher,
         "#!/bin/sh\nif [ \"$1\" = -c ]; then echo cp314; fi\nexit 0\n",
     );
-    run_sdk_install_into_with_python(world, folder, dry_run, &launcher);
+    run_sdk_install_into_with_python(world, folder, dry_run, &launcher).await;
 }
 
 /// [`run_sdk_install_into`], with `ROCM_CLI_PYTHON` naming `python`.
-fn run_sdk_install_into_with_python(
+async fn run_sdk_install_into_with_python(
     world: &mut E2eWorld,
     folder: &Path,
     dry_run: bool,
@@ -3172,7 +3172,7 @@ exit 1
     if dry_run {
         args.push("--dry-run");
     }
-    preview(world, &args);
+    preview(world, &args).await;
 }
 
 fn reported(world: &E2eWorld) -> String {
@@ -3226,25 +3226,25 @@ async fn rocm_cli_folder_with_comfyui_models(world: &mut E2eWorld) {
 #[when("the user installs the SDK into their home folder")]
 async fn install_sdk_into_home(world: &mut E2eWorld) {
     let home = install_folder(world, USER_HOME_FOLDER);
-    install_sdk_into(world, &home);
+    install_sdk_into(world, &home).await;
 }
 
 #[when("the user installs the SDK into an empty folder instead")]
 async fn install_sdk_into_empty_folder(world: &mut E2eWorld) {
     let empty = install_folder(world, EMPTY_INSTALL_FOLDER);
-    install_sdk_into(world, &empty);
+    install_sdk_into(world, &empty).await;
 }
 
 #[when("the user previews installing the SDK into their home folder")]
 async fn preview_sdk_install_into_home(world: &mut E2eWorld) {
     let home = install_folder(world, USER_HOME_FOLDER);
-    run_sdk_install_into(world, &home, true);
+    run_sdk_install_into(world, &home, true).await;
 }
 
 #[when("the user previews installing the SDK into the folder ROCm CLI installed into")]
 async fn preview_sdk_install_into_rocm_cli_folder(world: &mut E2eWorld) {
     let folder = install_folder(world, ROCM_CLI_MADE_FOLDER);
-    run_sdk_install_into(world, &folder, true);
+    run_sdk_install_into(world, &folder, true).await;
 }
 
 #[then("the preview predicts the refusal of the home folder and changes nothing")]
@@ -3355,7 +3355,7 @@ async fn folder_with_someone_elses_venv(world: &mut E2eWorld) {
 #[when("the user previews installing the SDK into that folder")]
 async fn preview_sdk_install_into_cloned_venv(world: &mut E2eWorld) {
     let folder = install_folder(world, CLONED_VENV_FOLDER);
-    run_sdk_install_into(world, &folder, true);
+    run_sdk_install_into(world, &folder, true).await;
 }
 
 #[when(
@@ -3364,7 +3364,7 @@ async fn preview_sdk_install_into_cloned_venv(world: &mut E2eWorld) {
 async fn preview_sdk_install_with_python_from_folder(world: &mut E2eWorld) {
     let folder = install_folder(world, CLONED_VENV_FOLDER);
     let python = folder.join("bin").join("python");
-    run_sdk_install_into_with_python(world, &folder, true, &python);
+    run_sdk_install_into_with_python(world, &folder, true, &python).await;
 }
 
 #[when(
@@ -3375,7 +3375,7 @@ async fn preview_sdk_install_with_alignment_opt_out(world: &mut E2eWorld) {
     world
         .command_env
         .push(("ROCM_CLI_DISABLE_TORCH_ALIGNMENT", "1".into()));
-    run_sdk_install_into(world, &folder, true);
+    run_sdk_install_into(world, &folder, true).await;
 }
 
 #[then(
@@ -3421,7 +3421,8 @@ async fn preview_sdk_install_with_relative_python(world: &mut E2eWorld) {
         "#!/bin/sh\nif [ \"$1\" = -c ]; then echo cp314; fi\nexit 0\n",
     );
     world.command_dir = Some(root(world).to_path_buf());
-    run_sdk_install_into_with_python(world, &folder, true, Path::new("fake-python/python3.14"));
+    run_sdk_install_into_with_python(world, &folder, true, Path::new("fake-python/python3.14"))
+        .await;
 }
 
 #[then("the preview accepts that Python and plans a new Python environment")]
@@ -3488,7 +3489,7 @@ async fn preview_runs_nothing_from_cloned_venv(world: &mut E2eWorld) {
 #[when("the user installs the SDK into the folder ROCm CLI installed into")]
 async fn install_sdk_into_rocm_cli_folder(world: &mut E2eWorld) {
     let folder = install_folder(world, ROCM_CLI_MADE_FOLDER);
-    install_sdk_into(world, &folder);
+    install_sdk_into(world, &folder).await;
 }
 
 #[then("the install refuses to rebuild the home folder and changes nothing in it")]
