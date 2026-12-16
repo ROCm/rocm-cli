@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
 use e2e_cucumber::local_assistant::{
-    RecordStatus, api_root, check_chat_output, check_endpoint, check_service_record,
-    check_tool_results_listed, record_status, route_of,
+    AssistantService, api_root, check_chat_output, check_endpoint, check_service_record,
+    check_tool_results_listed, route_of, sort_assistant_listing,
 };
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
@@ -952,6 +952,13 @@ async fn built_in_assistant_record(world: &mut E2eWorld) -> Value {
             AssistantService::Missing(listing) => {
                 format!("no lemonade service for {BUILTIN_ASSISTANT_MODEL_ID} in:\n{listing}")
             }
+            // Not a state to wait out: the listing is the CLI's own, so a failure
+            // to read it is reported now, with the log of the service that was
+            // started, which is what teardown deletes next.
+            AssistantService::Unreadable(why) => {
+                let headline = format!("the services listing could not be read: {why}");
+                panic!("{}", assistant_failure(world, headline, None).await)
+            }
         };
         if Instant::now() >= deadline {
             let headline = format!(
@@ -998,17 +1005,6 @@ async fn assistant_failure(
     format!("{headline}\n{evidence}")
 }
 
-/// What one reading of the services listing says about the built-in assistant's
-/// service.
-enum AssistantService {
-    Ready(Value),
-    /// The record's status, which will not recover, and the record.
-    Failed(String, Value),
-    Waiting(String, Value),
-    /// No record for the assistant: the listing that held none.
-    Missing(String),
-}
-
 /// Read the services listing once and sort the assistant's record.
 ///
 /// `--all` is what lets a service that is no longer live be seen: the plain
@@ -1016,26 +1012,13 @@ enum AssistantService {
 /// `recovering` (`render_services_json` in `apps/rocm/src/services_text.rs`), so
 /// a server that died after serving would read as missing, not as failed. The
 /// listing is newest first, so the first match is the service this scenario
-/// started.
+/// started. A listing that cannot be read comes back as
+/// [`AssistantService::Unreadable`] and never as a panic here: this is the one
+/// place the listing is parsed, and the steps that ask report that outcome with
+/// the service's log (see [`assistant_failure`]).
 fn read_built_in_assistant_service(world: &E2eWorld) -> AssistantService {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["services", "list", "--all", "--json"]);
-    assert_eq!(rc, 0, "`rocm services list --all --json` failed:\n{stderr}");
-    let records: Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("services list --json did not parse: {e}\n{stdout}"));
-    let Some(record) = records.as_array().into_iter().flatten().find(|record| {
-        record.get("engine").and_then(Value::as_str) == Some("lemonade")
-            && record
-                .get("canonical_model_id")
-                .and_then(Value::as_str)
-                .is_some_and(|model| model.eq_ignore_ascii_case(BUILTIN_ASSISTANT_MODEL_ID))
-    }) else {
-        return AssistantService::Missing(stdout);
-    };
-    match record_status(record) {
-        RecordStatus::Ready => AssistantService::Ready(record.clone()),
-        RecordStatus::Failed(status) => AssistantService::Failed(status, record.clone()),
-        RecordStatus::Waiting(status) => AssistantService::Waiting(status, record.clone()),
-    }
+    sort_assistant_listing(BUILTIN_ASSISTANT_MODEL_ID, rc, &stdout, &stderr)
 }
 
 /// The engine's state file, which the service record names: the route it served
@@ -1232,8 +1215,9 @@ async fn the_built_in_assistants_service_failed_and_left_a_log(world: &mut E2eWo
 async fn a_failed_live_assistant_step_keeps_the_engine_log(world: &mut E2eWorld) {
     // The message every failing step of chat-40 ends in, built from the record
     // the way those steps build it.
-    let AssistantService::Failed(_, record) = read_built_in_assistant_service(world) else {
-        panic!("the planted record was not read as a failed service");
+    let sorted = read_built_in_assistant_service(world);
+    let AssistantService::Failed(_, record) = sorted else {
+        panic!("the planted record was not read as a failed service: {sorted:?}");
     };
     let report = assistant_failure(world, "the chat failed".to_owned(), endpoint_of(&record)).await;
     let archived = report
@@ -1264,6 +1248,9 @@ async fn the_live_assistant_check_finds_the_failed_service(world: &mut E2eWorld)
             "the check read the failed service as missing, which would make a service that died \
              after serving cost the whole wait:\n{listing}"
         ),
+        AssistantService::Unreadable(why) => {
+            panic!("the check could not read the services listing: {why}")
+        }
         AssistantService::Ready(record) | AssistantService::Waiting(_, record) => {
             panic!("the check did not read the failed service as failed:\n{record}")
         }

@@ -100,6 +100,71 @@ pub fn record_status(record: &Value) -> RecordStatus {
     }
 }
 
+/// What one reading of the services listing says about the built-in assistant's
+/// service.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AssistantService {
+    Ready(Value),
+    /// The record's status, which will not recover, and the record.
+    Failed(String, Value),
+    Waiting(String, Value),
+    /// No record for the assistant: the listing that held none.
+    Missing(String),
+    /// The listing itself could not be read: why, with what the command printed.
+    /// Which of the services is up, if any, is then unknown.
+    Unreadable(String),
+}
+
+/// Sort the output of `rocm services list --all --json` into what it says about
+/// the assistant's service (the first lemonade record of `model_id`, which is the
+/// newest, since the listing is newest first).
+///
+/// This is the one place that reads the listing, and it never fails: a command
+/// that exited non-zero or printed nothing, or text that is not a JSON array of
+/// records, is [`AssistantService::Unreadable`] and not a panic, so that the
+/// step that asked reports it together with the service's log before teardown
+/// deletes it.
+pub fn sort_assistant_listing(
+    model_id: &str,
+    rc: i32,
+    stdout: &str,
+    stderr: &str,
+) -> AssistantService {
+    const COMMAND: &str = "`rocm services list --all --json`";
+    if rc != 0 {
+        return AssistantService::Unreadable(format!(
+            "{COMMAND} exited {rc}:\n{stdout}\n--- stderr ---\n{stderr}"
+        ));
+    }
+    let records: Value = match serde_json::from_str(stdout) {
+        Ok(records) => records,
+        Err(error) => {
+            return AssistantService::Unreadable(format!(
+                "{COMMAND} printed text that is not JSON ({error}):\n{stdout}"
+            ));
+        }
+    };
+    let Some(records) = records.as_array() else {
+        return AssistantService::Unreadable(format!(
+            "{COMMAND} printed JSON that is not a list of records:\n{stdout}"
+        ));
+    };
+    let Some(record) = records.iter().find(|record| {
+        record.get("engine").and_then(Value::as_str) == Some("lemonade")
+            && record
+                .get("canonical_model_id")
+                .and_then(Value::as_str)
+                .is_some_and(|model| model.eq_ignore_ascii_case(model_id))
+    }) else {
+        return AssistantService::Missing(stdout.to_owned());
+    };
+    match record_status(record) {
+        RecordStatus::Ready => AssistantService::Ready(record.clone()),
+        RecordStatus::Failed(status) => AssistantService::Failed(status, record.clone()),
+        RecordStatus::Waiting(status) => AssistantService::Waiting(status, record.clone()),
+    }
+}
+
 /// Whether a service record is a Lemonade server started under the
 /// `gpu_required` policy, with an endpoint and a model to serve.
 ///
@@ -522,6 +587,85 @@ mod tests {
         recorded: Option<&str>,
     ) -> Result<&'static str, String> {
         check_endpoint(route, health, models, &[MODEL], recorded)
+    }
+
+    fn listing_with(records: &Value) -> String {
+        records.to_string()
+    }
+
+    fn lemonade_record(status: &str) -> Value {
+        json!({"engine": "lemonade", "canonical_model_id": MODEL, "status": status})
+    }
+
+    #[test]
+    fn a_listing_that_cannot_be_read_is_unreadable_not_a_panic() {
+        // Each of these used to panic where it was read, before anything quoted
+        // the service's log.
+        let list = listing_with(&json!([lemonade_record("ready")]));
+        let cases = [
+            ("a non-zero exit", 1, list.as_str(), "exploded"),
+            ("a non-zero exit with no output", 2, "", ""),
+            ("no output", 0, "", ""),
+            ("text that is not JSON", 0, "not json at all", ""),
+            ("a cut-off list", 0, "[{\"engine\": \"lemon", ""),
+            ("an object, not a list", 0, "{\"error\": \"no\"}", ""),
+            ("a bare string", 0, "\"ready\"", ""),
+        ];
+        for (what, rc, stdout, stderr) in cases {
+            let sorted = sort_assistant_listing(MODEL, rc, stdout, stderr);
+            assert!(
+                matches!(&sorted, AssistantService::Unreadable(why) if why.contains("rocm services list")),
+                "{what}: {sorted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_quoted_with_the_command_s_output() {
+        let AssistantService::Unreadable(why) =
+            sort_assistant_listing(MODEL, 3, "partial out", "exploded here")
+        else {
+            panic!("a non-zero exit is unreadable");
+        };
+        for part in ["exited 3", "partial out", "exploded here"] {
+            assert!(why.contains(part), "{part:?} missing from {why}");
+        }
+    }
+
+    #[test]
+    fn a_readable_listing_is_sorted_by_the_assistants_record() {
+        let sort = |records: &Value| sort_assistant_listing(MODEL, 0, &listing_with(records), "");
+        assert_eq!(
+            sort(&json!([lemonade_record("ready")])),
+            AssistantService::Ready(lemonade_record("ready"))
+        );
+        assert_eq!(
+            sort(&json!([lemonade_record("starting")])),
+            AssistantService::Waiting("starting".to_owned(), lemonade_record("starting"))
+        );
+        assert_eq!(
+            sort(&json!([lemonade_record("stopped")])),
+            AssistantService::Failed("stopped".to_owned(), lemonade_record("stopped"))
+        );
+        // The newest record, the first, is the service the scenario started.
+        assert!(matches!(
+            sort(&json!([
+                lemonade_record("failed"),
+                lemonade_record("ready")
+            ])),
+            AssistantService::Failed(..)
+        ));
+        // Another engine's record, or another model's, is not the assistant.
+        let other_engine =
+            json!({"engine": "vllm", "canonical_model_id": MODEL, "status": "ready"});
+        let other_model =
+            json!({"engine": "lemonade", "canonical_model_id": "Other", "status": "ready"});
+        for records in [json!([]), json!([other_engine]), json!([other_model])] {
+            assert!(
+                matches!(sort(&records), AssistantService::Missing(_)),
+                "{records}"
+            );
+        }
     }
 
     #[test]
