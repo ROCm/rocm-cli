@@ -125,6 +125,38 @@ A green run does not show that every scenario ran: a scenario that resolves to s
 | `ROCM_CLI_CACHE_DIR` | (temp dir) | Isolated cache directory per scenario |
 | `E2E_PROBE_TIMEOUT_SECS` | 120 | How long each capability-probe command (`rocm examine --verbose`, `rocm engines list`) may run before it is killed and the run is refused: whole seconds ≥ 1; anything else uses 120. The post-run version probe (`collect_versions`) uses the same deadline but fails quietly, only blanking the version columns, and does not refuse the run. The SDK and engine steps that run an installed runtime's own Python (`python -m rocm_sdk`, the metadata and import probes) use it too, and one that exceeds it fails that step, not the run |
 | `E2E_EXPECT_GPU` | unset (undeclared) | Whether the lane has a GPU: `1` = GPU expected, `0` = deliberately none, unset or empty = no claim; any other value fails the run. Set on every self-hosted CI lane; see "Lane verdict" below |
+| `E2E_PORT_BASE` | unset | First port of the block of 20 consecutive ports this run may bind; see "Ports" below. Whole number from 1024 whose 20 ports all lie below the OS ephemeral port range (at most 32748 with the Linux default range of 32768-60999, read from `/proc/sys/net/ipv4/ip_local_port_range`); anything else fails the run. Unset or empty claims no block |
+
+### Ports
+
+Lanes on one GPU host can share a network namespace (a pod with host
+networking), so two runs that each bind a fixed port collide. A runner that
+shares a host between lanes gives each run a block of 20 consecutive ports
+(`E2E_PORT_BASE` to `E2E_PORT_BASE + 19`), with the bases spaced at least 20
+apart, and the harness stays inside it. No other variable names a block: a lane
+that only knows a single port is not thereby given the 19 after it
+(`PortBlock::parse_below` makes that true; `only_the_runner_base_claims_a_block`
+tests it). With
+`E2E_PORT_BASE` unset the harness uses the ports it always did and frees only
+those (11435 and 8001), so on a host shared between lanes without a block it can
+still collide with another run.
+[port_block.rs](src/port_block.rs) is the one place that turns the base into
+ports, and its module comment has the layout:
+
+| Port | With a block | Without |
+|---|---|---|
+| The port every GPU serve scenario pins; the mock server that stands in for a service on it binds it too | base | 11435 |
+| The port an automatic serve takes when that one is held | base + 1 | 11436 |
+| An explicit `--port` the CLI refuses before it binds | base + 2 | 11500 |
+| `rocm serve`'s automatic scan, set through `ROCM_CLI_SERVE_PORT_RANGE` on every `rocm` the harness starts (the built-in assistant is an automatic serve, so it lands in it) | the whole block | the CLI's own 11435-11535, passed outright so a value in the runner's environment cannot move it |
+| Freed before a serve (listeners killed) | every port of the block | 11435 and 8001 |
+| Every other listener a scenario starts (mock servers, stand-in hubs, the scripted engine) | OS-assigned | OS-assigned |
+
+With a block, the listener kills only ever name ports in the block, so a run
+cannot kill another lane's server. Without one the harness frees 11435 and
+8001, as it always did, and the other ports are the CLI's defaults. The ports
+that scenarios only write into planted service records or text (such as 8000,
+11434 and 13305) are never bound on the host, and are not moved.
 
 ### Lane verdict
 

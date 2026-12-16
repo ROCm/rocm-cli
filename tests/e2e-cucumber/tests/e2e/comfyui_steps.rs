@@ -1081,9 +1081,10 @@ async fn paced_comfyui_source_archive_fixture(world: &mut E2eWorld) {
         format!("{base}/archive/comfyui-source.tar.gz").into(),
     ));
     // This planted runtime would otherwise make the install's startup update
-    // check run first, ahead of the download this scenario observes: on the
-    // Strix Halo WSL2 lane the check's `uv` and Python downloads sometimes
-    // outlast `PTY_SCREEN_TIMEOUT`, so the spinner is never reached.
+    // check run first, ahead of the download this scenario observes: on a slow
+    // network the check's package-index requests can each take their full wait,
+    // and on the ROCm 10 layout it can fetch `uv`, before the install starts,
+    // which eats into `PTY_SCREEN_TIMEOUT`.
     disable_startup_update_check(world);
 }
 
@@ -1237,14 +1238,13 @@ async fn used_comfyui_install(world: &mut E2eWorld) {
 /// Keeps the CLI's startup update check from running in this scenario.
 ///
 /// With a runtime installed, a scenario's first `rocm` call otherwise runs the
-/// check for the planted runtime: a real `uv` download, a managed-Python setup
-/// and a package-index query. That takes 10-15s on a hosted runner and
-/// unbounded time on a slow network, it prints its progress on the terminal of
-/// the command that triggered it, and while it runs it blocks the thread
-/// cucumber polls every other scenario from (#661). A scenario that waits for
-/// the install's own output under a deadline (`comfyui-04`'s download spinner)
-/// would spend that deadline inside the check instead. Nothing here is about
-/// updates.
+/// check for the planted runtime: a search for a Python on `PATH` and
+/// package-index requests, each of which waits up to 2s on a slow network (on
+/// the ROCm 10 layout it can also fetch `uv`). While it runs
+/// it blocks the thread cucumber polls every other scenario from (#661). A
+/// scenario that waits for the install's own output under a deadline
+/// (`comfyui-04`'s download spinner) would spend part of that deadline inside
+/// the check instead. Nothing here is about updates.
 ///
 /// This is `command_env`, so it reaches the two ways these scenarios run `rocm`
 /// that apply it: `run_keeping_scenario_env` (through

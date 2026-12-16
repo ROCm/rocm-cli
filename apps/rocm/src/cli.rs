@@ -705,7 +705,9 @@ rocm serve qwen --verbose --device gpu_required")]
         /// TCP port to bind. Omit it to choose an available port automatically,
         /// starting at 11435, on the default 127.0.0.1 host. Any other --host
         /// requires an explicit --port: proactive collision detection is claimed
-        /// only for local 127.0.0.1 serving.
+        /// only for local 127.0.0.1 serving. Where several runs share one
+        /// network, set ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST to make the
+        /// automatic choice scan that window instead of 11435-11535.
         // `allow_hyphen_values` so a negative value such as `-1` reaches
         // `parse_serve_port` and gets the domain error naming the valid range,
         // instead of clap rejecting it as an unknown flag. Mirrors the same
@@ -2234,6 +2236,10 @@ mod tests {
         assert!(help.contains("automatically"), "{help}");
         assert!(help.contains("127.0.0.1"), "{help}");
         assert!(help.contains("explicit --port"), "{help}");
+        assert!(
+            help.contains(crate::serve_port::AUTO_PORT_RANGE_ENV),
+            "the help must name the variable that moves the scan: {help}"
+        );
     }
 
     #[test]

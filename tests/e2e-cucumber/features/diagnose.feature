@@ -2120,3 +2120,24 @@ Feature: Diagnosing failures and listing fixes
     And a machine whose only GPU is integrated and shares system memory
     When the user asks the CLI whether that repository would run, and reads the report
     Then the repository answer says the pool is shared with the operating system, not dedicated VRAM
+
+  # Most `rocm` commands check whether the active runtime has an update before
+  # they run, at most once every 12 hours. When that check finds no Python it
+  # can use, it used to say so on standard output, in front of a `--json`
+  # document, and the document stopped parsing. Any `--json` command is open to
+  # it, so the check is held quiet; this scenario stands for them all,
+  # `diagnose` being where the line was first seen.
+  #
+  # The machine is that of diagnose-104, with the check left switched on: a
+  # runtime is registered, so the check is due, and the only Python on the PATH
+  # is a stand-in that cannot serve it, which is what makes the check say so.
+  # Nothing else is on the PATH and managed Python is off, so the check ends
+  # there on any runner, without reaching the network. The scenario has a cache
+  # folder of its own, so a record from an earlier run cannot make the check
+  # skip, and it reads the check's record to see that the check did run.
+  @id:diagnose-json-has-nothing-ahead-of-it-from-the-startup-update-check @requires-os:linux
+  Scenario: diagnose-138 - A startup update check that finds no usable Python leaves --json output as one document
+    Given a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime and no Python it can use
+    When the user diagnoses this machine in machine-readable form with the startup update check on
+    Then the startup update check ran and found no Python it could use
+    And the output is a single JSON document and nothing else

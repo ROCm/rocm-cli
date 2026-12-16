@@ -1623,3 +1623,28 @@ Feature: Model serving
     Then both helps say the backend ROCm version can differ from the active runtime's
     And both helps name the runtime list as where the active runtime is shown
     And the runtime list the helps name runs and says which runtime is active
+
+  # `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` moves the window an automatic serve
+  # scans. A value that is not a window is refused in `validate_port_request`,
+  # before any model is resolved or engine prepared, so it needs no GPU and runs
+  # on the mock lane every PR.
+  @id:serve-malformed-port-window-refused
+  Scenario: serve-92 - A malformed automatic port window is refused before any engine starts
+    When the user serves a model with automatic port selection and a malformed port window
+    Then serving is refused before any engine starts
+    And the user is told the port window must be a first and a last port
+    And no local server was recorded
+
+  # The window is the whole scan: with it narrowed to the one port a listener
+  # holds, an automatic serve has nowhere else to go and must say so instead of
+  # taking a port outside it (serve-47 shows the scan advancing inside a wider
+  # window). Reaching the scan needs a completed model/GPU resolution, like
+  # serve-46, so it needs a real GPU and runs in the merge queue.
+  @id:serve-auto-port-stays-inside-window @requires-gpu @merge-queue
+  Scenario: serve-93 - Automatic serving does not leave a window whose only port is occupied
+    Given a managed runtime is active
+    And the default serve port is occupied
+    When the user serves a model with automatic port selection in a window of only that port
+    Then serving is refused before any engine starts
+    And the user is told no port in that window is free
+    And no local server was recorded

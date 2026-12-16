@@ -59,7 +59,7 @@ pub(super) fn live_managed_services(paths: &AppPaths) -> Vec<ManagedServiceRecor
 /// Conservative by design: on the default loopback host a record reserves its
 /// port regardless of the host it recorded, because a `0.0.0.0` (or `localhost`)
 /// listener also blocks the loopback address a new local server would bind.
-/// Over-reserving costs one candidate in a 101-port scan; under-reserving costs
+/// Over-reserving costs one candidate in the scan window; under-reserving costs
 /// a collision. On a custom host the recorded host is compared (see
 /// `serve_port::hosts_overlap`).
 fn reserved_service_ports(live: &[ManagedServiceRecord]) -> Vec<serve_port::ReservedPort> {
@@ -861,12 +861,69 @@ mod tests {
         Ok(())
     }
 
+    /// First port of the window an automatic serve scans in this process: 11435 and
+    /// 101 ports unless `ROCM_CLI_SERVE_PORT_RANGE` moves or narrows it.
+    ///
+    /// # Panics
+    /// When the window has fewer than `ports` ports. A test that needs them must
+    /// fail and say why: returning early would pass without checking anything.
+    fn auto_window_first(ports: u16) -> u16 {
+        let window = serve_port::AutoPortRange::from_env_value(
+            serve_port::auto_port_range_env_value().as_deref(),
+        )
+        .expect("a valid ROCM_CLI_SERVE_PORT_RANGE or none");
+        window_first_with_room(window, ports).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// The first port of `window`, or why it cannot hold `ports` ports.
+    fn window_first_with_room(
+        window: serve_port::AutoPortRange,
+        ports: u16,
+    ) -> std::result::Result<u16, String> {
+        let held = u32::from(window.last) - u32::from(window.first) + 1;
+        if held >= u32::from(ports) {
+            return Ok(window.first);
+        }
+        Err(format!(
+            "this test needs {ports} automatic ports but {} holds {held} ({}-{}); widen the \
+             window or run the test on a lane whose block is wide enough",
+            serve_port::AUTO_PORT_RANGE_ENV,
+            window.first,
+            window.last
+        ))
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_a_test_is_reported_not_skipped() {
+        let window = serve_port::AutoPortRange {
+            first: 12_000,
+            last: 12_000,
+        };
+        assert_eq!(window_first_with_room(window, 1), Ok(12_000));
+        let message = window_first_with_room(window, 2).expect_err("one port cannot hold two");
+        assert!(
+            message.contains(serve_port::AUTO_PORT_RANGE_ENV),
+            "{message}"
+        );
+        assert!(
+            message.contains("needs 2") && message.contains("holds 1"),
+            "{message}"
+        );
+        let wide = serve_port::AutoPortRange {
+            first: 12_000,
+            last: 12_019,
+        };
+        assert_eq!(window_first_with_room(wide, 20), Ok(12_000));
+        assert!(window_first_with_room(wide, 21).is_err());
+    }
+
     #[test]
     fn allocation_transaction_skips_ports_reserved_by_other_live_services() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-skips-reserved");
         paths.ensure()?;
-        write_live_service_record(&paths, "lemonade-a", "model-a", 11_435, "running")?;
-        write_live_service_record(&paths, "lemonade-b", "model-b", 11_436, "recovering")?;
+        let first = auto_window_first(3);
+        write_live_service_record(&paths, "lemonade-a", "model-a", first, "running")?;
+        write_live_service_record(&paths, "lemonade-b", "model-b", first + 1, "recovering")?;
 
         let decision = resolve_managed_port_in_transaction(
             &paths,
@@ -879,7 +936,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         match decision {
-            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), 11_437),
+            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), first + 2),
             ManagedPortDecision::AlreadyLive(record) => {
                 panic!("model-c has no live service, expected a lease, got {record:?}")
             }
@@ -891,8 +948,9 @@ mod tests {
     fn allocation_transaction_ignores_stopped_records() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-ignores-stopped");
         paths.ensure()?;
+        let first = auto_window_first(1);
         let mut stale =
-            write_live_service_record(&paths, "lemonade-stale", "model-stale", 11_435, "running")?;
+            write_live_service_record(&paths, "lemonade-stale", "model-stale", first, "running")?;
         // A dead pid demotes the record to stopped when liveness is refreshed, so
         // it must not reserve its port.
         stale.engine_pid = Some(999_999_999);
@@ -910,7 +968,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         match decision {
-            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), 11_435),
+            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), first),
             ManagedPortDecision::AlreadyLive(record) => {
                 panic!("a stopped record must not block a fresh launch, got {record:?}")
             }
@@ -1038,6 +1096,8 @@ mod tests {
     fn concurrent_auto_transactions_publish_distinct_ports() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-concurrent-distinct");
         paths.ensure()?;
+        // Two concurrent allocations need two ports.
+        auto_window_first(2);
         let paths = std::sync::Arc::new(paths);
 
         let spawn_one = |model: &'static str| {
@@ -1071,9 +1131,16 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         assert_ne!(first_port, second_port);
+        // The window an automatic serve scans in this process: the default one
+        // unless `ROCM_CLI_SERVE_PORT_RANGE` moves it, as it does on a lane that
+        // runs these tests with a block of ports.
+        let window = serve_port::AutoPortRange::from_env_value(
+            serve_port::auto_port_range_env_value().as_deref(),
+        )
+        .expect("a valid ROCM_CLI_SERVE_PORT_RANGE or none");
         for port in [first_port, second_port] {
             assert!(
-                (serve_port::AUTO_PORT_FIRST..=serve_port::AUTO_PORT_LAST).contains(&port),
+                (window.first..=window.last).contains(&port),
                 "leased port {port} must fall within the auto-select range"
             );
         }
@@ -1084,6 +1151,8 @@ mod tests {
     fn concurrent_equivalent_transactions_converge_on_one_record() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-concurrent-converge");
         paths.ensure()?;
+        // Two concurrent allocations need two ports.
+        auto_window_first(2);
         let paths = std::sync::Arc::new(paths);
 
         let race_once = || {

@@ -226,10 +226,11 @@ pub use model_catalog::{
     resolve_model_recipe_artifact, verify_model_recipe_index_signature,
 };
 pub use net::{
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, connect_tcp_stream,
-    format_host_for_url, format_host_port, format_http_base_url, http_get_text,
-    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth, parse_http_endpoint,
-    read_http_response_bounded, read_http_response_bounded_bytes, write_all_tcp_stream,
+    AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
+    SERVE_PORT_RANGE_ENV, connect_tcp_stream, format_host_for_url, format_host_port,
+    format_http_base_url, http_get_text, http_get_text_with_auth, http_get_with_auth,
+    http_post_json_with_auth, parse_http_endpoint, read_http_response_bounded,
+    read_http_response_bounded_bytes, write_all_tcp_stream,
 };
 pub use paths::{
     APP_PATH_SOURCES_ENV, AppPathSource, AppPathSources, AppPaths, CACHE_DIR_ENV, CONFIG_DIR_ENV,

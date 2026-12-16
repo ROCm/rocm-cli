@@ -673,11 +673,11 @@ async fn registered_adopted_runtime(world: &mut E2eWorld) {
 }
 
 /// A registered wheel runtime makes `rocm` start with the startup update check,
-/// which looks for a usable Python and the network, and prints a progress line
-/// on stdout ahead of a `--json` document when the Python on `PATH` does not fit
-/// (the examine steps turn it off for the same reason). The scenarios that set
-/// this are about the listing, not updates. Like every scenario env it is
-/// consumed by one run, so a step that runs `rocm` again sets it again.
+/// which looks for a usable Python on `PATH` and asks the package index (the
+/// examine steps turn it off for the same reason). The scenarios that set this
+/// are about the listing, not updates, and the lookups would make their outcome
+/// depend on the runner. Like every scenario env it is consumed by one run, so a
+/// step that runs `rocm` again sets it again.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
@@ -1444,7 +1444,7 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
     let out = ok_output(world);
     serde_json::from_str(&out).unwrap_or_else(|error| {
         panic!(
-            "stdout of `runtimes list --json` is not one JSON document ({error}):\n{}",
+            "stdout is not one JSON document ({error}):\n{}",
             combined(world)
         )
     })
