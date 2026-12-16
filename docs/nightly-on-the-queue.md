@@ -112,8 +112,8 @@ waiting for a slot), which is capacity, not a failing test (the consolidated rep
 [`instinct-gate.sh`](../.github/scripts/instinct-gate.sh), counts a run the queue
 refused as a lane that ran and failed). No refusal is a skip: a lane the queue
 did not take is never a silent green (the one skip after a `busy:` refusal is a
-push whose branch moved on while the gate waited, which is left to the newer
-commit's run, as below). A superseded push to a pull request cancels the gate job, and
+push or a dispatch whose branch moved on while the gate waited, which is left to
+the newer commit's run where there is one, as below). A superseded push to a pull request cancels the gate job, and
 with it the step that job had going. The run it started is not cancelled from
 here: the next push's start step carries the pull request's number, and once
 the new run's lanes are on the queue the queue side cancels that pull request's
