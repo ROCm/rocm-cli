@@ -242,6 +242,70 @@ pub fn check_gpu_backend(
         .ok_or_else(|| format!("the model is loaded on the `{backend}` backend, not a GPU one"))
 }
 
+/// The `load_response.method` of a model served by the packaged `llama-server`.
+///
+/// The engine records it when it serves from Lemonade's `llama-server` directly
+/// (`direct_llama.rs`). The router route records `lemonade-cli` instead
+/// (`router_serve.rs`).
+pub const DIRECT_ROUTE_METHOD: &str = "lemonade-packaged-llama-server";
+
+/// How Lemonade served the model, which decides what can say it is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// A `llama-server` of the engine's own: it has no router to ask, so the
+    /// model listing and the backend the engine recorded are all there is.
+    Direct,
+    /// A Lemonade router: only its `/v1/health` says what it has loaded.
+    Router,
+}
+
+/// The route the engine's state file records. Anything but a confirmed direct
+/// route, a missing or unreadable state included, is judged as a router, the
+/// stricter of the two.
+pub fn route_of(state: Option<&Value>) -> Route {
+    let method = state
+        .and_then(|state| state.get("load_response"))
+        .and_then(|response| response.get("method"))
+        .and_then(Value::as_str);
+    if method == Some(DIRECT_ROUTE_METHOD) {
+        Route::Direct
+    } else {
+        Route::Router
+    }
+}
+
+/// Whether the endpoint's answers show the model loaded on a GPU backend, and
+/// which one.
+///
+/// `health` and `models` are the bodies of `/v1/health` and `/v1/models` where
+/// each answered, and `recorded` is the backend the engine wrote to its state
+/// file.
+///
+/// Only one of the two is consulted. A router's `/v1/models` carries the options
+/// it saved for a model, and they outlive an unload, as does the backend the
+/// engine recorded; neither shows that a model is in memory now. So for a router
+/// `/v1/health` alone decides, and a `/v1/models` entry that looks fine cannot
+/// make up for health that lists no model or one on the CPU. A direct route has
+/// no router health to ask and is judged from its model listing.
+pub fn check_endpoint(
+    route: Route,
+    health: Option<&str>,
+    models: Option<&str>,
+    model_names: &[&str],
+    recorded: Option<&str>,
+) -> Result<&'static str, String> {
+    let (body, listing, source) = match route {
+        Route::Router => (health, Listing::Health, "/v1/health"),
+        Route::Direct => (models, Listing::Models, "/v1/models"),
+    };
+    let body = body.ok_or_else(|| format!("{source} did not answer"))?;
+    match loaded_model(body, model_names, listing) {
+        Loaded::NotListed => Err(format!("{source} does not list {model_names:?} as loaded")),
+        Loaded::Listed(backend) => check_gpu_backend(backend.as_deref(), recorded, listing)
+            .map_err(|why| format!("{source}: {why}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -431,6 +495,129 @@ mod tests {
                 "backend {backend:?} must be refused"
             );
         }
+    }
+
+    /// A `/v1/models` body listing the model with the options a router saved
+    /// for it, or with none (a direct `llama-server`'s entry).
+    fn models(backend: Option<&str>) -> String {
+        let entry = backend.map_or_else(
+            || json!({"id": MODEL}),
+            |backend| json!({"id": MODEL, "recipe_options": {"llamacpp_backend": backend}}),
+        );
+        json!({"data": [entry]}).to_string()
+    }
+
+    fn other_model_health() -> String {
+        json!({"all_models_loaded": [{
+            "model_name": "Qwen3-0.6B-GGUF",
+            "recipe_options": {"llamacpp_backend": "rocm"},
+        }]})
+        .to_string()
+    }
+
+    fn check(
+        route: Route,
+        health: Option<&str>,
+        models: Option<&str>,
+        recorded: Option<&str>,
+    ) -> Result<&'static str, String> {
+        check_endpoint(route, health, models, &[MODEL], recorded)
+    }
+
+    #[test]
+    fn a_router_is_judged_by_its_health_alone() {
+        let saved = models(Some("rocm"));
+        // Health agrees: a models listing that says nothing, or something else,
+        // changes no verdict.
+        assert_eq!(
+            check(Route::Router, Some(&health("rocm")), None, None),
+            Ok("rocm")
+        );
+        assert_eq!(
+            check(Route::Router, Some(&health("vulkan")), Some(&saved), None),
+            Ok("vulkan")
+        );
+        assert_eq!(
+            check(
+                Route::Router,
+                Some(&health("rocm")),
+                Some(&models(Some("cpu"))),
+                None
+            ),
+            Ok("rocm")
+        );
+    }
+
+    #[test]
+    fn a_models_listing_that_looks_fine_does_not_outvote_a_router_that_says_otherwise() {
+        let saved = models(Some("rocm"));
+        let cases = [
+            // The router lists another model as loaded: the saved options for this
+            // one are what an unloaded model keeps.
+            ("health lists another model", Some(other_model_health())),
+            ("health lists it on the CPU", Some(health("cpu"))),
+            (
+                "health lists it with no backend",
+                Some(json!({"all_models_loaded": [{"model_name": MODEL}]}).to_string()),
+            ),
+            (
+                "health lists nothing",
+                Some(json!({"all_models_loaded": []}).to_string()),
+            ),
+            ("health is not readable", Some("not json".to_owned())),
+            ("health did not answer", None),
+        ];
+        for (what, health) in cases {
+            assert!(
+                check(Route::Router, health.as_deref(), Some(&saved), Some("rocm")).is_err(),
+                "{what}: a router must fail whatever /v1/models and the recorded backend say"
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_route_is_judged_by_its_models_listing_and_not_by_health() {
+        // No backend on the entry: the engine's recorded one stands in for it.
+        assert_eq!(
+            check(
+                Route::Direct,
+                None,
+                Some(&models(None)),
+                Some("rocm-stable")
+            ),
+            Ok("rocm")
+        );
+        assert_eq!(
+            check(
+                Route::Direct,
+                Some(&health("cpu")),
+                Some(&models(Some("vulkan"))),
+                None
+            ),
+            Ok("vulkan")
+        );
+        // What the listing or the record says against a GPU still fails it.
+        assert!(
+            check(
+                Route::Direct,
+                None,
+                Some(&models(Some("cpu"))),
+                Some("rocm")
+            )
+            .is_err()
+        );
+        assert!(check(Route::Direct, None, Some(&models(None)), Some("cpu")).is_err());
+        assert!(check(Route::Direct, None, Some(&models(None)), None).is_err());
+        assert!(check(Route::Direct, Some(&health("rocm")), None, Some("rocm")).is_err());
+    }
+
+    #[test]
+    fn only_a_confirmed_direct_route_is_judged_as_one() {
+        let state = |method: &str| json!({"load_response": {"method": method}});
+        assert_eq!(route_of(Some(&state(DIRECT_ROUTE_METHOD))), Route::Direct);
+        assert_eq!(route_of(Some(&state("lemonade-cli"))), Route::Router);
+        assert_eq!(route_of(Some(&json!({"status": "ready"}))), Route::Router);
+        assert_eq!(route_of(None), Route::Router);
     }
 
     #[test]

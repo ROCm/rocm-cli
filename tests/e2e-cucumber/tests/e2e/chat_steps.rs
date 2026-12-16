@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use cucumber::{given, then, when};
 use e2e_cucumber::local_assistant::{
-    Listing, Loaded, RecordStatus, api_root, check_chat_output, check_gpu_backend,
-    check_service_record, check_tool_results_listed, loaded_model, record_status,
+    RecordStatus, api_root, check_chat_output, check_endpoint, check_service_record,
+    check_tool_results_listed, record_status, route_of,
 };
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,
     write_service_record_with,
 };
+use e2e_cucumber::model_listing::health_url;
 use serde_json::Value;
 
 use crate::E2eWorld;
@@ -997,16 +998,12 @@ fn read_built_in_assistant_service(world: &E2eWorld) -> AssistantService {
     }
 }
 
-/// The backend the engine recorded for the server it launched, from the state
-/// file the service record names: what a direct `llama-server` route reports in
-/// place of a backend in its model listing.
-fn recorded_backend(record: &Value) -> Option<String> {
+/// The engine's state file, which the service record names: the route it served
+/// the model by and the backend it recorded for the server it launched. `None`
+/// when it cannot be read, which [`route_of`] judges as a router.
+fn engine_state(record: &Value) -> Option<Value> {
     let path = record.get("engine_state_path").and_then(Value::as_str)?;
-    let state: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    state
-        .get("backend_requested")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 #[given("the built-in assistant is being served on lemonade under the GPU-required policy")]
@@ -1054,49 +1051,55 @@ async fn lemonade_reports_the_assistant_loaded_on_a_gpu_backend(world: &mut E2eW
     if let Some(served) = record.get("served_model_id").and_then(Value::as_str) {
         names.push(served);
     }
-    let recorded = recorded_backend(&record);
+    let state = engine_state(&record);
+    let route = route_of(state.as_ref());
+    let recorded = state
+        .as_ref()
+        .and_then(|state| state.get("backend_requested"))
+        .and_then(Value::as_str);
+    let models_url = format!("{root}/models");
+    let health_url = health_url(&models_url).expect("the models URL ends in /models");
     let client = reqwest::Client::new();
     let deadline = Instant::now() + LOCAL_ASSISTANT_SETTLE;
-    let mut last = "the endpoint was not asked".to_owned();
     loop {
-        for (listing, path) in [(Listing::Health, "health"), (Listing::Models, "models")] {
-            let url = format!("{root}/{path}");
-            let body = match client
-                .get(&url)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    response.text().await.unwrap_or_default()
-                }
-                Ok(response) => {
-                    last = format!("HTTP {} from {url}", response.status());
-                    continue;
-                }
-                Err(error) => {
-                    last = format!("{url}: {error}");
-                    continue;
-                }
-            };
-            match loaded_model(&body, &names, listing) {
-                Loaded::NotListed => last = format!("{url} does not list {names:?} as loaded"),
-                Loaded::Listed(backend) => {
-                    match check_gpu_backend(backend.as_deref(), recorded.as_deref(), listing) {
-                        Ok(_) => return,
-                        Err(why) => last = format!("{url}: {why}"),
-                    }
-                }
-            }
-        }
+        // Both are asked so that a failure shows what each said; which one decides
+        // is `check_endpoint`'s to say.
+        let health = fetch_body(&client, &health_url).await;
+        let models = fetch_body(&client, &models_url).await;
+        let Err(why) = check_endpoint(
+            route,
+            health.as_deref().ok(),
+            models.as_deref().ok(),
+            &names,
+            recorded,
+        ) else {
+            return;
+        };
         assert!(
             Instant::now() < deadline,
             "after {}s the endpoint still did not report the assistant's model loaded on a GPU \
-             backend; last: {last}",
+             backend ({route:?} route): {why}\nhealth: {health:?}\nmodels: {models:?}",
             LOCAL_ASSISTANT_SETTLE.as_secs()
         );
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The body of `url` when it answers 2xx, else what went wrong.
+async fn fetch_body(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|error| format!("{url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} from {url}", response.status()));
+    }
+    response
+        .text()
+        .await
+        .map_err(|error| format!("{url}: {error}"))
 }
 
 #[when(
