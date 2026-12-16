@@ -126,8 +126,11 @@ reason = "A serve of a short name does not show the full model name the engine w
 # keeps the Linux GPU lanes out of the queue). So no run has shown them passing
 # since the fix, and their rows stay. They serve the same model as scenarios
 # that now pass on the Strix Halo Ubuntu and W7900 lanes: serve-12 starts from
-# the same `a model is being served on GPU` step as serve-50 to serve-54, and
-# serve-09 and serve-10 serve the same model without naming the engine. Delete
+# the same `a model is being served on GPU` step as serve-50, serve-51, serve-52
+# and serve-54 (serve-53 starts from `a model with tool calling enabled is
+# being served on GPU`, which launches the same `rocm serve` argv on every
+# engine but vLLM, `managed_serve_args` in tests/e2e-cucumber/src/serve_args.rs),
+# and serve-09 and serve-10 serve the same model without naming the engine. Delete
 # these three rows once a Linux Lemonade GPU run of them passes, for example
 # `E2E_MERGE_QUEUE=1 cargo xtask e2e` on such a host.
 [["serve-default-engine-working-endpoint"]]
@@ -174,19 +177,6 @@ when = { effective_engine = "lemonade", os = "linux" }
 bug = "ROCMAI-1023"
 reason = "After the Lemonade service is ready, `rocm services list` intermittently shows no `anthropic endpoint:` row within the 30s poll."
 flaky = true
-
-[["serve-anthropic-messages-tool-use"]]
-when = { effective_engine = "vllm" }
-bug = "EAI-7223"
-reason = "The served vLLM model is started without a tool-call parser, so it rejects a request that names a tool; the endpoint relays that refusal."
-serve_timeout_secs = 90
-
-# --- EAI-7223: chat requests with tool definitions rejected (vLLM path) ---
-[["chat-tool-definitions-accepted"]]
-when = { effective_engine = "vllm" }
-bug = "EAI-7223"
-reason = "Chat requests carrying tool definitions are not accepted by the served vLLM model."
-serve_timeout_secs = 90
 
 # chat-07 (`chat-end-to-end-local-model`) has no row on any host. EAI-7221 (TUI
 # chat sends a hardcoded 'local-model' instead of querying /v1/models) was once

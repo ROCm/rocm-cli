@@ -905,11 +905,14 @@ Feature: Model serving
     Then both the OpenAI-compatible and Anthropic-compatible endpoints are reported healthy
 
   # ROCMAI-920: tool use is translated in both directions. A request offering
-  # one tool and requiring it gets a `tool_use` block back.
+  # one tool and requiring it gets a `tool_use` block back. The model is served
+  # with tool calling enabled because vLLM answers HTTP 400 to a request that
+  # names a tool unless it was launched with a tool-call parser, and the host's
+  # model has no catalog recipe to supply one (docs/vllm.md, "Tool calling").
   @id:serve-anthropic-messages-tool-use @requires-gpu
   Scenario: serve-53 - A served model handles tool use via the Anthropic Messages API
     Given a managed runtime is active
-    And a model is being served on GPU
+    And a model with tool calling enabled is being served on GPU
     When the user sends a tool-use request to the Anthropic messages endpoint
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
