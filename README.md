@@ -734,7 +734,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--verbose | --json] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json [--framework auto|pytorch|llama-cpp|skip]]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
@@ -751,8 +751,8 @@ The keys this README names, such as `active_runtime_status` and
 `effective_default_engine`, are in the full report. To check the same machine
 against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
-[Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
-framework the `--json` report probes
+[Diagnose and fix](#diagnose-and-fix)). `--framework`, which goes with
+`--json`, controls which ML framework the JSON report probes
 for its ROCm build and compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.
@@ -760,7 +760,8 @@ for its ROCm build and compiled GPU architectures:
 - `skip` runs no framework probe at all, which is fastest and still enough to
   answer GPU and driver questions.
 
-`--framework` only affects the JSON report, not the human-readable one.
+The human-readable report does not probe a framework, so `--framework` without
+`--json` is refused rather than ignored.
 
 On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`

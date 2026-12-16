@@ -1257,3 +1257,15 @@ Feature: GPU detection and system inspection
   Scenario: examine-84 - The supervisor reports the same version as the CLI
     When the user asks the CLI and the supervisor for their versions
     Then the supervisor reports the version string the CLI reports
+
+  # Only the machine-readable report probes a framework, so `--framework` used
+  # to be accepted on the short and full reports and do nothing. Naming one now
+  # needs `--json`, as asking for both reports needs one of them left out
+  # (`examine-82`). Leaving the flag off keeps working in every other scenario
+  # here, and `--framework skip --json` in the ones that inspect a machine for
+  # scripting.
+  @id:examine-refuses-a-framework-choice-without-the-machine-readable-report
+  Scenario: examine-85 - Naming a framework without asking for the machine-readable report is refused
+    When the user names a framework without asking for the machine-readable report
+    Then the command is refused and asking for the machine-readable report as well gives it
+    And naming a framework together with the full report is refused too

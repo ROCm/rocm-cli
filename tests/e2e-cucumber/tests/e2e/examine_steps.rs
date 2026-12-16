@@ -2157,8 +2157,7 @@ async fn assert_integrated_and_no_discrete(world: &mut E2eWorld) {
 
 #[when("the user inspects that machine in full detail")]
 async fn user_inspects_planted_machine_text(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -4144,8 +4143,7 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
     // command must exist, accept those arguments, and show the condition the
     // refusal is about.
     push_planted_wsl_machine_env(world, "");
-    let (text, _, text_rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--verbose"]);
+    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     assert_eq!(text_rc, 0, "`rocm examine --verbose` failed:\n{text}");
     assert_eq!(
         field_value(&text, "driver_status"),
@@ -4336,8 +4334,7 @@ async fn user_follows_the_runtime_librocdxg_advice(world: &mut E2eWorld) {
         push_planted_wsl_machine_env(world, "/opt/rocm/lib");
         disable_startup_update_check(world);
     }
-    let (text, _, text_rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    let (text, _, text_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     assert_eq!(text_rc, 0, "`rocm examine` failed:\n{text}");
     let line = text
         .lines()
@@ -5127,8 +5124,7 @@ async fn supported_gpu_with_a_working_driver(world: &mut E2eWorld) {
 
 #[when("the user checks the machine")]
 async fn user_checks_the_machine(world: &mut E2eWorld) {
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -5153,11 +5149,9 @@ async fn assert_short_report_exits_successfully(world: &mut E2eWorld) {
 #[when("the user checks the machine and then asks for the full report")]
 async fn user_checks_the_machine_then_asks_for_the_full_report(world: &mut E2eWorld) {
     let env = world.command_env.clone();
-    let (short, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+    let (short, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine"]);
     world.command_env = env;
-    let (full, _, full_rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    let (full, _, full_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     assert_eq!(
         full_rc, 0,
         "the full report is a query and exits 0:\n{full}"
@@ -5370,5 +5364,65 @@ async fn assert_both_reports_at_once_is_refused(world: &mut E2eWorld) {
     assert!(
         stderr.contains("--verbose") && stderr.contains("--json"),
         "the refusal does not name both options:\n{stderr}"
+    );
+}
+
+#[when("the user names a framework without asking for the machine-readable report")]
+async fn user_names_a_framework_without_json(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--framework", "skip"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the command is refused and asking for the machine-readable report as well gives it")]
+async fn assert_framework_without_json_is_refused(world: &mut E2eWorld) {
+    // Exit 2 is the usage-error code of a refused combination of flags, so a
+    // refusal is told apart from a run that failed.
+    assert_eq!(
+        world.cli_rc,
+        Some(2),
+        "naming a framework alone must be a usage error"
+    );
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    assert!(
+        stderr.contains("--json"),
+        "the refusal does not name the option to add:\n{stderr}"
+    );
+    let printed = world.cli_output.as_deref().unwrap_or_default();
+    assert!(
+        printed.trim().is_empty(),
+        "a refused command prints no report:\n{printed}"
+    );
+
+    // The advice has to clear the refusal: the same command with `--json` added
+    // gives the machine-readable report.
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &["examine", "--framework", "skip", "--json"]);
+    assert_eq!(
+        rc, 0,
+        "adding --json did not clear the refusal:\n{stdout}\n{stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("`rocm examine --framework skip --json` did not print JSON ({error}):\n{stdout}")
+    });
+    assert!(json.is_object(), "printed {json}");
+}
+
+#[then("naming a framework together with the full report is refused too")]
+async fn assert_framework_with_the_full_report_is_refused(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm(world, &["examine", "--verbose", "--framework", "skip"]);
+    assert_eq!(
+        rc, 2,
+        "a framework with the full report must be a usage error:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("--framework") && stderr.contains("--verbose"),
+        "the refusal does not name both options:\n{stderr}"
+    );
+    assert!(
+        stdout.trim().is_empty(),
+        "a refused command prints no report:\n{stdout}"
     );
 }

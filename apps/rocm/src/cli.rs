@@ -96,16 +96,27 @@ pub(crate) enum Command {
         /// be combined with --json, which is always the full report.
         #[arg(long, conflicts_with = "json")]
         verbose: bool,
-        /// Which machine-learning framework to inspect (affects --json only).
+        /// Which machine-learning framework to inspect (needs --json).
         ///
         /// The probe imports the framework to read its ROCm build and the GPU
         /// architectures it was compiled for, which costs an interpreter start.
         /// Left alone it tries PyTorch and falls back to llama.cpp; name one to
         /// go straight there, or `skip` to leave frameworks out entirely.
         ///
-        /// Only the machine-readable form reports framework state, so this has
-        /// no effect on the human report.
-        #[arg(long, value_enum, default_value_t = FrameworkArg::Auto)]
+        /// Only the machine-readable form reports framework state, so naming a
+        /// framework without --json is refused instead of being ignored.
+        // `conflicts_with = "verbose"` is not redundant with `requires = "json"`:
+        // clap drops a requirement on an argument that conflicts with one that is
+        // present, and `--verbose` conflicts with `--json`, so `--verbose
+        // --framework X` would pass `requires` alone.
+        // `examine_framework_needs_json` in this file runs that case.
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = FrameworkArg::Auto,
+            requires = "json",
+            conflicts_with = "verbose"
+        )]
         framework: FrameworkArg,
     },
     /// Check this machine against a closed catalog of known ROCm/PyTorch/llama.cpp failure modes.
@@ -1210,6 +1221,87 @@ mod tests {
         assert!(
             message.contains("--verbose") && message.contains("--json"),
             "the refusal names both flags: {message}"
+        );
+    }
+
+    /// Only the machine-readable report probes a framework, so naming one
+    /// without `--json` is refused rather than ignored. Leaving the flag off
+    /// still parses on every report, which is the part clap could get wrong:
+    /// `--framework` has a default, and a default must not count as the user
+    /// naming a framework.
+    #[test]
+    fn examine_framework_needs_json() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let framework_of = |args: &[&str]| {
+            let Some(Command::Examine { framework, .. }) = parse(args).expect("parses").command
+            else {
+                panic!("expected the examine command for {args:?}");
+            };
+            framework
+        };
+
+        for args in [&[][..], &["--verbose"][..], &["--json"][..]] {
+            assert_eq!(framework_of(args), FrameworkArg::Auto, "{args:?}");
+        }
+        assert_eq!(
+            framework_of(&["--json", "--framework", "skip"]),
+            FrameworkArg::Skip
+        );
+        assert_eq!(
+            framework_of(&["--framework", "pytorch", "--json"]),
+            FrameworkArg::Pytorch
+        );
+
+        for args in [&["--framework", "skip"][..], &["--framework=llama-cpp"][..]] {
+            let error = parse(args).expect_err("a framework without --json is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            assert!(
+                error.to_string().contains("--json"),
+                "the refusal names the flag to add for {args:?}: {error}"
+            );
+        }
+
+        // With `--verbose` the missing `--json` is not what clap reports, because
+        // `--verbose` conflicts with it, so the refusal is the conflict.
+        for args in [
+            &["--framework", "pytorch", "--verbose"][..],
+            &["--verbose", "--framework", "skip"][..],
+        ] {
+            let error = parse(args).expect_err("a framework with --verbose is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("--framework") && message.contains("--verbose"),
+                "the refusal names both flags for {args:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn examine_help_says_framework_needs_json() {
+        let help = Cli::command()
+            .find_subcommand_mut("examine")
+            .expect("examine subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("(needs --json)") && !flat.contains("affects --json only"),
+            "{help}"
         );
     }
 
