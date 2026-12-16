@@ -1547,25 +1547,14 @@ mod tests {
         // first at once. A download that ends in well under the heartbeat
         // period has no heartbeat to rely on, so only the callback can make the
         // line this test looks for.
-        use std::io::{Read, Write};
         let body = vec![7_u8; 4096];
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let served = body.clone();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 2048];
-            let _ = socket.read(&mut request);
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                served.len()
-            );
-            socket.write_all(head.as_bytes()).unwrap();
-            socket.write_all(&served).unwrap();
-        });
+        // The suite's loopback file server, which frames HTTP properly, serves it.
+        let served = tempfile::tempdir().unwrap();
+        std::fs::write(served.path().join("checkpoint"), &body).unwrap();
+        let server = crate::loopback_http::LoopbackServer::start(served.path());
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join(CHECKPOINT_NAME);
-        let url = format!("http://127.0.0.1:{port}/checkpoint");
+        let url = format!("{}/checkpoint", server.base_url());
         let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let progress = rocm_core::step_progress::StepProgress::start_with(
             "checkpoint download",
@@ -1582,7 +1571,6 @@ mod tests {
             &mut progress.download_callback(Some(CHECKPOINT_NAME)),
         );
         drop(progress);
-        server.join().unwrap();
         outcome.unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), body);
         let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
