@@ -3025,11 +3025,29 @@ async fn try_preview_pinned_keeping_env(world: &mut E2eWorld) {
     run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
 }
 
-#[when("the user previews again with UV_SYSTEM_CERTS set to true")]
-async fn preview_again_with_uv_system_certs(world: &mut E2eWorld) {
-    world.command_env.push(("UV_SYSTEM_CERTS", "true".into()));
+async fn preview_again_with(world: &mut E2eWorld, variable: &'static str) {
+    world.command_env.push((variable, "true".into()));
     let rc = run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
     assert!(rc == 0, "{}", output_and_errors(world));
+}
+
+#[when("the user previews again with UV_SYSTEM_CERTS set to true")]
+async fn preview_again_with_uv_system_certs(world: &mut E2eWorld) {
+    preview_again_with(world, "UV_SYSTEM_CERTS").await;
+}
+
+#[when("the user previews again with UV_NATIVE_TLS set to true")]
+async fn preview_again_with_uv_native_tls(world: &mut E2eWorld) {
+    preview_again_with(world, "UV_NATIVE_TLS").await;
+}
+
+#[then("the failure names UV_NATIVE_TLS as the variable for an older uv")]
+async fn failure_names_the_older_uv_variable(world: &mut E2eWorld) {
+    let out = output_and_errors(world);
+    assert!(
+        out.contains("older than 0.11: UV_NATIVE_TLS=true"),
+        "the failure does not name UV_NATIVE_TLS for an older uv:\n{out}"
+    );
 }
 
 #[then(

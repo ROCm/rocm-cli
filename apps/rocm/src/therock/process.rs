@@ -352,6 +352,12 @@ const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
 /// `detail` is the kept stderr, or empty when it was mirrored, since it was
 /// already shown; a mirror that stopped on a failed write leaves it the kept
 /// stderr.
+///
+/// This is not `rocm_core::run_bounded` (`process/bounded.rs`) because it needs
+/// what that executor lacks: live mirroring of stderr, a caller-chosen stdout,
+/// and no overall deadline for an install that may run for many minutes. The
+/// reader is abandoned after a grace period, as there. Converging the ad-hoc
+/// capture helpers is tracked in #623.
 pub(super) fn run_uv_capturing_stderr(
     mut command: Command,
     stdout: Stdio,

@@ -919,3 +919,24 @@ Feature: Runtime configuration
     When the user previews again with UV_SYSTEM_CERTS set to true
     Then the preview requests the gfx1200 device extras
     And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. runtime-40 shows `UV_SYSTEM_CERTS` clears the failure; the guidance
+  # also names `UV_NATIVE_TLS=true` for a uv older than 0.11, and this shows that
+  # variable clears it as well: the same preview, run again with it set, completes
+  # with the success runtime-40 asserts. The recording `uv` does not read the
+  # certificates `UV_NATIVE_TLS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-cleared-by-the-older-uv-variable @requires-os:linux
+  Scenario: runtime-41 - A ROCm 10 preview that uv fails on an untrusted certificate is cleared by the variable older uv versions read
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure names UV_NATIVE_TLS as the variable for an older uv
+    And the preview installed no runtime
+    When the user previews again with UV_NATIVE_TLS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview

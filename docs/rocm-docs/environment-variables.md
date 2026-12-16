@@ -146,7 +146,9 @@ See [Remote machines](commands.md#remote-machines-preview) and
 The commands that download files follow the standard proxy variables, each also
 in lower case, and the lower-case name wins. Some requests still connect directly.
 For what is covered and what `NO_PROXY` accepts, see
-[Behind a proxy](install/installation.md#behind-a-proxy).
+[Behind a proxy](install/installation.md#behind-a-proxy). The last two rows,
+`SSL_CERT_FILE` and `UV_SYSTEM_CERTS`, are not proxy routing: they say which
+certificates to trust on a network that re-signs HTTPS traffic.
 
 | Variable | Default | What it does |
 |---|---|---|

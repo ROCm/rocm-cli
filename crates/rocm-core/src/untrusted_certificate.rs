@@ -133,11 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn uv_guidance_names_the_older_uv_variable_on_both_platforms() {
+        for windows in [false, true] {
+            let text = untrusted_certificate_guidance(CertificateClient::Uv, windows);
+            assert!(text.contains("UV_NATIVE_TLS=true"), "windows={windows}");
+        }
+    }
+
+    #[test]
     fn rocm_cli_guidance_never_names_the_uv_variable() {
         for windows in [false, true] {
             let text = untrusted_certificate_guidance(CertificateClient::RocmCli, windows);
             assert!(text.contains("SSL_CERT_FILE"), "windows={windows}");
             assert!(!text.contains("UV_SYSTEM_CERTS"), "windows={windows}");
+            assert!(!text.contains("UV_NATIVE_TLS"), "windows={windows}");
             assert_eq!(text.contains("export "), !windows, "windows={windows}");
         }
     }
