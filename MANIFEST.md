@@ -754,8 +754,10 @@ tarball of the upstream `master` branch from
 and extracts it into the rocm-cli managed data directory. The Python packages
 named in its `requirements.txt`, except `torch`, `torchvision` and `torchaudio`
 (which stay at the runtime's installed versions), are then installed through
-`uv` from its default package index, public PyPI unless the user's `uv`
-configuration says otherwise. The archive is not
+`uv`. Packages come from `uv`'s default package index, public PyPI unless the
+user's `uv` configuration says otherwise, and from any other index or direct
+URL that the downloaded `requirements.txt` names, which rocm-cli passes on
+without checking. The archive is not
 pinned to a tag or commit, so its content changes whenever upstream's `master`
 does, and rocm-cli checks no digest or signature of it. A copy already
 downloaded into the managed `downloads` directory is reused instead of fetched
@@ -796,7 +798,9 @@ it does not download the weights for that. The `prefetch_artifact` tool of the
 daemon downloads a model artifact only with approval, and refuses one whose
 recipe carries no sha256, which the download then checks. A recipe whose source
 policy is `direct_https_sha256` may name any HTTPS address for its artifact; the
-checksum is the only integrity check there too.
+checksum is the only integrity check there too. A recipe that declares no
+source policy may name an HTTP or HTTPS address for its artifact, and its
+download still requires the recipe's sha256 and size.
 
 ### Driver Packages
 
@@ -822,8 +826,9 @@ checksum and, against the release public key pinned in the script, the
 signature, on the remote. The exception is a `pr-<number>` channel, which
 installs the unsigned bundle CI built for a pull request instead, with no
 signature check unless a key is supplied. When that command fails for any
-reason, the CLI fetches a release artifact for the remote's platform itself and
-pushes it, with the installer copy embedded in the binary.
+reason on a release channel, the CLI fetches a release artifact for the
+remote's platform itself and pushes it, with the installer copy embedded in the
+binary; a `pr-<number>` channel has no such fallback.
 
 ## Repository Structure Notes
 
