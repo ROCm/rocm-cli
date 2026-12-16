@@ -74,7 +74,8 @@ pub const UV_CACHE_DIR_OVERRIDE_ENV: &str = "ROCM_CLI_UV_CACHE_DIR";
 /// Environment variable `uv` reads to locate the interpreters `uv python install` fetches.
 pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
 
-/// Environment variable `uv` reads to decide whether it may download a Python of its own.
+/// Environment variable `uv` reads to decide whether it may download a Python.
+///
 /// Set to `never`, `uv` uses only an interpreter it already finds and otherwise fails; left
 /// unset, a command that finds none for the version it was asked about (`uv pip compile
 /// --python-version`, for one) downloads one into [`UV_PYTHON_INSTALL_DIR_ENV`].
