@@ -66,7 +66,7 @@ parse_switch() {
     '') SWITCH_VALUE="${switch_default}" ;;
     1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) SWITCH_VALUE=1 ;;
     0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) SWITCH_VALUE=0 ;;
-    *) fail "invalid value for ${switch_name}: '${switch_raw}' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter)" ;;
+    *) fail "invalid value for ${switch_name}: '${switch_raw}' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)" ;;
   esac
 }
 

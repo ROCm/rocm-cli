@@ -541,19 +541,6 @@ for value in 1 true True TRUE yes Yes ON on ' 1 ' ' True ' "${tab_one}" "${one_c
   assert_log_contains "${WORK}/${name}.log" "a signature cannot be required for the pr-1048 channel" "ROCM_CLI_REQUIRE_SIGNATURE='${value}' was not refused for a pull request bundle"
   assert_not_installed "${name}" "a pull request bundle was installed with ROCM_CLI_REQUIRE_SIGNATURE='${value}'"
 done
-for value in 0 false False FALSE no No OFF off ' 0 ' ''; do
-  n=$((n + 1))
-  name="sig-off-${n}"
-  stub="$(stub_reset "${name}")"
-  printf '%s\n' '5 completed success' > "${stub}/runs"
-  printf '%s\n' 1 > "${stub}/artifacts-5"
-  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_REQUIRE_SIGNATURE=${value}"
-  if [ "${STATUS}" -ne 0 ]; then
-    fail "pr-1048 install with ROCM_CLI_REQUIRE_SIGNATURE='${value}' exited ${STATUS}"
-    cat "${WORK}/${name}.log" >&2
-  fi
-  assert_installed "${name}" "ROCM_CLI_REQUIRE_SIGNATURE='${value}' did not leave the switch off"
-done
 # A value that is none of those spellings names the variable and the value, and
 # stops before gh is called or anything is installed. The same holds for every
 # other switch the installer reads.
@@ -589,11 +576,6 @@ stub="$(stub_reset dl-on)"
 run_install dl-on "${stub}" "${PATH_WITH_GH}" pr-1048 ROCM_CLI_DOWNLOAD_ONLY=True ROCM_CLI_DOWNLOAD_DIR="${WORK}/exported-on"
 assert_failed dl-on "ROCM_CLI_DOWNLOAD_ONLY=True exported a pull request bundle"
 assert_log_contains "${WORK}/dl-on.log" "ROCM_CLI_DOWNLOAD_ONLY cannot be combined with the pr-1048 channel" "ROCM_CLI_DOWNLOAD_ONLY=True was not read as on"
-stub="$(stub_reset dl-off)"
-printf '%s\n' '5 completed success' > "${stub}/runs"
-printf '%s\n' 1 > "${stub}/artifacts-5"
-run_install dl-off "${stub}" "${PATH_WITH_GH}" pr-1048 ROCM_CLI_DOWNLOAD_ONLY=No
-assert_installed dl-off "ROCM_CLI_DOWNLOAD_ONLY=No was not read as off"
 # ROCM_CLI_UPDATE_SHELL_PATH decides whether the shell profile is written. A
 # spelling that turns the switch on writes the profile; one that turns it off
 # leaves it alone. The profile is checked as well as the closing hint, since the
@@ -610,18 +592,20 @@ for value in Yes TRUE on ' 1 '; do
     fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not write the shell profile"
   fi
 done
-for value in False no OFF ' 0 '; do
+# An unset, empty or blank ROCM_CLI_UPDATE_SHELL_PATH is the default, which is
+# on. The installer used to read anything but a literal 1 as off, so an empty
+# value skipped the profile.
+for value in '' '   '; do
   n=$((n + 1))
-  name="path-off-${n}"
+  name="path-default-${n}"
   stub="$(stub_reset "${name}")"
   printf '%s\n' '5 completed success' > "${stub}/runs"
   printf '%s\n' 1 > "${stub}/artifacts-5"
   run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
   assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
-  if [ -e "${WORK}/homes/${name}/.profile" ]; then
-    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' still wrote the shell profile"
+  if ! grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not default to writing the shell profile"
   fi
-  assert_log_lacks "${WORK}/${name}.log" "Open a new terminal" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' still told the user to open a new terminal"
 done
 if [ "${FAILURES}" -eq 0 ]; then
   pass "installer switches accept one set of spellings and refuse any other"

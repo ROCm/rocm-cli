@@ -71,7 +71,10 @@ fn python_strip_is_empty(text: &str) -> bool {
     text.chars().all(is_python_space)
 }
 
-/// The script's `truthy`: `value.strip().lower()` is `1`, `true`, `yes` or `on`.
+/// Whether `value.strip().lower()` is `1`, `true`, `yes` or `on`, the way the
+/// CI helper script this mirrors reads it. Like [`crate::package::is_truthy`],
+/// this is a fixed allow-list that reads every other value as off; it is not the
+/// installers' switch parser, which refuses a value it does not know.
 /// ASCII lowercasing is enough: no character outside ASCII lowercases to one of
 /// those letters or digits. This is the parsing for the two triggers; the
 /// `package` command's own [`crate::package::is_truthy`] trims with Rust's

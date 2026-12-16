@@ -3049,8 +3049,14 @@ fn install_pr_channel_with(
         // install.ps1 skips the user PATH when either PATH switch is off, and the
         // harness turns both off above. A scenario about one of them has to leave
         // the other on, or what it sets could never change the outcome.
-        if name == "ROCM_CLI_UPDATE_USER_PATH" {
-            extra.push(("ROCM_CLI_UPDATE_SHELL_PATH", "1".to_string()));
+        match name {
+            "ROCM_CLI_UPDATE_USER_PATH" => {
+                extra.push(("ROCM_CLI_UPDATE_SHELL_PATH", "1".to_string()));
+            }
+            "ROCM_CLI_UPDATE_SHELL_PATH" => {
+                extra.push(("ROCM_CLI_UPDATE_USER_PATH", "1".to_string()));
+            }
+            _ => {}
         }
         extra.push((name, value.to_string()));
     }

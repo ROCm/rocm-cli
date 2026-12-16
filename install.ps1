@@ -156,7 +156,7 @@ function Get-BoolSwitch {
     if ($normalized -in @("0", "false", "no", "off")) {
         return $false
     }
-    Fail "invalid value for ${Name}: '$Value' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter)"
+    Fail "invalid value for ${Name}: '$Value' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)"
 }
 
 function Resolve-InstallerPath {

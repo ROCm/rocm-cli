@@ -836,13 +836,16 @@ Feature: Release install lifecycle
     Then the install fails because a signature cannot be required for a pull request build
     And no binaries are activated in the target directory
 
-  @id:lifecycle-windows-switch-mixed-case-requires-signature @lifecycle @requires-os:windows
-  Scenario: lifecycle-66 - Windows - a signature required as ROCM_CLI_REQUIRE_SIGNATURE=True is refused for a pull request build, as =1 is, and installs nothing
+  # A spelled-out off for the shell PATH switch, which install.ps1 also reads. The
+  # installer once read only a literal 0 as off, so `Off` left the user PATH edited.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path-shell @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-66 - Windows - ROCM_CLI_UPDATE_SHELL_PATH=Off leaves the user PATH alone
     Given a freshly built release tree
     And CI built a bundle for pull request 1048 whose newest run has expired
-    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "True"
-    Then the install fails because a signature cannot be required for a pull request build
-    And no binaries are activated in the target directory
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_SHELL_PATH set to "Off"
+    Then the installer does not touch the user PATH
+    And the installed rocm and rocmd binaries are present
 
   @id:lifecycle-linux-switch-unrecognised-signature-value @lifecycle @requires-os:linux
   Scenario: lifecycle-67 - Linux - an unrecognised ROCM_CLI_REQUIRE_SIGNATURE value is refused by name before gh is called, and installs nothing

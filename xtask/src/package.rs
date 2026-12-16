@@ -324,7 +324,9 @@ pub(crate) fn write_checksum(archive: &Path) -> Result<PathBuf> {
 }
 
 /// Whether a string is truthy: `1`, `true`, `yes`, or `on` (case-insensitive),
-/// matching the old scripts' parsing.
+/// This is a fixed allow-list of its own, not the installers' switch parser:
+/// `install.sh` and `install.ps1` also accept `0`, `false`, `no` and `off`, and
+/// refuse any other value, where this reads every other value as off.
 pub(crate) fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
