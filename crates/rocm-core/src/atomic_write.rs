@@ -1632,7 +1632,7 @@ mod tests {
     }
 
     /// The names in `dir`, sorted.
-    fn names_in(dir: &Path) -> Vec<String> {
+    pub(super) fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -2162,18 +2162,9 @@ mod tests {
 #[cfg(test)]
 #[cfg(unix)]
 mod symlink_swap_tests {
+    use super::tests::names_in;
     use super::*;
     use std::os::unix::fs::symlink;
-
-    fn names_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
 
     fn denied(what: &str) -> io::Error {
         io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
