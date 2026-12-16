@@ -18,6 +18,7 @@ use e2e_cucumber::device_memory::{
     sample_is_truncated,
 };
 use e2e_cucumber::mock_server::{MockServer, ServiceRecordOptions, write_service_record_with};
+use e2e_cucumber::port_block::PortBlock;
 use e2e_cucumber::serve_log::{
     ServeAttempt, archive_service_log, engine_from_serve_args, reported_endpoint, reported_engine,
     serve_attempt_report, service_log_tail,
@@ -87,7 +88,7 @@ pub(crate) fn serve_timeout_for(world: &E2eWorld) -> u64 {
 /// wait until that model appears in the listing as loaded (see
 /// [`e2e_cucumber::model_listing::listing_has_loaded_model`]) — not merely any
 /// 200, and not merely a name the listing mentions. This defends against a leaked
-/// serve from a prior scenario still answering on the shared port (11435):
+/// serve from a prior scenario still answering on the shared serve port:
 /// scenarios run in isolated data dirs, so scenario A's `rocm` has no record of
 /// scenario B's managed service and can't stop it; a plain 200 check would then
 /// proceed against the WRONG model. A Lemonade router also lists models it has
@@ -143,11 +144,11 @@ async fn model_is_ready_with_key(
 }
 
 /// The OpenAI-compatible base URL every GPU serve scenario serves on (see
-/// [`SERVE_PORT`]), and the model listing readiness is judged by.
+/// [`serve_port`]), and the model listing readiness is judged by.
 static SERVE_BASE_URL: LazyLock<String> =
-    LazyLock::new(|| format!("http://127.0.0.1:{SERVE_PORT}/v1"));
+    LazyLock::new(|| format!("http://127.0.0.1:{}/v1", serve_port()));
 static MODELS_URL: LazyLock<String> =
-    LazyLock::new(|| format!("http://127.0.0.1:{SERVE_PORT}/v1/models"));
+    LazyLock::new(|| format!("http://127.0.0.1:{}/v1/models", serve_port()));
 
 /// The OpenAI-compatible base URL a serve printed for itself, in either
 /// rendering [`reported_endpoint`] reads, or [`SERVE_BASE_URL`] when nothing
@@ -348,21 +349,40 @@ async fn serve_and_wait_with_key(
     );
 }
 
-/// The shared port every GPU serve scenario uses. Because scenarios run in
+/// The shared port every GPU serve scenario uses: the first port of this lane's
+/// block (see [`PortBlock`]), 11435 when the lane has none. Because scenarios run in
 /// isolated data dirs on one serial GPU box, a serve from a prior scenario can
 /// still hold this port (and GPU memory) when the next starts — its managed
 /// service lives in a different isolated dir, so this scenario's `rocm` can't
 /// stop it. Left unchecked, servers accumulate and oversubscribe the GPU until
 /// the job times out.
-const SERVE_PORT: u16 = 11435;
+fn serve_port() -> u16 {
+    PortBlock::current().serve_port()
+}
 
-/// The port the CLI's built-in local assistant (lemonade Qwen3-4B) listens on.
-/// The CLI auto-starts this assistant independently of any scenario; on Instinct
-/// it falls back to a Vulkan llama-server that pins a GPU core (EAI-7052),
-/// starving the vLLM serves the scenarios actually test until they exceed the
-/// job timeout. No scenario needs the built-in assistant, so we free this port
-/// too before serving.
-const ASSISTANT_PORT: u16 = 8001;
+/// The port an automatic serve takes when [`serve_port`] is held: the block's
+/// second port, the one the CLI's scan reaches next (see
+/// [`PortBlock::scan_range_env`], which `E2eWorld::isolate_env` hands every `rocm`).
+fn adjacent_port() -> u16 {
+    PortBlock::current().adjacent_port()
+}
+
+/// The ports freed before a serve (see [`PortBlock::cleanup_ports`]): every port of
+/// the lane's block, or 11435 and 8001 where the lane has none.
+///
+/// The CLI auto-starts its built-in local assistant (lemonade Qwen3-4B)
+/// independently of any scenario, as an automatic `rocm serve`, so it sits on
+/// whichever port the scan gave it. On Instinct it falls back to a Vulkan
+/// llama-server that pins a GPU core, starving the vLLM serves the
+/// scenarios actually test until they exceed the job timeout. No scenario needs the
+/// built-in assistant, so with a block it is freed wherever the scan put it, and
+/// the list never leaves the block, so freeing it never kills a listener that
+/// belongs to another lane on the same host. Without a block only 11435 and 8001
+/// are freed, as they always were, though the scan can place the assistant anywhere
+/// in 11435-11535.
+fn cleanup_ports() -> Vec<u16> {
+    PortBlock::current().cleanup_ports()
+}
 
 /// Wait for loopback `port` to be both unanswered and bindable, killing the
 /// listeners on `kill_ports` between polls. `None` once it is usable, else a note
@@ -396,13 +416,17 @@ async fn wait_for_port_usable_killing(port: u16, kill_ports: &[u16]) -> Option<S
 
 /// Kill the listeners on each of `ports` (bounded and off the async worker, see
 /// [`e2e_cucumber::serve_log::kill_listeners_on_port_async`]), printing a note
-/// for any kill that could not run or had to be cut off.
+/// for any kill that could not run or had to be cut off. The kills run
+/// concurrently, so the whole call stays within one kill's bound however many
+/// ports a block holds; `wait_for_port_usable` checks its budget only between
+/// retries, so a sequential loop over a 20-port block could overrun it.
 async fn kill_listeners(ports: &[u16]) {
-    for &port in ports {
+    futures::future::join_all(ports.iter().map(|&port| async move {
         if let Some(note) = e2e_cucumber::serve_log::kill_listeners_on_port_async(port).await {
             eprintln!("listener kill for port {port}: {note}");
         }
-    }
+    }))
+    .await;
 }
 
 /// Best-effort: ensure the shared serve port is free before starting a new
@@ -418,7 +442,8 @@ async fn kill_listeners(ports: &[u16]) {
 /// because "the previous engine had not released the GPU yet" is otherwise
 /// invisible in the log.
 async fn ensure_serve_port_free() -> String {
-    // Always kill any listener on the shared port — NOT just one that already
+    // Always kill any listener on the shared serve port, and on the rest of the
+    // lane's block (`cleanup_ports`) — NOT just one that already
     // answers /v1/models. A prior scenario's vLLM that is still LOADING holds the
     // port and GPU memory without yet serving /v1/models; if we only checked HTTP
     // readiness we'd start a second server, overcommit GPU memory (each claims
@@ -428,8 +453,9 @@ async fn ensure_serve_port_free() -> String {
     // server too. Best-effort; then wait for the socket to actually close.
     // Also kill the CLI's auto-started lemonade assistant — it hogs a GPU core on
     // Vulkan (EAI-7052) and starves the vLLM serve under test; no scenario needs it.
-    kill_listeners(&[SERVE_PORT, ASSISTANT_PORT]).await;
-    let port_note = wait_for_port_usable_killing(SERVE_PORT, &[SERVE_PORT, ASSISTANT_PORT]).await;
+    let cleanup = cleanup_ports();
+    kill_listeners(&cleanup).await;
+    let port_note = wait_for_port_usable_killing(serve_port(), &cleanup).await;
     if let Some(note) = &port_note {
         eprintln!("{note}");
     }
@@ -588,12 +614,12 @@ async fn occupy_default_serve_port(world: &mut E2eWorld) {
     // same way `ensure_serve_port_free` clears the default port (kill, then wait
     // for a successful bind, which also rides out a lingering TIME_WAIT socket)
     // instead of panicking the whole run over leftover state.
-    kill_listeners(&[SERVE_PORT + 1]).await;
-    if let Some(note) = wait_for_port_usable_killing(SERVE_PORT + 1, &[SERVE_PORT + 1]).await {
+    kill_listeners(&[adjacent_port()]).await;
+    if let Some(note) = wait_for_port_usable_killing(adjacent_port(), &[adjacent_port()]).await {
         panic!("the next automatic port must be free before this scenario starts: {note}");
     }
     world.automatic_port_guard = Some(
-        std::net::TcpListener::bind(("127.0.0.1", SERVE_PORT))
+        std::net::TcpListener::bind(("127.0.0.1", serve_port()))
             .expect("failed to occupy the default serve port"),
     );
 }
@@ -607,7 +633,7 @@ async fn occupy_default_serve_port(world: &mut E2eWorld) {
 /// and the record gets demoted to `"stopped"` *before* the explicit-port
 /// collision check ever sees it (`refresh_managed_service_runtime_liveness`
 /// in `apps/rocm/src/managed_service_status.rs`). Backing the record with a `MockServer` on
-/// `SERVE_PORT` makes `/v1/models` list `other-model`, so the probe reports
+/// `serve_port()` makes `/v1/models` list `other-model`, so the probe reports
 /// `Listing`/`Serving` and the record is left `"ready"` instead — the
 /// scenario needs the collision detected, so the port has to be reserved for
 /// real, not just on paper. `supervisor_pid: 0` still keeps this safe for the
@@ -620,11 +646,11 @@ async fn reserve_default_serve_port(world: &mut E2eWorld) {
     ensure_serve_port_free().await;
     let root = world.isolated_root.as_ref().expect("no isolated root");
     let services = root.path().join("data").join("services");
-    let mock = MockServer::start_on_port("other-model", SERVE_PORT).await;
+    let mock = MockServer::start_on_port("other-model", serve_port()).await;
     write_service_record_with(
         &services,
         "other-model",
-        SERVE_PORT,
+        serve_port(),
         ServiceRecordOptions::default(),
     );
     world.mock = Some(mock);
@@ -807,7 +833,7 @@ async fn serve_exits_and_endpoint_lists_model(world: &mut E2eWorld) {
     let tui = world.tui.as_mut().expect("no pty session for `rocm serve`");
     tui.assert_exits_cleanly("the interactive serve", timeout)
         .await;
-    // The port may have moved off SERVE_PORT (#1130): read it from the summary
+    // The port may have moved off serve_port() (#1130): read it from the summary
     // table's `endpoint` row the serve left on screen (a terminal serve prints
     // that table, not the piped `endpoint:` row; both are read by
     // `reported_endpoint`). A summary on screen without a readable row means the
@@ -861,6 +887,30 @@ async fn serve_with_startup_exit_stand_in(world: &mut E2eWorld) {
         &[("RUST_BACKTRACE", "0")],
     )
     .unwrap_or_else(|e| panic!("failed to spawn `rocm serve` under a pty: {e}"));
+    // What this scenario reads is the LAST SCREEN, and `vt100::Parser` is built
+    // with 0 lines of scrollback, so anything that scrolls past the top of the
+    // default 24 rows reads as absent. The failure here is not one short line:
+    // the headline, the "The server did not start" sentence and the fatal-error
+    // note wrap to about nine rows at 80 columns, and `anyhow` then prints a
+    // `Stack backtrace:` of a dozen more under it. That lands within one row of
+    // 24 — so a backtrace one frame longer pushes `failed: the server process
+    // exited` off the top and the assertion fails on a message the CLI printed
+    // perfectly well. The frame count is not fixed: the backtrace grew by a
+    // frame on an unrelated chat-provider change (ROCMAI-1407), turning this
+    // scenario red with nothing on the serve path touched. An inlining
+    // decision around `rocm::run`/`rocm::main` is the likely cause and would
+    // explain it, but that was not reproduced by building both commits and
+    // diffing the backtraces — what is established is that the margin is one
+    // row and that an unrelated change consumed it. Grow the rows so the assertion
+    // reads the whole message instead of whatever last fitted, the same fix
+    // `therock_steps.rs` and `comfyui_steps.rs` already carry.
+    //
+    // As in those two: issued right after spawn with no synchronization point,
+    // on the assumption that the child's fork/exec and first repaint take
+    // longer than this resize call.
+    session
+        .grow_rows(60)
+        .unwrap_or_else(|e| panic!("failed to grow the pty's row count: {e}"));
     let code = session
         .wait_for_exit_code(interactive_summary_timeout())
         .await
@@ -966,13 +1016,24 @@ async fn setup_gpu_model(world: &mut E2eWorld) {
     serve_gpu_model(world).await;
 }
 
+/// [`setup_gpu_model`] for a scenario that sends the served model tool
+/// definitions. vLLM answers HTTP 400 to those unless it was launched with a
+/// tool-call parser, which `rocm serve` never picks for a model with no catalog
+/// recipe, and the host's model has none (`e2e_cucumber::serve_args` says why
+/// the flag is `--tool-call-parser hermes`). Lemonade needs no flag: these
+/// scenarios pass on its lanes without one.
+#[given("a model with tool calling enabled is being served on GPU")]
+async fn setup_gpu_model_with_tool_calling(world: &mut E2eWorld) {
+    serve_gpu_model_with_key(world, None, true).await;
+}
+
 /// The key the keyed-serve scenario protects its endpoint with. A fixed value:
 /// what that scenario checks is whether the key is enforced, not how it is minted.
 const PROTECTED_ENDPOINT_KEY: &str = "e2e-protected-endpoint-key-7f3a91c2";
 
 #[given("a model is being served on GPU behind an API key")]
 async fn setup_gpu_model_behind_key(world: &mut E2eWorld) {
-    serve_gpu_model_with_key(world, Some(PROTECTED_ENDPOINT_KEY)).await;
+    serve_gpu_model_with_key(world, Some(PROTECTED_ENDPOINT_KEY), false).await;
 }
 
 /// Server routes outside the OpenAI `/v1` API that can run the model, read its
@@ -1016,7 +1077,7 @@ async fn call_routes_outside_the_openai_api(world: &mut E2eWorld, api_key: Optio
         .timeout(Duration::from_mins(2))
         .build()
         .expect("http client");
-    // The root of the endpoint the serve reported, which may not be SERVE_PORT (#1130).
+    // The root of the endpoint the serve reported, which may not be serve_port() (#1130).
     let endpoint = world.endpoint.clone().expect("no endpoint configured");
     let base = endpoint.strip_suffix("/v1").unwrap_or(&endpoint).to_owned();
     world.route_statuses.clear();
@@ -1117,12 +1178,13 @@ async fn user_serves_gpu_model_from_installed_runtime(world: &mut E2eWorld) {
 }
 
 async fn serve_gpu_model(world: &mut E2eWorld) {
-    serve_gpu_model_with_key(world, None).await;
+    serve_gpu_model_with_key(world, None, false).await;
 }
 
 /// Serve the host's GPU model, protecting the endpoint with `api_key` when one
-/// is given (`--require-api-key`, so even this loopback bind demands it).
-async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
+/// is given (`--require-api-key`, so even this loopback bind demands it), and
+/// launching it so it accepts tool definitions when `tool_calling` is set.
+async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>, tool_calling: bool) {
     // Serve by the canonical HuggingFace ID (not the `qwen2.5` alias) with an
     // explicit engine: the one the scenario pins, else the one matching this
     // host (`scenario_serve_target`). This step is a *precondition* for
@@ -1163,7 +1225,7 @@ async fn serve_gpu_model_with_key(world: &mut E2eWorld, api_key: Option<&str>) {
     for attempt in 1..=attempts {
         made = attempt;
         let device_state = ensure_serve_port_free().await;
-        let mut args = vec!["serve", model, "--engine", engine, "--managed"];
+        let mut args = e2e_cucumber::serve_args::managed_serve_args(model, engine, tool_calling);
         // The key goes through `ROCM_SERVE_API_KEY`, as `rocm serve --help`
         // advises, not `--api-key`: argv is recorded verbatim in the uploaded
         // `results/commands.jsonl`.
@@ -1720,6 +1782,18 @@ async fn setup_large_gpu_model(world: &mut E2eWorld) {
 
 #[given("a model is served in the background")]
 async fn setup_background_model(world: &mut E2eWorld) {
+    serve_background_model(world, false).await;
+}
+
+/// [`setup_background_model`] for a scenario that sends the served model tool
+/// definitions (chat-06). The mock answers them as it answers anything; a real
+/// serve is launched as [`setup_gpu_model_with_tool_calling`] launches it.
+#[given("a model with tool calling enabled is served in the background")]
+async fn setup_background_model_with_tool_calling(world: &mut E2eWorld) {
+    serve_background_model(world, true).await;
+}
+
+async fn serve_background_model(world: &mut E2eWorld, tool_calling: bool) {
     // This precondition backs behavioural chat scenarios (tool-defs accepted,
     // end-to-end reply) whose When/Then talk to the served endpoint over HTTP and
     // never assert on real generation — only that a served model answers. So it
@@ -1745,7 +1819,7 @@ async fn setup_background_model(world: &mut E2eWorld) {
         world.mock = Some(mock);
         world.register_mock_service();
     } else {
-        setup_gpu_model(world).await;
+        serve_gpu_model_with_key(world, None, tool_calling).await;
     }
 }
 
@@ -1767,6 +1841,137 @@ async fn setup_failed_local_server(world: &mut E2eWorld) {
         status: "failed",
         ..ServiceRecordOptions::default()
     });
+}
+
+/// Plant a ready record, with the ROCm version of its backend as given.
+async fn plant_ready_record_with_backend_rocm_version(
+    world: &mut E2eWorld,
+    backend_rocm_version: Option<&'static str>,
+) {
+    let mock = MockServer::start("TestModel/E2E-1B").await;
+    world.endpoint = Some(mock.base_url());
+    world.model_name = Some("TestModel/E2E-1B".to_string());
+    world.mock = Some(mock);
+    // Lemonade is the engine that publishes the version, so the record is the one
+    // it would leave.
+    world.register_mock_service_with(ServiceRecordOptions {
+        engine: "lemonade",
+        backend_rocm_version,
+        ..ServiceRecordOptions::default()
+    });
+}
+
+#[given("a served model whose backend was built for ROCm 7.13.0")]
+async fn setup_served_model_with_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, Some("7.13.0")).await;
+}
+
+#[given("a served model that has not reported a backend ROCm version")]
+async fn setup_served_model_without_backend_rocm_version(world: &mut E2eWorld) {
+    plant_ready_record_with_backend_rocm_version(world, None).await;
+}
+
+/// The `rocm services list` block of the planted service, so a check reads that
+/// service's own lines and not another's.
+fn planted_service_block(stdout: &str) -> &str {
+    stdout
+        .split("\n- ")
+        .find(|block| block.starts_with("e2e-mock"))
+        .unwrap_or_else(|| panic!("the planted service is not in the list:\n{stdout}"))
+}
+
+#[then("the list names ROCm 7.13.0 as the version of that server's backend")]
+async fn assert_list_names_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    assert!(
+        block.lines().any(|line| line == "  backend ROCm: 7.13.0"),
+        "the service's block must carry the backend's ROCm version:\n{block}"
+    );
+}
+
+#[then("the list names no ROCm version for that server's backend")]
+async fn assert_list_names_no_backend_rocm_version(world: &mut E2eWorld) {
+    let stdout = world
+        .cli_output
+        .as_deref()
+        .expect("no CLI output captured - did the When step run?");
+    let block = planted_service_block(stdout);
+    // The premise: the planted record is listed, so an absent row is the record's
+    // doing and not a service that fell out of the list.
+    assert!(
+        block.contains("  status: "),
+        "the planted service must be listed with its lines:\n{block}"
+    );
+    assert!(
+        !block.contains("backend ROCm"),
+        "a server that reported no version gets no backend ROCm row:\n{block}"
+    );
+}
+
+/// The two helps `serve-91` reads, kept in `cli_output` under one header line each so a
+/// check can read one command's help without the other's.
+const SERVE_HELP_HEADER: &str = "==== rocm serve --help ====";
+const SERVICES_LIST_HELP_HEADER: &str = "==== rocm services list --help ====";
+
+#[when("the user reads the help of the serve and services list commands")]
+async fn read_serve_and_services_list_help(world: &mut E2eWorld) {
+    let serve = crate::run_rocm_ok(world, &["serve", "--help"]);
+    let list = crate::run_rocm_ok(world, &["services", "list", "--help"]);
+    world.cli_output = Some(format!(
+        "{SERVE_HELP_HEADER}\n{serve}\n{SERVICES_LIST_HELP_HEADER}\n{list}"
+    ));
+}
+
+/// Each help with its whitespace collapsed, because clap wraps help at the terminal
+/// width and a sentence can straddle the break.
+fn flattened_serve_and_services_list_helps(world: &E2eWorld) -> [(&'static str, String); 2] {
+    let both = world
+        .cli_output
+        .as_deref()
+        .expect("no help captured - did the When step run?");
+    let (serve, list) = both
+        .split_once(SERVICES_LIST_HELP_HEADER)
+        .expect("the captured help has no services list section");
+    let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    [
+        ("rocm serve --help", flat(serve)),
+        ("rocm services list --help", flat(list)),
+    ]
+}
+
+#[then("both helps say the backend ROCm version can differ from the active runtime's")]
+async fn assert_helps_say_backend_rocm_version_can_differ(world: &mut E2eWorld) {
+    for (name, help) in flattened_serve_and_services_list_helps(world) {
+        assert!(
+            help.contains("can differ from the active runtime's"),
+            "`{name}` does not say the backend ROCm version can differ from the active runtime's:\n{help}"
+        );
+    }
+}
+
+#[then("both helps name the runtime list as where the active runtime is shown")]
+async fn assert_helps_name_the_runtime_list(world: &mut E2eWorld) {
+    for (name, help) in flattened_serve_and_services_list_helps(world) {
+        assert!(
+            help.contains("`rocm runtimes list` shows"),
+            "`{name}` does not name `rocm runtimes list` as where the active runtime is shown:\n{help}"
+        );
+    }
+}
+
+#[then("the runtime list the helps name runs and says which runtime is active")]
+async fn assert_runtime_list_runs_and_names_the_active_runtime(world: &mut E2eWorld) {
+    // On a host with no runtime the line still has to be there, saying none is
+    // active: the listing that marks a runtime active is runtime-lifecycle-27's.
+    let out = crate::run_rocm_ok(world, &["runtimes", "list"]);
+    assert!(
+        out.contains("active_runtime_key:"),
+        "`rocm runtimes list` does not say which runtime is active:\n{out}"
+    );
 }
 
 #[given("the served model has been detected")]
@@ -1878,8 +2083,8 @@ async fn user_serves_default_engine(world: &mut E2eWorld) {
     // same evidence a GPU serve collects rather than the bare timeout line that
     // left #260 undiagnosable.
     //
-    // Wait for THE RESOLVED model specifically (not just any 200) — the shared port
-    // 11435 may still answer from a prior scenario's leaked serve, and a
+    // Wait for THE RESOLVED model specifically (not just any 200) — the shared serve
+    // port may still answer from a prior scenario's leaked serve, and a
     // model-agnostic wait would then proceed against the wrong server.
     let timeout_secs = serve_timeout_for(world);
     if rc == 0 && !model_is_ready(&models_url, Some(&ready_substr), timeout_secs).await {
@@ -2458,10 +2663,67 @@ async fn user_serves_invalid_port(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
+/// Run `rocm serve` for the host's own model and engine with the automatic scan
+/// window set to `window`, over whatever the lane's block already says.
+fn run_automatic_serve_in_window(world: &E2eWorld, window: &str) -> (String, String, i32) {
+    let (model, engine, _) = host_serve_target();
+    // Bounded like every real serve: if the window were ignored and the serve
+    // carried on, this must fail the scenario, not stall the lane.
+    crate::run_rocm_bounded_with_env(
+        world,
+        &["serve", model, "--engine", engine, "--managed"],
+        &[(e2e_cucumber::port_block::SERVE_PORT_RANGE_ENV, window)],
+        e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
+    )
+}
+
+/// A reversed window: refused by the CLI's own parse, which names the variable.
+#[when("the user serves a model with automatic port selection and a malformed port window")]
+async fn user_serves_with_a_malformed_window(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = run_automatic_serve_in_window(world, "12019-12000");
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// A window of only the port the occupied-port step holds: the scan has no other
+/// port to move to.
+#[when("the user serves a model with automatic port selection in a window of only that port")]
+async fn user_serves_with_a_one_port_window(world: &mut E2eWorld) {
+    let port = serve_port();
+    let (stdout, stderr, rc) = run_automatic_serve_in_window(world, &format!("{port}-{port}"));
+    world.automatic_port_guard.take();
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the user is told the port window must be a first and a last port")]
+async fn assert_malformed_window_message(world: &mut E2eWorld) {
+    let output = serve_output(world);
+    assert!(
+        output.contains(&format!(
+            "{} must be FIRST-LAST",
+            e2e_cucumber::port_block::SERVE_PORT_RANGE_ENV
+        )),
+        "expected the window message naming the variable, got:\n{output}"
+    );
+}
+
+#[then("the user is told no port in that window is free")]
+async fn assert_window_exhausted_message(world: &mut E2eWorld) {
+    let port = serve_port();
+    let output = serve_output(world);
+    assert!(
+        output.contains(&format!("no free TCP port for 127.0.0.1 in {port}-{port}")),
+        "expected the exhausted-window message naming {port}-{port}, got:\n{output}"
+    );
+}
+
 #[when("the user serves a model explicitly on the reserved port")]
 async fn user_serves_explicit_reserved_port(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
-    let port = SERVE_PORT.to_string();
+    let port = serve_port().to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
@@ -2486,7 +2748,7 @@ async fn user_serves_explicit_reserved_port(world: &mut E2eWorld) {
 #[when("the user serves a model explicitly on the occupied port")]
 async fn user_serves_explicit_occupied_port(world: &mut E2eWorld) {
     let (model, engine, _) = host_serve_target();
-    let port = SERVE_PORT.to_string();
+    let port = serve_port().to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
@@ -2625,12 +2887,20 @@ async fn assert_port_reserved_message(world: &mut E2eWorld) {
     );
 }
 
+// The advice after "Choose a free `--port`" (omit `--port` to scan from the window's
+// first port, or nothing when `ROCM_CLI_SERVE_PORT_RANGE` is malformed) is proven by
+// `the_occupied_explicit_port_advice_starts_at_the_window` (the start it names) and
+// `the_occupied_explicit_port_advice_does_not_send_the_user_to_a_refused_automatic_serve`
+// (no advice that would fail) and that the scan stays in the window by
+// `automatic_scan_stays_inside_the_window_the_variable_names`
+// in `apps/rocm/src/serve_port.rs`; this step pins what every lane shares.
 #[then("the user is told the port is already in use by another process")]
 async fn assert_port_in_use_message(world: &mut E2eWorld) {
     let output = serve_output(world);
     assert!(
         output.contains(&format!(
-            "127.0.0.1:{SERVE_PORT} is already in use by another process"
+            "127.0.0.1:{} is already in use by another process",
+            serve_port()
         )) && output.contains("Choose a free `--port`"),
         "expected the port-in-use message, got:\n{output}"
     );
@@ -3096,7 +3366,11 @@ async fn assert_vllm_native_windows_refusal(world: &mut E2eWorld, action: String
 
 /// The refused serve left nothing behind: a launch always writes a
 /// managed-service record under `<data>/services/`, and `services list --all`
-/// reads exactly those records.
+/// reads exactly those records. `launch.lock` is not a record: a serve that got
+/// as far as picking a GPU has taken the managed-launch lock, which creates the
+/// file and never deletes it (`FileLock::drop` in `rocm-core`'s `process.rs` only
+/// unlocks; `managed_launch_lock_path` in `paths.rs` names it), so it is ignored
+/// by name.
 #[then("no local server was recorded")]
 async fn assert_no_service_recorded(world: &mut E2eWorld) {
     let services = world
@@ -3107,7 +3381,13 @@ async fn assert_no_service_recorded(world: &mut E2eWorld) {
         .join("data")
         .join("services");
     let records: Vec<_> = std::fs::read_dir(&services)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().is_none_or(|name| name != "launch.lock"))
+                .collect()
+        })
         .unwrap_or_default();
     assert!(
         records.is_empty(),
@@ -5289,7 +5569,7 @@ async fn assert_next_automatic_port(world: &mut E2eWorld) {
             stderr,
         )
     );
-    let expected = format!("endpoint: http://127.0.0.1:{}/v1", SERVE_PORT + 1);
+    let expected = format!("endpoint: http://127.0.0.1:{}/v1", adjacent_port());
     let disclosure_line = stdout
         .lines()
         .position(|line| line.trim() == "Port: automatic; endpoint shown after launch");
@@ -5535,6 +5815,7 @@ async fn user_serves_requiring_api_key(world: &mut E2eWorld) {
 
 #[when("the user serves that same model again on an explicit port other than the running one")]
 async fn user_serves_other_explicit_port(world: &mut E2eWorld) {
+    let other_port = PortBlock::current().other_explicit_port().to_string();
     let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
@@ -5544,7 +5825,7 @@ async fn user_serves_other_explicit_port(world: &mut E2eWorld) {
             REUSE_REFUSAL_ENGINE,
             "--managed",
             "--port",
-            "11500",
+            &other_port,
         ],
     );
     world.cli_output = Some(stdout);
@@ -5563,7 +5844,10 @@ async fn assert_refused_naming_running_port(world: &mut E2eWorld) {
     assert!(
         output.contains(REUSE_REFUSAL_SERVICE_ID)
             && output.contains("on port 9,")
-            && output.contains("port 11500 would not be used"),
+            && output.contains(&format!(
+                "port {} would not be used",
+                PortBlock::current().other_explicit_port()
+            )),
         "the refusal must name the running service and both ports:\n{output}"
     );
 }

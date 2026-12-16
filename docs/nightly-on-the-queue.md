@@ -73,8 +73,8 @@ It follows the run in short steps, each a dispatch of
 [`queue-pr-step.yml`](../.github/workflows/queue-pr-step.yml) on `main`, and
 does the waiting itself:
 
-- **start**, once, with the pull request's branch and, on a pull request, its
-  number. The step leaves `request.txt`, the run's request id, or `refused.txt`
+- **start**, once (again only after a `busy:` refusal, see "A refusal" below),
+  with the pull request's branch and, on a pull request, its number. The step leaves `request.txt`, the run's request id, or `refused.txt`
   when the queue did not take the run;
 - **status**, every 5 minutes, with the request id. The step leaves
   `status.txt` (`running`, `ready` or `done`), or `pending.txt` when the queue
@@ -107,11 +107,13 @@ at once (the queue side sets the limit). The queue side has no nightly window
 nightly's included: the nightly's MI325X lane takes one GPU, and a pull
 request's runs have a limit of their own on the queue side. The queue side does not
 take a run when too many are going, or when it has no healthy Instinct worker: the
-gate job then fails with the reason the queue gave, which is capacity, not a
-failing test (the consolidated report's Instinct GPU check,
+gate job then fails with the reason the queue gave (for too many going, after
+waiting for a slot), which is capacity, not a failing test (the consolidated report's Instinct GPU check,
 [`instinct-gate.sh`](../.github/scripts/instinct-gate.sh), counts a run the queue
 refused as a lane that ran and failed). No refusal is a skip: a lane the queue
-did not take is never a silent green. A superseded push to a pull request cancels the gate job, and
+did not take is never a silent green (the one skip after a `busy:` refusal is a
+push or a dispatch whose branch moved on while the gate waited, which is left to
+the newer commit's run where there is one, as below). A superseded push to a pull request cancels the gate job, and
 with it the step that job had going. The run it started is not cancelled from
 here: the next push's start step carries the pull request's number, and once
 the new run's lanes are on the queue the queue side cancels that pull request's
@@ -126,8 +128,9 @@ leaves no single release report and the branch is behind its base, the gate says
 so; its wording is in [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml).
 For a push or a dispatch the gate first
 reads the branch's tip and, when a newer commit has moved it since the run was
-started, skips with a note and dispatches nothing: the queue would test that newer
-commit (which has a run of its own where this is a push; a dispatch from a branch
+started, skips with a note and dispatches nothing (a start sent again after a
+`busy:` refusal checks the tip once more first, and a skip then leaves no run
+taken): the queue would test that newer commit (which has a run of its own where this is a push; a dispatch from a branch
 without one ends skipped). A tip it cannot read fails the job instead. A push's
 run carries no pull request number, so nothing supersedes it: the gate job runs
 one at a time per pushed branch (a job concurrency group that keeps every
@@ -185,10 +188,15 @@ the constants the script is checked against):
   or finish step that failed and left none of these is the queue side's final
   answer, which the gate takes after asking once more. A start is not asked
   twice, since a second start would be a second run: a start whose dispatch
-  failed is sent again only once it has not appeared in 3 min.
+  failed is sent again only once it has not appeared in 3 min. A start that
+  was refused is the one exception, since no run was taken: see "A refusal".
 - **A refusal.** A run the queue did not take leaves `refused.txt` in the start
   step's `queue-pr-run-results`, whose first line is the reason. Any reason
-  fails the gate, and the gate shows it.
+  fails the gate, and the gate shows it, except one that begins `busy:` (the
+  cap on pull request runs that have not finished, HTTP 409): that start is
+  sent again after a pause, for a bounded wait that
+  [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) sets, so the
+  gate fails with that reason once the queue has stayed busy that long.
 - **The report.** The pull request's lane is claimed by GPU family, not by one
   model, so its directory is named for the model that took it: the lane's
   release-channel report is `<model>/release/results/report.json` (for example
@@ -275,7 +283,15 @@ can be overridden for a single run (`queue-run.yml` sets the branch):
   GPU. The report's first line names the commit. Only a branch of this
   repository can be named, never a commit id. A lane that cannot check the
   commit out fails, with the reason in its `lane.log`.
-- the lane image — the container every lane runs
+- the lane image — the container every lane runs. It must meet the product's
+  minimum supported Linux release as [README.md](../README.md) states it: the
+  GPU preflight checks the image's glibc and libstdc++ inside the container,
+  where the engine runs, and fails the lane on an older image or on one that
+  lacks a tool the check runs (see
+  [`host-baseline.sh`](../.github/scripts/host-baseline.sh)'s own "Needs on
+  the host" comment for the list, and
+  [ci-hardware-testing.md](ci-hardware-testing.md#self-hosted-runner-baseline)
+  for the floor itself)
 - the lane command — a single line run by `bash` under `set -euo pipefail` in
   that image, from the root of the checkout, with the commit in
   `ROCM_CLI_COMMIT`. The default is
@@ -505,25 +521,17 @@ as in "Pull requests" above), the wait is 13080 s and the whole is 19230 s, 321 
 
 The gate job `e2e-gpu-queue` follows a pull request's run by its steps
 (`queue-pr-step.yml`), on a GitHub-hosted runner, which ends a job after 360
-min. The queue side's publish command gives the longest such wait, for the
-preset it runs now, with `W` 6000 s and `R` 4500 s:
-
-- the start step: 300 s for a dispatch to be found and its files read, and the
-  start asked again for 1200 s, a pause of 30 s and one last call of 600 s
-- the run: `W` + `R`
-- four looks, each up to an interval late: 300 s, plus the 300 s of a
-  dispatch, plus a finish call (120 s)
-- between them, 120 s for a cancelled lane to stop, 600 s for a passed lane's
-  files, and the finish's bound (1800 s)
-- the last finish step: 300 s for its dispatch and its call (120 s)
-
-So the whole is 18450 s, 308 min, and the gate's `timeout-minutes` is 350: that,
-and 42 min for looks that get no answer (a status call queued behind another
-job's start can wait up to 1830 s) and the upload. The margin covers a few such
-looks, not every give-up the gate allows: a run whose looks keep failing can
-reach the job's timeout before the gate's own error. A preset whose sum does not
-fit 360 min needs a gate that does not hold a job for the whole run. A step's
-own job, `queue-pr-step.yml`, has 40 min: a start's 1830 s and the upload.
+min. Its `timeout-minutes` has to hold the longest such wait for the queue
+side's preset: the gate's own wait for a slot when the queue refuses a start as
+`busy:`, the start step, the run, the looks and finish steps. The comment above
+that job in [`e2e-selfhosted.yml`](../.github/workflows/e2e-selfhosted.yml) gives
+the figures, and a test in `xtask` checks the margin they leave: it has to cover
+a look queued behind another job's start, which can wait up to 1830 s. The
+margin covers one such look, not every give-up the gate allows: a run whose
+looks keep failing can reach the job's timeout before the gate's own error. A
+preset whose sum does not fit 360 min needs a gate that does not hold a job for
+the whole run. A step's own job, `queue-pr-step.yml`, has 40 min: a start's
+1830 s and the upload.
 
 ## What the workflow requires
 

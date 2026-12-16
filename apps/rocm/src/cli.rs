@@ -397,8 +397,9 @@ pub(crate) enum Command {
     /// Prints the rocm-cli version, release tag or branch, and commit hash,
     /// plus the ROCm SDK and GPU driver this machine would use.
     ///
-    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A build
-    /// from `main` is shown as `0.0.0-dev (main, <hash>)`.
+    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
+    /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
+    /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -615,9 +616,14 @@ rocm model --verbose"
     /// first prints the service id and how to follow its log; while it starts, the status line
     /// follows what the engine is doing (download, load, or the latest log line) until
     /// the server is ready or that wait fails. A ready server then prints a deployment
-    /// summary (status, endpoint, model, smoke-test metrics, and the backend device
-    /// the engine reports). That device line is read back from the running server, so it
+    /// summary (status, endpoint, model, smoke-test metrics, the backend device the
+    /// engine reports, and, where the engine reports it, the ROCm version of that
+    /// backend). The device line is read back from the running server, so it
     /// is omitted until the engine can say; `rocm services list` shows it once known.
+    /// The summary's `backend ROCm` row is read from the service's record and shown
+    /// by `rocm services list` as its `backend ROCm:` line; after a fallback it
+    /// names Lemonade's own pinned version, which can differ from the active
+    /// runtime's (`rocm runtimes list` shows which runtime is active).
     /// A wait that fails
     /// while the server is still running names `rocm logs` and `rocm services stop`
     /// instead of a finished "not ready" summary. Use --verbose to stream engine
@@ -699,7 +705,9 @@ rocm serve qwen --verbose --device gpu_required")]
         /// TCP port to bind. Omit it to choose an available port automatically,
         /// starting at 11435, on the default 127.0.0.1 host. Any other --host
         /// requires an explicit --port: proactive collision detection is claimed
-        /// only for local 127.0.0.1 serving.
+        /// only for local 127.0.0.1 serving. Where several runs share one
+        /// network, set ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST to make the
+        /// automatic choice scan that window instead of 11435-11535.
         // `allow_hyphen_values` so a negative value such as `-1` reaches
         // `parse_serve_port` and gets the domain error naming the valid range,
         // instead of clap rejecting it as an unknown flag. Mirrors the same
@@ -1032,11 +1040,11 @@ mod tests {
     }
 
     /// `cli_version_string` is `ROCM_CLI_VERSION`, the one string
-    /// `format_cli_version` in `build.rs` embeds, clap's `-V`/`--version` is
+    /// `format_cli_version` in `build-support/version.rs` embeds, clap's `-V`/`--version` is
     /// that same string, and `cli_version_number` leads it. This does not run
     /// the binary: `@id:examine-version` compares the printed `rocm version`
     /// and `-V`/`--version` lines. Tag, `main`, and unknown shapes are the
-    /// `format_cli_version_*` tests in `build.rs`; this checks only the shape
+    /// `format_cli_version_*` tests in `build-support/version.rs`; this checks only the shape
     /// of the ref this checkout resolved, which is never a release tag in CI.
     #[test]
     fn version_surfaces_share_one_build_script_string() {
@@ -1050,13 +1058,26 @@ mod tests {
             Some(full.as_str()),
             "-V/--version must print the same string as `rocm version`"
         );
-        assert_eq!(full, format!("{number} ({reference}, {hash})"));
+        let kind = if reference == "unknown" {
+            "ref"
+        } else if reference.strip_prefix('v') == Some(number.as_str()) {
+            "tag"
+        } else {
+            "branch"
+        };
+        assert_eq!(
+            full,
+            format!("{number} ({kind} {reference}, commit {hash})")
+        );
         // A resolved ref whose text is not `v` plus the leading version is not
         // a release tag. `main`, a feature branch, and a name such as `vllm`
         // all land here, and none of them may report the workspace package
         // version.
         if reference != "unknown" && reference.strip_prefix('v') != Some(number.as_str()) {
-            assert_eq!(number, "0.0.0-dev", "{full}");
+            // A build made with `ROCM_CLI_NIGHTLY_DATE` leads with the nightly
+            // version instead; the build script exports it for this check.
+            let expected = option_env!("ROCM_CLI_VERSION_NIGHTLY").unwrap_or("0.0.0-dev");
+            assert_eq!(number, expected, "{full}");
             assert_ne!(number, env!("CARGO_PKG_VERSION"));
         }
         if reference == "unknown" {
@@ -2215,6 +2236,10 @@ mod tests {
         assert!(help.contains("automatically"), "{help}");
         assert!(help.contains("127.0.0.1"), "{help}");
         assert!(help.contains("explicit --port"), "{help}");
+        assert!(
+            help.contains(crate::serve_port::AUTO_PORT_RANGE_ENV),
+            "the help must name the variable that moves the scan: {help}"
+        );
     }
 
     #[test]

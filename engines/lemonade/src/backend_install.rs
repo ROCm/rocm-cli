@@ -13,17 +13,26 @@
 //! [`StepProgress`], which writes them with a heartbeat for the quiet stretches
 //! (see `rocm_core::step_progress`).
 //!
-//! The request and the events are those of Lemonade 2026.44.1, the version
-//! `rocm_deps::LEMONADE_VERSION` pins: `{"recipe", "backend", "stream": true,
+//! The request and the events are those of Lemonade 2026.44.1 and 2026.47.1, the
+//! version `rocm_deps::LEMONADE_VERSION` pins: `{"recipe", "backend", "stream": true,
 //! "force": false}` in, `progress`, `complete` and `error` server-sent events
 //! out, an HTTP error status for a request it refuses before streaming. They
-//! are read from Lemonade's source at that tag: `Server::handle_install` and
-//! `Server::stream_download_operation` in `src/cpp/server/server.cpp` for the request
-//! and the events, and `LemonadeClient::install_backend` and `parse_sse_progress` in
-//! `src/cpp/cli/lemonade_client.cpp` for what the CLI sent and drew. A newer pin
-//! means reading that contract again: `the_install_request_body_is_pinned` holds
-//! the request side only against the literal written here, so it cannot notice a
-//! change in Lemonade.
+//! are read from Lemonade's source at both tags. At 2026.44.1:
+//! `Server::handle_install` and `Server::stream_download_operation` in
+//! `src/cpp/server/server.cpp` for the request and the events. At 2026.47.1 the
+//! same server logic sits behind a route-class refactor instead, unchanged in
+//! substance: `InstallRoute::handle` in
+//! `src/cpp/server/routes/lemonade/backends/install.cpp` for the request, and
+//! `DownloadManager::stream` and `progress_to_json` in
+//! `src/cpp/server/services/download_manager.cpp` for the events. Both tags agree
+//! in `LemonadeClient::install_backend` and `parse_sse_progress` in
+//! `src/cpp/cli/lemonade_client.cpp`, for what the CLI itself sent and drew. The
+//! request fields and the event names and field names this module reads
+//! (`file`, `file_index`, `total_files`, `bytes_downloaded`, `bytes_total`,
+//! `error`) are unchanged between the two tags. A newer pin still means reading
+//! that contract again: `the_install_request_body_is_pinned` holds the request
+//! side only against the literal written here, so it cannot notice a change in
+//! Lemonade.
 
 use std::io::{self, BufRead, BufReader};
 use std::time::Duration;
