@@ -236,19 +236,11 @@ fn saved_pid(world: &E2eWorld) -> Option<u32> {
     u32::try_from(state.get("pid")?.as_u64()?).ok()
 }
 
-/// A loopback port nothing holds now, which ComfyUI binds a moment later. Only a
-/// candidate: a collision in between makes `start` fail and say so. The harness
-/// has no shared helper for this; each step that needs a port binds `:0` itself.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((HOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("failed to pick a free loopback port")
-        .port()
-}
-
 #[when("the user starts ComfyUI on a free local port without opening a browser")]
 async fn start_comfyui(world: &mut E2eWorld) {
-    let port = free_port();
+    // Only a candidate, as the helper says: ComfyUI binds the port a moment later,
+    // and a collision in between makes `start` fail and say so.
+    let port = rocm_core::net::free_loopback_port().expect("a free loopback port");
     let args = comfyui_gpu::start_args(HOST, port);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // `start` waits up to three minutes for ComfyUI to answer, with nothing to
