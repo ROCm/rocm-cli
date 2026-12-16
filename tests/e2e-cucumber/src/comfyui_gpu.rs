@@ -241,18 +241,59 @@ pub fn endpoint_ready(stats: &Value) -> bool {
     stats.get("system").is_some() || stats.get("devices").is_some()
 }
 
-/// ComfyUI reports an AMD GPU among its devices, and not only a CPU.
+/// What one reported device is, from three independent questions.
+#[derive(Debug, Clone, Copy)]
+struct DeviceKind {
+    /// Its name, type or device text says `cpu`.
+    is_cpu: bool,
+    /// A word of that text is `nvidia`.
+    names_nvidia: bool,
+    /// A word of that text names AMD (`amd`, `radeon`, `instinct`, `rocm`,
+    /// `hip` or a `gfx` target such as `gfx1201`), or it is a `cuda` device and
+    /// the system report says the torch build is ROCm.
+    shows_amd: bool,
+}
+
+impl DeviceKind {
+    /// The one thing the verdict looks for: a device that runs the work on an AMD
+    /// GPU. A CPU does not, whatever its name says (`AMD EPYC` is a CPU); a device
+    /// that names NVIDIA does not, whatever else the report says; and the device
+    /// type alone shows nothing, because ROCm torch reports its AMD GPU as a
+    /// `cuda` device and an NVIDIA GPU is one too.
+    const fn is_amd_gpu(self) -> bool {
+        !self.is_cpu && !self.names_nvidia && self.shows_amd
+    }
+}
+
+fn classify(device: &Value, rocm_torch: bool) -> DeviceKind {
+    let label = ["name", "type", "device"]
+        .iter()
+        .map(|key| text_of(device.get(*key), ""))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let words = words(&label);
+    DeviceKind {
+        is_cpu: label.contains("cpu"),
+        names_nvidia: words.contains(&"nvidia"),
+        shows_amd: words.iter().any(|word| {
+            AMD_WORDS.contains(word)
+                || word
+                    .strip_prefix("gfx")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        }) || (rocm_torch && words.contains(&"cuda")),
+    }
+}
+
+/// ComfyUI runs on an AMD GPU.
 ///
-/// A ROCm build of torch reports an AMD GPU as a `cuda` device (its name reads
-/// like `cuda:0 AMD Radeon AI PRO R9700 : native`), so the device type alone is
-/// no evidence of AMD: an NVIDIA GPU is a `cuda` device too, and one running
-/// ComfyUI is the wrong-runtime failure this check exists to catch. A device
-/// counts as an AMD GPU when a word of its name, type or device text names AMD
-/// (`amd`, `radeon`, `instinct`, `rocm`, `hip`, or a `gfx` target such as
-/// `gfx1201`), or when it is a `cuda` device and the system report says the
-/// torch build is ROCm. One that names NVIDIA never counts, whatever else the
-/// report says. A device counts as a CPU when its text says `cpu`. No AMD GPU
-/// is a failure; so are devices that are all CPUs.
+/// The report passes if and only if at least one device is not a CPU, shows AMD
+/// evidence, and does not name NVIDIA. Evidence is a word of the device's name,
+/// type or device text that names AMD or its ROCm stack, or a `cuda`-type device
+/// when the system report's torch version says ROCm. See [`DeviceKind`] for what
+/// each question means. A report that fails says why: devices that are all CPUs
+/// (the CPU fallback), an NVIDIA GPU and no AMD one (the wrong torch build), or
+/// no AMD evidence at all.
 ///
 /// # Errors
 /// The devices ComfyUI reported, and which rule they broke.
@@ -275,50 +316,24 @@ pub fn device_verdict(stats: &Value) -> Result<(), String> {
                 .iter()
                 .any(|word| word.starts_with("rocm") || word.starts_with("hip"))
         });
-    let (mut gpus, mut cpus, mut nvidia) = (0_usize, 0_usize, 0_usize);
-    for device in devices.iter().filter(|device| device.is_object()) {
-        let label = ["name", "type", "device"]
-            .iter()
-            .map(|key| text_of(device.get(*key), ""))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let words = words(&label);
-        if label.contains("cpu") {
-            cpus += 1;
-        }
-        if words.contains(&"nvidia") {
-            nvidia += 1;
-            continue;
-        }
-        let names_amd = words.iter().any(|word| {
-            AMD_WORDS.contains(word)
-                || word
-                    .strip_prefix("gfx")
-                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        });
-        if names_amd || (rocm_torch && words.contains(&"cuda")) {
-            gpus += 1;
-        }
+    let kinds: Vec<DeviceKind> = devices
+        .iter()
+        .filter(|device| device.is_object())
+        .map(|device| classify(device, rocm_torch))
+        .collect();
+    if kinds.iter().any(|kind| kind.is_amd_gpu()) {
+        return Ok(());
     }
-    if gpus == 0 {
-        let why = if nvidia > 0 {
-            "ComfyUI reported an NVIDIA GPU and no AMD/ROCm one, so it runs on the wrong torch build"
-        } else {
-            "ComfyUI did not report an AMD/ROCm GPU device; CPU fallback is not allowed"
-        };
-        return Err(format!(
-            "{why}:\n{}",
-            pretty(&Value::Array(devices.clone()))
-        ));
-    }
-    if cpus == devices.len() {
-        return Err(format!(
-            "ComfyUI reported only CPU devices; CPU fallback is not allowed:\n{}",
-            pretty(&Value::Array(devices.clone()))
-        ));
-    }
-    Ok(())
+    let reported = pretty(&Value::Array(devices.clone()));
+    let all_cpu = kinds.len() == devices.len() && kinds.iter().all(|kind| kind.is_cpu);
+    let why = if all_cpu {
+        "ComfyUI reported only CPU devices; CPU fallback is not allowed"
+    } else if kinds.iter().any(|kind| kind.names_nvidia && !kind.is_cpu) {
+        "ComfyUI reported an NVIDIA GPU and no AMD/ROCm one, so it runs on the wrong torch build"
+    } else {
+        "ComfyUI did not report an AMD/ROCm GPU device; CPU fallback is not allowed"
+    };
+    Err(format!("{why}:\n{reported}"))
 }
 
 /// Words in a device report that name AMD hardware or its ROCm stack.
@@ -884,6 +899,219 @@ mod tests {
                 .unwrap_err()
                 .contains("did not report an AMD/ROCm GPU")
         );
+    }
+
+    /// One kind of reported device, with what it is declared to be here, apart
+    /// from the text the verdict reads it from.
+    struct Kind {
+        name: Option<&'static str>,
+        kind: Option<&'static str>,
+        cpu: bool,
+        nvidia: bool,
+        amd_text: bool,
+        cuda_type: bool,
+    }
+
+    const KINDS: [Kind; 12] = [
+        // An AMD GPU as ROCm torch reports it: the `cuda` type and an AMD name.
+        Kind {
+            name: Some("cuda:0 AMD Radeon AI PRO R9700 : native"),
+            kind: Some("cuda"),
+            cpu: false,
+            nvidia: false,
+            amd_text: true,
+            cuda_type: true,
+        },
+        Kind {
+            name: Some("cuda:0 AMD Instinct MI300X : native"),
+            kind: Some("cuda"),
+            cpu: false,
+            nvidia: false,
+            amd_text: true,
+            cuda_type: true,
+        },
+        Kind {
+            name: Some("gfx1201"),
+            kind: Some("hip"),
+            cpu: false,
+            nvidia: false,
+            amd_text: true,
+            cuda_type: false,
+        },
+        // AMD CPUs: AMD in the name, and a CPU.
+        Kind {
+            name: Some("AMD EPYC 9575F"),
+            kind: Some("cpu"),
+            cpu: true,
+            nvidia: false,
+            amd_text: true,
+            cuda_type: false,
+        },
+        Kind {
+            name: Some("AMD Ryzen 9 9950X"),
+            kind: Some("cpu"),
+            cpu: true,
+            nvidia: false,
+            amd_text: true,
+            cuda_type: false,
+        },
+        // NVIDIA, as a GPU and as a CPU, and another vendor's CPU.
+        Kind {
+            name: Some("cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync"),
+            kind: Some("cuda"),
+            cpu: false,
+            nvidia: true,
+            amd_text: false,
+            cuda_type: true,
+        },
+        Kind {
+            name: Some("NVIDIA Grace"),
+            kind: Some("cpu"),
+            cpu: true,
+            nvidia: true,
+            amd_text: false,
+            cuda_type: false,
+        },
+        Kind {
+            name: Some("Intel(R) Xeon(R) Platinum"),
+            kind: Some("cpu"),
+            cpu: true,
+            nvidia: false,
+            amd_text: false,
+            cuda_type: false,
+        },
+        // Devices that name nothing: a cuda device, a cpu, a bare cuda type, and
+        // an object with no field at all.
+        Kind {
+            name: Some("cuda:0 Device 744c : native"),
+            kind: Some("cuda"),
+            cpu: false,
+            nvidia: false,
+            amd_text: false,
+            cuda_type: true,
+        },
+        Kind {
+            name: None,
+            kind: Some("cpu"),
+            cpu: true,
+            nvidia: false,
+            amd_text: false,
+            cuda_type: false,
+        },
+        Kind {
+            name: None,
+            kind: Some("cuda"),
+            cpu: false,
+            nvidia: false,
+            amd_text: false,
+            cuda_type: true,
+        },
+        Kind {
+            name: Some(""),
+            kind: None,
+            cpu: false,
+            nvidia: false,
+            amd_text: false,
+            cuda_type: false,
+        },
+    ];
+
+    fn device_json(kind: &Kind) -> Value {
+        let mut device = serde_json::Map::new();
+        if let Some(name) = kind.name {
+            device.insert("name".to_owned(), json!(name));
+        }
+        if let Some(ty) = kind.kind {
+            device.insert("type".to_owned(), json!(ty));
+        }
+        Value::Object(device)
+    }
+
+    /// The sentence the verdict is defined by, written out on the declared kinds
+    /// and not through the verdict's own helpers: the report passes if and only
+    /// if some device is not a CPU, has AMD evidence (an AMD word, or a `cuda`
+    /// device under a ROCm torch) and does not name NVIDIA.
+    fn expected_to_pass(devices: &[&Kind], rocm_torch: bool) -> bool {
+        devices.iter().any(|device| {
+            !device.cpu && !device.nvidia && (device.amd_text || (device.cuda_type && rocm_torch))
+        })
+    }
+
+    /// Which reason a failing report is given: all CPUs; else an NVIDIA GPU; else
+    /// no AMD evidence.
+    fn expected_reason(devices: &[&Kind]) -> &'static str {
+        if devices.iter().all(|device| device.cpu) {
+            "only CPU devices"
+        } else if devices.iter().any(|device| device.nvidia && !device.cpu) {
+            "NVIDIA GPU and no AMD/ROCm one"
+        } else {
+            "did not report an AMD/ROCm GPU"
+        }
+    }
+
+    #[test]
+    fn the_device_verdict_follows_its_rule_for_every_mix_of_one_and_two_devices() {
+        let torches = [
+            ("absent", None),
+            ("rocm", Some("2.9.0+rocm7.0.0")),
+            ("cuda", Some("2.9.0+cu128")),
+        ];
+        let mut cases = 0;
+        for (torch, version) in torches {
+            let rocm_torch = torch == "rocm";
+            let mut lists: Vec<Vec<&Kind>> = KINDS.iter().map(|kind| vec![kind]).collect();
+            for first in &KINDS {
+                for second in &KINDS {
+                    lists.push(vec![first, second]);
+                }
+            }
+            for list in lists {
+                let devices: Vec<Value> = list.iter().map(|kind| device_json(kind)).collect();
+                let report = match version {
+                    Some(version) => {
+                        json!({"system": {"pytorch_version": version}, "devices": devices})
+                    }
+                    None => json!({"devices": devices}),
+                };
+                let verdict = device_verdict(&report);
+                let names: Vec<_> = list.iter().map(|kind| kind.name).collect();
+                if expected_to_pass(&list, rocm_torch) {
+                    assert_eq!(verdict, Ok(()), "torch {torch}: {names:?} was refused");
+                } else {
+                    let error = verdict
+                        .expect_err(&format!("torch {torch}: {names:?} passed, and should not"));
+                    let reason = expected_reason(&list);
+                    assert!(
+                        error.contains(reason),
+                        "torch {torch}: {names:?} was refused for another reason than `{reason}`: {error}"
+                    );
+                }
+                cases += 1;
+            }
+        }
+        // 3 torch versions x (12 single devices + 12 x 12 ordered pairs).
+        assert_eq!(cases, 3 * (12 + 144));
+    }
+
+    #[test]
+    fn an_amd_cpu_beside_an_nvidia_gpu_is_not_an_amd_gpu() {
+        let report = json!({"devices": [
+            {"name": "AMD EPYC 9575F", "type": "cpu"},
+            {"name": "cuda:0 NVIDIA GeForce RTX 4090 : cudaMallocAsync", "type": "cuda"},
+        ]});
+        let error = device_verdict(&report).unwrap_err();
+        assert!(error.contains("NVIDIA GPU and no AMD/ROCm one"), "{error}");
+    }
+
+    #[test]
+    fn the_report_of_a_real_amd_run_passes() {
+        let report = json!({
+            "system": {"pytorch_version": "2.9.0+rocm7.0.0"},
+            "devices": [{"name": "cuda:0 AMD Radeon AI PRO R9700 : native", "type": "cuda"}],
+        });
+        assert_eq!(device_verdict(&report), Ok(()));
+        let without_system = json!({"devices": [{"name": "cuda:0 AMD Radeon AI PRO R9700 : native", "type": "cuda"}]});
+        assert_eq!(device_verdict(&without_system), Ok(()));
     }
 
     #[test]
