@@ -38,6 +38,7 @@ pub mod palette_rows;
 pub mod panic_capture;
 pub mod planted_path;
 pub mod polled_deadline;
+pub mod port_block;
 pub mod powershell_text_rule;
 pub mod pty_parent_env;
 pub mod quit_and_wait;

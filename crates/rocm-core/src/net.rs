@@ -15,6 +15,20 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LOCAL_PORT: u16 = 11_435;
+/// How many ports above [`DEFAULT_LOCAL_PORT`] the default scan window reaches.
+///
+/// The default automatic `rocm serve` window is `11435..=11535`. The span is here,
+/// not in `apps/rocm`, so the end-to-end harness's copy of the window can be tied
+/// to it by a test (`harness_names_match_the_cli_constants` in
+/// `tests/e2e-cucumber/src/port_block.rs`).
+pub const AUTO_SERVE_PORT_SPAN: u16 = 100;
+/// Environment variable that moves the `rocm serve` automatic scan window.
+///
+/// Its value is `FIRST-LAST`. `apps/rocm`'s `serve_port.rs` reads and
+/// validates it; the end-to-end harness sets it under the same name, which
+/// `harness_names_match_the_cli_constants` in
+/// `tests/e2e-cucumber/src/port_block.rs` ties to this constant.
+pub const SERVE_PORT_RANGE_ENV: &str = "ROCM_CLI_SERVE_PORT_RANGE";
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
 
 pub fn format_host_for_url(host: &str) -> String {
