@@ -271,10 +271,18 @@ impl From<Output> for Run {
 /// How the batch-mode login to the password account ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BatchAttempt {
-    code: Option<i32>,
-    /// The deadline passed and the attempt was killed: it was waiting for input.
-    timed_out: bool,
+    end: BatchEnd,
     elapsed: Duration,
+}
+
+/// What ended a batch-mode login. One enum rather than a code beside a flag, so a
+/// killed attempt cannot also carry an exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchEnd {
+    /// The deadline passed and the attempt was killed: it was waiting for input.
+    TimedOut,
+    /// It ended on its own, with this exit code (`None` for a signal).
+    Exited(Option<i32>),
 }
 
 /// What the same login did without batch mode, on a pty.
@@ -356,15 +364,12 @@ fn check_control_channel(machine: &dyn Machine, report: &mut Report) -> Result<(
     //
     // Batch mode: refused immediately, without reading the password waiting on stdin.
     let attempt = machine.password_account_batch()?;
-    if !attempt.timed_out && attempt.code != Some(0) {
+    if matches!(attempt.end, BatchEnd::Exited(code) if code != Some(0)) {
         report.pass("an account that wants a password is refused, not prompted");
     } else {
-        let rc = if attempt.timed_out {
-            "124".to_owned()
-        } else {
-            attempt
-                .code
-                .map_or_else(|| "none".to_owned(), |code| code.to_string())
+        let rc = match attempt.end {
+            BatchEnd::TimedOut => "124".to_owned(),
+            BatchEnd::Exited(code) => code.map_or_else(|| "none".to_owned(), |c| c.to_string()),
         };
         report.fail(
             "an account that wants a password is refused, not prompted",
@@ -737,13 +742,11 @@ impl Machine for SshMachine {
         let elapsed = started.elapsed();
         match outcome {
             Ok(output) => Ok(BatchAttempt {
-                code: output.status.code(),
-                timed_out: false,
+                end: BatchEnd::Exited(output.status.code()),
                 elapsed,
             }),
             Err(error) if is_timeout(&error) => Ok(BatchAttempt {
-                code: None,
-                timed_out: true,
+                end: BatchEnd::TimedOut,
                 elapsed,
             }),
             Err(error) => Err(error),
@@ -827,6 +830,10 @@ fn docker_checked(args: &[&str], deadline: Duration, label: &str) -> Result<Outp
 }
 
 /// The running container, removed when dropped so a failed run leaves none behind.
+///
+/// `Drop` runs on a return or an unwind, not on Ctrl-C or SIGTERM: this command
+/// installs no signal handler. A run interrupted that way leaves the container
+/// running; remove it with `docker rm -f rocm-remote-ssh-test-<pid>`.
 struct Container(String);
 
 impl Drop for Container {
@@ -1217,20 +1224,17 @@ mod tests {
         fn password_account_batch(&self) -> Result<BatchAttempt> {
             Ok(if self.is(Quirk::BatchModePrompts) {
                 BatchAttempt {
-                    code: None,
-                    timed_out: true,
+                    end: BatchEnd::TimedOut,
                     elapsed: BATCH_REFUSAL_DEADLINE,
                 }
             } else if self.is(Quirk::BatchModeSlow) {
                 BatchAttempt {
-                    code: Some(255),
-                    timed_out: false,
+                    end: BatchEnd::Exited(Some(255)),
                     elapsed: Duration::from_secs(16),
                 }
             } else {
                 BatchAttempt {
-                    code: Some(255),
-                    timed_out: false,
+                    end: BatchEnd::Exited(Some(255)),
                     elapsed: Duration::from_millis(300),
                 }
             })

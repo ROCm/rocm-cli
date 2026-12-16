@@ -1056,7 +1056,7 @@ async fn then_model_healthy_endpoint_gone(world: &mut E2eWorld) {
 async fn then_republish_suggested(world: &mut E2eWorld) {
     let said = said(world);
     assert!(
-        said.contains("rocm remote attach"),
+        said.contains("fix: rocm remote attach "),
         "a withdrawn endpoint must be reported with the command that restores it:\n{said}"
     );
 }
