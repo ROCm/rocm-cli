@@ -2557,19 +2557,12 @@ async fn text_provenance_matches_json(world: &mut E2eWorld) {
 /// A channel no install path knows, for the two commands that take one.
 const UNKNOWN_CHANNEL: &str = "bogus";
 
-fn record_cli_run(world: &mut E2eWorld, run: (String, String, i32)) {
-    let (stdout, stderr, rc) = run;
-    world.cli_output = Some(stdout);
-    world.cli_stderr = Some(stderr);
-    world.cli_rc = Some(rc);
-}
-
 #[when("the user previews an SDK install from a channel that does not exist")]
 async fn user_previews_sdk_install_from_an_unknown_channel(world: &mut E2eWorld) {
     // `--family` and `--dry-run` keep a regression that lets the value through
     // to a plan: the old failure came from the install path, not the parser, and
     // nothing here may download or write.
-    let run = crate::run_rocm(
+    let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
             "install",
@@ -2581,7 +2574,7 @@ async fn user_previews_sdk_install_from_an_unknown_channel(world: &mut E2eWorld)
             "--dry-run",
         ],
     );
-    record_cli_run(world, run);
+    record(world, stdout, stderr, rc);
 }
 
 #[when("the user adopts an interpreter into a channel that does not exist")]
@@ -2596,7 +2589,7 @@ async fn user_adopts_an_interpreter_into_an_unknown_channel(world: &mut E2eWorld
         .join("no-such-python")
         .to_string_lossy()
         .into_owned();
-    let run = crate::run_rocm(
+    let (stdout, stderr, rc) = crate::run_rocm(
         world,
         &[
             "runtimes",
@@ -2607,7 +2600,7 @@ async fn user_adopts_an_interpreter_into_an_unknown_channel(world: &mut E2eWorld
             UNKNOWN_CHANNEL,
         ],
     );
-    record_cli_run(world, run);
+    record(world, stdout, stderr, rc);
 }
 
 #[then("the CLI refuses the channel as a usage error that lists release and nightly")]
