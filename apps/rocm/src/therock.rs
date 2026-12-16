@@ -1162,10 +1162,36 @@ fn resolved_install_root(
 /// download cache, and `install_root`, marked as ROCm CLI's own when this is
 /// what creates it (so `rocm uninstall` may remove it later) and refused when
 /// it already holds something.
+///
+/// The protected-location check runs first and unconditionally, the same way
+/// the wheel path's venv-folder decision runs it before looking at the
+/// folder's contents: `install_root` here is the identical unmediated
+/// `--prefix` an `install sdk` can take for a wheel runtime, and a missing or
+/// empty folder at a protected path (`/root`, a fresh mount) is exactly as
+/// unsafe to extract an SDK into as a non-empty one would be to overwrite.
 fn prepare_tarball_install_root(paths: &AppPaths, install_root: &Path) -> Result<()> {
+    refuse_protected_tarball_install_root(install_root)?;
     fs::create_dir_all(paths.cache_dir.join("therock"))?;
     rocm_core::create_marked_root(install_root)?;
     ensure_tarball_install_target_is_clean(install_root)
+}
+
+/// The protected-location half of [`prepare_tarball_install_root`], checked
+/// on the path as given and again on where it really resolves
+/// (`venv::protected_install_root_candidate`, shared with the wheel path's
+/// identical check): a link inside the home folder can point into `/usr`,
+/// and the lexical check alone answers for the link, not for what an
+/// extraction through it would reach.
+fn refuse_protected_tarball_install_root(install_root: &Path) -> Result<()> {
+    if let Some((protected, why)) = venv::protected_install_root_candidate(install_root) {
+        bail!(
+            "refusing to extract the SDK into {}: {} is {}. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
+            install_root.display(),
+            protected.display(),
+            why.describe()
+        );
+    }
+    Ok(())
 }
 
 /// Refuses to extract a tarball into a root that already holds a payload.
@@ -1914,6 +1940,39 @@ mod tests {
         assert!(
             !existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists(),
             "an existing install folder was marked"
+        );
+    }
+
+    /// A protected path is refused before anything is created in it, whether
+    /// the folder already exists or not: `prepare_tarball_install_root` must
+    /// not call `create_marked_root` (which would create and mark the folder)
+    /// over a path like `/root` or something under it. Mirrors the venv
+    /// path's `venv_rebuild_refuses_a_protected_location_that_does_not_exist_yet`.
+    #[test]
+    #[cfg(unix)]
+    fn tarball_install_refuses_a_protected_location_that_does_not_exist_yet() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let paths = AppPaths {
+            config_dir: base.path().join("config"),
+            data_dir: base.path().join("data"),
+            cache_dir: base.path().join("cache"),
+        };
+
+        let missing = Path::new("/root/rocm-cli-test-tarball-missing-child-xyz");
+        assert!(!missing.exists(), "the test assumes this path is absent");
+        let error = prepare_tarball_install_root(&paths, missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                ": /root/rocm-cli-test-tarball-missing-child-xyz is a protected system location"
+            ),
+            "a missing folder under a protected root must still be refused: {error}"
+        );
+        assert!(error.contains("Nothing was changed"), "{error}");
+        assert!(
+            !missing.exists(),
+            "a refused protected location must not be created"
         );
     }
 

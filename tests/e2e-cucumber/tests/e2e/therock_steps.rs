@@ -3105,7 +3105,7 @@ async fn preview_predicts_home_refusal(world: &mut E2eWorld) {
     );
     assert!(
         reported.contains(&format!(
-            "refusal: refusing to rebuild the Python environment at {0}: {0} is your home folder. Nothing was changed.",
+            "refusal: refusing to create or rebuild the Python environment at {0}: {0} is your home folder. Nothing was changed.",
             home.display()
         )),
         "the preview did not give the install's refusal:\n{reported}"
@@ -3345,7 +3345,7 @@ async fn install_refuses_home_folder(world: &mut E2eWorld) {
     assert_ne!(world.cli_rc, Some(0), "the install succeeded:\n{reported}");
     assert!(
         reported.contains(&format!(
-            "refusing to rebuild the Python environment at {0}: {0} is your home folder.",
+            "refusing to create or rebuild the Python environment at {0}: {0} is your home folder.",
             home.display()
         )),
         "the refusal did not name the home folder:\n{reported}"

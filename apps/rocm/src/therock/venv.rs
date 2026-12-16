@@ -302,11 +302,21 @@ enum VenvFolder {
 }
 
 /// Decide, without changing anything, whether a venv may be (re)built in
-/// `install_root`. Refuses a folder that has entries unless it is somewhere
-/// ROCm CLI may delete from AND it can show it made the folder:
+/// `install_root`. The protected-location check runs first and
+/// unconditionally, before anything about the folder's contents is looked at:
+/// `--prefix` is a direct, unmediated path from the command line, and a
+/// missing or empty folder at a protected path (a fresh mount, a folder that
+/// has not been created yet) is exactly as dangerous to write a venv into as
+/// a non-empty one would be to delete and rebuild, so being empty must not
+/// let it slip past the check. Checked against the path as given AND where it
+/// really resolves (`rocm_core::runtime_protected_location`); anything
+/// strictly inside the user's home is exempt, so this costs nothing extra on
+/// the ordinary managed-root path.
 ///
-/// 1. not a protected system location, by its given spelling or by where it
-///    really resolves (`rocm_core::runtime_protected_location`); and
+/// Once the location clears, a folder that has entries is refused unless it
+/// is somewhere ROCm CLI can show it made the folder:
+///
+/// 1. (the protected-location check above, already applied); and
 /// 2. ROCm CLI's in-tree runtime manifest from a wheel install, naming this
 ///    very folder; or a place inside ROCm CLI's own managed runtimes folder;
 ///    or ROCm CLI's root marker (`rocm_core::ROCM_CLI_ROOT_MARKER`, written by
@@ -340,10 +350,10 @@ fn venv_folder_state(
     install_root: &Path,
     python_finding: &str,
 ) -> Result<VenvFolder> {
+    refuse_protected_venv_rebuild(install_root)?;
     if !folder_has_entries(install_root)? || holds_only_the_marker(install_root) {
         return Ok(VenvFolder::Empty);
     }
-    refuse_protected_venv_rebuild(install_root)?;
     let marker = runtime_ownership_marker_finding(install_root);
     let in_managed_root = install_root_is_in_managed_wheel_root(paths, install_root);
     let created_here =
@@ -389,26 +399,41 @@ fn clear_owned_venv_for_rebuild(
     Ok(kept)
 }
 
-/// The protected-location half of [`venv_folder_state`], checked on the path
-/// as given and again on where it really resolves: a link inside the home
-/// folder can point into `/usr`, and the lexical check alone answers for the
-/// link, not for what a delete would reach.
+/// The protected-location half of [`venv_folder_state`], run before the
+/// folder is even looked at, so a missing or empty folder at a protected path
+/// is refused exactly like a non-empty one: [`protected_install_root_candidate`]
+/// checks the path as given and again on where it really resolves.
 fn refuse_protected_venv_rebuild(install_root: &Path) -> Result<()> {
-    let resolved = install_root.canonicalize().ok();
-    let protected = std::iter::once(install_root)
-        .chain(resolved.as_deref())
-        .find_map(|candidate| {
-            rocm_core::runtime_protected_location(candidate).map(|why| (candidate, why))
-        });
-    if let Some((protected, why)) = protected {
+    if let Some((protected, why)) = protected_install_root_candidate(install_root) {
         bail!(
-            "refusing to rebuild the Python environment at {}: {} is {}. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
+            "refusing to create or rebuild the Python environment at {}: {} is {}. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
             install_root.display(),
             protected.display(),
             why.describe()
         );
     }
     Ok(())
+}
+
+/// Whether `install_root` is a protected location, checked on the path as
+/// given AND again on where it really resolves, so the candidate found is
+/// returned alongside why: a link inside the home folder can point into
+/// `/usr`, and the lexical check alone answers for the link, not for what a
+/// write or delete through it would reach.
+///
+/// Shared by the venv rebuild above and the tarball extraction
+/// (`prepare_tarball_install_root` in `therock.rs`), which take the identical
+/// unmediated `--prefix` a direct `install sdk` invocation hands over.
+pub(super) fn protected_install_root_candidate(
+    install_root: &Path,
+) -> Option<(PathBuf, rocm_core::ProtectedLocation)> {
+    let resolved = install_root.canonicalize().ok();
+    std::iter::once(install_root)
+        .chain(resolved.as_deref())
+        .find_map(|candidate| {
+            rocm_core::runtime_protected_location(candidate)
+                .map(|why| (candidate.to_path_buf(), why))
+        })
 }
 
 fn runtime_ownership_marker_finding(install_root: &Path) -> MarkerFinding {
@@ -1423,6 +1448,34 @@ exit 1
         assert!(
             error.contains(": /usr/share is a protected system location"),
             "{error}"
+        );
+        assert!(error.contains("Nothing was changed"), "{error}");
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// A folder that does not exist yet is exactly as dangerous to write a
+    /// venv into, at a protected path, as a non-empty one is to rebuild: this
+    /// pins that the protected-location check runs BEFORE the "has entries"
+    /// short-circuit, so `rocm install sdk --prefix /root/<not-yet-created>`
+    /// is refused rather than silently treated as an empty folder a plain
+    /// `uv venv` may fill. Before the check was moved ahead of
+    /// `folder_has_entries`, this call returned `Ok(VenvFolder::Empty)`
+    /// instead of refusing.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn venv_rebuild_refuses_a_protected_location_that_does_not_exist_yet() {
+        let (root, paths) = venv_rebuild_sandbox("protected-missing");
+
+        let missing = Path::new("/root/rocm-cli-test-missing-child-xyz");
+        assert!(!missing.exists(), "the test assumes this path is absent");
+        let error = venv_folder_state(&paths, missing, "files")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error
+                .contains(": /root/rocm-cli-test-missing-child-xyz is a protected system location"),
+            "a missing folder under a protected root must still be refused: {error}"
         );
         assert!(error.contains("Nothing was changed"), "{error}");
 
