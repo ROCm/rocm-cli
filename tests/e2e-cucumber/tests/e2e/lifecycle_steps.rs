@@ -3313,7 +3313,7 @@ async fn when_record_dotdot_entry(world: &mut E2eWorld) {
 async fn then_skipped_outside_entry(world: &mut E2eWorld) {
     let st = state(world);
     let expected = format!(
-        "skipping manifest entry outside install dir: {}",
+        "skipping manifest entry that is not a file inside install dir: {}",
         dotdot_record_entry(&st.install_dir)
     );
     assert!(

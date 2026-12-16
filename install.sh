@@ -870,8 +870,9 @@ physical_dir() {
 # folder. The record is a plain file anyone can edit, so the entry is not
 # trusted on its text: a `..` component can climb out of the folder, and a
 # symlinked folder inside it can lead out. The first is refused by name (as are
-# `.` components and a trailing slash, which name a folder, not a file), the
-# second by resolving the entry's parent folder and comparing it with the
+# `.` components and a trailing slash, which name a folder, not a file; a real
+# folder named without the slash is refused too, as `rm -f` cannot remove it),
+# the second by resolving the entry's parent folder and comparing it with the
 # resolved install folder. The last component is not followed: removing a
 # symlink removes the link, not what it points at. Same intent as
 # Test-PathUnder in install.ps1.
@@ -889,6 +890,9 @@ manifest_entry_is_inside_install_dir() {
     */../* | */./*) return 1 ;;
     *) ;;
   esac
+  if [ -d "${entry}" ] && [ ! -L "${entry}" ]; then
+    return 1
+  fi
   physical_dir "${entry%/*}" || return 1
   entry_parent="${physical_dir_result}"
   physical_dir "${INSTALL_DIR}" || return 1
@@ -907,7 +911,7 @@ if [ -f "${manifest_path}" ]; then
     if manifest_entry_is_inside_install_dir "${installed_path}"; then
       rm -f "${installed_path}"
     else
-      echo "warning: skipping manifest entry outside install dir: ${installed_path}" >&2
+      echo "warning: skipping manifest entry that is not a file inside install dir: ${installed_path}" >&2
     fi
   done < "${manifest_path}"
   rm -f "${manifest_path}"

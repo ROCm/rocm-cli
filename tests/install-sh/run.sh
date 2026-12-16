@@ -616,6 +616,7 @@ printf '%s\n' stale > "${rec_bin}/rocm-engine-stale"
   printf '%s\n' "${rec_bin}/.."
   printf '%s\n' "${rec_bin}/."
   printf '%s\n' "${rec_bin}/sub/"
+  printf '%s\n' "${rec_bin}/sub"
   printf '%s\n' relative/path.txt
   printf '%s\n' "${rec_bin}/rocm-engine-stale"
 } >> "${rec_bin}/.rocm-cli-manifest"
@@ -626,13 +627,41 @@ assert_file_eq "entry that dips into a folder before .. left alone" "${rec_outsi
 assert_file_eq "entry through a symlinked folder left alone" "${rec_outside}/linked.txt" 'keep linked.txt'
 assert_file_eq "entry through a symlink to a folder named like the install folder plus a newline left alone" "${rec_nl_outside}/newline.txt" 'keep newline'
 assert_absent_file "${rec_bin}/rocm-engine-stale" "a stale entry inside the install folder was not removed"
-assert_log_contains "${WORK}/record-second.log" "skipping manifest entry outside install dir: ${rec_bin}/../sibling.txt" "an entry with .. was not reported as skipped"
-assert_log_contains "${WORK}/record-second.log" "skipping manifest entry outside install dir: ${rec_bin}/escape/linked.txt" "an entry through a symlinked folder was not reported as skipped"
+if [ ! -d "${rec_bin}/sub" ]; then
+  fail "an entry naming a folder was removed"
+fi
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/sub" "an entry naming a folder without a trailing slash was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/../sibling.txt" "an entry with .. was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/escape/linked.txt" "an entry through a symlinked folder was not reported as skipped"
 if [ ! -d "${rec_home}/.local" ] || [ ! -x "${rec_bin}/rocm" ]; then
   fail "the reinstall after a refused entry did not finish"
 fi
 if [ "${FAILURES}" -eq 0 ]; then
   pass "a reinstall removes nothing outside the install folder"
+fi
+
+# The install folder itself may be a symlink (a dotfiles setup, a bin folder
+# kept on another disk). Entries are then recorded under the link, and a
+# reinstall must still remove the stale ones there while refusing an escape.
+lnk_home="${WORK}/homes/linked-install-dir"
+lnk_real="${lnk_home}/real-bin"
+lnk_dir="${lnk_home}/link-bin"
+mkdir -p "${lnk_real}"
+ln -s "${lnk_real}" "${lnk_dir}"
+install_case "${WORK}/linked-first.log" "${lnk_home}" /bin/bash "${BASE_PATH}" 0 ROCM_CLI_INSTALL_DIR="${lnk_dir}"
+printf '%s\n' keep > "${lnk_home}/outside.txt"
+printf '%s\n' stale > "${lnk_real}/rocm-engine-stale"
+{
+  printf '%s\n' "${lnk_dir}/../outside.txt"
+  printf '%s\n' "${lnk_dir}/rocm-engine-stale"
+} >> "${lnk_dir}/.rocm-cli-manifest"
+install_case "${WORK}/linked-second.log" "${lnk_home}" /bin/bash "${BASE_PATH}" 0 ROCM_CLI_INSTALL_DIR="${lnk_dir}"
+assert_absent_file "${lnk_real}/rocm-engine-stale" "a stale entry was not removed when the install folder is a symlink"
+assert_file_eq "entry with .. left alone when the install folder is a symlink" "${lnk_home}/outside.txt" keep
+assert_log_lacks "${WORK}/linked-second.log" "inside install dir: ${lnk_dir}/rocm-engine-stale" "an ordinary entry was refused when the install folder is a symlink"
+assert_log_contains "${WORK}/linked-second.log" "inside install dir: ${lnk_dir}/../outside.txt" "an entry with .. was not refused when the install folder is a symlink"
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "a reinstall works when the install folder is a symlink"
 fi
 
 if [ "${FAILURES}" -ne 0 ]; then
