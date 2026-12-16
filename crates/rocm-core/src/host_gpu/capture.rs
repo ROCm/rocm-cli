@@ -506,23 +506,33 @@ mod subprocess_runners_pair {
     }
 }
 
+/// A finished run built by hand, for the test modules below that script how a
+/// run ends without starting a process. Its stderr is a fixed marker: neither
+/// [`optional_stdout`] nor [`optional_capture_with`] reads it.
+#[cfg(test)]
+fn scripted_capture(
+    outcome: CommandOutcome,
+    stdout: &[u8],
+    detail: Option<&str>,
+) -> CommandCapture {
+    CommandCapture::from_run(
+        vec!["tool".to_owned()],
+        outcome,
+        None,
+        stdout.to_vec(),
+        b"ignored".to_vec(),
+        detail.map(str::to_owned),
+    )
+}
+
 /// What the optional capture makes of each way a run can end. Runs on every
 /// host, over captures built by hand, so the Windows job checks the translation
 /// the real-process cases above cannot drive there.
 #[cfg(test)]
 mod optional_stdout_tests {
-    use super::{CommandCapture, CommandOutcome, incomplete_output_note, optional_stdout};
-
-    fn capture(outcome: CommandOutcome, stdout: &[u8], detail: Option<&str>) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["tool".to_owned()],
-            outcome,
-            None,
-            stdout.to_vec(),
-            b"ignored".to_vec(),
-            detail.map(str::to_owned),
-        )
-    }
+    use super::{
+        CommandOutcome, incomplete_output_note, optional_stdout, scripted_capture as capture,
+    };
 
     #[test]
     fn a_program_that_exited_0_gives_its_stdout_and_nothing_else() {
@@ -625,18 +635,11 @@ mod optional_stdout_tests {
 /// checks the loop that only a Windows host runs with more than one spelling.
 #[cfg(test)]
 mod candidate_loop_tests {
-    use super::{CommandCapture, CommandOutcome, optional_capture_with};
+    use super::{CommandCapture, CommandOutcome, optional_capture_with, scripted_capture};
     use std::io::ErrorKind;
 
     fn ended(outcome: CommandOutcome, stdout: &[u8]) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["tool".to_owned()],
-            outcome,
-            None,
-            stdout.to_vec(),
-            Vec::new(),
-            None,
-        )
+        scripted_capture(outcome, stdout, None)
     }
 
     /// What one scripted capture returned: the answer, the spellings the runner
