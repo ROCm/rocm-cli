@@ -232,9 +232,12 @@ pub(crate) fn apply_uninstall_plan(plan: &UninstallPlan) -> Result<()> {
 /// the uninstall before anything is removed: `rocm`, the user's settings, and
 /// the record of the change are all still there to retry with. Then the
 /// config, data, and cache go, while `rocm` is still there to retry a failure
-/// with; then the binaries, and the record only once every change is undone.
-/// A fish completion script or manual page that cannot be removed is reported
-/// as a warning and the rest goes on.
+/// with; then the binaries, and the record only once every change is undone,
+/// and only once nothing in it still needs a later uninstall to look again
+/// (a fish completion script or manual page `changed_since_review` catches is
+/// left in place and keeps naming it, rewritten rather than deleted). A fish
+/// completion script or manual page that cannot be removed outright is
+/// reported as a warning and the rest goes on.
 fn execute_plan(plan: &UninstallPlan, report: &mut dyn FnMut(String)) -> Result<()> {
     execute_plan_with(plan, report, installer_marker_owner)
 }
@@ -267,6 +270,15 @@ fn execute_plan_with(
         }
     }
 
+    // An installer file that `changed_since_review` catches is left in place
+    // below, but it is still named in the install record: the record has to
+    // outlive this uninstall so a later one can look again, the same
+    // principle `plan_installer_file_removals` follows for a file it could
+    // not even check. Collected as `(record_kind, path)` pairs so the record
+    // can be rewritten with exactly these lines, in the installer's own
+    // `kind target` format, if anything survives the loop below.
+    let mut still_pending_installer_files: Vec<(&'static str, PathBuf)> = Vec::new();
+
     let is_binary = |kind: &str| kind == "binary";
     let non_binaries = plan.actions.iter().filter(|entry| !is_binary(entry.kind));
     let binaries = plan.actions.iter().filter(|entry| is_binary(entry.kind));
@@ -294,6 +306,9 @@ fn execute_plan_with(
                 entry.kind,
                 entry.path.display()
             ));
+            if let Some(file) = installer_file {
+                still_pending_installer_files.push((file.record_kind, entry.path.clone()));
+            }
             continue;
         }
         if let Some(file) = installer_file {
@@ -301,7 +316,10 @@ fn execute_plan_with(
                 Ok(()) => report(format!("removed {} {}", entry.kind, entry.path.display())),
                 // Completions and the manual page are best effort when
                 // installed, so one that cannot be removed does not stop the
-                // uninstall either.
+                // uninstall either. Unlike the `changed_since_review` case
+                // above, this is an outright removal failure of the file the
+                // review checked, not a sign that another install owns it
+                // now, so (as before) it does not keep the record around.
                 Err(error) => report(format!(
                     "warning: could not remove {} {}: {error:#}\n  \
                      The uninstall went on without it; delete that file yourself {}.",
@@ -324,8 +342,18 @@ fn execute_plan_with(
         report(format!("removed {} {}", entry.kind, entry.path.display()));
     }
     if let Some(record) = &plan.path_record {
-        remove_path(record).with_context(|| format!("failed to remove {}", record.display()))?;
-        report(format!("removed install record {}", record.display()));
+        if still_pending_installer_files.is_empty() {
+            remove_path(record)
+                .with_context(|| format!("failed to remove {}", record.display()))?;
+            report(format!("removed install record {}", record.display()));
+        } else {
+            write_installer_file_record(record, &still_pending_installer_files)
+                .with_context(|| format!("failed to update {}", record.display()))?;
+            report(format!(
+                "kept install record {} for what was left in place above",
+                record.display()
+            ));
+        }
     }
 
     if let Some(exe) = &plan.self_delete {
@@ -870,6 +898,39 @@ fn same_folder(a: &Path, b: &Path) -> bool {
             (fs::canonicalize(a), fs::canonicalize(b)),
             (Ok(a), Ok(b)) if a == b
         )
+}
+
+/// Rewrite the install record at `path` to hold only `entries`: one
+/// `kind target` line per installer file still left in place, in the same
+/// format [`parse_path_edit_record`] reads. Used only when something an
+/// uninstall planned to remove survived the run (`changed_since_review`
+/// caught it), so the record has to outlive this uninstall for a later one
+/// to find it again; a record with nothing left in it is removed outright by
+/// the caller instead of being rewritten empty.
+fn write_installer_file_record(
+    path: &Path,
+    entries: &[(&'static str, PathBuf)],
+) -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    for (kind, target) in entries {
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(b' ');
+        bytes.extend_from_slice(&path_to_bytes(target));
+        bytes.push(b'\n');
+    }
+    fs::write(path, bytes)
+}
+
+#[cfg(unix)]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+/// `install.ps1` writes the record as UTF-8; mirrors [`os_string_from_bytes`].
+#[cfg(not(unix))]
+fn path_to_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 /// The `kind target` lines of a PATH-edit record. A target is kept as the
@@ -2465,14 +2526,19 @@ mod tests {
 
         /// The review may sit at a prompt: a script swapped for a folder before
         /// the removal runs is left alone, with a warning, and the rest goes on.
+        /// The install record must survive too: deleting the whole record just
+        /// because this one entry changed would make a later `rocm uninstall`
+        /// forget the script was ever recorded at all, even once the folder in
+        /// its place is cleared away by hand.
         #[test]
         fn a_completions_script_swapped_for_a_folder_after_the_review_is_left_alone() -> Result<()>
         {
             let layout = layout()?;
             let script = fish_completions(&layout)?;
-            completions_record(&layout, &script)?;
+            let record = completions_record(&layout, &script)?;
             let plan = plan_for(&layout);
             assert_eq!(completion_actions(&plan), vec![script.clone()], "{plan:?}");
+            assert_eq!(plan.path_record.as_deref(), Some(record.as_path()));
             fs::remove_file(&script)?;
             fs::create_dir_all(script.join("precious"))?;
 
@@ -2487,6 +2553,15 @@ mod tests {
                         script.display()
                     )),
                 "{lines:?}"
+            );
+            assert!(
+                record.exists(),
+                "the whole record must not be deleted just because one entry changed"
+            );
+            assert_eq!(
+                fs::read_to_string(&record)?,
+                format!("completions {}\n", script.display()),
+                "the record must still name the completions script left in place"
             );
             Ok(())
         }
@@ -2828,14 +2903,17 @@ mod tests {
             Ok(())
         }
 
-        /// A page swapped for a folder after the review is left alone.
+        /// A page swapped for a folder after the review is left alone, and the
+        /// record must survive with it so a later `rocm uninstall` is not
+        /// left believing there is nothing to look at.
         #[test]
         fn a_manual_page_swapped_for_a_folder_after_the_review_is_left_alone() -> Result<()> {
             let layout = layout()?;
             let page = man_page(&layout)?;
-            man_record(&layout, &page)?;
+            let record = man_record(&layout, &page)?;
             let plan = plan_for(&layout);
             assert_eq!(man_actions(&plan), vec![page.clone()], "{plan:?}");
+            assert_eq!(plan.path_record.as_deref(), Some(record.as_path()));
             fs::remove_file(&page)?;
             fs::create_dir_all(page.join("precious"))?;
 
@@ -2850,6 +2928,15 @@ mod tests {
                         page.display()
                     )),
                 "{lines:?}"
+            );
+            assert!(
+                record.exists(),
+                "the whole record must not be deleted just because one entry changed"
+            );
+            assert_eq!(
+                fs::read_to_string(&record)?,
+                format!("man {}\n", page.display()),
+                "the record must still name the manual page left in place"
             );
             Ok(())
         }
@@ -2940,6 +3027,104 @@ mod tests {
                 "{lines:?}"
             );
             assert!(layout.removed.iter().all(|path| !path.exists()));
+            Ok(())
+        }
+
+        /// Both installer files take `changed_since_review`'s "leave in
+        /// place" branch the same way; a file left in place that way must
+        /// still be named in the install record afterward, and not just
+        /// reported with a warning, or a later `rocm uninstall` can never
+        /// find it again. Unlike a swap to a folder or to another install's
+        /// marker, an unreadable-again failure here is transient and leaves
+        /// the file itself untouched, so a later uninstall that replans from
+        /// the (still intact) record with the read restored must plan to
+        /// remove the file again rather than having lost track of it.
+        #[test]
+        fn an_installer_file_left_in_place_keeps_its_place_in_the_record_for_a_later_uninstall()
+        -> Result<()> {
+            for kind in [MANUAL_PAGE_KIND, SHELL_COMPLETIONS_KIND] {
+                let layout = layout()?;
+                let (path, record) = if kind == MANUAL_PAGE_KIND {
+                    let page = man_page(&layout)?;
+                    let record = man_record(&layout, &page)?;
+                    (page, record)
+                } else {
+                    let script = fish_completions(&layout)?;
+                    let record = completions_record(&layout, &script)?;
+                    (script, record)
+                };
+                // `with_binaries` replaces the actions, so the file is planned
+                // after it.
+                let mut plan = with_binaries(&layout, UninstallPlan::default());
+                plan_path_edits(&mut plan, &layout.bin, &layout.removed, Some(&layout.home));
+                assert!(
+                    plan.actions
+                        .iter()
+                        .any(|entry| entry.kind == kind && entry.path == path),
+                    "{plan:?}"
+                );
+                assert_eq!(
+                    plan.path_record.as_deref(),
+                    Some(record.as_path()),
+                    "planning must have recorded the file's path"
+                );
+
+                let mut lines = Vec::new();
+                execute_plan_with(&plan, &mut |line| lines.push(line), |_, _| {
+                    Err(std::io::Error::other("transient read failure"))
+                })?;
+                assert!(
+                    lines.iter().any(|line| line
+                        == &format!(
+                            "warning: left {kind} {} in place: it could not be read again to \
+                             check that it is the file that was reviewed: transient read \
+                             failure",
+                            path.display()
+                        )),
+                    "{kind}: {lines:?}"
+                );
+                assert!(path.exists(), "{kind}: the file itself was never touched");
+                assert!(
+                    layout.removed.iter().all(|removed| !removed.exists()),
+                    "{kind}: the binaries still go"
+                );
+
+                // Not just a warning: the record is not deleted outright
+                // because one entry in it changed, and it still names
+                // exactly this file.
+                assert!(
+                    record.exists(),
+                    "{kind}: the record must outlive this uninstall"
+                );
+                let expected_record_kind = installer_file(kind)
+                    .expect("installer_file is defined for every plan kind tested here")
+                    .record_kind;
+                assert_eq!(
+                    fs::read_to_string(&record)?,
+                    format!("{expected_record_kind} {}\n", path.display()),
+                    "{kind}: the record must still name the file left in place"
+                );
+
+                // A later `rocm uninstall`, replanning from that (still
+                // intact) record with the read restored to normal, must
+                // still see the file and plan to remove it: the record
+                // surviving this run is only useful if a later run can
+                // actually act on it.
+                let mut second_plan = with_binaries(&layout, UninstallPlan::default());
+                plan_path_edits(
+                    &mut second_plan,
+                    &layout.bin,
+                    &layout.removed,
+                    Some(&layout.home),
+                );
+                assert!(
+                    second_plan
+                        .actions
+                        .iter()
+                        .any(|entry| entry.kind == kind && entry.path == path),
+                    "{kind}: a later uninstall lost track of the file: {second_plan:?}"
+                );
+            }
             Ok(())
         }
 
