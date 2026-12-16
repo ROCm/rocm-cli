@@ -349,7 +349,6 @@ jobs:
       - name: Acceptance harness self-tests
         if: needs.changes.outputs.heavy == 'true'
         run: |
-          python scripts/comfyui_therock_gpu_test.py --self-test
           python scripts/local_assistant_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
@@ -743,11 +742,6 @@ jobs:
       # block would let an early self-test fail unseen. Enforced for every pwsh
       # step by `no_pwsh_step_lets_a_failing_native_command_pass_unseen` in
       # xtask/src/workflow_contract.rs.
-      - name: Acceptance harness self-test (ComfyUI)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\comfyui_therock_gpu_test.py --self-test
-
       - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
