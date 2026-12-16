@@ -1044,6 +1044,12 @@ Feature: Model serving
   # fix reverted (they show no retry, and back the README's "ROCm CLI does not
   # stop the server"); "the engine's own reason" also pins rocm's wording around
   # the HTTP status.
+  #
+  # Since ROCMAI-1407 the note carries the engine's refusal body after the
+  # status line, so this screen is longer than it was. It is still read on the
+  # default PTY, unlike serve-65/serve-74: the mock's 500 body is one short
+  # JSON object (`mock chat script exhausted: ...`), about two wrapped rows at
+  # 80 columns, where those two must hold a failure plus an `anyhow` backtrace.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1154,6 +1160,12 @@ Feature: Model serving
   # The stall, deadline and engine-failed branches of the wait need an engine
   # the test controls, so the `decide_serve_startup` and
   # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
+  #
+  # This and serve-74 share one step (`serve_with_startup_exit_stand_in` in
+  # `serving_steps.rs`), so this scenario gets that step's 60-row PTY too.
+  # serve-74's block says why the margin is there; the reason is the step's,
+  # not that scenario's, and a reader of this one would otherwise not know the
+  # default 24 rows are too few for the failure plus a backtrace.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1346,6 +1358,14 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
     Given a machine whose only GPU is a discrete card that also reports a system-memory aperture

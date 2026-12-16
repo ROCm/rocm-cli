@@ -593,3 +593,31 @@ Feature: Chat and endpoint detection
     Then the user is told the model is no longer served and how to reconnect
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # chat-24's refusal, on the other front end. `rocm chat --prompt` takes the
+  # buffered provider funnel, and before ROCMAI-1407 that funnel discarded the
+  # engine's body entirely: the user saw "local provider returned HTTP/1.1 400
+  # Bad Request" and nothing else, while the Chat tab explained the same
+  # failure in a sentence. The rewrite now lives in one shared place so both
+  # front ends say the identical thing — which is what a scenario per front end
+  # can check and a unit test cannot: the unit tests call the provider entry
+  # points directly, so they stay green whether or not the command ever reaches
+  # them.
+  #
+  # Drives the same mock chat-24 drives, so the two differ only in the front
+  # end, and asserts the same markers out of the same constants rather than a
+  # second copy of the sentence — two copies could agree with themselves while
+  # the front ends disagreed. Runs on mock (no GPU); run it alone with
+  # `cargo xtask e2e -- -n 'chat-39 '`.
+  #
+  # Untagged, unlike chat-24: that scenario drives a pty and so is Linux-only,
+  # but this one runs the CLI as a plain subprocess against an axum mock and a
+  # planted JSON service record, with nothing platform-specific in either — the
+  # same mechanism the untagged chat-26..30 use.
+  @id:chat-one-shot-context-overflow-is-explained-in-plain-language
+  Scenario: chat-39 - A one-shot request larger than the model's context window is explained in plain language
+    Given a running managed model that refuses a request larger than its context window
+    When the user sends a one-shot chat prompt through the CLI to the refusing model
+    Then the CLI fails and nothing is printed to standard output
+    And the one-shot chat error says the request is larger than the model's context window and what counts toward it
+    And the one-shot chat error shows none of the provider's wire detail
