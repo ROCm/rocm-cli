@@ -1777,6 +1777,32 @@ async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
     );
 }
 
+/// A real `uv` that finds no interpreter for the version it is asked about downloads
+/// one, unless it was told not to; the stand-in does the same, so a scenario can
+/// tell whether the CLI told it not to.
+#[given("the recording uv downloads a Python of its own whenever it is allowed to")]
+async fn recording_uv_downloads_python_when_allowed(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("FAKE_UV_COMPILE_DOWNLOADS_PYTHON", "1".into()));
+}
+
+/// The folder `uv` keeps its Pythons in holds none: it is absent or empty. The log of
+/// the recording `uv` shows it was used, and the record shows the check reached a
+/// verdict, so an empty folder is not just a check that stopped early.
+#[then("no Python was downloaded")]
+async fn no_python_was_downloaded(world: &mut E2eWorld) {
+    let python_dir = world.app_paths().data_dir.join("python");
+    let entries: Vec<_> = std::fs::read_dir(&python_dir)
+        .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        entries.is_empty(),
+        "uv downloaded a Python into {}: {entries:?}",
+        python_dir.display()
+    );
+}
+
 #[then("nothing was downloaded or prepared")]
 async fn nothing_was_downloaded_or_prepared(world: &mut E2eWorld) {
     assert_no_python_prepared(world);

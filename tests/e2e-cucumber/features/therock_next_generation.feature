@@ -416,12 +416,23 @@ Feature: TheRock "next" ROCm 10 install layout
   # `uv pip compile` the check ran. The record carries the verdict that the
   # planted runtime is behind the index, which a check that skipped the step or
   # failed after it would not.
+  #
+  # With a `uv` and no Python on the machine, `uv pip compile` downloads a Python
+  # of its own to run, unless it is told not to, so the check tells it not to: a
+  # check that runs ahead of another command downloads no toolchain. The recording
+  # `uv` does what the real one does here, so the folder `uv` keeps its Pythons in
+  # staying empty is the evidence. (Told not to download, a real `uv` on a machine
+  # with no Python at all fails to read an environment and the check records an
+  # error; the recording `uv` answers the compile either way, so the scenario holds
+  # the folder, and the unit tests in `resolve/wheel.rs` hold what `uv` is told.)
   @id:therock-next-26-startup-update-check-uses-the-uv-that-is-present @requires-os:linux
   Scenario: therock-next-26 - A command run on a host with a ROCm 10 runtime and a uv installed still gets the startup update check's verdict
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
     And a host with no usable Python and a recording uv
     And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the recording uv downloads a Python of its own whenever it is allowed to
     And a registered ROCm 10 wheel runtime with a grouped family
     When the user lists the runtimes with the startup update check on
     Then the command succeeds and lists the runtime
     And the startup update check recorded that the runtime is behind the index, using the uv that was present
+    And no Python was downloaded

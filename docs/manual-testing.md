@@ -266,7 +266,9 @@ Expected result:
   not do. Afterwards the data folder has no `tools` folder and the config folder
   has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
   or newer runtime these still resolve the package versions with `uv` and can
-  fetch the managed `uv` into the data folder, though never a Python.
+  fetch the managed `uv` into the data folder, and `uv` itself downloads a
+  Python to run the compile when the machine has none (into the `python` folder
+  of the data folder, or the one `UV_PYTHON_INSTALL_DIR` names).
   `rocm update --apply` on the same host does prepare the Python, since the
   install needs it.
 - The check `rocm` runs before other commands (at most every 12 hours) prints
@@ -274,12 +276,17 @@ Expected result:
   check on record (no `therock/startup-update-check.json` in the cache folder)
   and a file named `python3` on `PATH` that is not a working interpreter,
   `rocm runtimes list` prints only its own listing, and afterwards the data
-  folder has no `tools` folder and the config folder has no `config.json`. With
-  a ROCm 10 or newer runtime registered and no `uv` installed, the check does
-  not check it: the record reads `"status": "error"` and says the runtime needs
-  `uv`, and `rocm update` is what checks that runtime (and can fetch `uv` to do
-  it). With a `uv` installed, the check runs it once, for `uv pip compile`, and
-  the record carries a verdict.
+  folder has no `tools` folder and no `python` folder (or, where
+  `UV_PYTHON_INSTALL_DIR` names one, that folder holds nothing new), and the
+  config folder has no `config.json`. With a ROCm 10 or newer runtime registered
+  and no `uv` installed, the check does not check it: the record reads
+  `"status": "error"` and says the runtime needs `uv`, and `rocm update` is what
+  checks that runtime (and can fetch `uv` to do it). With a `uv` installed, the
+  check runs it once, for `uv pip compile`, and tells it not to download a
+  Python: where the machine has a Python the record carries a verdict, and
+  where it has none `uv` cannot read an environment and the record reads
+  `"status": "error"` with `uv`'s message ("No interpreter found"), with the
+  folders above still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails

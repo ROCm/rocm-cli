@@ -1053,6 +1053,7 @@ fn resolve_pip_runtime_from_index(
                 &requirements,
                 wheel_compatibility,
                 download_timeout_secs.map(|secs| secs.saturating_mul(4)),
+                uv.access.lets_uv_download_python(),
             )
             .context(ROCM_10_LOOKUP_FAILED)?;
             version_resolution_specs = Some(requirements);
@@ -1183,7 +1184,10 @@ const ROCM_10_LOOKUP_FAILED: &str = "Looking up the package versions for ROCm 10
 ///
 /// `uv` is passed in rather than acquired here, so what may fetch it is decided in
 /// one place ([`plan_version_resolution`]) and a preview can run this with a `uv`
-/// that is already present without being able to download another.
+/// that is already present without being able to download another. For the same
+/// reason `uv_may_download_python` is answered once, by
+/// [`UvAccess::lets_uv_download_python`]: a resolution that prepares no Python also
+/// keeps `uv` from downloading one.
 fn resolve_published_pip_package_versions(
     paths: &AppPaths,
     uv: &Path,
@@ -1191,11 +1195,13 @@ fn resolve_published_pip_package_versions(
     requirements: &[String],
     compatibility: &WheelCompatibility,
     download_timeout_secs: Option<u64>,
+    uv_may_download_python: bool,
 ) -> Result<TheRockPipPackageVersions> {
     let python_version = uv_python_version(compatibility)?;
     let python_platform = uv_python_platform(compatibility)?;
     let requirements = format!("{}\n", requirements.join("\n"));
-    let mut child = Command::new(uv)
+    let mut command = Command::new(uv);
+    command
         .args([
             "pip",
             "compile",
@@ -1212,14 +1218,19 @@ fn resolve_published_pip_package_versions(
         .envs(uv_command_env(paths))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to launch {} to look up the package metadata",
-                uv.display()
-            )
-        })?;
+        .stderr(Stdio::piped());
+    // The target Python is named by `--python-version`, but `uv` still looks for an
+    // interpreter to read the environment from, and with none installed it downloads
+    // one. A resolution that prepares no Python says so to `uv` as well.
+    if !uv_may_download_python {
+        command.env(rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV, "never");
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to launch {} to look up the package metadata",
+            uv.display()
+        )
+    })?;
     // ponytail: written before `wait_with_output_bounded` spawns its stdout/
     // stderr reader threads, so a child that fills its stdout pipe before this
     // write returns would deadlock outside the timeout below. `requirements`
@@ -2297,16 +2308,20 @@ mod tests {
         IndexServer::start(pages)
     }
 
-    /// A `uv` that logs its arguments, reads the requirements it is piped, and
-    /// answers `uv pip compile` with the ROCm 10 stack above.
+    /// A `uv` that logs its arguments, and the value of `UV_PYTHON_DOWNLOADS` it was
+    /// run with (`unset` when it was not), one line each per run in `uv-runs.log` and
+    /// `uv-python-downloads.log`, reads the requirements it is piped, and answers
+    /// `uv pip compile` with the ROCm 10 stack above.
     #[cfg(unix)]
     fn write_logging_uv(dir: &Path) -> (PathBuf, PathBuf) {
         let log = dir.join("uv-runs.log");
+        let downloads_log = dir.join("uv-python-downloads.log");
         let uv = dir.join("uv");
         std::fs::create_dir_all(dir).expect("create the uv folder");
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\ncat > /dev/null\nprintf '%s\\n' 'rocm==10.0.0' 'torch==2.10.0+rocm10.0.0' 'torchvision==0.25.0+rocm10.0.0' 'torchaudio==2.9.1+rocm10.0.0'\n",
-            log.display()
+            "#!/bin/sh\necho \"$@\" >> '{}'\necho \"${{UV_PYTHON_DOWNLOADS:-unset}}\" >> '{}'\ncat > /dev/null\nprintf '%s\\n' 'rocm==10.0.0' 'torch==2.10.0+rocm10.0.0' 'torchvision==0.25.0+rocm10.0.0' 'torchaudio==2.9.1+rocm10.0.0'\n",
+            log.display(),
+            downloads_log.display()
         );
         rocm_core::fake_executable::write_fake_executable(&uv, script)
             .expect("plant the stand-in uv");
@@ -2323,6 +2338,8 @@ mod tests {
         acquired: usize,
         /// The arguments `uv` was run with, one run per line.
         uv_runs: String,
+        /// What `UV_PYTHON_DOWNLOADS` held for each of those runs, one per line.
+        python_downloads: String,
         /// Whether the managed tools folder, where a download goes, exists.
         tools_folder: bool,
     }
@@ -2414,6 +2431,10 @@ mod tests {
             looked: looked.get(),
             acquired: acquired.get(),
             uv_runs: std::fs::read_to_string(&log).unwrap_or_default(),
+            python_downloads: std::fs::read_to_string(
+                log.with_file_name("uv-python-downloads.log"),
+            )
+            .unwrap_or_default(),
             tools_folder: rocm_core::managed_tools_dir(&paths.data_dir).exists(),
         };
         let _ = std::fs::remove_dir_all(&root);
@@ -2532,6 +2553,13 @@ mod tests {
         );
         assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
         assert!(run.uv_runs.starts_with("pip compile "), "{}", run.uv_runs);
+        // And it is told not to download a Python: with none installed `uv` would
+        // otherwise fetch one to run the compile, which a preview, and the check that
+        // runs ahead of other commands, must not do.
+        assert_eq!(
+            run.python_downloads, "never\n",
+            "a resolution that prepares no Python must keep uv from downloading one"
+        );
 
         // ROCm 10, a real install or an update: the managed uv is acquired, once,
         // whether or not one is present (acquiring is what finds an installed
@@ -2546,6 +2574,13 @@ mod tests {
                 "an install acquires uv, with one present: {uv_present}"
             );
             assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
+            // Whatever the environment running the test holds, passed on untouched.
+            let ambient = std::env::var("UV_PYTHON_DOWNLOADS").unwrap_or_else(|_| "unset".into());
+            assert_eq!(
+                run.python_downloads,
+                format!("{ambient}\n"),
+                "an install and an update leave uv's Python downloads as they were"
+            );
         }
         // A failed acquisition fails the resolution under the lookup sentence, with
         // the acquire failure as its cause, and no plan stands in for it.
