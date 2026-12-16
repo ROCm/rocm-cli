@@ -203,24 +203,9 @@ serve_timeout_secs = 90
 # published (HTTP 403), and its llama.cpp build had no ROCm 7.14 asset (HTTP
 # 404), so every tier of the alignment failed and the CLI reverted to the pinned
 # ROCm 7.13 backend. That broke runtime-16, which is `@requires-os:windows`.
-# serve-06 (`serve-large-model-inference`, ROCMAI-900), which serves a 35B
-# model, failed on the Windows lanes too, with Tensile frames in the service
-# log, and had a row of its own until the 2026-12-16 nightly (run 49732455107).
-# Both Windows jobs passed it there, the first nightly with Lemonade 2026.47.1 pinned.
-# The release job ran it on the same 10.2.0 SDK as the night before (run
-# 49477532671), where it failed on Lemonade 2026.44.1; the nightly job's SDK had
-# changed as well, so the release job is the clean comparison. What in 2026.47.1
-# stopped the crash is not identified, so the row was deleted rather than marked
-# `flaky`: a return of the crash is then an unexpected failure. It also means a
-# serve-06 that stalls on Windows waits the scenario's own `@serve-timeout`
-# again, twice while the run's relaunch budget is unspent (`relaunch_budget` in
-# tests/e2e-cucumber/tests/e2e/serving_steps.rs), which with the rest of the
-# lane's scenarios is more than the `timeout-minutes` of the
-# `e2e-gpu-nightly-strix-windows` job in .github/workflows/nightly.yml. On the
-# night before, the release job's crash was fast (`rocm serve` exited 1) and the
-# nightly job's was a stall. The test
-# `serve_06_expects_pass_on_native_windows_lemonade` in
-# tests/e2e-cucumber/src/expectation.rs fails if a row for it comes back, and
+# serve-06's row (ROCMAI-900) was deleted, so serve-06 waits the 2400s its own
+# `@serve-timeout` tag asks for. `serve_06_has_no_row_and_keeps_its_tag_timeout`
+# in tests/e2e-cucumber/src/expectation.rs fails if a row for it comes back;
 # `lemonade_alignment_row_applies_only_to_native_windows_with_lemonade` there
 # holds the runtime-16 row below.
 #

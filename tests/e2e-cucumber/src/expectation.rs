@@ -2692,13 +2692,18 @@ flaky = true
     /// has to be a deliberate decision, not a copy-paste: this test fails on any row
     /// for the id, whatever its ticket.
     #[test]
-    fn serve_06_expects_pass_on_native_windows_lemonade() {
+    fn serve_06_has_no_row_and_keeps_its_tag_timeout() {
         let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         let id = "serve-large-model-inference";
         let tags = feature_tags(include_str!("../features/model_serving.feature"), id);
         let scenario = ScenarioDecl::from_tags(&tags);
+        // The doc comment relies on all three: `@nightly` is why the scenario resolves
+        // with nightly included, `@requires-gpu` why it runs on the GPU hosts at all,
+        // and the serve timeout is what `serve_timeout_override` is held against.
         assert!(
-            scenario.serve_timeout_secs.is_some(),
+            tags.contains(&"@nightly")
+                && tags.contains(&"@requires-gpu")
+                && scenario.serve_timeout_secs.is_some(),
             "serve-06's tags are not what this test expects: {tags:?}"
         );
         let nightly = Included {
@@ -2719,7 +2724,7 @@ flaky = true
         }
         assert!(
             matrix.entries_for(id).is_empty(),
-            "serve-06 has no row left; a new one needs a ticket and a reason, and this test edited"
+            "serve-06 has no row left; a new one needs a ticket and a reason"
         );
     }
 
