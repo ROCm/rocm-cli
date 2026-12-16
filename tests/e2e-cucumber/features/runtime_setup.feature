@@ -904,8 +904,10 @@ Feature: Runtime configuration
   #
   # `fake-uv` fails every command here, so the Python step is the first thing the
   # install asks of it; the pip index fixture lets the install get that far. Linux only,
-  # for the same empty-`PATH` host as uninstall-28. The wording is also unit-tested on
-  # every platform in `apps/rocm/src/therock/python.rs`.
+  # for the same empty-`PATH` host as uninstall-28. The wording is also unit-tested in
+  # `apps/rocm/src/therock/python.rs`, on Unix hosts only: that test is `cfg(unix)`
+  # because its stand-in `uv` is a shell script, so no test of this message runs on
+  # Windows.
   @id:runtime-install-sdk-python-failure-names-the-step @requires-os:linux
   Scenario: runtime-40 - An SDK install whose managed Python cannot be prepared says which step failed and leaves nothing behind
     Given a canonical release pip index fixture
@@ -929,7 +931,9 @@ Feature: Runtime configuration
   # no Python, as runtime-27 shows with a uv that answers.
   #
   # Linux only, for the same empty-`PATH` host as runtime-27. The wording is also
-  # unit-tested on every platform in `apps/rocm/src/therock/resolve/wheel.rs`.
+  # unit-tested in `apps/rocm/src/therock/resolve/wheel.rs`, on Unix hosts only: that
+  # test is `cfg(unix)` because its stand-in `uv` is a shell script, so no test of
+  # this message runs on Windows.
   @id:runtime-install-rocm-10-lookup-failure-names-the-lookup @requires-os:linux
   Scenario: runtime-41 - A failed package lookup for ROCm 10 and newer says what it was looking up in words
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
