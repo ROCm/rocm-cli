@@ -11,7 +11,8 @@
 //! `dispatch()`.
 //!
 //! This module owns: reading and liveness-refreshing the on-disk managed-service
-//! registry (`load_managed_services`, `refresh_managed_service_runtime_liveness`,
+//! registry (`load_managed_services`, `read_managed_service_records`, which reads
+//! the records without refreshing them, `refresh_managed_service_runtime_liveness`,
 //! `recorded_service_pids`, `settle_pending_stop_key_cleanup`), the idempotency
 //! guard that finds an already-live service for a given engine+model
 //! (`existing_live_managed_service_in`, and the records-in-hand match rule
@@ -455,7 +456,12 @@ pub(crate) fn local_server_sidebar_status(counts: &ManagedServiceSidebarCounts) 
     }
 }
 
-pub(crate) fn load_managed_services(paths: &AppPaths) -> Result<Vec<ManagedServiceRecord>> {
+/// The managed-service records as they are on disk, newest first, with no
+/// liveness refresh: nothing is probed and nothing is written back. For a caller
+/// that only asks which records are live and holds the launch lock while it
+/// does; `ManagedServiceRecord::is_live` says what a record read this way can
+/// be stale about.
+pub(crate) fn read_managed_service_records(paths: &AppPaths) -> Result<Vec<ManagedServiceRecord>> {
     let services_dir = paths.services_dir();
     if !services_dir.is_dir() {
         return Ok(Vec::new());
@@ -474,16 +480,23 @@ pub(crate) fn load_managed_services(paths: &AppPaths) -> Result<Vec<ManagedServi
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         if let Ok(mut record) = serde_json::from_slice::<ManagedServiceRecord>(&bytes) {
             record.normalize_paths_for_host();
-            let refreshed_from_engine = record.refresh_from_engine_state().unwrap_or(false);
-            let refreshed_liveness = refresh_managed_service_runtime_liveness(paths, &mut record);
-            if refreshed_from_engine || refreshed_liveness {
-                let _ = record.write();
-            }
             records.push(record);
         }
     }
 
     records.sort_by_key(|record| std::cmp::Reverse(record.created_at_unix_ms));
+    Ok(records)
+}
+
+pub(crate) fn load_managed_services(paths: &AppPaths) -> Result<Vec<ManagedServiceRecord>> {
+    let mut records = read_managed_service_records(paths)?;
+    for record in &mut records {
+        let refreshed_from_engine = record.refresh_from_engine_state().unwrap_or(false);
+        let refreshed_liveness = refresh_managed_service_runtime_liveness(paths, record);
+        if refreshed_from_engine || refreshed_liveness {
+            let _ = record.write();
+        }
+    }
     Ok(records)
 }
 
