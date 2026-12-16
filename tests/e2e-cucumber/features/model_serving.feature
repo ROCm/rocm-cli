@@ -1587,3 +1587,16 @@ Feature: Model serving
     Given a served model that has not reported a backend ROCm version
     When the user lists running services
     Then the list names no ROCm version for that server's backend
+
+  # After a backend fallback the version a server's backend was built for can differ
+  # from the active runtime's, and the user is told where to compare the two: the help
+  # of `rocm serve` and of `rocm services list` both say so and name `rocm runtimes
+  # list`. A help line that points at a command is only advice if that command exists
+  # and answers, so the scenario runs it and reads the active runtime off its output.
+  # That the listing marks the active runtime itself is runtime-lifecycle-27's.
+  @id:serve-backend-rocm-help-points-at-the-runtime-list
+  Scenario: serve-91 - The help for a server's backend ROCm version says where to compare it with the active runtime
+    When the user reads the help of the serve and services list commands
+    Then both helps say the backend ROCm version can differ from the active runtime's
+    And both helps name the runtime list as where the active runtime is shown
+    And the runtime list the helps name runs and says which runtime is active

@@ -465,7 +465,11 @@ pub(crate) enum ServicesCommand {
     /// (Lemonade's ROCm backend does) also has a `backend ROCm:` line. It is
     /// read from the stored record, not asked of the server, so it costs nothing
     /// and `--json` carries it as `backend_rocm_version`; a server that has
-    /// reported none has neither.
+    /// reported none has neither. The version is the one the backend was built
+    /// for: the active runtime's after a successful alignment, and Lemonade's own
+    /// pin when the alignment failed and `rocm serve` fell back to it, so after a
+    /// fallback it can differ from the active runtime's. `rocm runtimes list`
+    /// shows each runtime's version and which one is active.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]

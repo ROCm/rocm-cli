@@ -620,6 +620,10 @@ rocm model --verbose"
     /// engine reports, and, where the engine reports it, the ROCm version of that
     /// backend). The device line is read back from the running server, so it
     /// is omitted until the engine can say; `rocm services list` shows it once known.
+    /// The summary's `backend ROCm` row is read from the service's record and shown
+    /// by `rocm services list` as its `backend ROCm:` line; after a fallback it
+    /// names Lemonade's own pinned version, which can differ from the active
+    /// runtime's (`rocm runtimes list` shows which runtime is active).
     /// A wait that fails
     /// while the server is still running names `rocm logs` and `rocm services stop`
     /// instead of a finished "not ready" summary. Use --verbose to stream engine
