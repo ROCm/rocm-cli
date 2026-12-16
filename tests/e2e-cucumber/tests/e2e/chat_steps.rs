@@ -983,8 +983,14 @@ fn endpoint_of(record: &Value) -> Option<String> {
 /// log (copied into the results folder), the router's health and the processes
 /// at that moment.
 ///
-/// Every step of the assistant's live scenario that can fail after the service
-/// started ends here. The service's log is deleted with the scenario's temporary
+/// The failures of the assistant's live scenario (chat-40) after the serve step
+/// end here: `built_in_assistant_record` (a failed service, a listing that cannot
+/// be read, a timeout), `built_in_assistant_record_is_a_gpu_required_lemonade_server`,
+/// `lemonade_reports_the_assistant_loaded_on_a_gpu_backend` (a record with no
+/// endpoint, a timeout), `user_sends_a_tools_chat_to_the_built_in_assistant` and
+/// `the_reply_is_the_local_assistants`. The serve step collects the same
+/// evidence itself (`serve_and_wait`), and the mock scenarios chat-41 and chat-42
+/// start no service. The service's log is deleted with the scenario's temporary
 /// folder when teardown stops the service, so a failure that quotes only what
 /// the client saw loses what tells a slow generation from a crashed server
 /// (see [`crate::chat_failure_report`]).
@@ -1068,11 +1074,11 @@ async fn built_in_assistant_record_is_a_gpu_required_lemonade_server(world: &mut
 #[then("the lemonade server reports the built-in assistant's model loaded on a GPU backend")]
 async fn lemonade_reports_the_assistant_loaded_on_a_gpu_backend(world: &mut E2eWorld) {
     let record = built_in_assistant_record(world).await;
-    let endpoint = record
-        .get("endpoint_url")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("the service record names no endpoint:\n{record}"));
-    let root = api_root(endpoint);
+    let Some(endpoint) = endpoint_of(&record) else {
+        let headline = format!("the service record names no endpoint:\n{record}");
+        panic!("{}", assistant_failure(world, headline, None).await);
+    };
+    let root = api_root(&endpoint);
     // The model is matched by the id it was served under, not by the `qwen`
     // alias, which any Qwen model's name would also contain.
     let mut names = vec![BUILTIN_ASSISTANT_MODEL_ID];
