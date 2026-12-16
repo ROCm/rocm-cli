@@ -19,7 +19,7 @@
 //! job leaves nothing for teardown to do.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cucumber::{then, when};
 use e2e_cucumber::comfyui_gpu::{
@@ -27,6 +27,7 @@ use e2e_cucumber::comfyui_gpu::{
     CatWorkflow, PromptProgress,
 };
 use e2e_cucumber::polled_deadline::{PolledDeadline, RetryTiming};
+use rocm_core::step_progress::StepProgress;
 use serde_json::{Value, json};
 
 use crate::E2eWorld;
@@ -109,10 +110,14 @@ async fn http_json(
 /// Repeat `attempt` every [`POLL`] until it returns `Some`, counting only the
 /// time this step was polled (see `polled_deadline`). `what` names the wait in
 /// the failure, with the last thing `attempt` reported it was missing.
+///
+/// A wait of minutes prints a line after every eight seconds of silence, so the
+/// nightly log shows it is waiting and for what.
 async fn poll_until<T, Fut>(timeout: Duration, what: &str, mut attempt: impl FnMut() -> Fut) -> T
 where
     Fut: std::future::Future<Output = Result<T, String>>,
 {
+    let _heartbeat = StepProgress::start(&format!("comfyui-24: waiting for {what}"));
     let mut deadline = PolledDeadline::start(RetryTiming {
         timeout,
         resend_interval: POLL,
@@ -187,18 +192,20 @@ async fn place_the_checkpoint(world: &mut E2eWorld) {
 /// accepts the connection and never answers, which no connect timeout does.
 ///
 /// The downloader blocks, so it runs on a blocking thread and does not hold the
-/// one thread every concurrent scenario is polled on. Its progress reports every
-/// five seconds, because the file is about two gigabytes and a silent step looks
-/// hung. `rocm-core` is used here, in the test target, where `cargo xtask
-/// check-crate-edges` allows it as a dev-dependency; the library module
-/// `comfyui_gpu` holds the bounds as plain data for that reason.
+/// one thread every concurrent scenario is polled on. It reports through a
+/// `StepProgress`, which writes a progress line every few seconds while bytes
+/// arrive and a heartbeat line after every eight seconds of silence, because the
+/// file is about two gigabytes and an attempt that gets no answer would
+/// otherwise leave the log silent for ten minutes. `rocm-core` is used here, in
+/// the test target, where `cargo xtask check-crate-edges` allows it as a
+/// dev-dependency; the library module `comfyui_gpu` holds the bounds as plain
+/// data for that reason.
 async fn download_checkpoint(path: &Path) {
     let bounds = CHECKPOINT_DOWNLOAD;
     let destination = path.to_owned();
-    let mebibytes = |bytes: u64| bytes / (1024 * 1024);
     eprintln!(
         "comfyui-24: downloading the checkpoint ({} MiB expected)",
-        mebibytes(bounds.expected_len)
+        bounds.expected_len / (1024 * 1024)
     );
     tokio::task::spawn_blocking(move || {
         let request = rocm_core::DownloadRequest {
@@ -206,17 +213,11 @@ async fn download_checkpoint(path: &Path) {
             expected_len: Some(bounds.expected_len),
             ..rocm_core::DownloadRequest::new(bounds.url, &destination, bounds.timeout)
         };
-        let mut last_report = Instant::now();
-        rocm_core::download_file_streaming_with_progress(&request, &mut |written, _| {
-            if last_report.elapsed() >= Duration::from_secs(5) {
-                eprintln!(
-                    "comfyui-24: checkpoint download {} MiB of {} MiB",
-                    mebibytes(written),
-                    mebibytes(bounds.expected_len)
-                );
-                last_report = Instant::now();
-            }
-        })
+        let progress = StepProgress::start("comfyui-24: checkpoint download");
+        rocm_core::download_file_streaming_with_progress(
+            &request,
+            &mut progress.download_callback(Some(CHECKPOINT_NAME)),
+        )
     })
     .await
     .unwrap_or_else(|e| panic!("the checkpoint download thread failed: {e}"))
@@ -245,7 +246,11 @@ async fn start_comfyui(world: &mut E2eWorld) {
     let port = free_port();
     let args = comfyui_gpu::start_args(HOST, port);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `start` waits up to three minutes for ComfyUI to answer, with nothing to
+    // print until it does.
+    let heartbeat = StepProgress::start("comfyui-24: rocm comfyui start");
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
+    drop(heartbeat);
     // Recorded before anything is asserted, so a failing step below still has
     // teardown end the process `start` left running.
     world.comfyui_gpu_port = Some(port);

@@ -972,12 +972,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_server_that_never_answers_cannot_hold_the_shared_download_past_its_deadlines() {
-        // What `download_checkpoint` relies on: the shared downloader gives up on
-        // a server that accepts and stays silent once its per-attempt timeout
-        // has passed, tries again, stops after its attempts, and publishes
-        // nothing. The step's own timeout is the same field at a larger value.
+    /// A writer into a buffer the test reads afterwards.
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What one download from a silent server did.
+    struct SilentDownload {
+        failed: bool,
+        took: Duration,
+        left: Vec<std::ffi::OsString>,
+    }
+
+    /// Download from a server that accepts and never answers, as the step does:
+    /// the shared downloader with a per-attempt timeout of half a second, its
+    /// attempts, and nothing published. With a `sink` the download reports
+    /// through a `StepProgress` that writes there with a short heartbeat, the way
+    /// the step reports through one on stderr with the default timing; without
+    /// one its callback ignores every reading, as the step's first callback did
+    /// before a silent attempt had nothing to say.
+    fn download_from_silent_server(
+        sink: Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>>,
+    ) -> SilentDownload {
         let server = SilentServer::start();
         let dir = tempfile::tempdir().unwrap();
         let destination = dir.path().join(CHECKPOINT_NAME);
@@ -986,7 +1011,7 @@ mod tests {
         let attempts = rocm_core::DOWNLOAD_MAX_ATTEMPTS;
         // The backoff between attempts is a few seconds at most.
         let limit = timeout * attempts + Duration::from_secs(15);
-        // On its own thread, so a download that is not bounded fails this test
+        // On its own thread, so a download that is not bounded fails the test
         // at `limit` instead of holding the whole test run.
         let (sender, receiver) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
@@ -996,8 +1021,24 @@ mod tests {
                 max_bytes: Some(CHECKPOINT_SIZE_BYTES),
                 ..rocm_core::DownloadRequest::new(&url, &destination, timeout)
             };
-            let outcome =
-                rocm_core::download_file_streaming_with_progress(&request, &mut |_, _| {});
+            let progress = sink.map(|sink| {
+                rocm_core::step_progress::StepProgress::start_with(
+                    "checkpoint download",
+                    rocm_core::step_progress::ProgressConfig {
+                        heartbeat_period: Duration::from_millis(300),
+                        min_progress_interval: Duration::from_millis(300),
+                    },
+                    Box::new(SharedBuf(sink)),
+                )
+            });
+            let outcome = match &progress {
+                Some(progress) => rocm_core::download_file_streaming_with_progress(
+                    &request,
+                    &mut progress.download_callback(Some(CHECKPOINT_NAME)),
+                ),
+                None => rocm_core::download_file_streaming_with_progress(&request, &mut |_, _| {}),
+            };
+            drop(progress);
             let _ = sender.send(outcome.is_err());
         });
         let failed = receiver
@@ -1005,16 +1046,111 @@ mod tests {
             .unwrap_or_else(|_| panic!("a silent server still held the download after {limit:?}"));
         let took = started.elapsed();
         eprintln!("a silent server held the shared download for {took:?} (timeout {timeout:?})");
-        assert!(failed, "a download from a silent server succeeded");
-        assert!(
-            took >= timeout * attempts,
-            "gave up after {took:?}, before {attempts} attempts of {timeout:?} had timed out"
-        );
-        let left: Vec<_> = std::fs::read_dir(dir.path())
+        let left = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert!(left.is_empty(), "the failed download left {left:?} behind");
+        SilentDownload { failed, took, left }
+    }
+
+    #[test]
+    fn a_server_that_never_answers_cannot_hold_the_shared_download_past_its_deadlines() {
+        // What `download_checkpoint` relies on: the shared downloader gives up on
+        // a server that accepts and stays silent once its per-attempt timeout
+        // has passed, tries again, stops after its attempts, and publishes
+        // nothing. The step's own timeout is the same field at a larger value.
+        let download = download_from_silent_server(None);
+        assert!(download.failed, "a download from a silent server succeeded");
+        let (timeout, attempts) = (Duration::from_millis(500), rocm_core::DOWNLOAD_MAX_ATTEMPTS);
+        assert!(
+            download.took >= timeout * attempts,
+            "gave up after {:?}, before {attempts} attempts of {timeout:?} had timed out",
+            download.took
+        );
+        assert!(
+            download.left.is_empty(),
+            "the failed download left {:?} behind",
+            download.left
+        );
+    }
+
+    #[test]
+    fn a_silent_download_keeps_printing_heartbeat_lines() {
+        // The callback the shared downloader calls only runs when bytes arrive,
+        // and a server that never answers sends none, so a callback that only
+        // reports readings leaves the log silent for every attempt. A
+        // `StepProgress` speaks on its own after a silence.
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let download = download_from_silent_server(Some(std::sync::Arc::clone(&sink)));
+        assert!(download.failed);
+        let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        eprintln!(
+            "heartbeat output during {:?} of silence:\n{text}",
+            download.took
+        );
+        let beats = text
+            .lines()
+            .filter(|line| line.starts_with("checkpoint download still running"))
+            .count();
+        assert!(
+            beats >= 3,
+            "a silent download printed {beats} heartbeat lines in {:?}:\n{text}",
+            download.took
+        );
+    }
+
+    #[test]
+    fn a_download_that_delivers_bytes_prints_progress_lines() {
+        // The other half of the reporting: while bytes arrive the callback the
+        // shared downloader calls turns each reading into a progress line, the
+        // first at once. A download that ends in well under the heartbeat
+        // period has no heartbeat to rely on, so only the callback can make the
+        // line this test looks for.
+        use std::io::{Read, Write};
+        let body = vec![7_u8; 4096];
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = socket.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(&served).unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join(CHECKPOINT_NAME);
+        let url = format!("http://127.0.0.1:{port}/checkpoint");
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress = rocm_core::step_progress::StepProgress::start_with(
+            "checkpoint download",
+            rocm_core::step_progress::ProgressConfig::default(),
+            Box::new(SharedBuf(std::sync::Arc::clone(&sink))),
+        );
+        let request = rocm_core::DownloadRequest {
+            expected_len: Some(4096),
+            max_bytes: Some(4096),
+            ..rocm_core::DownloadRequest::new(&url, &destination, Duration::from_secs(30))
+        };
+        let outcome = rocm_core::download_file_streaming_with_progress(
+            &request,
+            &mut progress.download_callback(Some(CHECKPOINT_NAME)),
+        );
+        drop(progress);
+        server.join().unwrap();
+        outcome.unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), body);
+        let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+        eprintln!("progress output of a short download:\n{text}");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(&format!("checkpoint download: {CHECKPOINT_NAME}"))),
+            "no progress line for the file in:\n{text}"
+        );
     }
 
     #[test]

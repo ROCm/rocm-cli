@@ -682,6 +682,10 @@ async fn plant_two_ready_runtimes(world: &mut E2eWorld) {
 
 #[when("the user installs ComfyUI without choosing a runtime")]
 async fn install_comfyui_without_runtime(world: &mut E2eWorld) {
+    // On a real runtime this installs ComfyUI's dependencies and takes minutes;
+    // the heartbeat speaks only after eight seconds of silence, so the quick
+    // installs against a planted runtime print nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm comfyui install");
     let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -2599,6 +2603,11 @@ async fn setup_isolated_runtime(world: &mut E2eWorld) {
     // throwaway runtime prefix. The runtime lands under the World's per-scenario
     // data dir (only the download caches are shared), so a plain `install sdk` here
     // lands in this scenario's own tree.
+    //
+    // A multi-gigabyte install the step waits for with nothing to print: the
+    // heartbeat tells the nightly log it is still running, after eight seconds
+    // of silence and not before, so a quick install prints nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm install sdk --yes");
     crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
 }
 
