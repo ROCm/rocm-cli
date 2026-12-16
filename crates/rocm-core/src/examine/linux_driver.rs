@@ -122,7 +122,13 @@ pub(super) fn line_blacklists_amdgpu(line: &str) -> bool {
     let Some(rest) = rest.strip_prefix("blacklist") else {
         return false;
     };
-    let rest = rest.trim_start();
+    // `\s+`: modprobe reads `blacklistamdgpu` as one unknown word, not as the
+    // directive, so the directive must be followed by whitespace.
+    let after_directive = rest.trim_start();
+    if after_directive.len() == rest.len() {
+        return false;
+    }
+    let rest = after_directive;
     rest == "amdgpu"
         || rest.strip_prefix("amdgpu").is_some_and(|tail| {
             tail.is_empty() || !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -253,6 +259,11 @@ mod tests {
         assert!(line_blacklists_amdgpu("  blacklist   amdgpu"));
         assert!(!line_blacklists_amdgpu("blacklist amdgpufoo"));
         assert!(!line_blacklists_amdgpu("# blacklist amdgpu"));
+        // #506: no whitespace after the directive is not the directive.
+        assert!(!line_blacklists_amdgpu("blacklistamdgpu"));
+        assert!(!line_blacklists_amdgpu("  blacklistamdgpu # why"));
+        assert!(!line_blacklists_amdgpu("blacklist"));
+        assert!(line_blacklists_amdgpu("blacklist\tamdgpu"));
     }
 
     #[test]
