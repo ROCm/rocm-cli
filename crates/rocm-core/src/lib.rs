@@ -113,7 +113,8 @@ pub use binary_paths::{
 };
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
 pub use command_capture::{
-    CommandCapture, CommandOutcome, command_capture_text, run_rocm_capture_with_env,
+    CommandCapture, CommandOutcome, command_capture_text, run_program_capture_with_env,
+    run_rocm_capture_with_env,
 };
 pub use config::{
     AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
