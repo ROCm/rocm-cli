@@ -392,12 +392,13 @@ Feature: TheRock "next" ROCm 10 install layout
     Then the preview resolves the ROCm 10 tarball catalog behind the proxy
     And the preview selects the real tarball artifact
 
-  # The startup update check runs ahead of almost every command, with its own
-  # 2 second network budget for each request. Choosing the ROCm 10 package
-  # versions is the one step of it that can fetch `uv`, and that download is not
-  # bounded by the budget, so a host with no `uv` made an unrelated command wait
-  # for it. The check goes without: it records that it needs `uv` and the command
-  # runs undelayed. `rocm update` remains where `uv` is fetched for an update.
+  # The startup update check runs ahead of almost every command, with a 2 second
+  # limit on each request it makes to a package index. Choosing the ROCm 10
+  # package versions is the one step of it that can fetch `uv`, and that download
+  # is not bounded by those limits, so a host with no `uv` made an unrelated
+  # command wait for the download. The check goes without: it records that it needs
+  # `uv` and the command carries on after the few index requests that come first.
+  # `rocm update` remains where `uv` is fetched for an update.
   @id:therock-next-25-startup-update-check-never-downloads-uv @requires-os:linux
   Scenario: therock-next-25 - A command run on a host with a ROCm 10 runtime and no uv does not wait for the startup update check to download one
     Given a canonical release pip index fixture and a ROCm 10 pip index fixture
