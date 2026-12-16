@@ -460,6 +460,16 @@ pub(crate) enum ServicesCommand {
     /// however many servers are listed), and a server that does not answer in
     /// time simply has no device line. `--json` asks nothing and carries no
     /// device field: it is the stored records, returned as fast as before.
+    ///
+    /// A server whose engine has reported the ROCm version it pinned for its backend
+    /// (Lemonade's ROCm backend does) also has a `backend ROCm:` line. It is
+    /// read from the stored record, not asked of the server, so it costs nothing
+    /// and `--json` carries it as `backend_rocm_version`; a server that has
+    /// reported none has neither. The version is the one the backend was built
+    /// for: the active runtime's after a successful alignment, and Lemonade's own
+    /// pin when the alignment failed and `rocm serve` fell back to it, so after a
+    /// fallback it can differ from the active runtime's. `rocm runtimes list`
+    /// shows each runtime's version and which one is active.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]

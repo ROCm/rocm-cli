@@ -30,6 +30,8 @@ mod e2e_report;
 mod engine_stdio_client_contract;
 mod env_mutation_contract;
 mod eval_fixtures;
+mod gpu_rerun_rate;
+mod host_baseline_contract;
 mod lychee;
 mod manifest;
 mod module_size;
@@ -58,6 +60,7 @@ mod verify_dist_archive;
 mod verify_dist_trust;
 mod verify_pinned_keys;
 mod vllm_route_check;
+mod wheel;
 mod workflow_contract;
 mod xfail_hint;
 
@@ -387,6 +390,16 @@ pub(crate) enum Command {
     /// baseline, and a rise in the latest is a lower bound. Sends and files
     /// nothing. Counts are reports, not people.
     ReportRollup(report_rollup::Args),
+    /// Print the share of merge-queue entries in which a GPU lane was re-run,
+    /// against the 5% target, from the GitHub Actions API through `gh`.
+    ///
+    /// An entry is a `merge_group` run of `ci.yml`; a re-run is a job of
+    /// `e2e-selfhosted.yml` named `E2E tests (...)` that ran again on an
+    /// attempt above 1 (not skipped, and not a copy GitHub carries over from
+    /// an earlier attempt). Also prints how many entries had a GPU lane fail
+    /// on its first attempt and how many are still in progress.
+    /// Reads and prints only; never a gate, and exits 0 whatever the rate.
+    GpuRerunRate(gpu_rerun_rate::Args),
     /// Compute a mechanical GO/NO-GO release-readiness verdict and status
     /// table from the nightly build/E2E results and commits since the last
     /// release tag, plus the categorized facts an LLM narrative step drafts
@@ -413,9 +426,9 @@ pub(crate) enum Command {
         /// That job already fails if any E2E lane that ran didn't upload its
         /// `report.json` (preflight failure, timeout, runner loss), which would
         /// otherwise just vanish from the consolidated E2E report's totals,
-        /// reading as zero failures. Gating on this job's result (rather than
-        /// each lane job's own `continue-on-error`-masked result, which is
-        /// always `success`) covers every lane, present and future, for free.
+        /// reading as zero failures. Gating on this job's result covers every
+        /// lane, present and future, with no second copy of the lane list. The
+        /// lane jobs' own results are not read.
         /// Caveat: a re-run can pass on an earlier attempt's artifact, so this
         /// can miss a lane.
         #[arg(long)]
@@ -495,6 +508,10 @@ pub(crate) enum Command {
         #[arg(long = "family")]
         families: Vec<String>,
     },
+    /// Build the `rocm-cli` PyPI wheel from already-built `rocm` and `rocmd`
+    /// binaries, or check a built Linux wheel's `manylinux` tag with
+    /// `auditwheel`. Never invokes cargo.
+    Wheel(wheel::WheelArgs),
     /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
     /// too, so this also covers syntax).
     PowershellLint {
@@ -617,6 +634,7 @@ fn run() -> Result<()> {
         } => e2e_report::run(&artifacts_dir, &html_out)?,
         Command::E2eQueueImport(args) => e2e_queue_import::run(&args)?,
         Command::ReportRollup(args) => report_rollup::run(&args)?,
+        Command::GpuRerunRate(args) => gpu_rerun_rate::run(&args)?,
         Command::ReleaseReadiness {
             since_tag,
             e2e_report,
@@ -658,6 +676,7 @@ fn run() -> Result<()> {
             &channels,
             &families,
         )?,
+        Command::Wheel(args) => wheel::run(&args)?,
         Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
         Command::XfailHint {
             title,

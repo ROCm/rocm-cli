@@ -380,7 +380,17 @@ Follow these steps:
 
    - `active_runtime_status`: `ready` means a managed ROCm runtime is already
      active, so you can skip step 3. `unset` means no managed ROCm runtime is
-     installed yet, so continue with step 3.
+     active yet, so continue with step 3. Any other value means a runtime is
+     recorded but can't be used:
+     - `unusable (<reason>)` gives the reason the runtime fails ROCm CLI's
+       check. Continue with step 3 to install a runtime that replaces it.
+     - `missing_manifest` means the manifest of the configured runtime is
+       missing. Continue with step 3 to install a runtime that replaces it.
+     - `ambiguous_runtime_id` means the default runtime ID matches more than one
+       installed runtime. Run `rocm runtimes activate <runtime_key>` with one of
+       the keys on the `active_runtime_matches` line.
+
+     `rocm runtimes list` shows each installed runtime and its status.
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
 
@@ -2236,6 +2246,18 @@ per second). The device is read back from the running engine, so it is that
 engine's own account of the backend it was launched on rather than an
 independent measurement of the hardware. `rocm services` reports the same
 `device` for each running service.
+
+When the engine reports the ROCm version it pinned for its GPU backend, the
+summary adds a `backend ROCm` row naming it, `rocm services list` shows the same
+version on a `backend ROCm:` line, and the dashboard's instance detail names it
+too. Lemonade reports it for its ROCm backend, as the version its pin named when the
+server became ready. That is the active ROCm runtime's version after a successful
+alignment, and the version Lemonade pins when the alignment failed and `rocm serve`
+fell back to the pinned backend, so a fallback is stated rather than assumed away.
+Every start of the server reports its own, and a later reinstall does not change what
+a running server shows. A restart clears the old value, and the new one is picked up
+by the next `rocm` command that reads the server (`rocm serve`, `rocm services`), so
+the dashboard can show none for a restarted or recovered server until then.
 
 On an interactive terminal, if the smoke test cannot complete, the summary is
 headed `(smoke test failed)`, shows the status as `started, smoke test failed`

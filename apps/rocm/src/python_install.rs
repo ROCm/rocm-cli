@@ -4,7 +4,7 @@
 
 //! Whether the running `rocm` was put there by a Python package manager.
 //!
-//! `rocm-cli` is also published as a wheel (see `scripts/build_wheel.py`) that
+//! `rocm-cli` is also published as a wheel (see `xtask/src/wheel.rs`) that
 //! installs the real `rocm` and `rocmd` executables into a Python environment's
 //! `bin` (Linux) or `Scripts` (Windows) folder. `rocm uninstall` removes every
 //! `rocm*` file beside the running executable, which inside such an
