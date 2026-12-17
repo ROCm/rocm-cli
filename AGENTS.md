@@ -249,16 +249,49 @@ intent, rules and how a user or an agent uses the product, and names the owner
 of any detail the owner holds exactly (a figure, a name or version, the list of
 flags, which job runs a check). Do not add text whose only job is to restate
 such a detail, or a test whose only job is to hold a copy of it against its
-owner (a helper function copied across crates is §6's case, whose test is
+owner (a copy of a helper function that has to stay is §6's case, whose test is
 wanted): the copy drifts from what runs with nothing to notice, and the test
 keeps it alive by making every change to the owner edit it too. When a change
 leaves such a copy wrong, delete it and any assertion whose only job is to hold
-it, and name the owner (§8 says what deleting a test owes), except the copies
-and tests §7 describes, which stay and are corrected in the same change until a
-change removes them on purpose. A copy that has to stay names its owner beside
-it. Text with another job is not such a copy, whichever document holds it: a
-step that tells a user what to run, or a statement of what a file is for, is
-corrected in the same change that makes it wrong, never in a follow-up.
+it, and name the owner (§8 says what deleting a test owes), except the
+transitional copies below. A copy that has to stay names its owner beside it; a
+README names it by the command or setting a user knows, never a source symbol
+(the README bullet below). Text with another job is not such a copy, whichever
+document holds it: a step that tells a user what to run, or a statement of what
+a file is for, is corrected in the same change that makes it wrong, never in a
+follow-up.
+
+**Transitional copies.** Copies held against their owner by a test exist today.
+This paragraph governs them over the delete clause above until a change removes
+them, and goes with them. Each stays: a change that makes one wrong corrects it
+in that same change and keeps its test passing, and a change that touches one
+names its owner beside it. Unless its bullet below says otherwise, a change may
+remove one and its test (§8's rule on deleting a test applies), and none is
+required to. The ban on adding more applies as to any copy. The examples are not the full list:
+
+- the [reference.md](skills/rocm-doctor/reference.md) table and the
+  [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
+  fixture bullet describes: they stay until ROCMAI-1822 decides on them
+- the tests in [cli.rs](apps/rocm/src/cli.rs),
+  [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
+  [service_control.rs](apps/rocm/src/service_control.rs) and
+  [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
+  [manual-testing.md](docs/manual-testing.md) sentence to help text or a
+  constant: ROCMAI-1885 removes each or states why it stays
+- the tool-version pins in [CONTRIBUTING.md](CONTRIBUTING.md) and
+  [MANIFEST.md](MANIFEST.md), which
+  `pinned_tool_versions_match_across_docs_and_workflows` in
+  [workflow_contract.rs](xtask/src/workflow_contract.rs) and
+  `pinned_version_matches_ci_and_contributing` in
+  [lychee.rs](xtask/src/lychee.rs) hold to the workflows and to the version
+  constants in xtask
+- the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
+  in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
+  the workflows declare
+
+The pin tests also tie a workflow to a Rust constant (`ci.yml` to
+`ABOUT_VERSION`, say). That is not a transitional copy but §3's case, where
+neither side can read the other.
 
 For the docs, PR text and commit messages a change touches or owes:
 
@@ -434,7 +467,8 @@ on two counts, and both change how you edit it:
   addition is in a release when its pull request is in that tag's history, so
   look for its number there (`git log <tag> --grep='(#<n>)'`) and not with
   `git tag --contains`: releases are cut from `release/vX.Y.Z` by cherry-picking,
-  so the commit that merged to `main` is in no tag.
+  so the commit that merged to `main` is in no tag. §5's transitional copies
+  include the table and these sentences.
 
 Files in the folder carry no license header; [licenserc.toml](licenserc.toml)
 says why, and where the licence is stated instead.
@@ -446,28 +480,6 @@ These checks cover it, and they cover different things:
   say what it checks and how to reproduce it locally.
 - **`rocm_doctor_skill.feature`** — whether the prose still describes the
   binary, as above.
-
-Copies held against their owner by a test exist today, and this section
-governs them over §5 until a change removes them: each stays, a change that
-makes one wrong corrects it in that same change, and its test stays passing.
-§5 bars adding more of them. The examples below are not the full list, and
-this paragraph goes with the copies:
-
-- the [reference.md](skills/rocm-doctor/reference.md) table and the
-  [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that the `reference.md`
-  fixture bullet above describes: ROCMAI-1822 decides on them
-- the tests in [cli.rs](apps/rocm/src/cli.rs),
-  [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
-  [service_control.rs](apps/rocm/src/service_control.rs) and
-  [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
-  [manual-testing.md](docs/manual-testing.md) sentence to help text or a constant:
-  ROCMAI-1885 removes each or states why it stays
-- the tool-version pins in [CONTRIBUTING.md](CONTRIBUTING.md) and
-  [MANIFEST.md](MANIFEST.md), which
-  `pinned_tool_versions_match_across_docs_and_workflows` in
-  [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the workflows
-  and `ABOUT_VERSION`, and what the other docs in `XTASK_READ_DOCS` in
-  [affected.rs](xtask/src/affected.rs) carry for an xtask test to read
 
 ## 8) Verification: Hooks And CI Gate
 
