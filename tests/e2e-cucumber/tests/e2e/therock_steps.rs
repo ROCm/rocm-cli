@@ -2490,10 +2490,12 @@ print(json.dumps({"rocm_sdk": rocm_sdk.__version__, "torch": torch.__version__, 
     let result = std::process::Command::new(python)
         .args(["-c", script])
         .output()
-        .unwrap_or_else(|error| panic!("failed to launch managed ROCm X Python {python}: {error}"));
+        .unwrap_or_else(|error| {
+            panic!("failed to launch managed ROCm 10 and newer Python {python}: {error}")
+        });
     assert!(
         result.status.success(),
-        "managed ROCm X SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        "managed ROCm 10 and newer SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
         result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
