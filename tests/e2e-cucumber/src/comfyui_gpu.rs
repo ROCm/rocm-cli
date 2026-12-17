@@ -724,6 +724,36 @@ pub fn run_logs_in(logs: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The line `rocm examine` prints, on its default report, when it found an AMD GPU.
+pub const EXAMINE_GPU_DETECTED: &str = "AMD GPU detected";
+/// The line `rocm examine` prints, on its default report, when it did not.
+pub const EXAMINE_GPU_NOT_DETECTED: &str = "AMD GPU not detected yet";
+
+/// Whether `output` is a `rocm examine` report that says if an AMD GPU was found.
+///
+/// One of its lines is, once trimmed, one of the two result lines
+/// `examine_summary_lines` in `apps/rocm` prints. A line that merely mentions a
+/// GPU, as the text of other commands does, is not a result.
+///
+/// The two strings are the product's. Scenario `comfyui-25` runs the real
+/// `rocm examine` through this check, so a change to either fails there.
+///
+/// # Errors
+///
+/// Returns what was expected and the output, when no line is a result.
+pub fn check_examine_result(output: &str) -> Result<&'static str, String> {
+    for line in output.lines().map(str::trim) {
+        for result in [EXAMINE_GPU_DETECTED, EXAMINE_GPU_NOT_DETECTED] {
+            if line == result {
+                return Ok(result);
+            }
+        }
+    }
+    Err(format!(
+        "no line says `{EXAMINE_GPU_DETECTED}` or `{EXAMINE_GPU_NOT_DETECTED}`:\n{output}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,5 +1885,31 @@ mod tests {
         let file = dir.path().join("logs");
         std::fs::write(&file, "not a folder").unwrap();
         assert!(run_logs_in(&file).is_err());
+    }
+
+    #[test]
+    fn an_examine_report_that_says_whether_a_gpu_was_found_is_a_result() {
+        let found = "ROCm setup check\n  AMD GPU detected\n  No ROCm installs saved yet\n";
+        assert_eq!(check_examine_result(found), Ok(EXAMINE_GPU_DETECTED));
+        let not_found = "ROCm setup check\n  AMD GPU not detected yet\n  Driver: not ready\n";
+        assert_eq!(
+            check_examine_result(not_found),
+            Ok(EXAMINE_GPU_NOT_DETECTED)
+        );
+    }
+
+    #[test]
+    fn text_that_only_mentions_a_gpu_is_not_an_examine_result() {
+        for output in [
+            "",
+            "GPU execution is required\n",
+            "ROCm setup check\n  Driver: ready\n",
+            "no AMD GPU detected\n",
+            "  AMD GPU detected on gfx1100\n",
+            "AMD GPU not detected\n",
+            "the AMD GPU detected line is missing\n",
+        ] {
+            assert!(check_examine_result(output).is_err(), "{output:?}");
+        }
     }
 }

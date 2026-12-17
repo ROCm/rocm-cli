@@ -2936,8 +2936,9 @@ async fn named_command_says_whether_the_gpu_is_detected(world: &mut E2eWorld) {
         Some(0),
         "the command the error named failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(
-        stdout.to_lowercase().contains("gpu"),
-        "the command must say whether a GPU is detected:\n{stdout}"
-    );
+    // A result line of `rocm examine`, not any text about a GPU: the error's
+    // advice has to be a command that answers the question it raised.
+    if let Err(why) = e2e_cucumber::comfyui_gpu::check_examine_result(&stdout) {
+        panic!("the command the error named does not say whether an AMD GPU is detected: {why}");
+    }
 }
