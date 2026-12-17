@@ -346,7 +346,7 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: cargo xtask smoke --skip-build
 
-      - name: Acceptance harness self-tests
+      - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         run: |
           python scripts/local_assistant_therock_gpu_test.py --self-test
