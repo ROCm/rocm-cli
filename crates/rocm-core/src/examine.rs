@@ -795,6 +795,10 @@ impl Examination {
             // component, like "is HSA_OVERRIDE_GFX_VERSION set", went unanswered
             // on the one platform most likely to need them.
             probe_wsl(&mut e);
+            // The distro's own `/proc/cpuinfo`, read by the reader the summary
+            // uses, so `cpu_model` and `cpu_vendor` match `summary.cpu` here as
+            // they do on bare metal.
+            probe_cpu_linux(&mut e);
             probe_rocm_install(&mut e);
             probe_env(&mut e);
             probe_container(&mut e);

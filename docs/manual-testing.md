@@ -877,7 +877,8 @@ rocm serve qwen --engine lemonade --device gpu_required --managed
 Expected result:
 
 - The command picks the first free port in `11435`-`11535` instead of failing
-  or always landing on `11435`.
+  or always landing on `11435`. On a machine where other runs share the network,
+  `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` makes it scan that window instead.
 - `rocm services` shows the launched service bound to the port it picked, and
   the deployment summary's endpoint matches it.
 
@@ -1174,7 +1175,13 @@ could not verify, it names an operating-system command to check on it. It never
 prints a `retry:` line.
 
 `restart` starts the server again only once its stop has confirmed every
-recorded process gone; otherwise it reports that and starts nothing.
+recorded process gone; otherwise it reports that and starts nothing. On the
+default `127.0.0.1` host it then re-checks the port, and when nothing listens on
+the port but it still cannot be bound it waits, printing
+`waiting up to 75s for 127.0.0.1:<port>: nothing is listening on it, but it
+cannot be bound yet` on stderr, before refusing it. That state needs a stopped
+server whose listener did not set `SO_REUSEADDR`, so it is not reproduced by hand
+here; the `runtime-lifecycle-12` scenario on the GPU lane exercises it.
 
 On Windows the stop takes the engine's process tree down with the recorded
 process (`taskkill /T /F`, which has to finish within the stop's grace period of
@@ -2793,18 +2800,14 @@ Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
 native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
 only an explicit user approval may add.
 
-Known defect: anything in `rocmd` that captures `rocm`'s output through
-`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
-`examine` call above among them, the `sandbox-run` tools `check_updates` and
-`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
-fails with `unrecognized subcommand` from any `rocmd`
-outside a cargo `deps/` folder, the release bundle and `target/release/`
-included. Both commands still exit 0: `mcp-call` with the error inside an
-`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
-`"error"` and the message in `output.stderr`. `daemon_binary_path` in
-[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
-spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
-itself. Until that is fixed, expect this failure rather than a result.
+The `examine` call answers with the full report: `isError` is `false` and the
+text has a `driver_status:` line. `rocmd` runs the `rocm` installed beside it
+for this and for every other tool that runs a `rocm` command, so it needs both
+binaries in one folder (the release bundle and `target/release/` have them).
+With no `rocm` beside it the call exits with an error that names the file it
+looked for. The scenario `examine-85` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature) covers the
+`examine` call.
 
 ## 13. Context-Size Estimate for a GGUF Model
 
@@ -3063,6 +3066,24 @@ Expected result:
   Try a more specific question, or use a model served with a larger context.`
   — and `rocm-cli.log` should still carry the provider's own body with
   `exceed_context_size_error` in it.
+
+- The one-shot CLI reads the same way against the same endpoint:
+
+  ```bash
+  rocm chat --prompt "which LLMs can this machine support"
+  ```
+
+  `Error:` should be followed by that same sentence and nothing else — not
+  `local provider returned HTTP/1.1 400 Bad Request`, and not the engine's JSON
+  body. A refusal with no actionable cause is left as the engine wrote it and
+  reads as `local provider returned <status line>: <the engine's body>`; the
+  body is the part that used to be dropped, so whatever an endpoint refuses
+  with here, the status line must never be the whole message.
+
+  Both front ends are automated against a mock — `chat-24` drives the Chat tab
+  and `chat-39` the one-shot CLI, asserting the same markers from the same
+  constants — so what is left to check by hand here is that a real engine's
+  refusal is recognised at all, not that the sentence is worded right.
 
 - To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
   Windows, whose Vega iGPU has no ROCm build, is the case it was written for),

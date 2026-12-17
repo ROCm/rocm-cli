@@ -3,14 +3,16 @@ Feature: Working with GPU machines over a private network
   # These cover the parts of `rocm remote` that need neither a real tailnet nor a
   # second machine: discovery, refusals, and the local session list. Serving,
   # publishing and teardown need a reachable remote and are covered end to end by
-  # tests/remote-ssh/run-e2e.sh, which drives this same binary against a
-  # containerised stand-in.
+  # the `@requires-docker` scenarios below, which drive this same binary against
+  # a containerised stand-in. What the real `ssh`, `scp` and the stand-in's own
+  # tools do is checked apart from the CLI by `cargo xtask remote-ssh`.
 
   @id:remote-targets-lists-machines
   Scenario: remote-01 - The user sees which machines could host a model
     Given a private network with a GPU machine and a phone
     When the user asks which remote targets exist
     Then both machines are listed
+    And the GPU machine is listed as online
     And the listing says it is not a readiness check
 
   @id:remote-targets-tag-filter
@@ -81,8 +83,10 @@ Feature: Working with GPU machines over a private network
     Given a reachable GPU machine on the private network
     When the user serves a model on that machine
     Then the user is given an endpoint and a credential
+    And the user is told which machine is serving
     And the user is told the endpoint is reachable by the whole network
     And the machine is publishing that endpoint
+    And the credential reached the model without appearing in its arguments
     And the session is recorded where only the user can reach it
 
   @id:remote-status-reports-both-halves @requires-docker
@@ -97,8 +101,10 @@ Feature: Working with GPU machines over a private network
     When the endpoint is withdrawn on the machine itself
     And the user asks about their remote sessions
     Then the model is still healthy but the endpoint is reported gone
+    And re-publishing is the suggested fix
     When the user re-publishes the endpoint
     Then the endpoint is restored without restarting the model
+    And the machine is publishing that endpoint
 
   @id:remote-stop-clears-both @requires-docker
   Scenario: remote-13 - Stopping a session leaves nothing running and nothing exposed
@@ -212,3 +218,22 @@ Feature: Working with GPU machines over a private network
   Scenario: remote-23 - The assistant has to be approved before it checks a remote machine
     When the assistant asks to check the health of a remote machine
     Then the call is refused as needing approval
+
+  # Funnel puts a port on the public internet rather than just the tailnet, so
+  # publishing a model endpoint over one would turn "everyone on your tailnet"
+  # into "everyone". The unit tests classify hand-written serve configs; what they
+  # cannot show is that the CLI reads the key the daemon actually writes, which is
+  # why this runs against a machine whose Tailscale stand-in writes it.
+  #
+  # Port 443, because it is one of the three ports Funnel can serve, and the CLI
+  # has to be driven at `--tailnet-port 443` to meet the state at all: at the
+  # default tailnet port of 8000 this guard can never fire, since Funnel cannot
+  # listen there.
+  @id:remote-serve-refuses-funnel-exposed-port @requires-docker
+  Scenario: remote-24 - Serving over a port that Tailscale Funnel exposes publicly is refused
+    Given a reachable GPU machine on the private network
+    And Tailscale Funnel is allowed on port 443 of that machine
+    When the user serves a model on that machine over port 443
+    Then the user is told publishing is refused because Funnel is allowed on that port
+    And the way to turn Funnel off is named
+    And nothing was published on the machine

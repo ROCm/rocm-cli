@@ -905,11 +905,14 @@ Feature: Model serving
     Then both the OpenAI-compatible and Anthropic-compatible endpoints are reported healthy
 
   # ROCMAI-920: tool use is translated in both directions. A request offering
-  # one tool and requiring it gets a `tool_use` block back.
+  # one tool and requiring it gets a `tool_use` block back. The model is served
+  # with tool calling enabled because vLLM answers HTTP 400 to a request that
+  # names a tool unless it was launched with a tool-call parser, and the host's
+  # model has no catalog recipe to supply one (docs/vllm.md, "Tool calling").
   @id:serve-anthropic-messages-tool-use @requires-gpu
   Scenario: serve-53 - A served model handles tool use via the Anthropic Messages API
     Given a managed runtime is active
-    And a model is being served on GPU
+    And a model with tool calling enabled is being served on GPU
     When the user sends a tool-use request to the Anthropic messages endpoint
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
@@ -1041,6 +1044,12 @@ Feature: Model serving
   # fix reverted (they show no retry, and back the README's "ROCm CLI does not
   # stop the server"); "the engine's own reason" also pins rocm's wording around
   # the HTTP status.
+  #
+  # Since ROCMAI-1407 the note carries the engine's refusal body after the
+  # status line, so this screen is longer than it was. It is still read on the
+  # default PTY, unlike serve-65/serve-74: the mock's 500 body is one short
+  # JSON object (`mock chat script exhausted: ...`), about two wrapped rows at
+  # 80 columns, where those two must hold a failure plus an `anyhow` backtrace.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1151,6 +1160,12 @@ Feature: Model serving
   # The stall, deadline and engine-failed branches of the wait need an engine
   # the test controls, so the `decide_serve_startup` and
   # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
+  #
+  # This and serve-74 share one step (`serve_with_startup_exit_stand_in` in
+  # `serving_steps.rs`), so this scenario gets that step's 60-row PTY too.
+  # serve-74's block says why the margin is there; the reason is the step's,
+  # not that scenario's, and a reader of this one would otherwise not know the
+  # default 24 rows are too few for the failure plus a backtrace.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1343,6 +1358,14 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
     Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
@@ -1600,3 +1623,28 @@ Feature: Model serving
     Then both helps say the backend ROCm version can differ from the active runtime's
     And both helps name the runtime list as where the active runtime is shown
     And the runtime list the helps name runs and says which runtime is active
+
+  # `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` moves the window an automatic serve
+  # scans. A value that is not a window is refused in `validate_port_request`,
+  # before any model is resolved or engine prepared, so it needs no GPU and runs
+  # on the mock lane every PR.
+  @id:serve-malformed-port-window-refused
+  Scenario: serve-92 - A malformed automatic port window is refused before any engine starts
+    When the user serves a model with automatic port selection and a malformed port window
+    Then serving is refused before any engine starts
+    And the user is told the port window must be a first and a last port
+    And no local server was recorded
+
+  # The window is the whole scan: with it narrowed to the one port a listener
+  # holds, an automatic serve has nowhere else to go and must say so instead of
+  # taking a port outside it (serve-47 shows the scan advancing inside a wider
+  # window). Reaching the scan needs a completed model/GPU resolution, like
+  # serve-46, so it needs a real GPU and runs in the merge queue.
+  @id:serve-auto-port-stays-inside-window @requires-gpu @merge-queue
+  Scenario: serve-93 - Automatic serving does not leave a window whose only port is occupied
+    Given a managed runtime is active
+    And the default serve port is occupied
+    When the user serves a model with automatic port selection in a window of only that port
+    Then serving is refused before any engine starts
+    And the user is told no port in that window is free
+    And no local server was recorded

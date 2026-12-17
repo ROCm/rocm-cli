@@ -454,9 +454,9 @@ Feature: Runtime lifecycle state machine
   # `runtime-lifecycle-22` are planted, and the text listing of the same state
   # is compared fact by fact, so the two forms are shown to agree. The startup
   # update check is off: with wheel runtimes registered it looks for a Python
-  # and the network, and can print ahead of the document, which is not what
-  # this scenario is about. The planted manifests need no SDK download or GPU,
-  # so this runs on the mock lane.
+  # and asks the package index, and the lookups would make the outcome depend on
+  # the runner, which is not what this scenario is about. The planted manifests
+  # need no SDK download or GPU, so this runs on the mock lane.
   @id:runtime-lifecycle-list-json-names-runtime-provenance
   Scenario: runtime-lifecycle-31 - A script reads from the JSON runtime list which stream, source and GPU each runtime was installed from
     Given a registered nightly runtime installed for one exact GPU
@@ -554,3 +554,26 @@ Feature: Runtime lifecycle state machine
     Then the runtime uninstall is reported as cancelled
     And the command ends with the status for a declined confirmation, not the one for success
     And the runtime's registry entry is still there
+
+  # `--channel` used to be a free string, so a typo got past the argument parser
+  # and failed inside the install as an ordinary runtime error: exit 1, one line,
+  # no list of channels. That is the status a script reads as "the install went
+  # wrong", and `--format` already refuses its bad values the way the rest of the
+  # CLI does, as a usage error with the accepted values listed. A preview with a
+  # family is enough: the parser refuses the value before anything is planned.
+  @id:runtime-lifecycle-install-sdk-unknown-channel-is-a-usage-error
+  Scenario: runtime-lifecycle-38 - An SDK install from a channel that does not exist is a usage error that lists the channels
+    Given a machine with no CLI-managed runtimes
+    When the user previews an SDK install from a channel that does not exist
+    Then the CLI refuses the channel as a usage error that lists release and nightly
+    And no runtime is registered
+
+  # The same flag on `runtimes adopt` was checked only after the interpreter had
+  # been probed, so a typo cost a probe and then failed with exit 1. The
+  # interpreter here does not exist, so the refusal has to come from the channel.
+  @id:runtime-lifecycle-adopt-unknown-channel-is-a-usage-error
+  Scenario: runtime-lifecycle-39 - Adopting a runtime into a channel that does not exist is a usage error that lists the channels
+    Given a machine with no CLI-managed runtimes
+    When the user adopts an interpreter into a channel that does not exist
+    Then the CLI refuses the channel as a usage error that lists release and nightly
+    And no runtime is registered

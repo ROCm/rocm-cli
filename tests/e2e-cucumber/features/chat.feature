@@ -58,16 +58,20 @@ Feature: Chat and endpoint detection
     When the user lists running services
     Then the served model endpoint is listed
 
-  # Runs on every lane: `a model is served in the background` does a real
-  # `rocm serve` on a GPU host, and is backed by MockServer where
-  # `HostCapability::backs_background_model_with_mock` holds (no GPU, or the
-  # lane's engine not applicable). The
+  # Runs on every lane: `a model with tool calling enabled is served in the
+  # background` does a real `rocm serve` on a GPU host, and is backed by
+  # MockServer where `HostCapability::backs_background_model_with_mock` holds
+  # (no GPU, or the lane's engine not applicable). The
   # assertion (a tools-bearing request is accepted) is engine-agnostic, so no GPU
   # is required — dropping @requires-gpu gives this per-PR mock-lane coverage.
+  # "Tool calling enabled" is what makes a real vLLM serve able to accept the
+  # request at all: vLLM answers HTTP 400 to tools unless it was launched with a
+  # tool-call parser, and the host's model has no catalog recipe to supply one,
+  # so the step passes `--tool-call-parser` (docs/vllm.md, "Tool calling").
   @id:chat-tool-definitions-accepted
   Scenario: chat-06 - Chat requests that include tool definitions are accepted
     Given a managed runtime is active
-    And a model is served in the background
+    And a model with tool calling enabled is served in the background
     When a chat request with tool definitions is sent
     Then the chat response is successful
 
@@ -543,12 +547,18 @@ Feature: Chat and endpoint detection
   # registry, which is blind to an endpoint it never registered — one restored
   # from config, or an engine started outside the CLI. For those the tab kept
   # presenting a usable chat surface after the model stopped, and only the
-  # transport error from a sent message revealed it. The model here is stopped
-  # by stopping the server itself rather than by removing its record, so the
-  # registry cannot be what notices.
+  # transport error from a sent message revealed it. The server here is one the
+  # managed-service registry has no record of, wired in through
+  # `dashboard.tui.chat_url`, and it is stopped by stopping the server itself, so
+  # the registry cannot be what notices. A planted record would not do: its
+  # supervisor is the test process, which stays alive, so the CLI's
+  # service-record load rewrites the record to `starting` shortly after the
+  # server stops, and a `Starting` registry outranks the dashboard's own
+  # verdict. The step that plants the server
+  # (`a local model server started outside the CLI`) names the code.
   @id:chat-stopped-model-reported-on-return @requires-os:linux
   Scenario: chat-36 - Returning to the Chat view reports a model that stopped while the user was away
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
@@ -560,7 +570,7 @@ Feature: Chat and endpoint detection
 
   @id:chat-stopped-model-refuses-the-message @requires-os:linux
   Scenario: chat-37 - A message to a stopped model is refused rather than failing against it
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
@@ -579,7 +589,7 @@ Feature: Chat and endpoint detection
   # so asserting it again there would pass whatever this route did.
   @id:chat-stopped-model-refuses-the-slash-command @requires-os:linux
   Scenario: chat-38 - A /chat command to a stopped model is refused like any other message
-    Given a running managed model is available locally
+    Given a local model server started outside the CLI
     When the user opens interactive chat
     Then the local endpoint is shown for confirmation
     When the user accepts the local endpoint
@@ -589,3 +599,31 @@ Feature: Chat and endpoint detection
     Then the user is told the model is no longer served and how to reconnect
     When the user quits interactive chat
     Then interactive chat exits successfully
+
+  # chat-24's refusal, on the other front end. `rocm chat --prompt` takes the
+  # buffered provider funnel, and before ROCMAI-1407 that funnel discarded the
+  # engine's body entirely: the user saw "local provider returned HTTP/1.1 400
+  # Bad Request" and nothing else, while the Chat tab explained the same
+  # failure in a sentence. The rewrite now lives in one shared place so both
+  # front ends say the identical thing — which is what a scenario per front end
+  # can check and a unit test cannot: the unit tests call the provider entry
+  # points directly, so they stay green whether or not the command ever reaches
+  # them.
+  #
+  # Drives the same mock chat-24 drives, so the two differ only in the front
+  # end, and asserts the same markers out of the same constants rather than a
+  # second copy of the sentence — two copies could agree with themselves while
+  # the front ends disagreed. Runs on mock (no GPU); run it alone with
+  # `cargo xtask e2e -- -n 'chat-39 '`.
+  #
+  # Untagged, unlike chat-24: that scenario drives a pty and so is Linux-only,
+  # but this one runs the CLI as a plain subprocess against an axum mock and a
+  # planted JSON service record, with nothing platform-specific in either — the
+  # same mechanism the untagged chat-26..30 use.
+  @id:chat-one-shot-context-overflow-is-explained-in-plain-language
+  Scenario: chat-39 - A one-shot request larger than the model's context window is explained in plain language
+    Given a running managed model that refuses a request larger than its context window
+    When the user sends a one-shot chat prompt through the CLI to the refusing model
+    Then the CLI fails and nothing is printed to standard output
+    And the one-shot chat error says the request is larger than the model's context window and what counts toward it
+    And the one-shot chat error shows none of the provider's wire detail

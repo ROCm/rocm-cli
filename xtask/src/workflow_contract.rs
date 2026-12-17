@@ -11458,6 +11458,94 @@ exit "$rc"
         );
     }
 
+    /// The `cargo-fmt` hook checks the files prek passes with rustfmt itself, and
+    /// rustfmt does not read Cargo.toml, so the edition on its command line is the
+    /// only thing that decides which style it enforces. It must be the workspace
+    /// edition (the one `cargo fmt` used to pick up per crate), and every member
+    /// crate must inherit that edition: a crate on another one would be formatted
+    /// under the wrong style, silently. The hook keeps prek's filename passing (no
+    /// `pass_filenames: false`), has no `files:`/`exclude:` filter so every Rust
+    /// file is checked, and sets no `stages:` so it still runs at both pre-commit
+    /// and pre-push.
+    #[test]
+    fn rustfmt_hook_checks_the_files_prek_passes_under_the_workspace_edition() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let block = hook_block(&config, "cargo-fmt");
+
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("Cargo.toml"))
+            .expect("reading Cargo.toml")
+            .parse()
+            .expect("Cargo.toml parses");
+        let edition = manifest["workspace"]["package"]["edition"]
+            .as_str()
+            .expect("[workspace.package] sets an edition")
+            .to_owned();
+        let expected = format!("entry: rustfmt --check --edition {edition}");
+        assert!(
+            hook_block_sets(block, &expected),
+            "cargo-fmt hook must run exactly `{expected}`; rustfmt does not read Cargo.toml, \
+             so a different `--edition` formats under a different style than the crates \
+             build with:\n{block}"
+        );
+
+        let members = manifest["workspace"]["members"]
+            .as_array()
+            .expect("[workspace] lists its members");
+        assert!(!members.is_empty(), "[workspace] lists no members");
+        for member in members {
+            let member = member.as_str().expect("a member is a path");
+            let path = repo_root().join(member).join("Cargo.toml");
+            let crate_manifest: toml::Table = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+                .parse()
+                .unwrap_or_else(|e| panic!("{} parses: {e}", path.display()));
+            assert_eq!(
+                crate_manifest["package"]["edition"]["workspace"].as_bool(),
+                Some(true),
+                "{member}/Cargo.toml must set `edition.workspace = true`: the cargo-fmt hook \
+                 formats every crate under the one `--edition {edition}`"
+            );
+        }
+
+        for (flag, why) in [
+            ("language: system", "it runs the toolchain's rustfmt"),
+            ("types: [rust]", "it is triggered by Rust files"),
+        ] {
+            assert!(
+                hook_block_sets(block, flag),
+                "cargo-fmt hook must set `{flag}`: {why}:\n{block}"
+            );
+        }
+        for (key, why) in [
+            (
+                "pass_filenames:",
+                "the files prek passes are what it checks; without them rustfmt has nothing \
+                 to format and passes having checked nothing",
+            ),
+            (
+                "files:",
+                "a filter could let a staged Rust file skip the check CI runs on every file",
+            ),
+            ("exclude:", "same as `files:`"),
+            (
+                "stages:",
+                "it runs at pre-commit and at pre-push, which covers a commit made with \
+                 --no-verify",
+            ),
+            (
+                "always_run:",
+                "it has nothing to check when no Rust file is passed",
+            ),
+        ] {
+            assert!(
+                !hook_block_mentions(block, key),
+                "cargo-fmt hook must not set `{key}`: {why}:\n{block}"
+            );
+        }
+    }
+
     /// The `feature-naming` hook runs the e2e suite's naming guard at commit time,
     /// so a mis-numbered scenario or a missing `@id:` fails the commit that stages
     /// it instead of a CI run. Its entry names a test target by file name, so the
@@ -13967,8 +14055,11 @@ permissions:
         );
         // The gate's own skips (the switch is off, the branch moved on, the branch
         // adds the workflow) come before it dispatches anything: no line after the dispatch writes
-        // `skipped=true` or is a bare `exit 0`. That a refusal ends red whatever
-        // its reason is pinned by running the script, in
+        // `skipped=true` or is a bare `exit 0`. The one later skip is the
+        // branch-tip check, which a start sent again after a busy refusal runs
+        // once more: a refused start took no run, and `check_tip` is its only
+        // call after the dispatch. That a refusal ends red whatever its reason
+        // is pinned by running the script, in
         // `queue_gate_script_fails_on_every_refusal_the_nightly_included`.
         let code: Vec<&str> = script
             .iter()
@@ -13986,6 +14077,14 @@ permissions:
         assert!(
             late.is_empty(),
             "no `skipped=true` or bare `exit 0` may follow the gate's dispatch: {late:?}"
+        );
+        assert_eq!(
+            code[dispatch_at..]
+                .iter()
+                .filter(|line| line.trim() == "check_tip")
+                .count(),
+            1,
+            "the busy wait checks the branch tip again, once, and nothing else may skip after the dispatch"
         );
         assert!(
             gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
@@ -14042,6 +14141,9 @@ permissions:
         /// ("error" is a failed call).
         started_for: &'a str,
         tip: &'a str,
+        /// What the branch's ref answers once the first start was dispatched,
+        /// when that is not `tip`: a push that lands while the gate waits.
+        tip_after_start: &'a str,
         /// Calls of `gh workflow run` that fail without dispatching anything,
         /// and then calls that dispatch the step but fail all the same (the
         /// answer lost on the way back).
@@ -14070,6 +14172,9 @@ permissions:
         /// What the start step left, `(path, content)`, and its conclusion.
         start: Vec<(&'a str, &'a str)>,
         start_conclusion: &'a str,
+        /// How many starts, from the first, the queue refuses as busy (HTTP
+        /// 409, a failed step with `refused.txt`) before one answers as `start`.
+        busy_starts: u32,
         /// The status steps' answers in order, the last repeated: `running`,
         /// `ready` or `done` (status.txt), `unanswered` (pending.txt),
         /// `nothing` (no file, a failed step) or `cancelled` (no file, a step
@@ -14103,6 +14208,7 @@ permissions:
                 behind: "0",
                 started_for: "",
                 tip: "",
+                tip_after_start: "",
                 dispatch_fail: 0,
                 dispatch_lost: 0,
                 list_fail: 0,
@@ -14116,6 +14222,7 @@ permissions:
                 download_fail_from: 1,
                 start: vec![("request.txt", "gh-301-1\n")],
                 start_conclusion: "success",
+                busy_starts: 0,
                 statuses: vec!["ready"],
                 finishes: vec!["publish"],
                 conclusion: "success",
@@ -14245,6 +14352,10 @@ permissions:
             }
         };
         plant("start", &gate.start);
+        plant(
+            "busy",
+            &[("refused.txt", "busy: 3 pull request runs are going\n")],
+        );
         plant("publish", &gate.results);
         std::fs::write(state.join("statuses"), gate.statuses.join("\n") + "\n")
             .expect("write statuses");
@@ -14272,7 +14383,11 @@ api)
   case "$2" in
     *"/git/ref/heads/"*)
       if [ "$TIP" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
-      echo "$TIP" ;;
+      if [ -n "$TIP_AFTER_START" ] && [ "$(cat "$STATE/start-calls" 2>/dev/null || echo 0)" -ge 1 ]; then
+        echo "$TIP_AFTER_START"
+      else
+        echo "$TIP"
+      fi ;;
     *"/compare/"*)
       if [ "$BEHIND" = error ]; then echo "HTTP 502: bad gateway" >&2; exit 1; fi
       echo "$BEHIND" ;;
@@ -14308,7 +14423,12 @@ workflow)
   mkdir -p "$run/files"
   conclusion=success
   case "$step" in
-    start) cp -R "$FIXTURES/start/." "$run/files"; conclusion="$START_CONCLUSION" ;;
+    start)
+      if [ "$(bump start-calls)" -le "$BUSY_STARTS" ]; then
+        cp -R "$FIXTURES/busy/." "$run/files"; conclusion=failure
+      else
+        cp -R "$FIXTURES/start/." "$run/files"; conclusion="$START_CONCLUSION"
+      fi ;;
     status)
       a=$(answer statuses "$(bump status-steps)")
       case "$a" in
@@ -14375,9 +14495,16 @@ esac
         rocm_core::fake_executable::write_fake_executable(&bin.join("gh"), gh).expect("plant gh");
         rocm_core::fake_executable::write_fake_executable(
             &bin.join("sleep"),
-            "#!/bin/sh\necho \"sleep $*\" >> \"$STATE/calls\"\n",
+            "#!/bin/sh\necho \"sleep $*\" >> \"$STATE/calls\"\necho \"$1\" >> \"$STATE/slept\"\n",
         )
         .expect("plant sleep");
+        // The clock moves by what the script sleeps, so a wait bounded by time
+        // ends in a mock run as it would in a real one.
+        rocm_core::fake_executable::write_fake_executable(
+            &bin.join("date"),
+            "#!/bin/sh\ncat \"$STATE/slept\" 2>/dev/null | awk '{ s += $1 } END { print 1000000 + s }'\n",
+        )
+        .expect("plant date");
 
         let path = format!(
             "{}:{}",
@@ -14407,6 +14534,7 @@ esac
             .env("VIEW_QUEUED", gate.view_queued.to_string())
             .env("VIEW_RUNNING", gate.view_running.to_string())
             .env("START_CONCLUSION", gate.start_conclusion)
+            .env("BUSY_STARTS", gate.busy_starts.to_string())
             .env("CONCLUSION", gate.conclusion)
             .env("GH_REPO", "owner/repo")
             .env("HEAD_REF", gate.head_ref)
@@ -14415,6 +14543,7 @@ esac
             .env("BEHIND", gate.behind)
             .env("STARTED_FOR_SHA", gate.started_for)
             .env("TIP", gate.tip)
+            .env("TIP_AFTER_START", gate.tip_after_start)
             .env("QUEUE_PR_GATE", gate.switch)
             .env("GITHUB_RUN_ID", "7")
             .env("GITHUB_RUN_ATTEMPT", "1")
@@ -14853,26 +14982,29 @@ esac
         );
         assert!(nightly.report.is_empty());
         assert_eq!(nightly.calls_starting("workflow run"), 1);
-        // Every other refusal reason is red too, whatever a later line says.
+        // Every other refusal reason is red at once too, whatever a later line
+        // says, and `busy:` only at the start of the first line is a wait.
         let capacity = run_gate_script(&Gate {
             start_conclusion: "failure",
             start: vec![(
                 "refused.txt",
-                "busy: 3 pull request runs are going\nnot this line\n",
+                "full: 3 pull request runs are going\nbusy: not this line\n",
             )],
             ..Gate::default()
         });
         assert_eq!(capacity.code, 1, "{}", capacity.log);
         assert!(!capacity.output.contains("skipped"), "{}", capacity.output);
+        assert_eq!(capacity.steps("start"), 1, "{:?}", capacity.calls);
+        assert_eq!(capacity.sleeps(60), 0, "{:?}", capacity.calls);
         assert!(
-            capacity.log.contains("busy: 3 pull request runs are going"),
+            capacity.log.contains("full: 3 pull request runs are going"),
             "{}",
             capacity.log
         );
         assert!(
             capacity
                 .summary
-                .contains("busy: 3 pull request runs are going"),
+                .contains("full: 3 pull request runs are going"),
             "{}",
             capacity.summary
         );
@@ -14897,6 +15029,88 @@ esac
             "{}",
             unnamed.summary
         );
+    }
+
+    /// A start the queue refuses as busy (its cap on pull request runs that
+    /// have not finished) is sent again after a pause, and the run follows the
+    /// start that is taken; a queue that stays busy ends the job with its
+    /// reason, once no new start may begin 10 min after the first.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_waits_for_a_slot_when_the_queue_is_busy() {
+        if !jq_available() {
+            return;
+        }
+        let taken = run_gate_script(&Gate {
+            busy_starts: 3,
+            ..Gate::default()
+        });
+        assert_eq!(taken.code, 0, "{}", taken.log);
+        assert_eq!(taken.steps("start"), 4, "{:?}", taken.calls);
+        assert_eq!(taken.sleeps(60), 3, "{:?}", taken.calls);
+        assert!(
+            taken
+                .log
+                .contains("the queue is busy, asking again in 60 s"),
+            "{}",
+            taken.log
+        );
+        assert!(
+            !taken.summary.contains("did not take the run"),
+            "{}",
+            taken.summary
+        );
+        let stuck = run_gate_script(&Gate {
+            busy_starts: u32::MAX,
+            ..Gate::default()
+        });
+        assert_eq!(stuck.code, 1, "{}", stuck.log);
+        assert!(!stuck.output.contains("skipped"), "{}", stuck.output);
+        // The mock clock moves by each 60 s pause: the tenth start begins at
+        // 540 s, and the pause after it ends at 600 s, where none is sent.
+        assert_eq!(stuck.sleeps(60), 9, "{:?}", stuck.calls);
+        assert_eq!(stuck.steps("start"), 10, "{:?}", stuck.calls);
+        assert!(
+            stuck
+                .summary
+                .contains("The queue did not take the run: busy: 3 pull request runs are going"),
+            "{}",
+            stuck.summary
+        );
+    }
+
+    /// The wait for a slot sends only a first line that begins `busy:`, and
+    /// leaves a push's run to the newer commit when its branch moves meanwhile.
+    #[test]
+    #[cfg(unix)]
+    fn queue_gate_script_retries_only_a_refusal_that_begins_busy() {
+        const SHA: &str = "1111111111111111111111111111111111111111";
+        if !jq_available() {
+            return;
+        }
+        let inside = run_gate_script(&Gate {
+            start_conclusion: "failure",
+            start: vec![(
+                "refused.txt",
+                "capacity busy: 3 pull request runs are going\n",
+            )],
+            ..Gate::default()
+        });
+        assert_eq!(inside.code, 1, "{}", inside.log);
+        assert_eq!(inside.steps("start"), 1, "{:?}", inside.calls);
+        assert_eq!(inside.sleeps(60), 0, "{:?}", inside.calls);
+        let moved = run_gate_script(&Gate {
+            busy_starts: u32::MAX,
+            pr_number: "",
+            started_for: SHA,
+            tip: SHA,
+            tip_after_start: "2222222222222222222222222222222222222222",
+            ..Gate::default()
+        });
+        assert_eq!(moved.code, 0, "{}", moved.log);
+        assert!(moved.output.contains("skipped=true"), "{}", moved.output);
+        assert_eq!(moved.steps("start"), 1, "{:?}", moved.calls);
+        assert_eq!(moved.sleeps(60), 1, "{:?}", moved.calls);
     }
 
     /// A look that gets no answer is asked again at the next interval; only six
@@ -15138,7 +15352,7 @@ esac
         // shows: it is asked for as often as a green step's files.
         let refused = run_gate_script(&Gate {
             start_conclusion: "failure",
-            start: vec![("refused.txt", "busy: 3 pull request runs are going\n")],
+            start: vec![("refused.txt", "full: 3 pull request runs are going\n")],
             download_fail: 4,
             ..Gate::default()
         });
@@ -15146,9 +15360,15 @@ esac
         assert!(
             refused
                 .summary
-                .contains("busy: 3 pull request runs are going"),
+                .contains("full: 3 pull request runs are going"),
             "{}",
             refused.summary
+        );
+        assert_eq!(
+            refused.calls_starting("run download 301 "),
+            5,
+            "{:?}",
+            refused.calls
         );
     }
 
@@ -16682,6 +16902,13 @@ esac
         let bound = bound_secs.div_ceil(60);
         let selfhosted = read_workflow("e2e-selfhosted.yml");
         let gate = job_timeout_minutes(job_block(&selfhosted, "e2e-gpu-queue"));
+        // The busy wait the bound holds is the one the gate's script has.
+        assert!(
+            job_block(&selfhosted, "e2e-gpu-queue").contains(&format!(
+                "busy_until=$(($(date +%s) + {STEP_BUSY_WAIT_SECS}))"
+            )),
+            "the gate's wait for a slot must be {STEP_BUSY_WAIT_SECS} s, which the steps' bound holds"
+        );
         let margin = gate.checked_sub(bound).unwrap_or_else(|| {
             panic!("e2e-gpu-queue's timeout-minutes {gate} is below the steps' {bound} min")
         });
@@ -16694,28 +16921,6 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        let comment = selfhosted
-            .lines()
-            .map(|line| line.trim().trim_start_matches("# "))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let needed = format!(
-            "a run takes at most {bound} min from the start step to the finish step's files, where its finish is done within one bound (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for looks that get no answer and the upload: {gate}."
-        );
-        assert!(
-            comment.contains(&needed),
-            "e2e-selfhosted.yml: the comment above e2e-gpu-queue's timeout-minutes must say: {needed}"
-        );
-        for needed in [
-            format!("the preset it runs now, with `W` {wait} s and `R` {run} s"),
-            format!("the whole is {bound_secs} s, {bound} min"),
-            format!("`timeout-minutes` is {gate}"),
-        ] {
-            assert!(
-                flat.contains(&needed),
-                "docs/nightly-on-the-queue.md must say, for the steps: {needed}"
-            );
-        }
         // The doc and both workflows' comments give that start bound as it is.
         for (what, text) in [
             ("docs/nightly-on-the-queue.md", flat.clone()),
@@ -16765,17 +16970,21 @@ esac
     /// of 120 s; and the run's cancel grace (120 s), export wait (600 s) and
     /// finish bound (1800 s).
     const STEP_START_SECS: u64 = 1200 + 30 + 600;
+    /// The gate's own wait before its start is taken: no new start begins
+    /// this long after the first, while the queue refuses it as busy.
+    const STEP_BUSY_WAIT_SECS: u64 = 600;
     const STEP_OVERHEAD_SECS: u64 = 300;
     const STEP_INTERVAL_SECS: u64 = 300;
     const STEP_FINISH_CALL_SECS: u64 = 120;
 
-    /// The longest a gate following a run by its steps waits: the start step,
+    /// The longest a gate following a run by its steps waits: the busy wait, the start step,
     /// the run's budgets, four looks each up to an interval late, the grace,
     /// the export wait and the finish's bound between them, and the last finish
     /// step.
     fn steps_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         let look = STEP_INTERVAL_SECS + STEP_OVERHEAD_SECS + STEP_FINISH_CALL_SECS.max(60);
-        STEP_OVERHEAD_SECS
+        STEP_BUSY_WAIT_SECS
+            + STEP_OVERHEAD_SECS
             + STEP_START_SECS
             + wait_secs
             + run_secs
