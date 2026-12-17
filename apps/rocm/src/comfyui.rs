@@ -3025,6 +3025,13 @@ mod tests {
         let source = root.join("source");
         fs::create_dir_all(&source)?;
 
+        // The liveness probe has to be able to say "alive" before its "not alive"
+        // below means anything (a host with no `kill` would answer "not alive").
+        assert!(
+            process_is_alive(&std::process::id().to_string()),
+            "the liveness probe cannot see this very process"
+        );
+
         let timeout = std::time::Duration::from_secs(1);
         let checked_python = python.clone();
         let checked_source = source.clone();
