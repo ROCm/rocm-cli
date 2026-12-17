@@ -876,16 +876,18 @@ fn write_librocdxg_notices(output: &mut String, notices: &mut String, lines: Vec
 }
 
 /// [`report_runtime_librocdxg_link`] with the WSL gate supplied, so the unit tests
-/// run the WSL branch on every Unix host. Shares the directory choice and the report
-/// writing with the install's own path.
+/// run the WSL branch on every Unix host. Shares the directory choice and the
+/// writing of both the report and the notices with the install's own path.
 #[cfg(all(test, unix))]
 fn report_runtime_librocdxg_link_when(
     output: &mut String,
+    notices: &mut String,
     is_wsl: bool,
     probe: &RocmSdkPythonProbe,
 ) {
-    write_librocdxg_report(
+    write_librocdxg_notices(
         output,
+        notices,
         rocm_core::runtime_rocdxg::link_installed_runtime_copies_when(
             is_wsl,
             &librocdxg_dirs(probe),
@@ -1365,13 +1367,17 @@ mod tests {
             ..RocmSdkPythonProbe::default()
         };
 
-        let mut off = String::new();
-        report_runtime_librocdxg_link_when(&mut off, false, &probe);
+        let (mut off, mut off_notices) = (String::new(), String::new());
+        report_runtime_librocdxg_link_when(&mut off, &mut off_notices, false, &probe);
         assert!(off.is_empty(), "{off}");
+        assert!(off_notices.is_empty(), "{off_notices}");
         assert!(lib.join("librocdxg.so").symlink_metadata().is_err());
 
-        let mut on = String::new();
-        report_runtime_librocdxg_link_when(&mut on, true, &probe);
+        let (mut on, mut on_notices) = (String::new(), String::new());
+        report_runtime_librocdxg_link_when(&mut on, &mut on_notices, true, &probe);
+        // What the link step did to the machine is a notice, so a default install
+        // prints exactly the lines the full report does.
+        assert_eq!(on_notices, on);
         // The whole line, indent included: a copy path or a lost indent changes it.
         assert!(
             on.starts_with(&format!(
