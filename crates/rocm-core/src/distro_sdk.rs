@@ -119,12 +119,12 @@ fn query_rpm() -> Option<String> {
     if !which("rpm") {
         return None;
     }
-    let (rc, out, _) = run(
+    let capture = run(
         "rpm",
         &["-q", "--qf", RPM_QUERY_FORMAT, RPM_ROCM_CORE],
         MEDIUM,
     );
-    (rc == 0).then_some(out)
+    capture.succeeded().then_some(capture.stdout)
 }
 
 /// The SDK named by the text of a dpkg `status` file.

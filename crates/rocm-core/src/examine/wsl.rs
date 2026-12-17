@@ -185,24 +185,25 @@ pub fn probe_wsl_distro_from_host(distro: Option<&str>) -> Result<Examination, S
     // `-q` prints names only. `-l -v` adds a header row that is localised, and a
     // header the parser fails to recognise is not skipped -- it is taken for a
     // distribution name.
-    let (rc, listed) = run_utf16le("wsl.exe", &["-l", "-q"], MEDIUM);
-    if rc != 0 {
+    let (outcome, listed) = run_utf16le("wsl.exe", &["-l", "-q"], MEDIUM);
+    if !outcome.succeeded() {
         return Err("could not list WSL distributions".to_owned());
     }
     let distros = parse_wsl_distro_list(&listed);
     let selected = select_wsl_distro(distro, &distros)?;
 
-    let (rc, out, _) = run(
+    let capture = run(
         "wsl.exe",
         &["-d", &selected, "--exec", "/bin/sh", "-c", WSL_REMOTE_PROBE],
         Duration::from_secs(30),
     );
-    if rc != 0 {
+    if !capture.succeeded() {
         return Err(format!(
             "could not inspect '{selected}'; the distribution may be stopped or unreachable"
         ));
     }
-    let fields: BTreeMap<String, String> = out
+    let fields: BTreeMap<String, String> = capture
+        .stdout
         .lines()
         .filter_map(|line| line.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
@@ -290,8 +291,8 @@ fn select_wsl_distro(distro: Option<&str>, distros: &[String]) -> Result<String,
 /// "the plumbing is incomplete", which is the difference between blaming the
 /// Windows host driver and blaming the distro.
 fn probe_rocminfo_sees_gpu() -> bool {
-    let (rc, out, _) = run("rocminfo", &[], MEDIUM);
-    rc == 0 && out.to_lowercase().contains("gfx")
+    let capture = run("rocminfo", &[], MEDIUM);
+    capture.succeeded() && capture.stdout.to_lowercase().contains("gfx")
 }
 
 /// Mirror the WSL facts onto the shared fields the cross-platform checks read.

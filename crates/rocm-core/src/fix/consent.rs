@@ -64,10 +64,12 @@ pub(super) fn relay_output(out: &str, err: &str) {
 /// The runners take this as an injected
 /// `FnMut(&str, &[&str], Duration) -> CommandCapture`, so their tests drive
 /// every [`CommandOutcome`] without a real `setx`, `PowerShell` or `sudo`. It
-/// calls the bounded executor directly rather than the `probe_exec::run`
-/// adapter, which folds a timeout and a failed wait into exit code `124` and
-/// a program that cannot start into `127` -- which is how a timed-out
-/// `usermod` used to be reported as "usermod exited 124".
+/// calls the bounded executor directly, naming the program in the executor's
+/// messages, rather than `probe_exec::run`, which returns the same capture and
+/// labels it `process`. Before `run` returned the capture it folded a timeout
+/// and a failed wait into exit code `124` and a program that cannot start into
+/// `127` -- which is how a timed-out `usermod` used to be reported as "usermod
+/// exited 124".
 ///
 /// The executor stops the direct child only (see `process/bounded.rs`), so a
 /// command run under `sudo` may still finish after a timeout; [`Step::failure`]
