@@ -78,7 +78,7 @@ pub(crate) fn field_value<'a>(output: &'a str, field: &str) -> Option<&'a str> {
 
 #[given("a machine with an AMD GPU")]
 async fn setup_gpu_machine(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     assert!(
         field_value(&stdout, "detected_gfx_target").is_some_and(|target| target.starts_with("gfx")),
         "no AMD GPU target detected on this machine:\n{stdout}"
@@ -92,7 +92,7 @@ async fn setup_unmanaged_rocm(world: &mut E2eWorld) {
 
 #[given("the CLI is running in WSL")]
 async fn setup_wsl_host(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     assert!(
         field_value(&stdout, "wsl").is_some_and(|value| value.eq_ignore_ascii_case("true")),
         "CLI did not detect WSL:\n{stdout}"
@@ -113,25 +113,105 @@ async fn user_asks_version(world: &mut E2eWorld) {
     );
 }
 
+#[when("the user asks the CLI and the supervisor for their versions")]
+async fn user_asks_cli_and_supervisor_version(world: &mut E2eWorld) {
+    let cli = crate::run_rocm(world, &["--version"]).0;
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.arg("--version");
+    world.isolate_cmd(&mut command);
+    let supervisor = command.output().expect("failed to run rocmd --version");
+    assert!(
+        supervisor.status.success(),
+        "rocmd --version failed: {supervisor:?}"
+    );
+    world.cli_output = Some(cli);
+    world.cli_other_output = Some(String::from_utf8_lossy(&supervisor.stdout).into_owned());
+}
+
 #[when("the user lists available engines")]
 async fn user_lists_engines(world: &mut E2eWorld) {
     let (stdout, _, _) = crate::run_rocm(world, &["engines", "list"]);
     world.cli_output = Some(stdout);
 }
 
-#[when("the user inspects the system")]
+#[when("the user inspects the system in full detail")]
 async fn user_inspects_system(world: &mut E2eWorld) {
     // The exit code is recorded because `examine`'s contract is partly about it:
     // it reports whether the inspection ran, not whether it liked what it found.
-    let (stdout, _, rc) = crate::run_rocm(world, &["examine"]);
+    let (stdout, _, rc) = crate::run_rocm(world, &["examine", "--verbose"]);
     world.cli_output = Some(stdout);
     world.cli_rc = Some(rc);
 }
 
 #[when("the user asks for help")]
 async fn user_asks_help(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["help"]);
+    // Consumes the terminal width a Given step recorded, if any.
+    let (stdout, _, _) = crate::run_rocm_with_scenario_env(world, &["help"]);
     world.cli_output = Some(stdout);
+}
+
+#[given(expr = "a terminal {int} columns wide")]
+async fn terminal_columns_wide(world: &mut E2eWorld, columns: usize) {
+    // `COLUMNS` is what clap reads for the width when the output is a pipe, as it
+    // is here; a real terminal reports its own size to the same effect.
+    world
+        .command_env
+        .push(("COLUMNS", columns.to_string().into()));
+}
+
+/// The description column and the columns the command list's continuation lines
+/// start at, read from the help of the current scenario.
+fn command_list_layout(world: &E2eWorld) -> (usize, Vec<usize>, &str) {
+    let help = world.cli_output.as_ref().expect("no help output");
+    let (column, continuations) = e2e_cucumber::help_text::description_layout(help)
+        .unwrap_or_else(|| panic!("the help has no command list:\n{help}"));
+    (column, continuations, help)
+}
+
+#[then("some command descriptions continue on a second line")]
+async fn some_help_descriptions_wrap(world: &mut E2eWorld) {
+    // The longest command row is a little over 100 characters, so a terminal narrower
+    // than that is sure to need a wrap. Without this the alignment Then would pass on
+    // a help text that never wraps anything.
+    let (_, continuations, help) = command_list_layout(world);
+    assert!(
+        !continuations.is_empty(),
+        "no command description continued onto a second line:\n{help}"
+    );
+}
+
+#[then("every continuation line is aligned under the description column")]
+async fn help_descriptions_hang_under_the_description_column(world: &mut E2eWorld) {
+    let (column, continuations, help) = command_list_layout(world);
+    assert!(
+        continuations.iter().all(|&indent| indent == column),
+        "a description continues at a column other than {column}, where the descriptions \
+         start; a continuation at column 0 reads as the start of another command. \
+         Continuation columns: {continuations:?}\n{help}"
+    );
+}
+
+#[then("no command description continues on a second line")]
+async fn no_help_description_wraps(world: &mut E2eWorld) {
+    let (_, continuations, help) = command_list_layout(world);
+    assert!(
+        continuations.is_empty(),
+        "a description was wrapped although the terminal is wide enough for every row; \
+         continuation columns: {continuations:?}\n{help}"
+    );
+}
+
+#[then(expr = "no line of the help is wider than {int} columns")]
+async fn help_fits_the_terminal(world: &mut E2eWorld, columns: usize) {
+    let help = world.cli_output.as_ref().expect("no help output");
+    let too_wide: Vec<&str> = help
+        .lines()
+        .filter(|line| line.chars().count() > columns)
+        .collect();
+    assert!(
+        too_wide.is_empty(),
+        "help lines wider than a {columns}-column terminal: {too_wide:#?}"
+    );
 }
 
 #[when("the user previews the driver install plan")]
@@ -146,13 +226,16 @@ async fn user_previews_driver_install_plan(world: &mut E2eWorld) {
 /// The leading version `rocm version` must print for a resolved `reference`,
 /// derived here from the ref alone rather than read back from the binary, so a
 /// build that reports the wrong version for its ref fails instead of agreeing
-/// with itself. Mirrors `release_version` in `apps/rocm/build.rs`: an exact
+/// with itself. Mirrors `release_version` in `build-support/version.rs`: an exact
 /// `vX.Y.Z` tag, with an optional non-empty pre-release (`-rc.1`) or build
 /// (`+meta`) suffix of ASCII letters, digits, `.`, `-` and `+`, and at most 64
 /// characters after the `v` (`RELEASE_TAG_PATTERN` and
 /// `RELEASE_VERSION_MAX_LEN` there), is that version without its leading `v`; any other
 /// resolved ref (`main`, a feature branch, `vllm`, `v0.2`) is `0.0.0-dev`.
-/// The `unknown` ref is not covered: both callers reject it first.
+/// The `unknown` ref is not covered: both callers reject it first. A nightly is
+/// not modelled either: its version comes from the highest `v*` tag, and only
+/// the two "Build release binaries" steps of nightly.yml set
+/// `ROCM_CLI_NIGHTLY_DATE`, so no binary this harness builds is a nightly.
 pub(crate) fn expected_leading_version(reference: &str) -> &str {
     const NON_RELEASE: &str = "0.0.0-dev";
     let Some(rest) = reference.strip_prefix('v') else {
@@ -207,11 +290,15 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         .and_then(|value| value.strip_suffix(')'))
         .and_then(|value| value.split_once(" ("))
         .and_then(|(version, rest)| {
-            rest.split_once(", ")
-                .map(|(reference, hash)| (version, reference, hash))
+            rest.split_once(", commit ")
+                .and_then(|(labelled_ref, hash)| {
+                    labelled_ref
+                        .split_once(' ')
+                        .map(|(kind, reference)| (version, kind, reference, hash))
+                })
         });
-    let Some((version, reference, hash)) = parsed else {
-        panic!("expected 'rocm-cli <version> (<ref>, <hash>)': {output}");
+    let Some((version, kind, reference, hash)) = parsed else {
+        panic!("expected 'rocm-cli <version> (<kind> <ref>, commit <hash>)': {output}");
     };
     assert!(!version.is_empty(), "version is empty: {output}");
     assert!(!reference.is_empty(), "version ref is empty: {output}");
@@ -227,6 +314,17 @@ async fn assert_version_returned(world: &mut E2eWorld) {
         version,
         expected_leading_version(reference),
         "the leading version does not follow from the ref: {output}"
+    );
+    // Each name in the string is labelled with what it is: a release version
+    // reads `tag`, any other resolved ref `branch`.
+    let expected_kind = if expected_leading_version(reference) == "0.0.0-dev" {
+        "branch"
+    } else {
+        "tag"
+    };
+    assert_eq!(
+        kind, expected_kind,
+        "the ref {reference:?} is labelled {kind:?}: {output}"
     );
 
     // `rocm version`'s own two lines beyond the build string. Both are printed
@@ -244,6 +342,62 @@ async fn assert_version_returned(world: &mut E2eWorld) {
             .lines()
             .any(|line| line.starts_with("GPU driver:")),
         "`rocm version` did not report the GPU driver line:\n{version_output}"
+    );
+}
+
+#[then("the supervisor reports the version string the CLI reports")]
+async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
+    let cli = world.cli_output.as_ref().expect("no CLI version was read");
+    let supervisor = world
+        .cli_other_output
+        .as_ref()
+        .expect("no supervisor version was read");
+    let cli_version = cli
+        .trim()
+        .strip_prefix("rocm-cli ")
+        .unwrap_or_else(|| panic!("unexpected `rocm --version` output: {cli}"));
+    assert_eq!(
+        supervisor.trim().strip_prefix("rocmd "),
+        Some(cli_version),
+        "rocmd --version does not report the CLI's version `{cli_version}`: {supervisor}"
+    );
+}
+
+#[when("a tool-using client calls the examine tool through the supervisor")]
+async fn client_calls_supervisor_examine_tool(world: &mut E2eWorld) {
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.args(["mcp-call", "examine"]);
+    world.isolate_cmd(&mut command);
+    let output = command
+        .output()
+        .expect("failed to run rocmd mcp-call examine");
+    world.cli_rc = output.status.code();
+    world.cli_output = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+    world.cli_other_output = Some(String::from_utf8_lossy(&output.stderr).into_owned());
+}
+
+#[then("the supervisor answers with the full report and no error")]
+async fn assert_supervisor_examine_tool_answers_with_the_report(world: &mut E2eWorld) {
+    let stdout = world.cli_output.as_ref().expect("no tool call was made");
+    let stderr = world.cli_other_output.as_deref().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "rocmd mcp-call examine failed:\n{stdout}\n{stderr}"
+    );
+    let reply: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|error| panic!("the tool reply is not JSON ({error}):\n{stdout}"));
+    let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+    assert_eq!(
+        reply["isError"],
+        serde_json::Value::Bool(false),
+        "the examine tool reported an error instead of the report:\n{text}"
+    );
+    // `driver_status` is a line only the full report has, and the key a client
+    // reads the driver from, so an answer without it is not the report.
+    assert!(
+        field_value(text, "driver_status").is_some(),
+        "the examine tool's text is not the CLI's full report:\n{text}"
     );
 }
 
@@ -273,27 +427,13 @@ async fn assert_driver_plan_repo_version_resolved(world: &mut E2eWorld) {
 #[then("the subcommands are listed in alphabetical order")]
 async fn assert_subcommands_alphabetical(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no help output");
-    // Parse the leading token of each line in the `Commands:` block (the
-    // subcommand name), stopping at the blank line before `Options:`. Exclude
-    // the clap-appended `help` subcommand, which is conventionally listed last.
-    let mut names: Vec<String> = Vec::new();
-    let mut in_commands = false;
-    for line in output.lines() {
-        if line.trim_start().starts_with("Commands:") {
-            in_commands = true;
-            continue;
-        }
-        if in_commands {
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some(name) = line.split_whitespace().next()
-                && name != "help"
-            {
-                names.push(name.to_string());
-            }
-        }
-    }
+    // The name each row of the `Commands:` block starts with, not the first word of
+    // a wrapped description line. Exclude the clap-appended `help` subcommand,
+    // which is conventionally listed last.
+    let names: Vec<String> = e2e_cucumber::help_text::listed_commands(output)
+        .into_iter()
+        .filter(|name| name != "help")
+        .collect();
     assert!(
         names.len() > 1,
         "could not parse subcommands from help output:\n{output}"
@@ -520,9 +660,9 @@ async fn assert_install_method_is_current(world: &mut E2eWorld) {
     );
 }
 
-#[when("the user inspects the system both for reading and for scripting")]
+#[when("the user inspects the system both in full detail and for scripting")]
 async fn user_inspects_both_ways(world: &mut E2eWorld) {
-    let (human, _, _) = crate::run_rocm(world, &["examine"]);
+    let (human, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     let (json, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
     // Both are needed by the comparison step. The human form is a second
     // command's output, so it goes in `cli_other_output`, not the stderr slot.
@@ -641,7 +781,7 @@ async fn setup_names_folder_registry_forgot(world: &mut E2eWorld) {
     .expect("failed to write config");
 }
 
-#[when("the user inspects the system for scripting before reading")]
+#[when("the user inspects the system for scripting before reading in full detail")]
 async fn user_inspects_for_scripting_first(world: &mut E2eWorld) {
     // The order is the scenario. The `Given` plants an install tree the text
     // form's `recover_setup_runtime_registration` can re-file the registry
@@ -650,7 +790,7 @@ async fn user_inspects_for_scripting_first(world: &mut E2eWorld) {
     // these two lines and the last `Then` fails. The text form still runs,
     // second, so the comparison step can hold the two to each other.
     let (json, _, rc) = crate::run_rocm(world, &["examine", "--json"]);
-    let (human, _, _) = crate::run_rocm(world, &["examine"]);
+    let (human, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     world.cli_other_output = Some(human);
     world.cli_output = Some(json);
     world.cli_rc = Some(rc);
@@ -2053,10 +2193,10 @@ async fn assert_integrated_and_no_discrete(world: &mut E2eWorld) {
     }
 }
 
-#[when("the user inspects that machine")]
+#[when("the user inspects that machine in full detail")]
 async fn user_inspects_planted_machine_text(world: &mut E2eWorld) {
     let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2755,6 +2895,40 @@ async fn assert_examine_driver_age_follows_the_date(world: &mut E2eWorld) {
     );
 }
 
+#[then("the report names the machine's GPU target")]
+async fn assert_report_names_a_gpu_target(world: &mut E2eWorld) {
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    assert!(
+        field_value(text, "detected_gfx_target").is_some_and(|target| target.starts_with("gfx")),
+        "the report names no GPU target:\n{text}"
+    );
+}
+
+#[then("the machine-readable form lists an AMD GPU with that same target")]
+async fn assert_listed_gpu_has_the_reported_target(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let text = world
+        .cli_other_output
+        .as_ref()
+        .expect("no readable inspection");
+    let reported = field_value(text, "detected_gfx_target")
+        .unwrap_or_else(|| panic!("the report names no GPU target:\n{text}"));
+    let listed: Vec<&str> = json["gpus"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|gpu| gpu["is_amd"].as_bool() == Some(true))
+        .filter_map(|gpu| gpu["gfx_target"].as_str())
+        .collect();
+    assert!(
+        listed.contains(&reported),
+        "the report names {reported} but the AMD GPUs listed carry {listed:?}:\n{json:#}"
+    );
+}
+
 // ── ROCDXG reachable through LD_LIBRARY_PATH ───────────────────────
 
 /// Plant a WSL machine under the simulated host root: `/dev/dxg`, DXCore, and
@@ -3376,15 +3550,15 @@ async fn assert_both_report_the_hardware_line_cpu(world: &mut E2eWorld) {
 }
 
 #[then(
-    "the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor"
+    "on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd"
 )]
-async fn assert_only_the_summary_reports_the_cpu_on_wsl(world: &mut E2eWorld) {
+async fn assert_both_report_the_planted_amd_cpu_on_wsl(world: &mut E2eWorld) {
     assert_eq!(
         cpu_answers(world),
         (
             Some(PLANTED_AMD_CPU_MODEL.to_owned()),
-            String::new(),
-            "unknown".to_owned(),
+            PLANTED_AMD_CPU_MODEL.to_owned(),
+            "amd".to_owned(),
             true
         ),
         "(summary.cpu, cpu_model, cpu_vendor, is_wsl)"
@@ -4003,9 +4177,22 @@ async fn assert_wsl_refusal_advice(world: &mut E2eWorld) {
     "inspecting that machine reports the driver status as missing, which is what the refusal sends the user to check"
 )]
 async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
-    // The refusal says to run `rocm examine` and compare `driver_status` with the
-    // ready value. Run it on the same planted machine: it must exist, accept
-    // those arguments, and show the condition the refusal is about.
+    // The refusal says to run `rocm examine --verbose` and compare `driver_status`
+    // with the ready value. Run exactly that on the same planted machine: the
+    // command must exist, accept those arguments, and show the condition the
+    // refusal is about.
+    push_planted_wsl_machine_env(world, "");
+    let (text, _, text_rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--verbose"]);
+    assert_eq!(text_rc, 0, "`rocm examine --verbose` failed:\n{text}");
+    assert_eq!(
+        field_value(&text, "driver_status"),
+        Some("wsl_rocdxg_missing"),
+        "{text}"
+    );
+    // The machine-readable form of the same machine keeps its own check, so the
+    // JSON field cannot drift unnoticed while the text form passes. Each run
+    // consumes the scenario environment, so it is planted again.
     push_planted_wsl_machine_env(world, "");
     let (stdout, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
@@ -4026,10 +4213,10 @@ async fn assert_inspection_agrees_with_the_refusal(world: &mut E2eWorld) {
 const PLANTED_RUNTIME_ROCDXG: &str = "the runtime's own librocdxg";
 
 /// A planted managed runtime makes every `rocm` start run the startup update
-/// check, which needs a PATH Python and the network and prints progress ahead of a
-/// `--json` document. The scenarios that plant one are about the host, not
-/// updates. Like every scenario env it is consumed by one run, so a step that runs
-/// `rocm` again re-plants it.
+/// check, which looks for a PATH Python and asks the package index. The
+/// scenarios that plant one are about the host, not updates, and the check's
+/// lookups would make their outcome depend on the runner. Like every scenario env
+/// it is consumed by one run, so a step that runs `rocm` again re-plants it.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
@@ -4188,7 +4375,7 @@ async fn user_follows_the_runtime_librocdxg_advice(world: &mut E2eWorld) {
         disable_startup_update_check(world);
     }
     let (text, _, text_rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
     assert_eq!(text_rc, 0, "`rocm examine` failed:\n{text}");
     let line = text
         .lines()
@@ -4926,5 +5113,300 @@ async fn assert_default_command_described_distinctly(world: &mut E2eWorld) {
         "the help describes running the CLI with no subcommand as opening the dashboard, which \
          is what it also says `dash` does, and the two are different screens:\n  \
          default: {sentence}\n  dash:    {dash}"
+    );
+}
+
+// The short report `rocm examine` prints by default, and the full one behind
+// `--verbose`. The scenarios that need the keys of the full report say "in full
+// detail"; these say "checks", which is the default form.
+
+/// A short report is about ten rows; a screen is 24. Held to the screen rather
+/// than to the report's current length so that growing it is a decision, and so
+/// that the details block coming back fails the scenario.
+const ONE_SCREEN_ROWS: usize = 24;
+
+/// The kernel's packing of gfx1100: `11 * 10000 + 0 * 100 + 0`. A target the CLI
+/// maps to a ROCm package family, so it reaches the fully supported level that
+/// `KFD_GFX90C_TARGET_VERSION` deliberately does not.
+const KFD_GFX1100_TARGET_VERSION: &str = "110000";
+
+/// Plant a host with a GPU ROCm supports and a loaded `amdgpu` driver: one KFD
+/// node naming the target, the module directory the driver probe looks for, and
+/// an empty-bus `lspci` so the probe answers without describing the runner's
+/// real cards.
+fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
+    let host_root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    let node = host_root.join("sys/class/kfd/kfd/topology/nodes/1");
+    std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
+    std::fs::write(
+        node.join("properties"),
+        format!(
+            "cpu_cores_count 0\nsimd_count 96\ngfx_target_version {KFD_GFX1100_TARGET_VERSION}\n"
+        ),
+    )
+    .expect("failed to write planted KFD node properties");
+    std::fs::create_dir_all(host_root.join("sys/module/amdgpu"))
+        .expect("failed to plant the amdgpu module directory");
+    put_fake_executables_on_path(world, &[("lspci", "#!/bin/sh\nexit 0\n")]);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+}
+
+#[given("a machine with a supported AMD GPU and a working driver")]
+async fn supported_gpu_with_a_working_driver(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+}
+
+#[when("the user checks the machine")]
+async fn user_checks_the_machine(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the short report is printed with a successful exit")]
+async fn assert_short_report_exits_successfully(world: &mut E2eWorld) {
+    // `examine` reports whether it ran, not what it found, so a machine that
+    // is not ready still exits 0; the plain form is the one every user runs.
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the plain report failed:\n{}\n{}",
+        short_report(world),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+}
+
+/// Both runs read the same planted machine, so the scenario environment is
+/// restored between them: `run_rocm_with_scenario_env` consumes it. The short
+/// report goes in `cli_output`, the full one in `cli_other_output`.
+#[when("the user checks the machine and then asks for the full report")]
+async fn user_checks_the_machine_then_asks_for_the_full_report(world: &mut E2eWorld) {
+    let env = world.command_env.clone();
+    let (short, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip"]);
+    world.command_env = env;
+    let (full, _, full_rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    assert_eq!(
+        full_rc, 0,
+        "the full report is a query and exits 0:\n{full}"
+    );
+    world.cli_output = Some(short);
+    world.cli_other_output = Some(full);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[when("the user asks for the full report and the machine-readable report together")]
+async fn user_asks_for_both_reports_at_once(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--verbose", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+fn short_report(world: &E2eWorld) -> &str {
+    world.cli_output.as_deref().expect("no command was run")
+}
+
+fn full_report(world: &E2eWorld) -> &str {
+    world
+        .cli_other_output
+        .as_deref()
+        .expect("the full report was not requested")
+}
+
+#[then("the report fits on one screen")]
+async fn assert_report_fits_one_screen(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        report.lines().count() <= ONE_SCREEN_ROWS,
+        "{} rows is more than a screen of {ONE_SCREEN_ROWS}:\n{report}",
+        report.lines().count()
+    );
+}
+
+#[then("the report lists no per-field details")]
+async fn assert_report_lists_no_details(world: &mut E2eWorld) {
+    let report = short_report(world);
+    for full_only in ["Details", "runtime_state:", "engine_inventory:", "os:"] {
+        assert!(
+            !report
+                .lines()
+                .any(|line| line.trim_start().starts_with(full_only)),
+            "`{full_only}` belongs to the full report:\n{report}"
+        );
+    }
+}
+
+#[then("the report says the GPU has full ROCm support")]
+async fn assert_report_says_full_rocm_support(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        report.contains("full ROCm/HIP support"),
+        "the report does not say ROCm can use the GPU:\n{report}"
+    );
+}
+
+#[then("the report says the driver is not ready")]
+async fn assert_report_says_driver_not_ready(world: &mut E2eWorld) {
+    let report = short_report(world);
+    let line = report
+        .lines()
+        .find(|line| line.trim_start().starts_with("Driver:"))
+        .unwrap_or_else(|| panic!("the report has no driver line:\n{report}"));
+    assert!(
+        line.contains("missing"),
+        "the driver line does not say the driver is not ready: {line}\n{report}"
+    );
+}
+
+#[then("the report says what is missing from the driver, as the full report does")]
+async fn assert_report_names_what_the_driver_lacks(world: &mut E2eWorld) {
+    let detail = field_value(full_report(world), "driver_detail")
+        .filter(|detail| *detail != "<unknown>")
+        .expect("the full report gives no driver detail to compare with");
+    let report = short_report(world);
+    assert!(
+        report.contains(detail),
+        "the report does not say what is missing ({detail:?}):\n{report}"
+    );
+}
+
+#[then("the report says the GPU is not supported by ROCm, as the full report does")]
+async fn assert_report_says_gpu_unsupported_like_the_full_report(world: &mut E2eWorld) {
+    let sentence = rocm_support_line(full_report(world))
+        .expect("the full report states no support level to compare with");
+    assert!(
+        sentence.contains("not supported by ROCm"),
+        "premise: the planted GPU is one ROCm does not support: {sentence}"
+    );
+    let report = short_report(world);
+    assert!(
+        report.contains(sentence),
+        "the report does not make the full report's claim ({sentence:?}):\n{report}"
+    );
+}
+
+#[then(
+    "the full report opens with the lines the short report opens with and goes on to the details"
+)]
+async fn assert_full_report_extends_the_short_one(world: &mut E2eWorld) {
+    let short = short_report(world);
+    let full = full_report(world);
+    let opening = short.lines().take(4).collect::<Vec<_>>().join("\n");
+    assert!(
+        full.starts_with(&opening),
+        "the full report does not open with the short report's lines:\n{opening}\n---\n{full}"
+    );
+    for key in [
+        "Details",
+        "runtime_state:",
+        "engine_inventory:",
+        "driver_status:",
+    ] {
+        assert!(
+            full.contains(key),
+            "the full report is missing `{key}`:\n{full}"
+        );
+    }
+}
+
+/// The command the short report's footer names after `label` (`Full report:`
+/// or `machine-readable:`), taken from the report rather than written here, so
+/// a rewording that breaks it fails this check.
+fn footer_command(report: &str, label: &str) -> Vec<String> {
+    let line = report
+        .lines()
+        .find(|line| line.starts_with("Full report:"))
+        .unwrap_or_else(|| panic!("the report says nowhere how to get the full one:\n{report}"));
+    let after = line
+        .split_once(label)
+        .unwrap_or_else(|| panic!("the report's footer does not say `{label}`: {line}"))
+        .1;
+    let command = after.split('`').nth(1).unwrap_or_else(|| {
+        panic!("the command after `{label}` is not set off in backticks: {line}")
+    });
+    command.split_whitespace().map(str::to_owned).collect()
+}
+
+fn full_report_command(report: &str) -> Vec<String> {
+    footer_command(report, "Full report:")
+}
+
+fn machine_readable_command(report: &str) -> Vec<String> {
+    footer_command(report, "machine-readable:")
+}
+
+#[then("the report names how to get the full report and the machine-readable one")]
+async fn assert_report_names_the_other_forms(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        report.contains("`rocm examine --json`"),
+        "the report does not name the machine-readable form:\n{report}"
+    );
+    assert_eq!(
+        full_report_command(report),
+        ["rocm", "examine", "--verbose"],
+        "the report names a different command for the full report:\n{report}"
+    );
+}
+
+#[then("asking for the full report the way the report says gives the full report")]
+async fn assert_following_the_pointer_gives_the_full_report(world: &mut E2eWorld) {
+    let command = full_report_command(short_report(world));
+    assert_eq!(
+        command.first().map(String::as_str),
+        Some("rocm"),
+        "{command:?}"
+    );
+    let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert_eq!(rc, 0, "`{}` failed:\n{stdout}\n{stderr}", command.join(" "));
+    assert!(
+        stdout.contains("Details") && stdout.contains("engine_inventory:"),
+        "`{}` did not print the full report:\n{stdout}",
+        command.join(" ")
+    );
+}
+
+#[then(
+    "asking for the machine-readable report the way the report says gives the machine-readable report"
+)]
+async fn assert_following_the_json_pointer_gives_json(world: &mut E2eWorld) {
+    let command = machine_readable_command(short_report(world));
+    assert_eq!(
+        command.first().map(String::as_str),
+        Some("rocm"),
+        "{command:?}"
+    );
+    let args: Vec<&str> = command[1..].iter().map(String::as_str).collect();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    assert_eq!(rc, 0, "`{}` failed:\n{stdout}\n{stderr}", command.join(" "));
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!(
+            "`{}` did not print JSON ({error}):\n{stdout}",
+            command.join(" ")
+        )
+    });
+    assert!(json.is_object(), "`{}` printed {json}", command.join(" "));
+}
+
+#[then("the command is refused and the refusal names both options")]
+async fn assert_both_reports_at_once_is_refused(world: &mut E2eWorld) {
+    assert_ne!(world.cli_rc, Some(0), "asking for both must not succeed");
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    assert!(
+        stderr.contains("--verbose") && stderr.contains("--json"),
+        "the refusal does not name both options:\n{stderr}"
     );
 }

@@ -250,12 +250,18 @@ rocm version
 ```
 
 The output shows the ROCm CLI version with its release tag or branch and commit
-hash (a release build leads with its release version, such as
-`0.3.0 (v0.3.0, 07f72bb)`; a build from `main` leads with `0.0.0-dev`), the ROCm
-SDK that ROCm CLI would use on this computer, and the GPU driver version. A
-successful install prints the CLI version line. The SDK and driver lines read
-`not detected` when none is found, which is expected on a computer where you
-haven't installed ROCm or a driver yet.
+hash, the ROCm SDK that ROCm CLI would use on this computer, and the GPU driver
+version. A build from a release tag `vX.Y.Z` (optionally with a suffix such as
+`-rc.1`) leads with the tag without its `v`, such as
+`0.3.0 (tag v0.3.0, commit 07f72bb)`; a build from any other branch or ref,
+`main` and feature branches included, leads with `0.0.0-dev` and reads
+`(branch main, commit <hash>)`; a nightly leads with the next minor version,
+such as `0.4.0-nightly.20261203`; a build whose ref cannot be determined shows
+`(ref unknown, commit <hash>)`. `rocmd --version` prints that same line, and the
+dashboard header shows its leading version. A successful install prints the CLI
+version line. The SDK and driver lines read `not detected` when none is found,
+which is expected on a computer where you haven't installed ROCm or a driver
+yet.
 
 If your shell can't find the `rocm` command, for example with
 `rocm: command not found`, confirm that the install directory is on your `PATH`.
@@ -319,7 +325,7 @@ a model served on your GPU.
 Before you start, you need:
 
 - **A supported AMD GPU with its driver in place.** `rocm examine` (step 2)
-  tells you whether ROCm CLI can see the GPU, and its `rocm_support` line says
+  tells you whether ROCm CLI can see the GPU, and its ROCm support line says
   whether ROCm supports it. AMD publishes the hardware and
   operating systems it supports in its
   [ROCm system requirements](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html).
@@ -356,11 +362,12 @@ Follow these steps:
 2. Check the GPU, the ROCm runtime, and the serving engine:
 
    ```
-   rocm examine
+   rocm examine --verbose
    ```
 
-   Two lines in the output decide the next steps. For example, on a Radeon or
-   Ryzen AI GPU:
+   Plain `rocm examine` prints a short result that fits one screen; `--verbose`
+   prints the full report. Two lines in the full report decide the next steps.
+   For example, on a Radeon or Ryzen AI GPU:
 
    ```
      active_runtime_status: ready
@@ -373,7 +380,17 @@ Follow these steps:
 
    - `active_runtime_status`: `ready` means a managed ROCm runtime is already
      active, so you can skip step 3. `unset` means no managed ROCm runtime is
-     installed yet, so continue with step 3.
+     active yet, so continue with step 3. Any other value means a runtime is
+     recorded but can't be used:
+     - `unusable (<reason>)` gives the reason the runtime fails ROCm CLI's
+       check. Continue with step 3 to install a runtime that replaces it.
+     - `missing_manifest` means the manifest of the configured runtime is
+       missing. Continue with step 3 to install a runtime that replaces it.
+     - `ambiguous_runtime_id` means the default runtime ID matches more than one
+       installed runtime. Run `rocm runtimes activate <runtime_key>` with one of
+       the keys on the `active_runtime_matches` line.
+
+     `rocm runtimes list` shows each installed runtime and its status.
    - `effective_default_engine`: `lemonade` or `vllm`. The engine decides which
      model you serve in step 4.
 
@@ -396,7 +413,7 @@ Follow these steps:
    such as `amdgpu` not loaded, whose fix does not make a GPU appear.
    If nothing matches, the report says where to file the problem.
 
-   If the GPU is detected but the `rocm_support` line says it is not supported
+   If the GPU is detected but the ROCm support line says it is not supported
    by ROCm, step 3 stops with a message that no ROCm SDK build exists for it.
    See
    [GPUs with no ROCm build](https://github.com/ROCm/rocm-cli/blob/main/README.md#gpus-with-no-rocm-build).
@@ -408,7 +425,7 @@ Follow these steps:
    ```
 
    This downloads TheRock ROCm wheels and a matching PyTorch stack into a
-   managed environment. Run `rocm examine` again and confirm that
+   managed environment. Run `rocm examine --verbose` again and confirm that
    `active_runtime_status` reports `ready`.
 
 4. Serve a model in the form your engine accepts:
@@ -469,8 +486,8 @@ Third-party license notices are in
 
 ROCm CLI keeps its settings, runtimes, engines, logs, and caches under `~/.rocm`
 (`%USERPROFILE%\.rocm` on Windows). The config and data folders are both
-`~/.rocm`, and the cache folder is `~/.rocm/cache`. `rocm examine` prints the
-three folders as `config_dir`, `data_dir`, and `cache_dir`, and
+`~/.rocm`, and the cache folder is `~/.rocm/cache`. `rocm examine --verbose`
+prints the three folders as `config_dir`, `data_dir`, and `cache_dir`, and
 `ROCM_CLI_CONFIG_DIR`, `ROCM_CLI_DATA_DIR`, and `ROCM_CLI_CACHE_DIR` move them.
 `rocm uninstall` lists what it will remove and asks first.
 
@@ -533,8 +550,7 @@ summary instead of opening the launcher.
 
 The lightweight hub described above. It runs the guided **Set up**, **Serve**,
 **Diagnose**, and **Chat** flows in place, and hands off to the full dashboard
-when you need live instruments. This is the default surface for everyday use;
-the legacy full-screen setup assistant has been retired.
+when you need live instruments. This is the default surface for everyday use.
 
 ### The dashboard (`rocm dash`)
 
@@ -545,8 +561,11 @@ and when the dashboard running it closes, one that is still open takes it
 over, so the others reconnect and keep their chart history. After that
 hand-off the GPU figures can stay empty for a while (up to about 15 seconds on
 some hosts) while the new daemon detects the GPU again. A dashboard that
-reconnects to the same daemon can show up to about 30 recent chart points
-twice, a known issue. If the daemon was failing when you quit the dashboard
+reconnects to the same daemon can show some recent chart points twice; the
+[release notes](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/release-notes.md)
+list it under Known issues.
+
+If the daemon was failing when you quit the dashboard
 (it could not start, or stopped serving and had not recovered), and no other
 dashboard's daemon is serving by then, the dashboard says why after you quit
 it, however you opened it (`rocm dash`, interactive `rocm chat`, or the bare
@@ -619,12 +638,13 @@ Before serving a model, check whether a managed ROCm runtime is already
 configured:
 
 ```
-rocm examine
+rocm examine --verbose
 ```
 
 When `active_runtime_status` reports `ready`, you can serve a model now. A
-machine can also have an existing ROCm install that `rocm examine` reports as
-`legacy_rocm_status: detected_unmanaged`, alongside the managed runtime. To
+machine can also have an existing ROCm install that `rocm examine --verbose`
+reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
+runtime. To
 install a runtime, or to get a different version or configuration, run:
 
 ```
@@ -642,14 +662,14 @@ installable by pinning them: `--version 7.14.1` installs the ROCm 7.14.1 release
 and `--channel nightly --build-date 2026-08-19` installs a nightly from before
 the nightly channel moved on 2026-08-23. If ROCm CLI can't tell which exact GPU
 architecture this computer has, or you want a different one, also add `--family` with the
-raw `gfx` code from `rocm examine`. For example: `--family gfx1200`.
+raw `gfx` code from `rocm examine --verbose`. For example: `--family gfx1200`.
 
 On WSL, wheel runtime installs and updates (`rocm install sdk`,
 `rocm update --apply`) also link `librocdxg.so` to the runtime's own
 `librocdxg.so.1`, so the runtime loads its own copy instead of an older host
 `librocdxg` (it also replaces a dangling `librocdxg.so`). For a runtime
-installed earlier, `rocm examine` prints a `wsl_runtime_librocdxg` line with the
-command that does the same (see
+installed earlier, `rocm examine --verbose` prints a `wsl_runtime_librocdxg`
+line with the command that does the same (see
 [WSL](https://github.com/ROCm/rocm-cli/blob/main/docs/wsl.md)).
 
 Running `rocm install sdk` when a managed runtime is already the active default
@@ -681,14 +701,14 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
-| `rocm examine` | Check GPU, ROCm install, engines, and managed folders |
+| `rocm examine` | Check GPU, ROCm install, and managed folders |
 | `rocm diagnose` | Match this machine against known ROCm, PyTorch, and llama.cpp failure modes |
 | `rocm diagnose --model <model>` | Say whether a model will run here, before downloading it; for a GGUF, estimate the largest context that fits |
 | `rocm diagnose --report` | Show what this machine would contribute to a problem report, and send nothing |
 | `rocm fix [<fix-id>]` | Apply a fix reported by `rocm diagnose` |
 | `rocm install sdk` | Install TheRock ROCm wheels into a managed Python environment |
 | `rocm install driver` | Install the AMD kernel driver on Linux; on Windows, report the display driver version and age (installs nothing) |
-| `rocm update` | Check for a newer ROCm package; `rocm update --apply` installs it |
+| `rocm update` | Check for a newer ROCm package; `rocm update --apply` installs it. The check installs no Python and changes no runtime, but on a ROCm 10 or newer wheel runtime it can download the managed `uv` |
 | `rocm runtimes list` | List the ROCm runtimes ROCm CLI knows about; the same command group activates, rolls back, uninstalls, imports and adopts them |
 | `rocm engines list` | List the local inference engines; the same command group installs an engine and opens a shell in its environment |
 | `rocm model` | Show recommended local models and what this machine can run |
@@ -706,7 +726,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | `rocm config show` | Show saved settings; the same command group changes them |
 | `rocm uninstall` | Remove ROCm CLI-managed files from this computer; it lists them and asks first unless you pass `--yes` |
 | `rocm setup status` | Show first-time setup state |
-| `rocm version` | Print the ROCm CLI version, release tag or branch, and commit hash (a release `vX.Y.Z` reports `X.Y.Z`; a branch, including `main`, reports `0.0.0-dev`), plus the ROCm SDK and GPU driver in use |
+| `rocm version` | Print the ROCm CLI version and commit, plus the ROCm SDK and GPU driver in use |
 | `rocm completions <shell>` | Print a shell completion script (bash, zsh, fish, elvish, powershell) |
 
 ## Commands
@@ -714,14 +734,22 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--json] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json] [--framework auto|pytorch|llama-cpp|skip]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
 folders. Run this command first to see whether a system is ready and what
-`rocm install sdk` and `rocm serve` will see. `--json` emits a
-machine-readable report for diagnosis tooling instead of the human-readable
-summary. To check the same machine against the catalog of known failure modes,
+`rocm install sdk` and `rocm serve` will see.
+
+By default it prints a short result that fits one screen: whether a GPU and a
+ROCm install were found, the driver state (with what is missing when the driver
+is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
+report instead: every host detail, the runtime state and the engine inventory.
+`--json` emits the machine-readable report for diagnosis tooling. `--verbose`
+and `--json` cannot be combined, since the JSON report is always the full one.
+The keys this README names, such as `active_runtime_status` and
+`effective_default_engine`, are in the full report. To check the same machine
+against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
 [Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
 framework the `--json` report probes
@@ -734,7 +762,7 @@ for its ROCm build and compiled GPU architectures:
 
 `--framework` only affects the JSON report, not the human-readable one.
 
-On Windows, the human-readable summary also shows the AMD display driver's
+On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`
 compares the driver date with the release of the first HIP SDK for Windows
 (27 July 2023).
@@ -756,7 +784,7 @@ shown.
 ### Diagnose and fix
 
 ```
-rocm diagnose [--symptom TEXT [--engine vllm] | --symptom-file PATH [--engine vllm]] [--top N] [--json] [--distro [NAME] | --report [--send]]
+rocm diagnose [--symptom TEXT [--engine vllm] | --symptom-file PATH [--engine vllm]] [--top N] [--json] [--python PATH | --distro [NAME] | --report [--send]]
 rocm diagnose --model <model> [--context-size N] [--kv-cache-type f16|q8_0|q4_0] [--json]
 rocm fix [<fix-id>] [--yes] [--dry-run] [--device-index N] [--json]
 ```
@@ -867,8 +895,103 @@ closing line names the first cause listed.
   violation in `MSVCP140.dll` on an older one. `rocm examine --json` shows the
   version it read as `msvc_redist_version`. `rocm fix` only prints the update
   plan, including a `winget install` line; it never runs the install.
+- On Linux, `diagnose` also checks how much system memory an integrated GPU is
+  allowed to use (`fix-25-apu-unified-memory`). An APU has no VRAM of its own,
+  and its share of system memory is capped by three settings: the
+  `amdgpu.gttsize` kernel parameter, the `ttm.pages_limit` kernel parameter
+  (`amdttm.pages_limit` where the out-of-tree `amdgpu-dkms` packages are
+  installed), and the BIOS carve-out. The two kernel parameters are in
+  different units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so
+  a `pages_limit` below `gttsize` x 256 caps the aperture however large
+  `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
+  offers both parameters sized to usable RAM (`MemTotal`, which is already net
+  of the carve-out, and is the same figure the kernel derives its own
+  host-memory ceiling from); the carve-out is a firmware setting, so it is
+  given as advice rather than as a command to run. Below about 8 GiB of usable
+  RAM no pair is offered at all, and the plan says which of two reasons
+  applies: below about 6.4 GiB the refusal is forced, because three quarters of
+  that much RAM is arithmetically above the kernel's own ceiling and would be
+  refused; between 6.4 and 8 GiB the share does fit, but by a fraction of a
+  GiB against a ceiling the kernel recomputes from whatever the carve-out and
+  everything else running leave, so declining is a margin judgement and is
+  described as one. The usable-RAM figure is printed to one decimal, because
+  an 8 GiB board commonly reports something like 7.6 GiB after the firmware
+  carve-out and rounding that to "8" would contradict the 8 GiB floor named in
+  the same sentence.
+  `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
+  `ttm_pages_limit` and `system_ram_gib`. The two parameters come from
+  `/proc/cmdline`, the command line this kernel booted with. Both are consumed
+  once at init — the aperture is sized in `amdgpu_ttm_init` and KFD snapshots
+  the page limit in `amdgpu_amdkfd_gpuvm_init_mem_limits` — so the command line
+  is the value in force for each. What it does not show is either parameter set
+  as a module option (`options ttm pages_limit=…`, `options amdgpu gttsize=…`
+  in `/etc/modprobe.d/`): those are in force from module load and never appear
+  there, so a parameter the report calls "not set" may still be in force.
+  `/sys/module/ttm/parameters/pages_limit` (or `/sys/module/amdttm/parameters/`
+  where the out-of-tree driver is installed, the same two spellings as above)
+  and `/sys/module/amdgpu/parameters/gttsize` show the values actually in
+  force, whichever way they were set. The diagnosis says so beside the pair it
+  reports, on every host rather than only where the command line carried one. The same entry reports the kernel's
+  own `SVM mapping failed, exceeds resident system memory limit` line when it
+  is in the recent kernel log; only a bounded window of that log is read, so
+  its absence is reported as "not in the log that was read", never as "this
+  machine has never failed". A log that could not be read at all is a third
+  answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
+  Debian, Ubuntu and Fedora) an unprivileged run is refused by both
+  `journalctl -k` and `dmesg`, and the report says the log was not read rather
+  than describing a window it never scanned. It names both ways back in,
+  because `sudo` answers only one of them — a container is refused the host's
+  kernel log even when it runs as root, so there the advice is to read the log
+  on the host. Being unable to read it is recorded on its own
+  `kernel_log_unreadable` field rather than as a probe failure, so it never
+  turns `rocm examine`'s `status` to `degraded`: the probe runs on every Linux
+  host, while only this entry reads what it found. It also keys on the driver's
+  other SVM line, `already allocated by SVM`, but weights it lower and words
+  it differently: that one is an address collision with an existing SVM range
+  rather than a refused reservation, so on its own it is corroboration and
+  does not carry the entry to a verdict. On a machine with a discrete AMD GPU
+  alongside the integrated one the report says so: the two kernel parameters
+  are host-wide and the kernel log is matched by text, so nothing it reads can
+  say which GPU the complaint came from.
+- Where the text report prints a path or version read from the host (a
+  finding's evidence, a fix's lines, the `--python` header) or names one in
+  the `--python` refusal or the activated-environment note, each non-ASCII
+  character is written as an escape such as `\u{e9}`, so a Windows console
+  on the OEM code page shows no mojibake. A fix command that would need one
+  is printed commented out, since the escaped name would not paste back; the
+  same `rocm diagnose` command with `--json` holds it exactly once the JSON
+  is decoded. A verify line that would need one says it is not runnable as
+  printed.
 - `--top` caps how many matches are shown in the human-readable output
   (default 5). `--json` always emits the full, untruncated report.
+- `--python PATH` points the PyTorch checks at a Python environment of your
+  own, such as the one a ComfyUI install brings: pass its interpreter, or the
+  folder holding it (as `bin/python`, `Scripts\python.exe` on Windows, or
+  directly). Without it, the active managed runtime's interpreter is read, or
+  else the `python` on `PATH`. An activated environment of your own
+  (`VIRTUAL_ENV`) is never read as a project environment: a note on stderr
+  names the `--python` command for it. Where the path would not paste back
+  as written (outside plain ASCII, or on Windows holding `$`, a backtick, `%`
+  or `"`), the command names the variable instead: `"$VIRTUAL_ENV"`, or on
+  Windows one command with `$env:VIRTUAL_ENV` for PowerShell and one with
+  `"%VIRTUAL_ENV%\."` for `cmd.exe`. (With no managed runtime its
+  interpreter is still the `python` on `PATH`, which is read as such.) An
+  environment the CLI manages, such as the
+  one `rocm engines shell` activates, gets no note. The
+  report then opens with the interpreter it read, that torch's build, and the
+  HIP runtime library torch loaded (`python_environment` in `--json`). `fix-8-wheel-rocm` reports a torch there built for another ROCm
+  release than the system's, as it does for the `python` on `PATH` (not one
+  that loads its own HIP from its Python packages), and also a CPU-only,
+  DirectML or CUDA torch beside an AMD GPU whose detected target ROCm builds
+  for, when no NVIDIA GPU is present (and, with a device-visibility variable
+  set on a host with more than one AMD GPU target, when every one of them has a
+  build, since which GPU torch uses cannot be read). That second case needs the GPU to be
+  detected, which a diagnosis run inside WSL2 does not do. Its notes say to run the
+  reinstall with that environment's interpreter. Nothing in the environment is
+  changed. It cannot be combined with `--distro`, which examines another
+  machine, where this host's Python environment does not apply, or with
+  `--report`: a report records which cause was established, not which
+  environment it was read from.
 - `--distro` diagnoses a WSL distribution from the Windows host instead of
   this machine (nothing needs to be installed inside the distribution; name
   it only when more than one is installed). Inspecting remotely this way
@@ -911,8 +1034,7 @@ generalized first:
   appears there. The CLI's own version is the exception, because it names the
   tool that wrote the report instead of something read off the machine.
 
-  That value is the version `rocm version` leads with (`X.Y.Z` for a release
-  tag `vX.Y.Z`, `0.0.0-dev` for any other resolved ref), without the ref and
+  That value is the version `rocm version` leads with, without the ref and
   commit hash that follow it there, because a local branch name is text from
   the machine. A release tag's suffix may only use letters, digits, `.`, `-`
   and `+`, and the version is at most 64 characters, so a release always
@@ -1035,8 +1157,9 @@ Renoir, Lucienne, Cezanne, and Barcelo APUs (the Radeon Vega graphics in Ryzen
 For these, `install sdk` stops and says no ROCm SDK build exists for that GPU,
 instead of listing package families to try. It does the same when you name such
 a target yourself with `--family gfx90c`: the request is refused, and no other
-family is substituted for it. `rocm examine` reports the same conclusion on a
-`rocm_support` line (see [Examine](#examine)).
+family is substituted for it. `rocm examine` reports the same conclusion on its
+ROCm support line, which the full report (`--verbose`) keys as `rocm_support`
+(see [Examine](#examine)).
 
 These GPUs can still work with the Vulkan backend, which needs no ROCm SDK —
 but whether they *do* depends on a Vulkan driver being installed, so `rocm
@@ -1045,14 +1168,14 @@ manifests (the Khronos `Drivers` registry key on Windows) and, where available,
 enumerates devices with `vulkaninfo`. A software rasteriser such as lavapipe or
 swiftshader does not count as a GPU driver.
 
-`rocm examine` prints that `rocm_support` line on **every** host, not only this
+`rocm examine` prints that ROCm support line on **every** host, not only this
 case, at one of five levels:
 
 | Level | Meaning |
 | --- | --- |
 | ROCm/HIP-supported | A TheRock package family covers this GPU. |
-| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The `rocm_support` line says which of the two it is, and only names a driver when one was actually found. |
-| Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line names which. |
+| Vulkan-only | No ROCm build, **and** either a Vulkan GPU driver was found here, or the platform cannot be probed for one at all (anything other than Linux and Windows, or a summary from an older `rocm remote doctor` that predates the probe). The ROCm support line says which of the two it is, and only names a driver when one was actually found. |
+| Vulkan-unconfirmed | No ROCm build, and the probe could not reach an answer: nothing was found, and at least one of the two sources — the ICD/registry listing or `vulkaninfo` — never answered. Either one can be the source that went unread (on Windows the registry read is a separate PowerShell call that can fail on its own), and the `vulkan:` line of `rocm examine --verbose` names which. |
 | no GPU backend | No ROCm build, **and** the probe looked and found no Vulkan GPU driver. This takes `vulkaninfo`'s own answer: the ICD listing is not exhaustive on either platform, so it never denies a driver by itself. |
 | unknown | No GPU detected, or a target this build's catalog does not recognize. |
 
@@ -1068,16 +1191,16 @@ flattened into the document's `summary` member, so the object is there and not
 at the top level. The field is optional, so an older `rocm remote doctor`
 summary that predates it reads as unknown rather than as a false "no Vulkan".
 
-The probe runs wherever the full host summary is gathered, not on `rocm examine`
-alone: the text and JSON of `rocm examine`, the MCP and bridge snapshots, the
-free-form answer, `rocm install driver` and its `--reconcile` form, and `rocmd`'s
-host snapshot, MCP and sandbox paths. Each of those pays one `vulkaninfo` (or, on
-Windows, one registry read) per gather.
+The probe runs wherever ROCm CLI gathers the full host summary, not on
+`rocm examine` alone: the text and JSON of `rocm examine`, `rocm install driver`
+and its `--reconcile` form, the assistant's free-form answers, its MCP tools and
+its bridge snapshot, and the host snapshot, MCP tools and sandbox of `rocmd`.
+Each of those pays one `vulkaninfo` run (or, on Windows, one registry read) per
+gather.
 
-It does not run on the lean scope, `ExamineSummary::gather_without_driver_facts`,
-which the runtime-install finalizer uses to read the GPU target: that leaves
-`vulkan` as `None`, meaning "not probed", which reads as unknown rather than as a
-false "no Vulkan".
+A runtime install that only needs the GPU target skips the probe. Nothing is
+recorded for `vulkan` then, which reads as unknown rather than as a false "no
+Vulkan".
 
 `rocm engines` and the `rocm diagnose` finding `info-20-gpu-no-rocm-support` still
 speak from the gfx table alone, so they can name Vulkan on a host where `rocm
@@ -1122,7 +1245,7 @@ To tell the two apart:
 
 - `rocm runtimes list` marks each runtime `toolchain=included` or
   `toolchain=excluded`.
-- `rocm examine` reports the active runtime's toolchain as
+- `rocm examine --verbose` reports the active runtime's toolchain as
   `active_runtime_toolchain`.
 - `rocm storage remove-old-installs` counts the two kinds separately, so
   neither evicts the other.
@@ -1187,7 +1310,7 @@ ROCm CLI prepares itself) must name a Python the install accepts.
 If you see Python 3.14 without asking for it, the install resolved to ROCm 10
 or newer. That happens with `--version 10.x.y`, and also with no `--version` at
 all, because the newest build of both channels is ROCm 10 or newer. The install
-prints which Python it chose, and `--dry-run` shows it without changing anything.
+prints which Python it chose, and `--dry-run` shows it without installing it.
 
 #### ROCm 10 and newer
 
@@ -1211,8 +1334,11 @@ raw `gfx` code instead of a family label:
 rocm install sdk --version 10.1.0 --family gfx1200 --dry-run
 ```
 
-The `--dry-run` preview downloads no `uv` and creates no `tools` folder. For ROCm
-10 and newer, `uv pip compile` is what chooses the `torch` and `torchvision`
+The `--dry-run` preview installs nothing: it downloads no `uv`, prepares no
+Python, creates no `tools` folder and adds no runtime. It does fetch the package
+index to resolve the plan and keeps a copy in the cache folder, and writes
+ROCm CLI's log and audit entry. For ROCm 10 and
+newer, `uv pip compile` is what chooses the `torch` and `torchvision`
 versions, so the preview runs a `uv` that is already installed and gives the
 complete plan. With none installed it can't, and it says so in a
 `resolution_note:` line: the package specs, runtime key, install folder, manifest
@@ -1222,7 +1348,7 @@ preview`, and a real install fetches `uv` and resolves them.
 A family label such as `--family gfx120X-all` is rejected for those versions
 instead of being resolved to a guess, because the ROCm 10 packages publish one
 payload per exact arch and there is no bucket payload to fall back to. Run
-`rocm examine` to see the arch this machine reports. If ROCm CLI detects a GPU
+`rocm examine --verbose` to see the arch this machine reports. If ROCm CLI detects a GPU
 family but not the exact arch, the error names the command to re-run. If it
 detects no GPU, pass the raw `gfx` code yourself. The earlier ROCm 7 releases
 still publish family payloads, so `--family gfx120X-all --version 7.14.1`
@@ -1329,7 +1455,7 @@ old date is a hint to look at the driver, not a finding that it is broken. See
 | Flag | Description |
 | --- | --- |
 | `--apply` | Installs the update. Never prompts and needs no approval flag, because selecting a runtime to update is the approval. Leaves the active default alone unless you add `--activate`. |
-| `--dry-run` | Previews what `--apply` would do without changing anything. Doesn't require `--apply`. |
+| `--dry-run` | Previews what `--apply` would do and installs no runtime. Like the check, it can download the managed `uv` on a ROCm 10 or newer wheel runtime. Doesn't require `--apply`. |
 | `--runtime`, `--activate` | Require `--apply` or `--dry-run`. |
 | `--json` | Prints the check result as a single line of JSON instead of text. Conflicts with `--apply` and `--dry-run`. |
 | `--timeout-secs` | Bounds the network calls of the check. Requires `--json`. Conflicts with `--apply`. |
@@ -1346,7 +1472,7 @@ rocm runtimes rollback [--restart-services [--yes]]
 rocm runtimes uninstall <runtime-key> [--yes] [--dry-run]
 rocm runtimes import <manifest-file> [--replace]
 rocm runtimes adopt --python <path> [--root <path>] [--runtime-id ID]
-                    [--runtime-key KEY] [--channel LABEL] [--replace]
+                    [--runtime-key KEY] [--channel release|nightly] [--replace]
 ```
 
 `list` shows each runtime's version (with its build date when the version
@@ -1374,7 +1500,7 @@ as `unrecorded`. For the layout and target, the value is the same recorded field
 `rocm update` uses; the listing trims it and also prints a blank one as
 `unrecorded`.
 
-`rocm examine` reports the same four facts for the active runtime as
+`rocm examine --verbose` reports the same four facts for the active runtime as
 `active_runtime_channel`, `active_runtime_source`,
 `active_runtime_source_layout_generation` and `active_runtime_device_target`.
 
@@ -1431,8 +1557,8 @@ Add `--restart-services` to move those servers onto the newly active runtime
 instead of leaving them behind; each one is put on the new runtime and then
 restarted. Moving a server also clears any `env_id` stored in its record; the
 engine writes its own back on the next launch. That restarts running servers,
-so it requires `--yes` and never prompts, the same as
-`rocm services restart <service-id> --yes`.
+so it requires `--yes` and never prompts, even at a terminal, unlike
+`rocm services restart <service-id>`, which asks there.
 
 After each restart the command waits up to 45 seconds for the server to answer
 an inference request, and the summary lists the outcomes separately:
@@ -1464,7 +1590,9 @@ to fail the same way again), then start a stopped server with
 
 `runtimes uninstall` prompts `[y/N]` (default: no) unless `--yes` is passed.
 Outside an interactive terminal it prints the plan and refuses with exit code 1,
-removing nothing, so `--yes` is required there. `--dry-run` prints the plan and
+removing nothing, so `--yes` is required there. Answering no removes nothing and
+exits with code 5, the status `rocm uninstall` and `rocm fix` use when a
+confirmation is declined. `--dry-run` prints the plan and
 exits without prompting or making changes.
 
 `import` registers a runtime from a runtime manifest file, the JSON record
@@ -1496,7 +1624,9 @@ rocm storage remove-downloads [--dry-run] [--yes]
 Both removal commands list what they would remove, then ask `[y/N]` (default:
 no) unless `--yes` is passed. Outside an interactive terminal, when there is
 something to remove, they refuse with exit code 1 and remove nothing, so `--yes`
-is required there. `--dry-run` never asks.
+is required there. Answering no removes nothing and exits with code 5, the status
+`rocm uninstall` and `rocm fix` use when a confirmation is declined. `--dry-run`
+never asks.
 
 `remove-old-installs` keeps the two most recent installs for each channel,
 format, GPU family, and toolchain choice, and never touches the install in use,
@@ -1607,11 +1737,10 @@ stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
 `lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
 copies the SDK's version; the libraries llama.cpp loads still come from the
 SDK. An SDK whose version differs, for example one newer than any Lemonade
-llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime
-as it always did, and `rocm storage report` lists it with the rest of the
-Lemonade tree. The install notice below says whether the SDK is offered. On
-Windows only the install is given the SDK; the `lemond` that `rocm serve` starts
-is not (see
+llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime,
+and `rocm storage report` lists it with the rest of the Lemonade tree. The
+install notice below says whether the SDK is offered. On Windows only the
+install is given the SDK; the `lemond` that `rocm serve` starts is not (see
 [Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
 
 Before Lemonade writes a new install, whether from
@@ -1719,9 +1848,9 @@ Some references are handled specially:
   projector file is not recognized as one; it is read like any other GGUF.
 - A file that exists on this machine is read as that file even when its name
   looks like `owner/repo:QUANT`.
-- A bare `owner/repo`, with no quantization, names a repository instead of a
-  file and is answered like any other model outside the catalog: undetermined,
-  with nothing read.
+- A bare `owner/repo`, with no quantization, names a repository rather than a
+  file, and is answered for every quantization it publishes — see
+  [a whole repository at once](#a-whole-repository-at-once) below.
 
 Instead of a recipe's minimum, `diagnose` reads the file's header, which holds
 the layer count, the KV head count and head width, and the tensor shapes. For a
@@ -1780,9 +1909,6 @@ The estimate is built from these parts:
   mixture-of-experts, state-space, hybrid or sliding-window model was among
   them.
 
-How close the estimate came to those loads, and why that describes the fit
-instead of a bound, is written down once, in the
-[`gguf_fit` module documentation](https://github.com/ROCm/rocm-cli/blob/main/crates/rocm-core/src/gguf_fit.rs).
 Another GPU, engine build or batch size can miss by more, so leave headroom.
 
 A sliding-window model still gets a verdict: its KV cache is sized as if every
@@ -1834,6 +1960,54 @@ read, the answer stays `undetermined` but still shows what the file needs.
 Layouts the formula does not describe (a file that is one shard of a split
 model, latent attention, a model with no attention layers) are reported as such
 instead of being estimated.
+
+##### A whole repository at once
+
+A GGUF repository usually publishes the same model at a dozen quantizations,
+and picking one before you know which your GPU can hold is guesswork. Name the
+repository with no `:QUANT` and every quantization in it is answered at once:
+
+```
+rocm diagnose --model owner/repo
+```
+
+The report lists them smallest first, each with its quantization, the size of
+its file and its verdict, so the one a modest machine can run is at the top.
+`--context-size` and `--kv-cache-type` apply to every row, and each row's
+figures are built the same way, from the same parts, as the single-file
+estimate above. What a row does not carry is the breakdown: it gives the
+total, and asking about that quantization by name (`owner/repo:QUANT`) gives
+the parts and the list of what would make it fit.
+
+Each row is read from its own file's header: the weights are a file's size less
+*its* header, so one quantization's header is never reused to size another.
+That costs one request per quantization, so the read is bounded twice —
+the 12 smallest quantizations at most, and the same two-minute budget for the
+whole repository. Anything past either is listed as **not estimated**, with the
+reason, and never guessed; naming that quantization on its own reads and sizes
+it, because that asks for the one header this run skipped, on a fresh budget
+and outside the cap. A quantization that was *reached* and could not be read —
+a gated or private repository, a file that is not there, a header that will not
+parse — is listed separately and is **not** offered that remedy: naming it asks
+for the same file again and fails the same way, so the reason on its row is
+what to act on. A row can also be *read* and still not sizeable — one shard of
+a split model carries the metadata and not the weights — and that row says so
+separately too, because naming it alone gives the same answer rather than a
+size. The header line counts only the quantizations this host's memory produced
+a verdict for, so it never reports as "does not fit" a file that was never
+read, or one whose layout the estimate declines to judge — each of those says
+so on its own row instead. A multimodal projector is not a language model and
+is left out, and a repository whose only GGUF files are projectors says so
+rather than showing an empty list.
+
+The memory every row was weighed against is stated once under the table, with
+the same disclosure the single-file answer carries: on an integrated GPU the
+figure is a ceiling on a pool **shared with the operating system**, not
+dedicated VRAM, and memory other processes already hold is not subtracted from
+it. A host whose memory was never compared gets no such figure — the line
+saying nothing was compared gives the reason instead, rather than a number the
+answer cannot stand behind. Where no `--context-size` was passed, the table
+also says which default it sized every row at.
 
 ### Curated models
 
@@ -1951,6 +2125,13 @@ after launch` while the launch is in flight and prints the concrete endpoint
 once the port is actually leased; the interactive deployment summary table
 only ever shows the final resolved endpoint.
 
+Where several runs share one machine's network, set
+`ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` (for example `12000-12019`) to make
+the automatic choice scan that window instead of `11435`-`11535`. An empty value
+counts as not set. A value that is not two ports in that form, with the first
+not above the last, makes an automatic `rocm serve` fail rather than fall back
+to the default window; an explicit `--port` ignores it.
+
 Pass `--port` explicitly to pin one; on `127.0.0.1`, an explicit loopback port
 already reserved by another managed service is rejected up front, naming that
 service and how to free it (`rocm services stop <service-id> --yes`). A port
@@ -2064,13 +2245,38 @@ engine's own account of the backend it was launched on rather than an
 independent measurement of the hardware. `rocm services` reports the same
 `device` for each running service.
 
+When the engine reports the ROCm version it pinned for its GPU backend, the
+summary adds a `backend ROCm` row naming it, `rocm services list` shows the same
+version on a `backend ROCm:` line, and the dashboard's instance detail names it
+too. Lemonade reports it for its ROCm backend, as the version its pin named when the
+server became ready. That is the active ROCm runtime's version after a successful
+alignment, and the version Lemonade pins when the alignment failed and `rocm serve`
+fell back to the pinned backend, so a fallback is stated rather than assumed away.
+Every start of the server reports its own, and a later reinstall does not change what
+a running server shows. A restart clears the old value, and the new one is picked up
+by the next `rocm` command that reads the server (`rocm serve`, `rocm services`), so
+the dashboard can show none for a restarted or recovered server until then.
+
 On an interactive terminal, if the smoke test cannot complete, the summary is
 headed `(smoke test failed)`, shows the status as `started, smoke test failed`
 instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
-still exits 0. Which failures are detected, and which still read as `ready`, is
-listed in the docs of `run_smoke_test` and `SmokeOutcome` in
-[serve_summary.rs](https://github.com/ROCm/rocm-cli/blob/main/apps/rocm/src/serve_summary.rs).
+still exits 0.
+
+The smoke test is one small chat request. It fails on a refused connection, a
+timeout, an HTTP error status other than 200, a streamed `data:` line that is
+not valid JSON, an error reported inside the response stream, or a response
+that ends before its declared length or chunked framing is complete. It also
+fails on errors on ROCm CLI's own side: it finds no ready local service to send
+the request to, cannot read an entry in the services directory, or cannot write
+its audit-log entry after the stream. An answer with no text is not a failure,
+because a reasoning model can spend its small token budget before emitting any;
+the figures are then empty. It cannot detect a 200 response that carries no
+stream data (an HTML page or plain JSON) or a stream with no length or chunked
+framing that the server closes partway through, after any token, so the summary
+reads `ready` for those. The request is addressed by model name, so when the
+new server is dead but an older ready server serves the same model name, that
+server answers and the summary reads `ready` with its figures.
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:
@@ -2128,8 +2334,8 @@ services stop` from another shell — is not a crash: the service is never marke
 is the unconfirmed-stop case described above, which still exits with an error —
 that is a stop whose outcome is unknown, not a stop reported as a failure.
 
-The same rule now holds on **every** path a managed engine can die on, not only
-the attached one. A background `rocm serve` whose child dies during the readiness
+The same rule holds on **every** path a managed engine can die on, not only the
+attached one. A background `rocm serve` whose child dies during the readiness
 wait, a `rocm serve --wait` whose server dies before it answers, and a `rocm
 services restart` whose engine dies on start all fail loudly: non-zero exit, the
 reason, and both the service record and the engine state file left `failed`.
@@ -2138,21 +2344,19 @@ service log; `--wait` names the log to read instead of quoting it. A death that 
 `rocm dash`'s stop action — is reported as a stop on all of them instead, and
 rocm itself marks nothing `failed` for it.
 
-That changes the verdict and the message, not every exit code. `rocm serve
---wait` still exits non-zero when a stop ends its wait, because the thing it was
-asked to wait for — the server becoming ready — did not happen. What changed is
-that it now says `the server for service <id> was stopped before it became
-ready` rather than reporting an operator's own stop as the server failing to
-come up, and leaves the record `stopped` rather than `failed`. See the `--wait`
-description below.
+A stop is not always a zero exit. `rocm serve --wait` exits non-zero when a stop
+ends its wait, because the thing it was asked to wait for — the server becoming
+ready — did not happen. It says `the server for service <id> was stopped before
+it became ready`, not that the server failed to come up, and leaves the record
+`stopped` rather than `failed`. See the `--wait` description below.
 
-One caveat, because rocm is not the only writer. The Lemonade and vLLM adapters
-see a SIGTERM'd server as an unsuccessful exit, so they write `failed` to the
-engine state file themselves, and `refresh_from_engine_state` reads that back
-into the record. A deliberate stop of a real adapter-backed service can
-therefore still end up showing `failed`. That is the adapter's verdict rather
-than this stop-versus-crash check, and nothing covers it: the stop scenarios all
-use the scripted engine or planted records, so no real-adapter stop is exercised.
+One caveat, because rocm is not the only writer. The Lemonade and vLLM engine
+adapters treat a server that a termination signal ended as an unsuccessful exit
+and write `failed` to the engine state file themselves, and ROCm CLI reads that
+status back into the record. A deliberate stop of a Lemonade or vLLM server can
+therefore still show `failed`. That status is the engine adapter's report, not
+the result of the stop-versus-crash check above: `rocm logs --service
+<service-id>` shows how the server ended.
 
 The distinction is made from the stop's own recorded evidence, not from the
 record's status: a reconciliation that merely notices the processes are gone
@@ -2279,10 +2483,9 @@ when `ROCR_VISIBLE_DEVICES` is set, because the two orderings can diverge.
 Under the default `gpu_required` policy, `rocm serve` on a host with no usable
 AMD GPU fails fast with `no usable AMD GPU detected`, before any engine is
 prepared or downloaded. A `rocm serve` that matches an **already-running
-managed service for the same engine and model** now skips that refusal and
-prints the reuse summary instead. This is a real change to a refusal you might be
-relying on: on a GPU-less host, `rocm serve <model>` can now succeed where it
-previously always failed.
+managed service for the same engine and model** skips that refusal and prints
+the reuse summary instead. So on a GPU-less host, `rocm serve <model>` can
+succeed when a matching service is already running, and fails fast otherwise.
 
 The exemption is limited to that case, and nothing else about `gpu_required`
 changes. The reused service was vetted against the policy at its own launch,
@@ -2435,11 +2638,17 @@ Manage background servers started with `--managed`:
 ```
 rocm services list [--all] [--json]
 rocm services logs <service-id> [--follow]
-rocm services stop <service-id> --yes
-rocm services restart <service-id> --yes
+rocm services stop <service-id> [--yes]
+rocm services restart <service-id> [--yes]
 rocm services remove <service-id> --yes [--force]
 rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
+
+`stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
+naming the server and its model, and `--yes` skips the question. Answering no
+changes nothing and exits 0 with `nothing was stopped` or `nothing was
+restarted`. Outside a terminal without `--yes` they refuse with exit 1, change
+nothing, and end with the same command plus `--yes`.
 
 `stop` reports a server stopped only once every recorded process is confirmed
 gone. If it cannot confirm that, it prints `Local server stop not confirmed` on
@@ -2471,20 +2680,27 @@ no `device` line rather than holding up the rest of the list. That cap is not
 universal: an external plugin engine is run as a child process and waited on
 without a deadline, so one that never exits can hold the listing indefinitely.
 Only the engines shipped here are bounded. The same applies to asking about servers in
-`rocm chat`, which prints the same list. `list --json` is unaffected: it emits
-the stored service records, which have no `device` field, asks no server
-anything, and returns as fast as it always did.
+`rocm chat`, which prints the same list. `list --json` does not ask each server
+which backend and GPU it is on: it emits the stored service records, which have
+no `device` field. It still refreshes each record's status first, so for a ready
+or running service it can query the server's model list and, when no inference
+check has been recorded for that service yet, send one small inference request
+(capped at 8 seconds). It is not instant on a host with servers running.
 
 `restart` starts a server again only once its stop has confirmed that every
 recorded process is gone; if the stop cannot confirm that, it says so, starts
 nothing, and leaves the stop request recorded.
 
-After the stop confirms, `restart` takes the same launch lock `rocm serve` uses
-and re-checks the port before it respawns: if another live managed service is
-now recorded on that port, or (on the default `127.0.0.1` host only) the port is
-bound by another process, it refuses and the service stays stopped
-(`rocm services list` shows it). The lock wait is bounded (5 seconds), unlike
-`rocm serve`'s: if a launch still holds the lock,
+After the stop confirms, `restart` first gives a lingering socket time to
+clear. On the default `127.0.0.1` host, a port that nothing listens on but that
+still cannot be bound, because the stopped server's last connection is closing,
+is waited for, for up to 75 seconds, with a line on stderr saying so; a port
+something does listen on is refused at once. Then `restart` takes the same
+launch lock `rocm serve` uses and re-checks the port before it respawns: if
+another live managed service is now recorded on that port, or (on the default
+`127.0.0.1` host only) the port is bound by another process, it refuses and the
+service stays stopped (`rocm services list` shows it). The lock wait is bounded
+(5 seconds), unlike `rocm serve`'s: if a launch still holds the lock,
 `restart` fails saying the server was stopped but not restarted and names
 `rocm services restart <id> --yes` to run once that launch finishes.
 
@@ -2711,7 +2927,8 @@ command yourself with that value. A folder the CLI takes from your own
 request, such as `install therock into <folder>`, is shown as you typed it; a
 folder that reaches the CLI through the assistant's request is held to the
 rule, even if you named it first.
-See the LLM tool-use design notes in the documentation for the exact set.
+See [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
+for the exact set.
 
 With `--provider local` and no `--model`, `--prompt` uses only the built-in
 assistant (`Qwen3-4B-Instruct-2507-GGUF`). When it is not running but another
@@ -2729,10 +2946,8 @@ exits 0.
 
 In the interactive chat session, if no local engine is reachable and no API
 key or URL is configured, chat falls back to the no-key ChatGPT OAuth sign-in.
-That backend logs a warning and ignores all three sampling flags. This is an
-upstream rig-core limitation that ROCm CLI can't forward around; see
-[#664](https://github.com/ROCm/rocm-cli/issues/664). The non-interactive
-`--prompt` and piped-input path never reaches this fallback.
+That backend ignores all three sampling flags and logs a warning saying so. The
+non-interactive `--prompt` and piped-input path never reaches this fallback.
 
 ### ComfyUI (preview)
 
@@ -2880,10 +3095,30 @@ download's progress:
 computer: its binaries, configuration, data, and caches. It lists what it will
 do and asks `[y/N]` (default: no) before doing it.
 
+Each folder in the list shows its size, the total size of the files below it (a
+file with several names counts once per name), so you can see what an entry such
+as `~/.rocm` contains before you answer. Measuring a large install can take
+several seconds, and longer the first time after a while; at a terminal a spinner
+on stderr shows while it does. A size followed by `or more` means part of the
+folder could not be read, and `size unknown` means none of it could. A folder
+inside another listed folder, such as the cache folder inside `~/.rocm`, says so
+instead of repeating a size that is already counted there, and a folder listed twice
+under two spellings of the same location is counted once. A folder that is a
+link is shown as one: that entry unlinks it and does not follow it, so what it
+points to is removed only if it is, or lies inside, another folder in the listing (a
+cache link into the config folder, say), and then with that folder.
+A run with `--yes`, or one outside a terminal without it (which is refused), is not
+measured, since nobody is deciding on the sizes; a `--dry-run` always is. On every run
+that will remove something, with or without the question, the review says that
+removal is permanent: nothing is moved to a trash and ROCm CLI keeps no copy. (A
+`--dry-run` removes nothing, so it does not say this.)
+
 Only `y` or `yes` proceeds. Enter, `n` and `no` cancel: it prints
-`uninstall cancelled`, removes nothing and exits with code 0. Any other answer
-cancels the same way, after a line saying that the answer was not understood
-and is treated as no.
+`uninstall cancelled`, removes nothing and exits with code 5, the status `rocm
+fix` also uses when a confirmation is declined, so a script can tell a decline
+from success (0) and from a failure (1). Any other answer cancels the same way,
+after a line saying that the answer was not understood and is treated as no. The
+refusal outside a terminal keeps exit code 1, as described below.
 
 Use `--dry-run` to only list, and `--yes` to skip the confirmation. There is no
 `--force`: passing it is refused, ending with a `Try:` line that repeats your
@@ -2948,7 +3183,9 @@ because the completions are only a convenience; delete it yourself then.
 
 On Linux, if a config, data, or cache folder is a link to somewhere else (for
 example a cache moved to a bigger disk), `rocm uninstall` removes the link and
-leaves the folder it points to alone, whether or not the setting ends in a `/`.
+does not follow it, whether or not the setting ends in a `/`, so the folder it
+points to is left alone unless it is, or lies inside, another folder being
+removed (a cache link into the config folder, say).
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
@@ -2986,8 +3223,9 @@ caches above, the interpreter folder is not named in the review. If
 it and `uv` uses that folder instead of `<data-dir>/python`; `uninstall` has no
 check of its own for it, so it is deleted, without a warning, only when it
 happens to sit inside a config, data or cache folder being removed, and left
-alone otherwise. Interpreters installed before this change stay where they were:
-they are not migrated or cleaned up, and `uninstall` does not touch them.
+alone otherwise. Interpreters that an earlier version provisioned somewhere else
+stay where they were: they are not migrated or cleaned up, and `uninstall` does
+not touch them.
 
 `rocm uninstall` removes a config, data, or cache folder inside your home
 folder as usual. It never removes:
@@ -3110,3 +3348,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)
 - [vLLM adapter](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
+- [JSON output](https://github.com/ROCm/rocm-cli/blob/main/docs/json-output.md)
+- [LLM tool use](https://github.com/ROCm/rocm-cli/blob/main/docs/llm-tool-use.md)
+- [Automations](https://github.com/ROCm/rocm-cli/blob/main/docs/automations.md)
+- [Host probing](https://github.com/ROCm/rocm-cli/blob/main/docs/host-probing.md), a snapshot of how host detection is split across the CLI's two probing stacks, not maintained documentation
+- [Release notes](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/release-notes.md)

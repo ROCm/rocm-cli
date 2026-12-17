@@ -834,9 +834,10 @@ impl MockServer {
     /// and the model would be demoted before the scenario starts.
     ///
     /// The body shape is a real one, not an invention -- it is the body behind
-    /// `CONTEXT_OVERFLOW_ERROR` in
-    /// `crates/rocm-dash-tui/src/app/chat_runtime.rs`, whose unit tests
-    /// fabricate it instead of receiving it. Change the two together.
+    /// `CONTEXT_OVERFLOW_ERROR` in `crates/rocm-dash-core/src/chat_error.rs`
+    /// and `crates/rocm-dash-tui/src/app/chat_runtime.rs`, and behind
+    /// `LOCAL_CONTEXT_OVERFLOW_BODY` in `apps/rocm/src/providers.rs`, whose
+    /// unit tests fabricate it instead of receiving it. Change them together.
     pub async fn start_refusing_as_context_overflow(
         model_name: &str,
         prompt_tokens: u64,
@@ -1094,6 +1095,11 @@ pub struct ServiceRecordOptions {
     /// requires it to equal the requested recipe, so a scenario about reusing a
     /// server started with a recipe sets it.
     pub engine_recipe_json: Option<&'static str>,
+    /// The ROCm version of the engine's GPU backend, as the record carries it once
+    /// an engine has published one (`backend_rocm_version` on disk). `None` (the
+    /// default) writes `null`, the record of an engine that publishes none or a
+    /// server that is not ready yet.
+    pub backend_rocm_version: Option<&'static str>,
 }
 
 impl Default for ServiceRecordOptions {
@@ -1109,6 +1115,7 @@ impl Default for ServiceRecordOptions {
             host: None,
             inference_verified: false,
             engine_recipe_json: None,
+            backend_rocm_version: None,
         }
     }
 }
@@ -1161,6 +1168,7 @@ pub fn write_service_record_with(
         "engine_pid": options.engine_pid,
         "runtime_id": options.runtime_id,
         "inference_verified_at_unix_ms": options.inference_verified.then_some(1_u64),
+        "backend_rocm_version": options.backend_rocm_version,
         "env_id": null,
         "device_policy": null,
         "gpu_indices": [],

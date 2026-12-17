@@ -51,7 +51,7 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
         bail!(
             "no usable AMD GPU detected; `rocm serve` requires a GPU under the default \
              GPU-required policy and does not fall back to CPU. Check the driver with \
-             `rocm examine`, confirm /dev/kfd is present, and ensure HIP_VISIBLE_DEVICES / \
+             `rocm examine --verbose`, confirm /dev/kfd is present, and ensure HIP_VISIBLE_DEVICES / \
              ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
@@ -149,7 +149,7 @@ pub(crate) const fn device_policy_name(policy: &DevicePolicy) -> &'static str {
 /// the two would disagree on. Only the report folds: the state keeps the directory,
 /// which the e2e step `assert_simple_model_served_directly` reads to check the
 /// served directory belongs to the selected backend.
-fn reported_backend(backend: &str) -> &str {
+pub(crate) fn reported_backend(backend: &str) -> &str {
     let trimmed = backend.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == ROCM_BACKEND_NAME || lower.starts_with("rocm-") {
@@ -239,7 +239,9 @@ mod tests {
         // usable GPUs, so serving is refused before any process is spawned.
         let error = resolve_gpu_indices_against(&[], Some(vec![]))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
 
     #[test]

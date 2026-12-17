@@ -20,10 +20,8 @@ The guide is this page and the pages under [testing/](testing/):
 - [CI test selection and the pre-push hooks](testing/ci-test-selection.md):
   which crates a pull request and a push test, pass stamps, coverage floors.
 
-Each page is held to 250 lines and 16,000 bytes (about 4k tokens) by
-`every_page_of_the_testing_guide_is_within_its_size_limit` in
-[testing_guide_size.rs](../xtask/src/testing_guide_size.rs), which fails the
-`test` job of a pull request that takes a page over.
+Each page is held to 250 lines and 16,000 bytes by
+[testing_guide_size.rs](../xtask/src/testing_guide_size.rs).
 
 ## Where a test goes
 
@@ -40,7 +38,7 @@ Each page is held to 250 lines and 16,000 bytes (about 4k tokens) by
   (see [Checks that fail the build](#checks-that-fail-the-build)).
 - **Live check** that needs a GPU, a real runtime or a second machine: a
   script whose header says what it checks (the `scripts/*_test.py` files and
-  [tests/remote-ssh/](../tests/remote-ssh/)), or a step in
+  `cargo xtask remote-ssh`), or a step in
   [manual-testing.md](manual-testing.md). Run the ones for the area you
   touched, and say in the PR text which could not run. An installed version
   or a startup message is not proof that inference works.
@@ -116,6 +114,11 @@ end-to-end harness, needs an entry in [architecture.md](architecture.md):
 `cargo xtask check-architecture-doc`. The `lychee` link check is the other
 direction: it confirms that the links already in a doc resolve.
 
+A free function whose body spans five or more lines, copied into another file
+or named like a `pub` function in `rocm-core` or `rocm-engine-protocol`, fails
+`cargo xtask check-duplicate-helpers` unless
+[duplicate-helpers.toml](../duplicate-helpers.toml) lists it with a reason.
+
 These are the source-scan tests a change most often meets (`xtask/src/*_contract.rs`
 holds more). Each file's module comment says what it sees and what it cannot:
 
@@ -129,7 +132,7 @@ holds more). Each file's module comment says what it sees and what it cannot:
 | Every `rocm`/`rocmd` command the CLI and its docs advise parses | [advised_commands.rs](../apps/rocm/src/advised_commands.rs) | `cargo test -p rocm --bin rocm advised_commands` |
 | Each page of this guide stays within its size | [testing_guide_size.rs](../xtask/src/testing_guide_size.rs) | `cargo test -p xtask testing_guide_size` |
 
-When one of them fails, its failure message or module comment says what to change; the
+When one of them fails, its failure message says what to change; the
 advised-commands one, for example, wants the advice or the CLI fixed rather
 than an exemption.
 
@@ -138,8 +141,7 @@ Line coverage has a committed floor per crate; see
 
 ## Sections that moved
 
-This page used to describe each feature's tests. Each old section is below,
-with where its text went; most of it restated the scenarios, which now carry it.
+Each section this page used to hold, and where its text went:
 
 - <a id="local-verification"></a><a id="source-file-size"></a><a id="module-map-check"></a>Local Verification, Source file size, Module map check: [Checks that fail the build](#checks-that-fail-the-build)
 - <a id="tests-that-touch-the-environment"></a><a id="test-scratch-directories"></a><a id="tests-that-run-a-fake-executable"></a><a id="known-gap-reproducers"></a>Environment, scratch directories, fake executables, known gaps: [testing/rust-tests.md](testing/rust-tests.md)
@@ -149,10 +151,10 @@ with where its text went; most of it restated the scenarios, which now carry it.
 - <a id="concurrent-settings-changes"></a>Concurrent settings changes: the lock tests in [config.rs](../crates/rocm-core/src/config.rs) and `config-12` in [config.feature](../tests/e2e-cucumber/features/config.feature)
 - <a id="coverage-floors"></a><a id="ci-test-selection"></a><a id="pre-push-hook-scope"></a><a id="pass-stamps"></a>Coverage floors, CI test selection, pre-push hooks: [testing/ci-test-selection.md](testing/ci-test-selection.md)
 - <a id="e2e-runs-that-test-nothing-fail"></a>E2E runs that test nothing fail: "Lane verdict" in the [e2e README](../tests/e2e-cucumber/README.md#lane-verdict)
-- <a id="remote-control-channel-checks"></a>Remote control-channel checks: the headers of [tests/remote-ssh/](../tests/remote-ssh/) and [remote.feature](../tests/e2e-cucumber/features/remote.feature)
+- <a id="remote-control-channel-checks"></a>Remote control-channel checks: the module comment of [remote_ssh.rs](../xtask/src/remote_ssh.rs) and [remote.feature](../tests/e2e-cucumber/features/remote.feature)
 - <a id="lemonade-serving-and-dashboard-regressions"></a><a id="serve-oom-guidance"></a><a id="the-oom-fault-injection-capability"></a><a id="the-serve-reuse-exemption-from-the-no-gpu-refusal"></a><a id="managed-engine-crash-vs-stop-rocmai-541"></a>Serving, OOM, reuse exemption, crash vs. stop: [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature) and the [e2e README](../tests/e2e-cucumber/README.md#tags-and-per-scenario-expectations)'s tags
 - <a id="serve-smoke-test-failure"></a>Serve Smoke Test Failure: the docs of `run_smoke_test` and `SmokeOutcome` in [serve_summary.rs](../apps/rocm/src/serve_summary.rs), and `serve-60`
-- <a id="therock-sdk-install-test"></a><a id="windows-tool-notes"></a>TheRock SDK Install Test, Windows Tool Notes: [therock_sdk_install_test.py](../scripts/therock_sdk_install_test.py)
+- <a id="therock-sdk-install-test"></a>TheRock SDK Install Test: `runtime-08/09/31/32/39` in the [feature file](../tests/e2e-cucumber/features/runtime_setup.feature)
 - <a id="gpu-targets-with-no-rocm-build"></a><a id="which-mutants-each-test-actually-kills"></a>GPU targets with no ROCm build: the tests in [gfx_target.rs](../crates/rocm-core/src/gfx_target.rs)
 - <a id="comfyui-therock-gpu-acceptance"></a>ComfyUI TheRock GPU Acceptance: [comfyui_therock_gpu_test.py](../scripts/comfyui_therock_gpu_test.py)
 - <a id="comfyui-reinstall"></a>ComfyUI Reinstall: [comfyui.feature](../tests/e2e-cucumber/features/comfyui.feature)

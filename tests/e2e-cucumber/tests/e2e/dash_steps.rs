@@ -486,7 +486,7 @@ async fn running_managed_model(world: &mut E2eWorld) {
 /// together, so they cannot drift apart silently.
 const OVERFLOW_PROMPT_TOKENS: u64 = 53_820;
 const OVERFLOW_CONTEXT_TOKENS: u64 = 32_768;
-const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
+pub(crate) const OVERFLOW_COUNTS_AS_SHOWN: &str = "(53,820 of 32,768 tokens)";
 
 #[given("a running managed model that refuses a request larger than its context window")]
 async fn managed_model_refusing_context_overflow(world: &mut E2eWorld) {
@@ -691,10 +691,50 @@ async fn endpoint_with_hidden_model(world: &mut E2eWorld) {
     // (`chat_runtime.rs`'s `StartupChatOutcome::Configured`), not local
     // managed-service discovery — which is the precondition this scenario is
     // actually about.
+    wire_configured_endpoint(world, model, mock);
+}
+
+/// Make `mock` the chat's endpoint through the configured `chat_url`, with no
+/// managed-service record naming it.
+fn wire_configured_endpoint(world: &mut E2eWorld, model: &str, mock: MockServer) {
     write_dashboard_tui_config(world, &mock.base_url());
     world.endpoint = Some(mock.base_url());
     world.model_name = Some(model.to_string());
     world.mock = Some(mock);
+}
+
+/// A reachable local model server that no managed-service record names, wired in
+/// through the configured `chat_url` like `endpoint_with_hidden_model`.
+///
+/// For the scenarios that stop the server under an open chat. A planted record
+/// cannot stand in for it: `register_mock_service_with` points the record's
+/// supervisor and engine at this test process, which stays alive. Once the
+/// server is gone, loading the service records runs
+/// `refresh_managed_service_runtime_liveness_with`
+/// (`apps/rocm/src/managed_service_status.rs`), which finds the endpoint
+/// silent and the process alive and rewrites `ready` to `starting` — the
+/// dashboard's own detect (`detect_managed_chat` in
+/// `crates/rocm-dash-tui/src/app/chat.rs`) does that load after the first
+/// silent answer — and the daemon's next discovery tick
+/// (`discover_managed_services` in `crates/rocm-dash-daemon/src/registry.rs`)
+/// reports `Starting`. A `Starting` registry outranks the dashboard's own "did
+/// it answer" verdict (`chat_endpoint_health` in
+/// `crates/rocm-dash-tui/src/app/chat_state.rs`), so the stopped-model notice
+/// would be on screen only until then, and a screen read that the
+/// single-threaded harness delays past that never sees it (`main` drives every
+/// scenario from one `block_on`, so another scenario's synchronous wait stalls
+/// a step). The unit test
+/// `a_ready_service_whose_endpoint_went_silent_is_demoted_to_starting_while_its_process_lives`
+/// pins the demotion.
+///
+/// Without a record the registry has no opinion, so the verdict stands for as
+/// long as the server stays down — the case the liveness check exists for: an
+/// endpoint the registry cannot see.
+#[given("a local model server started outside the CLI")]
+async fn unregistered_local_model_server(world: &mut E2eWorld) {
+    let model = "TestModel/E2E-1B";
+    let mock = MockServer::start(model).await;
+    wire_configured_endpoint(world, model, mock);
 }
 
 /// Re-point "e2e-mock"'s `supervisor_pid`/`engine_pid` at a disposable `sleep`
@@ -3558,23 +3598,35 @@ async fn chat_names_a_shortened_model(world: &mut E2eWorld) {
 
 /// The sentence the Chat tab shows in place of a provider's context-overflow
 /// body, copied from `context_overflow_message` in
-/// `crates/rocm-dash-tui/src/app/chat_runtime.rs` because this crate does not
-/// depend on the TUI. Change them together. Squashed before matching: it wraps
+/// `crates/rocm-dash-core/src/chat_error.rs` because `e2e-cucumber` does not
+/// depend on `rocm-dash-core`. Change them together. Squashed before matching: it wraps
 /// across transcript rows, possibly at a space (see [`squash`]).
-const CONTEXT_OVERFLOW_SENTENCE: &str = "This request is larger than the model's context window";
-const CONTEXT_OVERFLOW_CAUSES: &str =
+///
+/// `chat_steps.rs` reads the same three for the one-shot CLI (chat-39). One
+/// copy, deliberately: the whole point of the shared rewrite is that both front
+/// ends say the identical thing, so two scenarios asserting two copies of the
+/// sentence could pass while the front ends disagreed.
+pub(crate) const CONTEXT_OVERFLOW_SENTENCE: &str =
+    "This request is larger than the model's context window";
+pub(crate) const CONTEXT_OVERFLOW_CAUSES: &str =
     "The assistant's built-in instructions and any long ROCm check result both count toward it.";
-const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
+pub(crate) const CONTEXT_OVERFLOW_REMEDY: &str = "use a model served with a larger context";
 
-/// The provider's own wire detail, which the transcript used to show verbatim
-/// and must not show now. Deliberately not `400`, which a port or a byte count
-/// elsewhere on screen could supply.
-const PROVIDER_WIRE_DETAIL: [&str; 4] = [
-    "exceed_context_size_error",
-    "n_prompt_tokens",
-    "n_ctx",
-    "HttpError",
-];
+/// The refusal body's own wire detail, which either front end would leak if it
+/// showed the engine's body instead of the rewrite, so both assert against it.
+/// Deliberately not `400`, which a port or a byte count elsewhere on screen
+/// could supply.
+pub(crate) const REFUSAL_BODY_WIRE_DETAIL: [&str; 3] =
+    ["exceed_context_size_error", "n_prompt_tokens", "n_ctx"];
+
+/// The chat backend's own transport wrapper, which only the Chat tab's error
+/// text can carry: the TUI reaches the provider through `rig`, whose failure
+/// reads `CompletionError: HttpError: …`, while the CLI's funnel has no such
+/// layer and refuses as `local provider returned …`. Kept apart from
+/// [`REFUSAL_BODY_WIRE_DETAIL`] rather than folded in, because a marker
+/// asserted absent from text that could never contain it is a check that
+/// cannot fail.
+pub(crate) const TUI_TRANSPORT_WIRE_DETAIL: &str = "HttpError";
 
 #[then(
     "the user is told the request is larger than the model's context window and what counts toward it"
@@ -3593,6 +3645,171 @@ async fn assert_context_overflow_explained(world: &mut E2eWorld) {
     ];
     let tui = session(world);
     wait_for_frame(tui, "the context-overflow explanation", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// Stop the server backing the chat endpoint.
+///
+/// Dropping the handle shuts the server down (`ServerHandle`'s `Drop`). The
+/// scenarios that use this give the chat an endpoint no managed-service record
+/// names (`a local model server started outside the CLI`, which says why a
+/// planted record would not do): a dashboard that noticed only because the
+/// registry changed would pass them while the reported defect — an endpoint the
+/// registry cannot see going quiet — stayed broken.
+#[when("the served model stops")]
+async fn served_model_stops(world: &mut E2eWorld) {
+    drop(world.mock.take().expect("scenario has no mock server"));
+}
+
+#[when("the user leaves the Chat view and returns to it")]
+async fn leave_and_return_to_chat(world: &mut E2eWorld) {
+    let tui = session(world);
+    // Accepting the endpoint focused the input, so a tab digit would be typed
+    // into the message rather than switching tabs. Esc leaves insert mode, but
+    // it is NOT safe to resend: a second Esc on an unfocused tab opens the Esc
+    // menu. Plain `send` plus a wait, as `open_instance_detail` does for the
+    // same reason. An idle hint is the marker rather than the panel title,
+    // which reads "Message" focused or not.
+    //
+    // EITHER idle hint, because which one is drawn depends on the liveness
+    // verdict (`draw_input` in `crates/rocm-dash-tui/src/ui/tabs/chat.rs`) and
+    // the verdict is not settled here. Accepting the endpoint itself asks —
+    // `accept_chat_consent` does whenever no managed instance holds the chat
+    // port, and none does for the endpoint these scenarios configure through
+    // `chat_url` — and the stop just before this step can land ahead of that
+    // answer, so the input may already read stopped; waiting on the healthy
+    // hint alone would race it. Both hints mean the same thing about the input,
+    // which is all this wait is for: unfocused, and still empty.
+    tui.send("\u{1b}")
+        .unwrap_or_else(|e| panic!("failed to leave the chat input: {e}"));
+    tui.wait_for_screen_where(
+        "the chat input shows an idle hint",
+        |screen| screen.contains("press i to type") || screen.contains("model stopped — /detect"),
+        default_timeout(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("chat input did not leave insert mode: {e}"));
+    tui.send_until("3", "● Serving", default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("failed to leave the Chat tab: {e}"));
+    // The return half is exactly the existing step; call it rather than keep a
+    // second copy of "send 5, wait for ● Chat" here to drift from it.
+    open_chat_view(world).await;
+}
+
+/// Wait until the liveness verdict has actually reached the screen.
+///
+/// The question is asked on arrival and answered off the reducer, so the tab
+/// round-trip returning — which only waits for the `● Chat` marker — does not
+/// mean the endpoint has been found silent yet. Everything that acts on the
+/// verdict waits here first: asserting it, and sending a message that has to
+/// be refused. Without the wait the keystrokes can land while the answer is
+/// still in flight, the send dispatches for real, and the scenario fails on a
+/// timeout that says nothing about the behaviour under test.
+async fn await_stopped_model_notice(world: &mut E2eWorld) {
+    let markers = [squash("Message (model stopped)")];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-model notice", move |screen| {
+        let squashed = squash_frame(screen);
+        markers
+            .iter()
+            .filter(|marker| !squashed.contains(marker.as_str()))
+            .map(|marker| format!("{marker:?}"))
+            .collect()
+    })
+    .await;
+}
+
+/// The input row titles itself for the stopped endpoint and the hint names the
+/// way back, so the user learns the model is gone on arrival rather than from a
+/// failed message.
+#[then("the Chat view reports that the model is no longer served")]
+async fn assert_chat_reports_model_stopped(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+}
+
+/// Type and submit a message after the round trip away from the tab.
+///
+/// Differs from `send_managed_model_message` twice over. It does not wait for
+/// "No messages yet.", which is gone by now — finding the endpoint silent also
+/// starts a search for a live one, and that search reports itself into the
+/// transcript. And it does press `i`, because leaving the tab required leaving
+/// insert mode first, so the input is no longer focused.
+#[when("the user sends a message to the stopped model")]
+async fn send_message_to_stopped_model(world: &mut E2eWorld) {
+    // The verdict is answered asynchronously; sending before it lands would
+    // dispatch the message for real.
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    // A single `i`, not `send_until`: once the endpoint is known down the panel
+    // title is "Message (model stopped)" whether or not the input has focus, so
+    // there is no focus marker to wait on. One press is still deterministic —
+    // the step before this left insert mode, so `i` is read as the focus
+    // gesture, and keys on one stream are handled in order.
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(MANAGED_MODEL_PROMPT)
+        .unwrap_or_else(|e| panic!("failed to type the chat message: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the chat message: {e}"));
+}
+
+/// The same send through `/chat <prompt>`, which is a separate dispatch site:
+/// the slash branch returns `Handled` before `submit_chat` reaches its refusal,
+/// so this route had to carry the guard itself. Identical to the step above
+/// except for the leading `/chat `, so the two differ only in the thing under
+/// test.
+#[when("the user sends a message to the stopped model with the /chat command")]
+async fn send_slash_chat_to_stopped_model(world: &mut E2eWorld) {
+    await_stopped_model_notice(world).await;
+    let tui = session(world);
+    tui.send("i")
+        .unwrap_or_else(|e| panic!("failed to focus the chat input: {e}"));
+    tui.send(&format!("/chat {MANAGED_MODEL_PROMPT}"))
+        .unwrap_or_else(|e| panic!("failed to type the /chat command: {e}"));
+    tui.send("\r")
+        .unwrap_or_else(|e| panic!("failed to submit the /chat command: {e}"));
+}
+
+/// The refusal replaces the raw transport error the send used to produce, so
+/// both halves matter: the plain-language explanation, and the command that
+/// picks up another engine.
+///
+/// Matched as **one contiguous span** of `ENDPOINT_DOWN_MSG`
+/// (`crates/rocm-dash-tui/src/app/chat_state.rs`) rather than as two
+/// independent markers, so the explanation and the command are pinned to the
+/// same string rather than to any two places on screen that happen to carry
+/// them. `squash_frame` removes all whitespace, so the TUI's wrapping of this
+/// sentence across rows does not break the span.
+///
+/// The hazard this guards against is real but is *not* currently live, and the
+/// difference is worth recording so nobody re-derives it wrongly. `draw_input`
+/// (`ui/tabs/chat.rs`) has its own idle hint, "model stopped — /detect to
+/// reconnect", which would satisfy a bare `"/detect"` marker on its own. It is
+/// drawn only in the unfocused-and-empty branch, and both scenarios using this
+/// step send a message first, which leaves the input focused — so the hint is
+/// off screen here and the old two-marker form did still fail when `/detect`
+/// was renamed in `ENDPOINT_DOWN_MSG` alone (checked by running exactly that
+/// mutation against both forms). The contiguous span keeps it that way if the
+/// step is ever reused from an unfocused state.
+///
+/// Keep this in step with `ENDPOINT_DOWN_MSG`; this crate cannot depend on
+/// `rocm-dash-tui`, so the text is copied, as elsewhere in this file.
+#[then("the user is told the model is no longer served and how to reconnect")]
+async fn assert_stopped_model_refusal(world: &mut E2eWorld) {
+    let markers = [squash(
+        "no longer being served — start it again and this tab will pick it up, \
+         or use `/detect`",
+    )];
+    let tui = session(world);
+    wait_for_frame(tui, "the stopped-endpoint refusal", move |screen| {
         let squashed = squash_frame(screen);
         markers
             .iter()
@@ -3627,7 +3844,13 @@ async fn assert_no_provider_wire_detail(world: &mut E2eWorld) {
     // Squashed, so a token the panel wrapped across two rows is still caught:
     // read raw, `n_prompt_tokens` broken over a border would pass this.
     let squashed = squash_frame(&frame);
-    for noise in PROVIDER_WIRE_DETAIL {
+    // The transport wrapper only this front end's error carries is asserted
+    // here and nowhere else, for the reason its own comment gives.
+    for noise in REFUSAL_BODY_WIRE_DETAIL
+        .iter()
+        .copied()
+        .chain([TUI_TRANSPORT_WIRE_DETAIL])
+    {
         assert!(
             !squashed.contains(&squash(noise)),
             "`{noise}` leaked into the transcript:\n{frame}"
@@ -4410,8 +4633,9 @@ async fn terminal_shows_provider_note(world: &mut E2eWorld) {
 #[then("the local endpoint is shown for confirmation")]
 async fn local_endpoint_shown(world: &mut E2eWorld) {
     // The consent gate echoes the detected endpoint; its port is the mock's
-    // OS-assigned one, proving the CLI discovered the planted managed service
-    // (not a hard-coded default) before offering it.
+    // OS-assigned one, proving the CLI offered the endpoint the scenario set up
+    // (a planted managed service or the configured `chat_url`), not a
+    // hard-coded default.
     let port = world
         .mock
         .as_ref()

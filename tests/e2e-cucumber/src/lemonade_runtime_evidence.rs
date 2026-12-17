@@ -11,36 +11,33 @@
 //! the build on disk is not the one the pin names. Each of those is one read of
 //! the tree, so they are all taken at once and attached to the failure.
 //!
-//! Read-only apart from the `lemonade backends` listing, which is the same
-//! command the engine runs to choose a backend, and the `lemonade status` run
-//! beside it (below). Both run in the harness's own environment, not the
-//! engine's managed library environment, so a listing that fails here is
-//! evidence about that environment and not about the engine.
+//! Read-only apart from the `lemonade backends` listing, which is the command the
+//! engine runs to choose a backend but not run the way the engine runs it (below),
+//! and the `lemonade status` run beside it. Both run in the harness's own
+//! environment, not the engine's managed library environment, so a listing that
+//! fails here is evidence about that environment and not about the engine.
 //!
-//! The `backends` listing is given no `--host` or `--port`, here and in the engine
-//! (`run_lemonade_backends_list` in `engines/lemonade`'s `llamacpp_backend.rs`),
-//! unlike the engine's `status` poll (`wait_for_lemonade_cli_status`) and
-//! `backends install`, which name the server it started. The Lemonade client
-//! then checks `127.0.0.1:13305` and, when nothing answers there, listens for up
-//! to 3 s for a loopback beacon from a `lemond` that broadcasts, and uses the
-//! first it hears (`discover_local_server_port` and its caller in
-//! `src/cpp/cli/main.cpp`, at the 2026.44.1 tag; discovery is skipped when
-//! `--host`, `--port` or `--no-discovery` is given, and the client also reads
-//! the first two from `LEMONADE_HOST` and `LEMONADE_PORT`). So the table can
-//! describe a server other than the tree being examined.
+//! The `backends` listing is given no `--host` or `--port` here, on purpose. The
+//! engine names the server it started in every call it makes of one, among them
+//! `run_lemonade_backends_list` (`engines/lemonade/src/llamacpp_backend.rs`),
+//! `wait_for_lemonade_cli_status` (`engines/lemonade/src/process.rs`) and the
+//! install request of `run_lemonade_backend_install`
+//! (`engines/lemonade/src/backend_install.rs`), so the listing here shows what a
+//! client that names none meets. That client checks
+//! `127.0.0.1:13305` and, when nothing answers there, listens for up to 3 s for a
+//! loopback beacon from a `lemond` that broadcasts, and uses the first it hears
+//! (`discover_local_server_port` and its caller in `src/cpp/cli/main.cpp`, at the
+//! 2026.44.1 tag; discovery is skipped when `--host`, `--port` or
+//! `--no-discovery` is given, and the client also reads the first two from
+//! `LEMONADE_HOST` and `LEMONADE_PORT`). So the table can describe a server other
+//! than the tree being examined, such as one the host already runs.
 //!
-//! In nightly run 48242072714 the evidence listing succeeded after the install
-//! had stopped the last server it started (that server's `install-lemond.log`,
-//! which each spawn starts afresh on Unix, ends in its shutdown), so a server other than
-//! that one answered it, while the tree held the backend the table called "not
-//! installed". That does not show that the engine's own listing met the same
-//! server. Two more sections show what is there to be met: the `lemonade status`
-//! run with no `--host` or `--port`, a separate client run whose first line,
-//! when a server answers, names that server's port (not necessarily the one
-//! `backends` met), and (on Linux, in this process's PID namespace) the
-//! processes named `lemond`, each with its state and, for one the engine
-//! started, the tree it was started on (its first argument; a `lemond` started
-//! another way may have none).
+//! The `lemonade status` run with no `--host` or `--port` shows which server that
+//! is: a separate client run whose first line, when a server answers, names that
+//! server's port (not necessarily the one `backends` met), and (on Linux, in this
+//! process's PID namespace) the processes named `lemond`, each with its state
+//! and, for one the engine started, the tree it was started on (its first
+//! argument; a `lemond` started another way may have none).
 //!
 //! Nightly run 45950344128 showed the listing calling `llamacpp:rocm`
 //! "installable ... not installed" on a tree whose
@@ -173,8 +170,8 @@ fn lemonade_binary(runtime_dir: &Path) -> std::path::PathBuf {
     })
 }
 
-/// What `lemonade backends` says when run with the engine's arguments (no
-/// `--host` or `--port`) but not its environment.
+/// What `lemonade backends` says when run with no `--host` or `--port`, in the
+/// harness's environment and not the engine's.
 async fn lemonade_backends(runtime_dir: &Path, timeout: Duration) -> String {
     run_lemonade(
         runtime_dir,
@@ -1538,8 +1535,8 @@ mod tests {
         );
         let report = lemonade_status(root.path(), CLIENT_TIMEOUT).await;
         assert!(report.contains("lemonade status` ("), "{report}");
-        // Neither `--host` nor `--port`: the point is to see which server the
-        // client finds for itself, as the engine's listing does.
+        // Neither `--host` nor `--port`: the point is to see which server a
+        // client that names none finds for itself.
         assert!(report.contains("args: [status]"), "{report}");
         assert!(
             report.contains("Server is running on port 4242"),

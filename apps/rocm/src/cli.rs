@@ -44,8 +44,8 @@ to check that your GPU and ROCm install are ready, then `rocm serve <model>` to 
     // preview elsewhere contradicts itself. `engines list` keeps the six-step
     // narrative and is in scope.
     after_help = "EXAMPLES:\n  \
-rocm examine                      Check GPU, ROCm install, and engines\n  \
-rocm install sdk                  Install ROCm wheels into a managed environment\n  \
+rocm examine                      Check GPU and ROCm install\n  \
+rocm install sdk                  Install ROCm wheels in a managed environment\n  \
 rocm engines list                 Show the local inference engines available\n  \
 rocm model                        List models this machine can run\n  \
 rocm serve qwen                   Start a local OpenAI-compatible server\n  \
@@ -67,9 +67,16 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Check this computer's GPU, ROCm install, engines, and setup folders.
     ///
-    /// A `rocm_support` line is printed on every host, at one of five
-    /// levels: ROCm/HIP-supported, Vulkan-only, Vulkan-unconfirmed, no GPU
-    /// backend, or unknown. The three middle levels are decided by probing for
+    /// By default it prints a short result that fits one screen: whether a GPU
+    /// and a ROCm install were found, the driver state (with what is missing
+    /// when the driver is not ready), and whether ROCm can use the GPU. Use
+    /// --verbose for the full report (every host detail, the runtime state and
+    /// the engine inventory) or --json for the machine-readable one.
+    ///
+    /// The ROCm support sentence (the `rocm_support` line of the full report)
+    /// is printed on every host, at one of five levels: ROCm/HIP-supported,
+    /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
+    /// middle levels are decided by probing for
     /// a Vulkan driver rather than by the gfx table: a GPU that is recognized
     /// but has no ROCm build at all (`gfx90c`, the Vega iGPU in Renoir,
     /// Lucienne, Cezanne and Barcelo APUs) runs through Lemonade's Vulkan
@@ -83,6 +90,12 @@ pub(crate) enum Command {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
         json: bool,
+        /// Print the full report instead of the short result.
+        ///
+        /// Every host detail, the runtime state and the engine inventory. Cannot
+        /// be combined with --json, which is always the full report.
+        #[arg(long, conflicts_with = "json")]
+        verbose: bool,
         /// Which machine-learning framework to inspect (affects --json only).
         ///
         /// The probe imports the framework to read its ROCm build and the GPU
@@ -108,6 +121,23 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// On Linux it also sizes an integrated GPU's share of system memory
+    /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
+    /// `ttm.pages_limit` counts 4 KiB pages, so a page limit below
+    /// `gttsize x 256` caps the aperture however large `gttsize` reads, and it
+    /// is that smaller ceiling the report names. It also reads the amdkfd
+    /// `SVM mapping failed` line out of the recent kernel log; only a bounded
+    /// window of that log is read, so its absence is reported as such rather
+    /// than as "this machine has never failed", and a log that could not be
+    /// read at all (`kernel.dmesg_restrict=1`, the usual default, without
+    /// `sudo`) is reported as unread rather than as clean. The driver's other
+    /// SVM line, `already allocated by SVM`, is read too but scored lower and
+    /// reported as the address collision it is rather than as a refused
+    /// reservation. On a machine carrying a discrete AMD GPU as well as an
+    /// integrated one the report says so: neither the kernel parameters nor
+    /// the log lines are attributed to a device, so the complaint may have
+    /// come from the discrete card.
     Diagnose {
         /// Raw error text from the user; sharpens keyword scoring. A few failure
         /// modes show only in such text (a vLLM out-of-memory error, for one).
@@ -184,11 +214,38 @@ pub(crate) enum Command {
         /// name only when more than one is installed.
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         distro: Option<String>,
+        /// Examine the PyTorch of this Python environment: an interpreter, or
+        /// a folder holding one, as `bin/python` (`Scripts\python.exe` on
+        /// Windows) or directly.
+        ///
+        /// Without it, the active managed runtime's interpreter is examined,
+        /// or else the `python` on `PATH`; an activated environment of your
+        /// own (`VIRTUAL_ENV`) is never read as a project environment, only
+        /// named in a note with the command that checks it. Use it for an app
+        /// that brings its own Python, such as a ComfyUI install. The report
+        /// then opens with the interpreter it examined, its torch build and the
+        /// HIP runtime library that torch loaded, and the framework checks read
+        /// that torch: one built for another ROCm release than the system's, or
+        /// a CPU-only, DirectML or CUDA torch beside an AMD GPU whose target
+        /// ROCm builds for (and no NVIDIA GPU). Nothing in the environment is
+        /// changed.
+        /// Not combinable with `--distro`, which examines another machine, where
+        /// this host's Python environment does not apply, or with `--report`:
+        /// a report records which cause was established, not which environment
+        /// it was read from.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["distro", "report"])]
+        python: Option<PathBuf>,
         /// Also answer whether a model would run on this machine, before
         /// downloading it.
         ///
         /// Takes a curated model name or alias (see `rocm model`), or a GGUF
         /// model: a local `.gguf` path, or `owner/repo:QUANT` on Hugging Face.
+        /// A bare `owner/repo`, with no quantization, names the repository
+        /// rather than one file and is answered for every quantization it
+        /// publishes - one row each, smallest first, with the file's size and
+        /// its verdict, a header read per file; the 12 smallest at most,
+        /// and only as far as the two-minute budget reaches, with the rest
+        /// listed as not estimated and the reason given rather than guessed.
         /// No weights are downloaded. A curated model is answered from its
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
@@ -260,7 +317,9 @@ pub(crate) enum Command {
         /// Not combinable with `--distro`: a report describes this machine, and
         /// a WSL distribution reached remotely is not fully examined (see
         /// `--distro`'s own help), so it cannot back the disclosure guard's
-        /// architecture check.
+        /// architecture check. Not combinable with `--python` either: a report
+        /// is shared, and one that read a project's own environment would
+        /// describe that environment rather than the machine's runtime.
         #[arg(long, conflicts_with = "distro")]
         report: bool,
         /// Also offer a prefilled mail, so the report can be sent.
@@ -333,11 +392,14 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the rocm-cli version, release tag or branch, and commit hash,
+    /// Print the rocm-cli version and the SDK and driver it would use.
+    ///
+    /// Prints the rocm-cli version, release tag or branch, and commit hash,
     /// plus the ROCm SDK and GPU driver this machine would use.
     ///
-    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A build
-    /// from `main` is shown as `0.0.0-dev (main, <hash>)`.
+    /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
+    /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
+    /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -474,6 +536,9 @@ echo \"Summarize this\" | rocm chat --provider anthropic")]
     /// Check for a newer ROCm package and optionally install it.
     ///
     /// Without --apply or --dry-run, only reports whether an update is available.
+    /// The check, which --dry-run runs first, prepares no Python and changes no
+    /// installed runtime, but on a ROCm 10 or newer wheel runtime it can
+    /// download the managed `uv`.
     /// Pass --dry-run to preview what --apply would do, --apply to install it, and
     /// add --activate to make the new install the default afterward.
     #[command(after_help = "EXAMPLES:\n  \
@@ -492,7 +557,7 @@ rocm update --json")]
         /// Use the updated ROCm install as the default after installing it.
         #[arg(long)]
         activate: bool,
-        /// Show what would happen without changing files.
+        /// Show what would happen without installing a runtime; on a ROCm 10 or newer wheel runtime it can still download `uv`.
         #[arg(long)]
         dry_run: bool,
         /// Accepted for consistency with other mutating commands; applying never prompts.
@@ -551,9 +616,14 @@ rocm model --verbose"
     /// first prints the service id and how to follow its log; while it starts, the status line
     /// follows what the engine is doing (download, load, or the latest log line) until
     /// the server is ready or that wait fails. A ready server then prints a deployment
-    /// summary (status, endpoint, model, smoke-test metrics, and the backend device
-    /// the engine reports). That device line is read back from the running server, so it
+    /// summary (status, endpoint, model, smoke-test metrics, the backend device the
+    /// engine reports, and, where the engine reports it, the ROCm version of that
+    /// backend). The device line is read back from the running server, so it
     /// is omitted until the engine can say; `rocm services list` shows it once known.
+    /// The summary's `backend ROCm` row is read from the service's record and shown
+    /// by `rocm services list` as its `backend ROCm:` line; after a fallback it
+    /// names Lemonade's own pinned version, which can differ from the active
+    /// runtime's (`rocm runtimes list` shows which runtime is active).
     /// A wait that fails
     /// while the server is still running names `rocm logs` and `rocm services stop`
     /// instead of a finished "not ready" summary. Use --verbose to stream engine
@@ -635,7 +705,9 @@ rocm serve qwen --verbose --device gpu_required")]
         /// TCP port to bind. Omit it to choose an available port automatically,
         /// starting at 11435, on the default 127.0.0.1 host. Any other --host
         /// requires an explicit --port: proactive collision detection is claimed
-        /// only for local 127.0.0.1 serving.
+        /// only for local 127.0.0.1 serving. Where several runs share one
+        /// network, set ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST to make the
+        /// automatic choice scan that window instead of 11435-11535.
         // `allow_hyphen_values` so a negative value such as `-1` reaches
         // `parse_serve_port` and gets the domain error naming the valid range,
         // instead of clap rejecting it as an unknown flag. Mirrors the same
@@ -844,8 +916,11 @@ rocm logs --search error timeout")]
         #[arg(long, hide = true)]
         chat_mock: bool,
     },
-    /// Saturate a local OpenAI-compatible endpoint and report rough client-side
-    /// throughput (local smoke-test, NOT an official ROCm/AMD benchmark).
+    /// Smoke-test a local endpoint (not an official ROCm benchmark).
+    ///
+    /// Saturates a local OpenAI-compatible endpoint and reports rough
+    /// client-side throughput. This is a local smoke-test, NOT an official
+    /// ROCm/AMD benchmark.
     Bench {
         #[command(subcommand)]
         command: BenchCommand,
@@ -859,6 +934,12 @@ rocm logs --search error timeout")]
     /// warning). It also undoes the PATH change the installer made (its marked
     /// shell-profile block, or the user PATH entry it recorded adding on
     /// Windows), unless other programs share the install folder.
+    ///
+    /// The review shows how much space each entry holds, except on a run without
+    /// `--dry-run` that passes `--yes` or has no terminal (which is refused
+    /// without `--yes`): nobody is deciding on the sizes there, so it is not
+    /// measured. It says that removal is permanent on every real run that
+    /// removes something.
     #[command(after_help = crate::uninstall::UNINSTALL_AFTER_HELP)]
     Uninstall {
         /// Do not ask for interactive confirmation. Without it, the command
@@ -867,7 +948,8 @@ rocm logs --search error timeout")]
         /// with exit 1, removing nothing, and ends with a `Try:` line that is
         /// the same command with --yes added. Run it in the same environment:
         /// it repeats the flags, not variables such as HOME set before the
-        /// command.
+        /// command. Answering no removes nothing and exits with code 5, the
+        /// status `rocm fix` also uses when a confirmation is declined.
         #[arg(long)]
         yes: bool,
         /// Show what would be removed without deleting anything.
@@ -959,11 +1041,11 @@ mod tests {
     }
 
     /// `cli_version_string` is `ROCM_CLI_VERSION`, the one string
-    /// `format_cli_version` in `build.rs` embeds, clap's `-V`/`--version` is
+    /// `format_cli_version` in `build-support/version.rs` embeds, clap's `-V`/`--version` is
     /// that same string, and `cli_version_number` leads it. This does not run
     /// the binary: `@id:examine-version` compares the printed `rocm version`
     /// and `-V`/`--version` lines. Tag, `main`, and unknown shapes are the
-    /// `format_cli_version_*` tests in `build.rs`; this checks only the shape
+    /// `format_cli_version_*` tests in `build-support/version.rs`; this checks only the shape
     /// of the ref this checkout resolved, which is never a release tag in CI.
     #[test]
     fn version_surfaces_share_one_build_script_string() {
@@ -977,13 +1059,26 @@ mod tests {
             Some(full.as_str()),
             "-V/--version must print the same string as `rocm version`"
         );
-        assert_eq!(full, format!("{number} ({reference}, {hash})"));
+        let kind = if reference == "unknown" {
+            "ref"
+        } else if reference.strip_prefix('v') == Some(number.as_str()) {
+            "tag"
+        } else {
+            "branch"
+        };
+        assert_eq!(
+            full,
+            format!("{number} ({kind} {reference}, commit {hash})")
+        );
         // A resolved ref whose text is not `v` plus the leading version is not
         // a release tag. `main`, a feature branch, and a name such as `vllm`
         // all land here, and none of them may report the workspace package
         // version.
         if reference != "unknown" && reference.strip_prefix('v') != Some(number.as_str()) {
-            assert_eq!(number, "0.0.0-dev", "{full}");
+            // A build made with `ROCM_CLI_NIGHTLY_DATE` leads with the nightly
+            // version instead; the build script exports it for this check.
+            let expected = option_env!("ROCM_CLI_VERSION_NIGHTLY").unwrap_or("0.0.0-dev");
+            assert_eq!(number, expected, "{full}");
             assert_ne!(number, env!("CARGO_PKG_VERSION"));
         }
         if reference == "unknown" {
@@ -1084,6 +1179,41 @@ mod tests {
         );
     }
 
+    /// `--verbose` selects the full report and `--json` is always the full
+    /// report, so asking for both is refused rather than one flag being
+    /// ignored; each alone, and neither, parse.
+    #[test]
+    fn examine_verbose_and_json_are_alternatives() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+
+        for (args, expected_verbose, expected_json) in [
+            (&[][..], false, false),
+            (&["--verbose"][..], true, false),
+            (&["--json"][..], false, true),
+        ] {
+            let cli = parse(args).expect("a single choice parses");
+            let Some(Command::Examine { verbose, json, .. }) = cli.command else {
+                panic!("expected the examine command for {args:?}");
+            };
+            assert_eq!(
+                (verbose, json),
+                (expected_verbose, expected_json),
+                "{args:?}"
+            );
+        }
+
+        let error = parse(&["--verbose", "--json"]).expect_err("both is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("--verbose") && message.contains("--json"),
+            "the refusal names both flags: {message}"
+        );
+    }
+
     #[test]
     fn the_framework_choice_is_offered_on_the_command_line() {
         // Guards the actual regression: the variants existed in the library and
@@ -1165,8 +1295,11 @@ mod tests {
             help.contains("--approve-replacing-active-default"),
             "`rocm install sdk --help` must document the narrow consent flag:\n{help}"
         );
+        // Whitespace collapsed: help wraps to the terminal, and the sentence can
+        // straddle the break.
+        let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            help.contains("does not approve system-package installs"),
+            flowed.contains("does not approve system-package installs"),
             "`rocm install sdk --help` must say the narrow flag excludes \
              system-package installs:\n{help}"
         );
@@ -1181,6 +1314,10 @@ mod tests {
         //                          (the line is the argv with --yes, no environment)
         //   runtimes uninstall     runtime-lifecycle-04
         //   storage remove-*       storage-01, `removal_requires_yes_when_there_is_no_terminal_to_prompt`
+        //   services stop, restart service-stop-12 to -16 (the question, the default answer and
+        //                          the refusal without a terminal, each with the record checked);
+        //                          `without_a_terminal_a_stop_or_restart_is_refused_with_the_command_that_clears_it`,
+        //                          `a_no_at_the_prompt_runs_nothing_and_leaves_the_record_as_it_was`
         //   fix                    diagnose-08, `consent_without_prompt` unit tests
         //   install driver         driver-install-02
         //   engines install        `system_package_install_action` unit tests
@@ -1189,8 +1326,19 @@ mod tests {
         // Each entry is read from the `--yes` argument's own help, not the whole
         // page, so a sibling flag cannot satisfy it.
         // The trailing comma keeps `exit 1` from matching `exit 10`. Everything
-        // refuses with 1 except `fix`, whose exit 5 is its own declined status.
-        const REFUSES: &[&str] = &["(default: no)", "refuses with exit 1,"];
+        // refuses with 1 except `fix`, whose exit 5 covers that refusal as well.
+        // A typed no ends with exit 5 for `fix` and for the commands whose help
+        // says so (uninstall-13 to -15, runtime-lifecycle-37, storage-05 and storage-07 prove it).
+        const REFUSES: &[&str] = &[
+            "(default: no)",
+            "refuses with exit 1,",
+            "Answering no removes nothing and exits with code 5,",
+        ];
+        // `rocm services stop` and `restart` ask the same question, but a no
+        // there prints `nothing was stopped` (or `restarted`) and exits 0
+        // (`run_approved_service_action_with` in `services_cmd.rs`), so their help
+        // makes no exit-5 claim until they end a no like the commands above.
+        const REFUSES_ONLY: &[&str] = &["(default: no)", "refuses with exit 1,"];
         const NEVER_ASKS: &[&str] = &["never asks for confirmation"];
         const NEVER_PROMPTS: &[&str] = &["never prompts"];
         let cases: &[(&[&str], &[&str])] = &[
@@ -1199,6 +1347,7 @@ mod tests {
                 &[
                     "(default: no)",
                     "refuses with exit 1,",
+                    "Answering no removes nothing and exits with code 5,",
                     "ends with a `Try:` line",
                     "Run it in the same environment",
                 ],
@@ -1206,6 +1355,8 @@ mod tests {
             (&["runtimes", "uninstall"], REFUSES),
             (&["storage", "remove-old-installs"], REFUSES),
             (&["storage", "remove-downloads"], REFUSES),
+            (&["services", "stop"], REFUSES_ONLY),
+            (&["services", "restart"], REFUSES_ONLY),
             (
                 &["fix"],
                 &["(default: no)", "refuses with exit 5,", "also exits 5"],
@@ -1281,6 +1432,9 @@ mod tests {
             .expect("runtimes subcommand")
             .render_long_help()
             .to_string();
+        // Whitespace collapsed: help wraps to the terminal, and a phrase can
+        // straddle the break.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             help.contains("ROCm runtimes"),
             "`rocm runtimes --help` should describe itself with the `runtime` noun:\n{help}"
@@ -1631,6 +1785,30 @@ mod tests {
         Cli::try_parse_from(argv)
     }
 
+    // `--python` points the framework checks at a project environment on this
+    // machine; `--distro` examines another machine, where it could not apply,
+    // and `--report` describes the torch the engines load.
+    #[test]
+    fn diagnose_python_takes_a_path_and_refuses_distro() {
+        match parse_diagnose(&["--python", "venv/bin/python"]) {
+            Ok(Cli {
+                command: Some(Command::Diagnose { python, .. }),
+                ..
+            }) => assert_eq!(python, Some(PathBuf::from("venv/bin/python"))),
+            other => panic!("expected diagnose, got {other:?}"),
+        }
+        for other in [&["--distro", "Ubuntu"][..], &["--report"][..]] {
+            let mut args = vec!["--python", "venv"];
+            args.extend_from_slice(other);
+            let error = parse_diagnose(&args).expect_err("--python takes neither");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{other:?}"
+            );
+        }
+    }
+
     // `--symptom-file` exists because a pasted error does not survive the shell
     // as an argument: one starting with `-` is not even accepted as
     // `--symptom`'s value. The file form takes `-` (stdin) and any path, and
@@ -1794,6 +1972,86 @@ mod tests {
         }
         let over = (rocm_core::gguf_fit::MAX_CONTEXT_SIZE + 1).to_string();
         assert!(parse_diagnose(&["--model", "o/r:Q4_K_M", "--context-size", &over]).is_err());
+    }
+
+    // How many quantizations of one repository `rocm diagnose --model` reads is
+    // `MAX_PROBED_QUANTIZATIONS` in `gguf_source.rs`, and `--model`'s help is
+    // where a user reads it before running the command. A doc comment cannot
+    // interpolate a constant, so nothing but this ties the sentence to the cap
+    // it describes. Mutation: change the constant and this fails on the stale
+    // sentence, which is the one surface a bump would otherwise leave behind.
+    #[test]
+    fn the_model_help_states_the_cap_on_quantizations_read_in_one_command() {
+        let mut command = Cli::command();
+        let model = command
+            .find_subcommand_mut("diagnose")
+            .expect("diagnose subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "model")
+            .expect("`rocm diagnose` must offer --model");
+        let model_help = model
+            .get_long_help()
+            .or_else(|| model.get_help())
+            .expect("--model must be documented")
+            .to_string();
+        let flat = model_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cap = format!(
+            "the {} smallest at most",
+            rocm_core::gguf_source::MAX_PROBED_QUANTIZATIONS
+        );
+        assert!(
+            flat.contains(&cap),
+            "`rocm diagnose --help` must state the cap the command actually \
+             applies (`{cap}`):\n{model_help}"
+        );
+    }
+
+    // The other bound on a repository read, and the other figure the same help
+    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. The cap above has
+    // this test and the budget did not, so two figures in one sentence were
+    // held to the code to different standards. A doc comment cannot interpolate
+    // a constant, so nothing but this ties the words to the budget they
+    // describe. `docs/manual-testing.md` states the same figure as the
+    // observation a tester checks, so it is pinned here too rather than left as
+    // the one uncovered copy. Mutation: change `TOTAL_BUDGET` and this fails on
+    // the stale sentences.
+    #[test]
+    fn the_model_help_states_the_budget_the_repository_read_shares() {
+        // A literal, for the reason the sibling test in `gguf_source.rs` gives:
+        // a phrase built from the constant would match every value of it.
+        const SPELLED_MINUTES: u64 = 2;
+        const PHRASE: &str = "two-minute budget";
+        assert_eq!(
+            rocm_core::gguf_source::TOTAL_BUDGET.as_secs(),
+            SPELLED_MINUTES * 60,
+            "`rocm diagnose --help` says `{PHRASE}`; TOTAL_BUDGET no longer agrees"
+        );
+        let mut command = Cli::command();
+        let model = command
+            .find_subcommand_mut("diagnose")
+            .expect("diagnose subcommand")
+            .get_arguments()
+            .find(|arg| arg.get_id() == "model")
+            .expect("`rocm diagnose` must offer --model");
+        let model_help = model
+            .get_long_help()
+            .or_else(|| model.get_help())
+            .expect("--model must be documented")
+            .to_string();
+        let flat = model_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(PHRASE),
+            "`rocm diagnose --help` must state the budget the command actually \
+             applies (`{PHRASE}`):\n{model_help}"
+        );
+        let manual = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-testing.md"),
+        )
+        .expect("docs/manual-testing.md at the repo root");
+        assert!(
+            manual.contains("finishes within two minutes"),
+            "docs/manual-testing.md has to state the same budget a tester waits out"
+        );
     }
 
     // `--yes` approves a restart, so on its own it asks for something that was
@@ -1979,6 +2237,10 @@ mod tests {
         assert!(help.contains("automatically"), "{help}");
         assert!(help.contains("127.0.0.1"), "{help}");
         assert!(help.contains("explicit --port"), "{help}");
+        assert!(
+            help.contains(crate::serve_port::AUTO_PORT_RANGE_ENV),
+            "the help must name the variable that moves the scan: {help}"
+        );
     }
 
     #[test]
@@ -2278,7 +2540,8 @@ mod tests {
             .unwrap()
             .render_long_help()
             .to_string();
-        assert!(!help.contains("Not an option"), "{help}");
+        let flowed = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!flowed.contains("Not an option"), "{help}");
     }
 
     /// The help leads with the safe preview, then the real run, as the tip a
@@ -2320,8 +2583,10 @@ mod tests {
             .find_subcommand_mut("uninstall")
             .expect("uninstall subcommand")
             .render_long_help()
-            .to_string()
-            .replace('\n', " ");
+            .to_string();
+        // Whitespace collapsed, not just newlines: help wraps to the terminal, and the
+        // hanging indent of a continuation line would otherwise sit inside the list.
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         let list = help
             .split_once("system location (")
             .and_then(|(_, rest)| rest.split_once(')'))
@@ -2441,6 +2706,88 @@ mod tests {
             }) => assert!(devel, "--devel should set the flag to true"),
             other => panic!("expected an install sdk target, got {other:?}"),
         }
+    }
+
+    /// The channel a parsed `install sdk` carries, or the clap error.
+    fn install_sdk_channel(args: &[&str]) -> Result<crate::therock::TheRockChannel, clap::Error> {
+        let argv = ["rocm", "install", "sdk"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Install {
+                target: InstallTarget::Sdk { channel, .. },
+            }) => Ok(channel),
+            other => panic!("expected an install sdk target, got {other:?}"),
+        }
+    }
+
+    /// The channel a parsed `runtimes adopt` carries, or the clap error.
+    fn adopt_channel(args: &[&str]) -> Result<Option<crate::therock::TheRockChannel>, clap::Error> {
+        let argv = ["rocm", "runtimes", "adopt", "--python", "python3"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Runtimes {
+                command: Some(RuntimesCommand::Adopt { channel, .. }),
+            }) => Ok(channel),
+            other => panic!("expected a runtimes adopt command, got {other:?}"),
+        }
+    }
+
+    /// A channel that is not one is a usage error that names every channel the
+    /// install path knows, the way `--format` already refuses a bad format, so a
+    /// script can tell a typo (exit 2) from an install that failed (exit 1). The
+    /// names listed are the install path's own variants, so a channel added there
+    /// is listed here without touching either flag.
+    #[test]
+    fn an_unknown_sdk_channel_is_a_usage_error_that_lists_the_channels() {
+        use clap::ValueEnum;
+        let error = install_sdk_channel(&["--channel", "bogus"])
+            .expect_err("a channel that is not one must be refused by the parser");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2, "a usage error exits 2, not 1");
+        let rendered = error.to_string();
+        assert!(rendered.contains("bogus"), "{rendered}");
+        for channel in crate::therock::TheRockChannel::value_variants() {
+            assert!(
+                rendered.contains(channel.as_str()),
+                "the refusal must list `{}`:\n{rendered}",
+                channel.as_str()
+            );
+        }
+
+        let error = adopt_channel(&["--channel", "bogus"])
+            .expect_err("adopt must refuse an unknown channel before probing anything");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// Every channel is accepted as typed, in any letter case (the install path
+    /// has always lowercased what it was given), and an install with no
+    /// `--channel` reads the release channel. For adopt, no flag stays no flag so
+    /// the runtime id can still name the channel.
+    #[test]
+    fn sdk_channels_parse_in_any_case_and_default_to_release() {
+        use crate::therock::TheRockChannel;
+        use clap::ValueEnum;
+        for channel in TheRockChannel::value_variants() {
+            let name = channel.as_str();
+            for spelling in [name.to_owned(), name.to_uppercase()] {
+                assert_eq!(
+                    install_sdk_channel(&["--channel", &spelling]).expect("parses"),
+                    *channel
+                );
+                assert_eq!(
+                    adopt_channel(&["--channel", &spelling]).expect("parses"),
+                    Some(*channel)
+                );
+            }
+        }
+        assert_eq!(
+            install_sdk_channel(&[]).expect("parses"),
+            TheRockChannel::Release
+        );
+        assert_eq!(adopt_channel(&[]).expect("parses"), None);
     }
 
     #[test]
@@ -2571,6 +2918,59 @@ mod tests {
         }
 
         assert_ascii_help(&mut Cli::command(), "rocm");
+    }
+
+    /// Help is wrapped to the terminal (clap's `wrap_help`, enabled in the root
+    /// `Cargo.toml`), but an example is a command to copy: a row that wrapped
+    /// would continue at the example block's own indent and read as another
+    /// example. So the EXAMPLES block of every command renders the same in an
+    /// 80-column terminal as in a 200-column one, meaning every row fits 80.
+    #[test]
+    fn examples_in_every_help_text_fit_an_80_column_terminal() {
+        fn examples_at(cmd: &clap::Command, width: usize) -> Option<String> {
+            let help = cmd.clone().term_width(width).render_long_help().to_string();
+            let block: Vec<&str> = help
+                .lines()
+                .skip_while(|line| !matches!(line.trim_end(), "EXAMPLES:" | "Examples:"))
+                .take_while(|line| !line.trim().is_empty())
+                .collect();
+            (!block.is_empty()).then(|| block.join("\n"))
+        }
+        fn check(cmd: &clap::Command, path: &str, checked: &mut usize) {
+            let wide = examples_at(cmd, 200);
+            if wide.is_some() {
+                *checked += 1;
+            }
+            assert_eq!(
+                examples_at(cmd, 80),
+                wide,
+                "an example row of `{path} --help` does not fit 80 columns and wraps"
+            );
+            for sub in cmd.get_subcommands() {
+                check(sub, &format!("{path} {}", sub.get_name()), checked);
+            }
+        }
+
+        // Without clap's `wrap_help` the width is ignored and both renderings are
+        // equal, so the comparison below could not fail; this is what keeps the test
+        // meaningful if the feature is ever dropped.
+        let root = Cli::command();
+        let render = |width: usize| {
+            root.clone()
+                .term_width(width)
+                .render_long_help()
+                .to_string()
+        };
+        assert_ne!(
+            render(80),
+            render(200),
+            "help does not change with the terminal width: `wrap_help` is off"
+        );
+
+        let mut checked = 0;
+        check(&root, "rocm", &mut checked);
+        // Guards against an extraction that finds nothing and so compares nothing.
+        assert!(checked > 1, "found EXAMPLES in {checked} command(s)");
     }
 
     /// Sibling of `every_help_text_in_the_command_tree_is_ascii`, for the same

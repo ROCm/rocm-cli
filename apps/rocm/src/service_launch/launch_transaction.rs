@@ -59,7 +59,7 @@ pub(super) fn live_managed_services(paths: &AppPaths) -> Vec<ManagedServiceRecor
 /// Conservative by design: on the default loopback host a record reserves its
 /// port regardless of the host it recorded, because a `0.0.0.0` (or `localhost`)
 /// listener also blocks the loopback address a new local server would bind.
-/// Over-reserving costs one candidate in a 101-port scan; under-reserving costs
+/// Over-reserving costs one candidate in the scan window; under-reserving costs
 /// a collision. On a custom host the recorded host is compared (see
 /// `serve_port::hosts_overlap`).
 fn reserved_service_ports(live: &[ManagedServiceRecord]) -> Vec<serve_port::ReservedPort> {
@@ -507,21 +507,21 @@ pub(crate) fn no_usable_gpu_refusal(device_policy: &DevicePolicy) -> String {
 /// WSL reaches the GPU through `/dev/dxg` and ROCDXG, and has no `/dev/kfd`, so
 /// telling a WSL user to confirm that device is present names something that can
 /// never clear the condition. There the advice points at the status `rocm
-/// examine` reports for the path the probe actually asked about
+/// examine --verbose` reports for the path the probe actually asked about
 /// ([`rocm_core::WSL_ROCDXG_READY`]), and at `rocm diagnose`, which names what is
 /// missing.
 fn no_usable_gpu_refusal_text(policy: &str, on_wsl: bool) -> String {
     let remedy = if on_wsl {
         format!(
             "WSL reaches the GPU through /dev/dxg and ROCDXG rather than /dev/kfd: run \
-             `rocm examine` and check that `driver_status` is `{ready}` (`rocm diagnose` \
+             `rocm examine --verbose` and check that `driver_status` is `{ready}` (`rocm diagnose` \
              names what is missing; a ROCDXG library the loader reaches only through \
              LD_LIBRARY_PATH needs that variable exported in this shell, see docs/wsl.md), and ensure HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES \
              are not masking every device.",
             ready = rocm_core::WSL_ROCDXG_READY
         )
     } else {
-        "Check the driver with `rocm examine`, confirm /dev/kfd is present, and ensure \
+        "Check the driver with `rocm examine --verbose`, confirm /dev/kfd is present, and ensure \
          HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
             .to_owned()
     };
@@ -579,19 +579,20 @@ mod tests {
     fn the_no_gpu_refusal_sends_a_bare_metal_user_to_dev_kfd() {
         let text = super::no_usable_gpu_refusal_text("gpu_required", false);
         assert!(text.contains("confirm /dev/kfd is present"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
         assert!(!text.contains("ROCDXG"), "{text}");
     }
 
     #[test]
     fn the_no_gpu_refusal_does_not_send_a_wsl_user_to_dev_kfd() {
         // WSL has no /dev/kfd, so advice to confirm it can never clear the
-        // condition. The text names the status `examine` reports for the path
-        // the probe asked about, taken from the constant the producer uses, so
-        // the two cannot drift. That the status really is the one a refused
-        // host shows is asserted end to end by serve-42.
+        // condition. The text names the status `examine --verbose` reports for
+        // the path the probe asked about, taken from the constant the producer
+        // uses, so the two cannot drift. That the status really is the one a
+        // refused host shows is asserted end to end by serve-42.
         let text = super::no_usable_gpu_refusal_text("gpu_required", true);
         assert!(!text.contains("/dev/kfd is present"), "{text}");
-        assert!(text.contains("rocm examine"), "{text}");
+        assert!(text.contains("`rocm examine --verbose`"), "{text}");
         assert!(text.contains("rocm diagnose"), "{text}");
         // The advice is true only because `rocdxg_ready` counts a library on
         // LD_LIBRARY_PATH; `a_rocdxg_only_on_the_loader_path_is_ready` in
@@ -860,12 +861,69 @@ mod tests {
         Ok(())
     }
 
+    /// First port of the window an automatic serve scans in this process: 11435 and
+    /// 101 ports unless `ROCM_CLI_SERVE_PORT_RANGE` moves or narrows it.
+    ///
+    /// # Panics
+    /// When the window has fewer than `ports` ports. A test that needs them must
+    /// fail and say why: returning early would pass without checking anything.
+    fn auto_window_first(ports: u16) -> u16 {
+        let window = serve_port::AutoPortRange::from_env_value(
+            serve_port::auto_port_range_env_value().as_deref(),
+        )
+        .expect("a valid ROCM_CLI_SERVE_PORT_RANGE or none");
+        window_first_with_room(window, ports).unwrap_or_else(|message| panic!("{message}"))
+    }
+
+    /// The first port of `window`, or why it cannot hold `ports` ports.
+    fn window_first_with_room(
+        window: serve_port::AutoPortRange,
+        ports: u16,
+    ) -> std::result::Result<u16, String> {
+        let held = u32::from(window.last) - u32::from(window.first) + 1;
+        if held >= u32::from(ports) {
+            return Ok(window.first);
+        }
+        Err(format!(
+            "this test needs {ports} automatic ports but {} holds {held} ({}-{}); widen the \
+             window or run the test on a lane whose block is wide enough",
+            serve_port::AUTO_PORT_RANGE_ENV,
+            window.first,
+            window.last
+        ))
+    }
+
+    #[test]
+    fn a_window_too_narrow_for_a_test_is_reported_not_skipped() {
+        let window = serve_port::AutoPortRange {
+            first: 12_000,
+            last: 12_000,
+        };
+        assert_eq!(window_first_with_room(window, 1), Ok(12_000));
+        let message = window_first_with_room(window, 2).expect_err("one port cannot hold two");
+        assert!(
+            message.contains(serve_port::AUTO_PORT_RANGE_ENV),
+            "{message}"
+        );
+        assert!(
+            message.contains("needs 2") && message.contains("holds 1"),
+            "{message}"
+        );
+        let wide = serve_port::AutoPortRange {
+            first: 12_000,
+            last: 12_019,
+        };
+        assert_eq!(window_first_with_room(wide, 20), Ok(12_000));
+        assert!(window_first_with_room(wide, 21).is_err());
+    }
+
     #[test]
     fn allocation_transaction_skips_ports_reserved_by_other_live_services() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-skips-reserved");
         paths.ensure()?;
-        write_live_service_record(&paths, "lemonade-a", "model-a", 11_435, "running")?;
-        write_live_service_record(&paths, "lemonade-b", "model-b", 11_436, "recovering")?;
+        let first = auto_window_first(3);
+        write_live_service_record(&paths, "lemonade-a", "model-a", first, "running")?;
+        write_live_service_record(&paths, "lemonade-b", "model-b", first + 1, "recovering")?;
 
         let decision = resolve_managed_port_in_transaction(
             &paths,
@@ -878,7 +936,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         match decision {
-            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), 11_437),
+            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), first + 2),
             ManagedPortDecision::AlreadyLive(record) => {
                 panic!("model-c has no live service, expected a lease, got {record:?}")
             }
@@ -890,8 +948,9 @@ mod tests {
     fn allocation_transaction_ignores_stopped_records() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-ignores-stopped");
         paths.ensure()?;
+        let first = auto_window_first(1);
         let mut stale =
-            write_live_service_record(&paths, "lemonade-stale", "model-stale", 11_435, "running")?;
+            write_live_service_record(&paths, "lemonade-stale", "model-stale", first, "running")?;
         // A dead pid demotes the record to stopped when liveness is refreshed, so
         // it must not reserve its port.
         stale.engine_pid = Some(999_999_999);
@@ -909,7 +968,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         match decision {
-            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), 11_435),
+            ManagedPortDecision::Lease(lease) => assert_eq!(lease.port(), first),
             ManagedPortDecision::AlreadyLive(record) => {
                 panic!("a stopped record must not block a fresh launch, got {record:?}")
             }
@@ -1037,6 +1096,8 @@ mod tests {
     fn concurrent_auto_transactions_publish_distinct_ports() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-concurrent-distinct");
         paths.ensure()?;
+        // Two concurrent allocations need two ports.
+        auto_window_first(2);
         let paths = std::sync::Arc::new(paths);
 
         let spawn_one = |model: &'static str| {
@@ -1070,9 +1131,16 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         assert_ne!(first_port, second_port);
+        // The window an automatic serve scans in this process: the default one
+        // unless `ROCM_CLI_SERVE_PORT_RANGE` moves it, as it does on a lane that
+        // runs these tests with a block of ports.
+        let window = serve_port::AutoPortRange::from_env_value(
+            serve_port::auto_port_range_env_value().as_deref(),
+        )
+        .expect("a valid ROCM_CLI_SERVE_PORT_RANGE or none");
         for port in [first_port, second_port] {
             assert!(
-                (serve_port::AUTO_PORT_FIRST..=serve_port::AUTO_PORT_LAST).contains(&port),
+                (window.first..=window.last).contains(&port),
                 "leased port {port} must fall within the auto-select range"
             );
         }
@@ -1083,6 +1151,8 @@ mod tests {
     fn concurrent_equivalent_transactions_converge_on_one_record() -> Result<()> {
         let (root, paths) = test_paths("alloc-txn-concurrent-converge");
         paths.ensure()?;
+        // Two concurrent allocations need two ports.
+        auto_window_first(2);
         let paths = std::sync::Arc::new(paths);
 
         let race_once = || {

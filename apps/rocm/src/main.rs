@@ -27,11 +27,14 @@ mod dash;
 mod dash_daemon;
 mod dash_seam;
 mod diagnose_model;
+#[cfg(test)]
+mod skill_flag_mentions;
 // Unix-only: its generators plant symlinks with `std::os::unix::fs::symlink`.
 #[cfg(test)]
 #[cfg(unix)]
 mod deletion_properties;
 mod diagnose_cmd;
+mod disk_usage;
 mod driver_install;
 mod driver_plan;
 mod endpoint_keys;
@@ -177,10 +180,10 @@ use crate::runtimes_cmd::{current_runtime_manifest, runtimes};
 use crate::serve_cmd::{ServeArgs, serve};
 use crate::service_control::run_internal_sandbox_tool;
 use crate::service_log_follow::follow_service_logs;
-// Reached only as `super::run_approved_service_action` from
+// Reached only as `super::service_action_approved` from
 // `advised_commands.rs`'s test, so a non-test build does not carry it.
 #[cfg(test)]
-use crate::services_cmd::run_approved_service_action;
+use crate::services_cmd::service_action_approved;
 use crate::services_cmd::services;
 use crate::services_text::{
     render_internal_status_text, render_logs_browser_text, render_logs_text,
@@ -229,8 +232,9 @@ fn reset_sigpipe() {
 #[allow(clippy::missing_const_for_fn)]
 fn reset_sigpipe() {}
 
-/// Marker error carrying `rocm fix`'s exit code back through `main()`'s
-/// ordinary return path, instead of calling `std::process::exit` mid-stack
+/// Marker error carrying a command's chosen exit code back through `main()`'s
+/// ordinary return path (`rocm fix`'s codes, and the declined status other
+/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
@@ -244,11 +248,20 @@ struct FixExitCode(i32);
 
 impl std::fmt::Display for FixExitCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "fix exited with code {}", self.0)
+        write!(f, "exited with code {}", self.0)
     }
 }
 
 impl std::error::Error for FixExitCode {}
+
+/// What a command ends with when its `[y/N]` question was answered no: the
+/// shared declined status, with nothing more printed on stderr. The caller has
+/// already said what was not done (`uninstall cancelled`); a second line saying
+/// the same as an error would repeat it. Returned through `exit_code_for`, so
+/// it must stay in the error chain like any [`FixExitCode`].
+fn declined() -> anyhow::Error {
+    FixExitCode(rocm_core::confirm::DECLINED_EXIT_CODE).into()
+}
 
 /// Marker error carrying a clap usage/parse error's exit code back through
 /// `main()`'s ordinary return path, for the same reason [`FixExitCode`]
@@ -415,21 +428,22 @@ fn parse_cli() -> Result<Cli> {
 }
 
 /// What every version-reporting surface (`-V`/`--version`, `rocm version`, and
-/// the MCP in-process handler) prints. `format_cli_version` in `build.rs`
+/// the MCP in-process handler) prints. `format_cli_version` in `build-support/version.rs`
 /// computes this once from the ref and commit hash it already resolves and
 /// exports it as `ROCM_CLI_VERSION`, so these surfaces cannot disagree.
 ///
-/// A release tag `vX.Y.Z` is shown as `X.Y.Z (vX.Y.Z, <hash>)`. A branch,
-/// including `main`, is shown as `0.0.0-dev (<ref>, <hash>)`. Only an
+/// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A branch,
+/// including `main`, is shown as `0.0.0-dev (branch <ref>, commit <hash>)`, and a nightly as
+/// `X.(Y+1).0-nightly.<date> (branch <ref>, commit <hash>)`. Only an
 /// unresolved ref falls back to the workspace package version, which is not
-/// bumped per release (see the module docs in `build.rs`).
+/// bumped per release (see the module docs in `build-support/version.rs`).
 fn cli_version_string() -> String {
     env!("ROCM_CLI_VERSION").to_owned()
 }
 
 /// The leading version of [`cli_version_string`], without the parenthetical
 /// ref and hash. For one-token fields such as `rocm update`'s `cli: installed=`
-/// and a problem report's `cli_version`. `build.rs` exports it beside the full
+/// and a problem report's `cli_version`. `build-support/version.rs` exports it beside the full
 /// string, from the same function, so nothing here parses that string.
 fn cli_version_number() -> String {
     env!("ROCM_CLI_VERSION_NUMBER").to_owned()
@@ -671,8 +685,9 @@ pub(crate) struct ChatInferenceParams {
 
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
-    // reports and reclaims disk, and the startup update check can provision a
-    // managed Python, which downloads instead of freeing.
+    // reports and reclaims disk, and the startup update check writes its own
+    // record to the cache and asks the network (and on the ROCm 10 layout can
+    // fetch `uv`), which a disk report should not.
     if !matches!(
         cli.command,
         Some(
@@ -686,7 +701,11 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Some(Command::Examine { json, framework }) => examine(json, framework.into()),
+        Some(Command::Examine {
+            json,
+            verbose,
+            framework,
+        }) => examine(json, verbose, framework.into()),
         Some(Command::Diagnose {
             symptom,
             symptom_file,
@@ -694,6 +713,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             top,
             json,
             distro,
+            python,
             model,
             context_size,
             kv_cache_type,
@@ -709,7 +729,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 text,
                 engine: engine.map(Into::into),
             });
-            diagnose(symptom, top, json, distro, model, report, send)
+            diagnose(symptom, top, json, distro, python, model, report, send)
         }
         // Keep this error chained rather than discarding it into a fresh
         // `anyhow!(...)` (e.g. via a `.map_err` that restringifies it) -- see

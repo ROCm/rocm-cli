@@ -34,6 +34,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{TestCaseError, TestRunner};
 
 use super::{HoldReason, RetentionInputs, select_runtimes_to_remove};
+use crate::runtime_registry::sort_manifests_newest_install_first;
 use crate::test_support::proptest_cases;
 use crate::therock::{InstalledRuntimeManifest, WheelRuntimeComposition};
 use std::collections::BTreeMap;
@@ -681,12 +682,7 @@ fn deleter_resolves_each_selected_key_to_itself(
     // `load_runtime_manifests` hands every caller this order: newest
     // install first, ties broken by key.
     let mut newest_first = manifests;
-    newest_first.sort_by(|left, right| {
-        right
-            .installed_at_unix_ms
-            .cmp(&left.installed_at_unix_ms)
-            .then_with(|| left.runtime_key.cmp(&right.runtime_key))
-    });
+    sort_manifests_newest_install_first(&mut newest_first);
 
     for key in &removable {
         let resolved =

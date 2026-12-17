@@ -343,22 +343,18 @@ fn load_runtime_manifests_in(
         .collect())
 }
 
-/// Order newest install first, breaking ties on the runtime key and then on the
-/// manifest's own file path, so the result is a function of registry contents
-/// only rather than of whatever order `read_dir` happened to return — a
-/// `--devel` install and its plain sibling land in the same millisecond. A
-/// manifest without `installed_at_unix_ms` (written before the field existed)
-/// reads as installed at 0. This matches the tiebreak the CLI's own registry
-/// order uses.
+/// Order newest install first by [`rocm_core::newest_install_first_key`], the
+/// one registry order the CLI and `rocm-core` use too, keyed on each manifest's
+/// own file path as the last tiebreak.
 fn sort_manifests_newest_install_first(manifests: &mut [(PathBuf, TheRockRuntimeManifest)]) {
-    manifests.sort_by(|(left_path, left), (right_path, right)| {
-        right
-            .installed_at_unix_ms
-            .unwrap_or(0)
-            .cmp(&left.installed_at_unix_ms.unwrap_or(0))
-            .then_with(|| left.runtime_key.cmp(&right.runtime_key))
-            .then_with(|| left_path.cmp(right_path))
-    });
+    fn key((path, manifest): &(PathBuf, TheRockRuntimeManifest)) -> impl Ord + '_ {
+        rocm_core::newest_install_first_key(
+            manifest.installed_at_unix_ms,
+            manifest.runtime_key.as_deref(),
+            Some(path.as_path()),
+        )
+    }
+    manifests.sort_by(|left, right| key(left).cmp(&key(right)));
 }
 /// The wheel index the SDK in the runtime whose interpreter is `python` was installed
 /// from, as its manifest in `paths`' runtime registry records it. `Ok(None)` means no

@@ -13,8 +13,11 @@
 //! persist edges do not touch the backend and stay in `event_loop`.
 //!
 //! [`chat_error_message`] sits on the dispatch edge: it turns a failed round
-//! trip into the line the transcript shows, rewriting a provider context
-//! overflow into plain language and leaving every other error as it is.
+//! trip into the line the transcript shows, logging the raw body and showing
+//! the plain-language rewrite [`rocm_dash_core::chat_error`] decides on, and
+//! leaving every other error as it is. The rewrite itself lives in that leaf
+//! crate because the `rocm` CLI's chat funnels apply the same one
+//! (ROCMAI-1407).
 
 use tokio::sync::mpsc;
 
@@ -40,8 +43,13 @@ type SharedAgent = std::sync::Arc<dyn AgentClient>;
 /// happened or what to do next. That one case is rewritten into a sentence
 /// that names the cause and a way forward, and the raw body is logged so the
 /// detail is still available in `rocm-cli.log`.
+///
+/// Which errors get rewritten, and into what, is
+/// [`rocm_dash_core::chat_error::context_overflow_message`]'s to decide — the
+/// `rocm` CLI reaches the same sentence through it. What stays here is the UI
+/// boundary: the logging, and returning the raw text otherwise.
 fn chat_error_message(raw: &str) -> String {
-    let Some(message) = context_overflow_message(raw) else {
+    let Some(message) = rocm_dash_core::chat_error::context_overflow_message(raw) else {
         return raw.to_owned();
     };
     // Only on the rewritten path: an error shown verbatim is already logged
@@ -49,70 +57,6 @@ fn chat_error_message(raw: &str) -> String {
     // longer contains what a maintainer would need.
     tracing::warn!(error = %raw, "chat request exceeded the model's context");
     message
-}
-
-/// The plain-language form of a provider context-overflow error, or `None`
-/// when `raw` is some other failure.
-///
-/// Matches on the provider's own error type rather than on the HTTP status:
-/// a 400 covers many unrelated mistakes, and only this one has a cause the
-/// user can act on. The token counts come out of the same body; a body that
-/// omits them still gets the sentence, without the numbers.
-///
-/// The sentence does not blame a tool result: the body does not say whether
-/// one was involved, and a small window (4,096 tokens, what Lemonade
-/// auto-tuned on a Vega iGPU) is already full from the assistant's own
-/// instructions and tool definitions before any tool runs. It names both
-/// causes, so it is true for either.
-fn context_overflow_message(raw: &str) -> Option<String> {
-    if !raw.contains("exceed_context_size_error") {
-        return None;
-    }
-    let counts = json_number_field(raw, "n_prompt_tokens")
-        .zip(json_number_field(raw, "n_ctx"))
-        .map(|(used, available)| {
-            format!(
-                " ({} of {} tokens)",
-                group_thousands(used),
-                group_thousands(available)
-            )
-        })
-        .unwrap_or_default();
-    Some(format!(
-        "This request is larger than the model's context window{counts}. \
-         The assistant's built-in instructions and any long ROCm check result \
-         both count toward it. Try a more specific question, or use a model \
-         served with a larger context."
-    ))
-}
-
-/// Read `"<field>": <integer>` out of a JSON fragment embedded in a longer
-/// message. Deliberately not a full parse: the body arrives wrapped in the
-/// backend's own error prose, so there is no single value to deserialize.
-fn json_number_field(raw: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{field}\"");
-    let after = raw.split_once(&needle)?.1;
-    let after = after.trim_start().strip_prefix(':')?.trim_start();
-    let digits = after
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .filter(|digits| !digits.is_empty())?;
-    digits.parse().ok()
-}
-
-/// `53820` → `53,820`. The counts are the point of the message, and an
-/// ungrouped five-digit number next to another one is hard to compare at a
-/// glance.
-fn group_thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 pub(super) struct ChatRuntime {
@@ -360,6 +304,14 @@ impl ChatRuntime {
                         // stay consistent (no stale-remote routing under a wrong
                         // label).
                         state.active_provider = previous;
+                        state.forget_chat_probe();
+                        if previous == ChatProvider::Local {
+                            // The revert lands back on the local endpoint with
+                            // no verdict, and the user never left the Chat tab,
+                            // so nothing else would ask — same gap the slash
+                            // handler closes for a deliberate switch back.
+                            state.on_local_provider_restored();
+                        }
                         let hint = if target == ChatProvider::Anthropic {
                             "anthropic requires ANTHROPIC_API_KEY in env or secure store"
                         } else {
@@ -382,21 +334,66 @@ impl ChatRuntime {
     /// `accept_detect_offer` swaps `chat_llm` to the auth-free local config
     /// but stays I/O-free, so without this the stale startup agent keeps
     /// routing chat to the cloud gateway (wrong-backend 401 bug). The edge
-    /// carries the provider active BEFORE the optimistic switch to `Local`;
-    /// on failure we revert `active_provider` to it (mirrors the
-    /// `provider_switch` drain) so the tab never shows `Local` while `agent`
-    /// still points elsewhere. Construction only — no network until submit.
+    /// carries everything the optimistic switch replaced — the provider, the
+    /// endpoint, and the registry latch
+    /// ([`ChatEndpointRebuild`](super::types::ChatEndpointRebuild)); on failure
+    /// we put all three back (mirrors the `provider_switch` drain, including
+    /// its re-arm of the liveness question when the revert lands back on
+    /// `Local`) so the tab never shows `Local` while `agent` still points
+    /// elsewhere, and no liveness question is ever asked about an endpoint the
+    /// chat does not use. Construction only — no network until submit.
+    ///
+    /// Only the failure arm re-arms the liveness question, and that is
+    /// deliberate rather than the same gap left half-closed.
+    /// [`AppState::accept_detect_offer`] — the only thing that raises this
+    /// edge — asks on its way out, and `event_loop` drains this edge *before*
+    /// `chat_probe_dispatch`, so on success the question it raised is still
+    /// standing and goes out against the endpoint just accepted; asking again
+    /// here could only no-op against `chat_probing`. The revert is different
+    /// because `forget_chat_probe` withdraws that question, which is precisely
+    /// what would otherwise leave nothing asking.
     pub(super) fn drain_endpoint_rebuild(
         &mut self,
         state: &mut AppState,
         args: &ResolvedArgs,
         chat_tx: &mpsc::UnboundedSender<ClientMsg>,
     ) {
-        if let Some(previous) = state.chat_endpoint_rebuild.take() {
+        if let Some(replaced) = state.chat_endpoint_rebuild.take() {
             // `revert` restores the optimistic switch and surfaces an actionable
             // error turn so the tab does not sit on `Local` with the old agent.
             let revert = |state: &mut AppState, msg: String| {
-                state.active_provider = previous;
+                state.active_provider = replaced.provider;
+                // The endpoint goes back with the provider. The build failed,
+                // so `agent`/`local_agent` are still the ones built from the
+                // endpoint `accept_detect_offer` replaced; leaving `chat_llm`
+                // on the failed candidate would aim every later liveness
+                // question — the probe's `base_url` and the registry's port
+                // correlation alike — at an address the chat does not use, so
+                // a healthy chat could be reported stopped and its messages
+                // refused. Restored *before* `on_local_provider_restored`
+                // below, which asks about whatever `chat_llm` then holds.
+                state.chat_llm.clone_from(&replaced.llm);
+                state.chat_endpoint_managed = replaced.endpoint_managed;
+                // The registry's opinion goes back with the latch it is read
+                // beside: restoring only the latch would leave the old
+                // endpoint watched against what was last seen on the failed
+                // candidate's port, and `refresh_chat_endpoint_health` would
+                // read a change where nothing moved, or miss one where it did.
+                state.chat_endpoint_registered = replaced.endpoint_registered;
+                state.forget_chat_probe();
+                if replaced.provider == ChatProvider::Local {
+                    // `accept_detect_offer` captures the provider *before* forcing
+                    // `Local`, so `Local` is reachable here: `/detect` run from a
+                    // chat already on the local provider, then accepted. The
+                    // revert then lands back on `Local` with the verdict
+                    // discarded and the user still on the Chat tab, so nothing
+                    // else asks — and `chat_endpoint_health` falls through to a
+                    // registry that reports `Serving` for any endpoint it never
+                    // tracked, letting a message dispatch against an endpoint
+                    // whose liveness was never established. Same gap
+                    // `drain_provider_switch` closes on its own revert.
+                    state.on_local_provider_restored();
+                }
                 state.chat.push(ChatTurn::error(msg));
             };
             match state.chat_llm.clone() {
@@ -474,10 +471,10 @@ mod tests {
     use std::time::Duration;
 
     use super::super::test_support::{args_with_anthropic_key, st};
-    use super::super::types::Focus;
+    use super::super::types::{ChatEndpointRebuild, Focus};
     use super::*;
     use crate::agent::MockAgentClient;
-    use crate::app::{ChatConsent, ChatRole};
+    use crate::app::{ChatConsent, ChatProbe, ChatRole};
 
     fn mock(reply: &str) -> SharedAgent {
         Arc::new(MockAgentClient::new(reply))
@@ -496,6 +493,32 @@ mod tests {
 
     fn last_turn(state: &AppState) -> &ChatTurn {
         state.chat.last().expect("a transcript turn was pushed")
+    }
+
+    /// An endpoint at `base_url`, optionally carrying an auth header. A header
+    /// name `http::HeaderName` rejects is how a build is made to fail on
+    /// demand — a stand-in, since a detected endpoint is auth-free in
+    /// practice, but it is the only deterministic way into the `Err` arm.
+    fn endpoint(base_url: &str, auth_header: Option<&str>) -> crate::llm::LlmConfig {
+        crate::llm::LlmConfig {
+            base_url: base_url.to_string(),
+            model: "m".to_string(),
+            model_named: true,
+            api_key: auth_header.map(|_| "k".to_string()),
+            auth_header: auth_header.map(ToString::to_string),
+        }
+    }
+
+    /// The rebuild edge for a test that cares only about the provider half of
+    /// what the optimistic switch replaced. Tests about the endpoint half
+    /// build the payload themselves.
+    fn rebuild_from(provider: ChatProvider) -> ChatEndpointRebuild {
+        ChatEndpointRebuild {
+            provider,
+            llm: None,
+            endpoint_managed: false,
+            endpoint_registered: None,
+        }
     }
 
     async fn next_msg(rx: &mut mpsc::UnboundedReceiver<ClientMsg>) -> ClientMsg {
@@ -675,6 +698,49 @@ mod tests {
         );
     }
 
+    /// A failed switch reverts to the provider that was active before it, and
+    /// where that is `Local` the revert lands back on the local endpoint with
+    /// the verdict already discarded. Nothing else asks while the user stays on
+    /// the Chat tab, so without a fresh question the registry-only fallback
+    /// reports an endpoint it never tracked as serving.
+    #[test]
+    fn a_failed_switch_back_to_local_asks_the_endpoint_again() {
+        let (tx, _rx) = channel();
+        let local = mock("local");
+        let mut rt = ChatRuntime {
+            agent: Some(local.clone()),
+            local_agent: Some(local),
+        };
+        let mut s = st();
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        // The slash handler optimistically set Anthropic; Local was active.
+        s.active_provider = ChatProvider::Anthropic;
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe_dispatch = false;
+        s.chat_probing = false;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(s.active_provider, ChatProvider::Local, "precondition");
+        assert!(
+            s.chat_probe_dispatch,
+            "the revert must ask the local endpoint afresh"
+        );
+        assert!(s.chat_probing);
+    }
+
     /// The stand-in travels as a flag on the config, not as a recognisable
     /// string, so a model genuinely called `local-model` is reported as named.
     #[test]
@@ -775,6 +841,74 @@ mod tests {
         );
     }
 
+    /// The revert puts the previous provider back, and the liveness verdict
+    /// has to go back with it. The optimistic switch already discarded the
+    /// verdict taken against the local endpoint; a `Down` re-established by an
+    /// answer still in flight, or left over, would report the restored backend
+    /// dead without anything having asked the endpoint it is now using.
+    #[test]
+    fn a_failed_switch_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let current = mock("openai-backed");
+        let mut rt = ChatRuntime {
+            agent: Some(current),
+            local_agent: None,
+        };
+        let mut s = st();
+        s.active_provider = ChatProvider::Anthropic; // the optimistic switch
+        s.provider_switch = Some(ProviderSwitch {
+            previous: ChatProvider::Local,
+            target: ChatProvider::Anthropic,
+        });
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_provider_switch(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Local,
+            "precondition: the keyless switch failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
+        );
+    }
+
+    /// Same rule on the other revert path: the detected endpoint could not be
+    /// built, so the provider goes back and the verdict about the endpoint
+    /// that acceptance discarded must not be the one left standing.
+    #[test]
+    fn a_failed_endpoint_rebuild_discards_the_liveness_verdict_along_with_the_provider() {
+        let (tx, _rx) = channel();
+        let stale = mock("cloud");
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_llm = None;
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Anthropic));
+        s.active_provider = ChatProvider::Local; // the optimistic switch
+        s.chat_probe = ChatProbe::Down;
+        s.chat_probing = true;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            s.active_provider,
+            ChatProvider::Anthropic,
+            "precondition: the rebuild failed and reverted"
+        );
+        assert_eq!(s.chat_probe, ChatProbe::Unknown);
+        assert!(
+            !s.chat_probing,
+            "and the stale question is no longer counted as in flight"
+        );
+    }
+
     #[test]
     fn switching_back_to_local_restores_the_saved_local_agent() {
         let (tx, _rx) = channel();
@@ -829,7 +963,7 @@ mod tests {
             api_key: None,
             auth_header: None,
         });
-        s.chat_endpoint_rebuild = Some(ChatProvider::Openai);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Openai));
         s.active_provider = ChatProvider::Local;
         let args = args_with_anthropic_key(None);
 
@@ -870,7 +1004,7 @@ mod tests {
             api_key: None,
             auth_header: None,
         });
-        s.chat_endpoint_rebuild = Some(ChatProvider::Openai);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Openai));
         s.active_provider = ChatProvider::Local;
 
         rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
@@ -879,6 +1013,136 @@ mod tests {
             s.chat_active_model.as_deref(),
             Some("Qwen3-Coder-30B"),
             "the newly accepted engine's model is what the chat now names"
+        );
+    }
+
+    /// `accept_detect_offer` captures the provider active *before* it forces
+    /// `Local`, so a `/detect accept` from a chat already on `Local` carries
+    /// `Local` as `previous`. A failed rebuild then reverts to `Local` with the
+    /// verdict discarded and the user still on the Chat tab — the sibling case
+    /// `drain_provider_switch` already re-arms for, and the one
+    /// `drain_endpoint_rebuild`'s own doc comment claimed parity on.
+    ///
+    /// The build is made to fail with a header name `http::HeaderName` rejects
+    /// (see [`endpoint`]). That is a stand-in — a detected endpoint is
+    /// auth-free in practice — but it is the only deterministic way into the
+    /// `Err` arm, and the arm is what is under test, not the reason it was
+    /// taken.
+    ///
+    /// The candidate and the endpoint it replaced are given **different**
+    /// addresses on purpose. Sharing one would let this pass while the revert
+    /// left `chat_llm` on the failed candidate, since the question would then
+    /// be raised about an address that happened to be the right one anyway —
+    /// which is exactly how that gap went unnoticed.
+    #[test]
+    fn a_failed_rebuild_back_onto_local_asks_the_endpoint_it_kept_using() {
+        let (tx, _rx) = channel();
+        let stale = mock("cloud");
+        let mut rt = ChatRuntime {
+            agent: Some(stale.clone()),
+            local_agent: Some(stale),
+        };
+        let mut s = st();
+        s.chat_consent = crate::app::ChatConsent::Accepted;
+        s.chat_llm = Some(endpoint(
+            "http://127.0.0.1:8001/v1",
+            Some("not a header name"),
+        ));
+        s.chat_endpoint_rebuild = Some(ChatEndpointRebuild {
+            provider: ChatProvider::Local,
+            llm: Some(endpoint("http://127.0.0.1:8000/v1", None)),
+            endpoint_managed: true,
+            endpoint_registered: Some(crate::app::ChatEndpointHealth::Serving),
+        });
+        s.active_provider = ChatProvider::Local;
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            last_turn(&s).role,
+            ChatRole::Error,
+            "precondition: the rebuild failed and reverted"
+        );
+        assert_eq!(s.active_provider, ChatProvider::Local);
+        assert!(
+            s.chat_probe_dispatch,
+            "a revert onto the local endpoint must ask it whether it serves; \
+             nothing else will while the user stays on the tab"
+        );
+        assert!(s.chat_probing);
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:8000/v1"),
+            "and it must ask about the endpoint the live agent is still on, \
+             not the candidate that failed to build"
+        );
+        assert!(
+            s.chat_endpoint_managed,
+            "the old endpoint's registry history comes back with it; cleared, \
+             a later disappearance of its port reads as never-watched"
+        );
+    }
+
+    /// The same rule driven the way a user reaches it, rather than from a
+    /// hand-built edge: `/detect accept` swaps `chat_llm` to the candidate
+    /// optimistically, and the rebuild that follows fails. The live `agent` is
+    /// then still the one built from the endpoint the accept replaced, so the
+    /// endpoint has to go back with it — `chat_llm` is what
+    /// `ask_whether_endpoint_serves` asks about and what
+    /// `chat_endpoint_port` correlates the registry against, and left on the
+    /// failed candidate both would be judging an address the chat never uses.
+    #[test]
+    fn a_failed_accept_leaves_the_endpoint_the_agent_is_built_from() {
+        let (tx, _rx) = channel();
+        let live = mock("local");
+        let mut rt = ChatRuntime {
+            agent: Some(live.clone()),
+            local_agent: Some(live.clone()),
+        };
+        let mut s = st();
+        s.chat_consent = crate::app::ChatConsent::Accepted;
+        s.active_provider = ChatProvider::Local;
+        s.chat_llm = Some(endpoint("http://127.0.0.1:8000/v1", None));
+        s.chat_endpoint_managed = true;
+        s.chat_endpoint_registered = Some(crate::app::ChatEndpointHealth::Serving);
+        s.chat_detect_offer = Some(endpoint(
+            "http://127.0.0.1:13305/v1",
+            Some("not a header name"),
+        ));
+
+        s.accept_detect_offer();
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:13305/v1"),
+            "precondition: the accept swapped the endpoint optimistically"
+        );
+        assert_eq!(
+            s.chat_endpoint_registered, None,
+            "precondition: and dropped the registry's opinion about the old port"
+        );
+
+        rt.drain_endpoint_rebuild(&mut s, &args_with_anthropic_key(None), &tx);
+
+        assert_eq!(
+            last_turn(&s).role,
+            ChatRole::Error,
+            "precondition: the rebuild failed"
+        );
+        assert!(
+            is(rt.agent.as_ref(), &live) && is(rt.local_agent.as_ref(), &live),
+            "precondition: the live agent was never repointed"
+        );
+        assert_eq!(
+            s.chat_llm.as_ref().map(|c| c.base_url.as_str()),
+            Some("http://127.0.0.1:8000/v1"),
+            "so the endpoint every liveness question reads must be that agent's"
+        );
+        assert!(s.chat_endpoint_managed, "with its registry history intact");
+        assert_eq!(
+            s.chat_endpoint_registered,
+            Some(crate::app::ChatEndpointHealth::Serving),
+            "and the opinion that history is compared against, or the next \
+             refresh reads a change where nothing moved"
         );
     }
 
@@ -892,7 +1156,7 @@ mod tests {
         };
         let mut s = st();
         s.chat_llm = None;
-        s.chat_endpoint_rebuild = Some(ChatProvider::Anthropic);
+        s.chat_endpoint_rebuild = Some(rebuild_from(ChatProvider::Anthropic));
         s.active_provider = ChatProvider::Local; // the optimistic switch
         let args = args_with_anthropic_key(None);
 
@@ -963,6 +1227,11 @@ mod tests {
 
     /// The body a local llama.cpp-style server answers a too-large request
     /// with, wrapped in the backend prose the Chat tab used to show verbatim.
+    /// The same body is served by `start_refusing_as_context_overflow` in
+    /// `tests/e2e-cucumber/src/mock_server.rs`, fabricated again beside
+    /// `context_overflow_message` in `crates/rocm-dash-core/src/chat_error.rs`,
+    /// and served by the CLI's own regression test in
+    /// `apps/rocm/src/providers.rs`; change them together.
     const CONTEXT_OVERFLOW_ERROR: &str = "chat request failed: CompletionError: HttpError: \
          Invalid status code 400 Bad Request with message: \
          {\"error\":{\"code\":400,\"message\":\"request (53820 tokens) exceeds the available \
@@ -1022,34 +1291,45 @@ mod tests {
         );
     }
 
+    /// The other half of `chat_error_message`: everything that is not a
+    /// context overflow reaches the transcript exactly as the backend wrote
+    /// it, and is not logged a second time. The rewrite decision itself is
+    /// tested beside `context_overflow_message` in `rocm-dash-core`; what
+    /// only this file can say is that its `None` arm returns the input
+    /// untouched and leaves the `warn!` alone, since an error shown verbatim
+    /// is already in the log by the time it gets here.
     #[test]
-    fn a_context_overflow_without_token_counts_still_reads_as_plain_language() {
-        let message = chat_error_message(
-            "chat request failed: HttpError: 400 {\"error\":{\"type\":\"exceed_context_size_error\"}}",
-        );
-        assert!(
-            message.starts_with("This request is larger than the model's context window"),
-            "{message}"
-        );
-        assert!(
-            !message.contains('('),
-            "with no counts in the body the sentence carries no numbers: {message}"
-        );
-    }
-
-    #[test]
-    fn every_other_backend_error_is_left_alone() {
-        // Only the one error with an actionable cause is rewritten; rewriting
-        // the rest would hide detail the user needs to report a real fault.
+    fn every_other_error_passes_through_unchanged_and_is_not_logged_again() {
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
         for raw in [
             "chat request failed: connection refused",
             "request timed out after 120s",
-            "failed to build chat client: no endpoint configured",
-            // A 400 that is not a context overflow keeps its own text.
-            "chat request failed: HttpError: Invalid status code 400 Bad Request",
+            // A 400 that is not an overflow keeps the engine's own words.
+            "chat request failed: HttpError: Invalid status code 400 Bad Request with message: \
+             {\"error\":{\"message\":\"model not loaded\",\"type\":\"invalid_request_error\"}}",
+            // Empty and whitespace shapes still round-trip rather than
+            // acquiring a sentence of their own.
+            "",
+            "   ",
         ] {
-            assert_eq!(chat_error_message(raw), raw);
+            assert_eq!(
+                chat_error_message(raw),
+                raw,
+                "`{raw}` was not passed through unchanged"
+            );
         }
+        drop(guard);
+
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).expect("utf-8 log");
+        assert!(
+            logged.is_empty(),
+            "a verbatim error is already logged by the backend; this logged it again: {logged}"
+        );
     }
 
     #[tokio::test]
