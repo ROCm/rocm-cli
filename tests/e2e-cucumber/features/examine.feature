@@ -1365,3 +1365,28 @@ Feature: GPU detection and system inspection
     When the user checks the machine
     Then the driver line says "WSL GPU setup incomplete: GPU device or library missing"
     And the report ends by telling the user to run "rocm diagnose"
+
+  # The other three states the closing line can name a command in, each a
+  # planted machine on the mock lane (no GPU needed): a ready machine whose
+  # managed SDK is for its own GPU is sent to serve, one whose managed SDK is for
+  # another GPU is sent to install the right one with `--family` (a bare
+  # `rocm install sdk` would resolve to the installed family again), and a GPU
+  # this version does not recognize is sent to serve too.
+  @id:examine-report-ends-on-serve-when-the-sdk-is-installed @requires-os:linux
+  Scenario: examine-95 - A machine with the SDK for its GPU installed is told to serve a model
+    Given a machine with a supported AMD GPU, a working driver and the ROCm SDK for that GPU installed
+    When the user checks the machine and then asks for the full report
+    Then the report ends by telling the user to run "rocm serve <model>"
+    And the full report ends by telling the user to run "rocm serve <model>"
+
+  @id:examine-report-ends-on-install-with-family-for-another-gpus-sdk @requires-os:linux
+  Scenario: examine-96 - A machine with an SDK for a different GPU is told which family to install
+    Given a machine with a supported AMD GPU, a working driver and a ROCm SDK installed for a different GPU
+    When the user checks the machine
+    Then the report ends by telling the user to run "rocm install sdk --family gfx1100"
+
+  @id:examine-report-ends-on-serve-for-a-gpu-this-version-does-not-recognize @requires-os:linux
+  Scenario: examine-97 - A GPU this version does not recognize is told to serve a model
+    Given a machine with an AMD GPU this version does not recognize and a working driver
+    When the user checks the machine
+    Then the report ends by telling the user to run "rocm serve <model>"

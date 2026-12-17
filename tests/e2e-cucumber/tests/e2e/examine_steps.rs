@@ -5254,6 +5254,12 @@ const KFD_GFX1100_TARGET_VERSION: &str = "110000";
 /// an empty-bus `lspci` so the probe answers without describing the runner's
 /// real cards.
 fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
+    plant_gpu_with_driver(world, KFD_GFX1100_TARGET_VERSION);
+}
+
+/// [`plant_supported_gpu_with_driver`] for any KFD `gfx_target_version`, so a
+/// scenario can plant a target the CLI does not map to a package family.
+fn plant_gpu_with_driver(world: &mut E2eWorld, target_version: &str) {
     let host_root = world
         .isolated_root
         .as_ref()
@@ -5264,9 +5270,7 @@ fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
     std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
     std::fs::write(
         node.join("properties"),
-        format!(
-            "cpu_cores_count 0\nsimd_count 96\ngfx_target_version {KFD_GFX1100_TARGET_VERSION}\n"
-        ),
+        format!("cpu_cores_count 0\nsimd_count 96\ngfx_target_version {target_version}\n"),
     )
     .expect("failed to write planted KFD node properties");
     std::fs::create_dir_all(host_root.join("sys/module/amdgpu"))
@@ -5280,6 +5284,62 @@ fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
 #[given("a machine with a supported AMD GPU and a working driver")]
 async fn supported_gpu_with_a_working_driver(world: &mut E2eWorld) {
     plant_supported_gpu_with_driver(world);
+}
+
+/// Plant a managed ROCm SDK for `family` in the runtime registry, as `rocm
+/// install sdk` would have written it (plain JSON in the registry schema). The
+/// planted GPU's family is `gfx110X-all`; a different one stands for an SDK left
+/// over from another card.
+fn plant_managed_sdk_for_family(world: &mut E2eWorld, family: &str) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let registry = root.join("data/runtimes/registry");
+    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
+    let manifest = serde_json::json!({
+        "runtime_key": "e2e-next-step-runtime",
+        "runtime_id": format!("therock-release:{family}"),
+        "channel": "release",
+        "format": "wheel",
+        "family": family,
+        "family_source": "e2e",
+        "version": "10.3.0",
+        "install_root": root.join("wheel-runtime").display().to_string(),
+        "selected_artifact_url": "https://example.invalid/e2e.whl",
+        "installed_at_unix_ms": 1,
+    });
+    std::fs::write(
+        registry.join("e2e-next-step-runtime.json"),
+        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
+    )
+    .expect("failed to write the planted runtime manifest");
+    disable_startup_update_check(world);
+}
+
+#[given(
+    "a machine with a supported AMD GPU, a working driver and the ROCm SDK for that GPU installed"
+)]
+async fn supported_gpu_with_its_sdk_installed(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+    plant_managed_sdk_for_family(world, "gfx110X-all");
+}
+
+#[given(
+    "a machine with a supported AMD GPU, a working driver and a ROCm SDK installed for a different GPU"
+)]
+async fn supported_gpu_with_another_gpus_sdk_installed(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+    plant_managed_sdk_for_family(world, "gfx1151");
+}
+
+/// gfx1300, packed as `13 * 10000 + 0 * 100 + 0`: a target this build's catalog
+/// has no package family for and does not mark as Vulkan-only either.
+#[given("a machine with an AMD GPU this version does not recognize and a working driver")]
+async fn unrecognized_gpu_with_a_working_driver(world: &mut E2eWorld) {
+    plant_gpu_with_driver(world, "130000");
 }
 
 #[when("the user checks the machine")]
