@@ -414,21 +414,19 @@ mod tests {
     }
 
     /// Every `.rs` file under `dir`, as paths from `root` with `/` separators.
-    fn collect_rust_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
-        let entries = std::fs::read_dir(dir)
-            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
-        for entry in entries {
-            let entry = entry
-                .unwrap_or_else(|err| panic!("cannot read an entry of {}: {err}", dir.display()));
-            let path = entry.path();
-            if path.is_dir() {
-                collect_rust_files(root, &path, found);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && let Ok(relative) = path.strip_prefix(root)
-            {
-                found.push(relative.to_string_lossy().replace('\\', "/"));
-            }
-        }
+    /// The walk is [`crate::module_size::rust_files_under`], so an unreadable
+    /// directory fails the test rather than leaving a file unscanned.
+    fn rust_files_relative(root: &Path, dir: &Path) -> Vec<String> {
+        crate::module_size::rust_files_under(dir)
+            .unwrap_or_else(|err| panic!("{err:#}"))
+            .iter()
+            .map(|path| {
+                path.strip_prefix(root)
+                    .expect("a file found under `dir` is under `root`")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
     }
 
     /// The files a rule covers, relative to the repository root, sorted: its
@@ -442,13 +440,13 @@ mod tests {
         let mut files = Vec::new();
         for path in rule.paths {
             if let Some(dir) = path.strip_suffix('/') {
-                let before = files.len();
-                collect_rust_files(root, &root.join(dir), &mut files);
+                let found = rust_files_relative(root, &root.join(dir));
                 assert!(
-                    files.len() > before,
+                    !found.is_empty(),
                     "{path} holds no Rust source. If the directory moved or was renamed, \
                      update RULES in xtask/src/module_import_contract.rs so it stays guarded."
                 );
+                files.extend(found);
             } else {
                 assert!(
                     root.join(path).is_file(),
@@ -548,8 +546,7 @@ mod tests {
         }
         std::fs::write(nested.join("notes.txt"), "").expect("write a non-source file");
 
-        let mut found = Vec::new();
-        collect_rust_files(tmp.path(), &tmp.path().join("guarded"), &mut found);
+        let mut found = rust_files_relative(tmp.path(), &tmp.path().join("guarded"));
         found.sort();
 
         assert_eq!(
