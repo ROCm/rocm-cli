@@ -202,8 +202,9 @@ Reviewers look for the following:
 - License headers on new source files (see `licenserc.toml`)
 - Comments and documentation a pull request adds or changes that state how the code behaves are checked against that code, and one that is the reason for a decision names the file and the function, constant or test that makes it true, as AGENTS.md section 3 states
 - A fix, guard or hardening applied at one place is checked against the other sites that share its defect, as AGENTS.md section 3 states
-- A helper a pull request adds was checked against existing ones: none already does the same job, and it is not a copy of one, as AGENTS.md section 6 states
+- A helper a pull request adds was checked against existing ones: none already does the same job, and it is not a copy of one unless the copy has to stay, says why, and is held equal to its original by a test, as AGENTS.md section 6 states
 - What a pull request adds to `README.md` or a page under `docs/rocm-docs/` keeps to the audience AGENTS.md section 5 states: words a user would use, with no source symbol names and no changelog wording
+- A pull request follows "One owner per fact", as AGENTS.md section 5 states
 - A blocking objection resting on a timing, ordering, concurrency or "this cannot happen" argument names the mechanism it assumes and where that mechanism is defined, and one whose mechanism cannot be located is raised as a question instead, as AGENTS.md section 11 states
 - A revision answering review feedback is re-reviewed as a whole change, and a commit in it that answers the feedback widens no documented user-facing option's meaning or authority, as AGENTS.md section 11 states
 - An existing end-to-end scenario moved out of an e2e run that gates a merge (for example by a tag) is reviewed like deleting the scenario, as AGENTS.md section 8 states

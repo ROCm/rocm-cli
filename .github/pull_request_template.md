@@ -11,6 +11,7 @@ SPDX-License-Identifier: MIT
 - [ ] Comments and doc lines this PR adds or changes that state how the code behaves were checked against that code, and each that is the reason for a decision names the file and the function, constant or test that makes it true (AGENTS.md §3).
 - [ ] If this PR applies a fix, guard or hardening at one place, it was checked against the other sites that share its defect, and the PR text names the search and what became of each site (AGENTS.md §3).
 - [ ] If this PR adds a helper function, an existing one was searched for first in the same crate, `crates/rocm-core`, `crates/rocm-engine-protocol` and the shared components AGENTS.md §6 lists. A helper a second module or crate needs lives in the lowest crate both may depend on, and a copy that has to stay says why and is held equal to its original by a test (AGENTS.md §6).
+- [ ] This PR follows "One owner per fact" (AGENTS.md §5).
 - [ ] Any existing scenario this PR moves out of an e2e run that gates a merge (for example by a tag) is justified as a deletion (AGENTS.md §8).
 - [ ] Commits answering review feedback were diffed whole against the reviewed head and widen no documented user-facing option's meaning or authority (AGENTS.md §11).
 - [ ] Every commit message on the branch describes what its own commit does in words still true at the branch head (AGENTS.md §5).
