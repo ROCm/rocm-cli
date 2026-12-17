@@ -1307,12 +1307,17 @@ Feature: GPU detection and system inspection
   # may be at hand to show it: a GPU target and a covering package family, with
   # the WSL driver path not ready. The support line then sends the user to
   # `rocm diagnose` and neither claims full support nor offers an install, which
-  # is what the real WSL runner reported once the closing line landed.
+  # is what the real WSL runner reported once the closing line landed. It
+  # examines the planted machine ("that machine"; "the system" is the runner,
+  # whose environment the planted one does not reach) and asserts that a GPU was
+  # detected first: without that the cross-check would pass through its no-GPU
+  # branch and never reach the WSL one.
   @id:examine-support-level-yields-to-a-wsl-path-that-is-not-ready @requires-os:linux
   Scenario: examine-90 - The support level sends a WSL host with a GPU path that is not ready to diagnose it
     Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
-    When the user inspects the system in full detail
-    Then the support level agrees with the GPU the inspection detected
+    When the user inspects that machine in full detail
+    Then the report says an AMD GPU was detected
+    And the support level agrees with the GPU the inspection detected
     And the support level leaves a command that fits this host
 
   # The `Driver:` line says in plain words how far the distro's GPU setup goes,

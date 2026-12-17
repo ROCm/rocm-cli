@@ -4591,7 +4591,7 @@ async fn assert_support_level_advice_fits(world: &mut E2eWorld) {
         // a GPU swap, an eGPU, or a second card. The install on disk was never
         // built for this GPU, so the one it needs is still the next step and
         // the line must not offer to serve on what is there.
-        (_, Some(_), Some(_)) => ("rocm install sdk", &["serve on it"]),
+        (_, Some(_), Some(_)) => ("rocm install sdk --family", &["serve on it"]),
         // ROCm-capable with no managed SDK yet: that install is the next step.
         (_, Some(_), None) => ("rocm install sdk", &[]),
         // A GPU no package family covers. Two different tiers land here and
