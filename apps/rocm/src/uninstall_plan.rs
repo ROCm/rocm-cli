@@ -2758,6 +2758,45 @@ mod tests {
         );
     }
 
+    /// A link root outside home needs no marker to be removed: `judge_uninstall_root`'s
+    /// `!metadata.is_dir()` branch acts on `Refused` alone and waves `NeedsMarker` through
+    /// unchecked, unlike its directory branch's `NeedsMarker if !is_root_marker(..)` arm,
+    /// which refuses as `NotMarked` without one. No file here is ever created as
+    /// `rocm_core::ROCM_CLI_ROOT_MARKER`, so a refusal would mean the asymmetry broke.
+    /// This is now the only coverage of that asymmetry: `tests/e2e-cucumber`'s
+    /// `uninstall-01`/`-02`/`-31` planted their cache link outside the scenario home
+    /// the same way until ROCMAI-709 moved it inside home (to clear Windows's
+    /// `OtherUsersHome` refusal there), which took the e2e scenarios off this branch.
+    #[test]
+    // Unix only: it needs a folder outside the sandbox home that is not another
+    // user's, and on Windows the temp folder is itself inside `C:\\Users\\<runner>`,
+    // where everything outside the sandbox home counts as another user's home.
+    #[cfg(unix)]
+    fn a_link_root_outside_home_is_removed_without_a_marker() {
+        let root = sandbox("link-outside-home-no-marker");
+        let home = root.join("users").join("home");
+        let target = root.join("elsewhere-target");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("rocm-cache");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let plan = super::build_uninstall_plan_for_home(
+            &data_only(link.clone(), &root),
+            &rocm_core::AppPathSources::default(),
+            &keep_binaries(),
+            Some(&home),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(plan.refused.is_empty(), "{plan:?}");
+        assert_eq!(plan.actions.len(), 1, "{plan:?}");
+        assert_eq!(plan.actions[0].path, link, "{plan:?}");
+        assert!(
+            matches!(plan.actions[0].planned, super::PlannedAs::Link { .. }),
+            "{plan:?}"
+        );
+    }
+
     /// A system location that exists but cannot be resolved refuses the root
     /// as unresolvable instead of dropping out of the comparison; one that
     /// does not exist protects nothing and is skipped.
