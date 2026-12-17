@@ -254,6 +254,13 @@ entry would leave a hole rather than renumber the ones after it.
 Not every catalog entry is reached through `rocm diagnose`. Some are raised by
 the engine that met the failure, which ends its message with the entry to apply:
 
+No release note gates this section on a version, unlike most text tied to a
+brand-new fix id: the mechanism below only ever activates on a paste that
+already carries an `apply with: rocm fix <fix-id>` line the CLI itself
+produced, which can only exist if the user's own installed CLI already has
+that id in its catalog. The self-gating closes the risk a version note exists
+to prevent -- a user on an older CLI cannot paste a line it never printed.
+
 ```
 apply with: rocm fix fix-27-llamacpp-backend-crash
 ```

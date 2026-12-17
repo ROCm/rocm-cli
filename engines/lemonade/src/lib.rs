@@ -853,6 +853,14 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
 /// load, which is why this takes it rather than reading one for itself: on the
 /// router route that is only true after `select_backend` has run, and the
 /// router calls this from there (see [`crate::router_serve::LemondRouterSteps`]).
+///
+/// One outcome writes no state patch at all: if resolving the probe's own
+/// environment ([`crate::process::lemonade_process_environment_vars`]) fails,
+/// this returns before either `verified`/`unusable`/`uncheckable` is decided,
+/// so a reader of the state file sees neither value, only whatever was last
+/// written (`starting`). The serve itself still fails loudly with the same
+/// error, so nothing is silently lost -- the gap is in what the state file
+/// alone can tell a later reader, not in what the user is told at the time.
 pub(crate) fn record_backend_test_run(
     request: &ServeHttpRequest,
     manifest: &crate::install::LemonadeInstallManifest,

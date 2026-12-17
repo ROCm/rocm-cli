@@ -46,6 +46,11 @@ use crate::process::{
 /// at all. Presence is the signal, as it is for both of those -- any value,
 /// the empty string included, turns the run off, so a user who exports the
 /// three together gets the same answer from each.
+///
+/// This crate's own name is published; `crates/rocm-core/src/fix/catalog.rs`'s
+/// `fix-27-llamacpp-backend-crash` entry spells the same string out again as a
+/// literal, since the lower-layer crate cannot depend on this one to read it
+/// -- keep the two in sync by hand if this ever changes.
 pub(crate) const BACKEND_TEST_RUN_DISABLED_ENV: &str = "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN";
 
 /// How long one run may take before it counts as stuck.
@@ -519,23 +524,29 @@ fn run_probe_within(
     }
 }
 
-/// What the probe wrote, from the start of the capture file, capped at
+/// What the probe wrote, from the *end* of the capture file, capped at
 /// [`MAX_PROBE_OUTPUT_BYTES`]. A capture that cannot be read back is empty
 /// output, not a failure: the exit status is the finding, and the text only
 /// explains it.
+///
+/// From the tail, not the head: `--list-devices`' own heading and device
+/// lines are the last thing a backend prints, after whatever loader or driver
+/// chatter came first, and a build verbose enough to push that preamble past
+/// the cap must not cost the listing itself -- that would read as "no GPU
+/// device" for a backend that is actually fine.
 fn captured_output(sink: &std::fs::File) -> String {
     // `&File` is itself `Read + Seek`, so the capture is read back without
     // taking the handle the child is still writing through.
     let mut reader = sink;
-    if reader.seek(SeekFrom::Start(0)).is_err() {
+    let Ok(len) = reader.seek(SeekFrom::End(0)) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(MAX_PROBE_OUTPUT_BYTES);
+    if reader.seek(SeekFrom::Start(start)).is_err() {
         return String::new();
     }
     let mut bytes = Vec::new();
-    if reader
-        .take(MAX_PROBE_OUTPUT_BYTES)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    if reader.read_to_end(&mut bytes).is_err() {
         return String::new();
     }
     String::from_utf8_lossy(&bytes).into_owned()
@@ -813,6 +824,34 @@ note: something: else
     fn a_real_child_that_succeeds_is_reported_with_what_it_printed() {
         let run = run_probe(Path::new("/bin/sh"), &["-c", "echo version: 9747"], &[]);
         assert_eq!(run, ProbeRun::Ok("version: 9747\n".to_owned()));
+    }
+
+    /// A build verbose enough to print more than [`MAX_PROBE_OUTPUT_BYTES`] of
+    /// loader chatter before its device listing must not lose the listing: the
+    /// capture keeps the *tail* of the output, where `--list-devices`'s own
+    /// heading and device lines always land, not the head.
+    #[cfg(unix)]
+    #[test]
+    fn a_heading_far_past_the_cap_is_still_captured_from_the_tail() {
+        let run = run_probe(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "head -c 20000 /dev/zero | tr '\\0' 'x'; echo; \
+                 echo 'Available devices:'; \
+                 echo '  ROCm0: Test GPU (16384 MiB, 16384 MiB free)'",
+            ],
+            &[],
+        );
+        let ProbeRun::Ok(output) = run else {
+            panic!("expected a successful run, got {run:?}");
+        };
+        assert_eq!(
+            parse_listed_gpu_devices(&output),
+            vec!["ROCm0".to_owned()],
+            "a heading more than {MAX_PROBE_OUTPUT_BYTES} bytes into the output \
+             must still be read: {output:?}"
+        );
     }
 
     #[test]
