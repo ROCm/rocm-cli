@@ -1808,6 +1808,39 @@ async fn assert_kfd_loaded(world: &mut E2eWorld) {
     assert_eq!(json["amdkfd_loaded"], serde_json::json!(true), "{json:#}");
 }
 
+/// A simulated host root whose `/etc/modprobe.d` holds one file with a real
+/// `blacklist amdgpu` line and one whose only line is `blacklistamdgpu`, which
+/// modprobe does not read as a directive. A `lsmod` that fails and an empty
+/// root leave the module list out of it.
+#[given("a machine whose modprobe configuration has a real blacklist and a malformed one")]
+async fn machine_with_real_and_malformed_amdgpu_blacklists(world: &mut E2eWorld) {
+    let host = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    let dir = host.join("etc/modprobe.d");
+    std::fs::create_dir_all(&dir).expect("failed to create planted /etc/modprobe.d");
+    std::fs::write(dir.join("real.conf"), "blacklist amdgpu\n").expect("failed to plant real.conf");
+    std::fs::write(dir.join("malformed.conf"), "blacklistamdgpu\n")
+        .expect("failed to plant malformed.conf");
+    put_fake_executables_on_path(world, &[("lsmod", "#!/bin/sh\nexit 1\n")]);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+}
+
+#[then("the inspection reports amdgpu as blacklisted only in the file with the real blacklist")]
+async fn assert_only_real_blacklist_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    assert_eq!(
+        json["amdgpu_blacklisted_in"],
+        serde_json::json!(["/etc/modprobe.d/real.conf"]),
+        "{json:#}"
+    );
+}
+
 #[then("the inspection reports kfd as not loaded")]
 async fn assert_kfd_not_loaded(world: &mut E2eWorld) {
     let json = parsed_json(world);
@@ -3600,15 +3633,15 @@ async fn assert_both_report_the_hardware_line_cpu(world: &mut E2eWorld) {
 }
 
 #[then(
-    "the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor"
+    "on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd"
 )]
-async fn assert_only_the_summary_reports_the_cpu_on_wsl(world: &mut E2eWorld) {
+async fn assert_both_report_the_planted_amd_cpu_on_wsl(world: &mut E2eWorld) {
     assert_eq!(
         cpu_answers(world),
         (
             Some(PLANTED_AMD_CPU_MODEL.to_owned()),
-            String::new(),
-            "unknown".to_owned(),
+            PLANTED_AMD_CPU_MODEL.to_owned(),
+            "amd".to_owned(),
             true
         ),
         "(summary.cpu, cpu_model, cpu_vendor, is_wsl)"

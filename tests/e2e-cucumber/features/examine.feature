@@ -685,8 +685,8 @@ Feature: GPU detection and system inspection
   #
   # The planted machine is a simulated host root holding only a `/proc/cpuinfo`,
   # so the scenario describes a CPU no runner has, and it is not WSL whatever the
-  # runner is: the comparison is scoped to hosts where `is_wsl` is false, because
-  # on WSL the examination does not read the CPU at all (`examine-47`). The model
+  # runner is: this comparison is scoped to hosts where `is_wsl` is false, and
+  # `examine-47` holds the same two reports level on a WSL host. The model
   # in `/proc/cpuinfo` has repeated spaces, which the examination used to keep and
   # the summary to collapse. Native Windows reads the same CPU through the system
   # inventory and cannot run on this lane; the unit tests in
@@ -707,16 +707,17 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the summary and the examination report that CPU model, and the examination reports its vendor as unknown
 
-  # The difference this change leaves as it is: on WSL the examination returns
-  # before it reads the CPU, so `cpu_model` is empty and `cpu_vendor` is
-  # `unknown` while the summary shows the CPU. Pinned so that collecting CPU
-  # facts on WSL is a visible change of its own, which would turn this scenario.
+  # On WSL the examination used to return before it read the CPU, so `cpu_model`
+  # was empty and `cpu_vendor` was `unknown` while the summary showed the CPU.
+  # It reads the CPU through the same reader as every other Linux host now, so
+  # the two reports agree on a WSL host too. The planted machine has a
+  # `/dev/dxg`, which is what makes it WSL, and the same cpuinfo as `examine-45`.
   # The other two scenarios compare the two reports on hosts that are not WSL.
-  @id:examine-reports-no-cpu-model-on-wsl-where-the-summary-has-one @requires-os:linux
-  Scenario: examine-47 - On WSL the summary reports the CPU and the examination does not
+  @id:examine-reports-one-cpu-in-both-forms-on-wsl @requires-os:linux
+  Scenario: examine-47 - On WSL the summary and the examination report the same CPU model and its vendor
     Given a WSL machine whose cpuinfo names an AMD CPU
     When the user inspects that machine in machine-readable form
-    Then the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor
+    Then on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd
 
   # The host probes' subprocess helpers used to read a tool's output until every
   # holder of the pipe had closed it, so a tool that left a background process
@@ -1269,6 +1270,17 @@ Feature: GPU detection and system inspection
     When a tool-using client calls the examine tool through the supervisor
     Then the supervisor answers with the full report and no error
 
+  # `blacklistamdgpu`, with no whitespace after the directive, is not a modprobe
+  # directive, so a file holding only that line blacklists nothing; a file with
+  # a real `blacklist amdgpu` line is still reported. The unit test
+  # `blacklist_amdgpu_detection` pins the line grammar; this pins what a user
+  # sees in `rocm examine`, whose field `rocm diagnose` reads.
+  @id:examine-blacklistamdgpu-without-whitespace-is-not-a-blacklist @requires-os:linux
+  Scenario: examine-86 - A modprobe line with no whitespace after the directive is not reported as a blacklist
+    Given a machine whose modprobe configuration has a real blacklist and a malformed one
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports amdgpu as blacklisted only in the file with the real blacklist
+
   # ROCMAI-775. The report used to end on a static paragraph (on WSL) or on the
   # pointer to the full report, whatever state the machine was in. It now ends on
   # the command to run next, chosen from the same facts as the support sentence
@@ -1281,27 +1293,27 @@ Feature: GPU detection and system inspection
   # is not ready. Only the second reaches the clause that lets a driver that is
   # not ready outrank a detected target.
   @id:examine-report-ends-on-the-install-for-a-ready-machine @requires-os:linux
-  Scenario: examine-86 - A machine that is ready but has no SDK is told to install one
+  Scenario: examine-87 - A machine that is ready but has no SDK is told to install one
     Given a machine with a supported AMD GPU and a working driver
     When the user checks the machine and then asks for the full report
     Then the report ends by telling the user to run "rocm install sdk"
     And the full report ends by telling the user to run "rocm install sdk"
 
   @id:examine-report-ends-on-diagnose-when-the-gpu-is-out-of-reach @requires-os:linux
-  Scenario: examine-87 - A machine whose GPU is out of reach is told to diagnose it first
+  Scenario: examine-88 - A machine whose GPU is out of reach is told to diagnose it first
     Given a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user checks the machine
     Then the driver line says "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
     And the report ends by telling the user to run "rocm diagnose"
 
   @id:examine-report-ends-on-the-vulkan-engine-for-an-unsupported-gpu @requires-os:linux
-  Scenario: examine-88 - A GPU that only Vulkan can use is pointed at the Vulkan engine
+  Scenario: examine-89 - A GPU that only Vulkan can use is pointed at the Vulkan engine
     Given a machine whose GPU has no official support but has a working Vulkan driver
     When the user checks the machine
     Then the report ends by telling the user to run "rocm serve <model> --engine lemonade"
 
   @id:examine-report-ends-on-diagnose-for-a-host-gpu-the-distro-cannot-reach @requires-os:linux
-  Scenario: examine-89 - A GPU the Windows host reports but the distro cannot reach is sent to diagnose, not to an install
+  Scenario: examine-90 - A GPU the Windows host reports but the distro cannot reach is sent to diagnose, not to an install
     Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user checks the machine
     Then the report says an AMD GPU was detected
@@ -1314,7 +1326,7 @@ Feature: GPU detection and system inspection
   # decision, including this one, is held by
   # `the_next_step_command_follows_the_state_of_the_host` in `rocm-core`.
   @id:examine-report-names-no-next-step-without-a-rocm-command @requires-os:linux
-  Scenario: examine-90 - A GPU with no Vulkan driver and no ROCm support gets no closing command
+  Scenario: examine-91 - A GPU with no Vulkan driver and no ROCm support gets no closing command
     Given a machine whose GPU has no official support and no Vulkan driver
     When the user checks the machine
     Then the report names no next step
@@ -1329,7 +1341,7 @@ Feature: GPU detection and system inspection
   # detected first: without that the cross-check would pass through its no-GPU
   # branch and never reach the WSL one.
   @id:examine-support-level-yields-to-a-wsl-path-that-is-not-ready @requires-os:linux
-  Scenario: examine-91 - The support level sends a WSL host with a GPU path that is not ready to diagnose it
+  Scenario: examine-92 - The support level sends a WSL host with a GPU path that is not ready to diagnose it
     Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user inspects that machine in full detail
     Then the report says an AMD GPU was detected
@@ -1342,13 +1354,13 @@ Feature: GPU detection and system inspection
   # `rocm diagnose`; these two pin the other two, for a machine whose setup is
   # complete and for one with no GPU device or library at all.
   @id:examine-driver-line-says-the-wsl-setup-is-complete @requires-os:linux
-  Scenario: examine-92 - A WSL machine whose GPU setup is complete says so in plain words
+  Scenario: examine-93 - A WSL machine whose GPU setup is complete says so in plain words
     Given a WSL machine whose ROCDXG library is on LD_LIBRARY_PATH but not in the linker cache
     When the user checks the machine
     Then the driver line says "WSL GPU setup complete"
 
   @id:examine-driver-line-says-the-wsl-gpu-device-or-library-is-missing @requires-os:linux
-  Scenario: examine-93 - A WSL machine with no GPU device or library says so in plain words
+  Scenario: examine-94 - A WSL machine with no GPU device or library says so in plain words
     Given a WSL machine with no GPU device or library
     When the user checks the machine
     Then the driver line says "WSL GPU setup incomplete: GPU device or library missing"
