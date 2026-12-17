@@ -542,6 +542,13 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # comfyui-14 it spends the SDK install once for all its checks, so the picture
   # and the device checks are one scenario and not two.
   #
+  # State is isolated the way every scenario's is: its own config and data
+  # folders, with the runtime installed into them by the Given step. The manual
+  # script's `--copy-runtime-state-from` (copy the machine's runtime registry
+  # into the isolated state) has no equivalent on purpose: the scenario spends
+  # an install of its own instead, so it never reads or writes the machine's
+  # real runtimes. Only the download caches are shared between scenarios.
+  #
   # Not pinned to an operating system: the manual script handled Linux, WSL and
   # Windows, so the lanes of all three take it. It has not run on any lane yet;
   # a host where it fails for a reason of its own gets a row in

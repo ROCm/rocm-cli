@@ -117,6 +117,19 @@
 //! record. `comfyui-21` and `comfyui-22` also run a chat turn with tools on
 //! and no assistant model running, which the CLI answers from its own
 //! read-only `comfyui status` call, and read its "ROCm CLI summary".
+//!
+//! `comfyui-25` plants the same kind of install with a `fake-python` that, set
+//! by `FAKE_PYTHON_HANG_GPU_CHECK`, writes its process id and never returns from
+//! the GPU check, and gives the check three seconds through
+//! `ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE` (read only by
+//! `e2e-test-hooks` builds), so the five-minute deadline is not waited for. The
+//! `start` step runs under its own bound (`GPU_CHECK_HANG_START_WAIT`), so a
+//! `rocm` that ignores the deadline fails the scenario instead of holding the
+//! lane, and records the stand-in's identity so teardown ends it if `rocm` did
+//! not. It asserts the error and its advice, that the stand-in's process was
+//! ended, that no record or run log was left and nothing answers on the port,
+//! then runs the command the error named. The real GPU run of the same commands
+//! is `comfyui-24`, in `comfyui_gpu_steps.rs`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
