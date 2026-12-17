@@ -37,8 +37,9 @@
 //!   host's own thread has stopped writing: that is when the loss is recorded. A
 //!   clean exit the engine makes on `SIGTERM` cannot then leave a `stopped` record
 //!   behind, and no record that recovery would restart exists while the engine it
-//!   names is still running, except on Windows, where the engine ends when the
-//!   host's exit, which follows the record at once, closes the job. What is
+//!   names is still running, except on Windows, where ending the tree ends the
+//!   host, so the record is made first and the engine ends right after it (when
+//!   the host's exit closes the job, or the fallback kills the tree). What is
 //!   recorded, and for whom, is the caller's: it is the engine's record that a
 //!   recovery reads.
 
@@ -61,6 +62,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// the last time. The thread is only writing its engine's last state by then, so
 /// the wait ends at once in practice; the bound is for a thread that is blocked on
 /// something else.
+#[cfg(any(not(windows), test))]
 const PARK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long each process the host ends gets to exit after `SIGTERM` before it is
@@ -143,16 +145,22 @@ fn ending() -> MutexGuard<'static, bool> {
 /// the child either exists when the watch reads the tree or is never started.
 /// A host with no supervisor is never ended, and `spawn` runs as it would have.
 ///
+/// The error type is the caller's own (an `std::io::Error` for a plain spawn,
+/// `anyhow::Error` for one that has its own context), so a start that goes through
+/// a helper keeps what that helper reports.
+///
 /// # Errors
 ///
 /// Fails with what `spawn` fails with, or, when the host is being ended, with an
 /// error saying so.
-pub fn start_child<T>(spawn: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn start_child<T, E: From<std::io::Error>>(
+    spawn: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let ending = ending();
     if *ending {
-        return Err(std::io::Error::other(
+        return Err(E::from(std::io::Error::other(
             "the engine host is being ended because its supervisor is gone",
-        ));
+        )));
     }
     let started = spawn();
     drop(ending);
@@ -204,6 +212,7 @@ fn mark_parked(pair: &(Mutex<bool>, Condvar)) {
 
 /// Wait on `pair` until [`mark_parked`] has been called or `timeout` has passed.
 /// Returns whether it was called.
+#[cfg(any(not(windows), test))]
 fn await_parked(pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
     let parked = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
     let (parked, _) = pair
@@ -229,8 +238,9 @@ pub enum LossPhase {
     /// caller decides here whether the engine's stop was asked for.
     Detected,
     /// The watch has ended the tree and the host's own thread has stopped writing
-    /// (or [`PARK_WAIT`] has passed). A record made here is the last word: nothing
-    /// the engine wrote on the way out comes after it.
+    /// (or `PARK_WAIT` has passed). A record made here is the last word: nothing
+    /// the engine wrote on the way out comes after it. On Windows, where ending the
+    /// tree ends the host too, this is called just before the tree is ended.
     Finished,
 }
 
@@ -305,42 +315,50 @@ fn watch_with(
 /// is told the loss was found (while the engine's own state is still there to be
 /// read), and then the tree is ended. On Unix everything under this process goes
 /// first and this process after, so the engine is already ended when the host
-/// leaves. Windows cannot list a process's descendants (see
-/// `process_tree_identities`): there the host and everything it started share a
-/// job that ends with the host ([`contain_the_host`]), so the engine ends when the
-/// host exits, right after the loss is recorded; and where that job could not be
-/// made the shared termination, which takes the whole tree with `taskkill`, runs
-/// on this process and takes it down too. Once the host's own thread has stopped,
-/// since what it writes on the way out comes before that, the loss is recorded.
+/// leaves; once the host's own thread has stopped, since what it writes on the way
+/// out comes before that, the loss is recorded, and the host exits.
+///
+/// Windows cannot list a process's descendants (see `process_tree_identities`),
+/// and ending the tree there ends this process: the host and everything it started
+/// share a job that ends with the host ([`contain_the_host`]), or, where that job
+/// could not be made, the shared termination takes the whole tree with `taskkill`,
+/// this process included. So the loss is recorded first, with nothing to wait for
+/// (an engine ended that way writes no last state), and then the tree is ended.
 fn end_host(supervisor: &ProcessIdentity, on_lost: impl Fn(&ProcessIdentity, LossPhase)) -> ! {
     if !start_ending() {
         wait_for_the_watch();
     }
     on_lost(supervisor, LossPhase::Detected);
     #[cfg(not(windows))]
-    terminate_everything_under(std::process::id(), TERMINATION_GRACE);
-    #[cfg(windows)]
-    if windows_end(host_is_contained()) == WindowsEnd::KillTheTree {
-        let _ = crate::proc_lifecycle::terminate_recorded_pid_within(
-            &ProcessIdentity::capture(std::process::id()),
-            Duration::from_secs(2),
-        );
+    {
+        terminate_everything_under(std::process::id(), TERMINATION_GRACE);
+        await_parked(&PARKED, PARK_WAIT);
+        on_lost(supervisor, LossPhase::Finished);
     }
-    await_parked(&PARKED, PARK_WAIT);
-    on_lost(supervisor, LossPhase::Finished);
+    #[cfg(windows)]
+    {
+        on_lost(supervisor, LossPhase::Finished);
+        if windows_end(host_is_contained()) == WindowsEnd::KillTheTree {
+            let _ = crate::proc_lifecycle::terminate_recorded_pid_within(
+                &ProcessIdentity::capture(std::process::id()),
+                Duration::from_secs(2),
+            );
+        }
+    }
     std::process::exit(1)
 }
 
-/// The steps that come before the tree is ended: the host stops starting children
-/// and leaving on its own ([`begin_ending`]), and where the platform has subreapers
-/// it becomes one. `false` when the host was already being ended.
+/// The steps that come before the tree is ended: where the platform has subreapers
+/// the host becomes one, and it stops starting children and leaving on its own
+/// ([`begin_ending`]). `false` when the host was already being ended.
+///
+/// The subreaper comes first, so there is no moment at which the host is ending
+/// and a process whose parent exits would still go to `init`. It is the watch's
+/// own step, taken by the one call that ends the host.
 fn start_ending() -> bool {
-    if !begin_ending() {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     become_subreaper();
-    true
+    begin_ending()
 }
 
 /// Make this process the one that orphaned descendants are handed to, instead of
@@ -662,6 +680,16 @@ mod tests {
         assert_eq!(windows_end(false), WindowsEnd::KillTheTree);
     }
 
+    /// An error type of a caller's own, for the start gate's refusal to arrive in.
+    #[derive(Debug)]
+    struct OwnError(String);
+
+    impl From<std::io::Error> for OwnError {
+        fn from(error: std::io::Error) -> Self {
+            Self(error.to_string())
+        }
+    }
+
     /// A child start is refused once the host is ending, and not before; and the
     /// lock a running start holds keeps the watch from beginning to end the host
     /// until the start has finished, which is the guarantee that a child either
@@ -671,7 +699,7 @@ mod tests {
     /// this crate that touches it.
     #[test]
     fn a_child_start_is_refused_once_the_host_is_ending_and_not_before() {
-        let before = start_child(|| Ok(7));
+        let before = start_child(|| Ok::<_, std::io::Error>(7));
         assert_eq!(
             before.expect("a host that is not ending starts the child"),
             7
@@ -684,7 +712,7 @@ mod tests {
             start_child(|| {
                 started.send(()).expect("announce the running start");
                 release.recv().expect("wait to be let go");
-                Ok(())
+                Ok::<_, std::io::Error>(())
             })
         });
         running.recv().expect("the start is running");
@@ -709,9 +737,20 @@ mod tests {
             .expect("the child that was already starting finishes");
         assert!(ender.join().expect("the ending thread"), "it was the first");
 
-        let refused = start_child(|| Ok(()));
+        let refused = start_child(|| Ok::<_, std::io::Error>(()));
         let error = refused.expect_err("a host that is ending starts no more children");
         assert!(error.to_string().contains("supervisor is gone"), "{error}");
+
+        // A start that reports its own error type (the Windows `lemond` start, which
+        // goes through a helper with its own context) is gated the same way, and what
+        // it reports is returned as it is: the refusal arrives in that type too.
+        let refused = start_child(|| -> Result<(), OwnError> { panic!("a refused start runs") });
+        assert!(
+            refused
+                .expect_err("a refused start of any error type is refused")
+                .0
+                .contains("supervisor is gone")
+        );
         assert!(!begin_ending(), "ending is begun once");
 
         // A host that is ending does not leave on its own: the engine's work being

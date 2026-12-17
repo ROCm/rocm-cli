@@ -197,7 +197,11 @@ fn spawn_lemond_unchecked(
     #[cfg(windows)]
     if let Some(log_path) = log_path {
         let (args, vars) = windows_logged_start(manifest, host, port, process_env, parent)?;
-        return spawn_lemond_logged(&manifest.lemond, &args, &vars, log_path);
+        // Through the host's start gate too (the ordinary Windows serve logs its
+        // output, so this is the start that matters there).
+        return rocm_core::supervisor_watch::start_child(|| {
+            spawn_lemond_logged(&manifest.lemond, &args, &vars, log_path)
+        });
     }
 
     let mut command = ProcessCommand::new(&manifest.lemond);

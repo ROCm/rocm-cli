@@ -694,6 +694,47 @@ pub(crate) fn run_builtin_engine_serve_http(
             record_supervisor_lost(&lost_service, &lost_state, lost, phase, &loss);
         });
     }
+    let result = serve_builtin_engine_http(
+        engine,
+        service_id,
+        model_ref,
+        host,
+        port,
+        device_policy,
+        gpu_indices,
+        runtime_id,
+        env_id,
+        state_path,
+        log_path,
+        engine_recipe,
+    );
+    // An engine that ended because its supervisor is gone is being cleaned up by
+    // the watch, which exits the process when it is done: returning from here
+    // would end the process, and the cleanup with it, before a worker that
+    // ignores `SIGTERM` is killed. Every way out of the serve goes through this
+    // one return, the failures that are recorded before the engine starts
+    // included.
+    rocm_core::supervisor_watch::wait_if_ending();
+    result
+}
+
+/// What [`run_builtin_engine_serve_http`] runs once the watch on the supervisor is
+/// started: the scripted engine or the real one, and the record of a failure.
+#[allow(clippy::too_many_arguments)]
+fn serve_builtin_engine_http(
+    engine: &str,
+    service_id: String,
+    model_ref: String,
+    host: String,
+    port: u16,
+    device_policy: &str,
+    gpu_indices: Vec<u32>,
+    runtime_id: Option<String>,
+    env_id: Option<String>,
+    state_path: PathBuf,
+    log_path: Option<PathBuf>,
+    engine_recipe: Option<EngineRecipeHint>,
+) -> Result<()> {
     // ROCMAI-541: short-circuit every real engine entirely when the
     // scripted-engine E2E hook is armed, so a scenario can exercise a managed
     // child that survives its early-startup liveness checks and then dies (or
@@ -708,7 +749,6 @@ pub(crate) fn run_builtin_engine_serve_http(
         if let Err(error) = &result {
             record_engine_serve_http_failure(&service_id, &state_path, log_path.as_deref(), error);
         }
-        rocm_core::supervisor_watch::wait_if_ending();
         return result;
     }
     // Not `?`: an unparseable policy is as much an engine failure as any other,
@@ -778,11 +818,6 @@ pub(crate) fn run_builtin_engine_serve_http(
     if let Err(error) = &result {
         record_engine_serve_http_failure(&service_id, &state_path, log_path.as_deref(), error);
     }
-    // An engine that ended because its supervisor is gone is being cleaned up by
-    // the watch, which exits the process when it is done: returning from here
-    // would end the process, and the cleanup with it, before a worker that
-    // ignores `SIGTERM` is killed.
-    rocm_core::supervisor_watch::wait_if_ending();
     result
 }
 
@@ -883,16 +918,14 @@ fn record_supervisor_lost_in(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match phase {
         LossPhase::Detected => {
+            let asked =
+                supervisor_stop_was_asked_in(paths, service_id, state_path, loss.launched_at);
+            *decided = Some(asked);
             let _ = writeln!(
                 std::io::stderr(),
-                "rocm: the supervisor of service {service_id} is gone; ending its engine"
+                "{}",
+                supervisor_lost_message(service_id, asked)
             );
-            *decided = Some(supervisor_stop_was_asked_in(
-                paths,
-                service_id,
-                state_path,
-                loss.launched_at,
-            ));
             return;
         }
         LossPhase::Finished => {
@@ -903,6 +936,18 @@ fn record_supervisor_lost_in(
     }
     drop(decided);
     stamp_supervisor_lost(paths, service_id, state_path, supervisor);
+}
+
+/// The line the host writes to the service log when it finds its supervisor gone.
+/// Built from the decision the record is taken on, so the line cannot say that no
+/// failure is recorded for a service whose loss is recorded.
+fn supervisor_lost_message(service_id: &str, stop_asked: bool) -> String {
+    let recorded = if stop_asked {
+        ", and a stop of the service was asked for, so no failure is recorded"
+    } else {
+        ""
+    };
+    format!("rocm: the supervisor of service {service_id} is gone{recorded}; ending its engine")
 }
 
 /// Whether a stop of this service was asked for, as far as the watch can tell
@@ -1102,8 +1147,9 @@ fn record_engine_serve_http_failure(
 ///
 /// `vllm` reaches this only on its *pre-readiness* failure path. Its
 /// `serve_http` (`engines/vllm/src/process.rs`) writes its own terminal state
-/// and then ends an unsuccessful run with `std::process::exit(...)` instead of
-/// returning `Err`, so a post-readiness stop or crash never unwinds this far —
+/// and then ends an unsuccessful run by leaving the process
+/// (`supervisor_watch::exit_process`, which is `std::process::exit` unless the
+/// host is being ended) instead of returning `Err`, so a post-readiness stop or crash never unwinds this far —
 /// that one is settled supervisor-side by `settle_exited_service`. The check
 /// still has to cover `vllm`, because a stop can land in the pre-readiness
 /// window, but this is not what spares a stopped vLLM server after readiness.
@@ -1594,6 +1640,16 @@ mod tests {
         assert_eq!(
             statuses_of(&record, &paths),
             ("running".to_owned(), "running".to_owned())
+        );
+        // The line the host logs says so, from the decision the record was left on.
+        assert_eq!(*loss.stop_asked.lock().unwrap(), Some(true));
+        assert!(
+            supervisor_lost_message("svc-a", true).contains("no failure is recorded"),
+            "the log line claims what the state above shows"
+        );
+        assert!(
+            !supervisor_lost_message("svc-a", false).contains("no failure"),
+            "a loss that is recorded is not logged as one that is not"
         );
 
         // Asked for by the engine's own state (`stopping`): the same.

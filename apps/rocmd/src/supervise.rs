@@ -217,8 +217,10 @@ fn supervise_service_on(
     // variable: only this host is told, and nothing the host starts inherits it.
     command.args([
         rocm_core::supervisor_watch::SUPERVISOR_FLAG.to_owned(),
-        rocm_core::supervisor_watch::encode_supervisor(&rocm_core::ProcessIdentity::capture(
-            std::process::id(),
+        // The identity the record already holds for this process.
+        rocm_core::supervisor_watch::encode_supervisor(&rocm_core::ProcessIdentity::new(
+            record.supervisor_pid,
+            record.supervisor_start_ticks,
         )),
     ]);
     let mut child = command
@@ -2620,9 +2622,17 @@ mod tests {
             Some(rocm_core::ProcessIdentity::capture(std::process::id())),
             "the identity after the flag is this process's, the supervisor here: {serve_args:?}"
         );
+        let identity = rocm_core::supervisor_watch::encode_supervisor(
+            &rocm_core::ProcessIdentity::capture(std::process::id()),
+        );
         assert!(
-            !host_env.contains("ROCM_ENGINE_SUPERVISOR"),
-            "the supervisor must not leak into the environment its host's processes inherit"
+            host_env.contains("PATH"),
+            "the host's environment was dumped, so the check below reads something: {host_env:?}"
+        );
+        assert!(
+            !host_env.contains(&identity),
+            "the supervisor's identity must not reach the environment its host's processes \
+             inherit, under any name"
         );
         assert_eq!(
             serve_args.get(..3),
