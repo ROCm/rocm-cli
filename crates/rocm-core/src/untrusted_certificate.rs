@@ -180,11 +180,11 @@ mod tests {
                 for line in text.lines() {
                     assert!(
                         line.chars().count() <= 100,
-                        "{client:?} windows={windows}: line over 100 characters: {line}"
+                        "{client:?} windows={windows}: a guidance line is over 100 characters"
                     );
                     assert!(
                         !line.contains(" #"),
-                        "{client:?} windows={windows}: trailing comment on: {line}"
+                        "{client:?} windows={windows}: a guidance line has a trailing comment"
                     );
                 }
             }

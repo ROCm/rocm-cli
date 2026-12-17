@@ -518,13 +518,13 @@ fn copy_and_keep_tail<R: Read, W: Write>(
             }
         };
         let bytes = &chunk[..read];
+        keep(bytes);
         if let Some(sink) = mirror.as_mut()
             && write_mirror(sink, &carry.push(bytes))
         {
             mirror = None;
             mirror_failed.store(true, Ordering::SeqCst);
         }
-        keep(bytes);
     }
     if let Some(sink) = mirror.as_mut()
         && write_mirror(sink, &carry.finish())
@@ -1124,6 +1124,64 @@ mod tests {
             "an abandoned reader must not write to the mirror"
         );
         assert_eq!(tail.into_inner().unwrap(), b"late line\n");
+        assert!(!failed.load(Ordering::SeqCst));
+    }
+
+    /// A sink whose write reports that it started, then blocks until released.
+    struct BlockedSink {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Write for BlockedSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(10));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_published_to_the_tail_while_the_mirror_write_is_blocked() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let sink = BlockedSink {
+            entered: entered_tx,
+            release: release_rx,
+        };
+        let tail = Mutex::new(Vec::new());
+        let failed = AtomicBool::new(false);
+        let abandoned = AtomicBool::new(false);
+        let mut published = false;
+        let mut write_started = false;
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                copy_and_keep_tail(
+                    TLS_LINE.as_bytes(),
+                    Some(sink),
+                    1024,
+                    &tail,
+                    &failed,
+                    &abandoned,
+                );
+            });
+            write_started = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline && !published {
+                published = tail.lock().unwrap().as_slice() == TLS_LINE.as_bytes();
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = release_tx.send(());
+        });
+
+        assert!(write_started, "the mirror write never started");
+        assert!(
+            published,
+            "the chunk must reach the tail before the mirror write returns"
+        );
         assert!(!failed.load(Ordering::SeqCst));
     }
 
