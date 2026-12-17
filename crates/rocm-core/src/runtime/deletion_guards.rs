@@ -465,7 +465,7 @@ mod tests {
     /// tests, exercises the Windows path-resolution rules from a Linux host, but
     /// only through the platform-parameterised helpers. The public gate itself,
     /// [`runtime_protected_location`], still decides which protected-root
-    /// list to consult by reading [`runtime_is_windows()`] — a compile-time
+    /// list to consult by reading [`runtime_is_windows()`](super::super::runtime_is_windows) — a compile-time
     /// answer — so its Windows arm is reachable only when this binary is
     /// actually running on Windows. Not `#[cfg(unix)]`-gated, so it compiles
     /// and runs on every lane: it follows the same `cfg!(windows)`-at-runtime
