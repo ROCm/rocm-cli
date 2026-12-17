@@ -747,9 +747,9 @@ is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
 report instead: every host detail, the runtime state and the engine inventory.
 Both reports end with a `Next step:` line naming the command to run next for
 this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
-is not complete; `rocm install sdk` when the GPU is supported by ROCm and no
-SDK is installed (with `--family` and your GPU's arch when an SDK for a different
-GPU is installed, so that one is not picked again); `rocm serve <model>` once it is, or for a GPU this
+is not complete; `rocm install sdk` when the GPU is supported by ROCm and no SDK
+is installed; `rocm install sdk --family <arch>` (your GPU's arch) when an SDK for a
+different GPU is installed, so that one is not picked again; `rocm serve <model>` once it is, or for a GPU this
 version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
 that only the Vulkan backend can use. A command with `<model>` says that it
 stands for a model name, and that `rocm model` lists recommended ones. The line

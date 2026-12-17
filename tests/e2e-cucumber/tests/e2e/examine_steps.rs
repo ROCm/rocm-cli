@@ -3025,6 +3025,11 @@ async fn wsl_machine_with_rocdxg_nowhere_the_loader_looks(world: &mut E2eWorld) 
 /// A WSL machine with no GPU device and no dxcore library: the kernel's own
 /// build string says WSL2 (`wsl_signals_indicate_wsl` trusts it on its own) and
 /// nothing else is planted, so the distro has no path to the GPU at all.
+///
+/// Unlike its sibling WSL Given steps it leaves `PATH` and `LD_LIBRARY_PATH`
+/// alone: `wsl_driver_summary` decides `wsl_gpu_plumbing_missing` from the
+/// missing device and dxcore library before it looks at where the ROCDXG library
+/// is, so nothing about the loader can change the answer.
 #[given("a WSL machine with no GPU device or library")]
 async fn wsl_machine_with_no_gpu_device_or_library(world: &mut E2eWorld) {
     let host_root = world

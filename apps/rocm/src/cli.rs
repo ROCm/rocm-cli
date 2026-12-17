@@ -77,7 +77,7 @@ pub(crate) enum Command {
     /// next for this machine, for example `rocm diagnose` when the GPU is not
     /// visible yet or `rocm install sdk` when it is and no matching SDK is
     /// installed. It is left out where no `rocm` command applies, such as a GPU
-    /// with no Vulkan driver.
+    /// with no Vulkan driver found, or one the probe could not confirm.
     ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,

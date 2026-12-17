@@ -1308,6 +1308,11 @@ Feature: GPU detection and system inspection
     And the report does not send the user to install an SDK or serve a model
     And the report ends by telling the user to run "rocm diagnose"
 
+  # A negative control, not proof of the feature: no report printed a
+  # `Next step:` line before it existed, so this passes with the feature reverted
+  # too, and fails if that state starts printing a command. The state-by-state
+  # decision, including this one, is held by
+  # `the_next_step_command_follows_the_state_of_the_host` in `rocm-core`.
   @id:examine-report-names-no-next-step-without-a-rocm-command @requires-os:linux
   Scenario: examine-90 - A GPU with no Vulkan driver and no ROCm support gets no closing command
     Given a machine whose GPU has no official support and no Vulkan driver

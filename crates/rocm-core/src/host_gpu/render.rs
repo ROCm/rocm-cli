@@ -7,7 +7,7 @@
 use super::ExamineSummary;
 use super::os_facts::format_gib_value;
 use super::vulkan::VulkanStatus;
-use crate::gfx_target::{GpuSupportLevel, gpu_support_level};
+use crate::gfx_target::{GpuSupportLevel, gpu_support_level, gpu_support_level_for_examine};
 
 /// What [`ExamineSummary::managed_sdk`] found: no managed SDK, one built for the
 /// GPU detected now, or one for another GPU family.
@@ -180,11 +180,7 @@ impl ExamineSummary {
             Some(target) if !self.wsl_path_not_ready() => target,
             _ => return Some("rocm diagnose".to_owned()),
         };
-        match gpu_support_level(
-            Some(target),
-            self.compatible_therock_family.as_deref(),
-            self.vulkan_status(),
-        ) {
+        match gpu_support_level_for_examine(self) {
             GpuSupportLevel::RocmHip => Some(match self.managed_sdk() {
                 ManagedSdk::ForThisGpu(_) => "rocm serve <model>".to_owned(),
                 ManagedSdk::ForOtherFamily(_) => format!("rocm install sdk --family {target}"),
