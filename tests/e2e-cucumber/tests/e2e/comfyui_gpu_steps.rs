@@ -46,6 +46,12 @@ const POLL: Duration = Duration::from_secs(2);
 /// How long ComfyUI may keep answering after `rocm comfyui stop` returned.
 const STOP_WAIT: Duration = Duration::from_mins(1);
 
+/// How long `rocm comfyui start` may run before the step kills it: its five
+/// minute GPU check plus its three minute wait for ComfyUI to answer, and two
+/// minutes over. A `start` that never returns fails the step with a message
+/// instead of holding the GPU lane.
+const START_DEADLINE: Duration = Duration::from_mins(10);
+
 /// A request to ComfyUI's HTTP API gives up after this long.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -246,7 +252,15 @@ async fn start_comfyui(world: &mut E2eWorld) {
     // `start` waits up to three minutes for ComfyUI to answer, with nothing to
     // print until it does.
     let heartbeat = StepProgress::start("comfyui-24: rocm comfyui start");
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
+    let env = world.isolate_env();
+    let scenario = world.current_scenario.clone();
+    let owned_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let (stdout, stderr, rc) = tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        crate::run_rocm_bounded_in(&env, scenario.as_deref(), &args, &[], START_DEADLINE)
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the thread running `rocm comfyui start` failed: {e}"));
     drop(heartbeat);
     // Recorded before anything is asserted, so a failing step below still has
     // teardown end the process `start` left running.
