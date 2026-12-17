@@ -73,6 +73,13 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// Both text reports end with a `Next step:` line naming the command to run
+    /// next for this machine, for example `rocm diagnose` when the GPU is not
+    /// visible yet (including a WSL host whose driver path is not ready) or
+    /// `rocm install sdk` when it is and no matching SDK is installed. It is
+    /// left out where no `rocm` command applies, such as a GPU with no Vulkan
+    /// driver found, or one the probe could not confirm.
+    ///
     /// A ROCm install counts whether or not the CLI set it up: one under
     /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
     /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report

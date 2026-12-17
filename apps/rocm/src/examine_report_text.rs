@@ -16,7 +16,7 @@
 //! (`render_launch_summary`, `render_examine_text`,
 //! `render_examine_text_with_paths`, `examine_human_report`,
 //! `examine_concise_report`, `render_examine_concise`, `examine_summary_lines`,
-//! `render_examine_plain_header`, `plain_status_label`) and the
+//! `render_examine_plain_header`, `next_step_line`) and the
 //! engine-inventory listing shared by `rocm engines` and `rocm examine`
 //! (`write_default_engine_legend`, the `DEFAULT_ENGINE_MARKER` constant,
 //! `render_engine_inventory_text_with_paths`, `append_examine_runtime_state`,
@@ -43,8 +43,9 @@
 //! `pub(crate)`, read only from
 //! [`runtimes_cmd.rs`](../apps/rocm/src/runtimes_cmd.rs)'s own test module, so
 //! `main.rs`'s re-import of it is itself `#[cfg(test)]`, since it would
-//! otherwise be an unused import in a non-test build. Every other item in this
-//! list has no caller outside this module and stays private.
+//! otherwise be an unused import in a non-test build. `next_step_line` is
+//! `pub(crate)` too, called from `examine_cmd.rs`'s `examine()`. Every other
+//! item in this list has no caller outside this module and stays private.
 //!
 //! This module reaches three items that live at the crate root because they
 //! have other callers: `engine_inventory()` (the built-in engine list, also
@@ -211,7 +212,7 @@ fn examine_summary_lines(summary: &ExamineSummary) -> [String; 3] {
     [
         format!("  {gpu}"),
         format!("  {runtime}"),
-        format!("  Driver: {}", plain_status_label(&summary.driver.status)),
+        format!("  Driver: {}", summary.driver.plain_label()),
     ]
 }
 
@@ -233,7 +234,8 @@ fn render_examine_plain_header(summary: &ExamineSummary) -> String {
 /// make different claims. The driver detail is printed only while the driver is
 /// not ready: for a ready one it is a fact about where the driver lives, not
 /// something to act on. The footer names the two forms that carry everything
-/// else, and `examine_cmd.rs`'s `examine()` appends the WSL note after it.
+/// else, and `examine_cmd.rs`'s `examine()` appends the WSL note after it, then
+/// the [`next_step_line`] that both reports end on.
 fn render_examine_concise(summary: &ExamineSummary) -> String {
     let mut output = String::from("ROCm setup check\n");
     for line in examine_summary_lines(summary) {
@@ -256,8 +258,26 @@ fn render_examine_concise(summary: &ExamineSummary) -> String {
     output
 }
 
-fn plain_status_label(status: &str) -> String {
-    status.replace('_', " ")
+/// The last line both `rocm examine` reports end on, naming the one command that
+/// is the next step for this host, in the form `rocm diagnose` closes with
+/// (`Next step: run` and the command in backticks, then a full stop). A command
+/// that carries the `<model>` placeholder says what goes there. `None` where the
+/// support sentence's advice is not a `rocm` command.
+///
+/// The command is [`ExamineSummary::next_step_command`], derived in `rocm-core`
+/// from the same facts as the support sentence printed above it.
+pub(crate) fn next_step_line(summary: &ExamineSummary) -> Option<String> {
+    summary.next_step_command().map(|command| {
+        // `<model>` is a placeholder the user fills in, and pasted as printed it
+        // is a shell syntax error, so the line says what goes there and where to
+        // find one. `rocm model` lists the recommended models.
+        let placeholder_note = if command.contains("<model>") {
+            " (`<model>` is a model name; `rocm model` lists recommended ones)"
+        } else {
+            ""
+        };
+        format!("Next step: run `{command}`{placeholder_note}.")
+    })
 }
 
 /// Marker shown beside the engine `serve`/CLI commands default to. Every
@@ -1151,6 +1171,80 @@ mod tests {
         assert!(output.contains("`rocm install sdk`"), "{output}");
     }
 
+    /// The closing line names a command that fits the state, in the form
+    /// `rocm diagnose` closes with. The states and their commands are decided and
+    /// tested in `rocm-core` (`ExamineSummary::next_step_command`); this holds the
+    /// line a user reads, and that the states with no command print no line. The
+    /// ordering, last after the WSL note, is held by the scenarios that run the
+    /// command on a WSL machine (`@id:examine-report-ends-on-diagnose-when-the-gpu-is-out-of-reach`
+    /// and `@id:examine-report-ends-on-diagnose-for-a-host-gpu-the-distro-cannot-reach`).
+    #[test]
+    fn the_closing_line_names_the_next_step_in_the_diagnose_form() {
+        let no_gpu = concise_summary(None, None, "not_detected", None);
+        assert_eq!(
+            next_step_line(&no_gpu).as_deref(),
+            Some("Next step: run `rocm diagnose`.")
+        );
+
+        let supported = concise_summary(Some("gfx1100"), None, "amdgpu_available", None);
+        assert_eq!(
+            next_step_line(&supported).as_deref(),
+            Some("Next step: run `rocm install sdk`.")
+        );
+
+        // A command with the `<model>` placeholder says what goes there, and the
+        // `rocm model` it points at is a command that exists.
+        let serving = concise_summary(
+            Some("gfx1100"),
+            rocm_core::normalize_therock_family("gfx1100").as_deref(),
+            "amdgpu_available",
+            None,
+        );
+        assert_eq!(
+            next_step_line(&serving).as_deref(),
+            Some(
+                "Next step: run `rocm serve <model>` (`<model>` is a model name; `rocm model` \
+                 lists recommended ones)."
+            )
+        );
+
+        let mut wsl_not_ready = concise_summary(
+            Some("gfx1100"),
+            None,
+            rocm_core::WSL_GPU_PLUMBING_MISSING,
+            Some("missing /dev/dxg"),
+        );
+        wsl_not_ready.wsl = Some(rocm_core::WslSummary {
+            is_wsl: true,
+            dxg_device: false,
+            dxcore: false,
+            librocdxg: false,
+            rocdxg_dids: false,
+            ldconfig_librocdxg: false,
+            librocdxg_on_ld_library_path: false,
+            librocdxg_beside_runtime: false,
+            rocminfo: false,
+            cargo: false,
+            detail: Some("missing /dev/dxg".to_owned()),
+        });
+        assert_eq!(
+            next_step_line(&wsl_not_ready).as_deref(),
+            Some("Next step: run `rocm diagnose`."),
+            "a detected target must not outrank a GPU path that is not ready on WSL"
+        );
+
+        for status in [
+            rocm_core::VulkanStatus::Inconclusive,
+            rocm_core::VulkanStatus::Absent,
+        ] {
+            let no_command = with_vulkan(
+                concise_summary(Some("gfx90c"), None, "amdgpu_available", None),
+                status,
+            );
+            assert_eq!(next_step_line(&no_command), None, "{status:?}");
+        }
+    }
+
     /// The verdict a bare summary would hide: a GPU the header calls "detected"
     /// that ROCm cannot use. One row per Vulkan outcome, because each has its
     /// own sentence.
@@ -1194,19 +1288,23 @@ mod tests {
         let not_ready = render_examine_concise(&concise_summary(
             None,
             None,
-            "wsl_gpu_plumbing_missing",
+            rocm_core::WSL_GPU_PLUMBING_MISSING,
             Some(detail),
         ));
         assert_short_report(&not_ready);
         assert!(
             not_ready.contains(&format!(
-                "  Driver: wsl gpu plumbing missing\n    {detail}\n"
+                "  Driver: WSL GPU setup incomplete: GPU device or library missing\n    {detail}\n"
             )),
             "the detail sits under the driver line:\n{not_ready}"
         );
+        assert!(
+            !not_ready.contains("plumbing"),
+            "the driver status reads in plain words:\n{not_ready}"
+        );
 
         for ready_status in [
-            "wsl_rocdxg_ready",
+            rocm_core::WSL_ROCDXG_READY,
             "amd_display_driver_detected",
             "amdgpu_available",
         ] {
