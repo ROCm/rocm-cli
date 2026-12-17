@@ -548,7 +548,7 @@ mod tests {
         let driver = wsl_driver_summary(&summary);
 
         assert_eq!(driver.policy, "wsl_rocdxg");
-        assert_eq!(driver.status, "wsl_rocdxg_missing");
+        assert_eq!(driver.status, WSL_ROCDXG_MISSING);
         assert!(
             driver
                 .detail
@@ -767,11 +767,11 @@ mod tests {
             detail: None,
         };
         assert!(summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_ready");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_READY);
         // Without the sibling runtime nothing reaches the library.
         summary.librocdxg_beside_runtime = false;
         assert!(!summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_missing");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_MISSING);
     }
 
     #[test]
@@ -795,7 +795,7 @@ mod tests {
         assert!(summary.librocdxg_present());
         assert!(summary.rocdxg_ready());
         let driver = wsl_driver_summary(&summary);
-        assert_eq!(driver.status, "wsl_rocdxg_ready");
+        assert_eq!(driver.status, WSL_ROCDXG_READY);
         // Not ready without the variable: the library is then nowhere.
         summary.librocdxg_on_ld_library_path = false;
         assert!(!summary.librocdxg_present());
@@ -840,12 +840,12 @@ mod tests {
             detail: None,
         };
         assert!(summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_ready");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_READY);
         // The same machine without the variable is still not ready: the loader
         // has no way to find the library.
         summary.librocdxg_on_ld_library_path = false;
         assert!(!summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_missing");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_MISSING);
     }
 
     #[test]

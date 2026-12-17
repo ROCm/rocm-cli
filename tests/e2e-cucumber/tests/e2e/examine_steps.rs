@@ -4306,6 +4306,51 @@ fn disable_startup_update_check(world: &mut E2eWorld) {
         .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
 }
 
+/// Write a managed wheel runtime's manifest into the planted runtime registry:
+/// plain JSON in the registry schema, as `rocm install sdk` would have written
+/// it, naming `family` and `channel`. `rocm_sdk` adds the import record of a
+/// runtime whose libraries a scenario plants; a scenario that only needs the
+/// family on disk leaves it out. Disables the startup update check, which a
+/// planted runtime would otherwise start.
+fn write_planted_runtime_manifest(
+    world: &mut E2eWorld,
+    runtime_key: &str,
+    channel: &str,
+    family: &str,
+    version: &str,
+    rocm_sdk: Option<serde_json::Value>,
+) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let registry = root.join("data/runtimes/registry");
+    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
+    let mut manifest = serde_json::json!({
+        "runtime_key": runtime_key,
+        "runtime_id": format!("therock-{channel}:{family}"),
+        "channel": channel,
+        "format": "wheel",
+        "family": family,
+        "family_source": "e2e",
+        "version": version,
+        "install_root": root.join("wheel-runtime").display().to_string(),
+        "selected_artifact_url": "https://example.invalid/e2e.whl",
+        "installed_at_unix_ms": 1,
+    });
+    if let Some(rocm_sdk) = rocm_sdk {
+        manifest["rocm_sdk"] = rocm_sdk;
+    }
+    std::fs::write(
+        registry.join(format!("{runtime_key}.json")),
+        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
+    )
+    .expect("failed to write the planted runtime manifest");
+    disable_startup_update_check(world);
+}
+
 /// Plant a managed wheel runtime in the registry, with the library directory its
 /// HSA runtime lives in. `with_unversioned` also plants `librocdxg.so` beside the
 /// versioned copy, which is the layout where the runtime loads its own copy.
@@ -4328,32 +4373,20 @@ fn plant_managed_runtime_with_rocdxg(world: &mut E2eWorld, with_unversioned: boo
     if with_unversioned {
         std::fs::write(lib.join("librocdxg.so"), "").expect("failed to plant librocdxg.so");
     }
-    let registry = root.join("data/runtimes/registry");
-    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
-    let manifest = serde_json::json!({
-        "runtime_key": "wsl-rocdxg-runtime",
-        "runtime_id": "therock-nightly:gfx1151",
-        "channel": "nightly",
-        "format": "wheel",
-        "family": "gfx1151",
-        "family_source": "e2e",
-        "version": "10.3.0a20261113",
-        "install_root": root.join("wheel-runtime").display().to_string(),
-        "selected_artifact_url": "https://example.invalid/e2e.whl",
-        "installed_at_unix_ms": 1,
-        "rocm_sdk": {
-            "import_ok": true,
-            "root_path": root.join("wheel-runtime").display().to_string(),
-            "bin_path": root.join("wheel-runtime/bin").display().to_string(),
-            "library_paths": [lib.display().to_string()],
-        },
+    let rocm_sdk = serde_json::json!({
+        "import_ok": true,
+        "root_path": root.join("wheel-runtime").display().to_string(),
+        "bin_path": root.join("wheel-runtime/bin").display().to_string(),
+        "library_paths": [lib.display().to_string()],
     });
-    std::fs::write(
-        registry.join("wsl-rocdxg-runtime.json"),
-        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
-    )
-    .expect("failed to write the planted runtime manifest");
-    disable_startup_update_check(world);
+    write_planted_runtime_manifest(
+        world,
+        "wsl-rocdxg-runtime",
+        "nightly",
+        "gfx1151",
+        "10.3.0a20261113",
+        Some(rocm_sdk),
+    );
 }
 
 #[given("a WSL machine with a managed runtime that ships only a versioned librocdxg")]
@@ -5291,32 +5324,14 @@ async fn supported_gpu_with_a_working_driver(world: &mut E2eWorld) {
 /// planted GPU's family is `gfx110X-all`; a different one stands for an SDK left
 /// over from another card.
 fn plant_managed_sdk_for_family(world: &mut E2eWorld, family: &str) {
-    let root = world
-        .isolated_root
-        .as_ref()
-        .expect("no isolated root")
-        .path()
-        .to_owned();
-    let registry = root.join("data/runtimes/registry");
-    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
-    let manifest = serde_json::json!({
-        "runtime_key": "e2e-next-step-runtime",
-        "runtime_id": format!("therock-release:{family}"),
-        "channel": "release",
-        "format": "wheel",
-        "family": family,
-        "family_source": "e2e",
-        "version": "10.3.0",
-        "install_root": root.join("wheel-runtime").display().to_string(),
-        "selected_artifact_url": "https://example.invalid/e2e.whl",
-        "installed_at_unix_ms": 1,
-    });
-    std::fs::write(
-        registry.join("e2e-next-step-runtime.json"),
-        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
-    )
-    .expect("failed to write the planted runtime manifest");
-    disable_startup_update_check(world);
+    write_planted_runtime_manifest(
+        world,
+        "e2e-next-step-runtime",
+        "release",
+        family,
+        "10.3.0",
+        None,
+    );
 }
 
 #[given(
