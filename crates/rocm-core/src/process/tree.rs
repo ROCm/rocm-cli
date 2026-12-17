@@ -17,7 +17,7 @@
 
 use crate::proc_lifecycle::ProcessIdentity;
 #[cfg(not(windows))]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(windows))]
 use std::fs;
 
@@ -31,6 +31,11 @@ pub(crate) enum TreeRead {
     /// The root and what is under it, the root first, each process bound to the
     /// start-time both reads saw.
     Tree(Vec<ProcessIdentity>),
+    /// The same, but a process under the tree moved while it was read twice: it
+    /// exited, started, or changed parent (its launcher exited and it was adopted).
+    /// What is listed is still verified, and more may be found by reading again,
+    /// so an empty one is not an empty tree.
+    Unsettled(Vec<ProcessIdentity>),
     /// The root is not there to read: it has exited.
     RootGone,
     /// A process holds the root's PID, but it is not the one that was named: its
@@ -92,7 +97,7 @@ pub(super) fn signal_verified_tree(
     signal: i32,
 ) -> Option<(u32, std::io::Error)> {
     match process_tree_identities(root) {
-        TreeRead::Tree(members) => signal_members(
+        TreeRead::Tree(members) | TreeRead::Unsettled(members) => signal_members(
             root.pid,
             &members,
             crate::proc_lifecycle::process_start_ticks,
@@ -187,9 +192,17 @@ pub(crate) fn process_tree_identities(root: &ProcessIdentity) -> TreeRead {
 /// that differs, and is left out together with everything the walk can only reach
 /// through it. That is what keeps the child of a recycled launcher PID from being
 /// filed under the old launcher. The root must be one of those rows, and when the
-/// caller named a start-time for it, that start-time.
+/// caller named a start-time for it, that start-time. The root is listed with the
+/// start-time both reads gave it even when it changed parent between them, so the
+/// caller can still tell it from a process that takes its PID.
+///
+/// The result is [`TreeRead::Unsettled`] when a row that differs between the reads
+/// hangs off the tree in either of them: an empty tree read that way is not one
+/// that is known to be empty, since a process that was handed to the root as its
+/// launcher exited is left out of this read and is found by the next.
 #[cfg(not(windows))]
 fn verified_snapshot(root: &ProcessIdentity, first: &[Row], second: &[Row]) -> TreeRead {
+    let earlier: HashMap<u32, Row> = first.iter().map(|row| (row.pid, *row)).collect();
     let later: HashMap<u32, Row> = second.iter().map(|row| (row.pid, *row)).collect();
     let Some(root_row) = first.iter().find(|row| row.pid == root.pid) else {
         return TreeRead::RootGone;
@@ -209,31 +222,47 @@ fn verified_snapshot(root: &ProcessIdentity, first: &[Row], second: &[Row]) -> T
         children.entry(row.ppid).or_default().push(row.pid);
         starts.insert(row.pid, row.start);
     }
-    TreeRead::Tree(
-        super::walk_process_tree(root.pid, &children)
-            .into_iter()
-            .map(|pid| ProcessIdentity::new(pid, starts.get(&pid).copied().flatten()))
-            .collect(),
-    )
+    let members: Vec<ProcessIdentity> = super::walk_process_tree(root.pid, &children)
+        .into_iter()
+        .map(|pid| {
+            let start = if pid == root.pid {
+                root_row.start
+            } else {
+                starts.get(&pid).copied().flatten()
+            };
+            ProcessIdentity::new(pid, start)
+        })
+        .collect();
+    let in_tree: HashSet<u32> = members.iter().map(|member| member.pid).collect();
+    let moved_under_the_tree = |rows: &[Row], other: &HashMap<u32, Row>| {
+        rows.iter()
+            .any(|row| other.get(&row.pid) != Some(row) && in_tree.contains(&row.ppid))
+    };
+    if moved_under_the_tree(first, &later) || moved_under_the_tree(second, &earlier) {
+        TreeRead::Unsettled(members)
+    } else {
+        TreeRead::Tree(members)
+    }
 }
 
 /// Read the parent PID and the start-time of `pid` from one read of
 /// `/proc/<pid>/stat`.
 #[cfg(not(windows))]
 fn read_parent_and_start(pid: u32) -> Option<(u32, Option<u64>)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_parent_and_start(&stat)
 }
 
 /// The parent PID (field 4) and the start-time (field 22) in the text of one
 /// `/proc/<pid>/stat`, the start-time `None` when it does not parse.
 ///
-/// The `comm` field can contain spaces and parentheses, so both are parsed from
-/// the text after the final `)`: there the state is index 0, the parent PID
+/// Both come from the text after `comm`
+/// ([`stat_after_comm`](crate::proc_lifecycle::stat_after_comm), which holds the
+/// reason the file is read as bytes): there the state is index 0, the parent PID
 /// index 1 and the start-time index 19.
 #[cfg(not(windows))]
-fn parse_parent_and_start(stat: &str) -> Option<(u32, Option<u64>)> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+fn parse_parent_and_start(stat: &[u8]) -> Option<(u32, Option<u64>)> {
+    let after_comm = crate::proc_lifecycle::stat_after_comm(stat)?;
     let mut fields = after_comm.split_whitespace();
     let _state = fields.next()?;
     let parent = fields.next()?.parse::<u32>().ok()?;
@@ -254,20 +283,72 @@ mod tests {
     #[test]
     fn a_stat_line_gives_the_parent_and_the_start_time_together() {
         let stat =
-            "1234 (a b) c) S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 5000 400";
+            b"1234 (a b) c) S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 5000 400";
         assert_eq!(parse_parent_and_start(stat), Some((77, Some(987_654))));
-        let short = "1234 (x) S 77 1234";
+        let short = b"1234 (x) S 77 1234";
         assert_eq!(
             parse_parent_and_start(short),
             Some((77, None)),
             "a start-time that is not there is none, not an error"
         );
-        assert_eq!(parse_parent_and_start("1234 x S 77"), None, "no `comm`");
+        assert_eq!(parse_parent_and_start(b"1234 x S 77"), None, "no `comm`");
         assert_eq!(
-            parse_parent_and_start("1234 (x) S x"),
+            parse_parent_and_start(b"1234 (x) S x"),
             None,
             "no parent PID"
         );
+    }
+
+    /// A process whose name is not UTF-8 is still in the tree, with its parent
+    /// and start-time: the read is of bytes, and a string read would have dropped
+    /// its row and, with it, a worker under it.
+    #[test]
+    fn a_stat_line_with_a_comm_that_is_not_utf8_is_read() {
+        let stat = b"1234 (w\xffrker) S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 424242 5000 400";
+        assert_eq!(parse_parent_and_start(stat), Some((77, Some(424_242))));
+    }
+
+    /// A live process whose name is not UTF-8 is listed in `/proc` with its row
+    /// intact, and so is the worker it started: reading the tree finds both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_under_a_process_with_a_comm_that_is_not_utf8_is_in_the_tree() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(sh) = ["/bin/sh", "/usr/bin/sh"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rocm-tree-comm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let link = dir.join(std::ffi::OsStr::from_bytes(b"s\xffh"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(sh, &link).expect("link sh under the odd name");
+        let mut launcher = std::process::Command::new(&link)
+            .args(["-c", "sleep 60 & read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the launcher");
+        let root = ProcessIdentity::capture(launcher.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut found = Vec::new();
+        while found.len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            found = match process_tree_identities(&root) {
+                TreeRead::Tree(members) | TreeRead::Unsettled(members) => members,
+                other => panic!("the launcher is alive, got {other:?}"),
+            };
+        }
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+        for member in found.iter().skip(1) {
+            let _ = kill_pid(member.pid, libc::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 2, "the launcher and its worker: {found:?}");
     }
 
     /// A descendant is signalled only while it is still the process the tree was
@@ -343,12 +424,68 @@ mod tests {
     /// A snapshot's members, as `(pid, start)` pairs, or what was found instead.
     fn members_of(read: &TreeRead) -> Vec<(u32, Option<u64>)> {
         match read {
-            TreeRead::Tree(members) => members
+            TreeRead::Tree(members) | TreeRead::Unsettled(members) => members
                 .iter()
                 .map(|member| (member.pid, member.start_ticks))
                 .collect(),
             other => panic!("expected a tree, got {other:?}"),
         }
+    }
+
+    /// A launcher that exits between the two reads hands its worker to the root:
+    /// the worker's row differs between the reads, so it is left out of this
+    /// snapshot, and the read says so instead of reporting a tree with nothing
+    /// under the root, which would end the caller's passes with the worker
+    /// running.
+    #[test]
+    fn a_worker_handed_to_the_root_between_the_reads_leaves_the_read_unsettled() {
+        let first = [row(10, 1, 100), row(20, 10, 200), row(21, 20, 210)];
+        let second = [row(10, 1, 100), row(21, 10, 210)];
+        let read = verified_snapshot(&ProcessIdentity::new(10, Some(100)), &first, &second);
+        assert_eq!(
+            read,
+            TreeRead::Unsettled(vec![ProcessIdentity::new(10, Some(100))]),
+            "the worker is not in this read, and the read is not final"
+        );
+    }
+
+    /// A process that starts under the tree after the first read is in only the
+    /// second one, and is likewise a reason to read again.
+    #[test]
+    fn a_process_started_under_the_tree_between_the_reads_leaves_the_read_unsettled() {
+        let first = [row(10, 1, 100)];
+        let second = [row(10, 1, 100), row(30, 10, 300)];
+        let read = verified_snapshot(&ProcessIdentity::new(10, Some(100)), &first, &second);
+        assert!(matches!(read, TreeRead::Unsettled(_)), "{read:?}");
+    }
+
+    /// Churn elsewhere on the machine does not: processes that come and go under
+    /// something that is not part of the tree leave the read settled, so a tree
+    /// that is empty is found empty on a busy host too.
+    #[test]
+    fn processes_that_move_outside_the_tree_leave_the_read_settled() {
+        let first = [row(10, 1, 100), row(50, 1, 500), row(51, 50, 510)];
+        let second = [row(10, 1, 100), row(51, 1, 510), row(60, 50, 600)];
+        let read = verified_snapshot(&ProcessIdentity::new(10, Some(100)), &first, &second);
+        assert_eq!(
+            read,
+            TreeRead::Tree(vec![ProcessIdentity::new(10, Some(100))])
+        );
+    }
+
+    /// The root keeps the start-time both reads gave it when it changed parent
+    /// between them (its own parent exited and it was adopted): a root listed with
+    /// no start-time could only be waited on by PID, and a PID can be reused.
+    #[test]
+    fn a_root_that_changed_parent_between_the_reads_keeps_its_start_time() {
+        let first = [row(10, 5, 100), row(11, 10, 110)];
+        let second = [row(10, 1, 100), row(11, 10, 110)];
+        let read = verified_snapshot(&ProcessIdentity::new(10, None), &first, &second);
+        assert_eq!(
+            members_of(&read),
+            [(10, Some(100)), (11, Some(110))],
+            "the root is first, with the start-time both reads gave it"
+        );
     }
 
     /// Two reads that agree give the whole tree, the root first, each process with
@@ -455,7 +592,7 @@ mod tests {
             .expect("spawn the stand-in host");
         let root = ProcessIdentity::capture(host.id());
         let read_members = || match process_tree_identities(&root) {
-            TreeRead::Tree(members) => members,
+            TreeRead::Tree(members) | TreeRead::Unsettled(members) => members,
             other => panic!("the stand-in host is alive, got {other:?}"),
         };
         let deadline = Instant::now() + Duration::from_secs(5);

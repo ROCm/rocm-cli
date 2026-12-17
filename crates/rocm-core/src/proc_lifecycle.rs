@@ -173,6 +173,21 @@ const fn refusal_before_signalling(state: IdentityState) -> Option<TerminationOu
     }
 }
 
+/// The verdict for a root that the process-tree read did not list, given what a
+/// second look at its identity says.
+///
+/// Only a root that is confirmed gone is `AlreadyGone`. One that is still running,
+/// or that cannot be told apart from a stranger, has no row to read but has not
+/// exited, so nothing is signalled on a guess and the result says it was not
+/// verified.
+const fn outcome_for_unlisted_root(state: IdentityState) -> TerminationOutcome {
+    match state {
+        IdentityState::Gone => TerminationOutcome::AlreadyGone,
+        IdentityState::Recycled => TerminationOutcome::IdentityMismatch,
+        IdentityState::Matches | IdentityState::Indeterminate => TerminationOutcome::Unverified,
+    }
+}
+
 /// Whether `state` means the recorded process is definitively no longer running.
 ///
 /// [`IdentityState::Indeterminate`] is intentionally excluded: a process we can
@@ -338,8 +353,11 @@ pub fn terminate_verified(
     // are the processes under the process that took it.
     let members: Vec<ProcessIdentity> = if tree {
         match crate::process::process_tree_identities(id) {
-            crate::process::TreeRead::Tree(members) => members,
-            crate::process::TreeRead::RootGone => return TerminationOutcome::AlreadyGone,
+            crate::process::TreeRead::Tree(members)
+            | crate::process::TreeRead::Unsettled(members) => members,
+            crate::process::TreeRead::RootGone => {
+                return outcome_for_unlisted_root(identity_state(id));
+            }
             crate::process::TreeRead::RootChanged => return TerminationOutcome::IdentityMismatch,
         }
     } else {
@@ -997,7 +1015,7 @@ fn send_signal(id: &ProcessIdentity, signal: Signal, _tree: bool) -> bool {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_start_ticks(&stat)
 }
 
@@ -1068,7 +1086,7 @@ pub fn process_start_ticks(_pid: u32) -> Option<u64> {
 /// reaped promptly, so this mainly guards the reaped-by-us and slow-init cases.
 #[cfg(target_os = "linux")]
 pub(crate) fn process_has_exited(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_state_char(&stat) == Some('Z'),
         // No stat file: the process is gone; `process_is_running` handles the
         // authoritative check, so report "not a zombie" here.
@@ -1085,23 +1103,44 @@ pub(crate) fn process_has_exited(_pid: u32) -> bool {
     false
 }
 
+/// The text of one `/proc/<pid>/stat` after its `comm` field, where the process
+/// state is the first field, the parent PID the second and the start-time the
+/// twentieth.
+///
+/// The stat file is read as bytes and `comm` is skipped by its last `)`: a process
+/// name is whatever bytes the process gave itself, and can hold spaces,
+/// parentheses and bytes that are not UTF-8, so reading the file as a string would
+/// lose every process with such a name. Everything after `comm` is ASCII. The one
+/// place `/proc/<pid>/stat` is cut apart, shared by the start-time, state and
+/// process-tree reads.
+#[cfg(any(not(windows), test))]
+pub(crate) fn stat_after_comm(stat: &[u8]) -> Option<&str> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[close + 1..]).ok()
+}
+
 /// Parse the process state character (field 3) from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
-fn parse_state_char(stat: &str) -> Option<char> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().next()?.chars().next()
+fn parse_state_char(stat: &[u8]) -> Option<char> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
 }
 
 /// Parse the `starttime` field (field 22) from the contents of
 /// `/proc/<pid>/stat`.
 ///
-/// The `comm` field (field 2) can contain spaces and parentheses, so parsing
-/// begins after the final `)`. From there, field 3 (`state`) is index 0, making
-/// `starttime` index 19.
+/// Parsing begins after `comm` ([`stat_after_comm`]). From there, field 3
+/// (`state`) is index 0, making `starttime` index 19.
 #[cfg(any(target_os = "linux", test))]
-fn parse_start_ticks(stat: &str) -> Option<u64> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+fn parse_start_ticks(stat: &[u8]) -> Option<u64> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -1135,20 +1174,100 @@ mod tests {
         // Fields 3..=22 after "(comm)"; field 22 (starttime) is the value 9988.
         let stat = "1234 (server) S 1 1234 1234 0 -1 4194304 100 0 0 0 5 6 0 0 20 0 1 0 9988 \
                     123456789 42 18446744073709551615 1 1 0 0 0 0 0 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(9988));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(9988));
     }
 
     #[test]
     fn parse_start_ticks_handles_comm_with_spaces_and_parens() {
         // A comm containing spaces and a ')' must not fool the parser.
         let stat = "42 (weird ) name) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7777 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(7777));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(7777));
     }
 
     #[test]
     fn parse_start_ticks_rejects_malformed() {
-        assert_eq!(parse_start_ticks("no parens here"), None);
-        assert_eq!(parse_start_ticks("123 (short) S 1 2 3"), None);
+        assert_eq!(parse_start_ticks(b"no parens here"), None);
+        assert_eq!(parse_start_ticks(b"123 (short) S 1 2 3"), None);
+    }
+
+    /// A process name is raw bytes, so a `comm` that is not UTF-8 must not hide
+    /// the process: the start-time is still read, as it is past a `comm` with
+    /// spaces and parentheses.
+    #[test]
+    fn parse_start_ticks_reads_past_a_comm_that_is_not_utf8() {
+        let stat = b"42 (sl\xffe) p) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 6161 0 0";
+        assert_eq!(parse_start_ticks(stat), Some(6161));
+    }
+
+    /// The same read on a real process whose `comm` is not UTF-8: the kernel takes
+    /// a process's name from the file it was started from, so a `sleep` linked
+    /// under such a name has one. Its start-time and state are read; a string read
+    /// of its stat file returns nothing for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_with_a_comm_that_is_not_utf8_has_a_start_time() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(sleep) = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rocm-comm-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let link = dir.join(std::ffi::OsStr::from_bytes(b"sl\xffeep"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(sleep, &link).expect("link sleep under the odd name");
+        let mut child = Command::new(&link).arg("30").spawn().expect("spawn it");
+        let pid = child.id();
+
+        // Until the child has exec'd it still carries its parent's name.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let is_utf8 = loop {
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("a live process has stat");
+            let is_utf8 = std::str::from_utf8(&stat).is_ok();
+            if !is_utf8 || std::time::Instant::now() >= deadline {
+                break is_utf8;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let ticks = process_start_ticks(pid);
+        let exited = process_has_exited(pid);
+        child.kill().expect("kill it");
+        child.wait().expect("reap it");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !is_utf8,
+            "the process name is not UTF-8, which is what this test is about"
+        );
+        assert!(ticks.is_some(), "a start-time was read past the odd name");
+        assert!(!exited, "a running process is not a zombie");
+    }
+
+    /// A root the tree read did not list is "already gone" only when a second look
+    /// confirms it: one that is still running (its row could not be read) or cannot
+    /// be told from a stranger is reported unverified, and nothing is signalled or
+    /// claimed stopped on a guess.
+    #[test]
+    fn a_root_missing_from_the_tree_read_is_gone_only_when_confirmed() {
+        assert_eq!(
+            outcome_for_unlisted_root(IdentityState::Gone),
+            TerminationOutcome::AlreadyGone
+        );
+        assert_eq!(
+            outcome_for_unlisted_root(IdentityState::Recycled),
+            TerminationOutcome::IdentityMismatch
+        );
+        assert_eq!(
+            outcome_for_unlisted_root(IdentityState::Matches),
+            TerminationOutcome::Unverified
+        );
+        assert_eq!(
+            outcome_for_unlisted_root(IdentityState::Indeterminate),
+            TerminationOutcome::Unverified
+        );
     }
 
     #[test]

@@ -31,11 +31,16 @@
 //!   that an engine's launcher starts while it is being ended, and then leaves
 //!   behind by exiting, is handed to the host and not to `init`, and the next read
 //!   of the tree finds it.
-//! - The loss is recorded twice, through the caller's `on_lost` ([`LossPhase`]):
-//!   before anything is ended, and again once the host's own thread has stopped
-//!   writing, so a clean exit the engine makes on `SIGTERM` cannot leave a `stopped`
-//!   record behind. What is recorded, and for whom, is the caller's: it is the
-//!   engine's record that a recovery reads.
+//! - The caller's `on_lost` ([`LossPhase`]) is called when the loss is found, before
+//!   anything is ended, so it can settle what the engine's own state says about a
+//!   stop while the engine has not yet written its last state, and again once the
+//!   host's own thread has stopped writing: that is when the loss is recorded. A
+//!   clean exit the engine makes on `SIGTERM` cannot then leave a `stopped` record
+//!   behind, and no record that recovery would restart exists while the engine it
+//!   names is still running, except on Windows, where the engine ends when the
+//!   host's exit, which follows the record at once, closes the job. What is
+//!   recorded, and for whom, is the caller's: it is the engine's record that a
+//!   recovery reads.
 
 use crate::proc_lifecycle::{IdentityState, ProcessIdentity, identity_state};
 #[cfg(not(windows))]
@@ -239,7 +244,7 @@ fn begin_ending() -> bool {
 ///
 /// `on_lost` is called with that supervisor's identity when the watch has found it
 /// gone, once before anything is ended ([`LossPhase::Detected`]) and once after
-/// ([`LossPhase::Finished`]).
+/// ([`LossPhase::Finished`]), which is when the caller records the loss.
 ///
 /// Does nothing for `None`. A value that does not parse, or a thread that cannot
 /// start, leaves the host running unwatched, as it ran before this existed, and
@@ -297,15 +302,16 @@ fn watch_with(
 ///
 /// The host stops starting children and leaving on its own first
 /// ([`begin_ending`]), becomes a subreaper where the platform has one, `on_lost`
-/// records what happened while the engine's own state is still there to be
-/// written, and then the tree is ended. On Unix everything under this process goes
-/// first and this process after, so the engine is already ending when the host
+/// is told the loss was found (while the engine's own state is still there to be
+/// read), and then the tree is ended. On Unix everything under this process goes
+/// first and this process after, so the engine is already ended when the host
 /// leaves. Windows cannot list a process's descendants (see
 /// `process_tree_identities`): there the host and everything it started share a
-/// job that ends with the host ([`contain_the_host`]), and where that job could not
-/// be made the shared termination, which takes the whole tree with `taskkill`, runs
-/// on this process and takes it down too. The loss is recorded again once the host's
-/// own thread has stopped, since what it writes on the way out comes before that.
+/// job that ends with the host ([`contain_the_host`]), so the engine ends when the
+/// host exits, right after the loss is recorded; and where that job could not be
+/// made the shared termination, which takes the whole tree with `taskkill`, runs
+/// on this process and takes it down too. Once the host's own thread has stopped,
+/// since what it writes on the way out comes before that, the loss is recorded.
 fn end_host(supervisor: &ProcessIdentity, on_lost: impl Fn(&ProcessIdentity, LossPhase)) -> ! {
     if !start_ending() {
         wait_for_the_watch();
@@ -472,14 +478,16 @@ fn assign_to_job(
 }
 
 /// End everything under `root`, `root` itself excepted, in passes: read the tree,
-/// end what is in it, and read it again until a read finds nothing or
+/// end what is in it, and read it again until a read finds the tree empty or
 /// [`TERMINATION_PASSES`] reads have been made, so a process started after one
 /// read is found by the next.
 ///
 /// Each process is ended forced and verified: it is bound to its start-time in
 /// the same read that names its parent, and a read counts only where two of them
 /// agree (`process_tree_identities`), so a PID recycled meanwhile is never
-/// mistaken for one of them. Takes `root` rather than reading its own PID so a
+/// mistaken for one of them. A read that could not settle (a process under the
+/// tree moved between its two looks) or that could not list the root is not an
+/// empty tree and is read again. Takes `root` rather than reading its own PID so a
 /// test can aim it at a tree of its own; the production call passes this
 /// process's. Returns how many times it read the tree.
 #[cfg(not(windows))]
@@ -487,18 +495,24 @@ fn terminate_everything_under(root: u32, grace: Duration) -> usize {
     use crate::process::{TreeRead, process_tree_identities};
 
     let root = ProcessIdentity::capture(root);
+    // A process that has exited and not been reaped is still listed; it is gone,
+    // and counting it would keep every pass from finding nothing.
+    let alive_under_root = |members: Vec<ProcessIdentity>| {
+        members
+            .into_iter()
+            .filter(|member| {
+                member.pid != root.pid && identity_state(member) != IdentityState::Gone
+            })
+            .collect::<Vec<_>>()
+    };
     end_in_passes(
         TERMINATION_PASSES,
         || match process_tree_identities(&root) {
-            // A process that has exited and not been reaped is still listed; it is
-            // gone, and counting it would keep every pass from finding nothing.
-            TreeRead::Tree(members) => members
-                .into_iter()
-                .filter(|member| {
-                    member.pid != root.pid && identity_state(member) != IdentityState::Gone
-                })
-                .collect(),
-            TreeRead::RootGone | TreeRead::RootChanged => Vec::new(),
+            TreeRead::Tree(members) => (alive_under_root(members), true),
+            TreeRead::Unsettled(members) => (alive_under_root(members), false),
+            // The root is this process, which is running: no row for it is a read
+            // that failed, not a tree with nothing in it.
+            TreeRead::RootGone | TreeRead::RootChanged => (Vec::new(), false),
         },
         |member| {
             let _ = terminate_verified(member, KillScope::Tree, grace, true);
@@ -506,20 +520,22 @@ fn terminate_everything_under(root: u32, grace: Duration) -> usize {
     )
 }
 
-/// Read the tree with `read` and end each process in it with `end`, again and
-/// again, until a read finds nothing or `passes` reads have been made. Returns
-/// how many reads it made.
+/// Read the tree with `read`, which returns the processes it found and whether the
+/// read is settled, and end each process in it with `end`, again and again, until
+/// a settled read finds nothing or `passes` reads have been made. An unsettled
+/// read that finds nothing is not the end: what it could not place is found by the
+/// next. Returns how many reads it made.
 #[cfg(any(not(windows), test))]
 fn end_in_passes(
     passes: usize,
-    mut read: impl FnMut() -> Vec<ProcessIdentity>,
+    mut read: impl FnMut() -> (Vec<ProcessIdentity>, bool),
     mut end: impl FnMut(&ProcessIdentity),
 ) -> usize {
     let mut reads = 0;
     while reads < passes {
-        let members = read();
+        let (members, settled) = read();
         reads += 1;
-        if members.is_empty() {
+        if members.is_empty() && settled {
             break;
         }
         for member in &members {
@@ -725,7 +741,8 @@ mod tests {
             .expect("spawn the stand-in host");
         let root = ProcessIdentity::capture(host.id());
         let under_host = || match crate::process::process_tree_identities(&root) {
-            crate::process::TreeRead::Tree(members) => members
+            crate::process::TreeRead::Tree(members)
+            | crate::process::TreeRead::Unsettled(members) => members
                 .into_iter()
                 .filter(|member| member.pid != host.id())
                 .collect::<Vec<_>>(),
@@ -740,10 +757,12 @@ mod tests {
         assert_eq!(children.len(), 2, "the stand-in host's two sleeps");
 
         let reads = terminate_everything_under(host.id(), Duration::from_secs(2));
-        assert_eq!(
-            reads, 2,
+        assert!(
+            (2..=3).contains(&reads),
             "one read to end the two sleeps and one that finds only what has exited \
-             and is not yet reaped, which is not counted"
+             and is not yet reaped, which is not counted; a third where the host \
+             reaped one of them between the two looks of the second, which leaves \
+             that read unsettled: {reads}"
         );
 
         for child in &children {
@@ -852,7 +871,8 @@ mod tests {
             .expect("spawn the stand-in launcher");
         let me = ProcessIdentity::capture(std::process::id());
         let under_me = || match crate::process::process_tree_identities(&me) {
-            crate::process::TreeRead::Tree(members) => members
+            crate::process::TreeRead::Tree(members)
+            | crate::process::TreeRead::Unsettled(members) => members
                 .into_iter()
                 .filter(|member| member.pid != me.pid)
                 .collect::<Vec<_>>(),
@@ -898,7 +918,8 @@ mod tests {
     fn a_process_started_while_the_tree_is_being_ended_is_found_by_a_later_pass() {
         let first = ProcessIdentity::new(31, Some(1));
         let late = ProcessIdentity::new(32, Some(2));
-        let mut reads = vec![vec![first], vec![late], Vec::new()].into_iter();
+        let mut reads =
+            vec![(vec![first], true), (vec![late], true), (Vec::new(), true)].into_iter();
         let mut ended = Vec::new();
         let taken = end_in_passes(
             TERMINATION_PASSES_FOR_TEST,
@@ -909,6 +930,36 @@ mod tests {
         assert_eq!(taken, 3, "it stops at the first read that finds nothing");
     }
 
+    /// A read that found nothing because a process moved between its two looks (a
+    /// launcher exited and handed its worker to the host) is not the end: the
+    /// worker is in the next read. Stopping at the first empty read would leave it
+    /// running.
+    #[test]
+    fn an_empty_read_that_could_not_settle_is_read_again() {
+        let worker = ProcessIdentity::new(51, Some(1));
+        let mut reads = vec![
+            (Vec::new(), false),
+            (vec![worker], true),
+            (Vec::new(), true),
+        ]
+        .into_iter();
+        let mut ended = Vec::new();
+        let taken = end_in_passes(
+            TERMINATION_PASSES_FOR_TEST,
+            || reads.next().expect("no more reads than the three planned"),
+            |member| ended.push(member.pid),
+        );
+        assert_eq!(ended, [51], "the worker the unsettled read could not place");
+        assert_eq!(taken, 3);
+    }
+
+    /// A tree that is never settled is still read a bounded number of times.
+    #[test]
+    fn a_tree_that_never_settles_is_read_a_bounded_number_of_times() {
+        let taken = end_in_passes(4, || (Vec::new(), false), |_| {});
+        assert_eq!(taken, 4);
+    }
+
     /// A tree that keeps growing is not read for ever: the passes are bounded.
     #[test]
     fn a_tree_that_never_empties_is_read_a_bounded_number_of_times() {
@@ -917,7 +968,7 @@ mod tests {
             4,
             || {
                 reads += 1;
-                vec![ProcessIdentity::new(40 + reads, Some(1))]
+                (vec![ProcessIdentity::new(40 + reads, Some(1))], true)
             },
             |_| {},
         );

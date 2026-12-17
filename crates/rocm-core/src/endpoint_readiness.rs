@@ -108,8 +108,8 @@ fn merge_json_state_file_with(
 /// has not let go within `timeout`.
 ///
 /// For a caller that must not wait on whoever holds the lock: a process that
-/// records something on its way to ending its engine, and has to end the engine
-/// whether or not the record could be written. Returns `Ok(true)` when the patch
+/// records something on its way out, and has to exit whether or not the record
+/// could be written. Returns `Ok(true)` when the patch
 /// was merged and `Ok(false)` when the lock could not be taken in time, in which
 /// case the file is untouched.
 ///
