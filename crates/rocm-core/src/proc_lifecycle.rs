@@ -332,8 +332,16 @@ pub fn terminate_verified(
     // Snapshot the exact processes to account for while the root is still alive.
     // For a tree this binds each descendant PID to its own start-time, so a PID
     // recycled during the wait is never mistaken for a survivor.
+    //
+    // The root is compared with `id` in the same read, so a root that exited and
+    // whose PID was taken after the check above is not mistaken for it, and neither
+    // are the processes under the process that took it.
     let members: Vec<ProcessIdentity> = if tree {
-        crate::process::process_tree_identities(id.pid)
+        match crate::process::process_tree_identities(id) {
+            crate::process::TreeRead::Tree(members) => members,
+            crate::process::TreeRead::RootGone => return TerminationOutcome::AlreadyGone,
+            crate::process::TreeRead::RootChanged => return TerminationOutcome::IdentityMismatch,
+        }
     } else {
         vec![*id]
     };
@@ -344,7 +352,7 @@ pub fn terminate_verified(
     // to the verified kill path below.
     #[cfg(not(windows))]
     {
-        send_signal(id.pid, Signal::Term, tree);
+        send_signal(id, Signal::Term, tree);
         if wait_for_all_exit(&members, grace) {
             return TerminationOutcome::Graceful;
         }
@@ -367,14 +375,14 @@ pub fn terminate_verified(
     // that recycled its PID during the wait, so its PID is never targeted
     // directly (it is left to time out rather than risk signalling a stranger).
     if matches!(identity_state(id), IdentityState::Matches) {
-        send_signal(id.pid, Signal::Kill, tree);
+        send_signal(id, Signal::Kill, tree);
     }
     for member in &members {
         if member.pid == id.pid || member.start_ticks.is_none() {
             continue;
         }
         if matches!(identity_state(member), IdentityState::Matches) {
-            send_signal(member.pid, Signal::Kill, false);
+            send_signal(member, Signal::Kill, false);
         }
     }
     if wait_for_all_exit(&members, grace) {
@@ -967,18 +975,18 @@ fn wait_for_all_exit(members: &[ProcessIdentity], grace: Duration) -> bool {
 }
 
 #[cfg(not(windows))]
-fn send_signal(pid: u32, signal: Signal, tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal, tree: bool) -> bool {
     let raw = match signal {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
     };
-    crate::process::signal_process_scope(pid, raw, tree)
+    crate::process::signal_process_scope(id, raw, tree)
 }
 
 #[cfg(windows)]
-fn send_signal(pid: u32, signal: Signal, _tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal, _tree: bool) -> bool {
     debug_assert!(matches!(signal, Signal::Kill));
-    crate::terminate_process(pid).is_ok()
+    crate::terminate_process(id.pid).is_ok()
 }
 
 /// Read the kernel start-time (field 22 of `/proc/<pid>/stat`) for `pid`.

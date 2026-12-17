@@ -44,9 +44,9 @@ mod bounded;
 mod tree;
 pub(crate) use bounded::MAX_QUOTED_OUTPUT_CHARS;
 pub use bounded::{run_bounded, run_with_timeout};
-pub(crate) use tree::process_tree_identities;
 #[cfg(not(windows))]
 pub(crate) use tree::signal_process_scope;
+pub(crate) use tree::{TreeRead, process_tree_identities};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -364,7 +364,8 @@ pub fn terminate_process(pid: u32) -> Result<()> {
 /// and know it is gone.
 #[cfg(not(windows))]
 pub fn terminate_process_tree(pid: u32) -> Result<()> {
-    if let Some((target, error)) = tree::signal_verified_tree(pid, libc::SIGTERM) {
+    let root = crate::proc_lifecycle::ProcessIdentity::capture(pid);
+    if let Some((target, error)) = tree::signal_verified_tree(&root, libc::SIGTERM) {
         return Err(error).with_context(|| format!("failed to terminate process {target}"));
     }
     Ok(())

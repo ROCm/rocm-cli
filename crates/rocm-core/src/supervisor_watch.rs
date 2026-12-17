@@ -18,8 +18,8 @@
 //! to outlive the command that started it, is not touched, and no process the
 //! host starts inherits a supervisor it is not supervised by.
 //!
-//! Ending the host races with the host's own work, and two things keep the race
-//! from leaving an engine behind:
+//! Ending the host races with the host's own work, and four things keep the race
+//! from leaving an engine behind or from recording the wrong ending:
 //!
 //! - A child the host starts goes through [`start_child`]. The watch takes the
 //!   same lock before it reads the tree, so a child either has started before the
@@ -27,12 +27,21 @@
 //! - A host that is being ended does not exit on its own while the watch is still
 //!   working: the adapters leave through [`exit_process`] and [`wait_if_ending`],
 //!   which hold back until the watch, which exits the process when it is done.
+//! - On Linux the host becomes a child subreaper when it begins to end, so a worker
+//!   that an engine's launcher starts while it is being ended, and then leaves
+//!   behind by exiting, is handed to the host and not to `init`, and the next read
+//!   of the tree finds it.
+//! - The loss is recorded twice, through the caller's `on_lost` ([`LossPhase`]):
+//!   before anything is ended, and again once the host's own thread has stopped
+//!   writing, so a clean exit the engine makes on `SIGTERM` cannot leave a `stopped`
+//!   record behind. What is recorded, and for whom, is the caller's: it is the
+//!   engine's record that a recovery reads.
 
 use crate::proc_lifecycle::{IdentityState, ProcessIdentity, identity_state};
 #[cfg(not(windows))]
 use crate::proc_lifecycle::{KillScope, terminate_verified};
 use std::io::Write;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The hidden `__engine-serve-http` flag the supervisor passes its host, followed
@@ -41,6 +50,13 @@ pub const SUPERVISOR_FLAG: &str = "--supervisor";
 
 /// How often the host looks at its supervisor.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the watch waits, once the tree is ended, for the host's own thread to
+/// stop at [`exit_process`] or [`wait_if_ending`] before it records the loss for
+/// the last time. The thread is only writing its engine's last state by then, so
+/// the wait ends at once in practice; the bound is for a thread that is blocked on
+/// something else.
+const PARK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long each process the host ends gets to exit after `SIGTERM` before it is
 /// killed, and then how long the host waits for that.
@@ -55,7 +71,7 @@ const TERMINATION_PASSES: usize = 5;
 
 /// What the host does about its supervisor's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Watch {
+enum Watch {
     /// The supervisor may still be there: keep running.
     Keep,
     /// The supervisor is gone: end the host's process tree.
@@ -70,7 +86,7 @@ pub enum Watch {
 /// service running: a healthy engine is not worth taking down on a read that
 /// failed.
 #[must_use]
-pub const fn verdict(state: IdentityState) -> Watch {
+const fn verdict(state: IdentityState) -> Watch {
     match state {
         IdentityState::Gone | IdentityState::Recycled => Watch::End,
         IdentityState::Matches | IdentityState::Indeterminate => Watch::Keep,
@@ -171,11 +187,46 @@ pub fn wait_if_ending() {
     }
 }
 
-/// Block this thread for good. The process ends when the watch exits it.
+/// Whether the host's own thread has stopped at [`exit_process`] or
+/// [`wait_if_ending`] to leave the rest to the watch, with the signal that says so.
+static PARKED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Say, on `pair`, that the host's own thread has stopped writing.
+fn mark_parked(pair: &(Mutex<bool>, Condvar)) {
+    *pair.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    pair.1.notify_all();
+}
+
+/// Wait on `pair` until [`mark_parked`] has been called or `timeout` has passed.
+/// Returns whether it was called.
+fn await_parked(pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let parked = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (parked, _) = pair
+        .1
+        .wait_timeout_while(parked, timeout, |parked| !*parked)
+        .unwrap_or_else(PoisonError::into_inner);
+    *parked
+}
+
+/// Block this thread for good. The process ends when the watch exits it. The
+/// watch is told first, so it records the loss after this thread's last write.
 fn wait_for_the_watch() -> ! {
+    mark_parked(&PARKED);
     loop {
         std::thread::park();
     }
+}
+
+/// When a lost supervisor is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossPhase {
+    /// The watch has found the supervisor gone and has not ended anything yet. The
+    /// caller decides here whether the engine's stop was asked for.
+    Detected,
+    /// The watch has ended the tree and the host's own thread has stopped writing
+    /// (or [`PARK_WAIT`] has passed). A record made here is the last word: nothing
+    /// the engine wrote on the way out comes after it.
+    Finished,
 }
 
 /// Mark the host as ending, once. `false` when it already was.
@@ -184,13 +235,19 @@ fn begin_ending() -> bool {
     !std::mem::replace(&mut *ending, true)
 }
 
-/// Start the watch when `supervisor` names a supervisor; `on_lost` runs once
-/// when the watch has found it gone, before anything is ended.
+/// Start the watch when `supervisor` names a supervisor.
+///
+/// `on_lost` is called with that supervisor's identity when the watch has found it
+/// gone, once before anything is ended ([`LossPhase::Detected`]) and once after
+/// ([`LossPhase::Finished`]).
 ///
 /// Does nothing for `None`. A value that does not parse, or a thread that cannot
 /// start, leaves the host running unwatched, as it ran before this existed, and
 /// says so on stderr (the service log).
-pub fn watch_supervisor(supervisor: Option<&str>, on_lost: impl FnOnce() + Send + 'static) {
+pub fn watch_supervisor(
+    supervisor: Option<&str>,
+    on_lost: impl Fn(&ProcessIdentity, LossPhase) + Send + 'static,
+) {
     let Some(raw) = supervisor else {
         return;
     };
@@ -210,7 +267,7 @@ pub fn watch_supervisor(supervisor: Option<&str>, on_lost: impl FnOnce() + Send 
                 &supervisor,
                 identity_state,
                 || std::thread::sleep(POLL_INTERVAL),
-                || end_host(on_lost),
+                || end_host(&supervisor, on_lost),
             );
         });
     if let Err(error) = started {
@@ -239,19 +296,21 @@ fn watch_with(
 /// End this process's tree, then the process.
 ///
 /// The host stops starting children and leaving on its own first
-/// ([`begin_ending`]), `on_lost` records what happened while the engine's own
-/// state is still there to be written, and then the tree is ended. On Unix
-/// everything under this process goes first and this process after, so the engine
-/// is already ending when the host leaves. Windows cannot list a process's
-/// descendants (see `process_tree_identities`): there the host and everything it
-/// started share a job that ends with the host ([`contain_the_host`]), and where
-/// that job could not be made the shared termination, which takes the whole tree
-/// with `taskkill`, runs on this process and takes it down too.
-fn end_host(on_lost: impl FnOnce()) -> ! {
-    if !begin_ending() {
+/// ([`begin_ending`]), becomes a subreaper where the platform has one, `on_lost`
+/// records what happened while the engine's own state is still there to be
+/// written, and then the tree is ended. On Unix everything under this process goes
+/// first and this process after, so the engine is already ending when the host
+/// leaves. Windows cannot list a process's descendants (see
+/// `process_tree_identities`): there the host and everything it started share a
+/// job that ends with the host ([`contain_the_host`]), and where that job could not
+/// be made the shared termination, which takes the whole tree with `taskkill`, runs
+/// on this process and takes it down too. The loss is recorded again once the host's
+/// own thread has stopped, since what it writes on the way out comes before that.
+fn end_host(supervisor: &ProcessIdentity, on_lost: impl Fn(&ProcessIdentity, LossPhase)) -> ! {
+    if !start_ending() {
         wait_for_the_watch();
     }
-    on_lost();
+    on_lost(supervisor, LossPhase::Detected);
     #[cfg(not(windows))]
     terminate_everything_under(std::process::id(), TERMINATION_GRACE);
     #[cfg(windows)]
@@ -261,7 +320,36 @@ fn end_host(on_lost: impl FnOnce()) -> ! {
             Duration::from_secs(2),
         );
     }
+    await_parked(&PARKED, PARK_WAIT);
+    on_lost(supervisor, LossPhase::Finished);
     std::process::exit(1)
+}
+
+/// The steps that come before the tree is ended: the host stops starting children
+/// and leaving on its own ([`begin_ending`]), and where the platform has subreapers
+/// it becomes one. `false` when the host was already being ended.
+fn start_ending() -> bool {
+    if !begin_ending() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    become_subreaper();
+    true
+}
+
+/// Make this process the one that orphaned descendants are handed to, instead of
+/// `init`, so a process whose parent exits while the tree is being ended stays
+/// under the host for the next read of it. Returns whether the kernel agreed.
+///
+/// Called when the host begins to end and not before, so it changes nothing about
+/// a host that is running normally: no process is adopted for the host to leave
+/// unreaped while the engine is up.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // libc FFI
+fn become_subreaper() -> bool {
+    // SAFETY: `PR_SET_CHILD_SUBREAPER` takes one integer argument and changes only
+    // how the kernel reparents this process's orphaned descendants.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, libc::c_ulong::from(1_u8)) == 0 }
 }
 
 /// What ends a Windows host's tree.
@@ -389,24 +477,33 @@ fn assign_to_job(
 /// read is found by the next.
 ///
 /// Each process is ended forced and verified: it is bound to its start-time in
-/// the same read that names its parent, so a PID recycled meanwhile is never
+/// the same read that names its parent, and a read counts only where two of them
+/// agree (`process_tree_identities`), so a PID recycled meanwhile is never
 /// mistaken for one of them. Takes `root` rather than reading its own PID so a
 /// test can aim it at a tree of its own; the production call passes this
-/// process's.
+/// process's. Returns how many times it read the tree.
 #[cfg(not(windows))]
-fn terminate_everything_under(root: u32, grace: Duration) {
+fn terminate_everything_under(root: u32, grace: Duration) -> usize {
+    use crate::process::{TreeRead, process_tree_identities};
+
+    let root = ProcessIdentity::capture(root);
     end_in_passes(
         TERMINATION_PASSES,
-        || {
-            crate::process::process_tree_identities(root)
+        || match process_tree_identities(&root) {
+            // A process that has exited and not been reaped is still listed; it is
+            // gone, and counting it would keep every pass from finding nothing.
+            TreeRead::Tree(members) => members
                 .into_iter()
-                .filter(|member| member.pid != root)
-                .collect()
+                .filter(|member| {
+                    member.pid != root.pid && identity_state(member) != IdentityState::Gone
+                })
+                .collect(),
+            TreeRead::RootGone | TreeRead::RootChanged => Vec::new(),
         },
         |member| {
             let _ = terminate_verified(member, KillScope::Tree, grace, true);
         },
-    );
+    )
 }
 
 /// Read the tree with `read` and end each process in it with `end`, again and
@@ -534,8 +631,8 @@ mod tests {
     /// whose value does not parse is left unwatched too: neither reaches `on_lost`.
     #[test]
     fn a_host_with_no_usable_supervisor_is_not_watched() {
-        watch_supervisor(None, || panic!("no supervisor, so nothing was lost"));
-        watch_supervisor(Some("not-a-pid"), || {
+        watch_supervisor(None, |_, _| panic!("no supervisor, so nothing was lost"));
+        watch_supervisor(Some("not-a-pid"), |_, _| {
             panic!("an unparseable supervisor is not watched")
         });
     }
@@ -626,11 +723,13 @@ mod tests {
             .stdin(Stdio::piped())
             .spawn()
             .expect("spawn the stand-in host");
-        let under_host = || {
-            crate::process::process_tree_identities(host.id())
+        let root = ProcessIdentity::capture(host.id());
+        let under_host = || match crate::process::process_tree_identities(&root) {
+            crate::process::TreeRead::Tree(members) => members
                 .into_iter()
                 .filter(|member| member.pid != host.id())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            other => panic!("the stand-in host is alive, got {other:?}"),
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut children = under_host();
@@ -640,7 +739,12 @@ mod tests {
         }
         assert_eq!(children.len(), 2, "the stand-in host's two sleeps");
 
-        terminate_everything_under(host.id(), Duration::from_secs(2));
+        let reads = terminate_everything_under(host.id(), Duration::from_secs(2));
+        assert_eq!(
+            reads, 2,
+            "one read to end the two sleeps and one that finds only what has exited \
+             and is not yet reaped, which is not counted"
+        );
 
         for child in &children {
             assert_eq!(identity_state(child), IdentityState::Gone, "{child:?}");
@@ -651,6 +755,139 @@ mod tests {
         );
         host.kill().expect("kill the stand-in host");
         host.wait().expect("reap the stand-in host");
+    }
+
+    /// The watch records a loss after the host's own thread has stopped writing,
+    /// and not before: it waits for that thread to say so, for as long as the bound
+    /// allows, and goes on without it when the bound passes.
+    #[test]
+    fn the_watch_waits_for_the_host_thread_to_stop_before_the_last_record() {
+        let pair = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+
+        let started = std::time::Instant::now();
+        assert!(
+            !await_parked(&pair, Duration::from_millis(150)),
+            "nothing stopped, so the wait runs out"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        let signaller = {
+            let pair = std::sync::Arc::clone(&pair);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                mark_parked(&pair);
+            })
+        };
+        let started = std::time::Instant::now();
+        assert!(
+            await_parked(&pair, Duration::from_secs(30)),
+            "the host thread stopped, so the wait ends with that"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait ended when the host thread stopped, not when the bound passed"
+        );
+        signaller.join().expect("the signalling thread");
+        assert!(
+            await_parked(&pair, Duration::ZERO),
+            "once stopped it stays stopped"
+        );
+    }
+
+    /// The host becomes a subreaper, and a worker whose parent exits while the tree
+    /// is being ended is found and ended by a later pass: an engine's launcher that
+    /// starts a new worker when it is told to stop, and then exits, leaves it to
+    /// whoever adopts it, and a worker that ignores `SIGTERM` has to be killed.
+    ///
+    /// Run in a child copy of the test binary, because becoming a subreaper is a
+    /// property of the whole process: the child is the stand-in host, and the
+    /// parent test only reports what it found.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_orphaned_while_the_tree_ends_is_ended_too() {
+        use std::process::{Command, Stdio};
+
+        const AS_HOST: &str = "ROCM_SUPERVISOR_WATCH_TEST_AS_HOST";
+        const NAME: &str =
+            "supervisor_watch::tests::a_worker_orphaned_while_the_tree_ends_is_ended_too";
+        if std::env::var_os(AS_HOST).is_none() {
+            let output = Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(AS_HOST, "1")
+                .output()
+                .expect("run the stand-in host");
+            assert!(
+                output.status.success(),
+                "the stand-in host found a worker left running:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // The stand-in host: it takes the same first step the watch does when it begins
+        // to end, and then ends everything under it.
+        assert!(
+            start_ending(),
+            "the host was already being ended, and this is the one that begins to"
+        );
+        let late_pid =
+            std::env::temp_dir().join(format!("rocm-late-worker-{}", std::process::id()));
+        let _ = std::fs::remove_file(&late_pid);
+        // The launcher keeps a worker that ignores SIGTERM, and on SIGTERM starts one
+        // more worker and exits, which is what a launcher that is told to stop and
+        // spawns during shutdown looks like from outside.
+        let script = format!(
+            "(trap '' TERM; exec sleep 62) & \
+             trap '(sleep 63 & echo $! > {pidfile}); exit 0' TERM; \
+             while :; do sleep 0.2; done",
+            pidfile = late_pid.display()
+        );
+        let mut launcher = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn the stand-in launcher");
+        let me = ProcessIdentity::capture(std::process::id());
+        let under_me = || match crate::process::process_tree_identities(&me) {
+            crate::process::TreeRead::Tree(members) => members
+                .into_iter()
+                .filter(|member| member.pid != me.pid)
+                .collect::<Vec<_>>(),
+            other => panic!("this process is alive, got {other:?}"),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut before = under_me();
+        while before.len() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            before = under_me();
+        }
+        assert!(
+            before.len() >= 3,
+            "the launcher, its worker and its loop's sleep: {before:?}"
+        );
+
+        terminate_everything_under(std::process::id(), Duration::from_secs(1));
+
+        for member in &before {
+            assert_eq!(identity_state(member), IdentityState::Gone, "{member:?}");
+        }
+        let late: u32 = std::fs::read_to_string(&late_pid)
+            .expect("the launcher started its late worker when it was told to stop")
+            .trim()
+            .parse()
+            .expect("a PID");
+        let late = ProcessIdentity::capture(late);
+        let state = identity_state(&late);
+        let _ = std::fs::remove_file(&late_pid);
+        let _ = launcher.wait();
+        assert_eq!(
+            state,
+            IdentityState::Gone,
+            "the worker the launcher started while it was ending was left running"
+        );
     }
 
     /// A process the host starts while its tree is being ended is found by a

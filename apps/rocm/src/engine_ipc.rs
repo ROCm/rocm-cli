@@ -689,8 +689,9 @@ pub(crate) fn run_builtin_engine_serve_http(
     // below, the scripted engine included, so none of them runs unwatched.
     if engine_follows_its_supervisor(engine) {
         let (lost_service, lost_state) = (service_id.clone(), state_path.clone());
-        rocm_core::supervisor_watch::watch_supervisor(supervisor, move || {
-            record_supervisor_lost(&lost_service, &lost_state);
+        let stop_asked = Mutex::new(None);
+        rocm_core::supervisor_watch::watch_supervisor(supervisor, move |lost, phase| {
+            record_supervisor_lost(&lost_service, &lost_state, lost, phase, &stop_asked);
         });
     }
     // ROCMAI-541: short-circuit every real engine entirely when the
@@ -796,34 +797,131 @@ fn engine_follows_its_supervisor(engine: &str) -> bool {
     engine != "aim"
 }
 
-/// What the watch records when it finds the supervisor gone, before it ends the
-/// engine: the engine's state file reads `failed`, unless the operator had asked
-/// for a stop.
+/// How long the loss of a supervisor waits for the lock of a state file before it
+/// is recorded without that file. The watch ends the engine after the first record
+/// and not before, so a writer that holds a lock and stalls must not hold the
+/// engine up with it.
+const LOSS_RECORD_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// What the watch records when it finds the supervisor gone, and again when the
+/// engine has been ended: the service's record and the engine's state file read
+/// `failed`, for the launch the supervisor ran, unless a stop was asked for.
 ///
-/// `failed` is what the daemon's recovery restarts, and `rocm services list` adopts
-/// the engine's state file before it decides whether a service whose processes are
-/// gone is `stopped` (`load_managed_services` in `managed_service_status.rs`,
-/// where `refresh_managed_service_runtime_liveness` demotes a dead `running`
-/// record to `stopped`, which recovery skips). Without this a listing that ran
-/// between the supervisor's death and the daemon's next scan would turn a crash
-/// into a stop. A stop the operator asked for is left as it is
-/// ([`engine_stop_was_deliberate`]).
-fn record_supervisor_lost(service_id: &str, state_path: &Path) {
-    record_supervisor_lost_in(AppPaths::discover().ok().as_ref(), service_id, state_path);
+/// `failed` is what the daemon's recovery restarts. A service listing adopts the
+/// engine's state file only while the record still reads live, and demotes a record
+/// whose processes are gone to `stopped` (`load_managed_services` in
+/// `managed_service_status.rs`), which recovery skips; so the record itself is
+/// written, and written again at [`LossPhase::Finished`], after the engine's own
+/// last write (a clean exit on `SIGTERM` reads `stopped`) and after a listing that
+/// ran meanwhile.
+///
+/// Three things leave the record alone. A stop the operator asked for
+/// ([`engine_stop_was_deliberate_in`]), decided once at [`LossPhase::Detected`] and
+/// asked again of the record before the last write, since the engine's own `stopped`
+/// is then no evidence of one. A record that names another supervisor, which is a
+/// newer launch of the service that this host must not write over. And a state file
+/// whose lock stays held ([`LOSS_RECORD_LOCK_WAIT`]), which is reported and does not
+/// stop the engine from being ended.
+fn record_supervisor_lost(
+    service_id: &str,
+    state_path: &Path,
+    supervisor: &rocm_core::ProcessIdentity,
+    phase: rocm_core::supervisor_watch::LossPhase,
+    stop_asked: &Mutex<Option<bool>>,
+) {
+    record_supervisor_lost_in(
+        AppPaths::discover().ok().as_ref(),
+        service_id,
+        state_path,
+        supervisor,
+        phase,
+        stop_asked,
+    );
 }
 
 /// [`record_supervisor_lost`] with the paths injected, for the reason
 /// [`engine_stop_was_deliberate_in`] is split out.
-fn record_supervisor_lost_in(paths: Option<&AppPaths>, service_id: &str, state_path: &Path) {
-    let _ = writeln!(
-        std::io::stderr(),
-        "rocm: the supervisor of service {service_id} is gone; ending its engine"
-    );
-    if engine_stop_was_deliberate_in(paths, service_id, state_path) {
-        return;
+fn record_supervisor_lost_in(
+    paths: Option<&AppPaths>,
+    service_id: &str,
+    state_path: &Path,
+    supervisor: &rocm_core::ProcessIdentity,
+    phase: rocm_core::supervisor_watch::LossPhase,
+    stop_asked: &Mutex<Option<bool>>,
+) {
+    use rocm_core::supervisor_watch::LossPhase;
+
+    let mut decided = stop_asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match phase {
+        LossPhase::Detected => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "rocm: the supervisor of service {service_id} is gone; ending its engine"
+            );
+            let asked = engine_stop_was_deliberate_in(paths, service_id, state_path);
+            *decided = Some(asked);
+            if asked {
+                return;
+            }
+        }
+        LossPhase::Finished => {
+            if *decided != Some(false) {
+                return;
+            }
+        }
     }
-    let _ =
-        rocm_core::merge_json_state_file(state_path, &serde_json::json!({ "status": "failed" }));
+    drop(decided);
+    stamp_supervisor_lost(paths, service_id, state_path, supervisor);
+}
+
+/// Write `failed` into the service's record and the engine's state file, for the
+/// launch `supervisor` ran and while no stop has been asked for.
+fn stamp_supervisor_lost(
+    paths: Option<&AppPaths>,
+    service_id: &str,
+    state_path: &Path,
+    supervisor: &rocm_core::ProcessIdentity,
+) {
+    let record =
+        paths.and_then(|paths| ManagedServiceRecord::read_manifest(paths, service_id).ok());
+    if let Some(record) = &record {
+        let still_this_launch = record.supervisor_pid == supervisor.pid
+            && match (record.supervisor_start_ticks, supervisor.start_ticks) {
+                (Some(recorded), Some(lost)) => recorded == lost,
+                _ => true,
+            };
+        let stop_recorded =
+            record.stop_requested_unix_ms.is_some() || record.settled_stop_unix_ms.is_some();
+        if !still_this_launch || stop_recorded {
+            return;
+        }
+        record_failed_within(&record.manifest_path, "service record");
+    }
+    record_failed_within(state_path, "engine state");
+}
+
+/// Merge `failed` into `path` without waiting on its lock for longer than
+/// [`LOSS_RECORD_LOCK_WAIT`]; what could not be written is said on stderr.
+fn record_failed_within(path: &Path, what: &str) {
+    let failed = serde_json::json!({ "status": "failed" });
+    match rocm_core::merge_json_state_file_within(path, &failed, LOSS_RECORD_LOCK_WAIT) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "rocm: could not record the loss of the supervisor in the {what}: its lock \
+                 stayed held for {LOSS_RECORD_LOCK_WAIT:?}; ending the engine anyway"
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "rocm: could not record the loss of the supervisor in the {what}: {error:#}"
+            );
+        }
+    }
 }
 
 /// Best-effort, platform-generic failure capture for
@@ -989,10 +1087,11 @@ fn run_scripted_e2e_engine_serve_http(
     #[cfg(unix)]
     let _own_process =
         std::env::var_os("ROCM_E2E_SCRIPTED_ENGINE_CHILD_PID_FILE").and_then(|pid_file| {
-            let child = std::process::Command::new("sleep")
-                .arg("120")
-                .spawn()
-                .ok()?;
+            // Through the host's start gate, as the production adapters start theirs.
+            let child = rocm_core::supervisor_watch::start_child(|| {
+                std::process::Command::new("sleep").arg("120").spawn()
+            })
+            .ok()?;
             fs::write(pid_file, child.id().to_string()).ok()?;
             Some(child)
         });
@@ -1010,6 +1109,8 @@ fn run_scripted_e2e_engine_serve_http(
     let deadline = std::time::Instant::now() + Duration::from_mins(2);
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(200));
+        // As the adapters do: a host that is being ended leaves the rest to the watch.
+        rocm_core::supervisor_watch::wait_if_ending();
     }
     append_log("scripted e2e engine: safety ceiling reached, exiting cleanly");
     Ok(())
@@ -1228,61 +1329,329 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// A supervisor that is gone leaves the engine's state file reading `failed`,
-    /// which is what the daemon's recovery restarts and what a `rocm services
-    /// list` that runs first adopts instead of demoting the record to `stopped`.
-    /// A stop the operator asked for, in either place it is recorded, is not
-    /// turned into a failure.
-    #[test]
-    fn a_lost_supervisor_records_a_failure_unless_a_stop_was_asked_for() {
-        let (root, paths) = test_paths("engine-ipc-supervisor-lost");
-        let state_path = root.join("engine-state.json");
-        fs::create_dir_all(&root).unwrap();
-        let status_of = || -> String {
-            let state: serde_json::Value =
-                serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-            state["status"].as_str().unwrap_or_default().to_owned()
-        };
-
-        fs::write(&state_path, br#"{"status":"running","engine_pid":4242}"#).unwrap();
-        record_supervisor_lost_in(Some(&paths), "svc-lost", &state_path);
-        assert_eq!(status_of(), "failed");
-        let state: serde_json::Value =
-            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(
-            state["engine_pid"], 4242,
-            "only the status is replaced, the rest of the engine's state stays"
-        );
-
-        fs::write(&state_path, br#"{"status":"stopping"}"#).unwrap();
-        record_supervisor_lost_in(Some(&paths), "svc-lost", &state_path);
-        assert_eq!(status_of(), "stopping", "an engine-recorded stop stands");
-
-        fs::write(&state_path, br#"{"status":"running"}"#).unwrap();
+    /// A service record with the supervisor `supervisor_pid` and the status `status`,
+    /// and an engine state file that reads `engine_status`, under an isolated root.
+    fn lost_supervisor_fixture(
+        paths: &AppPaths,
+        service_id: &str,
+        supervisor_pid: u32,
+        status: &str,
+        engine_status: &str,
+    ) -> rocm_core::ManagedServiceRecord {
         paths.ensure().unwrap();
         let mut record = rocm_core::ManagedServiceRecord::new(
-            &paths,
-            "svc-lost-after-stop",
+            paths,
+            service_id,
             "lemonade",
             "model-ref",
             "canonical/model",
             "127.0.0.1",
             11_501,
             "managed",
-            std::process::id(),
+            supervisor_pid,
             None,
             None,
             None,
         );
-        record.stop_requested_unix_ms = Some(1_234);
+        record.record_supervisor_identity(supervisor_pid);
+        status.clone_into(&mut record.status);
         record.write().unwrap();
-        record_supervisor_lost_in(Some(&paths), "svc-lost-after-stop", &state_path);
+        fs::create_dir_all(record.engine_state_path.parent().unwrap()).unwrap();
+        fs::write(
+            &record.engine_state_path,
+            format!(r#"{{"status":"{engine_status}","engine_pid":4242}}"#),
+        )
+        .unwrap();
+        record
+    }
+
+    /// The status the record and the engine's state file read now.
+    fn statuses_of(record: &rocm_core::ManagedServiceRecord, paths: &AppPaths) -> (String, String) {
+        let manifest = rocm_core::ManagedServiceRecord::read_manifest(paths, &record.service_id)
+            .unwrap()
+            .status;
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record.engine_state_path).unwrap()).unwrap();
+        (
+            manifest,
+            state["status"].as_str().unwrap_or_default().to_owned(),
+        )
+    }
+
+    /// A lost supervisor is recorded as a failure in the service's record and in
+    /// the engine's state file, which is what the daemon's recovery restarts, and
+    /// it is recorded again once the engine has been ended: the engine's own clean
+    /// exit on `SIGTERM` reads `stopped`, and so does a record that a service
+    /// listing demoted meanwhile, and neither may be the last word.
+    #[test]
+    fn a_lost_supervisor_is_recorded_as_a_failure_before_and_after_the_engine_ends() {
+        use rocm_core::supervisor_watch::LossPhase;
+
+        let (root, paths) = test_paths("engine-ipc-supervisor-lost");
+        let me = rocm_core::ProcessIdentity::capture(std::process::id());
+        let record = lost_supervisor_fixture(&paths, "svc-lost", me.pid, "running", "running");
+        let asked = Mutex::new(None);
+        let record_loss = |phase| {
+            record_supervisor_lost_in(
+                Some(&paths),
+                "svc-lost",
+                &record.engine_state_path,
+                &me,
+                phase,
+                &asked,
+            );
+        };
+
+        record_loss(LossPhase::Detected);
         assert_eq!(
-            status_of(),
-            "running",
-            "a stop marker on the manifest stands too"
+            statuses_of(&record, &paths),
+            ("failed".to_owned(), "failed".to_owned()),
+            "recovery restarts a failed record; a listing must find it already failed"
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record.engine_state_path).unwrap()).unwrap();
+        assert_eq!(
+            state["engine_pid"], 4242,
+            "only the status is replaced, the rest of the engine's state stays"
         );
 
+        // The engine exits cleanly on SIGTERM and writes `stopped`, and a listing
+        // that ran in the meantime demoted the record the same way.
+        let manifest = fs::read_to_string(&record.manifest_path).unwrap();
+        fs::write(
+            &record.manifest_path,
+            manifest.replace("\"failed\"", "\"stopped\""),
+        )
+        .unwrap();
+        fs::write(&record.engine_state_path, br#"{"status":"stopped"}"#).unwrap();
+        record_loss(LossPhase::Finished);
+        assert_eq!(
+            statuses_of(&record, &paths),
+            ("failed".to_owned(), "failed".to_owned()),
+            "the last record of a lost supervisor is the failure, whatever came before it"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A stop the operator asked for is not turned into a failure, however it is
+    /// recorded, and the last record respects what the first one decided: the
+    /// engine's own `stopped` is no evidence of a stop asked for, a stop that was
+    /// asked for after the loss was found still is.
+    #[test]
+    fn a_lost_supervisor_does_not_overwrite_a_stop_that_was_asked_for() {
+        use rocm_core::supervisor_watch::LossPhase;
+
+        let (root, paths) = test_paths("engine-ipc-supervisor-lost-stop");
+        let me = rocm_core::ProcessIdentity::capture(std::process::id());
+
+        // Asked for before the loss: nothing is written at either phase.
+        let mut record = lost_supervisor_fixture(&paths, "svc-a", me.pid, "running", "running");
+        record.stop_requested_unix_ms = Some(1_234);
+        record.write().unwrap();
+        let asked = Mutex::new(None);
+        for phase in [LossPhase::Detected, LossPhase::Finished] {
+            record_supervisor_lost_in(
+                Some(&paths),
+                "svc-a",
+                &record.engine_state_path,
+                &me,
+                phase,
+                &asked,
+            );
+        }
+        assert_eq!(
+            statuses_of(&record, &paths),
+            ("running".to_owned(), "running".to_owned())
+        );
+
+        // Asked for by the engine's own state (`stopping`): the same.
+        let record = lost_supervisor_fixture(&paths, "svc-b", me.pid, "running", "stopping");
+        let asked = Mutex::new(None);
+        for phase in [LossPhase::Detected, LossPhase::Finished] {
+            record_supervisor_lost_in(
+                Some(&paths),
+                "svc-b",
+                &record.engine_state_path,
+                &me,
+                phase,
+                &asked,
+            );
+        }
+        assert_eq!(
+            statuses_of(&record, &paths),
+            ("running".to_owned(), "stopping".to_owned())
+        );
+
+        // Asked for between the two records: the first wrote `failed`, and the last
+        // leaves the operator's stop as it is.
+        let mut record = lost_supervisor_fixture(&paths, "svc-c", me.pid, "running", "running");
+        let asked = Mutex::new(None);
+        record_supervisor_lost_in(
+            Some(&paths),
+            "svc-c",
+            &record.engine_state_path,
+            &me,
+            LossPhase::Detected,
+            &asked,
+        );
+        record.status = "stopped".to_owned();
+        record.stop_requested_unix_ms = Some(1_234);
+        record.write().unwrap();
+        record_supervisor_lost_in(
+            Some(&paths),
+            "svc-c",
+            &record.engine_state_path,
+            &me,
+            LossPhase::Finished,
+            &asked,
+        );
+        assert_eq!(
+            rocm_core::ManagedServiceRecord::read_manifest(&paths, "svc-c")
+                .unwrap()
+                .status,
+            "stopped",
+            "a stop asked for after the loss was found is not overwritten"
+        );
+
+        // No first record, no last one.
+        let record = lost_supervisor_fixture(&paths, "svc-d", me.pid, "running", "running");
+        let asked = Mutex::new(None);
+        record_supervisor_lost_in(
+            Some(&paths),
+            "svc-d",
+            &record.engine_state_path,
+            &me,
+            LossPhase::Finished,
+            &asked,
+        );
+        assert_eq!(
+            statuses_of(&record, &paths),
+            ("running".to_owned(), "running".to_owned())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A record that names another supervisor belongs to a newer launch of the
+    /// service, which a host that is ending must not write over; one that names
+    /// the lost supervisor does, with or without a start-time to tell them apart.
+    #[test]
+    fn a_lost_supervisor_does_not_write_over_a_newer_launch() {
+        use rocm_core::supervisor_watch::LossPhase;
+
+        let (root, paths) = test_paths("engine-ipc-supervisor-lost-newer");
+        let me = rocm_core::ProcessIdentity::capture(std::process::id());
+        let record_for = |service_id: &str, recorded: u32| {
+            let record =
+                lost_supervisor_fixture(&paths, service_id, recorded, "running", "running");
+            let asked = Mutex::new(None);
+            record_supervisor_lost_in(
+                Some(&paths),
+                service_id,
+                &record.engine_state_path,
+                &me,
+                LossPhase::Detected,
+                &asked,
+            );
+            statuses_of(&record, &paths)
+        };
+
+        // The record's supervisor is another process: a newer launch.
+        let other_pid = if me.pid == 1 { 2 } else { 1 };
+        assert_eq!(
+            record_for("svc-newer", other_pid),
+            ("running".to_owned(), "running".to_owned()),
+            "a record naming another supervisor is left as it is"
+        );
+        // The same PID with another start-time is another process too.
+        let mut record =
+            lost_supervisor_fixture(&paths, "svc-reused", me.pid, "running", "running");
+        record.supervisor_start_ticks = me.start_ticks.map(|ticks| ticks + 1);
+        record.write().unwrap();
+        let asked = Mutex::new(None);
+        record_supervisor_lost_in(
+            Some(&paths),
+            "svc-reused",
+            &record.engine_state_path,
+            &me,
+            LossPhase::Detected,
+            &asked,
+        );
+        assert_eq!(
+            statuses_of(&record, &paths),
+            ("running".to_owned(), "running".to_owned()),
+            "the same PID with another start-time is a recycled PID, not this launch"
+        );
+        // The lost supervisor's own record is written.
+        assert_eq!(
+            record_for("svc-own", me.pid),
+            ("failed".to_owned(), "failed".to_owned())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// With no record to read, the engine's state file is still marked, so the loss
+    /// is not forgotten where only the engine's own file survives.
+    #[test]
+    fn a_lost_supervisor_with_no_readable_record_still_marks_the_engine_state() {
+        use rocm_core::supervisor_watch::LossPhase;
+
+        let (root, _paths) = test_paths("engine-ipc-supervisor-lost-norecord");
+        let state_path = root.join("engine-state.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&state_path, br#"{"status":"running"}"#).unwrap();
+        let me = rocm_core::ProcessIdentity::capture(std::process::id());
+        let asked = Mutex::new(None);
+        record_supervisor_lost_in(
+            None,
+            "svc-none",
+            &state_path,
+            &me,
+            LossPhase::Detected,
+            &asked,
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(state["status"], "failed");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A writer that holds the engine state's lock and stalls does not hold the
+    /// engine up: the record is given up on after the bound, and the call returns.
+    #[test]
+    fn a_lost_supervisor_does_not_wait_on_a_state_lock_that_stays_held() {
+        use rocm_core::supervisor_watch::LossPhase;
+
+        let (root, _paths) = test_paths("engine-ipc-supervisor-lost-lock");
+        let state_path = root.join("engine-state.json");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&state_path, br#"{"status":"running"}"#).unwrap();
+        let holder =
+            rocm_core::FileLock::acquire(rocm_core::json_state_lock_path(&state_path)).unwrap();
+        let me = rocm_core::ProcessIdentity::capture(std::process::id());
+        let asked = Mutex::new(None);
+
+        let started = Instant::now();
+        record_supervisor_lost_in(
+            None,
+            "svc-lock",
+            &state_path,
+            &me,
+            LossPhase::Detected,
+            &asked,
+        );
+        let waited = started.elapsed();
+        drop(holder);
+
+        assert!(
+            waited < Duration::from_secs(5),
+            "the record waited on a lock that never came free: {waited:?}"
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            state["status"], "running",
+            "nothing was written without the lock"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
