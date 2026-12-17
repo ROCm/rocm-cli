@@ -570,3 +570,30 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Then ComfyUI returned a picture
     When the user stops ComfyUI
     Then ComfyUI no longer answers and rocm-cli reports it stopped
+
+  # `rocm comfyui start` and `install` first check the AMD GPU with a Python that
+  # imports PyTorch and lists the GPUs, and `start` waits for ComfyUI to answer
+  # only after that check returns. The check used to have no deadline, so a Python
+  # that never returned held the command forever, and a serialized GPU lane with
+  # it. It now has one (five minutes), and a check that does not finish is an
+  # error, never a probe that reports no GPU: it says so, says no CPU mode was
+  # used, and names `rocm examine`. The scenario's Python never returns and the
+  # check is given three seconds, through a hook that only a build with the e2e
+  # hooks carries (the real deadline is not waited for). It proves the message, that
+  # the command the message names runs, and the state `start` leaves: the Python it
+  # started is ended, no record or run log was written, and nothing answers on the
+  # port. No GPU is needed, so it runs wherever the other offline ComfyUI
+  # scenarios do; a `rocm` built without the hooks (the lifecycle lane's, which
+  # runs only its own scenarios) would wait the full five minutes, which the
+  # scenario's own bound turns into a failure.
+  @id:comfyui-gpu-check-that-never-finishes-ends-start
+  Scenario: comfyui-25 - A GPU check that never finishes ends `rocm comfyui start` with an error and leaves nothing running
+    Given ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And the Python ComfyUI runs on never finishes the GPU check
+    And the GPU check is given 3 seconds to finish
+    When the user starts ComfyUI on a free local port and waits for the command to end
+    Then start ends with an error saying the GPU check did not finish within 3 seconds
+    And the Python that was checking the GPU was ended
+    And rocm-cli saved no record of a started ComfyUI and nothing answers on that port
+    When the user runs the command the error named
+    Then that command succeeds and says whether the AMD GPU is detected

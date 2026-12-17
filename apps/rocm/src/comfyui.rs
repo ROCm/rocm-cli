@@ -1035,6 +1035,47 @@ const LAUNCHER_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long one `tasklist` listing may run, asked once per read of the state.
 const PROCESS_LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+const GPU_CHECK_TIMEOUT_OVERRIDE: &str = "ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE";
+
+/// The deadline an override value names, in whole seconds: [`GPU_CHECK_TIMEOUT`]
+/// when it is unset, an error when it is set to anything but a number of seconds
+/// of at least one (empty, garbage, zero, or not Unicode).
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+fn parse_gpu_check_timeout_override(
+    value: Option<&std::ffi::OsStr>,
+) -> std::result::Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(GPU_CHECK_TIMEOUT);
+    };
+    let text = value.to_str().ok_or_else(|| {
+        format!(
+            "{GPU_CHECK_TIMEOUT_OVERRIDE}={} is not a number of seconds: not Unicode",
+            value.display()
+        )
+    })?;
+    match text.parse::<u64>() {
+        Ok(seconds) if seconds >= 1 => Ok(Duration::from_secs(seconds)),
+        _ => Err(format!(
+            "{GPU_CHECK_TIMEOUT_OVERRIDE}={text:?} is not a number of seconds of at least 1"
+        )),
+    }
+}
+
+/// The deadline of the AMD GPU check, overridable only in `e2e-test-hooks`
+/// builds so a scenario need not wait minutes for a check that never returns. A
+/// value that is set but is not a number of seconds is a broken fixture, so it
+/// panics rather than running with the real deadline.
+#[cfg(feature = "e2e-test-hooks")]
+fn gpu_check_timeout() -> Duration {
+    parse_gpu_check_timeout_override(std::env::var_os(GPU_CHECK_TIMEOUT_OVERRIDE).as_deref())
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn gpu_check_timeout() -> Duration {
+    GPU_CHECK_TIMEOUT
+}
+
 /// A command that was still running at its deadline and was stopped.
 #[derive(Debug)]
 struct CommandTimedOut {
@@ -1073,7 +1114,7 @@ fn probe_comfyui(
     source_path: &Path,
     runtime_env: Option<&ComfyUiRuntimeEnvironment>,
 ) -> Result<ComfyUiProbe> {
-    probe_comfyui_within(python, source_path, runtime_env, GPU_CHECK_TIMEOUT)
+    probe_comfyui_within(python, source_path, runtime_env, gpu_check_timeout())
 }
 
 /// [`probe_comfyui`] with the deadline passed in, so tests choose it. A check
@@ -3177,5 +3218,34 @@ mod tests {
         assert!(probe?.torch_cuda_available);
         assert!(took < std::time::Duration::from_secs(25), "{took:?}");
         Ok(())
+    }
+
+    #[test]
+    fn the_gpu_check_deadline_override_is_whole_seconds_or_an_error() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            parse_gpu_check_timeout_override(None),
+            Ok(GPU_CHECK_TIMEOUT)
+        );
+        assert_eq!(
+            parse_gpu_check_timeout_override(Some(OsStr::new("3"))),
+            Ok(Duration::from_secs(3))
+        );
+        for bad in ["", "0", "-1", "1.5", "soon", " 3"] {
+            let error = parse_gpu_check_timeout_override(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                error.contains(GPU_CHECK_TIMEOUT_OVERRIDE),
+                "{bad:?}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_check_deadline_override_that_is_not_unicode_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let error = parse_gpu_check_timeout_override(Some(std::ffi::OsStr::from_bytes(b"\xff")))
+            .unwrap_err();
+        assert!(error.contains("not Unicode"), "{error}");
     }
 }

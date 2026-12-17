@@ -267,7 +267,7 @@ pub struct E2eWorld {
     /// every runtime-preservation assertion having exercised nothing.
     pub comfyui_baseline_distributions: Option<Vec<String>>,
     /// The loopback port `rocm comfyui start` was asked to serve on in
-    /// `comfyui-24`, so its later steps ask the same address.
+    /// `comfyui-24` and `comfyui-25`, so their later steps ask the same address.
     pub comfyui_gpu_port: Option<u16>,
     /// The picture ComfyUI drew in `comfyui-24`, saved under the results
     /// folder, for the step that checks it is an image.
