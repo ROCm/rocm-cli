@@ -8,8 +8,8 @@ use crate::therock;
 use anyhow::{Context, Result, bail};
 use process::{comfyui_run_state_cli_label, endpoint_is_reachable, evaluate_running_state};
 use rocm_core::{
-    AppPaths, CommandOutcome, RocmCliConfig, format_http_base_url, runtime_is_windows,
-    runtime_path_for_windows_child, unix_time_millis,
+    AppPaths, CommandCapture, CommandOutcome, RocmCliConfig, format_http_base_url,
+    runtime_is_windows, runtime_path_for_windows_child, unix_time_millis,
 };
 use runtime_env::apply_runtime_environment;
 use serde::{Deserialize, Serialize};
@@ -1222,16 +1222,30 @@ fn capture_configured_command(
     timeout: Duration,
 ) -> Result<CapturedCommandOutput> {
     let capture = rocm_core::process::run_bounded(command, timeout, context_label);
+    captured_output_of(capture, context_label, timeout)
+}
+
+/// What a finished [`CommandCapture`] means for the caller: the output of a
+/// command that ran to its end, or an error that says which way it did not.
+/// Split from [`capture_configured_command`] so a test can hand it any outcome.
+fn captured_output_of(
+    capture: CommandCapture,
+    context_label: &str,
+    timeout: Duration,
+) -> Result<CapturedCommandOutput> {
     match capture.outcome {
         CommandOutcome::TimedOut => Err(CommandTimedOut {
             label: context_label.to_owned(),
             timeout,
         }
         .into()),
-        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) | CommandOutcome::WaitFailed => {
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
             Err(anyhow::anyhow!(capture.detail.unwrap_or_default())
                 .context(format!("{context_label}: failed to start command")))
         }
+        // The command did start: the executor could not poll or reap it.
+        CommandOutcome::WaitFailed => Err(anyhow::anyhow!(capture.detail.unwrap_or_default())
+            .context(format!("{context_label}: could not wait for the command"))),
         CommandOutcome::Exited(_) | CommandOutcome::Signaled(_) => {
             let status = capture
                 .status
@@ -3133,6 +3147,51 @@ mod tests {
         );
         assert!(took < std::time::Duration::from_secs(15), "{took:?}");
         Ok(())
+    }
+
+    fn capture_ending_as(outcome: CommandOutcome, detail: &str) -> CommandCapture {
+        CommandCapture {
+            argv: vec!["python".to_owned()],
+            exit_status: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_raw: Vec::new(),
+            stderr_raw: Vec::new(),
+            outcome,
+            status: None,
+            detail: Some(detail.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_command_the_executor_could_not_wait_for_is_not_called_one_that_failed_to_start() {
+        let error = captured_output_of(
+            capture_ending_as(CommandOutcome::WaitFailed, "the wait failed"),
+            "run the check",
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("a command that could not be waited for must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("run the check: could not wait for the command"),
+            "{text}"
+        );
+        assert!(text.contains("the wait failed"), "{text}");
+        assert!(!text.contains("failed to start command"), "{text}");
+
+        let error = captured_output_of(
+            capture_ending_as(CommandOutcome::NotFound, "no such file"),
+            "run the check",
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("a missing program must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("run the check: failed to start command"),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]
