@@ -499,23 +499,16 @@ fn active_runtime_python_output(
     args: &[&str],
 ) -> Result<String, e2e_cucumber::capability::ProbeError> {
     let key = active_runtime_key(world).expect("no runtime is active after the install");
-    let manifest_path = world
+    let runtimes_dir = world
         .isolated_root
         .as_ref()
         .expect("scenario has no isolated state root")
         .path()
-        .join("data/runtimes/registry")
-        .join(format!("{key}.json"));
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&manifest_path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", manifest_path.display())),
-    )
-    .unwrap_or_else(|error| panic!("failed to parse {}: {error}", manifest_path.display()));
-    let python = manifest
-        .get("python_executable")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_else(|| panic!("runtime {key} records no python_executable:\n{manifest}"));
-    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+        .join("data/runtimes");
+    let python = e2e_cucumber::shared_runtime::recorded_interpreter(&runtimes_dir, &key)
+        .unwrap_or_else(|why| panic!("the manifest of runtime {key} is {why}"))
+        .unwrap_or_else(|| panic!("runtime {key} records no python_executable"));
+    e2e_cucumber::installed_sdk::interpreter_output(&python.to_string_lossy(), args)
 }
 
 /// Whether the vLLM installed in the active runtime requires torch in its own
