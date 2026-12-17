@@ -810,11 +810,14 @@ mod tests {
             assert!(!linked.replaced_dangling);
         }
 
-        /// Two threads replacing dangling links in one directory at once (two
-        /// runtime copies in one directory is the shape the counter exists for):
-        /// every temporary name must differ, or one rename fails or a link is lost.
+        /// Two threads replacing different dangling links in one directory at once
+        /// (two runtime copies in one directory): neither swap may fail or lose the
+        /// other's link. The shared helper names each temporary link after the link
+        /// it replaces (`create_temporary_link` in `atomic_write.rs`), so these
+        /// threads never reach the same temporary name; a name another call holds is
+        /// covered by `a_taken_temporary_name_is_skipped_and_left_untouched` there.
         #[test]
-        fn concurrent_replacements_in_one_directory_use_distinct_temporary_names() {
+        fn concurrent_replacements_of_different_links_in_one_directory_do_not_disturb_each_other() {
             const ROUNDS: usize = 200;
             let dir = tempfile::tempdir().expect("temp dir");
             let barrier = std::sync::Barrier::new(2);

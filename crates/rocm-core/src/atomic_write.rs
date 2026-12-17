@@ -245,9 +245,12 @@ fn temp_sibling_path(path: &Path, suffix: &OsStr) -> Result<PathBuf> {
 /// that file holds the secret. This lets a cleanup that removes the
 /// destination recognise those leftovers as belonging to it.
 ///
-/// Only the suffix this module's own writers produce is recognised —
-/// `{pid}-{millis}-{attempt}`, three runs of digits — so a file whose name
-/// merely contains `.tmp-` is not taken for a staged one. That matters where
+/// Only the suffix this module's file writers produce is recognised —
+/// `{pid}-{millis}-{attempt}`, three runs of digits. A temporary link left by
+/// `replace_symlink_atomically` (Unix only) is named
+/// `.{file name}.tmp-{pid}-{attempt}`, two runs, and is not recognised, so
+/// nothing here finds or sweeps one. A file whose name merely contains `.tmp-`
+/// is not taken for a staged one either. That matters where
 /// names are chosen by someone else: the service id `a.endpoint-key.tmp-x`
 /// gives a key file named `a.endpoint-key.tmp-x.endpoint-key`, which must not
 /// read as a staged copy of service `a`'s key. Names are compared as text, so
