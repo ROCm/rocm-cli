@@ -685,8 +685,8 @@ Feature: GPU detection and system inspection
   #
   # The planted machine is a simulated host root holding only a `/proc/cpuinfo`,
   # so the scenario describes a CPU no runner has, and it is not WSL whatever the
-  # runner is: the comparison is scoped to hosts where `is_wsl` is false, because
-  # on WSL the examination does not read the CPU at all (`examine-47`). The model
+  # runner is: this comparison is scoped to hosts where `is_wsl` is false, and
+  # `examine-47` holds the same two reports level on a WSL host. The model
   # in `/proc/cpuinfo` has repeated spaces, which the examination used to keep and
   # the summary to collapse. Native Windows reads the same CPU through the system
   # inventory and cannot run on this lane; the unit tests in
@@ -707,16 +707,17 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the summary and the examination report that CPU model, and the examination reports its vendor as unknown
 
-  # The difference this change leaves as it is: on WSL the examination returns
-  # before it reads the CPU, so `cpu_model` is empty and `cpu_vendor` is
-  # `unknown` while the summary shows the CPU. Pinned so that collecting CPU
-  # facts on WSL is a visible change of its own, which would turn this scenario.
+  # On WSL the examination used to return before it read the CPU, so `cpu_model`
+  # was empty and `cpu_vendor` was `unknown` while the summary showed the CPU.
+  # It reads the CPU through the same reader as every other Linux host now, so
+  # the two reports agree on a WSL host too. The planted machine has a
+  # `/dev/dxg`, which is what makes it WSL, and the same cpuinfo as `examine-45`.
   # The other two scenarios compare the two reports on hosts that are not WSL.
-  @id:examine-reports-no-cpu-model-on-wsl-where-the-summary-has-one @requires-os:linux
-  Scenario: examine-47 - On WSL the summary reports the CPU and the examination does not
+  @id:examine-reports-one-cpu-in-both-forms-on-wsl @requires-os:linux
+  Scenario: examine-47 - On WSL the summary and the examination report the same CPU model and its vendor
     Given a WSL machine whose cpuinfo names an AMD CPU
     When the user inspects that machine in machine-readable form
-    Then the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor
+    Then on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd
 
   # The host probes' subprocess helpers used to read a tool's output until every
   # holder of the pipe had closed it, so a tool that left a background process
