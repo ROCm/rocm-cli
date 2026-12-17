@@ -356,8 +356,8 @@ where
 /// publication, or to make the publication fail. Pass [`publish_temp_file`]
 /// for the real publish. Production code calls [`write_file_atomically`].
 ///
-/// `pub` only because `apps/rocm`'s metadata-cache tests drive it across the
-/// crate boundary; hidden from the docs because it is not an API to build on.
+/// `pub` only so tests in other crates can drive it; hidden from the docs
+/// because it is not an API to build on.
 #[doc(hidden)]
 pub fn write_file_atomically_with_publish<S, P, F>(
     path: &Path,
