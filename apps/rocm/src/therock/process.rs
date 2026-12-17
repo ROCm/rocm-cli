@@ -147,6 +147,13 @@ pub(super) const RUNTIME_DEVICE_PROBE_TIMEOUT: Duration = Duration::from_mins(5)
 /// started and nothing else: a process that interpreter started in turn is not
 /// ended, which on Windows can include the real interpreter behind a virtual
 /// environment's `python.exe` launcher.
+///
+/// The output is what the interpreter wrote before it exited plus what arrived
+/// within the executor's drain grace afterwards, the gap `docs/host-probing.md`
+/// lists as "Late descendant output". The probe scripts in `probe.rs` and
+/// `kept_torch.rs` start no process of their own, so the interpreter is the only
+/// writer and the gap does not reach them; a script that did start one would not
+/// be covered by that.
 pub(super) fn capture_python_stdout_with_env(
     python_executable: &Path,
     script: &str,
