@@ -29,12 +29,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 syn.workspace = true
 tar = "0.4"
+# `cargo xtask remote-ssh` needs a private scratch directory for its test key.
+tempfile = "3"
 toml = "1.1"
 # `cargo xtask wheel` writes a wheel, which is a zip, on every platform, and
 # `cargo xtask package` writes its archive as a zip on Windows. Narrow to the
 # deflate backend only; the default `zip` features pull in several extra
 # compression codecs neither needs.
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-tempfile = "3"

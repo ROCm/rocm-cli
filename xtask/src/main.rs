@@ -34,6 +34,7 @@ mod gpu_rerun_rate;
 mod host_baseline_contract;
 mod lychee;
 mod manifest;
+mod manifest_downloads_contract;
 mod module_size;
 mod nightly_canary;
 mod package;
@@ -43,6 +44,7 @@ mod prepush;
 mod prepush_stamp;
 mod proptest_regressions_contract;
 mod release_readiness;
+mod remote_ssh;
 mod report_mailbox;
 mod report_rollup;
 mod rocm_releases;
@@ -276,6 +278,10 @@ pub(crate) enum Command {
         #[arg(long)]
         skip_build: bool,
     },
+    /// Check the assumptions `rocm remote` makes about ssh, scp and the remote's
+    /// service and serve tooling, against a real OpenSSH server in a container.
+    /// Needs `docker`, `ssh`, `scp`, `ssh-keygen` and `sh`; no GPU, ROCm or tailnet.
+    RemoteSsh,
     /// Package the built release binaries into a distribution archive
     /// (`.tar.gz` on Unix, `.zip` on Windows) with a SHA-256 sidecar and, when a
     /// signing key is configured, a detached signature.
@@ -593,6 +599,7 @@ fn run() -> Result<()> {
             }
         }
         Command::Demos { names, skip_build } => demos::run(&names, skip_build)?,
+        Command::RemoteSsh => remote_ssh::run()?,
         Command::Package {
             dist_name,
             output_dir,

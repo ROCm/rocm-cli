@@ -1482,7 +1482,7 @@ rocm runtimes rollback [--restart-services [--yes]]
 rocm runtimes uninstall <runtime-key> [--yes] [--dry-run]
 rocm runtimes import <manifest-file> [--replace]
 rocm runtimes adopt --python <path> [--root <path>] [--runtime-id ID]
-                    [--runtime-key KEY] [--channel LABEL] [--replace]
+                    [--runtime-key KEY] [--channel release|nightly] [--replace]
 ```
 
 `list` shows each runtime's version (with its build date when the version
@@ -2135,6 +2135,13 @@ after launch` while the launch is in flight and prints the concrete endpoint
 once the port is actually leased; the interactive deployment summary table
 only ever shows the final resolved endpoint.
 
+Where several runs share one machine's network, set
+`ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` (for example `12000-12019`) to make
+the automatic choice scan that window instead of `11435`-`11535`. An empty value
+counts as not set. A value that is not two ports in that form, with the first
+not above the last, makes an automatic `rocm serve` fail rather than fall back
+to the default window; an explicit `--port` ignores it.
+
 Pass `--port` explicitly to pin one; on `127.0.0.1`, an explicit loopback port
 already reserved by another managed service is rejected up front, naming that
 service and how to free it (`rocm services stop <service-id> --yes`). A port
@@ -2693,12 +2700,16 @@ check has been recorded for that service yet, send one small inference request
 recorded process is gone; if the stop cannot confirm that, it says so, starts
 nothing, and leaves the stop request recorded.
 
-After the stop confirms, `restart` takes the same launch lock `rocm serve` uses
-and re-checks the port before it respawns: if another live managed service is
-now recorded on that port, or (on the default `127.0.0.1` host only) the port is
-bound by another process, it refuses and the service stays stopped
-(`rocm services list` shows it). The lock wait is bounded (5 seconds), unlike
-`rocm serve`'s: if a launch still holds the lock,
+After the stop confirms, `restart` first gives a lingering socket time to
+clear. On the default `127.0.0.1` host, a port that nothing listens on but that
+still cannot be bound, because the stopped server's last connection is closing,
+is waited for, for up to 75 seconds, with a line on stderr saying so; a port
+something does listen on is refused at once. Then `restart` takes the same
+launch lock `rocm serve` uses and re-checks the port before it respawns: if
+another live managed service is now recorded on that port, or (on the default
+`127.0.0.1` host only) the port is bound by another process, it refuses and the
+service stays stopped (`rocm services list` shows it). The lock wait is bounded
+(5 seconds), unlike `rocm serve`'s: if a launch still holds the lock,
 `restart` fails saying the server was stopped but not restarted and names
 `rocm services restart <id> --yes` to run once that launch finishes.
 

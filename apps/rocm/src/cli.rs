@@ -711,7 +711,9 @@ rocm serve qwen --verbose --device gpu_required")]
         /// TCP port to bind. Omit it to choose an available port automatically,
         /// starting at 11435, on the default 127.0.0.1 host. Any other --host
         /// requires an explicit --port: proactive collision detection is claimed
-        /// only for local 127.0.0.1 serving.
+        /// only for local 127.0.0.1 serving. Where several runs share one
+        /// network, set ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST to make the
+        /// automatic choice scan that window instead of 11435-11535.
         // `allow_hyphen_values` so a negative value such as `-1` reaches
         // `parse_serve_port` and gets the domain error naming the valid range,
         // instead of clap rejecting it as an unknown flag. Mirrors the same
@@ -2240,6 +2242,10 @@ mod tests {
         assert!(help.contains("automatically"), "{help}");
         assert!(help.contains("127.0.0.1"), "{help}");
         assert!(help.contains("explicit --port"), "{help}");
+        assert!(
+            help.contains(crate::serve_port::AUTO_PORT_RANGE_ENV),
+            "the help must name the variable that moves the scan: {help}"
+        );
     }
 
     #[test]
@@ -2705,6 +2711,88 @@ mod tests {
             }) => assert!(devel, "--devel should set the flag to true"),
             other => panic!("expected an install sdk target, got {other:?}"),
         }
+    }
+
+    /// The channel a parsed `install sdk` carries, or the clap error.
+    fn install_sdk_channel(args: &[&str]) -> Result<crate::therock::TheRockChannel, clap::Error> {
+        let argv = ["rocm", "install", "sdk"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Install {
+                target: InstallTarget::Sdk { channel, .. },
+            }) => Ok(channel),
+            other => panic!("expected an install sdk target, got {other:?}"),
+        }
+    }
+
+    /// The channel a parsed `runtimes adopt` carries, or the clap error.
+    fn adopt_channel(args: &[&str]) -> Result<Option<crate::therock::TheRockChannel>, clap::Error> {
+        let argv = ["rocm", "runtimes", "adopt", "--python", "python3"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Runtimes {
+                command: Some(RuntimesCommand::Adopt { channel, .. }),
+            }) => Ok(channel),
+            other => panic!("expected a runtimes adopt command, got {other:?}"),
+        }
+    }
+
+    /// A channel that is not one is a usage error that names every channel the
+    /// install path knows, the way `--format` already refuses a bad format, so a
+    /// script can tell a typo (exit 2) from an install that failed (exit 1). The
+    /// names listed are the install path's own variants, so a channel added there
+    /// is listed here without touching either flag.
+    #[test]
+    fn an_unknown_sdk_channel_is_a_usage_error_that_lists_the_channels() {
+        use clap::ValueEnum;
+        let error = install_sdk_channel(&["--channel", "bogus"])
+            .expect_err("a channel that is not one must be refused by the parser");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2, "a usage error exits 2, not 1");
+        let rendered = error.to_string();
+        assert!(rendered.contains("bogus"), "{rendered}");
+        for channel in crate::therock::TheRockChannel::value_variants() {
+            assert!(
+                rendered.contains(channel.as_str()),
+                "the refusal must list `{}`:\n{rendered}",
+                channel.as_str()
+            );
+        }
+
+        let error = adopt_channel(&["--channel", "bogus"])
+            .expect_err("adopt must refuse an unknown channel before probing anything");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// Every channel is accepted as typed, in any letter case (the install path
+    /// has always lowercased what it was given), and an install with no
+    /// `--channel` reads the release channel. For adopt, no flag stays no flag so
+    /// the runtime id can still name the channel.
+    #[test]
+    fn sdk_channels_parse_in_any_case_and_default_to_release() {
+        use crate::therock::TheRockChannel;
+        use clap::ValueEnum;
+        for channel in TheRockChannel::value_variants() {
+            let name = channel.as_str();
+            for spelling in [name.to_owned(), name.to_uppercase()] {
+                assert_eq!(
+                    install_sdk_channel(&["--channel", &spelling]).expect("parses"),
+                    *channel
+                );
+                assert_eq!(
+                    adopt_channel(&["--channel", &spelling]).expect("parses"),
+                    Some(*channel)
+                );
+            }
+        }
+        assert_eq!(
+            install_sdk_channel(&[]).expect("parses"),
+            TheRockChannel::Release
+        );
+        assert_eq!(adopt_channel(&[]).expect("parses"), None);
     }
 
     #[test]
