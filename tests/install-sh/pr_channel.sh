@@ -593,8 +593,8 @@ for value in Yes TRUE on ' 1 '; do
   fi
 done
 # An unset, empty or blank ROCM_CLI_UPDATE_SHELL_PATH is the default, which is
-# on. The installer used to read anything but a literal 1 as off, so an empty
-# value skipped the profile.
+# on. The installer used to read anything but a literal 1 as off, so a blank
+# (whitespace-only) value skipped the profile.
 for value in '' '   '; do
   n=$((n + 1))
   name="path-default-${n}"
@@ -605,6 +605,19 @@ for value in '' '   '; do
   assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
   if ! grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
     fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not default to writing the shell profile"
+  fi
+done
+# The off spellings leave the profile alone.
+for value in 0 false No OFF ' off '; do
+  n=$((n + 1))
+  name="path-off-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' still wrote the shell profile"
   fi
 done
 if [ "${FAILURES}" -eq 0 ]; then

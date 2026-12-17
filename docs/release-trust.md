@@ -184,9 +184,8 @@ is a workflow artifact, not a release asset: CI does not sign it, so the
 pinned release keys are not applied and the install trusts the bundle's
 `.sha256` sidecar alone, which guards the download but not its origin. The
 installer says so when it installs. Asking for a signature anyway, with
-`ROCM_CLI_REQUIRE_SIGNATURE=1` (or `true`, `yes` or `on`, in any case) or a public
-key, fails instead of being skipped,
-and `ROCM_CLI_DOWNLOAD_BASE` is refused with this channel by both installers,
+`ROCM_CLI_REQUIRE_SIGNATURE=1` (or `true`, `yes` or `on`, in any case) or a
+public key, fails instead of being skipped, and `ROCM_CLI_DOWNLOAD_BASE` is refused with this channel by both installers,
 `ROCM_CLI_ARCHIVE` and `ROCM_CLI_DOWNLOAD_ONLY` by `install.sh`, which is the
 one that has them. These builds are for trying a pull request, never for a
 release or an offline mirror.

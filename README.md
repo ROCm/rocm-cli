@@ -170,10 +170,11 @@ that completions were not installed, and `rocm uninstall` leaves it too.
 
 Setting `ROCM_CLI_UPDATE_SHELL_PATH=0` skips every shell profile, fish's and
 its completions included. Both installers read their on/off switches
-(`ROCM_CLI_UPDATE_SHELL_PATH`, `ROCM_CLI_UPDATE_USER_PATH`,
-`ROCM_CLI_REQUIRE_SIGNATURE`, and `ROCM_CLI_DOWNLOAD_ONLY` in `install.sh`) the
-same way: `1`, `true`, `yes` or `on` turns one on and `0`, `false`, `no` or
-`off` turns it off, in any case. Any other value, such as `ture`, stops the
+(`ROCM_CLI_UPDATE_SHELL_PATH`, `ROCM_CLI_REQUIRE_SIGNATURE`, plus
+`ROCM_CLI_DOWNLOAD_ONLY` in `install.sh` and `ROCM_CLI_UPDATE_USER_PATH` in
+`install.ps1`) the same way: `1`, `true`, `yes` or `on` turns one on and `0`,
+`false`, `no` or `off` turns it off, in any case. An unset, empty or blank
+value keeps the switch's default. Any other value, such as `ture`, stops the
 installer with an error before anything is downloaded. Rerun the installer any time to upgrade.
 `rocm uninstall` removes the binaries and the fish completions the installer
 wrote for them, and undoes the `PATH` change too when no other program lives
