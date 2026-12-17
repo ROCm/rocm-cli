@@ -1209,6 +1209,13 @@ struct CapturedCommandOutput {
 /// check start none; on Windows a virtual environment's `python.exe` can be a
 /// launcher that runs the real interpreter as a child, which a timeout would not
 /// reach.
+///
+/// A command that exited keeps what it wrote, but the capture's `detail` on that
+/// branch, which says a descendant was still writing when the executor's drain
+/// grace ended, is not surfaced here: the same gap `run_with_timeout` has, listed
+/// in `docs/host-probing.md` as "Late descendant output". The GPU check is not
+/// affected, since `probe_comfyui_within` reads its answer from a result file
+/// rather than from this output.
 fn capture_configured_command(
     command: Command,
     context_label: &str,
