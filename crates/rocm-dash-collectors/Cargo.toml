@@ -22,9 +22,16 @@ tracing = "0.1"
 sysinfo.workspace = true
 bollard = "0.22"
 tokio = { version = "1", features = ["full"] }
-# HTTP partition: collectors keep reqwest 0.12 (vLLM Prometheus scrape, plain
-# localhost HTTP). ureq stays the rocm-cli sync default elsewhere.
-reqwest = { version = "0.12", default-features = false }
+# HTTP: collectors use reqwest 0.13, the same version as the rest of the tree
+# (vLLM Prometheus scrape and the bench load generator, usually plain localhost
+# HTTP). ureq stays the rocm-cli sync default elsewhere. This crate requests no
+# TLS backend of its own. The bench load generator is only reached with plain
+# `http://` endpoints: `run_bench` (apps/rocm/src/dash.rs) and `try_submit`
+# (crates/rocm-dash-tui/src/ui/bench_run.rs) refuse `https://` before calling
+# it. This crate, or rocm-dash-daemon, built alone has no TLS support; the
+# `rocm` binary links `rustls` for the shared reqwest only because
+# rocm-dash-tui enables it.
+reqwest = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }

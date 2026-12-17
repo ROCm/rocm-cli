@@ -1270,6 +1270,17 @@ Feature: GPU detection and system inspection
     When a tool-using client calls the examine tool through the supervisor
     Then the supervisor answers with the full report and no error
 
+  # `blacklistamdgpu`, with no whitespace after the directive, is not a modprobe
+  # directive, so a file holding only that line blacklists nothing; a file with
+  # a real `blacklist amdgpu` line is still reported. The unit test
+  # `blacklist_amdgpu_detection` pins the line grammar; this pins what a user
+  # sees in `rocm examine`, whose field `rocm diagnose` reads.
+  @id:examine-blacklistamdgpu-without-whitespace-is-not-a-blacklist @requires-os:linux
+  Scenario: examine-86 - A modprobe line with no whitespace after the directive is not reported as a blacklist
+    Given a machine whose modprobe configuration has a real blacklist and a malformed one
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports amdgpu as blacklisted only in the file with the real blacklist
+
   # Only the machine-readable report probes a framework, so `--framework` used
   # to be accepted on the short and full reports and do nothing. Naming one now
   # needs `--json`, as asking for both reports needs one of them left out
@@ -1277,7 +1288,7 @@ Feature: GPU detection and system inspection
   # here, and `--framework skip --json` in the ones that inspect a machine for
   # scripting.
   @id:examine-refuses-a-framework-choice-without-the-machine-readable-report
-  Scenario: examine-86 - Naming a framework without asking for the machine-readable report is refused
+  Scenario: examine-87 - Naming a framework without asking for the machine-readable report is refused
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too
