@@ -442,7 +442,9 @@ const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 ///
 /// Runs `ss` (every socket state, so a bound-but-not-listening or lingering
 /// socket shows too) and `fuser -v`, and reports each tool's output or why it
-/// could not run. Best-effort and Linux-only; elsewhere it says so. Each tool
+/// could not run, then the same sockets read from `/proc` with the process that
+/// holds each ([`crate::host_state::port_listing`]), which needs neither tool.
+/// Best-effort and Linux-only; elsewhere it says so. Each tool
 /// is killed after `HOLDER_PROBE_TIMEOUT` (5 s), so this returns within a few
 /// seconds, but it still blocks its thread for that long: async callers use
 /// [`port_holders_async`].
@@ -461,7 +463,13 @@ pub fn port_holders(port: u16) -> String {
             HOLDER_PROBE_TIMEOUT,
             HOLDER_PROBE_DRAIN_GRACE,
         );
-        format!("ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}")
+        // Read from /proc by the host-state reader, because neither tool above is
+        // installed on every lane (the MI325X queue lane has neither).
+        let proc_view = crate::host_state::port_listing(port);
+        format!(
+            "ss -tanp 'sport = :{port}':\n{ss}\nfuser -v {port}/tcp:\n{fuser}\n/proc view of \
+             port {port} (every socket state, with the owning process):\n{proc_view}"
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1302,6 +1310,29 @@ managed service launched
         let ss_section = text.split("fuser -v").next().unwrap();
         assert!(ss_section.contains("LISTEN"), "{text}");
         assert!(ss_section.contains(&format!("127.0.0.1:{port}")), "{text}");
+    }
+
+    /// Whatever the two tools say or fail to say, the listing ends with the same
+    /// port read from `/proc` and names this process as the holder: that is the
+    /// part that works on a lane without `ss` and `fuser`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_holders_ends_with_the_proc_view_naming_the_holder() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let text = port_holders(port);
+        let proc_view = text
+            .split_once("/proc view of port")
+            .unwrap_or_else(|| panic!("no /proc view in the listing:\n{text}"))
+            .1;
+        assert!(
+            proc_view.contains(&format!("LISTEN 127.0.0.1:{port} ")),
+            "{text}"
+        );
+        assert!(
+            proc_view.contains(&format!("owner=pid {} (", std::process::id())),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
