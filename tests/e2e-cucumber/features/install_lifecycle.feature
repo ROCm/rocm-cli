@@ -812,3 +812,93 @@ Feature: Release install lifecycle
     And the file outside the install directory is still there
     And the stale engine entry is gone
     And the installed rocm binary is present
+
+  # ── Boolean environment switches ─────────────────────────────────────────
+  # Both installers read ROCM_CLI_REQUIRE_SIGNATURE (and the PATH switches)
+  # through one rule: 1, true, yes or on turns a switch on and 0, false, no or
+  # off turns it off, whatever the case, and any other value is refused by name
+  # before anything is downloaded. install.sh once matched `true` and `TRUE`
+  # only, so `True` silently meant off and a pull request bundle with no
+  # signature installed although one was asked for. The pull request channel is
+  # where that shows, because it is the one path that has no signature to find.
+  # `tests/install-sh/pr_channel.sh` runs the same spellings through install.sh
+  # one by one, whitespace padding included; these scenarios put a mixed-case
+  # spelling and an unrecognised value through both installers, and
+  # `ROCM_CLI_UPDATE_USER_PATH` through install.ps1, which is the one that reads
+  # it. `ROCM_CLI_DOWNLOAD_ONLY` is install.sh's alone, so only Linux has a
+  # scenario for it.
+
+  @id:lifecycle-linux-switch-mixed-case-requires-signature @lifecycle @requires-os:linux
+  Scenario: lifecycle-65 - Linux - a signature required as ROCM_CLI_REQUIRE_SIGNATURE=True is refused for a pull request build, as =1 is, and installs nothing
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "True"
+    Then the install fails because a signature cannot be required for a pull request build
+    And no binaries are activated in the target directory
+
+  # A spelled-out off for the shell PATH switch, which install.ps1 also reads. The
+  # installer once read only a literal 0 as off, so `Off` left the user PATH edited.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path-shell @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-66 - Windows - ROCM_CLI_UPDATE_SHELL_PATH=Off leaves the user PATH alone
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_SHELL_PATH set to "Off"
+    Then the installer does not touch the user PATH
+    And the installed rocm and rocmd binaries are present
+
+  @id:lifecycle-linux-switch-unrecognised-signature-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-67 - Linux - an unrecognised ROCM_CLI_REQUIRE_SIGNATURE value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "ture"
+    Then the install fails naming ROCM_CLI_REQUIRE_SIGNATURE and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-windows-switch-unrecognised-signature-value @lifecycle @requires-os:windows
+  Scenario: lifecycle-68 - Windows - an unrecognised ROCM_CLI_REQUIRE_SIGNATURE value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "ture"
+    Then the install fails naming ROCM_CLI_REQUIRE_SIGNATURE and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-linux-switch-unrecognised-path-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-69 - Linux - an unrecognised ROCM_CLI_UPDATE_SHELL_PATH value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_SHELL_PATH set to "maybe"
+    Then the install fails naming ROCM_CLI_UPDATE_SHELL_PATH and the value "maybe" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-windows-switch-unrecognised-path-value @lifecycle @requires-os:windows
+  Scenario: lifecycle-70 - Windows - an unrecognised ROCM_CLI_UPDATE_USER_PATH value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "maybe"
+    Then the install fails naming ROCM_CLI_UPDATE_USER_PATH and the value "maybe" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-linux-switch-unrecognised-download-only-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-71 - Linux - an unrecognised ROCM_CLI_DOWNLOAD_ONLY value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_DOWNLOAD_ONLY set to "ture"
+    Then the install fails naming ROCM_CLI_DOWNLOAD_ONLY and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  # A spelled-out off for the user PATH switch. The scenario captures the user
+  # PATH first so that a regression that did edit it is restored afterwards.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-72 - Windows - ROCM_CLI_UPDATE_USER_PATH=False leaves the user PATH alone
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "False"
+    Then the installer does not touch the user PATH
+    And the installed rocm and rocmd binaries are present

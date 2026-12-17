@@ -17,6 +17,11 @@
 # - a bad checksum, an unknown PR, a PR with no CI run or only expired builds,
 #   a malformed channel and a missing `gh` each stop the install with a message
 #   naming the cause, and nothing is installed
+# - the installer's boolean switches (ROCM_CLI_REQUIRE_SIGNATURE,
+#   ROCM_CLI_DOWNLOAD_ONLY, ROCM_CLI_UPDATE_SHELL_PATH) read one set of
+#   spellings whatever their case, and refuse any other value by name, before
+#   gh is called; ROCM_CLI_REQUIRE_SIGNATURE=True must refuse this channel
+#   exactly as =1 does
 #
 # The stub answers the three `gh` calls the installer makes with what the real
 # `--jq` filters would print, so this checks the installer's decisions, not
@@ -513,6 +518,109 @@ assert_log_contains "${WORK}/no-gh.log" "missing required command: gh" "a missin
 assert_not_installed no-gh "an install without gh left files"
 if [ "${FAILURES}" -eq 0 ]; then
   pass "pr channel names a missing gh"
+fi
+
+# The installer's boolean switches share one set of spellings, so a spelling
+# that turns a switch on there turns it on here too. ROCM_CLI_REQUIRE_SIGNATURE
+# with this channel is where it matters: it must be refused whichever way the
+# user writes "yes", and a spelling the installer does not know must stop it
+# rather than quietly mean "no" and install the unsigned bundle.
+n=0
+tab_one="$(printf '\t1')"
+one_cr="$(printf '1\r')"
+one_nl="$(printf '1\nx')"
+one_nl="${one_nl%x}"
+for value in 1 true True TRUE yes Yes ON on ' 1 ' ' True ' "${tab_one}" "${one_cr}" "${one_nl}"; do
+  n=$((n + 1))
+  name="sig-on-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_REQUIRE_SIGNATURE=${value}"
+  assert_failed "${name}" "ROCM_CLI_REQUIRE_SIGNATURE='${value}' did not require a signature"
+  assert_log_contains "${WORK}/${name}.log" "a signature cannot be required for the pr-1048 channel" "ROCM_CLI_REQUIRE_SIGNATURE='${value}' was not refused for a pull request bundle"
+  assert_not_installed "${name}" "a pull request bundle was installed with ROCM_CLI_REQUIRE_SIGNATURE='${value}'"
+done
+# A value that is none of those spellings names the variable and the value, and
+# stops before gh is called or anything is installed. The same holds for every
+# other switch the installer reads.
+# Only spaces, tabs and line breaks around a value are ignored, so a no-break
+# space does not make "True" a spelling: install.ps1 refuses it too, where
+# .NET's Trim() alone would not have. A padded refusal quotes the value as given.
+nbsp="$(printf '\302\240')"
+formfeed="$(printf '\f')"
+for assignment in \
+  ROCM_CLI_REQUIRE_SIGNATURE=ture ROCM_CLI_REQUIRE_SIGNATURE=2 ROCM_CLI_REQUIRE_SIGNATURE=enabled \
+  'ROCM_CLI_REQUIRE_SIGNATURE=tr ue' ROCM_CLI_REQUIRE_SIGNATURE=-1 \
+  "ROCM_CLI_REQUIRE_SIGNATURE=${nbsp}True" "ROCM_CLI_REQUIRE_SIGNATURE=${formfeed}True" 'ROCM_CLI_REQUIRE_SIGNATURE= ture ' \
+  ROCM_CLI_DOWNLOAD_ONLY=ture ROCM_CLI_DOWNLOAD_ONLY=2 \
+  ROCM_CLI_UPDATE_SHELL_PATH=ture ROCM_CLI_UPDATE_SHELL_PATH=2; do
+  n=$((n + 1))
+  name="bad-${n}"
+  var="${assignment%%=*}"
+  value="${assignment#*=}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "${assignment}"
+  assert_failed "${name}" "${assignment} was accepted"
+  assert_log_contains "${WORK}/${name}.log" "invalid value for ${var}: '${value}'" "${assignment} was not refused by name"
+  assert_log_contains "${WORK}/${name}.log" "1, true, yes or on" "${assignment} was refused without saying which values are accepted"
+  assert_not_installed "${name}" "${assignment} left an install"
+  if [ -s "${stub}/calls" ]; then
+    fail "${assignment} still reached gh"
+  fi
+done
+# ROCM_CLI_DOWNLOAD_ONLY and ROCM_CLI_UPDATE_SHELL_PATH read the same spellings.
+stub="$(stub_reset dl-on)"
+run_install dl-on "${stub}" "${PATH_WITH_GH}" pr-1048 ROCM_CLI_DOWNLOAD_ONLY=True ROCM_CLI_DOWNLOAD_DIR="${WORK}/exported-on"
+assert_failed dl-on "ROCM_CLI_DOWNLOAD_ONLY=True exported a pull request bundle"
+assert_log_contains "${WORK}/dl-on.log" "ROCM_CLI_DOWNLOAD_ONLY cannot be combined with the pr-1048 channel" "ROCM_CLI_DOWNLOAD_ONLY=True was not read as on"
+# ROCM_CLI_UPDATE_SHELL_PATH decides whether the shell profile is written. A
+# spelling that turns the switch on writes the profile; one that turns it off
+# leaves it alone.
+for value in Yes TRUE on ' 1 '; do
+  n=$((n + 1))
+  name="path-on-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if ! grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not write the shell profile"
+  fi
+done
+# An unset, empty or blank ROCM_CLI_UPDATE_SHELL_PATH is the default, which is
+# on. The installer used to read anything but a literal 1 as off, so a blank
+# (whitespace-only) value skipped the profile.
+for value in '' '   '; do
+  n=$((n + 1))
+  name="path-default-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if ! grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' did not default to writing the shell profile"
+  fi
+done
+# The off spellings leave the profile alone.
+for value in 0 false False FALSE No OFF ' off '; do
+  n=$((n + 1))
+  name="path-off-${n}"
+  stub="$(stub_reset "${name}")"
+  printf '%s\n' '5 completed success' > "${stub}/runs"
+  printf '%s\n' 1 > "${stub}/artifacts-5"
+  run_install "${name}" "${stub}" "${PATH_WITH_GH}" pr-1048 "ROCM_CLI_UPDATE_SHELL_PATH=${value}"
+  assert_installed "${name}" "ROCM_CLI_UPDATE_SHELL_PATH='${value}' stopped the install"
+  if grep -F -q '.local/bin' "${WORK}/homes/${name}/.profile" 2> /dev/null; then
+    fail "ROCM_CLI_UPDATE_SHELL_PATH='${value}' still wrote the shell profile"
+  fi
+done
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "installer switches accept one set of spellings and refuse any other"
 fi
 
 if [ "${FAILURES}" -ne 0 ]; then
