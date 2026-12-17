@@ -20,10 +20,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Run a command with a timeout. Returns `(rc, stdout, stderr)`. `rc` is the
-/// exit code, `-1` for a child killed by a signal, `127` when the program can't
-/// be spawned and `124` on timeout or when the child could not be waited for.
-pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> (i32, String, String) {
+/// Run a command with a timeout and say how it ended.
+///
+/// A thin wrapper over [`run_bounded`]: the executor drains both pipes as bytes
+/// (so one stray byte cannot empty a capture, which would read downstream as
+/// "the command printed nothing") and bounds the wait. What comes back is its
+/// [`CommandCapture`]: [`CommandCapture::outcome`] is how the run ended (a
+/// program that is not there, a timeout and a failure to wait are each their own
+/// [`CommandOutcome`]), [`CommandCapture::succeeded`] asks whether it exited `0`,
+/// and the streams hold what arrived, a timeout's partial output included.
+pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> CommandCapture {
     run_with_env(program, args, &[], timeout)
 }
 
@@ -33,58 +39,51 @@ pub(crate) fn run_with_env(
     args: &[&str],
     envs: &[(String, OsString)],
     timeout: Duration,
-) -> (i32, String, String) {
-    let (rc, stdout, stderr) = run_raw(program, args, envs, timeout);
-    (
-        rc,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
-}
-
-/// [`run`] without the UTF-8 assumption, for output that is not UTF-8.
-///
-/// A thin adapter over [`run_bounded`]: the executor drains both pipes as bytes
-/// (so one stray byte cannot empty a capture, which would read downstream as
-/// "the command printed nothing") and bounds the wait, and [`run_result`] turns
-/// how the run ended into the `rc` this module has always returned.
-fn run_raw(
-    program: &str,
-    args: &[&str],
-    envs: &[(String, OsString)],
-    timeout: Duration,
-) -> (i32, Vec<u8>, Vec<u8>) {
+) -> CommandCapture {
     let mut command = Command::new(program);
     command
         .args(args)
         .envs(envs.iter().map(|(key, value)| (key, value)));
-    run_result(run_bounded(command, timeout, "process"))
+    run_bounded(command, timeout, "process")
 }
 
-/// `(rc, stdout, stderr)` of a finished run: the exit code when there is one,
-/// `-1` for a child killed by a signal, `124` for a timeout or a failure to
-/// wait, and `127` for a program that could not be started. The bytes are what
-/// arrived, a timeout and a pipe that failed to read included.
-fn run_result(capture: CommandCapture) -> (i32, Vec<u8>, Vec<u8>) {
-    let rc = match capture.outcome {
+/// The exit status the examination's `exited rc=N` and `error rc=N` notes have
+/// always spelled for a finished run: the exit code when there is one, `-1` for
+/// a child killed by a signal, `124` for a timeout or a failure to wait, and
+/// `127` for a program that could not be started.
+///
+/// Only for the notes that print the number, so their text stays what it was; a
+/// caller that decides on how a run ended reads [`CommandCapture::outcome`],
+/// which tells a failure to wait from a timeout and a program that could not be
+/// started from one that exited `127`.
+#[must_use]
+pub(crate) const fn reported_rc(outcome: CommandOutcome) -> i32 {
+    match outcome {
         CommandOutcome::Exited(code) => code,
         CommandOutcome::Signaled(_) => -1,
         CommandOutcome::TimedOut | CommandOutcome::WaitFailed => 124,
         CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => 127,
-    };
-    (rc, capture.stdout_raw, capture.stderr_raw)
+    }
 }
 
-/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is.
+/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is, and return how it
+/// ended with its decoded stdout.
 ///
 /// Decoding is by declaration, not detection. Sniffing the encoding cannot work
 /// here: UTF-16LE text in a Latin or Cyrillic script is made entirely of bytes
 /// below 0x80, so it is *valid UTF-8* and decodes without error straight into
 /// mojibake — no NUL-density or validity test can tell the two apart. The one
 /// reliable fact is which program produced the bytes.
-pub(crate) fn run_utf16le(program: &str, args: &[&str], timeout: Duration) -> (i32, String) {
-    let (rc, stdout, _) = run_raw(program, args, &[], timeout);
-    (rc, decode_utf16le(&stdout))
+///
+/// The text is the only part of the capture the decoding changes, so it is the
+/// only part returned; the outcome is [`run`]'s.
+pub(crate) fn run_utf16le(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> (CommandOutcome, String) {
+    let capture = run(program, args, timeout);
+    (capture.outcome, decode_utf16le(&capture.stdout_raw))
 }
 
 pub(crate) fn decode_utf16le(bytes: &[u8]) -> String {
@@ -292,10 +291,14 @@ mod tests {
         // `read_to_string` fails on invalid UTF-8, and the error was discarded --
         // so one stray byte emptied a whole capture, which every caller then read
         // as "the command printed nothing".
-        let (rc, out, _) = run("printf", &["ok\\xffdone"], SHORT);
-        if rc == 127 {
+        let capture = run("printf", &["ok\\xffdone"], SHORT);
+        if matches!(
+            capture.outcome,
+            CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_)
+        ) {
             return; // no `printf` binary on this host
         }
+        let out = &capture.stdout;
         assert!(
             out.starts_with("ok") && out.ends_with("done"),
             "the undecodable byte must not take the rest of the output with it: {out:?}"
@@ -314,10 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn a_run_reads_as_the_rc_run_raw_has_always_returned() {
-        // Each outcome with the bytes it carries: the rc is the whole translation,
-        // and the bytes arrive whatever the outcome (a timeout's partial output
-        // included), as `run_raw` returned them after joining its readers.
+    fn a_finished_run_reports_the_rc_its_notes_have_always_spelled() {
+        // Each outcome with the number the `rc=N` notes print for it. The number
+        // is the whole translation; the bytes of the capture are not touched by it.
         let cases = [
             (CommandOutcome::Exited(0), 0),
             (CommandOutcome::Exited(3), 3),
@@ -332,24 +334,49 @@ mod tests {
             ),
         ];
         for (outcome, rc) in cases {
+            assert_eq!(reported_rc(outcome), rc, "{outcome:?}");
             assert_eq!(
-                run_result(capture_that(outcome, None)),
-                (rc, b"out".to_vec(), b"err".to_vec()),
+                capture_that(outcome, None).stdout_raw,
+                b"out",
                 "{outcome:?}"
             );
         }
     }
 
     #[test]
+    fn a_failure_to_wait_is_not_a_timeout_though_both_report_124() {
+        // A real failure to wait cannot be provoked, so the captures are scripted.
+        // The number the notes spell is the same for both, as it always was; the
+        // outcome is what tells them apart, and only an exit with code 0 succeeded.
+        let waited = capture_that(CommandOutcome::WaitFailed, None);
+        let timed_out = capture_that(CommandOutcome::TimedOut, None);
+
+        assert_ne!(waited.outcome, timed_out.outcome);
+        assert_eq!(
+            reported_rc(waited.outcome),
+            reported_rc(timed_out.outcome),
+            "the rc a note prints is unchanged"
+        );
+        assert!(!waited.succeeded() && !timed_out.succeeded());
+        assert!(capture_that(CommandOutcome::Exited(0), None).succeeded());
+    }
+
+    #[test]
     fn a_pipe_that_failed_to_read_does_not_change_what_run_returns() {
         // The executor reports a read error in `detail` and keeps the bytes that
-        // arrived with the child's real status; `run_with_timeout` turns that into
-        // an error, and `run` has always discarded it (`let _ = read_to_end`).
+        // arrived with the child's real status, and `run` has always discarded the
+        // error (`let _ = read_to_end`): the run still succeeded and has its bytes.
+        let capture = capture_that(
+            CommandOutcome::Exited(0),
+            Some("failed to read the output: broken pipe"),
+        );
+        assert!(capture.succeeded());
         assert_eq!(
-            run_result(capture_that(
-                CommandOutcome::Exited(0),
-                Some("failed to read the output: broken pipe")
-            )),
+            (
+                reported_rc(capture.outcome),
+                capture.stdout_raw,
+                capture.stderr_raw
+            ),
             (0, b"out".to_vec(), b"err".to_vec())
         );
     }

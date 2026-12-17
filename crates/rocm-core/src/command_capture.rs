@@ -85,6 +85,15 @@ impl CommandOutcome {
             _ => None,
         }
     }
+
+    /// Whether the child exited with code `0`: the one ending a caller that only
+    /// asks "did it work" counts as working. A timeout, a failure to wait, a
+    /// program that could not be started and a signal are not, and neither is any
+    /// other exit code.
+    #[must_use]
+    pub const fn succeeded(self) -> bool {
+        matches!(self, Self::Exited(0))
+    }
 }
 
 /// The outcome of a child that was waited for to the end of its life.
@@ -185,6 +194,29 @@ impl CommandCapture {
             outcome,
             status,
             detail,
+        }
+    }
+
+    /// Whether the command exited with code `0` ([`CommandOutcome::succeeded`]).
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        self.outcome.succeeded()
+    }
+
+    /// Why the stdout of a run that exited `0` may be shorter than the program
+    /// wrote: a descendant still writing when the executor stopped waiting for
+    /// it, or a pipe that failed to read. The bytes that arrived are in
+    /// [`Self::stdout_raw`] either way, so this is the only place the shortfall
+    /// shows.
+    ///
+    /// `None` for a capture that is whole, and for any run that did not exit `0`:
+    /// those have a failure of their own to report, and the note would add
+    /// nothing to it. The words are [`Self::detail`]'s, the executor's.
+    #[must_use]
+    pub(crate) fn incomplete_output_note(&self) -> Option<&str> {
+        match self.outcome {
+            CommandOutcome::Exited(0) => self.detail.as_deref(),
+            _ => None,
         }
     }
 }
@@ -389,6 +421,76 @@ mod tests {
             CommandOutcome::from_spawn_error(ErrorKind::PermissionDenied),
             CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn only_an_exit_with_code_0_succeeded() {
+        assert!(CommandOutcome::Exited(0).succeeded());
+        for outcome in [
+            CommandOutcome::Exited(1),
+            CommandOutcome::Exited(124),
+            CommandOutcome::Exited(127),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::Signaled(None),
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            assert!(!outcome.succeeded(), "{outcome:?}");
+        }
+        // The capture asks its outcome, not the legacy `exit_status`, which reads
+        // `1` for a run with no code and `0` for a hand-built success alike.
+        assert!(CommandCapture::from_text(Vec::new(), 0, String::new(), String::new()).succeeded());
+        assert!(
+            !CommandCapture::from_run(
+                Vec::new(),
+                CommandOutcome::TimedOut,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None
+            )
+            .succeeded()
+        );
+    }
+
+    #[test]
+    fn only_a_run_that_exited_0_with_something_cutting_its_output_short_is_called_incomplete() {
+        let capture = |outcome, detail: Option<&str>| {
+            CommandCapture::from_run(
+                vec!["tool".to_owned()],
+                outcome,
+                None,
+                b"x".to_vec(),
+                Vec::new(),
+                detail.map(str::to_owned),
+            )
+        };
+        let note = "output was still arriving when the drain grace ended";
+        assert_eq!(
+            capture(CommandOutcome::Exited(0), Some(note)).incomplete_output_note(),
+            Some(note)
+        );
+        assert_eq!(
+            capture(CommandOutcome::Exited(0), None).incomplete_output_note(),
+            None,
+            "a whole capture has nothing to report"
+        );
+        // Every other ending already has a failure of its own to report.
+        for outcome in [
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::NotFound,
+        ] {
+            assert_eq!(
+                capture(outcome, Some(note)).incomplete_output_note(),
+                None,
+                "{outcome:?}"
+            );
+        }
     }
 
     #[test]

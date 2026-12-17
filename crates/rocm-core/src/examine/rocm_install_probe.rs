@@ -138,14 +138,14 @@ fn probe_rocm_install_from(
 /// `apt` or `dnf` when the package manager reports `rocm-hip-runtime` installed.
 fn installed_runtime_package_method() -> Option<&'static str> {
     if which("dpkg") {
-        let (rc, out, _) = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
-        if rc == 0 && out.contains("rocm-hip-runtime") {
+        let capture = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
+        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
             return Some("apt");
         }
     }
     if which("rpm") {
-        let (rc, out, _) = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
-        if rc == 0 && out.contains("rocm-hip-runtime") {
+        let capture = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
+        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
             return Some("dnf");
         }
     }
