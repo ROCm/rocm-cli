@@ -293,11 +293,40 @@ fn staged_root_name(sdk_root: &Path) -> String {
 /// Make `staged` hold `lib/libamdhip64.so` linked to `hip_runtime` and
 /// `.info/version` holding `version`, rewriting only what is not already so.
 ///
-/// Every file is written under a temporary name and renamed into place, so a
-/// `lemond` reading the root while another rocm-cli process stages the same one
-/// sees the old content or the new, never a partial file.
+/// Each of the two is replaced by one rename, so a `lemond` reading the root
+/// while another rocm-cli process stages the same one sees the old content or
+/// the new, never a partial file. The version file goes through
+/// [`rocm_core::atomic_write::write_file_atomically`]; [`stage_root_with`] says
+/// why the link does not.
 #[cfg(unix)]
 fn stage_root(staged: &Path, hip_runtime: &Path, version: &str) -> Result<()> {
+    stage_root_with(
+        staged,
+        hip_runtime,
+        version,
+        rocm_core::atomic_write::write_file_atomically,
+    )
+}
+
+/// [`stage_root`] with the version file's writer passed in, so a test can make
+/// the publish fail; production passes `write_file_atomically`.
+///
+/// The link is swapped here by hand, not through `write_file_atomically`: that
+/// function writes bytes into a regular file (given a link it replaces the
+/// link's target), so it cannot put a link at a name. `fs::rename` of a
+/// temporary link over the name replaces it in one step on Unix, and this
+/// function exists only on Unix, so no Windows sharing-violation path is
+/// involved. A failed rename removes the temporary link, as the shared writer
+/// removes its temporary file when its publish fails. `replace_with_link` in
+/// `crates/rocm-core/src/runtime_rocdxg.rs` swaps a link the same way, and the
+/// two do not share code.
+#[cfg(unix)]
+fn stage_root_with(
+    staged: &Path,
+    hip_runtime: &Path,
+    version: &str,
+    write_version: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<()> {
     use std::os::unix::fs::symlink;
 
     let lib = staged.join("lib");
@@ -311,11 +340,8 @@ fn stage_root(staged: &Path, hip_runtime: &Path, version: &str) -> Result<()> {
     let version_file = info.join("version");
     let wanted = format!("{version}\n");
     if fs::read_to_string(&version_file).ok().as_deref() != Some(wanted.as_str()) {
-        let temporary = info.join(format!(".version.{}", std::process::id()));
-        fs::write(&temporary, &wanted)
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
-        fs::rename(&temporary, &version_file)
-            .with_context(|| format!("failed to replace {}", version_file.display()))?;
+        write_version(&version_file, wanted.as_bytes())
+            .with_context(|| format!("failed to write {}", version_file.display()))?;
     }
     let link = lib.join(LINUX_HIP_RUNTIME);
     if fs::read_link(&link).ok().as_deref() != Some(hip_runtime) {
@@ -323,8 +349,10 @@ fn stage_root(staged: &Path, hip_runtime: &Path, version: &str) -> Result<()> {
         let _ = fs::remove_file(&temporary);
         symlink(hip_runtime, &temporary)
             .with_context(|| format!("failed to create {}", temporary.display()))?;
-        fs::rename(&temporary, &link)
-            .with_context(|| format!("failed to replace {}", link.display()))?;
+        if let Err(error) = fs::rename(&temporary, &link) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| format!("failed to replace {}", link.display()));
+        }
     }
     if !link.exists() {
         bail!(
@@ -357,6 +385,78 @@ mod tests {
             "the link was written before the version"
         );
         assert!(!lemonade_accepts_rocm_root(&staged, false));
+        assert!(
+            rocm_core::atomic_write::staged_siblings(&staged.join(".info").join("version"))
+                .is_empty(),
+            "the failed write left its temporary file"
+        );
+    }
+
+    /// A publish that fails leaves the root as the previous staging made it:
+    /// the old version, the old link and no temporary file. The shared writer
+    /// runs for real and only its publish step is made to fail, so this holds
+    /// when the tests run as root too.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_version_publish_leaves_the_previous_root_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let old_hip = dir.path().join("libamdhip64.so.7");
+        let new_hip = dir.path().join("libamdhip64.so.8");
+        fs::write(&old_hip, b"hip").unwrap();
+        fs::write(&new_hip, b"hip").unwrap();
+        stage_root(&staged, &old_hip, "10.1.0").unwrap();
+        let version_file = staged.join(".info").join("version");
+
+        let result = stage_root_with(&staged, &new_hip, "10.2.0", |path, bytes| {
+            rocm_core::atomic_write::write_file_atomically_with_publish(
+                path,
+                bytes,
+                // The shape the writer's own names have (`{pid}-{millis}-{attempt}`),
+                // which `staged_siblings` only recognises in that shape.
+                |attempt| std::ffi::OsString::from(format!("1-2-{attempt}")),
+                || {},
+                |_, _| Err(std::io::Error::other("injected publish failure")),
+            )
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "10.1.0\n");
+        assert_eq!(
+            fs::read_link(staged.join("lib").join(LINUX_HIP_RUNTIME)).unwrap(),
+            old_hip,
+            "the link moved before the version was published"
+        );
+        assert!(rocm_core::atomic_write::staged_siblings(&version_file).is_empty());
+        // Whatever its name, a temporary file left behind shows in the listing.
+        let mut names: Vec<_> = fs::read_dir(staged.join(".info"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["version"], "the failed publish left a file behind");
+    }
+
+    /// A link swap that fails leaves no temporary link beside the name.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_link_swap_leaves_no_temporary_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let hip = dir.path().join("libamdhip64.so.7");
+        fs::write(&hip, b"hip").unwrap();
+        // The link's place is a folder, so renaming a link over it fails.
+        fs::create_dir_all(staged.join("lib").join(LINUX_HIP_RUNTIME)).unwrap();
+
+        assert!(stage_root(&staged, &hip, "10.1.0").is_err());
+        let leftovers: Vec<_> = fs::read_dir(staged.join("lib"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// A Linux wheel-layout SDK core: only the versioned HIP runtime, and a
@@ -537,18 +637,23 @@ mod tests {
             fs::read_link(upgraded.rocm_root.join("lib").join("libamdhip64.so")).unwrap(),
             sdk.join("lib").join("libamdhip64.so.8")
         );
-        // No temporary files are left behind.
-        for dir in [".info", "lib"] {
-            let names: Vec<_> = fs::read_dir(upgraded.rocm_root.join(dir))
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect();
-            assert!(
-                names.iter().all(|name| !name.starts_with('.')),
-                "{dir}: {names:?}"
-            );
-        }
+        // No temporary files are left behind: the shared writer's for the
+        // version file, a dot-named temporary link for the link.
+        assert!(
+            rocm_core::atomic_write::staged_siblings(
+                &upgraded.rocm_root.join(".info").join("version")
+            )
+            .is_empty()
+        );
+        let names: Vec<_> = fs::read_dir(upgraded.rocm_root.join("lib"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.starts_with('.')),
+            "lib: {names:?}"
+        );
     }
 
     /// Two SDKs get two roots, so choosing a different SDK never repoints the
