@@ -6,6 +6,7 @@
 //! locks must satisfy.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -166,22 +167,19 @@ impl Profiles {
             profile.platforms.get(os).map_or("", String::as_str)
         );
         for requirement in requirements {
-            input.push_str(&format!("requirement={requirement}\n"));
+            let _ = writeln!(input, "requirement={requirement}");
         }
         // Both shape the lock too: `rocm` is the line every `+rocm` build
         // must belong to, and `vendor-packages` decides which packages are
         // exempt from the cutoff, so an edit to either makes the lock stale.
-        input.push_str(&format!(
-            "rocm={}\n",
-            profile.rocm.as_deref().unwrap_or("")
-        ));
+        let _ = writeln!(input, "rocm={}", profile.rocm.as_deref().unwrap_or(""));
         let mut vendor_packages = self.policy.vendor_packages.clone();
         vendor_packages.sort();
         for pattern in vendor_packages {
-            input.push_str(&format!("vendor-package={pattern}\n"));
+            let _ = writeln!(input, "vendor-package={pattern}");
         }
         // Line endings normalised, so a CRLF checkout digests the same.
-        input.push_str(&format!("uv.toml=\n{}", uv_config.replace("\r\n", "\n")));
+        let _ = write!(input, "uv.toml=\n{}", uv_config.replace("\r\n", "\n"));
         rocm_core::crypto::sha256_hex(&input)
     }
 
