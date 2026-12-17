@@ -1095,7 +1095,8 @@ mod tests {
     #[test]
     fn linux_lemond_needs_belong_to_the_pinned_linux_archive() {
         assert_eq!(
-            LINUX_LEMOND_NEEDS.archive_sha256, rocm_deps::LEMONADE_LINUX_X64_SHA256,
+            LINUX_LEMOND_NEEDS.archive_sha256,
+            rocm_deps::LEMONADE_LINUX_X64_SHA256,
             "re-read the pinned lemond's needs with `objdump -T lemond` and record \
              them for this archive"
         );
