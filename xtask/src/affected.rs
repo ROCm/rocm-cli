@@ -689,16 +689,12 @@ mod tests {
     /// What `cargo xtask affected` prints is [`select_with_readers`]. A pull
     /// request that edits only a doc or a skill a test reads selected nothing
     /// there, so CI's `Test (affected crates)` job skipped the `rocm` and
-    /// `xtask` tests that read it (`docs/nightly-on-the-queue.md` is read by
-    /// `the_queue_doc_states_its_channels_and_its_remaining_gap`, and
+    /// `xtask` tests that read it (`docs/testing.md` is read by
+    /// `every_page_of_the_testing_guide_is_within_its_size_limit`, and
     /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file).
     #[test]
     fn a_doc_or_skill_a_test_reads_selects_its_readers_in_ci() {
-        for path in [
-            "docs/nightly-on-the-queue.md",
-            "docs/testing.md",
-            "skills/rocm-cli-assistant/SKILL.md",
-        ] {
+        for path in ["docs/testing.md", "skills/rocm-cli-assistant/SKILL.md"] {
             assert_eq!(
                 select_with_readers(&[path.to_string()], &reader_graph()),
                 Selection::Packages(names(&["rocm", "xtask"])),
@@ -947,11 +943,11 @@ mod tests {
         let repo = dir.path();
         git_in(repo, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(repo.join("docs")).unwrap();
-        std::fs::write(repo.join("docs/nightly-on-the-queue.md"), "a\n").unwrap();
+        std::fs::write(repo.join("docs/testing.md"), "a\n").unwrap();
         git_in(repo, &["add", "."]);
         git_in(repo, &["commit", "-q", "-m", "base"]);
         git_in(repo, &["checkout", "-q", "-b", "topic"]);
-        std::fs::write(repo.join("docs/nightly-on-the-queue.md"), "b\n").unwrap();
+        std::fs::write(repo.join("docs/testing.md"), "b\n").unwrap();
         git_in(repo, &["commit", "-q", "-am", "doc"]);
 
         let printed = printed_selection(Some(repo), "main", &reader_graph()).expect("selection");
