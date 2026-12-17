@@ -356,7 +356,7 @@ pub(crate) fn runtimes(command: Option<RuntimesCommand>) -> Result<()> {
                     install_root: root,
                     runtime_id,
                     runtime_key,
-                    channel,
+                    channel: channel.map(|channel| channel.as_str().to_owned()),
                     replace,
                 },
             )?;

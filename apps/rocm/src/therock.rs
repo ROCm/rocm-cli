@@ -52,12 +52,12 @@ use self::resolve::{
     canonical_auto_select_needs_next_python, preview_pip_runtime, resolve_pip_runtime,
     resolve_tarball_artifact, unverified_torchaudio_note, wheel_runtime_composition,
 };
-pub(crate) use self::source::RuntimeVersionSelector;
 #[cfg(test)]
 use self::source::resolve_source;
+pub(crate) use self::source::{RuntimeVersionSelector, TheRockChannel};
 use self::source::{
-    SourceLayout, THEROCK_NEXT_NIGHTLY_FIRST_BUILD_DATE, TheRockChannel, gate_install_layout,
-    layout_serving, requested_source_layout,
+    SourceLayout, THEROCK_NEXT_NIGHTLY_FIRST_BUILD_DATE, gate_install_layout, layout_serving,
+    requested_source_layout,
 };
 pub(crate) use self::update::{
     RuntimeUpdatePlan, maybe_refresh_startup_update_check, recorded_python_version,

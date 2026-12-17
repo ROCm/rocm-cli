@@ -16,6 +16,7 @@ use super::version::{
     VersionStage, normalize_requested_build_date, parse_version, runtime_version_build_date,
 };
 use anyhow::{Result, bail};
+use clap::ValueEnum;
 use rocm_core::detect_host_gpu_diagnostics;
 
 const THEROCK_NIGHTLY_PIP_INDEX_BASE: &str = "https://rocm.nightlies.amd.com/whl-multi-arch";
@@ -52,9 +53,16 @@ const THEROCK_NEXT_LAYOUT_GENERATION: &str = "next-v1";
 /// cannot serve.
 pub(super) const THEROCK_NEXT_MIN_MAJOR: u32 = 10;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TheRockChannel {
+/// The ROCm SDK stream an install reads from.
+///
+/// Also the clap value enum behind `rocm install sdk --channel` and
+/// `rocm runtimes adopt --channel`, so the values those flags accept are the
+/// variants the install path itself matches on and cannot drift from them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub(crate) enum TheRockChannel {
+    /// The newest published ROCm SDK release.
     Release,
+    /// The newest nightly build of the ROCm SDK.
     Nightly,
 }
 
@@ -165,7 +173,7 @@ impl TheRockChannel {
         }
     }
 
-    pub(super) const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Release => "release",
             Self::Nightly => "nightly",
@@ -393,6 +401,27 @@ mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
     use crate::therock::test_support::family_for_test;
+
+    /// The two hand-written spellings of a channel (`parse` and `as_str`) agree
+    /// with the name the `--channel` flags accept, for every channel there is.
+    /// The flags' values come from the enum's own variants, so a channel added
+    /// without both spellings fails here rather than being listed by `--help`
+    /// and refused by the install.
+    #[test]
+    fn every_channel_the_flags_accept_is_one_the_install_path_parses() {
+        for channel in TheRockChannel::value_variants() {
+            let flag_name = channel
+                .to_possible_value()
+                .expect("no channel is hidden from the flags")
+                .get_name()
+                .to_owned();
+            assert_eq!(flag_name, channel.as_str());
+            assert_eq!(
+                TheRockChannel::parse(&flag_name).expect("the install path parses it"),
+                *channel
+            );
+        }
+    }
 
     /// Which layout serves a request, for every shape of request on both
     /// channels. A request with no pin reads the newest builds, which only the

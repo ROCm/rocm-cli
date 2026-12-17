@@ -108,6 +108,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
             approve_replacing_active_default,
         } => {
             let consents = SdkInstallConsents::resolve(yes, approve_replacing_active_default);
+            let channel = channel.as_str();
             let format_name = match format {
                 InstallFormat::Wheel => "wheel",
                 InstallFormat::Tarball => "tarball",
@@ -123,7 +124,7 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
             match therock::install_sdk(
                 &paths,
                 sdk_install_request(
-                    &channel,
+                    channel,
                     format_name,
                     prefix,
                     version_selector,

@@ -1472,7 +1472,7 @@ rocm runtimes rollback [--restart-services [--yes]]
 rocm runtimes uninstall <runtime-key> [--yes] [--dry-run]
 rocm runtimes import <manifest-file> [--replace]
 rocm runtimes adopt --python <path> [--root <path>] [--runtime-id ID]
-                    [--runtime-key KEY] [--channel LABEL] [--replace]
+                    [--runtime-key KEY] [--channel release|nightly] [--replace]
 ```
 
 `list` shows each runtime's version (with its build date when the version
