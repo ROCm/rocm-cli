@@ -398,6 +398,10 @@ fn probe_llama_cpp(e: &mut Examination) {
         return;
     };
     let capture = run(binary, &["--version"], Duration::from_secs(10));
+    record_llama_cpp_probe(e, binary, &capture);
+}
+
+fn record_llama_cpp_probe(e: &mut Examination, binary: &str, capture: &CommandCapture) {
     let body = format!("{}{}", capture.stdout, capture.stderr);
     if !capture.succeeded() && body.is_empty() {
         e.framework_notes.push(format!(
@@ -1262,13 +1266,16 @@ ctypes.WinDLL = Dll
     }
 }
 
-/// The notes a torch probe that printed nothing gets, driven over scripted
-/// captures so every way a run can end is reachable on every host (a real wait
-/// failure cannot be provoked, and the Windows job has no Linux interpreter to
-/// start).
+/// The notes a torch probe or a llama.cpp version probe that printed nothing
+/// gets, driven over scripted captures so every way a run can end is reachable
+/// on every host (a real wait failure cannot be provoked, and the Windows job
+/// has no Linux interpreter to start).
 #[cfg(test)]
 mod empty_probe_note_tests {
-    use super::{CommandCapture, CommandOutcome, empty_probe_note, record_pytorch_probe};
+    use super::{
+        CommandCapture, CommandOutcome, empty_probe_note, record_llama_cpp_probe,
+        record_pytorch_probe,
+    };
     use crate::examine::Examination;
 
     const NOT_STARTED: &str = "The torch probe interpreter could not be started.";
@@ -1350,5 +1357,56 @@ mod empty_probe_note_tests {
             vec![TIMED_OUT.to_owned(), "python stderr: last words".to_owned()]
         );
         assert_eq!(notes(CommandOutcome::WaitFailed), timed_out);
+    }
+
+    fn llama_capture(outcome: CommandOutcome, stdout: &str) -> CommandCapture {
+        CommandCapture::from_run(
+            vec!["llama-cli".to_owned(), "--version".to_owned()],
+            outcome,
+            None,
+            stdout.as_bytes().to_vec(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_failed_and_printed_nothing_reports_its_rc_and_claims_nothing() {
+        for (outcome, rc) in [
+            (CommandOutcome::Exited(2), 2),
+            (CommandOutcome::Signaled(Some(9)), -1),
+            (CommandOutcome::TimedOut, 124),
+            (CommandOutcome::WaitFailed, 124),
+            (CommandOutcome::NotFound, 127),
+        ] {
+            let untouched = Examination::default();
+            let mut e = Examination::default();
+            record_llama_cpp_probe(&mut e, "llama-cli", &llama_capture(outcome, ""));
+            assert_eq!(
+                e.framework_notes,
+                vec![format!("llama-cli --version exited rc={rc}")],
+                "{outcome:?}"
+            );
+            assert_eq!(e.framework, untouched.framework, "{outcome:?}");
+            assert_eq!(
+                e.framework_source, untouched.framework_source,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_failed_but_printed_something_still_answers() {
+        let mut e = Examination::default();
+        record_llama_cpp_probe(
+            &mut e,
+            "llama-cli",
+            &llama_capture(CommandOutcome::Exited(1), "version: 4000 (HIP)\n"),
+        );
+        assert_eq!(e.framework, "llama-cpp");
+        assert_eq!(e.framework_source, "path");
+        assert_eq!(e.framework_version, "version: 4000 (HIP)");
+        assert_eq!(e.framework_rocm_version, "GGML_HIP=ON");
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
     }
 }
