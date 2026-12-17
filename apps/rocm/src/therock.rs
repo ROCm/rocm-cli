@@ -23,6 +23,7 @@ mod source;
 #[cfg(test)]
 mod test_support;
 mod update;
+mod venv;
 mod version;
 mod wheel_plan;
 
@@ -44,8 +45,7 @@ pub(crate) use self::probe::{
 use self::process::{extract_tarball_and_discard_archive, progress_line, run_uv_progress_command};
 pub(crate) use self::python::NEXT_MANAGED_PYTHON_VERSION;
 use self::python::{
-    ensure_marked_uv_venv, managed_python_version, python_for_install, python_requirement,
-    python_requirement_for_version,
+    managed_python_version, python_for_install, python_requirement, python_requirement_for_version,
 };
 use self::resolve::{
     AggregateDeviceTarget, NO_DETECTED_TARGET_REASON, PipRuntimePlan,
@@ -63,6 +63,7 @@ pub(crate) use self::update::{
     RuntimeUpdatePlan, maybe_refresh_startup_update_check, recorded_python_version,
     render_update_json, render_update_report, runtime_update_check, runtime_update_plan,
 };
+use self::venv::ensure_marked_uv_venv;
 pub(crate) use self::version::runtime_version_display;
 use self::version::{
     parse_host_version, parse_version_for_ordering, runtime_version_build_date, version_relation,
@@ -473,7 +474,7 @@ fn install_wheel_runtime(
     // configuration. It asks what a real install would do instead and prints
     // that. A real install resolves, and so prepares, exactly as it always did.
     // It also prints the line naming the interpreter, once the decision is made.
-    let python = python_for_install(paths, python_requirement, dry_run)?;
+    let python = python_for_install(paths, python_requirement, dry_run, prefix.as_deref())?;
     let wheel_compatibility = python.wheel_compatibility()?;
     progress_line(format!(
         "Checking TheRock {} packages for this AMD GPU...",
@@ -552,13 +553,20 @@ fn install_wheel_runtime(
         &resolution.latest_version,
     );
     // Under the alignment opt-out an environment that already holds torch keeps it:
-    // the install then asks `uv` for the ROCm packages alone. Decided here, from the
-    // environment the install will run in, so the preview and the install name the
-    // same requirements.
+    // the install then asks `uv` for the ROCm packages alone. Only running the
+    // environment's Python can tell which torch it holds, and a preview runs nothing
+    // from the install folder, so a preview shows the full command and, where the
+    // venv may be reused, says it cannot tell; a real install asks here and again
+    // once the environment is prepared.
     let planned_env_python = venv_python_path(&install_root);
-    let planned_kept = kept_torch::kept_torch_stack(rocm_core::torch_alignment_disabled(), || {
-        kept_torch::installed_torch_stack(&planned_env_python)
-    });
+    let torch_alignment_disabled = rocm_core::torch_alignment_disabled();
+    let planned_kept = if dry_run {
+        None
+    } else {
+        kept_torch::kept_torch_stack(torch_alignment_disabled, || {
+            kept_torch::installed_torch_stack(&planned_env_python)
+        })
+    };
     let plan = WheelPlan {
         channel,
         version_selector,
@@ -575,14 +583,15 @@ fn install_wheel_runtime(
         torchaudio_pin: resolution.torchaudio_pin.as_ref(),
         no_wheel_warning: no_wheel_warning.as_deref(),
         stack: PlanStack::Resolved(ResolvedStack {
+            paths,
             compatibility_key: &resolution.package_versions.compatibility_key,
             install_root: &install_root,
             runtime_key: &runtime_key,
             package_specs: &wheel_composition.package_specs,
-            // A real install decides again once the environment is prepared (it may
-            // be recreated and lose its torch), and writes the one `torch_kept:` line
-            // then; a preview cannot know, so it prints the plan's.
-            kept_torch: if dry_run { planned_kept.as_ref() } else { None },
+            // A real install writes its one `torch_kept:` line once the environment
+            // is prepared (it may be recreated and lose its torch); a preview says
+            // what it could not tell.
+            torch_alignment_disabled,
             manifest_path: &manifest_path,
         }),
     };
@@ -1182,11 +1191,13 @@ fn runtime_key(
 }
 
 fn managed_runtime_root(paths: &AppPaths, format: &str, runtime_key: &str) -> PathBuf {
-    paths
-        .data_dir
-        .join("runtimes")
-        .join(format)
-        .join(runtime_key)
+    managed_format_root(paths, format).join(runtime_key)
+}
+
+/// The folder every managed runtime of `format` is created in, one per
+/// runtime key.
+fn managed_format_root(paths: &AppPaths, format: &str) -> PathBuf {
+    paths.data_dir.join("runtimes").join(format)
 }
 
 /// Where to build a runtime, resolved to its real location on disk first.
@@ -1221,10 +1232,36 @@ fn resolved_install_root(
 /// download cache, and `install_root`, marked as ROCm CLI's own when this is
 /// what creates it (so `rocm uninstall` may remove it later) and refused when
 /// it already holds something.
+///
+/// The protected-location check runs first and unconditionally, the same way
+/// the wheel path's venv-folder decision runs it before looking at the
+/// folder's contents: `install_root` here is the identical unmediated
+/// `--prefix` an `install sdk` can take for a wheel runtime, and a missing or
+/// empty folder at a protected path (`/root`, a fresh mount) is exactly as
+/// unsafe to extract an SDK into as a non-empty one would be to overwrite.
 fn prepare_tarball_install_root(paths: &AppPaths, install_root: &Path) -> Result<()> {
+    refuse_protected_tarball_install_root(install_root)?;
     fs::create_dir_all(paths.cache_dir.join("therock"))?;
     rocm_core::create_marked_root(install_root)?;
     ensure_tarball_install_target_is_clean(install_root)
+}
+
+/// The protected-location half of [`prepare_tarball_install_root`], checked
+/// on the path as given and again on where it really resolves
+/// (`venv::protected_install_root_candidate`, shared with the wheel path's
+/// identical check): a link inside the home folder can point into `/usr`,
+/// and the lexical check alone answers for the link, not for what an
+/// extraction through it would reach.
+fn refuse_protected_tarball_install_root(install_root: &Path) -> Result<()> {
+    if let Some((protected, why)) = venv::protected_install_root_candidate(install_root) {
+        bail!(
+            "refusing to extract the SDK into {}: {} is {}. Nothing was changed. Choose an empty folder with --prefix instead, for example `rocm install sdk --prefix <empty-folder>`",
+            install_root.display(),
+            protected.display(),
+            why.describe()
+        );
+    }
+    Ok(())
 }
 
 /// Refuses to extract a tarball into a root that already holds a payload.
@@ -2041,6 +2078,39 @@ mod tests {
         assert!(
             !existing.join(rocm_core::ROCM_CLI_ROOT_MARKER).exists(),
             "an existing install folder was marked"
+        );
+    }
+
+    /// A protected path is refused before anything is created in it, whether
+    /// the folder already exists or not: `prepare_tarball_install_root` must
+    /// not call `create_marked_root` (which would create and mark the folder)
+    /// over a path like `/root` or something under it. Mirrors the venv
+    /// path's `venv_rebuild_refuses_a_protected_location_that_does_not_exist_yet`.
+    #[test]
+    #[cfg(unix)]
+    fn tarball_install_refuses_a_protected_location_that_does_not_exist_yet() {
+        let base = tempfile::tempdir().expect("scratch dir");
+        let paths = AppPaths {
+            config_dir: base.path().join("config"),
+            data_dir: base.path().join("data"),
+            cache_dir: base.path().join("cache"),
+        };
+
+        let missing = Path::new("/root/rocm-cli-test-tarball-missing-child-xyz");
+        assert!(!missing.exists(), "the test assumes this path is absent");
+        let error = prepare_tarball_install_root(&paths, missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                ": /root/rocm-cli-test-tarball-missing-child-xyz is a protected system location"
+            ),
+            "a missing folder under a protected root must still be refused: {error}"
+        );
+        assert!(error.contains("Nothing was changed"), "{error}");
+        assert!(
+            !missing.exists(),
+            "a refused protected location must not be created"
         );
     }
 
