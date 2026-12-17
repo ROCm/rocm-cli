@@ -452,6 +452,10 @@ pub struct AppState {
     /// initialized to `Instant::now()` so a check is due immediately after
     /// startup.
     pub(crate) update_check_due_at: std::time::Instant,
+    /// When the in-flight `home-update-check` job is abandoned: set when it is
+    /// spawned, read by `app::update_check::refresh_update_status`, which kills
+    /// a job still running past it. `None` while no check is in flight.
+    pub(crate) update_check_deadline: Option<std::time::Instant>,
 }
 
 /// A pending `/provider` switch edge: the `target` backend plus the `previous`
@@ -571,6 +575,7 @@ impl AppState {
             update_status: UpdateStatus::Unknown,
             update_status_pending: false,
             update_check_due_at: std::time::Instant::now(),
+            update_check_deadline: None,
         }
     }
 

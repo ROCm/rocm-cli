@@ -554,6 +554,7 @@ pub(in crate::ui) mod tests {
             update_status: crate::app::UpdateStatus::Unknown,
             update_status_pending: false,
             update_check_due_at: std::time::Instant::now(),
+            update_check_deadline: None,
         }
     }
 
