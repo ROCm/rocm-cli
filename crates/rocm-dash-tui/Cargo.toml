@@ -44,11 +44,11 @@ http = "1"
 # Rig — the chat agent backend. Pinned EXACT, default features OFF so the
 # optional `epub` (GPL-3.0) and other heavy/GPL deps stay out (crate is
 # MIT-clean). Only the minimal OpenAI provider feature is enabled. reqwest
-# 0.13 arrives transitively here (TUI crate only); collectors keep 0.12.
+# 0.13 arrives transitively here, the same version the collectors crate uses.
 rig = { package = "rig-core", version = "=0.38.1", default-features = false, features = ["reqwest", "rustls"] }
 # Direct reqwest for the in-TUI local-engine `/v1/models` query. Pinned to the
-# same 0.13 line Rig already pulls in (TUI crate only) so the tree keeps one
-# reqwest version; `json` for response parsing, `rustls-tls` to match Rig's stack.
+# same 0.13 line Rig already pulls in so the tree keeps one reqwest version;
+# `json` for response parsing, `rustls` to match Rig's stack.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 # Only `client.rs`'s `#[cfg(windows)]` arm uses it: the in-process metrics
