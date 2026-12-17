@@ -1392,9 +1392,10 @@ Feature: Model serving
   # spawned, so what is planted is the record of the earlier launch (live process,
   # still `starting`) and the log that launch left. The planted process is a real
   # `sleep` that ends while the wait is still probing, so the death, the settling
-  # and the failure text are the shipped code. A `--wait` notices the end only
-  # when the pass it is in finishes (one 45 s readiness budget,
-  # `READINESS_WAIT` in the same file), so this takes about that long.
+  # and the failure text are the shipped code. A `--wait` notices the end within
+  # about one poll interval of it happening (ROCMAI-482's liveness check, sampled
+  # every 250 ms against the 45 s readiness budget, `READINESS_WAIT` in
+  # `service_launch/readiness.rs`) rather than only once that budget runs out.
   @id:serve-wait-on-reused-server-names-no-cause @requires-no-gpu @requires-os:linux
   Scenario: serve-75 - A --wait on an already-running server that dies of a GPU fault names no cause and keeps the timeout advice
     Given a live managed vLLM serve is already running and its engine will die of a GPU fault

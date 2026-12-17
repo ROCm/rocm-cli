@@ -363,6 +363,44 @@ async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
     );
 }
 
+#[when("a tool-using client calls the examine tool through the supervisor")]
+async fn client_calls_supervisor_examine_tool(world: &mut E2eWorld) {
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.args(["mcp-call", "examine"]);
+    world.isolate_cmd(&mut command);
+    let output = command
+        .output()
+        .expect("failed to run rocmd mcp-call examine");
+    world.cli_rc = output.status.code();
+    world.cli_output = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+    world.cli_other_output = Some(String::from_utf8_lossy(&output.stderr).into_owned());
+}
+
+#[then("the supervisor answers with the full report and no error")]
+async fn assert_supervisor_examine_tool_answers_with_the_report(world: &mut E2eWorld) {
+    let stdout = world.cli_output.as_ref().expect("no tool call was made");
+    let stderr = world.cli_other_output.as_deref().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "rocmd mcp-call examine failed:\n{stdout}\n{stderr}"
+    );
+    let reply: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|error| panic!("the tool reply is not JSON ({error}):\n{stdout}"));
+    let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+    assert_eq!(
+        reply["isError"],
+        serde_json::Value::Bool(false),
+        "the examine tool reported an error instead of the report:\n{text}"
+    );
+    // `driver_status` is a line only the full report has, and the key a client
+    // reads the driver from, so an answer without it is not the report.
+    assert!(
+        field_value(text, "driver_status").is_some(),
+        "the examine tool's text is not the CLI's full report:\n{text}"
+    );
+}
+
 #[then("the plan's repo version is a concrete version, not a shell placeholder")]
 async fn assert_driver_plan_repo_version_resolved(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
@@ -1768,6 +1806,39 @@ async fn machine_with_kfd_and_no_module_list(world: &mut E2eWorld) {
 async fn assert_kfd_loaded(world: &mut E2eWorld) {
     let json = parsed_json(world);
     assert_eq!(json["amdkfd_loaded"], serde_json::json!(true), "{json:#}");
+}
+
+/// A simulated host root whose `/etc/modprobe.d` holds one file with a real
+/// `blacklist amdgpu` line and one whose only line is `blacklistamdgpu`, which
+/// modprobe does not read as a directive. A `lsmod` that fails and an empty
+/// root leave the module list out of it.
+#[given("a machine whose modprobe configuration has a real blacklist and a malformed one")]
+async fn machine_with_real_and_malformed_amdgpu_blacklists(world: &mut E2eWorld) {
+    let host = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    let dir = host.join("etc/modprobe.d");
+    std::fs::create_dir_all(&dir).expect("failed to create planted /etc/modprobe.d");
+    std::fs::write(dir.join("real.conf"), "blacklist amdgpu\n").expect("failed to plant real.conf");
+    std::fs::write(dir.join("malformed.conf"), "blacklistamdgpu\n")
+        .expect("failed to plant malformed.conf");
+    put_fake_executables_on_path(world, &[("lsmod", "#!/bin/sh\nexit 1\n")]);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host.into_os_string()));
+}
+
+#[then("the inspection reports amdgpu as blacklisted only in the file with the real blacklist")]
+async fn assert_only_real_blacklist_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    assert_eq!(
+        json["amdgpu_blacklisted_in"],
+        serde_json::json!(["/etc/modprobe.d/real.conf"]),
+        "{json:#}"
+    );
 }
 
 #[then("the inspection reports kfd as not loaded")]
@@ -3512,15 +3583,15 @@ async fn assert_both_report_the_hardware_line_cpu(world: &mut E2eWorld) {
 }
 
 #[then(
-    "the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor"
+    "on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd"
 )]
-async fn assert_only_the_summary_reports_the_cpu_on_wsl(world: &mut E2eWorld) {
+async fn assert_both_report_the_planted_amd_cpu_on_wsl(world: &mut E2eWorld) {
     assert_eq!(
         cpu_answers(world),
         (
             Some(PLANTED_AMD_CPU_MODEL.to_owned()),
-            String::new(),
-            "unknown".to_owned(),
+            PLANTED_AMD_CPU_MODEL.to_owned(),
+            "amd".to_owned(),
             true
         ),
         "(summary.cpu, cpu_model, cpu_vendor, is_wsl)"
