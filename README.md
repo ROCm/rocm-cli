@@ -1149,9 +1149,10 @@ When it finishes, `install sdk` ends with a short summary: the ROCm SDK version
 and GPU target it installed, that this is now the active runtime, and the next
 command to run. Anything the install did to your machine that the summary alone
 would not tell you, such as leaving in place a PyTorch you asked it to keep or
-linking a library for WSL, is printed before the summary. Pass `--verbose` to also print the install's details: where the
-packages came from, the resolved package list, and the folders and manifest it
-wrote. `--dry-run` prints the whole plan, with or without `--verbose`.
+linking a library for WSL, is printed before the summary. Pass `--verbose` to
+also print the install's details: where the packages came from, the resolved
+package list, and the folders and manifest it wrote. `--dry-run` prints the
+whole plan, with or without `--verbose`.
 
 To remove ROCm CLI and what it manages, see
 [Logs and cleanup](#logs-and-cleanup).
