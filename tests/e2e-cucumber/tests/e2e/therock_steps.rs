@@ -2923,11 +2923,9 @@ const ROCM_10_PREVIEW: [&str; 11] = [
 /// Runs `args` and leaves the scenario's environment in place, which a run
 /// otherwise consumes, so the same command can be tried again.
 async fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> i32 {
-    let env = world.command_env.clone();
-    let removed = world.command_env_remove.clone();
+    let saved = world.save_scenario_env();
     let rc = preview(world, args).await;
-    world.command_env = env;
-    world.command_env_remove = removed;
+    world.restore_scenario_env(saved);
     rc
 }
 
@@ -2942,14 +2940,6 @@ fn certificate_bundle(world: &E2eWorld) -> std::ffi::OsString {
 
 fn uv_log(world: &E2eWorld) -> String {
     std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default()
-}
-
-fn output_and_errors(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        stdout(world),
-        world.cli_stderr.as_deref().unwrap_or_default()
-    )
 }
 
 #[when(
@@ -2968,7 +2958,7 @@ async fn install_again_with_ssl_cert_file(world: &mut E2eWorld) {
 
 #[then("the failure names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do")]
 async fn failure_names_the_certificate_variables(world: &mut E2eWorld) {
-    let out = output_and_errors(world);
+    let out = world.stdout_and_stderr();
     let failed = out
         .find("uv python install")
         .unwrap_or_else(|| panic!("the failure does not name the uv step that failed:\n{out}"));
@@ -3009,9 +2999,9 @@ async fn second_install_got_past_the_certificate_check(world: &mut E2eWorld) {
     assert!(
         log.lines().any(|run| run.starts_with("python find ")),
         "the second install never got past `uv python install`:\n{log}\n{}",
-        output_and_errors(world)
+        world.stdout_and_stderr()
     );
-    let out = output_and_errors(world);
+    let out = world.stdout_and_stderr();
     assert!(
         !out.contains("UnknownIssuer"),
         "the second install still reports the certificate failure:\n{out}"
@@ -3028,7 +3018,7 @@ async fn try_preview_pinned_keeping_env(world: &mut E2eWorld) {
 async fn preview_again_with(world: &mut E2eWorld, variable: &'static str) {
     world.command_env.push((variable, "true".into()));
     let rc = run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
-    assert!(rc == 0, "{}", output_and_errors(world));
+    assert!(rc == 0, "{}", world.stdout_and_stderr());
 }
 
 #[when("the user previews again with UV_SYSTEM_CERTS set to true")]
@@ -3043,7 +3033,7 @@ async fn preview_again_with_uv_native_tls(world: &mut E2eWorld) {
 
 #[then("the failure names UV_NATIVE_TLS as the variable for an older uv")]
 async fn failure_names_the_older_uv_variable(world: &mut E2eWorld) {
-    let out = output_and_errors(world);
+    let out = world.stdout_and_stderr();
     assert!(
         out.contains("older than 0.11: UV_NATIVE_TLS=true"),
         "the failure does not name UV_NATIVE_TLS for an older uv:\n{out}"
@@ -3054,7 +3044,7 @@ async fn failure_names_the_older_uv_variable(world: &mut E2eWorld) {
     "the failure says the ROCm package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict"
 )]
 async fn failure_is_a_certificate_failure_not_a_conflict(world: &mut E2eWorld) {
-    let out = output_and_errors(world);
+    let out = world.stdout_and_stderr();
     assert!(
         out.contains("could not read the ROCm") && out.contains("package metadata"),
         "the failure does not say the metadata could not be read:\n{out}"
@@ -3068,7 +3058,7 @@ async fn failure_is_a_certificate_failure_not_a_conflict(world: &mut E2eWorld) {
 
 #[then("the failure does not suggest another channel or format")]
 async fn failure_does_not_suggest_another_channel_or_format(world: &mut E2eWorld) {
-    let out = output_and_errors(world);
+    let out = world.stdout_and_stderr();
     assert!(
         !out.contains("No complete compatible package stack") && !out.contains("--channel"),
         "a certificate failure was answered with channel or format advice:\n{out}"
@@ -3087,8 +3077,8 @@ async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
         "uv should have been asked to compile twice and for nothing else:\n{log}"
     );
     assert!(
-        !output_and_errors(world).contains("UnknownIssuer"),
+        !world.stdout_and_stderr().contains("UnknownIssuer"),
         "the second preview still reports the certificate failure:\n{}",
-        output_and_errors(world)
+        world.stdout_and_stderr()
     );
 }

@@ -35,6 +35,26 @@ pub fn reports_untrusted_certificate(text: &str) -> bool {
         .contains("invalid peer certificate: unknownissuer")
 }
 
+/// The opening words of `client`'s guidance. [`untrusted_certificate_guidance`]
+/// starts with them and [`carries_untrusted_certificate_guidance`] looks for
+/// them, so the two cannot drift apart.
+const fn guidance_opening(client: CertificateClient) -> &'static str {
+    match client {
+        CertificateClient::Uv => "uv could not verify a server's certificate (UnknownIssuer).",
+        CertificateClient::RocmCli => {
+            "The ROCm CLI could not verify the server's certificate (UnknownIssuer)."
+        }
+    }
+}
+
+/// Whether `text` already contains the guidance of either client, so a caller
+/// that relays a failure text does not append a second copy.
+pub fn carries_untrusted_certificate_guidance(text: &str) -> bool {
+    [CertificateClient::Uv, CertificateClient::RocmCli]
+        .into_iter()
+        .any(|client| text.contains(guidance_opening(client)))
+}
+
 /// Instructions for trusting the organization's root certificate, for `client`.
 ///
 /// `windows` selects PowerShell syntax over `export`; it is a parameter so
@@ -51,9 +71,14 @@ pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) 
             "  export UV_SYSTEM_CERTS=true",
         )
     };
+    let opening = guidance_opening(client);
+    let first_line = match client {
+        CertificateClient::Uv => format!("{opening} A proxy or security product on your"),
+        CertificateClient::RocmCli => format!("{opening} A proxy or security"),
+    };
     let lines = match client {
         CertificateClient::Uv => vec![
-            "uv could not verify a server's certificate (UnknownIssuer). A proxy or security product on your",
+            first_line.as_str(),
             "network is probably re-signing HTTPS traffic with its own root certificate. Run the command again",
             "with one of these set.",
             "",
@@ -66,7 +91,7 @@ pub fn untrusted_certificate_guidance(client: CertificateClient, windows: bool) 
             system_store_line,
         ],
         CertificateClient::RocmCli => vec![
-            "The ROCm CLI could not verify the server's certificate (UnknownIssuer). A proxy or security",
+            first_line.as_str(),
             "product on your network is probably re-signing HTTPS traffic with its own root certificate.",
             "",
             "Add your organization's root certificate to the operating system's certificate store, or run the",
@@ -175,6 +200,26 @@ mod tests {
             assert!(!text.contains("UV_NATIVE_TLS"), "windows={windows}");
             assert_eq!(text.contains("export "), !windows, "windows={windows}");
         }
+    }
+
+    #[test]
+    fn the_guidance_check_recognises_each_clients_own_guidance_and_nothing_else() {
+        for client in [CertificateClient::Uv, CertificateClient::RocmCli] {
+            for windows in [false, true] {
+                let guided = format!(
+                    "failed\n\n{}",
+                    untrusted_certificate_guidance(client, windows)
+                );
+                assert!(
+                    carries_untrusted_certificate_guidance(&guided),
+                    "{client:?} windows={windows}"
+                );
+            }
+        }
+        assert!(!carries_untrusted_certificate_guidance(UV_CHAIN));
+        assert!(!carries_untrusted_certificate_guidance(
+            "tls connection init failed: invalid peer certificate: UnknownIssuer"
+        ));
     }
 
     #[test]

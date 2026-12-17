@@ -540,6 +540,39 @@ impl Default for E2eWorld {
     }
 }
 
+/// What [`E2eWorld::save_scenario_env`] set aside.
+pub struct SavedScenarioEnv {
+    set: Vec<(&'static str, std::ffi::OsString)>,
+    removed: Vec<&'static str>,
+}
+
+impl E2eWorld {
+    /// The last command's stdout, a newline, then its stderr; an output that was
+    /// not recorded reads as empty.
+    pub fn stdout_and_stderr(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.cli_output.as_deref().unwrap_or_default(),
+            self.cli_stderr.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// Sets aside `command_env` and `command_env_remove`, which a run consumes,
+    /// so [`Self::restore_scenario_env`] can give them back and the same command
+    /// can be tried again.
+    pub fn save_scenario_env(&self) -> SavedScenarioEnv {
+        SavedScenarioEnv {
+            set: self.command_env.clone(),
+            removed: self.command_env_remove.clone(),
+        }
+    }
+
+    pub fn restore_scenario_env(&mut self, saved: SavedScenarioEnv) {
+        self.command_env = saved.set;
+        self.command_env_remove = saved.removed;
+    }
+}
+
 impl E2eWorld {
     /// The scenario's managed-service directory and its name: the two values
     /// [`chat_failure_report`] needs from the world. The directory is empty when

@@ -57,9 +57,10 @@ use super::uv_access::{
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, CertificateClient, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token,
-    find_uv_binary, normalize_therock_family, reports_untrusted_certificate, runtime_is_windows,
-    uv_command_env, with_untrusted_certificate_guidance,
+    AppPaths, CertificateClient, carries_untrusted_certificate_guidance, detect_host_gfx_target,
+    ensure_uv_binary, extract_first_gfx_token, find_uv_binary, normalize_therock_family,
+    reports_untrusted_certificate, runtime_is_windows, uv_command_env,
+    with_untrusted_certificate_guidance,
 };
 use std::io::Write;
 use std::path::Path;
@@ -786,8 +787,9 @@ fn resolve_pip_runtime_plan(
         SourceLayout::Canonical => format!("canonical-wheel-root-{}", channel.as_str()),
         SourceLayout::Next => format!("next-wheel-root-{}", channel.as_str()),
     };
-    let root_html =
-        download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)?.text;
+    let root_html = download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)
+        .map_err(|error| guide_index_fetch_failure(error, channel, &source.wheel_index))?
+        .text;
     validate_aggregate_index_layout(&root_html).with_context(|| {
         format!(
             "failed to resolve TheRock {} wheel runtime from canonical source {}",
@@ -826,11 +828,14 @@ fn resolve_pip_runtime_plan(
         download_timeout_secs,
         &uv,
     )
-    .map_err(|error| {
-        let message =
-            wheel_resolution_failure_message(channel, &source.index_url, &format!("{error:#}"));
-        error.context(message)
-    })
+    .map_err(|error| wheel_resolution_error(error, channel, &source.index_url))
+}
+
+fn wheel_resolution_headline(channel: TheRockChannel, index_url: &str) -> String {
+    format!(
+        "failed to resolve TheRock {} wheel runtime from canonical source {index_url}",
+        channel.as_str()
+    )
 }
 
 /// A certificate failure gets no channel or format hint: neither clears it.
@@ -839,14 +844,60 @@ fn wheel_resolution_failure_message(
     index_url: &str,
     chain_text: &str,
 ) -> String {
-    let headline = format!(
-        "failed to resolve TheRock {} wheel runtime from canonical source {index_url}",
-        channel.as_str()
-    );
+    let headline = wheel_resolution_headline(channel, index_url);
     if reports_untrusted_certificate(chain_text) {
         return headline;
     }
     format!("{headline}\n\n{}", canonical_wheel_resolution_hint(channel))
+}
+
+/// A certificate failure of the CLI's own index fetch, flattened so the
+/// guidance comes last. `None` for any other failure, and for one that already
+/// carries guidance, as a `uv` failure does.
+fn rocm_cli_certificate_failure(chain_text: &str, headline: &str) -> Option<anyhow::Error> {
+    if !reports_untrusted_certificate(chain_text)
+        || carries_untrusted_certificate_guidance(chain_text)
+    {
+        return None;
+    }
+    Some(anyhow::anyhow!(
+        "{}",
+        with_untrusted_certificate_guidance(
+            format!("{headline}: {chain_text}"),
+            chain_text,
+            CertificateClient::RocmCli,
+        )
+    ))
+}
+
+fn wheel_resolution_error(
+    error: anyhow::Error,
+    channel: TheRockChannel,
+    index_url: &str,
+) -> anyhow::Error {
+    let chain_text = format!("{error:#}");
+    rocm_cli_certificate_failure(&chain_text, &wheel_resolution_headline(channel, index_url))
+        .unwrap_or_else(|| {
+            error.context(wheel_resolution_failure_message(
+                channel,
+                index_url,
+                &chain_text,
+            ))
+        })
+}
+
+/// The fetch made before the resolution above gets the same treatment for a
+/// certificate failure and is otherwise returned unchanged.
+fn guide_index_fetch_failure(
+    error: anyhow::Error,
+    channel: TheRockChannel,
+    index_url: &str,
+) -> anyhow::Error {
+    rocm_cli_certificate_failure(
+        &format!("{error:#}"),
+        &wheel_resolution_headline(channel, index_url),
+    )
+    .unwrap_or(error)
 }
 
 /// `include_devel` reaches this far because version resolution, not only install
@@ -2205,6 +2256,121 @@ mod tests {
                  https://example.test/simple\n\n{}",
                 canonical_wheel_resolution_hint(TheRockChannel::Nightly)
             )
+        );
+    }
+
+    const INDEX_URL: &str = "https://example.test/simple";
+    const UREQ_CERTIFICATE_TEXT: &str = "failed to GET https://example.test/simple/rocm/: \
+         tls connection init failed: invalid peer certificate: UnknownIssuer";
+
+    fn rocm_cli_guidance() -> String {
+        rocm_core::untrusted_certificate_guidance(CertificateClient::RocmCli, cfg!(windows))
+    }
+
+    #[test]
+    fn a_certificate_failure_of_the_clis_own_fetch_ends_with_the_cli_guidance() {
+        let error = wheel_resolution_error(
+            anyhow::anyhow!(UREQ_CERTIFICATE_TEXT),
+            TheRockChannel::Release,
+            INDEX_URL,
+        );
+        let message = format!("{error:#}");
+
+        assert!(
+            message.starts_with("failed to resolve TheRock"),
+            "{message}"
+        );
+        assert!(message.contains(UREQ_CERTIFICATE_TEXT), "{message}");
+        assert!(
+            message.ends_with(&rocm_cli_guidance()),
+            "the guidance must come last: {message}"
+        );
+        assert!(message.contains("SSL_CERT_FILE"), "{message}");
+        assert!(!message.contains("UV_SYSTEM_CERTS"), "{message}");
+        assert!(!message.contains("--channel"), "{message}");
+        assert!(
+            !message.contains("No complete compatible package stack"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_certificate_failure_that_already_carries_uv_guidance_gets_it_once() {
+        let uv_failure = rocm_core::with_untrusted_certificate_guidance(
+            "could not read the ROCm X package metadata from the package index: \
+             Caused by: invalid peer certificate: UnknownIssuer"
+                .to_owned(),
+            "invalid peer certificate: UnknownIssuer",
+            CertificateClient::Uv,
+        );
+        let error = wheel_resolution_error(
+            anyhow::anyhow!("{uv_failure}"),
+            TheRockChannel::Release,
+            INDEX_URL,
+        );
+        let message = format!("{error:#}");
+
+        assert!(
+            message.starts_with("failed to resolve TheRock"),
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches("could not verify a server's certificate")
+                .count(),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("The ROCm CLI could not verify"),
+            "{message}"
+        );
+        assert!(message.contains("UV_SYSTEM_CERTS"), "{message}");
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_certificate_one_is_only_given_the_usual_context() {
+        let error = wheel_resolution_error(
+            anyhow::anyhow!("No solution found when resolving dependencies"),
+            TheRockChannel::Nightly,
+            INDEX_URL,
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "{}: No solution found when resolving dependencies",
+                wheel_resolution_failure_message(
+                    TheRockChannel::Nightly,
+                    INDEX_URL,
+                    "No solution found when resolving dependencies"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn the_earlier_index_fetch_gets_the_cli_guidance_for_a_certificate_failure_only() {
+        let guided = guide_index_fetch_failure(
+            anyhow::anyhow!(UREQ_CERTIFICATE_TEXT),
+            TheRockChannel::Release,
+            INDEX_URL,
+        );
+        let message = format!("{guided:#}");
+        assert!(
+            message.starts_with("failed to resolve TheRock"),
+            "{message}"
+        );
+        assert!(message.ends_with(&rocm_cli_guidance()), "{message}");
+        assert!(!message.contains("UV_SYSTEM_CERTS"), "{message}");
+
+        let plain = guide_index_fetch_failure(
+            anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/"),
+            TheRockChannel::Release,
+            INDEX_URL,
+        );
+        assert_eq!(
+            format!("{plain:#}"),
+            "HTTP 404 while fetching https://example.test/simple/"
         );
     }
 

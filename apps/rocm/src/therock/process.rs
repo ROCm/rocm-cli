@@ -7,6 +7,11 @@
 //! bounded waits, the progress-line output with its `--json` suppression
 //! guard, and unpacking the SDK tarball.
 //!
+//! `run_uv_capturing_stderr` runs a `uv` command with its stderr piped, keeps
+//! the tail of it (optionally mirroring it live) so a failure carries its
+//! cause, and appends the guidance for an untrusted certificate when that
+//! stderr reports one.
+//!
 //! Depends on the sibling `io` module for scratch directories; nothing in
 //! `io` depends on this one.
 
@@ -323,12 +328,27 @@ pub(super) fn run_uv_progress_command(
     for (key, value) in &uv_command_env(paths) {
         command.env(key, value);
     }
+    run_uv_progress(command, Stdio::inherit(), true, context_text)
+}
+
+fn run_uv_progress(
+    command: Command,
+    stdout: Stdio,
+    mirror: bool,
+    context_text: &str,
+) -> Result<()> {
     run_uv_capturing_stderr(
         command,
-        Stdio::inherit(),
-        true,
+        stdout,
+        mirror,
         "failed to launch uv",
-        |status, _| format!("{context_text}: uv exited with status {status}"),
+        |status, detail| {
+            if detail.is_empty() {
+                format!("{context_text}: uv exited with status {status}")
+            } else {
+                format!("{context_text}: uv exited with status {status}: {detail}")
+            }
+        },
     )
 }
 
@@ -380,6 +400,8 @@ pub(super) fn run_uv_capturing_stderr(
     let reader_tail = Arc::clone(&tail);
     let mirror_failed = Arc::new(AtomicBool::new(false));
     let reader_mirror_failed = Arc::clone(&mirror_failed);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let reader_abandoned = Arc::clone(&abandoned);
     thread::spawn(move || {
         copy_and_keep_tail(
             stderr,
@@ -387,11 +409,14 @@ pub(super) fn run_uv_capturing_stderr(
             STDERR_TAIL_BYTES,
             &reader_tail,
             &reader_mirror_failed,
+            &reader_abandoned,
         );
         let _ = finished.send(());
     });
     let status = child.wait().context("failed to wait for uv")?;
-    let _ = reader_done.recv_timeout(STDERR_DRAIN_GRACE);
+    if reader_done.recv_timeout(STDERR_DRAIN_GRACE) == Err(mpsc::RecvTimeoutError::Timeout) {
+        abandoned.store(true, Ordering::SeqCst);
+    }
     if status.success() {
         return Ok(());
     }
@@ -420,17 +445,28 @@ fn failure_detail(mirrored: bool, mirror_failed: bool, tail: &str) -> &str {
 /// abandoned has still published what it read. The mirror gets whole UTF-8
 /// characters only, since a Windows console refuses anything else. A failed
 /// mirror write stops the mirroring, not the reading, and sets `mirror_failed`:
-/// a closed terminal must not cost the failure its cause.
+/// a closed terminal must not cost the failure its cause. Once `abandoned` is
+/// set the caller has stopped waiting, so nothing more is mirrored, but the
+/// reading goes on to keep the pipe drained. A read error ends the reading, is
+/// appended to the tail and sets `mirror_failed`, since the mirror never showed it.
 fn copy_and_keep_tail<R: Read, W: Write>(
     mut reader: R,
     mut mirror: Option<W>,
     cap: usize,
     tail: &Mutex<Vec<u8>>,
     mirror_failed: &AtomicBool,
+    abandoned: &AtomicBool,
 ) {
     let write_mirror = |sink: &mut W, bytes: &[u8]| {
         !bytes.is_empty()
+            && !abandoned.load(Ordering::SeqCst)
             && with_sigpipe_ignored(|| sink.write_all(bytes).and_then(|()| sink.flush())).is_err()
+    };
+    let keep = |bytes: &[u8]| {
+        let mut kept = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.extend_from_slice(bytes);
+        let excess = kept.len().saturating_sub(cap);
+        kept.drain(..excess);
     };
     let mut carry = Utf8Carry::default();
     let mut chunk = [0_u8; 8192];
@@ -439,7 +475,11 @@ fn copy_and_keep_tail<R: Read, W: Write>(
             Ok(0) => break,
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                keep(format!("failed to read uv output: {error}\n").as_bytes());
+                mirror_failed.store(true, Ordering::SeqCst);
+                break;
+            }
         };
         let bytes = &chunk[..read];
         if let Some(sink) = mirror.as_mut()
@@ -448,10 +488,7 @@ fn copy_and_keep_tail<R: Read, W: Write>(
             mirror = None;
             mirror_failed.store(true, Ordering::SeqCst);
         }
-        let mut kept = tail.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.extend_from_slice(bytes);
-        let excess = kept.len().saturating_sub(cap);
-        kept.drain(..excess);
+        keep(bytes);
     }
     if let Some(sink) = mirror.as_mut()
         && write_mirror(sink, &carry.finish())
@@ -853,7 +890,14 @@ mod tests {
 
     fn keep_tail(reader: &[u8], cap: usize) -> String {
         let tail = Mutex::new(Vec::new());
-        copy_and_keep_tail(reader, None::<Vec<u8>>, cap, &tail, &AtomicBool::new(false));
+        copy_and_keep_tail(
+            reader,
+            None::<Vec<u8>>,
+            cap,
+            &tail,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        );
         String::from_utf8(tail.into_inner().unwrap()).unwrap()
     }
 
@@ -904,6 +948,7 @@ mod tests {
             Some(SharedSink(&mirror)),
             1024,
             &tail,
+            &AtomicBool::new(false),
             &AtomicBool::new(false),
         );
 
@@ -966,7 +1011,14 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into_iter(),
         );
-        copy_and_keep_tail(reader, Some(Utf8OnlySink(&mirror)), 1024, &tail, &failed);
+        copy_and_keep_tail(
+            reader,
+            Some(Utf8OnlySink(&mirror)),
+            1024,
+            &tail,
+            &failed,
+            &AtomicBool::new(false),
+        );
         (
             mirror.into_inner(),
             tail.into_inner().unwrap(),
@@ -1010,10 +1062,68 @@ mod tests {
             1024,
             &tail,
             &failed,
+            &AtomicBool::new(false),
         );
 
         assert_eq!(tail.into_inner().unwrap(), b"first\nsecond\n");
         assert!(failed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_abandoned_reader_mirrors_nothing_more_but_keeps_draining_into_the_tail() {
+        let mirror = std::cell::RefCell::new(Vec::new());
+        let tail = Mutex::new(Vec::new());
+        let failed = AtomicBool::new(false);
+        copy_and_keep_tail(
+            &b"late line\n"[..],
+            Some(SharedSink(&mirror)),
+            1024,
+            &tail,
+            &failed,
+            &AtomicBool::new(true),
+        );
+
+        assert!(
+            mirror.into_inner().is_empty(),
+            "an abandoned reader must not write to the mirror"
+        );
+        assert_eq!(tail.into_inner().unwrap(), b"late line\n");
+        assert!(!failed.load(Ordering::SeqCst));
+    }
+
+    /// Yields one chunk, then fails.
+    struct ErroringReader(bool);
+
+    impl Read for ErroringReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 {
+                return Err(std::io::Error::other("pipe went away"));
+            }
+            self.0 = true;
+            buf[..6].copy_from_slice(b"first\n");
+            Ok(6)
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_appended_to_the_tail_and_makes_the_detail_visible() {
+        let tail = Mutex::new(Vec::new());
+        let failed = AtomicBool::new(false);
+        copy_and_keep_tail(
+            ErroringReader(false),
+            None::<Vec<u8>>,
+            1024,
+            &tail,
+            &failed,
+            &AtomicBool::new(false),
+        );
+
+        let kept = String::from_utf8(tail.into_inner().unwrap()).unwrap();
+        assert_eq!(kept, "first\nfailed to read uv output: pipe went away\n");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "a mirrored run must show the kept tail when the read failed"
+        );
     }
 
     #[test]
@@ -1122,6 +1232,41 @@ mod tests {
         let message = run_failing_uv("uv-plain-failure", "echo boom >&2", false);
         assert!(message.ends_with(": boom"), "{message}");
         assert!(!message.contains("SSL_CERT_FILE"), "{message}");
+    }
+
+    #[cfg(unix)]
+    fn run_failing_uv_progress(label: &str, script_body: &str, mirror: bool) -> String {
+        let (root, _paths) = test_paths(label);
+        fs::create_dir_all(&root).unwrap();
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\n{script_body}\nexit 1\n"),
+        )
+        .unwrap();
+        let error = run_uv_progress(Command::new(&uv), Stdio::null(), mirror, "install step")
+            .expect_err("a uv that exits 1 must fail");
+        let _ = fs::remove_dir_all(&root);
+        format!("{error:#}")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_progress_run_whose_stderr_was_not_mirrored_carries_it_in_the_error() {
+        let message = run_failing_uv_progress("uv-progress-kept-stderr", "echo boom >&2", false);
+        assert!(
+            message.starts_with("install step: uv exited with status"),
+            "{message}"
+        );
+        assert!(message.ends_with(": boom"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_progress_run_whose_stderr_was_mirrored_does_not_repeat_it_in_the_error() {
+        let message = run_failing_uv_progress("uv-progress-mirrored-stderr", "echo boom >&2", true);
+        assert!(!message.contains("boom"), "{message}");
+        assert!(message.starts_with("install step: uv exited with status"));
     }
 
     /// A grandchild that outlives `uv` and keeps its stderr open must not make

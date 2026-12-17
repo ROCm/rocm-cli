@@ -1195,9 +1195,9 @@ fn assert_user_files_intact(world: &E2eWorld) {
 /// `rocm` more than once (`comfyui-08`) needs the archive-URL override on
 /// every run, or a later run would fetch the real ComfyUI from the network.
 fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
-    let env = world.command_env.clone();
+    let saved = world.save_scenario_env();
     let result = crate::run_rocm_with_scenario_env(world, args);
-    world.command_env = env;
+    world.restore_scenario_env(saved);
     result
 }
 
