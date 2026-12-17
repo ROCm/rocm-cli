@@ -578,8 +578,7 @@ assert_failed dl-on "ROCM_CLI_DOWNLOAD_ONLY=True exported a pull request bundle"
 assert_log_contains "${WORK}/dl-on.log" "ROCM_CLI_DOWNLOAD_ONLY cannot be combined with the pr-1048 channel" "ROCM_CLI_DOWNLOAD_ONLY=True was not read as on"
 # ROCM_CLI_UPDATE_SHELL_PATH decides whether the shell profile is written. A
 # spelling that turns the switch on writes the profile; one that turns it off
-# leaves it alone. The profile is checked as well as the closing hint, since the
-# two have guards of their own.
+# leaves it alone.
 for value in Yes TRUE on ' 1 '; do
   n=$((n + 1))
   name="path-on-${n}"
@@ -608,7 +607,7 @@ for value in '' '   '; do
   fi
 done
 # The off spellings leave the profile alone.
-for value in 0 false No OFF ' off '; do
+for value in 0 false False FALSE No OFF ' off '; do
   n=$((n + 1))
   name="path-off-${n}"
   stub="$(stub_reset "${name}")"
