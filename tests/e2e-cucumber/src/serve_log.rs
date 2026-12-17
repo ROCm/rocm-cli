@@ -682,8 +682,52 @@ where
 /// must not hang the report as well.
 const HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(5);
 
-/// How much of the `/health` reply to quote.
+/// How much of a reply body a failure report quotes: the `/health` reply and the
+/// body of a refused request.
 const MAX_HEALTH_BYTES: usize = 2048;
+
+/// `body` clipped to [`MAX_HEALTH_BYTES`] characters, so a runaway reply cannot
+/// inflate a failure message.
+fn clip_body(body: &str) -> String {
+    body.chars().take(MAX_HEALTH_BYTES).collect()
+}
+
+/// `reply` as one failure line when it is an Anthropic error envelope (`{"type":
+/// "error", "error": {"type": ..., "message": ...}}`), and `None` for any other
+/// reply.
+///
+/// The Anthropic endpoint answers with an envelope when the engine behind it is
+/// gone or refused the request, and the steps that sent the request used to
+/// record it and fail a later assertion with the reply alone. Recognising it
+/// where the reply arrives lets the step fail with the service's own evidence
+/// beside it.
+#[must_use]
+pub fn anthropic_error_reply(reply: &serde_json::Value) -> Option<String> {
+    if reply["type"] != "error" {
+        return None;
+    }
+    let kind = reply["error"]["type"].as_str().unwrap_or("unknown");
+    let message = reply["error"]["message"].as_str().unwrap_or("<no message>");
+    Some(format!(
+        "the Anthropic endpoint answered an error ({kind}): {}",
+        clip_body(message)
+    ))
+}
+
+/// One failure line for a request that `what` names and the server answered
+/// with a non-success `status`, quoting the start of its `body`.
+///
+/// A step that only checked the status dropped the body, which is where an
+/// engine says why it refused.
+#[must_use]
+pub fn http_status_failure(what: &str, status: impl std::fmt::Display, body: &str) -> String {
+    let body = if body.trim().is_empty() {
+        "<empty body>".to_owned()
+    } else {
+        clip_body(body)
+    };
+    format!("{what} answered HTTP {status}: {body}")
+}
 
 /// The log of the managed service whose record names `endpoint`, if there is
 /// exactly one.
@@ -751,7 +795,7 @@ async fn health_report(endpoint: &str) -> String {
                 .text()
                 .await
                 .unwrap_or_else(|error| format!("<unreadable body: {error}>"));
-            let body: String = body.chars().take(MAX_HEALTH_BYTES).collect();
+            let body = clip_body(&body);
             format!("GET {url}: {status} {body}")
         }
         Err(error) => format!(
@@ -800,11 +844,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, archive_service_log,
-        chat_failure_evidence, engine_from_serve_args, health_report, parse_log_path,
-        port_is_bindable, probe_text, read_clamped, read_clamped_file, reported_endpoint,
-        reported_engine, serve_attempt_report, serve_cli_budget, service_log_for_endpoint,
-        service_log_tail, slugify, tail_lines, wait_for_port_usable,
+        MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, anthropic_error_reply,
+        archive_service_log, chat_failure_evidence, engine_from_serve_args, health_report,
+        http_status_failure, parse_log_path, port_is_bindable, probe_text, read_clamped,
+        read_clamped_file, reported_endpoint, reported_engine, serve_attempt_report,
+        serve_cli_budget, service_log_for_endpoint, service_log_tail, slugify, tail_lines,
+        wait_for_port_usable,
     };
     use super::{
         kill_bounded, kill_bounded_async, kill_listeners_command, port_holders, port_holders_async,
@@ -1642,5 +1687,55 @@ managed service launched
         assert!(request.starts_with("GET /v1/health "), "{request}");
         assert!(report.contains("200 OK"), "{report}");
         assert!(report.contains(r#""is_busy":true"#), "{report}");
+    }
+
+    /// The error envelope the Anthropic endpoint answers with when the engine
+    /// behind it is gone is a failure, named with its type and message; a Message
+    /// is not, and neither is a value that is not an object.
+    #[test]
+    fn an_anthropic_error_envelope_is_a_failure_and_a_message_is_not() {
+        let envelope = serde_json::json!({
+            "type": "error",
+            "error": {"type": "api_error", "message": "cannot schedule new futures after shutdown"},
+        });
+        assert_eq!(
+            anthropic_error_reply(&envelope).as_deref(),
+            Some(
+                "the Anthropic endpoint answered an error (api_error): cannot schedule new \
+                 futures after shutdown"
+            )
+        );
+        let message = serde_json::json!({"type": "message", "role": "assistant", "content": []});
+        assert_eq!(anthropic_error_reply(&message), None);
+        assert_eq!(anthropic_error_reply(&serde_json::Value::Null), None);
+    }
+
+    /// An envelope with no detail is still a failure, and says what it lacked
+    /// instead of quoting an empty string.
+    #[test]
+    fn an_anthropic_error_envelope_without_detail_still_fails_and_says_so() {
+        let reply = serde_json::json!({"type": "error"});
+        assert_eq!(
+            anthropic_error_reply(&reply).as_deref(),
+            Some("the Anthropic endpoint answered an error (unknown): <no message>")
+        );
+    }
+
+    /// A refused request quotes the start of the body the server sent, marks an
+    /// empty one, and never quotes more than the bound however long the body is.
+    #[test]
+    fn a_refused_request_quotes_a_bounded_body_and_marks_an_empty_one() {
+        assert_eq!(
+            http_status_failure("streaming request", 500, "engine core is gone"),
+            "streaming request answered HTTP 500: engine core is gone"
+        );
+        assert_eq!(
+            http_status_failure("streaming request", 502, "  \n"),
+            "streaming request answered HTTP 502: <empty body>"
+        );
+        let long = "x".repeat(10_000);
+        let line = http_status_failure("streaming request", 500, &long);
+        let prefix = "streaming request answered HTTP 500: ";
+        assert_eq!(line.chars().count(), prefix.len() + super::MAX_HEALTH_BYTES);
     }
 }

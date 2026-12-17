@@ -264,6 +264,21 @@ async fn service_evidence(
     }
 }
 
+/// Fail the step with `what`, followed by [`service_evidence`] (the service log,
+/// its archive, the router's health and the host state), for a request to the
+/// served model that failed in a way the step itself could not explain.
+///
+/// Takes the world's two inputs by value for the reason [`service_evidence`]
+/// does: the world is not `Sync`, so it cannot be held across the await.
+async fn fail_with_service_evidence(
+    endpoint: Option<String>,
+    inputs: (std::path::PathBuf, String),
+    what: String,
+) -> ! {
+    let service = service_evidence(endpoint, inputs).await;
+    panic!("{what}\n{service}");
+}
+
 /// Launch a managed serve and wait until the endpoint really serves it, failing
 /// with the full evidence bundle if it does not.
 ///
@@ -3612,8 +3627,9 @@ async fn assert_service_still_lists_openai_endpoint(world: &mut E2eWorld) {
     );
 }
 
-/// POST `body` to the served model's Anthropic endpoint and return the JSON
-/// reply, whatever its status.
+/// POST `body` to the served model's Anthropic endpoint and record the JSON
+/// reply in the world. A failed exchange or an error envelope fails the step
+/// here, with the service's evidence (see [`fail_with_service_evidence`]).
 async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
@@ -3622,8 +3638,8 @@ async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) 
         panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
-    let reply = tokio::spawn(async move {
-        reqwest::Client::builder()
+    let sent = tokio::spawn(async move {
+        let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
             .expect("failed to build HTTP client")
@@ -3632,13 +3648,31 @@ async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) 
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages failed: {error}"))
+            .map_err(|error| format!("POST {base}/v1/messages failed: {error}"))?;
+        response
             .json::<serde_json::Value>()
             .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages returned non-JSON: {error}"))
+            .map_err(|error| format!("POST {base}/v1/messages returned non-JSON: {error}"))
     })
     .await
     .expect("the Anthropic request task panicked");
+    // A failed exchange, or an error envelope for a request every scenario here
+    // expects to succeed, fails the step with the service's own evidence: the
+    // engine's log says whether it was still there, and the assertions further
+    // down only ever saw the reply.
+    let failure = match &sent {
+        Ok(reply) => e2e_cucumber::serve_log::anthropic_error_reply(reply),
+        Err(message) => Some(message.clone()),
+    };
+    if let Some(failure) = failure {
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            failure,
+        )
+        .await;
+    }
+    let reply = sent.expect("a failed exchange was reported above");
     world.anthropic_response = Some(reply);
 }
 
@@ -3781,7 +3815,7 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
         "stream": true,
         "messages": [{"role": "user", "content": "Hello"}],
     });
-    let (content_type, events) = tokio::spawn(async move {
+    let sent = tokio::spawn(async move {
         let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
@@ -3791,12 +3825,8 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages failed: {error}"));
-        assert!(
-            response.status().is_success(),
-            "streaming request answered HTTP {}",
-            response.status()
-        );
+            .map_err(|error| format!("POST {base}/v1/messages failed: {error}"))?;
+        let status = response.status();
         let content_type = response
             .headers()
             .get("content-type")
@@ -3806,11 +3836,31 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
         let events = response
             .text()
             .await
-            .unwrap_or_else(|error| panic!("reading the event stream failed: {error}"));
-        (content_type, events)
+            .map_err(|error| format!("reading the event stream failed: {error}"))?;
+        if status.is_success() {
+            Ok((content_type, events))
+        } else {
+            // The body is where the engine says why it refused.
+            Err(e2e_cucumber::serve_log::http_status_failure(
+                "streaming request",
+                status,
+                &events,
+            ))
+        }
     })
     .await
     .expect("the Anthropic streaming request task panicked");
+    let (content_type, events) = match sent {
+        Ok(streamed) => streamed,
+        Err(failure) => {
+            fail_with_service_evidence(
+                world.endpoint.clone(),
+                world.chat_evidence_inputs(),
+                failure,
+            )
+            .await
+        }
+    };
     world.anthropic_stream = Some(format!("content-type: {content_type}\n\n{events}"));
 }
 
