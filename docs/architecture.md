@@ -626,7 +626,7 @@ Boundaries:
   - A chat tool call is approved separately, through `AppState::approval` and `tool_exec`'s `execute_approved`, which blocks and so runs off the async loop; the overlays do not use `tool_exec`.
 - **Jobs.** One `State` holds every job (`AppState::jobs`), so closing an overlay leaves its jobs in the table. [`jobs.rs`](../crates/rocm-dash-tui/src/jobs.rs) sends events over an unbounded channel on purpose, because the synchronous reducer cannot apply backpressure, and the reducer bounds the output instead.
 - **Reuse the shared components.**
-  - A new screen reuses the approval prompt, job console, spinner, panel, theme tones, text-field edit and `ScrollState` that [`AGENTS.md`](../AGENTS.md) section 6 names, instead of hand-rolling its own.
+  - A new screen reuses the approval prompt, job console, spinner, panel, theme tones, text-field edit and `ScrollState`, as [`AGENTS.md`](../AGENTS.md) section 6 requires of shared components, instead of hand-rolling its own.
   - [`dash_text_edit_contract.rs`](../xtask/src/dash_text_edit_contract.rs) fails a hand-rolled `push`/`pop` text edit outside [`ui/widgets.rs`](../crates/rocm-dash-tui/src/ui/widgets.rs); the Chat tab's input is the one exception.
 - **Layering in `app/` and `ui/`.**
   - The modules split from [`app/event_loop.rs`](../crates/rocm-dash-tui/src/app/event_loop.rs) (`chat_runtime`, `focus`, `terminal`, `update_check`) are leaves: none calls back into it.
