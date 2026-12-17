@@ -30,11 +30,12 @@ use super::{AppState, ScrollDrag, ScrollTarget, ScrollbarHandle};
 /// changing the plain `u16` offsets the renderer and hit-testing read.
 ///
 /// Other surfaces clamp their own way: the chat transcript with a `min()`
-/// against its measured bound (`set_chat_scroll`), the approval dialogs, the
-/// quit prompt among them, through `ui/approval.rs`'s `scrolled` (its doc says
-/// why), and the GPU list, where `scroll_to_show` in `ui/tabs/hardware.rs`
-/// keeps the selection in view and a `min()` in its caller `draw_gpus_compact`
-/// bounds the result.
+/// against its measured bound (`set_chat_scroll`), the approval dialogs drawn
+/// through `draw_approval_scrolled`, the quit prompt among them, through
+/// `ui/approval.rs`'s `scrolled` (its doc says why; a dialog drawn through
+/// plain `draw_approval` does not scroll), and the GPU list, where
+/// `scroll_to_show` in `ui/tabs/hardware.rs` keeps the selection in view and a
+/// `min()` in its caller `draw_gpus_compact` bounds the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScrollState {
     /// Current offset, in lines (or columns for a horizontal axis).
