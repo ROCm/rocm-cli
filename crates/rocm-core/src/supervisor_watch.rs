@@ -255,7 +255,7 @@ fn end_host(on_lost: impl FnOnce()) -> ! {
     #[cfg(not(windows))]
     terminate_everything_under(std::process::id(), TERMINATION_GRACE);
     #[cfg(windows)]
-    if let WindowsEnd::KillTheTree = windows_end(host_is_contained()) {
+    if windows_end(host_is_contained()) == WindowsEnd::KillTheTree {
         let _ = crate::proc_lifecycle::terminate_recorded_pid_within(
             &ProcessIdentity::capture(std::process::id()),
             Duration::from_secs(2),

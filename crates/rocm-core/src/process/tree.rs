@@ -157,11 +157,11 @@ fn parse_parent_and_start(stat: &str) -> Option<(u32, Option<u64>)> {
     Some((parent, start_ticks))
 }
 
-#[cfg(test)]
+// Every test here reads `/proc` or signals by PID, so none builds on Windows, and
+// the module is left out there rather than compiled with nothing in it.
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     /// The parent PID and the start-time come out of one `/proc/<pid>/stat`, past
     /// a `comm` that holds spaces and a closing parenthesis. The text is built so
@@ -256,6 +256,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_tree_is_read_with_each_process_start_time() {
+        use std::time::{Duration, Instant};
+
         let mut host = std::process::Command::new("sh")
             .args(["-c", "sleep 60 & sleep 60 & read line"])
             .stdin(std::process::Stdio::piped())
@@ -264,7 +266,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut tree = process_tree_identities(host.id());
         while tree.len() < 3 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
             tree = process_tree_identities(host.id());
         }
         assert_eq!(tree.len(), 3, "the shell and its two sleeps: {tree:?}");
