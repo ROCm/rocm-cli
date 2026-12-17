@@ -7,8 +7,9 @@
 //! certificate failure (`canonical_wheel_resolution_hint`), and the guidance a
 //! certificate failure of the CLI's own index fetch ends with
 //! (`rocm_cli_certificate_failure`). `wheel_resolution_error` wraps the error of
-//! the resolution proper and `guide_index_fetch_failure` the earlier fetch of
-//! the aggregate root; `wheel` calls both and decides nothing about wording.
+//! the resolution proper and `headline_index_fetch_failure` the earlier fetch of
+//! the aggregate root, whose guidance the fetch itself added; `wheel` calls both
+//! and decides nothing about wording.
 
 use super::super::source::TheRockChannel;
 use rocm_core::{
@@ -71,18 +72,23 @@ pub(super) fn wheel_resolution_error(
         })
 }
 
-/// The fetch made before the resolution above gets the same treatment for a
-/// certificate failure and is otherwise returned unchanged.
-pub(super) fn guide_index_fetch_failure(
+/// The fetch made before the resolution above names the same headline for a
+/// certificate failure and is otherwise returned unchanged. The fetch has
+/// already put the guidance last, so the headline goes in front of the whole
+/// text.
+pub(super) fn headline_index_fetch_failure(
     error: anyhow::Error,
     channel: TheRockChannel,
     index_url: &str,
 ) -> anyhow::Error {
-    rocm_cli_certificate_failure(
-        &format!("{error:#}"),
-        &wheel_resolution_headline(channel, index_url),
+    let chain_text = format!("{error:#}");
+    if !reports_untrusted_certificate(&chain_text) {
+        return error;
+    }
+    anyhow::anyhow!(
+        "{}: {chain_text}",
+        wheel_resolution_headline(channel, index_url)
     )
-    .unwrap_or(error)
 }
 
 /// Recovery guidance appended to family/index resolution failures so a clean
@@ -256,13 +262,14 @@ mod tests {
     }
 
     #[test]
-    fn the_earlier_index_fetch_gets_the_cli_guidance_for_a_certificate_failure_only() {
-        let guided = guide_index_fetch_failure(
-            anyhow::anyhow!(UREQ_CERTIFICATE_TEXT),
+    fn the_earlier_index_fetch_gets_the_headline_for_a_certificate_failure_only() {
+        let fetched = format!("{UREQ_CERTIFICATE_TEXT}\n\n{}", rocm_cli_guidance());
+        let headlined = headline_index_fetch_failure(
+            anyhow::anyhow!("{fetched}"),
             TheRockChannel::Release,
             INDEX_URL,
         );
-        let message = format!("{guided:#}");
+        let message = format!("{headlined:#}");
         assert!(
             message.starts_with("failed to resolve TheRock"),
             "starts with the headline"
@@ -271,12 +278,17 @@ mod tests {
             message.ends_with(&rocm_cli_guidance()),
             "ends with the CLI guidance"
         );
+        assert_eq!(
+            message.matches("The ROCm CLI could not verify").count(),
+            1,
+            "the guidance appears once"
+        );
         assert!(
-            !message.contains("UV_SYSTEM_CERTS"),
-            "does not name the uv variable"
+            message.contains(UREQ_CERTIFICATE_TEXT),
+            "keeps the fetch failure"
         );
 
-        let plain = guide_index_fetch_failure(
+        let plain = headline_index_fetch_failure(
             anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/"),
             TheRockChannel::Release,
             INDEX_URL,

@@ -35,8 +35,8 @@
 //! versions found there (`PackageReleaseKey`, `package_release_key`).
 //!
 //! A failed resolution is worded by `wheel_failure` (`wheel_resolution_error`,
-//! `guide_index_fetch_failure`), which this file calls on the fetch of the aggregate root and on the resolution
-//! that follows it.
+//! `headline_index_fetch_failure`), which this file calls on the fetch of the aggregate root and on the
+//! resolution that follows it.
 //!
 //! Builds on `family`, `fetch`, `process`, `python`, `source` and `version`, and
 //! on `runtime_registry` for `WheelRuntimeComposition`; `slugify`, which keys
@@ -58,7 +58,7 @@ use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
     UvAccess, UvPolicy, VersionResolution, plan_version_resolution, uv_for_compile,
 };
-use super::wheel_failure::{guide_index_fetch_failure, wheel_resolution_error};
+use super::wheel_failure::{headline_index_fetch_failure, wheel_resolution_error};
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
@@ -818,7 +818,7 @@ fn resolve_pip_runtime_plan(
         SourceLayout::Next => format!("next-wheel-root-{}", channel.as_str()),
     };
     let root_html = download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)
-        .map_err(|error| guide_index_fetch_failure(error, channel, &source.wheel_index))?
+        .map_err(|error| headline_index_fetch_failure(error, channel, &source.wheel_index))?
         .text;
     validate_aggregate_index_layout(&root_html).with_context(|| {
         format!(

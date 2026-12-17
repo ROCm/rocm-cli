@@ -361,11 +361,16 @@ fn run_uv_progress(
 /// `uv` failure is its last lines, so the tail is what is kept.
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
-/// How long the stderr reader gets to finish once the child has exited, after
-/// which it is abandoned. A grandchild such as a build backend can hold the
+/// How long the stderr reader gets to finish once a failed child has exited,
+/// after which it is abandoned. A grandchild such as a build backend can hold the
 /// pipe's write end open, so no end of stream would ever arrive. Long enough
 /// for a loaded host to read the last chunk, whose line names the cause.
 const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// The grace after a `uv` that succeeded: the kept stderr is only read on a
+/// failure, so this only lets the last mirrored lines print before the caller's
+/// next progress line.
+const STDERR_DRAIN_GRACE_ON_SUCCESS: Duration = Duration::from_millis(200);
 
 /// Runs `command` (a `uv` invocation) with stdin closed and `stdout` as given,
 /// reading its stderr through a pipe so a failure carries it.
@@ -433,7 +438,12 @@ pub(super) fn run_uv_capturing_stderr(
     let waited = child.wait();
     drop(heartbeat);
     let status = waited.context("failed to wait for uv")?;
-    let reader_finished = reader_done.recv_timeout(STDERR_DRAIN_GRACE).is_ok();
+    let grace = if status.success() {
+        STDERR_DRAIN_GRACE_ON_SUCCESS
+    } else {
+        STDERR_DRAIN_GRACE
+    };
+    let reader_finished = reader_done.recv_timeout(grace).is_ok();
     if !reader_finished {
         abandoned.store(true, Ordering::SeqCst);
     }
@@ -1290,6 +1300,54 @@ mod tests {
         .expect_err("a uv that exits 1 must fail");
         let _ = fs::remove_dir_all(&root);
         format!("{error:#}")
+    }
+
+    /// Runs a stand-in `uv` that prints `stderr` and exits 0, through the real helper.
+    #[cfg(unix)]
+    fn run_succeeding_uv(label: &str, script_body: &str, mirror: bool) -> Result<()> {
+        let (root, _paths) = test_paths(label);
+        fs::create_dir_all(&root).unwrap();
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\n{script_body}\nexit 0\n"),
+        )
+        .unwrap();
+        let result = run_uv_capturing_stderr(
+            Command::new(&uv),
+            Stdio::null(),
+            mirror,
+            "fake uv",
+            "failed to launch fake uv",
+            |status, _| format!("install step: uv exited with {status}"),
+        );
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_uv_that_exits_zero_succeeds_whatever_it_printed() {
+        run_succeeding_uv(
+            "uv-success",
+            "echo 'Caused by: invalid peer certificate: UnknownIssuer' >&2",
+            false,
+        )
+        .expect("a uv that exits 0 must succeed");
+    }
+
+    /// The kept stderr is only read on a failure, so a grandchild holding the
+    /// pipe open must not cost a success the failure's grace period.
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_holding_stderr_open_does_not_slow_a_success() {
+        let started = Instant::now();
+        run_succeeding_uv("uv-success-grandchild", GRANDCHILD_SLEEP_SCRIPT, false)
+            .expect("a uv that exits 0 must succeed");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "waited out the failure grace"
+        );
     }
 
     #[cfg(unix)]

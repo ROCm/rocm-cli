@@ -1825,6 +1825,10 @@ async fn preview_installed_no_runtime(world: &mut E2eWorld) {
     assert_no_runtime_files(world);
 }
 
+/// The same state claim for a real install that failed before it finished (the
+/// untrusted-certificate scenarios, which stop at the managed Python step): the
+/// install only writes into the runtimes folder once its steps have succeeded,
+/// so a failure at the first one leaves it empty.
 #[then("no runtime was installed")]
 async fn no_runtime_was_installed(world: &mut E2eWorld) {
     assert_no_runtime_files(world);
@@ -1835,7 +1839,7 @@ fn assert_no_runtime_files(world: &E2eWorld) {
     let files = e2e_cucumber::tree_files::files_under(&runtimes);
     assert!(
         files.is_empty(),
-        "the preview added files to {}, which a runtime install would: {files:?}",
+        "the command added files to {}, which a runtime install would: {files:?}",
         runtimes.display()
     );
 }
