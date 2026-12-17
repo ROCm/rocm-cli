@@ -1627,11 +1627,14 @@ mod tests {
     /// `cpu_model` was empty and `cpu_vendor` `unknown` on every WSL host while
     /// the summary showed the CPU. Each row plants a `/dev/dxg`, so the host
     /// reads as WSL, and a `/proc/cpuinfo` (or none), and states what the
-    /// summary and both examination fields must give. The rows are the
-    /// reader's own cases (a vendor line, only a `Hardware` line, no file),
-    /// which `cpu_reads_follow_the_simulated_host_root` and `os_facts.rs` pin
-    /// for native Linux; what this test adds is that the WSL branch reaches
-    /// them.
+    /// summary and both examination fields must give. Rows 1 and 2 (a vendor
+    /// line, only a `Hardware` line) are the ones that prove the WSL branch
+    /// reaches the reader: they fail without the call. Row 3 (no file) holds
+    /// with or without it, since the reader's answer for no file equals the
+    /// examination's defaults; it only guards against the call adding a
+    /// `probe_failures` entry for a missing file. The reader's own cases are
+    /// pinned for native Linux by `cpu_reads_follow_the_simulated_host_root`
+    /// and `os_facts.rs`.
     #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
     #[test]
     fn on_wsl_the_examination_reads_the_same_cpu_as_the_summary() {
