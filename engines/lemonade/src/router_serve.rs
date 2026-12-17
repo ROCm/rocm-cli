@@ -266,11 +266,16 @@ impl RouterSteps for LemondRouterSteps<'_> {
         // which stops it first. That is not a conflict: neither `--version` nor
         // `--list-devices` loads a model or takes the GPU, and no model has
         // been loaded yet -- `load_model` is the next step.
+        // Not augmented with the backend binary's own directory: this route
+        // serves through `lemond`, which resolves its own backend's library
+        // needs, so the probe should see the same environment `lemond` does
+        // rather than the direct route's own launch-time addition.
         crate::record_backend_test_run(
             self.request,
             &self.runtime.manifest,
             self.process_env,
             &self.parent,
+            false,
         )?;
         Ok(backend)
     }

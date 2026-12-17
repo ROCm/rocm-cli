@@ -805,7 +805,7 @@ fn models_payload_has_loaded_model(value: &Value, model_ref: &str) -> bool {
         })
 }
 
-fn push_existing_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+pub(crate) fn push_existing_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !path.exists() || paths.iter().any(|existing| existing == &path) {
         return;
     }

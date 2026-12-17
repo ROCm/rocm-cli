@@ -782,7 +782,7 @@ fn serve_with_context(request: &ServeHttpRequest, context: ServeContext) -> Resu
     // so the router does it in `select_backend`, once the answer is known.
     let router_model_ref = match route {
         crate::direct_llama::ServeRoute::Direct { model, server } => {
-            record_backend_test_run(request, &runtime.manifest, &process_env, &parent)?;
+            record_backend_test_run(request, &runtime.manifest, &process_env, &parent, true)?;
             let model_path = crate::direct_llama::ensure_model_in(
                 &paths,
                 request,
@@ -858,6 +858,7 @@ pub(crate) fn record_backend_test_run(
     manifest: &crate::install::LemonadeInstallManifest,
     process_env: &crate::process::LemonadeProcessEnvironment,
     parent: &crate::runtime_dir::ParentRuntimeEnvironment,
+    augment_for_direct_route: bool,
 ) -> Result<()> {
     let backend = manifest.backend_name.clone();
     // No binary to run: the router serves through `lemond`, which has none of
@@ -868,7 +869,27 @@ pub(crate) fn record_backend_test_run(
     else {
         return Ok(());
     };
-    let env_vars = crate::process::lemonade_process_environment_vars(process_env, parent)?;
+    // The direct route pushes the server's own directory onto the path and
+    // library search entries before it actually launches `binary`
+    // (`serve_direct_llama_server_within`), because the packaged server can need
+    // its own directory on the library path to start at all. Probing with the
+    // plain, un-augmented environment would test a narrower environment than
+    // the one the real launch uses, and could refuse a backend that the real
+    // launch would have started fine. The router route has no such step: it
+    // serves through `lemond`, which resolves its own backend's library needs,
+    // so the plain environment is the right one to probe with there.
+    let mut probe_env = process_env.clone();
+    if augment_for_direct_route && let Some(server_dir) = binary.parent() {
+        crate::direct_llama::push_existing_path(
+            &mut probe_env.path_entries,
+            server_dir.to_path_buf(),
+        );
+        crate::direct_llama::push_existing_path(
+            &mut probe_env.library_entries,
+            server_dir.to_path_buf(),
+        );
+    }
+    let env_vars = crate::process::lemonade_process_environment_vars(&probe_env, parent)?;
     let outcome = crate::backend_probe::verify_backend_runs(&backend, &binary, &env_vars);
     let patch = backend_test_run_patch(&backend, &binary, &outcome);
     let _ = crate::state::merge_json_state(&request.state_path, &patch);
@@ -1572,6 +1593,7 @@ mod tests {
             &manifest,
             &crate::process::LemonadeProcessEnvironment::default(),
             &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+            true,
         )
         .unwrap();
 
@@ -1718,6 +1740,7 @@ mod tests {
             &manifest,
             &crate::process::LemonadeProcessEnvironment::default(),
             &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+            true,
         )
         .unwrap_err()
         .to_string();
@@ -1731,6 +1754,114 @@ mod tests {
                 .as_str()
                 .is_some_and(|detail| detail.contains("exit code 134")),
             "the reason has to survive into the record, not only the terminal: {state}"
+        );
+    }
+
+    /// A backend that genuinely needs its own directory on the library search
+    /// path to start — not a hypothetical: the packaged server can ship a
+    /// shared library beside itself — must be probed with that directory
+    /// already in place for the direct route, the same way
+    /// `serve_direct_llama_server_within` augments the environment before the
+    /// real launch (ROCMAI-545 review B1). Probing with the plain environment
+    /// would refuse a backend the real launch would have started fine.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_direct_routes_probe_sees_the_servers_own_directory_on_the_library_path() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        // Fails outright unless its own directory is already on
+        // `LD_LIBRARY_PATH` — standing in for a packaged server whose shared
+        // library sits beside it.
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            "#!/bin/sh\n\
+             case \":$LD_LIBRARY_PATH:\" in\n\
+             *:\"$(cd \"$(dirname \"$0\")\" && pwd)\":*) ;;\n\
+             *) exit 127 ;;\n\
+             esac\n\
+             case \"$1\" in\n\
+             --list-devices) echo 'Available devices:'; \
+             echo '  ROCm0: Test GPU (16384 MiB, 16384 MiB free)' ;;\n\
+             esac\n",
+        );
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        crate::state::write_running_state(
+            &request,
+            &install::LemonadeRuntime {
+                manifest: manifest.clone(),
+            },
+            std::process::id(),
+            None,
+            "starting",
+        )
+        .unwrap();
+
+        record_backend_test_run(
+            &request,
+            &manifest,
+            &crate::process::LemonadeProcessEnvironment::default(),
+            &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+            true,
+        )
+        .unwrap();
+
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(
+            state["backend_state"], "verified",
+            "the direct route's probe must see the server's own directory on \
+             the library path, as the real launch will: {state}"
+        );
+    }
+
+    /// The router route's probe is not augmented: `lemond`, not `rocm`, runs
+    /// the backend on that route, and resolves its own library needs. Probing
+    /// with the direct route's augmentation would test an environment the
+    /// router's real launch never uses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_router_routes_probe_does_not_see_the_direct_routes_own_library_addition() {
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = crate::test_http::fake_runtime::manifest(dir, 0, None);
+        crate::test_http::fake_runtime::write_executable(
+            &manifest
+                .runtime_dir
+                .join("bin/llamacpp/vulkan/llama-server"),
+            "#!/bin/sh\n\
+             case \":$LD_LIBRARY_PATH:\" in\n\
+             *:\"$(cd \"$(dirname \"$0\")\" && pwd)\":*) exit 0 ;;\n\
+             esac\n\
+             exit 127\n",
+        );
+        let request = fake_request(dir, "owner/serve-test-repo:Q4_0");
+        crate::state::write_running_state(
+            &request,
+            &install::LemonadeRuntime {
+                manifest: manifest.clone(),
+            },
+            std::process::id(),
+            None,
+            "starting",
+        )
+        .unwrap();
+
+        record_backend_test_run(
+            &request,
+            &manifest,
+            &crate::process::LemonadeProcessEnvironment::default(),
+            &crate::runtime_dir::ParentRuntimeEnvironment::rooted_at(dir),
+            false,
+        )
+        .unwrap_err();
+
+        let state = crate::state::read_service_state(&request.state_path).unwrap();
+        assert_eq!(
+            state["backend_state"], "unusable",
+            "the router route must not be probed with the direct route's own \
+             library addition: {state}"
         );
     }
 
