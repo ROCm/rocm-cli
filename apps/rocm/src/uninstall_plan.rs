@@ -2351,6 +2351,14 @@ mod tests {
         }
     }
 
+    /// A function that plants a directory link of one kind or another
+    /// (`plant_directory_symlink`, `plant_junction`) at `link`, pointing at
+    /// `target`. Named so the table below in
+    /// `a_directory_symlink_or_junction_root_is_unlinked_not_followed` reads as
+    /// a plain array type instead of tripping clippy's `type_complexity` lint.
+    #[cfg(windows)]
+    type DirectoryLinkPlanter = fn(&Path, &Path);
+
     /// `remove_path` unlinks a directory symlink or junction root itself,
     /// never following it into its target — the Windows side of the bug this
     /// module's `remove_path` fixed: `fs::remove_file` alone (`DeleteFileW`)
@@ -2363,7 +2371,7 @@ mod tests {
     #[cfg(windows)]
     fn a_directory_symlink_or_junction_root_is_unlinked_not_followed() {
         let root = sandbox("windows-link-removal");
-        let kinds: [(&str, fn(&Path, &Path)); 2] = [
+        let kinds: [(&str, DirectoryLinkPlanter); 2] = [
             ("symlink", plant_directory_symlink),
             ("junction", plant_junction),
         ];
