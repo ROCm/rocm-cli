@@ -854,18 +854,61 @@ bundle_dir="$(find "${extract_dir}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 mkdir -p "${INSTALL_DIR}"
 write_minimal_config_if_missing
 
+# Set physical_dir_result to the symlink-free path of folder $1; fails when it
+# cannot be entered. A sentinel after the path keeps command substitution from
+# stripping trailing newlines that belong to the folder's own name: without it,
+# a folder `bin<newline>` resolves to the same text as `bin`.
+physical_dir() {
+  physical_dir_result="$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P && printf x)" || return 1
+  physical_dir_result="${physical_dir_result%x}"
+  # pwd ends its line with one newline of its own, which is not the name's.
+  physical_dir_result="${physical_dir_result%"
+"}"
+}
+
+# True when the install record entry $1 names something inside the install
+# folder. The record is a plain file anyone can edit, so the entry is not
+# trusted on its text: a `..` component can climb out of the folder, and a
+# symlinked folder inside it can lead out. The first is refused by name (as are
+# `.` components); an entry naming a real folder, with or without a trailing
+# slash, is refused too, as `rm -f` cannot remove it,
+# the second by resolving the entry's parent folder and comparing it with the
+# resolved install folder. The last component is not followed: removing a
+# symlink removes the link, not what it points at. Same intent as
+# Test-PathUnder in install.ps1.
+manifest_entry_is_inside_install_dir() {
+  entry="$1"
+  case "${entry}" in
+    "${INSTALL_DIR}"/*) ;;
+    *) return 1 ;;
+  esac
+  case "/${entry#"${INSTALL_DIR}"/}/" in
+    */../* | */./*) return 1 ;;
+    *) ;;
+  esac
+  if [ -d "${entry}" ] && [ ! -L "${entry}" ]; then
+    return 1
+  fi
+  physical_dir "${entry%/*}" || return 1
+  entry_parent="${physical_dir_result}"
+  physical_dir "${INSTALL_DIR}" || return 1
+  real_install_dir="${physical_dir_result}"
+  case "${entry_parent%/}/" in
+    "${real_install_dir%/}"/*) return 0 ;;
+    *) ;;
+  esac
+  return 1
+}
+
 if [ -f "${manifest_path}" ]; then
   step "removing previous rocm-cli install"
   while IFS= read -r installed_path; do
     [ -n "${installed_path}" ] || continue
-    case "${installed_path}" in
-      "${INSTALL_DIR}"/*)
-        rm -f "${installed_path}"
-        ;;
-      *)
-        echo "warning: skipping manifest entry outside install dir: ${installed_path}" >&2
-        ;;
-    esac
+    if manifest_entry_is_inside_install_dir "${installed_path}"; then
+      rm -f "${installed_path}"
+    else
+      printf 'warning: skipping manifest entry that is not a file inside install dir: %s\n' "${installed_path}" >&2
+    fi
   done < "${manifest_path}"
   rm -f "${manifest_path}"
 fi
