@@ -17,6 +17,7 @@
 
 use super::io::{linux_temp_dir, windows_temp_dir};
 use anyhow::{Context, Result, bail};
+use rocm_core::step_progress::{ProgressConfig, StepProgress};
 use rocm_core::{
     AppPaths, CertificateClient, Utf8Carry, disk_space, runtime_is_windows,
     runtime_path_for_windows_child, uv_command_env, with_sigpipe_ignored,
@@ -306,6 +307,7 @@ pub(super) fn run_command_with_env(
         command,
         Stdio::null(),
         false,
+        context_text,
         &format!("failed to launch {}", program.display()),
         |status, detail| {
             if detail.is_empty() {
@@ -341,6 +343,7 @@ fn run_uv_progress(
         command,
         stdout,
         mirror,
+        &format!("uv ({context_text})"),
         "failed to launch uv",
         |status, detail| {
             if detail.is_empty() {
@@ -358,20 +361,25 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 /// How long the stderr reader gets to finish once the child has exited, after
 /// which it is abandoned. A grandchild such as a build backend can hold the
-/// pipe's write end open, so no end of stream would ever arrive.
-const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// pipe's write end open, so no end of stream would ever arrive. Long enough
+/// for a loaded host to read the last chunk, whose line names the cause.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs `command` (a `uv` invocation) with stdin closed and `stdout` as given,
 /// reading its stderr through a pipe so a failure carries it.
 ///
 /// With `mirror` each chunk is also written to this process's stderr as it
-/// arrives, so the user still watches `uv` work; `uv` prints plain lines
-/// rather than animated bars once its stderr is not a terminal. On a non-zero
+/// arrives; `uv` prints plain lines rather than animated bars once its stderr
+/// is not a terminal, and only at the start and end of each download. So a
+/// mirrored run also gets a "still running" line under `heartbeat_label` after
+/// each stretch of silence, measured by `StepProgress` from its own last line
+/// rather than from `uv`'s, and none when `mirror` is false. On a non-zero
 /// exit the error is `describe_failure(status, detail)` followed by the
 /// guidance for an untrusted certificate when `uv`'s stderr reports one.
-/// `detail` is the kept stderr, or empty when it was mirrored, since it was
-/// already shown; a mirror that stopped on a failed write leaves it the kept
-/// stderr.
+/// `detail` is the kept stderr, or empty when the reader finished and had
+/// mirrored it, since it was already shown; a mirror that stopped on a failed
+/// write, or a reader still running when the grace period ended, leaves it the
+/// kept stderr.
 ///
 /// This is not `rocm_core::run_bounded` (`process/bounded.rs`) because it needs
 /// what that executor lacks: live mirroring of stderr, a caller-chosen stdout,
@@ -382,6 +390,7 @@ pub(super) fn run_uv_capturing_stderr(
     mut command: Command,
     stdout: Stdio,
     mirror: bool,
+    heartbeat_label: &str,
     launch_context: &str,
     describe_failure: impl FnOnce(ExitStatus, &str) -> String,
 ) -> Result<()> {
@@ -413,8 +422,17 @@ pub(super) fn run_uv_capturing_stderr(
         );
         let _ = finished.send(());
     });
-    let status = child.wait().context("failed to wait for uv")?;
-    if reader_done.recv_timeout(STDERR_DRAIN_GRACE) == Err(mpsc::RecvTimeoutError::Timeout) {
+    let heartbeat = start_heartbeat(
+        mirror,
+        heartbeat_label,
+        ProgressConfig::default(),
+        Box::new(std::io::stderr()),
+    );
+    let waited = child.wait();
+    drop(heartbeat);
+    let status = waited.context("failed to wait for uv")?;
+    let reader_finished = reader_done.recv_timeout(STDERR_DRAIN_GRACE).is_ok();
+    if !reader_finished {
         abandoned.store(true, Ordering::SeqCst);
     }
     if status.success() {
@@ -422,12 +440,28 @@ pub(super) fn run_uv_capturing_stderr(
     }
     let tail = tail.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let tail = String::from_utf8_lossy(&tail);
-    let detail = failure_detail(mirror, mirror_failed.load(Ordering::SeqCst), &tail);
+    // A reader cut off at the grace period may not have mirrored its last chunk.
+    let detail = failure_detail(
+        mirror && reader_finished,
+        mirror_failed.load(Ordering::SeqCst),
+        &tail,
+    );
     let message = describe_failure(status, detail);
     bail!(
         "{}",
         with_untrusted_certificate_guidance(message, &tail, CertificateClient::Uv)
     )
+}
+
+/// The "still running" heartbeat for a mirrored run; none when the output is not
+/// mirrored (`--json`, suppressed progress), which must stay quiet.
+fn start_heartbeat(
+    mirror: bool,
+    label: &str,
+    config: ProgressConfig,
+    out: Box<dyn Write + Send>,
+) -> Option<StepProgress> {
+    mirror.then(|| StepProgress::start_with(label, config, out))
 }
 
 /// What a failure message shows of the kept stderr: nothing when it was mirrored
@@ -1183,6 +1217,7 @@ mod tests {
             Command::new(&uv),
             Stdio::null(),
             mirror,
+            "fake uv",
             "failed to launch fake uv",
             |status, detail| {
                 if detail.is_empty() {
@@ -1269,22 +1304,75 @@ mod tests {
         assert!(message.starts_with("install step: uv exited with status"));
     }
 
+    /// How long the grandchild below holds stderr open: well past the drain
+    /// grace, so waiting for it is told apart from waiting out the grace.
+    #[cfg(unix)]
+    const GRANDCHILD_SLEEP_SCRIPT: &str = "echo boom >&2\nsleep 10 &";
+
     /// A grandchild that outlives `uv` and keeps its stderr open must not make
     /// the failure wait for it.
     #[cfg(unix)]
     #[test]
     fn a_grandchild_holding_stderr_open_does_not_hang_the_failure() {
         let started = Instant::now();
-        let message = run_failing_uv(
-            "uv-grandchild-holds-stderr",
-            "echo boom >&2\nsleep 4 &",
-            false,
-        );
+        let message = run_failing_uv("uv-grandchild-holds-stderr", GRANDCHILD_SLEEP_SCRIPT, false);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < STDERR_DRAIN_GRACE + Duration::from_secs(5),
             "waited for the grandchild"
         );
         assert!(message.ends_with(": boom"), "{message}");
+    }
+
+    /// The reader is still blocked when the grace expires, so the mirror may
+    /// not have shown everything the kept tail holds: the failure carries it.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirrored_reader_still_blocked_at_the_grace_period_leaves_the_tail_in_the_error() {
+        let message = run_failing_uv(
+            "uv-grandchild-holds-mirrored-stderr",
+            GRANDCHILD_SLEEP_SCRIPT,
+            true,
+        );
+        assert!(message.ends_with(": boom"), "{message}");
+    }
+
+    #[test]
+    fn a_heartbeat_exists_only_for_a_mirrored_run() {
+        let quiet = ProgressConfig {
+            heartbeat_period: Duration::from_millis(20),
+            min_progress_interval: Duration::from_millis(10),
+        };
+        assert!(start_heartbeat(false, "uv (step)", quiet, Box::new(std::io::sink())).is_none());
+
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let heartbeat = start_heartbeat(
+            true,
+            "uv (step)",
+            quiet,
+            Box::new(HeartbeatSink(out.clone())),
+        )
+        .expect("a mirrored run gets a heartbeat");
+        thread::sleep(Duration::from_millis(200));
+        drop(heartbeat);
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(
+            written.starts_with("uv (step) still running ("),
+            "{written:?}"
+        );
+    }
+
+    /// A writer the test can read back after the heartbeat thread owns the other end.
+    struct HeartbeatSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for HeartbeatSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

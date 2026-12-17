@@ -907,8 +907,8 @@ Feature: Runtime configuration
   # completed. The recording `uv` does not read the file `SSL_CERT_FILE` names.
   # The Given clears `SSL_CERT_FILE`, `UV_SYSTEM_CERTS` and `UV_NATIVE_TLS` from the
   # CLI's environment so a runner that sets one cannot make the first install
-  # pass. The terminal mirroring of `uv`'s own output is unit-tested in
-  # `apps/rocm/src/therock/process.rs`, since no scenario runs at a terminal.
+  # pass. The mirroring of `uv`'s own output at a terminal is runtime-43; the rest of
+  # it is unit-tested in `apps/rocm/src/therock/process.rs`.
   #
   # Linux only, for the same empty-`PATH` host as runtime-23.
   @id:runtime-install-sdk-untrusted-certificate-names-the-fix @requires-os:linux
@@ -969,3 +969,22 @@ Feature: Runtime configuration
     When the user previews again with UV_NATIVE_TLS set to true
     Then the preview requests the gfx1200 device extras
     And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. `uv` writes to a pipe so a failure can carry its output, and the CLI
+  # copies each chunk to the terminal as it arrives. This runs the install under a
+  # real terminal with a `uv` that writes its certificate error and then stays
+  # running: the line is on the screen while `uv` still runs, before the CLI's own
+  # failure message, which does not repeat what was already shown. It is the
+  # terminal side of runtime-40; the heartbeat for a quiet `uv` is unit-tested in
+  # `apps/rocm/src/therock/process.rs`, as its first line is eight seconds away.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-shows-uv-output-at-a-terminal-as-it-is-written @requires-os:linux
+  Scenario: runtime-43 - At a terminal, uv's output from an SDK install step is shown while uv is still running
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    And the recording uv stays running for a few seconds after it has written its output
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release under a real terminal
+    Then the terminal shows uv's certificate error before the install has reported a failure
+    And the install under the terminal then fails

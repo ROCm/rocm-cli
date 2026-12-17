@@ -2949,6 +2949,75 @@ async fn try_install_earlier_release_keeping_env(world: &mut E2eWorld) {
     run_keeping_scenario_env(world, &EARLIER_RELEASE_INSTALL).await;
 }
 
+/// How long the recording `uv` stays running after it has written its output: far
+/// longer than the terminal is polled, so the output is seen while it still runs.
+const UV_EXIT_DELAY_MS: &str = "4000";
+
+#[given("the recording uv stays running for a few seconds after it has written its output")]
+async fn recording_uv_stays_running(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("FAKE_UV_EXIT_DELAY_MS", UV_EXIT_DELAY_MS.into()));
+}
+
+/// The PTY spawn does not apply `command_env_remove`, so the variables the Given
+/// clears are set empty here, which the recording `uv` reads as not set.
+#[when(
+    "the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release under a real terminal"
+)]
+async fn install_earlier_release_under_pty(world: &mut E2eWorld) {
+    for variable in ["SSL_CERT_FILE", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS"] {
+        world.command_env.push((variable, "".into()));
+    }
+    let mut session = TuiSession::spawn(world, &EARLIER_RELEASE_INSTALL)
+        .unwrap_or_else(|e| panic!("failed to spawn `rocm install sdk` under a pty: {e}"));
+    session
+        .grow_rows(60)
+        .unwrap_or_else(|e| panic!("failed to grow the pty's row count: {e}"));
+    world.tui = Some(session);
+}
+
+/// The failure message the CLI ends on does not repeat the output it already
+/// mirrored, so a line of `uv`'s on the screen before that message began is the
+/// mirror's, not the error's.
+#[then("the terminal shows uv's certificate error before the install has reported a failure")]
+async fn terminal_shows_uvs_line_before_the_failure(world: &mut E2eWorld) {
+    let session = world
+        .tui
+        .as_mut()
+        .expect("no pty session for the SDK install");
+    session
+        .wait_for_screen(
+            "invalid peer certificate: UnknownIssuer",
+            PTY_SCREEN_TIMEOUT,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("uv's output never reached the terminal: {e}"));
+    let screen = session.screen_text();
+    assert!(
+        !screen.contains("Error:"),
+        "uv's line showed up only with the failure, not as it was written:\n{screen}"
+    );
+}
+
+#[then("the install under the terminal then fails")]
+async fn install_under_the_terminal_fails(world: &mut E2eWorld) {
+    let session = world
+        .tui
+        .as_mut()
+        .expect("no pty session for the SDK install");
+    let code = session
+        .wait_for_exit_code(PTY_SCREEN_TIMEOUT)
+        .await
+        .unwrap_or_else(|e| panic!("the install never ended: {e}"));
+    assert_ne!(
+        code,
+        0,
+        "the install should have failed:\n{}",
+        session.screen_text()
+    );
+}
+
 #[when("the user installs again with SSL_CERT_FILE naming a certificate bundle")]
 async fn install_again_with_ssl_cert_file(world: &mut E2eWorld) {
     let bundle = certificate_bundle(world);

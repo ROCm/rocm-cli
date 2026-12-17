@@ -531,6 +531,7 @@ fn ensure_managed_python(
             Stdio::inherit()
         },
         !suppressed,
+        &format!("Installing Python {version} via uv"),
         "failed to launch uv python install",
         |status, detail| {
             if detail.is_empty() {
