@@ -184,8 +184,8 @@ is a workflow artifact, not a release asset: CI does not sign it, so the
 pinned release keys are not applied and the install trusts the bundle's
 `.sha256` sidecar alone, which guards the download but not its origin. The
 installer says so when it installs. Asking for a signature anyway, with
-`ROCM_CLI_REQUIRE_SIGNATURE=1` or a public key, fails instead of being skipped,
-and `ROCM_CLI_DOWNLOAD_BASE` is refused with this channel by both installers,
+`ROCM_CLI_REQUIRE_SIGNATURE=1` (or `true`, `yes` or `on`, in any case) or a
+public key, fails instead of being skipped, and `ROCM_CLI_DOWNLOAD_BASE` is refused with this channel by both installers,
 `ROCM_CLI_ARCHIVE` and `ROCM_CLI_DOWNLOAD_ONLY` by `install.sh`, which is the
 one that has them. These builds are for trying a pull request, never for a
 release or an offline mirror.
@@ -489,7 +489,11 @@ under `/sys/class/drm`, the amdgpu PCI driver directory
 `/sys/bus/pci/drivers/amdgpu`, `/sys/module/amdgpu` and its `version` file,
 `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`, `/proc/cmdline`,
 `/proc/modules`, `/proc/1/cgroup`, the
-container markers `/.dockerenv` and `/run/.containerenv`, the `/etc/os-release`
+container markers `/.dockerenv` and `/run/.containerenv`, the dpkg status file
+`/var/lib/dpkg/status` (where the distribution-packaged ROCm Core SDK is
+recorded on Ubuntu and Debian), the package-manager repository markers
+(`amdgpu`, `rocm` and, on apt only, `radeon` entries under
+`/etc/apt/sources.list.d`, `/etc/yum.repos.d` and `/etc/zypp/repos.d`), the `/etc/os-release`
 (falling back to `/usr/lib/os-release` when absent, per `os-release(5)`) behind
 the distro fields and name `rocm examine --verbose` reports, the modprobe
 configuration directories `/etc/modprobe.d`, `/usr/lib/modprobe.d` and
@@ -520,11 +524,15 @@ Some reads stay on the real machine even in a hook build:
 
 - ROCm install discovery itself. Which installs exist, and the paths and
   versions `rocm examine --verbose` reports for them, always come from the real host: the
-  CLI prints those paths and can write them into a shell rc file. The one
-  re-rooted read under them is the ROCDXG file check above, which looks for its
-  two files under each discovered install's path inside the simulated root.
+  CLI prints those paths and can write them into a shell rc file. The re-rooted
+  reads under them are the ROCDXG file check above, which looks for its two
+  files under each discovered install's path inside the simulated root, and the
+  dpkg status file above, which records a distribution-packaged ROCm Core SDK
+  that has no install path.
 - The `/usr/lib/wsl/lib` loader entry an engine is launched with, and programs
-  the probes execute, such as `ldconfig`.
+  the probes execute, such as `ldconfig` and the `rpm -q rocm-core` query that
+  detects a distribution-packaged ROCm SDK on an rpm host (the E2E suite puts a
+  stand-in `rpm` on `PATH`).
 - Every package-manager plan, which reads the real `/etc/os-release` (with the
   same `/usr/lib/os-release` fallback): the OpenMPI, libatomic and libnuma
   install hints, and the driver, OpenMPI and runtime-library installs `rocm`

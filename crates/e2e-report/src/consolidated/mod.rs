@@ -659,8 +659,8 @@ impl PlatformReport {
         // artifact name nor the slug can say which GPU took it (a lane downloaded
         // without its artifact directory is named from the slug): the queue's own
         // record beside the report can. It is read beside any lane's report, and
-        // only the queue lane's gate strips a forged one (see
-        // `docs/nightly-on-the-queue.md`, "The hardware").
+        // only the queue lane's gate strips a forged one (what a forged one can
+        // do is said at `parse_queue_hardware` in sidecars.rs).
         let hardware = parse_queue_hardware(json_path);
         if let Some(model) = hardware.as_ref().and_then(QueueHardware::model) {
             desc.platform = pr_queue_platform(&model);

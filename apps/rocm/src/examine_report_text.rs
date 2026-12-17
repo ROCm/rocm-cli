@@ -182,12 +182,26 @@ fn examine_summary_lines(summary: &ExamineSummary) -> [String; 3] {
         1 => Some("1 ROCm install saved".to_owned()),
         count => Some(format!("{count} ROCm installs saved")),
     };
-    let existing = (summary.legacy_rocm.status != "not_detected").then(|| {
-        summary.legacy_rocm.version.as_deref().map_or_else(
-            || "existing ROCm install found, left unmanaged by design".to_owned(),
-            |version| format!("existing ROCm {version} found, left unmanaged by design"),
-        )
-    });
+    // An install the resolver found by path, and the distribution's own package,
+    // which has no path to find: either, or both, is on the machine.
+    let existing = summary.legacy_rocm.describe_existing(
+        |_, version| {
+            version.map_or_else(
+                || "existing ROCm install found, left unmanaged by design".to_owned(),
+                |version| format!("existing ROCm {version} found, left unmanaged by design"),
+            )
+        },
+        |sdk| {
+            sdk.version.as_deref().map_or_else(
+                || "ROCm installed from the distribution, left unmanaged by design".to_owned(),
+                |version| {
+                    format!(
+                        "ROCm {version} installed from the distribution, left unmanaged by design"
+                    )
+                },
+            )
+        },
+    );
     let runtime = match (managed, existing) {
         (Some(managed), Some(existing)) => format!("{managed}; {existing}"),
         (Some(managed), None) => managed,
@@ -1003,9 +1017,14 @@ mod tests {
     /// everything else inert.
     fn summary_with_legacy(
         managed_runtime_count: usize,
-        legacy_status: &str,
+        found_by_path: bool,
         legacy_version: Option<&str>,
     ) -> ExamineSummary {
+        let legacy_status = if found_by_path {
+            "detected_unmanaged"
+        } else {
+            "not_detected"
+        };
         ExamineSummary {
             os: "linux".to_owned(),
             arch: "x86_64".to_owned(),
@@ -1027,9 +1046,14 @@ mod tests {
             },
             legacy_rocm: rocm_core::LegacyRocmSummary {
                 status: legacy_status.to_owned(),
-                paths: Vec::new(),
+                paths: if found_by_path {
+                    vec![PathBuf::from("/opt/rocm")]
+                } else {
+                    Vec::new()
+                },
                 detail: None,
                 version: legacy_version.map(str::to_owned),
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count,
@@ -1050,11 +1074,7 @@ mod tests {
         driver_status: &str,
         driver_detail: Option<&str>,
     ) -> ExamineSummary {
-        let mut summary = summary_with_legacy(
-            usize::from(installed_family.is_some()),
-            "not_detected",
-            None,
-        );
+        let mut summary = summary_with_legacy(usize::from(installed_family.is_some()), false, None);
         summary.detected_gfx_target = gfx_target.map(str::to_owned);
         summary.compatible_therock_family =
             gfx_target.and_then(rocm_core::normalize_therock_family);
@@ -1274,11 +1294,7 @@ mod tests {
         // The reported case: ROCm on the machine, none of it CLI-managed. The
         // header counted only managed runtimes, so it said "No ROCm installs
         // saved yet" — read as "nothing is installed".
-        let header = render_examine_plain_header(&summary_with_legacy(
-            0,
-            "detected_unmanaged",
-            Some("7.14.0"),
-        ));
+        let header = render_examine_plain_header(&summary_with_legacy(0, true, Some("7.14.0")));
         assert!(
             header.contains("existing ROCm 7.14.0 found"),
             "the detected install and its version must appear:\n{header}"
@@ -1292,8 +1308,7 @@ mod tests {
     #[test]
     fn header_reports_a_detected_install_whose_version_is_unknown() {
         // Degrades to naming the install without inventing a version.
-        let header =
-            render_examine_plain_header(&summary_with_legacy(0, "detected_unmanaged", None));
+        let header = render_examine_plain_header(&summary_with_legacy(0, true, None));
         assert!(
             header.contains("existing ROCm install found"),
             "the install must still be reported:\n{header}"
@@ -1306,11 +1321,7 @@ mod tests {
 
     #[test]
     fn header_accounts_for_managed_and_existing_installs_together() {
-        let header = render_examine_plain_header(&summary_with_legacy(
-            2,
-            "detected_unmanaged",
-            Some("6.4.1"),
-        ));
+        let header = render_examine_plain_header(&summary_with_legacy(2, true, Some("6.4.1")));
         assert!(
             header.contains("2 ROCm installs saved"),
             "the managed count must survive:\n{header}"
@@ -1321,10 +1332,86 @@ mod tests {
         );
     }
 
+    fn with_distro_sdk(mut summary: ExamineSummary, version: Option<&str>) -> ExamineSummary {
+        summary.legacy_rocm.distro_sdk = Some(rocm_core::DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        });
+        summary
+    }
+
+    #[test]
+    fn header_says_a_distribution_sdk_came_from_the_distribution() {
+        // Installed under /usr by the distribution's packages, so there is no path
+        // for the resolver to find: it used to read as "No ROCm installs saved yet".
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, false, Some("7.1.0")),
+            Some("7.1.0"),
+        ));
+        assert!(
+            header.contains("ROCm 7.1.0 installed from the distribution"),
+            "the SDK, its version and where it came from must appear:\n{header}"
+        );
+        assert!(
+            !header
+                .lines()
+                .any(|line| line.trim() == "No ROCm installs saved yet"),
+            "an SDK was found, so the summary must not say there is none:\n{header}"
+        );
+    }
+
+    #[test]
+    fn header_reports_a_distribution_sdk_whose_version_is_unknown() {
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, false, None),
+            None,
+        ));
+        assert!(
+            header.contains("ROCm installed from the distribution"),
+            "{header}"
+        );
+        assert!(!header.contains("<unknown>"), "{header}");
+    }
+
+    #[test]
+    fn header_decides_found_by_path_from_the_paths_not_the_status_spelling() {
+        // The status is a label for other readers; the header says an install was
+        // found by path only where the summary lists one.
+        let mut summary =
+            with_distro_sdk(summary_with_legacy(0, false, Some("7.1.0")), Some("7.1.0"));
+        summary.legacy_rocm.status = "some_other_spelling".to_owned();
+        let header = render_examine_plain_header(&summary);
+        assert!(!header.contains("existing ROCm"), "{header}");
+        assert!(
+            header.contains("installed from the distribution"),
+            "{header}"
+        );
+
+        let mut summary = summary_with_legacy(0, true, Some("7.2.0"));
+        summary.legacy_rocm.status = "some_other_spelling".to_owned();
+        let header = render_examine_plain_header(&summary);
+        assert!(header.contains("existing ROCm 7.2.0 found"), "{header}");
+    }
+
+    #[test]
+    fn header_reports_an_install_by_path_beside_a_distribution_sdk() {
+        // The two can coexist, and each is reported with its own version.
+        let header = render_examine_plain_header(&with_distro_sdk(
+            summary_with_legacy(0, true, Some("7.2.0")),
+            Some("7.1.0"),
+        ));
+        assert!(header.contains("existing ROCm 7.2.0 found"), "{header}");
+        assert!(
+            header.contains("ROCm 7.1.0 installed from the distribution"),
+            "{header}"
+        );
+    }
+
     #[test]
     fn header_still_says_nothing_is_installed_when_nothing_is() {
         // The wording only changes when there is something to report.
-        let header = render_examine_plain_header(&summary_with_legacy(0, "not_detected", None));
+        let header = render_examine_plain_header(&summary_with_legacy(0, false, None));
         assert!(
             header.contains("No ROCm installs saved yet"),
             "an empty machine must keep the original wording:\n{header}"

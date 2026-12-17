@@ -311,15 +311,17 @@ fn stage_root(staged: &Path, hip_runtime: &Path, version: &str) -> Result<()> {
 /// [`stage_root`] with the version file's writer passed in, so a test can make
 /// the publish fail; production passes `write_file_atomically`.
 ///
-/// The link is swapped here by hand, not through `write_file_atomically`: that
-/// function writes bytes into a regular file (given a link it replaces the
-/// link's target), so it cannot put a link at a name. `fs::rename` of a
-/// temporary link over the name replaces it in one step on Unix, and this
-/// function exists only on Unix, so no Windows sharing-violation path is
-/// involved. A failed rename removes the temporary link, as the shared writer
-/// removes its temporary file when its publish fails. `replace_with_link` in
-/// `crates/rocm-core/src/runtime_rocdxg.rs` swaps a link the same way, and the
-/// two do not share code.
+/// The link is swapped by [`rocm_core::atomic_write::replace_symlink_atomically`],
+/// not by `write_file_atomically`: that function writes bytes into a regular file
+/// (given a link it replaces the link's target), so it cannot put a link at a
+/// name. The link swap makes a temporary link beside the name and renames it
+/// over, which replaces it in one step on Unix, and this function exists only on
+/// Unix, so no Windows sharing-violation path is involved. A failed rename
+/// removes the temporary link, as the shared writer removes its temporary file
+/// when its publish fails. `replace_with_link` in
+/// `crates/rocm-core/src/runtime_rocdxg.rs` swaps a link through the same code
+/// (`replace_symlink_with` in `crates/rocm-core/src/atomic_write.rs`, which
+/// `replace_symlink_atomically` wraps), with a re-check of the name added.
 #[cfg(unix)]
 fn stage_root_with(
     staged: &Path,
@@ -327,8 +329,6 @@ fn stage_root_with(
     version: &str,
     write_version: impl FnOnce(&Path, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     let lib = staged.join("lib");
     let info = staged.join(".info");
     for dir in [&lib, &info] {
@@ -345,14 +345,8 @@ fn stage_root_with(
     }
     let link = lib.join(LINUX_HIP_RUNTIME);
     if fs::read_link(&link).ok().as_deref() != Some(hip_runtime) {
-        let temporary = lib.join(format!(".{LINUX_HIP_RUNTIME}.{}", std::process::id()));
-        let _ = fs::remove_file(&temporary);
-        symlink(hip_runtime, &temporary)
-            .with_context(|| format!("failed to create {}", temporary.display()))?;
-        if let Err(error) = fs::rename(&temporary, &link) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error).with_context(|| format!("failed to replace {}", link.display()));
-        }
+        rocm_core::atomic_write::replace_symlink_atomically(hip_runtime, &link)
+            .with_context(|| format!("failed to replace {}", link.display()))?;
     }
     if !link.exists() {
         bail!(

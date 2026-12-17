@@ -239,6 +239,21 @@ impl QueueHardware {
 
 /// Read a platform's `queue-hardware.json` (sibling of `report.json`). Missing or
 /// unreadable = `None`: only a pull request's queue lane has one.
+///
+/// The consolidated report reads a `queue-hardware.json` beside any lane's
+/// report, and another lane's results are written by the pull request's code
+/// too, so a pull request could relabel that lane's row. The label sets the
+/// row's platform and OS (`PlatformReport::load`), so it also moves the row in
+/// the summary matrix and its column in the Command coverage table. No
+/// pass/fail gate reads it, except that release readiness reads the
+/// `(queue, advisory)` marker (`ADVISORY_QUEUE_MARKER`) of the platform cell
+/// (`total_e2e_failures` in `xtask`'s `release_readiness.rs`), which a record
+/// replaces (`pr_queue_platform` gives the label without it): a forged record
+/// on an advisory lane drops the marker and counts that lane's failures as
+/// blocking (fail-safe). The nightly's import of the queue's lanes copies only
+/// `report.json`, `platform.json` and `commands.jsonl` (`REPORT_FILES` in
+/// `xtask`'s `e2e_queue_import.rs`), so an imported lane has no record beside its
+/// report and this path is not reached from it.
 pub(super) fn parse_queue_hardware(json_path: &Path) -> Option<QueueHardware> {
     let path = json_path.with_file_name("queue-hardware.json");
     let text = std::fs::read_to_string(&path).ok()?;

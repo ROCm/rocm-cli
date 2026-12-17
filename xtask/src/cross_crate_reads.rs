@@ -52,7 +52,7 @@ use crate::affected::{self, Graph, Selection};
 /// - `README.md`, `docs/`, `skills/`: `rocm`'s `advised_commands` test checks
 ///   every `rocm ...` command shown there, `rocm` compiles in the assistant
 ///   skill, and xtask's tests read the pinned release key under `docs/keys` and
-///   other docs (`docs/nightly-on-the-queue.md`, `docs/testing.md`, ...).
+///   other docs (`docs/testing.md`, ...).
 ///   `rocm-core` reads `README.md` too: `the_readme_spells_the_probe_cap_as_the_constant_sets_it`
 ///   holds the quantization cap the README prints to `MAX_PROBED_QUANTIZATIONS`,
 ///   so editing that sentence alone has to run this crate's tests or the pin is

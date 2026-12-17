@@ -35,6 +35,7 @@ pub mod confirm;
 pub mod crypto;
 pub mod diagnose;
 pub mod disk_space;
+mod distro_sdk;
 mod download;
 pub mod endpoint_key;
 mod endpoint_readiness;
@@ -142,6 +143,7 @@ pub use disk_space::{
     estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
     mount_for_path, on_same_mount, warn_if_low_space, with_margin,
 };
+pub use distro_sdk::DistroSdk;
 pub use download::{
     Backoff, DOWNLOAD_CHUNK_BYTES, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome, DownloadRequest,
     download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
@@ -267,7 +269,7 @@ pub use report_trend::{
     Week as ReportWeek,
 };
 pub use rocm_capture::{run_program_capture_with_env, run_rocm_capture_with_env};
-pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
+pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{

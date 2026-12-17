@@ -169,7 +169,13 @@ write (your own file, or a link) is left as it is: the installer prints a note
 that completions were not installed, and `rocm uninstall` leaves it too.
 
 Setting `ROCM_CLI_UPDATE_SHELL_PATH=0` skips every shell profile, fish's and
-its completions included. Rerun the installer any time to upgrade.
+its completions included. Both installers read their on/off switches
+(`ROCM_CLI_UPDATE_SHELL_PATH`, `ROCM_CLI_REQUIRE_SIGNATURE`, plus
+`ROCM_CLI_DOWNLOAD_ONLY` in `install.sh` and `ROCM_CLI_UPDATE_USER_PATH` in
+`install.ps1`) the same way: `1`, `true`, `yes` or `on` turns one on and `0`,
+`false`, `no` or `off` turns it off, in any case. An unset, empty or blank
+value keeps the switch's default. Any other value, such as `ture`, stops the
+installer with an error before anything is downloaded. Rerun the installer any time to upgrade.
 `rocm uninstall` removes the binaries and the fish completions the installer
 wrote for them, and undoes the `PATH` change too when no other program lives
 in that directory.
@@ -234,7 +240,8 @@ separate job, so a failing test elsewhere in the run leaves it in place, but a
 failure in the lint or formatting checks that gate it leaves none, and the
 Windows build is packaged after that job's install lifecycle checks, so a
 failure there leaves none either. Builds are unsigned and unreviewed, so only the download's checksum is
-verified, and asking for a signature (`ROCM_CLI_REQUIRE_SIGNATURE=1`, or a
+verified, and asking for a signature (`ROCM_CLI_REQUIRE_SIGNATURE=1`, `true`,
+`yes` or `on` in any case, or a
 signing key) fails instead of being skipped. They are kept for 7 days, so an
 older pull request needs a new push or a re-run. `ROCM_CLI_GITHUB_REPO` points
 the lookup at a fork. `ROCM_CLI_DOWNLOAD_BASE` cannot be combined with a pull
@@ -644,7 +651,16 @@ rocm examine --verbose
 When `active_runtime_status` reports `ready`, you can serve a model now. A
 machine can also have an existing ROCm install that `rocm examine --verbose`
 reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
-runtime. To
+runtime. On Linux, including WSL, a ROCm Core SDK that your distribution
+installed from its own packages (Debian, Ubuntu, Fedora or RHEL) is found too.
+It lives under `/usr`, so it has no path to list: `rocm examine --verbose` reports it
+as `legacy_rocm_status: detected_distro` and shows its version and package on the
+`distro_rocm` line. `rocm diagnose` and `rocm version` report the same install.
+If the machine also has an install under `/opt`, both are reported. An rpm
+`rocm-core` package from AMD is AMD's own install and is not reported this way.
+If an AMD driver repository (such as the `amdgpu.list` that
+`rocm install driver` writes) is also present, the SDK is still found, and `rocm diagnose` still offers its
+AMD repository repair on that host. To
 install a runtime, or to get a different version or configuration, run:
 
 ```
@@ -2375,9 +2391,10 @@ stop` reports that the server was stopped before it became ready and leaves it
 failing to start, or a GPU fault: see
 [Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
 for the lines that count) gives up within seconds of that line rather than at
-the timeout. `--wait` checks that the server is still running between its
-45-second readiness passes, so it can report that failure up to about 45
-seconds after the line, and the failure names the line. For a server an earlier
+the timeout, tears down its server and records the failure. `--wait` checks
+that the server is still running on every poll, so it reports that failure on
+its next poll rather than up to a further readiness pass, and the failure
+names the line. For a server an earlier
 `rocm serve` launched, which this invocation only waits on, it names no cause
 and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait

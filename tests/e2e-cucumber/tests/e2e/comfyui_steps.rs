@@ -249,6 +249,18 @@ fn plant_ready_runtime(data: &Path, key: &str) {
     .unwrap_or_else(|e| panic!("failed to write the planted runtime manifest: {e}"));
 }
 
+/// A ready runtime that is also the active one, for scenarios outside this
+/// module that need the CLI to report a managed runtime in use. It replaces the
+/// scenario's `config.json`, so it is for scenarios that wrote none.
+pub(crate) fn plant_active_ready_runtime(world: &E2eWorld) {
+    plant_ready_runtime(&data_dir(world), RUNTIME_KEY);
+    write_fixture(
+        &root(world).join("config").join("config.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({ "active_runtime_key": RUNTIME_KEY }))
+            .expect("config serialises"),
+    );
+}
+
 /// The on-disk half of [`plant_ready_runtime`]: the install root and what the
 /// readiness check needs under it. Returns the manifest JSON that describes it,
 /// leaving it to the caller whether the registry gets an entry.
