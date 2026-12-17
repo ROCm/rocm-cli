@@ -1416,7 +1416,10 @@ pub(crate) mod tests {
     /// re-lock) must trip, so the jobs that exercise it run on its pull
     /// request: the Rust tests that check the locks, the heavy lanes, and the
     /// self-hosted GPU lanes that run the pinned Lemonade. The update
-    /// validator is read by Linux-only xtask tests, so it sits in `rust` too.
+    /// validator (Linux-only xtask tests read it) needs no entry of its own:
+    /// `scripts/**` in `rust` already matches it, and
+    /// `every_path_category_glob_is_pinned_by_a_sample` refuses a second,
+    /// narrower entry no sample could tell apart from that glob.
     #[test]
     fn a_runtimes_change_trips_every_filter_that_tests_it() {
         // Both workflows classify through the one shared action (see
@@ -1426,7 +1429,7 @@ pub(crate) mod tests {
         for (filter, entry) in [
             ("rust", "runtimes/**"),
             ("heavy", "runtimes/**"),
-            ("rust", "scripts/validate_runtime_update.py"),
+            ("rust", "scripts/**"),
             ("serve", "runtimes/**"),
         ] {
             assert!(
