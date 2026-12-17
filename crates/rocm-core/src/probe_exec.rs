@@ -56,6 +56,7 @@ pub(crate) fn run_with_env(
 /// caller that decides on how a run ended reads [`CommandCapture::outcome`],
 /// which tells a failure to wait from a timeout and a program that could not be
 /// started from one that exited `127`.
+#[must_use]
 pub(crate) const fn reported_rc(outcome: CommandOutcome) -> i32 {
     match outcome {
         CommandOutcome::Exited(code) => code,
