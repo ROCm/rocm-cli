@@ -72,7 +72,6 @@ fn capture_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command_capture::CommandOutcome;
 
     /// The caller-supplied `env` reaches the child, and a non-zero exit comes
     /// back as a capture — argv, exit status and both streams — rather than an
@@ -125,6 +124,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_killed_by_a_signal_reads_as_exit_status_1() {
+        use crate::command_capture::CommandOutcome;
+
         let killed = capture_program(
             Path::new("sh"),
             &["-c", "echo partial; kill -9 $$"],
