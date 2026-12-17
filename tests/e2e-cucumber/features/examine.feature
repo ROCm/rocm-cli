@@ -1353,7 +1353,7 @@ Feature: GPU detection and system inspection
   # `repo-native`, and it still does, so the repository repair in `rocm diagnose` is
   # unchanged.
   @id:examine-reports-a-distribution-sdk-beside-an-amd-driver-repository @requires-os:linux @requires-no-gpu
-  Scenario: examine-91 - A distribution SDK is still reported on a machine with AMD's driver repository
+  Scenario: examine-92 - A distribution SDK is still reported on a machine with AMD's driver repository
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     And the machine has AMD's driver repository configured
     When the user inspects that machine both in full detail and for scripting
@@ -1365,7 +1365,7 @@ Feature: GPU detection and system inspection
   # A ROCm root a person put under `/opt` is its own install with its own version.
   # The distribution's package is a second one, and the inspection reports both.
   @id:examine-reports-a-distribution-sdk-beside-a-path-install @requires-os:linux @requires-no-gpu
-  Scenario: examine-92 - A distribution SDK and a pre-existing install are both reported
+  Scenario: examine-93 - A distribution SDK and a pre-existing install are both reported
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     And the machine also has a ROCm install that was not set up by the CLI
     When the user inspects that machine in full detail
@@ -1377,7 +1377,7 @@ Feature: GPU detection and system inspection
   # package's vendor says whose it is: AMD's is AMD's install, which the CLI
   # reports through the other probes, and not one the distribution installed.
   @id:examine-does-not-take-amds-rocm-core-for-the-distributions @requires-os:linux @requires-no-gpu
-  Scenario: examine-93 - A ROCm Core package from AMD's repository is not reported as the distribution's
+  Scenario: examine-94 - A ROCm Core package from AMD's repository is not reported as the distribution's
     Given a RHEL machine with the ROCm Core package installed from AMD's repository
     When the user inspects that machine in full detail
     Then the inspection reports no SDK
@@ -1386,7 +1386,7 @@ Feature: GPU detection and system inspection
   # `rocm version` reads the same detection as `rocm examine`, so a machine whose
   # only SDK is the distribution's package is not told it has none.
   @id:examine-version-reports-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
-  Scenario: examine-94 - The version command reports a ROCm Core SDK installed from the distribution's packages
+  Scenario: examine-95 - The version command reports a ROCm Core SDK installed from the distribution's packages
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     When the user asks that machine for its versions
     Then the version output names the SDK and its version as installed from the distribution
@@ -1394,7 +1394,7 @@ Feature: GPU detection and system inspection
   # A ROCm root a person put under `/opt` and the distribution's package are two
   # installs, and the version command names both rather than one in place of the other.
   @id:examine-version-reports-a-path-install-beside-a-distribution-sdk @requires-os:linux @requires-no-gpu
-  Scenario: examine-95 - The version command reports a pre-existing install and the distribution's SDK together
+  Scenario: examine-96 - The version command reports a pre-existing install and the distribution's SDK together
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     And the machine also has a ROCm install that was not set up by the CLI
     When the user asks that machine for its versions
@@ -1403,7 +1403,7 @@ Feature: GPU detection and system inspection
   # An install whose version cannot be read is still an install, and the version
   # command says so, not that none was found.
   @id:examine-version-reports-a-path-install-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
-  Scenario: examine-96 - The version command reports a pre-existing install whose version cannot be read
+  Scenario: examine-97 - The version command reports a pre-existing install whose version cannot be read
     Given a machine with no ROCm Core SDK installed
     And the machine also has a ROCm install whose version cannot be read
     When the user asks that machine for its versions
@@ -1412,14 +1412,14 @@ Feature: GPU detection and system inspection
   # A package whose version cannot be read is still the distribution's SDK, and the
   # inspection says so without inventing a version.
   @id:examine-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
-  Scenario: examine-97 - A distribution SDK whose version cannot be read is reported without a version
+  Scenario: examine-98 - A distribution SDK whose version cannot be read is reported without a version
     Given an Ubuntu machine with a ROCm Core package whose version cannot be read
     When the user inspects that machine in full detail
     Then the inspection reports the distribution's SDK without a version
     And the inspection does not claim nothing is installed
 
   @id:examine-version-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
-  Scenario: examine-98 - The version command reports a distribution SDK whose version cannot be read
+  Scenario: examine-99 - The version command reports a distribution SDK whose version cannot be read
     Given an Ubuntu machine with a ROCm Core package whose version cannot be read
     When the user asks that machine for its versions
     Then the version output names the distribution's SDK and says its version is unknown
@@ -1428,7 +1428,7 @@ Feature: GPU detection and system inspection
   # With the CLI's own runtime ready and active, it says which one is in use rather
   # than leaving the distribution's SDK to be mistaken for it.
   @id:examine-plain-answer-separates-the-managed-runtime-from-a-distribution-sdk @requires-os:linux @requires-no-gpu
-  Scenario: examine-99 - A plain question about ROCm separates the managed runtime from the distribution's SDK
+  Scenario: examine-100 - A plain question about ROCm separates the managed runtime from the distribution's SDK
     Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
     And a ready managed ROCm runtime is active
     When the user asks in plain words what ROCm is installed
