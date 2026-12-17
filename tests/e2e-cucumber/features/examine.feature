@@ -1259,6 +1259,17 @@ Feature: GPU detection and system inspection
     When the user asks the CLI and the supervisor for their versions
     Then the supervisor reports the version string the CLI reports
 
+  # The supervisor offers an `examine` tool to MCP clients, and answers it with
+  # the full report of `rocm examine --verbose`, which it gets by running `rocm`.
+  # It used to run itself instead, so a client got the supervisor's "unrecognized
+  # subcommand" refusal in place of a report. It needs the `rocmd` the
+  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY) with the `rocm`
+  # under test installed beside it, as both are in a release directory.
+  @id:examine-supervisor-examine-tool-answers-with-the-cli-report
+  Scenario: examine-85 - The supervisor's examine tool answers with the full report
+    When a tool-using client calls the examine tool through the supervisor
+    Then the supervisor answers with the full report and no error
+
   # Only the machine-readable report probes a framework, so `--framework` used
   # to be accepted on the short and full reports and do nothing. Naming one now
   # needs `--json`, as asking for both reports needs one of them left out
@@ -1270,14 +1281,3 @@ Feature: GPU detection and system inspection
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too
-
-  # The supervisor offers an `examine` tool to MCP clients, and answers it with
-  # the full report of `rocm examine --verbose`, which it gets by running `rocm`.
-  # It used to run itself instead, so a client got the supervisor's "unrecognized
-  # subcommand" refusal in place of a report. It needs the `rocmd` the
-  # `cargo xtask e2e` harness builds (ROCM_CLI_ROCMD_BINARY) with the `rocm`
-  # under test installed beside it, as both are in a release directory.
-  @id:examine-supervisor-examine-tool-answers-with-the-cli-report
-  Scenario: examine-85 - The supervisor's examine tool answers with the full report
-    When a tool-using client calls the examine tool through the supervisor
-    Then the supervisor answers with the full report and no error
