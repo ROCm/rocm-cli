@@ -390,7 +390,7 @@ impl ExamineSummary {
             "false (this run's output is captured, so the CLI will not prompt)"
         };
         format!(
-            "rocm examine\n  os: {}\n  arch: {}\n  kernel: {}\n  distro: {}\n  cpu: {}\n  system_ram: {}\n  interactive_terminal: {}\n  default_engine: {}\n  detected_gfx_target: {}\n  compatible_therock_family: {}\n{}  detected_therock_family: {}\n  vulkan: {}\n  driver_policy: {}\n  driver_status: {}\n  driver_detail: {}\n{}  legacy_rocm_status: {}\n  legacy_rocm_paths: {}\n  legacy_rocm_version: {}\n  legacy_rocm_detail: {}\n  legacy_rocm_guidance: {}\n  wsl: {}\n  wsl_dxg_device: {}\n  wsl_dxcore: {}\n  wsl_librocdxg: {}\n  wsl_rocdxg_dids: {}\n  wsl_ldconfig_librocdxg: {}\n  wsl_librocdxg_on_ld_library_path: {}\n  wsl_librocdxg_beside_runtime: {}\n  wsl_global_rocminfo: {}\n  wsl_cargo: {}\n  wsl_detail: {}\n{}  managed_runtimes: {}\n  managed_services: {}\n  model_cache_entries: {}\n  config_dir: {}\n  data_dir: {}\n  cache_dir: {}\n",
+            "rocm examine\n  os: {}\n  arch: {}\n  kernel: {}\n  distro: {}\n  cpu: {}\n  system_ram: {}\n  interactive_terminal: {}\n  default_engine: {}\n  detected_gfx_target: {}\n  compatible_therock_family: {}\n{}  detected_therock_family: {}\n  vulkan: {}\n  driver_policy: {}\n  driver_status: {}\n  driver_detail: {}\n{}  legacy_rocm_status: {}\n  legacy_rocm_paths: {}\n  legacy_rocm_version: {}\n  legacy_rocm_detail: {}\n  legacy_rocm_guidance: {}\n  distro_rocm: {}\n  wsl: {}\n  wsl_dxg_device: {}\n  wsl_dxcore: {}\n  wsl_librocdxg: {}\n  wsl_rocdxg_dids: {}\n  wsl_ldconfig_librocdxg: {}\n  wsl_librocdxg_on_ld_library_path: {}\n  wsl_librocdxg_beside_runtime: {}\n  wsl_global_rocminfo: {}\n  wsl_cargo: {}\n  wsl_detail: {}\n{}  managed_runtimes: {}\n  managed_services: {}\n  model_cache_entries: {}\n  config_dir: {}\n  data_dir: {}\n  cache_dir: {}\n",
             self.os,
             self.arch,
             self.kernel.as_deref().unwrap_or("<unknown>"),
@@ -418,6 +418,10 @@ impl ExamineSummary {
             self.legacy_rocm.version.as_deref().unwrap_or("<unknown>"),
             self.legacy_rocm.detail.as_deref().unwrap_or("<unknown>"),
             self.legacy_rocm_guidance(),
+            self.legacy_rocm
+                .distro_sdk
+                .as_ref()
+                .map_or_else(|| "<none>".to_owned(), crate::DistroSdk::describe),
             wsl.is_some_and(|summary| summary.is_wsl),
             wsl.is_some_and(|summary| summary.dxg_device),
             wsl.is_some_and(|summary| summary.dxcore),
@@ -457,7 +461,9 @@ impl ExamineSummary {
     }
 
     const fn legacy_rocm_guidance(&self) -> &'static str {
-        if self.legacy_rocm.paths.is_empty() {
+        // The distribution's SDK has no path, so "none found" is the status, not
+        // an empty `paths`.
+        if self.legacy_rocm.paths.is_empty() && self.legacy_rocm.distro_sdk.is_none() {
             return "none";
         }
         if self.managed_runtime_count == 0 {
@@ -502,6 +508,7 @@ mod tests {
                 paths: vec![PathBuf::from("C:\\Program Files\\AMD\\ROCm")],
                 detail: Some("legacy install".to_owned()),
                 version: Some("6.4.1".to_owned()),
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 2,
@@ -583,6 +590,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,
@@ -1137,6 +1145,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,
@@ -1193,6 +1202,7 @@ mod tests {
                 paths: vec![PathBuf::from("/opt/rocm")],
                 detail: Some("legacy install".to_owned()),
                 version: Some("7.14.0".to_owned()),
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,
@@ -1210,6 +1220,107 @@ mod tests {
             "legacy_rocm_guidance: legacy ROCm detected; install a managed TheRock runtime"
         ));
         assert!(rendered.contains("rocm install sdk --channel release --format wheel"));
+    }
+
+    /// A Linux summary whose only variable part is the ROCm it found.
+    fn linux_summary_with_legacy(legacy_rocm: LegacyRocmSummary) -> ExamineSummary {
+        ExamineSummary {
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            kernel: None,
+            distro: None,
+            cpu: None,
+            system_ram_gib: None,
+            interactive_terminal: false,
+            default_engine: "vllm".to_owned(),
+            detected_gfx_target: None,
+            compatible_therock_family: None,
+            detected_therock_family: None,
+            vulkan: None,
+            driver: DriverSummary {
+                policy: "linux_official_amd_dkms_wrapper".to_owned(),
+                status: "amdgpu_available".to_owned(),
+                detail: None,
+                windows: None,
+            },
+            legacy_rocm,
+            wsl: None,
+            managed_runtime_count: 0,
+            managed_service_count: 0,
+            unlinked_runtime_librocdxg: Vec::new(),
+            model_cache_entries: 0,
+            config_dir: PathBuf::from("config"),
+            data_dir: PathBuf::from("data"),
+            cache_dir: PathBuf::from("cache"),
+        }
+    }
+
+    #[test]
+    fn examine_render_names_a_distribution_sdk_and_still_guides_a_managed_install() {
+        // The distribution's SDK has no path, so the guidance used to read an
+        // empty `paths` as "none found" and say nothing about it.
+        let rendered = linux_summary_with_legacy(LegacyRocmSummary {
+            status: "detected_distro".to_owned(),
+            paths: Vec::new(),
+            detail: None,
+            version: Some("7.1.0".to_owned()),
+            distro_sdk: Some(crate::DistroSdk {
+                package_manager: "dpkg".to_owned(),
+                package: "librocm-core1".to_owned(),
+                version: Some("7.1.0".to_owned()),
+            }),
+        })
+        .render_text();
+
+        assert!(
+            rendered.contains("distro_rocm: 7.1.0 (librocm-core1 via dpkg)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "legacy_rocm_guidance: legacy ROCm detected; install a managed TheRock runtime"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn examine_render_names_a_distribution_sdk_with_an_unreadable_version() {
+        let rendered = linux_summary_with_legacy(LegacyRocmSummary {
+            status: "detected_distro".to_owned(),
+            paths: Vec::new(),
+            detail: None,
+            version: None,
+            distro_sdk: Some(crate::DistroSdk {
+                package_manager: "rpm".to_owned(),
+                package: "rocm-core".to_owned(),
+                version: None,
+            }),
+        })
+        .render_text();
+
+        assert!(
+            rendered.contains("distro_rocm: <unknown> (rocm-core via rpm)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn examine_render_reports_no_distribution_sdk_when_there_is_none() {
+        let rendered = linux_summary_with_legacy(LegacyRocmSummary {
+            status: "not_detected".to_owned(),
+            paths: Vec::new(),
+            detail: None,
+            version: None,
+            distro_sdk: None,
+        })
+        .render_text();
+
+        assert!(rendered.contains("  distro_rocm: <none>\n"), "{rendered}");
+        assert!(
+            rendered.contains("legacy_rocm_guidance: none\n"),
+            "{rendered}"
+        );
     }
 
     #[test]

@@ -651,7 +651,16 @@ rocm examine --verbose
 When `active_runtime_status` reports `ready`, you can serve a model now. A
 machine can also have an existing ROCm install that `rocm examine --verbose`
 reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
-runtime. To
+runtime. On Linux, including WSL, a ROCm Core SDK that your distribution
+installed from its own packages (Debian, Ubuntu, Fedora or RHEL) is found too.
+It lives under `/usr`, so it has no path to list: `rocm examine --verbose` reports it
+as `legacy_rocm_status: detected_distro` and shows its version and package on the
+`distro_rocm` line. `rocm diagnose` and `rocm version` report the same install.
+If the machine also has an install under `/opt`, both are reported. An rpm
+`rocm-core` package from AMD is AMD's own install and is not reported this way.
+If an AMD driver repository (such as the `amdgpu.list` that
+`rocm install driver` writes) is also present, the SDK is still found, and `rocm diagnose` still offers its
+AMD repository repair on that host. To
 install a runtime, or to get a different version or configuration, run:
 
 ```

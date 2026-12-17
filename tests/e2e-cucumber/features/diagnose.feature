@@ -2141,3 +2141,28 @@ Feature: Diagnosing failures and listing fixes
     When the user diagnoses this machine in machine-readable form with the startup update check on
     Then the startup update check ran and found no Python it could use
     And the output is a single JSON document and nothing else
+
+  # `rocm diagnose` and `rocm examine` read one detector for the SDK, so a machine
+  # whose ROCm Core SDK came from the distribution is one machine to both. What
+  # `rocm diagnose --report` says about the installed ROCm is its `rocm` field: the
+  # release, or `none` where no SDK was found, which is what it said of such a
+  # machine before the distribution's package was read. The report needs a GPU the
+  # compatibility matrix lists, planted through the host-root seam; the runner's
+  # own `/opt/rocm` would still be read, hence no usable GPU. Linux only.
+  @id:diagnose-recognises-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
+  Scenario: diagnose-139 - A diagnosis report names a distribution-packaged ROCm Core SDK instead of reporting none
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine has a GPU the compatibility matrix lists
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report names the distribution's ROCm release and does not say none
+
+  # An AMD driver repository labels the install method `repo-native` whatever else
+  # is installed, so the report cannot tell the distribution's SDK from that label.
+  # A package whose version cannot be read leaves nothing else to tell it by.
+  @id:diagnose-recognises-a-distribution-packaged-sdk-beside-an-amd-repository @requires-os:linux @requires-no-gpu
+  Scenario: diagnose-140 - A diagnosis report counts an unversioned distribution-packaged ROCm Core SDK beside AMD's driver repository
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    And the machine has AMD's driver repository configured
+    And the machine has a GPU the compatibility matrix lists
+    When the user asks the CLI what that machine's report would carry in machine-readable form
+    Then the report says a ROCm release is installed without naming it, rather than none

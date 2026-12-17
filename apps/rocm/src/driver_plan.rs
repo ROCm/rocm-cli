@@ -1264,6 +1264,7 @@ pub(crate) mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: wsl.then_some(rocm_core::WslSummary {
                 is_wsl: true,
