@@ -3280,6 +3280,45 @@ mod tests {
             "ComfyUI cannot start because the AMD GPU check failed. No CPU mode was used."
         );
         assert!(!state_path(&paths).exists(), "start saved a run record");
+        let logs = start_logs_folder_for_manifest(&manifest);
+        let run_logs: Vec<_> = match fs::read_dir(&logs) {
+            Ok(entries) => entries
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.file_name())
+                .filter(|name| name.to_string_lossy().starts_with("start-"))
+                .collect(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error).context("the start logs folder could not be read"),
+        };
+        assert!(run_logs.is_empty(), "start began a run log: {run_logs:?}");
         Ok(())
+    }
+
+    /// The end-to-end harness looks for the run log `start` writes in the `logs`
+    /// folder beside the install's `source` folder, as `start-<number>.log`
+    /// (`comfyui_run_log_path` in `comfyui_steps.rs` and `run_logs_in` in
+    /// `comfyui_gpu.rs`). This holds the product to that rule, so a change to
+    /// where the log goes fails here and not only in a scenario that looks in
+    /// the wrong place.
+    #[test]
+    fn the_run_log_is_a_start_log_in_the_logs_folder_beside_the_source_folder() {
+        let (_root, paths) = test_paths("comfyui-run-log-folder");
+        let manifest = test_manifest_with_source_url(&paths, "https://example.invalid/c.tar.gz");
+        let logs = manifest
+            .source_path
+            .parent()
+            .expect("the source folder has a parent")
+            .join("logs");
+        assert_eq!(start_logs_folder_for_manifest(&manifest), logs);
+        let log = start_log_path_for_manifest(&manifest);
+        assert_eq!(log.parent(), Some(logs.as_path()));
+        let name = log.file_name().expect("a file name").to_string_lossy();
+        assert!(
+            name.starts_with("start-")
+                && Path::new(name.as_ref())
+                    .extension()
+                    .is_some_and(|extension| extension == "log"),
+            "{name}"
+        );
     }
 }

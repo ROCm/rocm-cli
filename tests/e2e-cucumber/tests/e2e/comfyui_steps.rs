@@ -2884,23 +2884,19 @@ async fn nothing_was_started(world: &mut E2eWorld) {
         "start saved a record of a ComfyUI it did not start at {}",
         running_state_path(world).display()
     );
-    let logs = comfyui_source_dir(world)
+    // The folder `start` writes its run log to, the one the logs scenario above
+    // plants `start-e2e.log` in and `rocm comfyui logs` then shows.
+    let logs = comfyui_run_log_path(world)
         .parent()
-        .expect("source has a parent")
+        .expect("the run log has a folder")
         .to_path_buf();
-    let run_logs: Vec<_> = std::fs::read_dir(&logs)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| {
-            name.starts_with("start-")
-                && Path::new(name)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("log"))
-        })
-        .collect();
-    assert!(run_logs.is_empty(), "start began a run log: {run_logs:?}");
+    let run_logs = e2e_cucumber::comfyui_gpu::run_logs_in(&logs)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", logs.display()));
+    assert!(
+        run_logs.is_empty(),
+        "start began a run log in {}: {run_logs:?}",
+        logs.display()
+    );
     let port = world
         .comfyui_gpu_port
         .expect("no step started ComfyUI, so there is no port to ask");

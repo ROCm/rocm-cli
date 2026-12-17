@@ -692,6 +692,38 @@ pub fn looks_like_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
 }
 
+/// Names of the run logs (`start-*.log`) that `rocm comfyui start` saved in `logs`.
+///
+/// `logs` is the folder the product writes them to: beside the install's
+/// `source` folder, as `start_logs_folder_for_manifest` in `apps/rocm` says. A
+/// folder that does not exist holds none. One that cannot be read is an error,
+/// so an unreadable folder is never taken for an empty one.
+///
+/// # Errors
+///
+/// Returns the error from reading `logs` or one of its entries, other than the
+/// folder not existing.
+pub fn run_logs_in(logs: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(logs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("start-")
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("log"))
+        {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1787,5 +1819,41 @@ mod tests {
         assert!(looks_like_image(b"\xff\xd8\xff\xe0 rest"));
         assert!(!looks_like_image(b"<html>error</html>"));
         assert!(!looks_like_image(b""));
+    }
+
+    #[test]
+    fn a_run_log_in_the_logs_folder_is_found_and_other_files_are_not() {
+        let logs = tempfile::tempdir().expect("temp dir");
+        assert_eq!(run_logs_in(logs.path()).unwrap(), Vec::<String>::new());
+        for other in ["install-1.log", "start-1.txt", "notes", "restart-1.log"] {
+            std::fs::write(logs.path().join(other), "x").unwrap();
+        }
+        assert_eq!(run_logs_in(logs.path()).unwrap(), Vec::<String>::new());
+        std::fs::write(logs.path().join("start-1700000000000.log"), "x").unwrap();
+        std::fs::write(logs.path().join("start-2.LOG"), "x").unwrap();
+        assert_eq!(
+            run_logs_in(logs.path()).unwrap(),
+            ["start-1700000000000.log", "start-2.LOG"]
+        );
+    }
+
+    #[test]
+    fn a_run_log_one_folder_up_is_not_in_the_logs_folder() {
+        let parent = tempfile::tempdir().expect("temp dir");
+        let logs = parent.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::write(parent.path().join("start-1.log"), "x").unwrap();
+        assert!(run_logs_in(&logs).unwrap().is_empty());
+        std::fs::write(logs.join("start-1.log"), "x").unwrap();
+        assert_eq!(run_logs_in(&logs).unwrap(), ["start-1.log"]);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_exist_holds_no_run_log_and_one_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert!(run_logs_in(&dir.path().join("logs")).unwrap().is_empty());
+        let file = dir.path().join("logs");
+        std::fs::write(&file, "not a folder").unwrap();
+        assert!(run_logs_in(&file).is_err());
     }
 }
