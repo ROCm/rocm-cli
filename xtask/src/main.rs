@@ -30,9 +30,11 @@ mod e2e_report;
 mod engine_stdio_client_contract;
 mod env_mutation_contract;
 mod eval_fixtures;
+mod gpu_rerun_rate;
 mod host_baseline_contract;
 mod lychee;
 mod manifest;
+mod manifest_downloads_contract;
 mod module_size;
 mod nightly_canary;
 mod package;
@@ -42,6 +44,7 @@ mod prepush;
 mod prepush_stamp;
 mod proptest_regressions_contract;
 mod release_readiness;
+mod remote_ssh;
 mod report_mailbox;
 mod report_rollup;
 mod rocm_releases;
@@ -275,6 +278,10 @@ pub(crate) enum Command {
         #[arg(long)]
         skip_build: bool,
     },
+    /// Check the assumptions `rocm remote` makes about ssh, scp and the remote's
+    /// service and serve tooling, against a real OpenSSH server in a container.
+    /// Needs `docker`, `ssh`, `scp`, `ssh-keygen` and `sh`; no GPU, ROCm or tailnet.
+    RemoteSsh,
     /// Package the built release binaries into a distribution archive
     /// (`.tar.gz` on Unix, `.zip` on Windows) with a SHA-256 sidecar and, when a
     /// signing key is configured, a detached signature.
@@ -389,6 +396,16 @@ pub(crate) enum Command {
     /// baseline, and a rise in the latest is a lower bound. Sends and files
     /// nothing. Counts are reports, not people.
     ReportRollup(report_rollup::Args),
+    /// Print the share of merge-queue entries in which a GPU lane was re-run,
+    /// against the 5% target, from the GitHub Actions API through `gh`.
+    ///
+    /// An entry is a `merge_group` run of `ci.yml`; a re-run is a job of
+    /// `e2e-selfhosted.yml` named `E2E tests (...)` that ran again on an
+    /// attempt above 1 (not skipped, and not a copy GitHub carries over from
+    /// an earlier attempt). Also prints how many entries had a GPU lane fail
+    /// on its first attempt and how many are still in progress.
+    /// Reads and prints only; never a gate, and exits 0 whatever the rate.
+    GpuRerunRate(gpu_rerun_rate::Args),
     /// Compute a mechanical GO/NO-GO release-readiness verdict and status
     /// table from the nightly build/E2E results and commits since the last
     /// release tag, plus the categorized facts an LLM narrative step drafts
@@ -582,6 +599,7 @@ fn run() -> Result<()> {
             }
         }
         Command::Demos { names, skip_build } => demos::run(&names, skip_build)?,
+        Command::RemoteSsh => remote_ssh::run()?,
         Command::Package {
             dist_name,
             output_dir,
@@ -623,6 +641,7 @@ fn run() -> Result<()> {
         } => e2e_report::run(&artifacts_dir, &html_out)?,
         Command::E2eQueueImport(args) => e2e_queue_import::run(&args)?,
         Command::ReportRollup(args) => report_rollup::run(&args)?,
+        Command::GpuRerunRate(args) => gpu_rerun_rate::run(&args)?,
         Command::ReleaseReadiness {
             since_tag,
             e2e_report,

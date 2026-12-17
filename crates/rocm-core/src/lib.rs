@@ -113,7 +113,8 @@ pub use binary_paths::{
 };
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
 pub use command_capture::{
-    CommandCapture, CommandOutcome, command_capture_text, run_rocm_capture_with_env,
+    CommandCapture, CommandOutcome, command_capture_text, run_program_capture_with_env,
+    run_rocm_capture_with_env,
 };
 pub use config::{
     AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
@@ -226,16 +227,18 @@ pub use model_catalog::{
     resolve_model_recipe_artifact, verify_model_recipe_index_signature,
 };
 pub use net::{
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, connect_tcp_stream,
-    format_host_for_url, format_host_port, format_http_base_url, http_get_text,
-    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth, parse_http_endpoint,
-    read_http_response_bounded, write_all_tcp_stream,
+    AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
+    SERVE_PORT_RANGE_ENV, connect_tcp_stream, format_host_for_url, format_host_port,
+    format_http_base_url, http_get_text, http_get_text_with_auth, http_get_with_auth,
+    http_post_json_with_auth, parse_http_endpoint, read_http_response_bounded,
+    read_http_response_bounded_bytes, write_all_tcp_stream,
 };
 pub use paths::{
     APP_PATH_SOURCES_ENV, AppPathSource, AppPathSources, AppPaths, CACHE_DIR_ENV, CONFIG_DIR_ENV,
     DATA_DIR_ENV, ENGINE_ENVS_ROOT_ENV, ForwardedAppPathSources, PinnedAppPathSource,
     engine_plugin_dirs,
 };
+pub use probe_exec::which_in;
 pub use proc_lifecycle::{
     IdentityState, KillScope, MANAGED_STOP_GRACE, ProcessIdentity, RecordedPidOutcome,
     RecordedPidStop, TerminationOutcome, identity_state, process_start_ticks,
@@ -249,10 +252,10 @@ pub use process::{
     spawn_hidden_console_with_log, wait_for_process_exit,
 };
 pub use process::{
-    FileLock, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe, detach_command_session,
-    is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
+    FileLock, LINGERING_SOCKET_WAIT, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe,
+    detach_command_session, is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
     lease_loopback_port_or_bind_error, probe_process, process_is_running, terminate_process,
-    terminate_process_tree, windows_system_tool,
+    terminate_process_tree, wait_for_lingering_socket, windows_system_tool,
 };
 pub use quoting::{posix_shell_quote, powershell_quote};
 pub use report::{

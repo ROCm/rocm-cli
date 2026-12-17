@@ -117,14 +117,12 @@ Feature: Update report
   #
   # Linux only, for the same empty-`PATH` host as runtime-23. The canonical
   # release index is served from a loopback fixture, so no network is needed.
-  # The canonical layout also needs no `uv`: on a ROCm 10 or newer runtime the
-  # check still resolves versions with `uv pip compile` and can fetch the
-  # managed `uv`, though never a Python. That ROCm 10 or newer behaviour is
-  # documented in `docs/manual-testing.md`, not asserted by a scenario. The code
-  # that allows it is `resolve_pip_runtime_with_timeout` in
-  # `apps/rocm/src/therock/resolve/wheel.rs`, which asks for `UvAccess::Acquire`,
-  # and `plan_version_resolution` in `apps/rocm/src/therock/resolve/uv_access.rs`,
-  # which turns that into fetching `uv` on the ROCm 10 or newer layout.
+  # The canonical layout also needs no `uv`: on a ROCm 10 or newer runtime
+  # `rocm update` resolves versions with `uv pip compile` and can fetch the
+  # managed `uv`, though never a Python, while the startup check uses only a
+  # `uv` that is already there (asserted by therock-next-25). The fetching path
+  # is `resolve_pip_runtime_with_timeout` in
+  # `apps/rocm/src/therock/resolve/wheel.rs`, which asks for `UvAccess::Acquire`.
   @id:update-check-prepares-no-python @requires-os:linux
   Scenario: update-09 - Checking for updates on a host with no usable Python prepares no Python
     Given a canonical release pip index fixture

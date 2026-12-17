@@ -26,15 +26,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 thread_local! {
-    /// Set while rendering `--json` output, whose "single compact JSON line"
-    /// contract [`progress_line`] and the managed-Python installer would
-    /// otherwise break by writing extra lines to stdout ahead of the JSON.
+    /// Set while work runs that must not write to stdout ahead of a command's
+    /// own output, such as the `--json` rendering and the startup update check.
+    /// [`progress_line`] and the managed-Python installer would otherwise add
+    /// lines before the JSON document.
     static SUPPRESS_PROGRESS_OUTPUT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// RAII guard that silences [`progress_line`] and redirects managed-Python
 /// installer output away from stdout for its lifetime, restoring the prior
-/// state on drop (so nested callers compose correctly).
+/// state on drop (so nested callers compose correctly). The flag is per thread:
+/// a line written from another thread is not silenced.
 pub(super) struct SuppressProgressOutput {
     previous: bool,
 }

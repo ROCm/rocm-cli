@@ -11,11 +11,37 @@
 
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LOCAL_PORT: u16 = 11_435;
+/// How many ports above [`DEFAULT_LOCAL_PORT`] the default scan window reaches.
+///
+/// The default automatic `rocm serve` window is `11435..=11535`. The span is here,
+/// not in `apps/rocm`, so the end-to-end harness's copy of the window can be tied
+/// to it by a test (`harness_names_match_the_cli_constants` in
+/// `tests/e2e-cucumber/src/port_block.rs`).
+pub const AUTO_SERVE_PORT_SPAN: u16 = 100;
+/// Environment variable that moves the `rocm serve` automatic scan window.
+///
+/// Its value is `FIRST-LAST`. `apps/rocm`'s `serve_port.rs` reads and
+/// validates it; the end-to-end harness sets it under the same name, which
+/// `harness_names_match_the_cli_constants` in
+/// `tests/e2e-cucumber/src/port_block.rs` ties to this constant.
+pub const SERVE_PORT_RANGE_ENV: &str = "ROCM_CLI_SERVE_PORT_RANGE";
 pub const DEFAULT_LOCAL_HOST: &str = "127.0.0.1";
+
+/// A loopback port that was free a moment ago.
+///
+/// Only a candidate: the listener that proved it free is closed before this
+/// returns, so another process can take the port before the caller uses it. A
+/// caller that starts something on it retries with a fresh candidate when that
+/// fails and never assumes it can bind the port.
+pub fn free_loopback_port() -> std::io::Result<u16> {
+    Ok(TcpListener::bind((DEFAULT_LOCAL_HOST, 0))?
+        .local_addr()?
+        .port())
+}
 
 pub fn format_host_for_url(host: &str) -> String {
     let trimmed = host.trim();
@@ -210,7 +236,23 @@ pub fn write_all_tcp_stream(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> 
         .context("failed to write to TCP stream")
 }
 
-/// Read one HTTP response, bounded by a wall-clock deadline.
+/// Read one HTTP response, bounded by a wall-clock deadline, as text.
+///
+/// A convenience over [`read_http_response_bounded_bytes`] for the callers that
+/// want the whole response as a string. **Lossy, over the raw wire bytes**: the
+/// headers, any chunk framing and the body are converted in one pass, so a
+/// multi-byte character the framing interrupts — a chunk-size line landing
+/// between a character's lead byte and its continuation bytes — decodes as two
+/// invalid sequences and becomes replacement characters. Any caller that has to
+/// de-frame a chunked body, or to keep its bytes intact for one that does, must
+/// take [`read_http_response_bounded_bytes`] and convert after de-framing, not
+/// before (ROCMAI-1407).
+pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> Result<String> {
+    let response = read_http_response_bounded_bytes(stream, deadline)?;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// Read one HTTP response, bounded by a wall-clock deadline, as raw bytes.
 ///
 /// Two problems with reading to end-of-stream instead. A response is only
 /// complete at EOF if the peer actually closes: `Connection: close` asks for
@@ -221,7 +263,15 @@ pub fn write_all_tcp_stream(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> 
 /// slow-drip responder could stretch the total wait to an arbitrary multiple of
 /// what the caller asked for. This returns as soon as the response is complete by
 /// its own framing, and never runs past `deadline` in total.
-pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> Result<String> {
+///
+/// Returns exactly what came off the socket — headers, framing and body, still
+/// interleaved and undecoded. That is what a caller needs in order to split the
+/// body out and de-frame it before any UTF-8 conversion happens; see
+/// [`read_http_response_bounded`] for what converting first costs.
+pub fn read_http_response_bounded_bytes(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut chunk = [0_u8; 4096];
     while !http_response_is_complete(&response) {
@@ -253,7 +303,7 @@ pub fn read_http_response_bounded(stream: &mut TcpStream, deadline: Instant) -> 
             Err(error) => return Err(error).context("failed to read TCP stream"),
         }
     }
-    Ok(String::from_utf8_lossy(&response).into_owned())
+    Ok(response)
 }
 
 /// Whether the bytes so far are a complete HTTP response by their own framing.
@@ -297,6 +347,44 @@ fn http_response_is_complete(response: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `free_loopback_port` guarantees without racing anything: a port no
+    /// listener of ours holds right now. The listeners held here stay open for the
+    /// whole call, so the answer cannot be one of them whatever else binds ports
+    /// meanwhile.
+    #[test]
+    fn a_free_loopback_port_is_not_one_that_is_held() {
+        let held: Vec<TcpListener> = (0..8)
+            .map(|_| TcpListener::bind(("127.0.0.1", 0)).expect("a held port"))
+            .collect();
+        let held_ports: Vec<u16> = held
+            .iter()
+            .map(|listener| listener.local_addr().expect("local address").port())
+            .collect();
+
+        let port = free_loopback_port().expect("a port");
+
+        assert!(port > 0);
+        assert!(
+            !held_ports.contains(&port),
+            "{port} is held by a listener that is still open: {held_ports:?}"
+        );
+    }
+
+    /// The port is only a candidate (another process may take it between the close
+    /// and the next bind), so a test that binds it again has to allow for a miss
+    /// in the same way: it passes when any of several fresh candidates binds, and
+    /// a `free_loopback_port` that answered a port nobody can bind fails every
+    /// attempt.
+    #[test]
+    fn a_free_loopback_port_can_be_bound_again_within_a_few_attempts() {
+        const ATTEMPTS: u32 = 10;
+        let bound = (0..ATTEMPTS).any(|_| {
+            let port = free_loopback_port().expect("a port");
+            TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(bound, "no free port could be bound in {ATTEMPTS} attempts");
+    }
 
     #[test]
     fn connect_first_with_no_addresses_is_an_error_not_a_panic() {

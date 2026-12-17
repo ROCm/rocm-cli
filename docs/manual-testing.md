@@ -265,10 +265,12 @@ Expected result:
   verdict and a `python_note:` line saying an update would use `uv` to install
   the managed Python, which the check did not do. Afterwards the data folder has
   no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check still
-  resolves the package versions with `uv` and can fetch the managed `uv` into the
-  data folder, though never a Python. `rocm update --apply` on the same host does
-  prepare the Python, since the install needs it.
+  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
+  package versions only with a `uv` that is already there. With none, the startup
+  check never fetches one: it records a "needs uv" error and no `uv` appears in
+  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
+  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
+  the same host does prepare the Python, since the install needs it.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -887,7 +889,8 @@ rocm serve qwen --engine lemonade --device gpu_required --managed
 Expected result:
 
 - The command picks the first free port in `11435`-`11535` instead of failing
-  or always landing on `11435`.
+  or always landing on `11435`. On a machine where other runs share the network,
+  `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` makes it scan that window instead.
 - `rocm services` shows the launched service bound to the port it picked, and
   the deployment summary's endpoint matches it.
 
@@ -1101,10 +1104,10 @@ Expected result:
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
   during startup (the lines are listed in
   [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
-  of that line, not at the timeout, but `--wait` checks that the server is still
-  running only between its 45-second readiness passes, so the failure can arrive up
-  to about 45 seconds after the line. It names that log line instead of advising a
-  longer timeout.
+  of that line, not at the timeout, tears down its server and records the
+  failure. `--wait` checks that the server is still running on every poll, so
+  it notices on its next poll rather than up to a further readiness pass. It
+  names that log line instead of advising a longer timeout.
   A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
   and keeps the readiness-timeout advice.
   When the deployment summary is printed for such a launch, its heading and `status` row
@@ -1184,7 +1187,13 @@ could not verify, it names an operating-system command to check on it. It never
 prints a `retry:` line.
 
 `restart` starts the server again only once its stop has confirmed every
-recorded process gone; otherwise it reports that and starts nothing.
+recorded process gone; otherwise it reports that and starts nothing. On the
+default `127.0.0.1` host it then re-checks the port, and when nothing listens on
+the port but it still cannot be bound it waits, printing
+`waiting up to 75s for 127.0.0.1:<port>: nothing is listening on it, but it
+cannot be bound yet` on stderr, before refusing it. That state needs a stopped
+server whose listener did not set `SO_REUSEADDR`, so it is not reproduced by hand
+here; the `runtime-lifecycle-12` scenario on the GPU lane exercises it.
 
 On Windows the stop takes the engine's process tree down with the recorded
 process (`taskkill /T /F`, which has to finish within the stop's grace period of
@@ -2803,18 +2812,14 @@ Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
 native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
 only an explicit user approval may add.
 
-Known defect: anything in `rocmd` that captures `rocm`'s output through
-`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
-`examine` call above among them, the `sandbox-run` tools `check_updates` and
-`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
-fails with `unrecognized subcommand` from any `rocmd`
-outside a cargo `deps/` folder, the release bundle and `target/release/`
-included. Both commands still exit 0: `mcp-call` with the error inside an
-`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
-`"error"` and the message in `output.stderr`. `daemon_binary_path` in
-[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
-spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
-itself. Until that is fixed, expect this failure rather than a result.
+The `examine` call answers with the full report: `isError` is `false` and the
+text has a `driver_status:` line. `rocmd` runs the `rocm` installed beside it
+for this and for every other tool that runs a `rocm` command, so it needs both
+binaries in one folder (the release bundle and `target/release/` have them).
+With no `rocm` beside it the call exits with an error that names the file it
+looked for. The scenario `examine-85` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature) covers the
+`examine` call.
 
 ## 13. Context-Size Estimate for a GGUF Model
 
@@ -3073,6 +3078,24 @@ Expected result:
   Try a more specific question, or use a model served with a larger context.`
   — and `rocm-cli.log` should still carry the provider's own body with
   `exceed_context_size_error` in it.
+
+- The one-shot CLI reads the same way against the same endpoint:
+
+  ```bash
+  rocm chat --prompt "which LLMs can this machine support"
+  ```
+
+  `Error:` should be followed by that same sentence and nothing else — not
+  `local provider returned HTTP/1.1 400 Bad Request`, and not the engine's JSON
+  body. A refusal with no actionable cause is left as the engine wrote it and
+  reads as `local provider returned <status line>: <the engine's body>`; the
+  body is the part that used to be dropped, so whatever an endpoint refuses
+  with here, the status line must never be the whole message.
+
+  Both front ends are automated against a mock — `chat-24` drives the Chat tab
+  and `chat-39` the one-shot CLI, asserting the same markers from the same
+  constants — so what is left to check by hand here is that a real engine's
+  refusal is recognised at all, not that the sentence is worded right.
 
 - To see the context chosen on an integrated GPU (a Ryzen 4000/5000 laptop on
   Windows, whose Vega iGPU has no ROCm build, is the case it was written for),

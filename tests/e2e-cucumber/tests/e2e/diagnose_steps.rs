@@ -6278,6 +6278,99 @@ async fn simulated_machine_with_a_strix_halo(world: &mut E2eWorld) {
     "a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime whose PyTorch lacks it"
 )]
 async fn simulated_strix_halo_with_a_managed_runtime(world: &mut E2eWorld) {
+    plant_strix_halo_managed_runtime(world).await;
+    // A registered runtime makes the CLI check for its update at start-up,
+    // which would reach the network. This scenario is about the diagnosis, and
+    // diagnose-138 is the one about that check.
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
+}
+
+#[given(
+    "a simulated Linux machine whose only GPU is a Strix Halo, with a managed runtime and no Python it can use"
+)]
+async fn simulated_strix_halo_with_a_managed_runtime_and_no_usable_python(world: &mut E2eWorld) {
+    plant_strix_halo_managed_runtime(world).await;
+    // The registered runtime makes the CLI check for its update at start-up,
+    // and that check looks for a Python on PATH. Only the stand-ins that exit
+    // at once are left there, so a runner's own Python cannot be the one the
+    // check finds, and with no managed Python to fall back on the check ends
+    // there, without reaching the network. The check runs at most every 12
+    // hours and keeps its record in the cache, which a CI runner may share
+    // between scenarios; this one gets a cache of its own, so the check is due
+    // and its record is this scenario's to read.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    world.command_env.retain(|(key, _)| *key != "PATH");
+    world
+        .command_env
+        .push(("PATH", root.join("strix-halo-bin").into_os_string()));
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP", "1".into()));
+    world.command_env.push((
+        "ROCM_CLI_CACHE_DIR",
+        startup_check_cache_dir(&root).into_os_string(),
+    ));
+}
+
+/// The cache folder diagnose-138 gives the CLI, so that no record of an earlier
+/// startup update check is in it.
+fn startup_check_cache_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("startup-check-cache")
+}
+
+#[when("the user diagnoses this machine in machine-readable form with the startup update check on")]
+async fn user_diagnoses_with_the_startup_update_check_on(world: &mut E2eWorld) {
+    // Through the scenario env, which `run_rocm` ignores: the PATH, the managed
+    // Python setting and the cache folder planted above are what make the
+    // check say it found no Python.
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the startup update check ran and found no Python it could use")]
+async fn startup_update_check_found_no_python(world: &mut E2eWorld) {
+    // Without this the scenario could pass over a run in which the check never
+    // started, which proves nothing about what the check prints.
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let record = startup_check_cache_dir(&root)
+        .join("therock")
+        .join("startup-update-check.json");
+    let text = std::fs::read_to_string(&record).unwrap_or_else(|error| {
+        panic!(
+            "the startup update check left no record at {}: {error}",
+            record.display()
+        )
+    });
+    let record: serde_json::Value =
+        serde_json::from_str(&text).expect("the check's record is JSON");
+    assert_eq!(
+        record["status"], "error",
+        "with no usable Python the check ends in an error record:\n{record:#}"
+    );
+    // Any resolution or network failure also gives an error record, so name the
+    // cause: the lookup for a Python is what must have failed.
+    let message = record["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Python"),
+        "the error record should come from the Python lookup:\n{record:#}"
+    );
+}
+
+async fn plant_strix_halo_managed_runtime(world: &mut E2eWorld) {
     simulated_machine_with_a_strix_halo(world).await;
     // A runtime record as `rocm install sdk` writes one, whose interpreter is a
     // stand-in answering the torch probe with an arch list without gfx1151.
@@ -6328,11 +6421,6 @@ async fn simulated_strix_halo_with_a_managed_runtime(world: &mut E2eWorld) {
         serde_json::to_string_pretty(&manifest).expect("a manifest serializes"),
     )
     .expect("failed to write the runtime record");
-    // A registered runtime makes the CLI check for its update at start-up,
-    // which would reach the network and print its progress ahead of the JSON.
-    world
-        .command_env
-        .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
 }
 
 #[then("the architecture cause tells the user to install the SDK for that GPU's own target")]

@@ -71,6 +71,11 @@
 //!   `config.json`, say — has its *target* replaced through
 //!   [`write_file_atomically`], so the link survives. A link loop is an error.
 //!
+//! A symbolic link is swapped by [`replace_symlink_atomically`] (Unix only)
+//! instead: it makes a temporary link beside the name and renames it over it, with
+//! a hook ([`replace_symlink_atomically_if`]) for a caller that must look at the
+//! name once more first.
+//!
 //! This makes each file individually atomic. It does not serialize a
 //! read-modify-write across processes: two writers that each read, change and
 //! write the same file are still last-writer-wins. That takes a lock around the
@@ -240,9 +245,12 @@ fn temp_sibling_path(path: &Path, suffix: &OsStr) -> Result<PathBuf> {
 /// that file holds the secret. This lets a cleanup that removes the
 /// destination recognise those leftovers as belonging to it.
 ///
-/// Only the suffix this module's own writers produce is recognised —
-/// `{pid}-{millis}-{attempt}`, three runs of digits — so a file whose name
-/// merely contains `.tmp-` is not taken for a staged one. That matters where
+/// Only the suffix this module's file writers produce is recognised —
+/// `{pid}-{millis}-{attempt}`, three runs of digits. A temporary link left by
+/// `replace_symlink_atomically` (Unix only) is named
+/// `.{file name}.tmp-{pid}-{attempt}`, two runs, and is not recognised, so
+/// nothing here finds or sweeps one. A file whose name merely contains `.tmp-`
+/// is not taken for a staged one either. That matters where
 /// names are chosen by someone else: the service id `a.endpoint-key.tmp-x`
 /// gives a key file named `a.endpoint-key.tmp-x.endpoint-key`, which must not
 /// read as a staged copy of service `a`'s key. Names are compared as text, so
@@ -356,8 +364,8 @@ where
 /// publication, or to make the publication fail. Pass [`publish_temp_file`]
 /// for the real publish. Production code calls [`write_file_atomically`].
 ///
-/// `pub` only because `apps/rocm`'s metadata-cache tests drive it across the
-/// crate boundary; hidden from the docs because it is not an API to build on.
+/// `pub` only so tests in other crates can drive it; hidden from the docs
+/// because it is not an API to build on.
 #[doc(hidden)]
 pub fn write_file_atomically_with_publish<S, P, F>(
     path: &Path,
@@ -797,6 +805,104 @@ fn replace_file_windows(path: &Path, replacement: &Path) -> io::Result<()> {
 /// bounds.
 fn rename_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
+}
+
+/// Point the symbolic link `link` at `target`, creating or replacing it in one step.
+///
+/// A reader sees the old link or the new one, never an absent name. Unix only: it
+/// relies on `rename` replacing its destination, and Windows has no
+/// symbolic-link caller.
+///
+/// [`write_file_atomically`] cannot do this: it writes bytes into a regular
+/// file, and given a link it replaces the link's *target*.
+///
+/// The new link is first made beside `link` under a name no other call can hold
+/// (`.{file name}.tmp-{pid}-{attempt}`, reserved by `symlink` itself, which
+/// fails on a taken name, so a taken name moves on to the next attempt and is
+/// never removed or overwritten), then renamed over `link`. A failed rename
+/// removes the temporary link, and a failure to remove it is part of the
+/// returned error. `link`'s directory must exist.
+///
+/// # Errors
+/// Returns the underlying error when the temporary link cannot be created or
+/// renamed into place.
+#[cfg(unix)]
+pub fn replace_symlink_atomically(target: &Path, link: &Path) -> io::Result<()> {
+    replace_symlink_atomically_if(target, link, || Ok(()))
+}
+
+/// [`replace_symlink_atomically`] with a check made after the temporary link
+/// exists and just before it is renamed over `link`.
+///
+/// `proceed` returning an error refuses the replacement: `link` is left as it
+/// was, the temporary link is removed, and that error is returned. A caller that
+/// must not clobber a name that changed since it looked re-inspects it there.
+/// The check narrows the window between looking and replacing but cannot close
+/// it: whatever `link` becomes between `proceed` and the rename is replaced.
+///
+/// # Errors
+/// Returns `proceed`'s error, or the underlying error as for
+/// [`replace_symlink_atomically`].
+#[cfg(unix)]
+pub fn replace_symlink_atomically_if(
+    target: &Path,
+    link: &Path,
+    proceed: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    replace_symlink_with(target, link, proceed, rename_file, |path| {
+        fs::remove_file(path)
+    })
+}
+
+/// [`replace_symlink_atomically_if`] with the rename and the removal of the
+/// temporary link passed in, so a test can make either fail.
+#[cfg(unix)]
+pub(crate) fn replace_symlink_with(
+    target: &Path,
+    link: &Path,
+    proceed: impl FnOnce() -> io::Result<()>,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let temporary = create_temporary_link(target, link)?;
+    let Err(error) = proceed().and_then(|()| rename(&temporary, link)) else {
+        return Ok(());
+    };
+    Err(match remove(&temporary) {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; and the temporary link {} could not be removed: {cleanup}",
+                temporary.display()
+            ),
+        ),
+    })
+}
+
+/// Create a link to `target` under the first free temporary name beside `link`.
+#[cfg(unix)]
+fn create_temporary_link(target: &Path, link: &Path) -> io::Result<PathBuf> {
+    let name = link
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "link path has no file name"))?;
+    let parent = link.parent().unwrap_or_else(|| Path::new(""));
+    for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
+        let mut temporary_name = OsString::from(".");
+        temporary_name.push(name);
+        temporary_name.push(STAGED_NAME_MARKER);
+        temporary_name.push(format!("{}-{attempt}", std::process::id()));
+        let temporary = parent.join(temporary_name);
+        match std::os::unix::fs::symlink(target, &temporary) {
+            Ok(()) => return Ok(temporary),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free temporary name beside {}", link.display()),
+    ))
 }
 
 #[cfg(test)]
@@ -1529,7 +1635,7 @@ mod tests {
     }
 
     /// The names in `dir`, sorted.
-    fn names_in(dir: &Path) -> Vec<String> {
+    pub(super) fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -2051,5 +2157,180 @@ mod tests {
         );
         assert_eq!(contents, b"new");
         assert_eq!(names, ["svc.endpoint-key"]);
+    }
+}
+
+/// Tests of [`replace_symlink_atomically`] and its hook. Unix only, like the
+/// helper.
+#[cfg(test)]
+#[cfg(unix)]
+mod symlink_swap_tests {
+    use super::tests::names_in;
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn denied(what: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
+    }
+
+    #[test]
+    fn it_replaces_an_existing_link_and_leaves_nothing_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+
+        replace_symlink_atomically(Path::new("new.so"), &link).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("new.so"));
+        assert_eq!(names_in(dir.path()), ["lib.so"]);
+    }
+
+    #[test]
+    fn it_creates_the_link_when_the_name_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+
+        replace_symlink_atomically(Path::new("new.so"), &link).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("new.so"));
+        assert_eq!(names_in(dir.path()), ["lib.so"]);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_temporary_link_and_keeps_the_old_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+
+        let error = replace_symlink_with(
+            Path::new("new.so"),
+            &link,
+            || Ok(()),
+            |_, _| Err(denied("rename denied")),
+            |path| fs::remove_file(path),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "rename denied");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("old.so"));
+        assert_eq!(names_in(dir.path()), ["lib.so"]);
+    }
+
+    /// The rename really fails here (a directory is in the link's place), so the
+    /// removal is the real one too.
+    #[test]
+    fn a_real_failing_rename_leaves_no_temporary_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        fs::create_dir(&link).unwrap();
+
+        assert!(replace_symlink_atomically(Path::new("new.so"), &link).is_err());
+
+        assert_eq!(names_in(dir.path()), ["lib.so"]);
+    }
+
+    #[test]
+    fn a_failed_removal_is_part_of_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+
+        let error = replace_symlink_with(
+            Path::new("new.so"),
+            &link,
+            || Ok(()),
+            |_, _| Err(denied("rename denied")),
+            |_| Err(denied("remove denied")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(message.starts_with("rename denied; and the temporary link"));
+        assert!(message.ends_with("could not be removed: remove denied"));
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_skipped_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+        let pid = std::process::id();
+        // Someone else's file and link under the first two names this call tries.
+        let first = dir.path().join(format!(".lib.so.tmp-{pid}-0"));
+        let second = dir.path().join(format!(".lib.so.tmp-{pid}-1"));
+        fs::write(&first, b"theirs").unwrap();
+        symlink("theirs.so", &second).unwrap();
+
+        replace_symlink_atomically(Path::new("new.so"), &link).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("new.so"));
+        assert_eq!(fs::read(&first).unwrap(), b"theirs");
+        assert_eq!(fs::read_link(&second).unwrap(), Path::new("theirs.so"));
+    }
+
+    #[test]
+    fn running_out_of_temporary_names_is_an_error_that_touches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+        let pid = std::process::id();
+        for attempt in 0..ATOMIC_WRITE_TEMP_ATTEMPTS {
+            fs::write(
+                dir.path().join(format!(".lib.so.tmp-{pid}-{attempt}")),
+                b"x",
+            )
+            .unwrap();
+        }
+
+        let error = replace_symlink_atomically(Path::new("new.so"), &link).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("old.so"));
+        assert_eq!(
+            names_in(dir.path()).len(),
+            usize::try_from(ATOMIC_WRITE_TEMP_ATTEMPTS).unwrap() + 1
+        );
+    }
+
+    #[test]
+    fn a_refusing_hook_leaves_the_name_alone_and_no_temporary_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+        let temporary_existed = std::cell::Cell::new(false);
+
+        let error = replace_symlink_atomically_if(Path::new("new.so"), &link, || {
+            // The temporary link is already made when the hook runs.
+            temporary_existed.set(names_in(dir.path()).len() == 2);
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "it resolves now",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(error.to_string(), "it resolves now");
+        assert!(temporary_existed.get());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("old.so"));
+        assert_eq!(names_in(dir.path()), ["lib.so"]);
+    }
+
+    #[test]
+    fn a_hook_that_proceeds_lets_the_rename_happen() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lib.so");
+        symlink("old.so", &link).unwrap();
+
+        replace_symlink_atomically_if(Path::new("new.so"), &link, || Ok(())).unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("new.so"));
+    }
+
+    #[test]
+    fn a_link_path_without_a_file_name_is_refused() {
+        let error = replace_symlink_atomically(Path::new("new.so"), Path::new("/")).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }
