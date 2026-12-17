@@ -265,10 +265,12 @@ Expected result:
   verdict and a `python_note:` line saying an update would use `uv` to install
   the managed Python, which the check did not do. Afterwards the data folder has
   no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check still
-  resolves the package versions with `uv` and can fetch the managed `uv` into the
-  data folder, though never a Python. `rocm update --apply` on the same host does
-  prepare the Python, since the install needs it.
+  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
+  package versions only with a `uv` that is already there. With none, the startup
+  check never fetches one: it records a "needs uv" error and no `uv` appears in
+  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
+  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
+  the same host does prepare the Python, since the install needs it.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -1092,10 +1094,10 @@ Expected result:
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
   during startup (the lines are listed in
   [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
-  of that line, not at the timeout, but `--wait` checks that the server is still
-  running only between its 45-second readiness passes, so the failure can arrive up
-  to about 45 seconds after the line. It names that log line instead of advising a
-  longer timeout.
+  of that line, not at the timeout, tears down its server and records the
+  failure. `--wait` checks that the server is still running on every poll, so
+  it notices on its next poll rather than up to a further readiness pass. It
+  names that log line instead of advising a longer timeout.
   A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
   and keeps the readiness-timeout advice.
   When the deployment summary is printed for such a launch, its heading and `status` row

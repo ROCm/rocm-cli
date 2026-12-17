@@ -73,6 +73,12 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// A ROCm install counts whether or not the CLI set it up: one under
+    /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
+    /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report
+    /// names as installed from the distribution. The CLI leaves both alone and
+    /// offers its own managed install beside them.
+    ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,
     /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
@@ -121,6 +127,10 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// It reads the same ROCm install `rocm examine` reports, so a ROCm Core
+    /// package a distribution installed from its own packages counts as
+    /// installed here too.
     ///
     /// On Linux it also sizes an integrated GPU's share of system memory
     /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
@@ -400,6 +410,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -725,11 +739,12 @@ rocm serve qwen --verbose --device gpu_required")]
         /// (vLLM and AIM after 5 minutes by default, raised with
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
         /// a vLLM engine that logs a fatal error while starting gives up within
-        /// seconds of that line instead, but this wait checks that the server is
-        /// still running only between its 45-second readiness passes, so the
-        /// failure can arrive up to about 45 seconds later; it names that line,
-        /// except for a server an earlier `rocm serve` launched, which it names
-        /// no cause for),
+        /// seconds of that line, tears down its server and records the
+        /// failure instead; this wait checks that the server is still
+        /// running on every poll, so it notices on its next poll rather than
+        /// up to a further readiness pass. It names that line, except for a
+        /// server an earlier `rocm serve` launched, which it names no cause
+        /// for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits

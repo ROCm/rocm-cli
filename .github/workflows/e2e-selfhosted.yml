@@ -16,11 +16,13 @@ name: E2E self-hosted
 # runs on a push to `main` or `release/**` and on a manual dispatch (a branch
 # of this repository), where it tests the branch tip the run was started for;
 # a fork's or Dependabot's pull request gets no Instinct lane, since neither
-# token can dispatch it (docs/nightly-on-the-queue.md). The Strix
-# Ubuntu lane keeps its push / dispatch triggers; it does not start on
+# token can dispatch it (the comment above the `e2e-gpu-queue` job says more).
+# The Strix Ubuntu lane keeps its push / dispatch triggers; it does not start on
 # pull_request or merge_group. There is no W7900 lane here: W7900 is covered only
-# by the scheduled queue nightly's `w7900-dual` lane (docs/nightly-on-the-queue.md),
-# not on push, release/** or dispatch.
+# by the scheduled queue nightly's `w7900-dual` lane, one lane of the queue's
+# fleet (`QUEUE_LANE_GPUS` in crates/e2e-report/src/consolidated/descriptor.rs
+# names it; docs/nightly-on-the-queue.md says how lanes are found), not on push,
+# release/** or dispatch.
 #
 # These lanes are non-blocking because none of their check names are in
 # branch protection's required-status-check list (confirmed 2026-09-11) — not
@@ -188,7 +190,8 @@ jobs:
       - run: echo "PR closed; its earlier E2E runs are superseded by this run."
 
   # The queue lane of a pull request: an Instinct GPU on the shared GPU queue,
-  # whichever model takes the claim (docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
+  # whichever model takes the claim (what the queue side provides for it is in
+  # docs/nightly-on-the-queue.md). It runs the queue run in short steps, each a
   # dispatch of queue-pr-step.yml on main: a start with the PR's branch, then a
   # status look every 5 min until the run is ready, then a finish, which
   # publishes the run. The job does the waiting; each step holds the queue's
@@ -231,6 +234,12 @@ jobs:
     # checks the margin). 32 min are margin for looks that get no answer and the
     # upload: 350. A GitHub-hosted job ends at 360 min whatever is set here. The
     # 318 holds the 10 min that a start the queue refuses as busy is sent again.
+    # The margin covers one look that waits behind another job's start for the
+    # queue's runner (a start holds it for at most 1830 s, `STEP_START_SECS` in
+    # xtask/src/workflow_contract.rs, which checks the margin against it), not
+    # every give-up the gate allows: a run whose looks keep failing can reach
+    # the job's timeout before the gate's own error. A preset whose sum does not
+    # fit 360 min needs a gate that does not hold a job for the whole run.
     timeout-minutes: 350
     needs: [changes]
     permissions:
@@ -295,13 +304,18 @@ jobs:
           set -euo pipefail
           # The switch for the queue side: the gate does nothing until the
           # repository variable QUEUE_PR_GATE is `true`, which is set once the queue
-          # side (the runner's allow-list and the pull request run kind, and what
-          # the steps need of it: docs/nightly-on-the-queue.md, "Merge order") is
-          # deployed. A switched-off lane is a skipped one, and a skipped lane is
-          # never a pass, so while it is off every pull request's Instinct GPU
-          # check (`instinct-gate.sh`) is red: the switch records that the queue
-          # side is not yet ready, not that an Instinct GPU is covered some other
-          # way.
+          # side is deployed. That means the runner's allow-list and the pull
+          # request run kind, and what the steps need of them: queue-pr-step.yml
+          # on the allow-list, and a publish command that takes --detach,
+          # --status and --finish, and --pr with --detach
+          # (docs/nightly-on-the-queue.md lists them). The queue side goes live
+          # first because the variable cannot tell which queue side is live:
+          # without those, every pull request's start step is refused on the
+          # runner and the gate fails with "left no request id". A switched-off
+          # lane is a skipped one, and a skipped lane is never a pass, so while
+          # it is off every pull request's Instinct GPU check
+          # (`instinct-gate.sh`) is red: the switch records that the queue side
+          # is not yet ready, not that an Instinct GPU is covered some other way.
           if [ "${QUEUE_PR_GATE:-}" != true ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
             echo "::notice::the queue lane is switched off: the repository variable QUEUE_PR_GATE is not true"
@@ -704,7 +718,7 @@ jobs:
             echo "::error::the queue run left no single release report (it ${conclusion}, ${found} found); a lane left incomplete is capacity, not a failing test: see its finish step, $(url "$step_run")"
             echo "No release report: the run ${conclusion}. A lane left incomplete is capacity, not a failing test; see the finish step above." >> "$GITHUB_STEP_SUMMARY"
             # The queue tests the branch as it is, not its merge with the base
-            # (docs/nightly-on-the-queue.md, "Pull requests"), so a fix that
+            # (docs/nightly-on-the-queue.md), so a fix that
             # reached the base after the branch was cut is not in this run, and a
             # re-run of this job starts another run of the same branch. Said when
             # the branch is behind its base, and only then; a lookup that fails

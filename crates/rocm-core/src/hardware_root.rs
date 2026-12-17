@@ -27,7 +27,14 @@
 //! - the WSL ROCDXG check: `lib/librocdxg.so` and `share/rocdxg/dids.conf`,
 //!   looked for under `/opt/rocm` and under each discovered ROCm install,
 //!   and `lib/librocdxg.so` again in each directory on `LD_LIBRARY_PATH`;
-//! - the container markers `/.dockerenv` and `/run/.containerenv`.
+//! - the container markers `/.dockerenv` and `/run/.containerenv`;
+//! - the dpkg status file `/var/lib/dpkg/status`, which holds the
+//!   distribution's `librocm-core1` record (`distro_sdk.rs`);
+//! - the package-manager repository marker files `rocm examine` reads to label a
+//!   repository-managed ROCm, `REPO_NATIVE_INSTALL_MARKERS` in
+//!   `examine/rocm_install_probe.rs`: `amdgpu`, `rocm` and (apt only) `radeon`
+//!   entries under `/etc/apt/sources.list.d`, `/etc/yum.repos.d` and
+//!   `/etc/zypp/repos.d`.
 //!
 //! Deliberately NOT routed: anything a real process acts on rather than reads
 //! to describe the machine. ROCm install discovery itself — which installs
@@ -37,7 +44,9 @@
 //! root. The `/usr/lib/wsl/lib` loader entry goes into a real engine's
 //! `LD_LIBRARY_PATH`; re-rooting it would put the simulated directory in front
 //! of a real loader. Programs the probes execute, such as `ldconfig`, stay on
-//! the real host too: a simulated root holds no binary to run. Every
+//! the real host too: a simulated root holds no binary to run, which is why the
+//! `rpm -q rocm-core` query behind the distribution-SDK check on an rpm host is
+//! not re-rooted (the e2e suite puts a stand-in `rpm` on `PATH`). Every
 //! package-manager plan reads the real `/etc/os-release` (with the same
 //! `/usr/lib/os-release` fallback) — the OpenMPI, libatomic and libnuma install
 //! hints in `openmpi.rs`, and the driver, OpenMPI and runtime-library installs

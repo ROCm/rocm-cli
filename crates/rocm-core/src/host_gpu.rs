@@ -918,6 +918,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,

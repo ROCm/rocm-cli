@@ -125,8 +125,13 @@ fn probe_modules_from(e: &mut Examination, module_text: Option<&str>) {
 
 /// Matches `^\s*blacklist\s+amdgpu\b`.
 pub(super) fn line_blacklists_amdgpu(line: &str) -> bool {
-    let rest = line.trim_start();
-    let Some(rest) = rest.strip_prefix("blacklist") else {
+    // `\s+`: modprobe reads `blacklistamdgpu` as one unknown word, not as the
+    // directive, so the directive must be followed by whitespace.
+    let Some(rest) = line
+        .trim_start()
+        .strip_prefix("blacklist")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    else {
         return false;
     };
     let rest = rest.trim_start();
@@ -270,6 +275,11 @@ mod tests {
         assert!(line_blacklists_amdgpu("  blacklist   amdgpu"));
         assert!(!line_blacklists_amdgpu("blacklist amdgpufoo"));
         assert!(!line_blacklists_amdgpu("# blacklist amdgpu"));
+        // #506: no whitespace after the directive is not the directive.
+        assert!(!line_blacklists_amdgpu("blacklistamdgpu"));
+        assert!(!line_blacklists_amdgpu("  blacklistamdgpu # why"));
+        assert!(!line_blacklists_amdgpu("blacklist"));
+        assert!(line_blacklists_amdgpu("blacklist\tamdgpu"));
     }
 
     #[test]
