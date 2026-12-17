@@ -457,6 +457,7 @@ fn is_filesystem_root_on(path: &Path, platform: RuntimePlatform) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::super::{runtime_path_is_same_or_inside, runtime_paths_equivalent};
     use super::*;
 
