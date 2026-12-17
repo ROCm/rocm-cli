@@ -8,7 +8,6 @@ set -eu
 REPO="${ROCM_CLI_GITHUB_REPO:-ROCm/rocm-cli}"
 CHANNEL="${1:-release}"
 INSTALL_DIR="${ROCM_CLI_INSTALL_DIR:-${HOME}/.local/bin}"
-UPDATE_SHELL_PATH="${ROCM_CLI_UPDATE_SHELL_PATH:-1}"
 
 fail() {
   printf '%s\n' "${C_ERR}!!${C_RESET} rocm-cli installer: $*" >&2
@@ -30,10 +29,44 @@ sha256_file() {
   fi
 }
 
-truthy() {
-  case "${1:-}" in
-    1|true|TRUE|yes|YES|on|ON) return 0 ;;
-    *) return 1 ;;
+# Boolean switches. Every one is read through this, so they all accept the same
+# spellings, matched without regard to case and with surrounding spaces, tabs
+# and line breaks ignored (only those four, spelled out so that the result does
+# not depend on the locale or on what a shell's [:space:] holds): 1, true, yes
+# or on turns a switch on; 0, false, no or off turns it
+# off. An unset, empty or blank value is the switch's default. Anything else is
+# refused rather than guessed at: a mistyped ROCM_CLI_REQUIRE_SIGNATURE that fell
+# back to off would install an unverified bundle without saying so.
+# install.ps1's Get-BoolSwitch accepts the same spellings and words the refusal
+# the same way. The result is left in SWITCH_VALUE (1 or 0), not printed: the
+# refusal has to stop the installer, and `exit` inside a command substitution
+# would only end the substitution.
+parse_switch() {
+  switch_name="$1"
+  switch_raw="${2:-}"
+  switch_default="$3"
+  switch_value="${switch_raw}"
+  switch_tab="$(printf '\t')"
+  switch_cr="$(printf '\r')"
+  switch_nl='
+'
+  while :; do
+    case "${switch_value}" in
+      ' '*|"${switch_tab}"*|"${switch_cr}"*|"${switch_nl}"*) switch_value="${switch_value#?}" ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "${switch_value}" in
+      *' '|*"${switch_tab}"|*"${switch_cr}"|*"${switch_nl}") switch_value="${switch_value%?}" ;;
+      *) break ;;
+    esac
+  done
+  case "${switch_value}" in
+    '') SWITCH_VALUE="${switch_default}" ;;
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) SWITCH_VALUE=1 ;;
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) SWITCH_VALUE=0 ;;
+    *) fail "invalid value for ${switch_name}: '${switch_raw}' (use 1, true, yes or on to enable it; 0, false, no or off to disable it; case does not matter; only spaces, tabs and line breaks around the value are ignored)" ;;
   esac
 }
 
@@ -69,6 +102,15 @@ info() {
 ok() {
   printf '%s\n' "${C_OK}::${C_RESET} $*"
 }
+
+# Read every switch up front, so a bad value stops the installer before it
+# downloads or changes anything, whichever path it would have taken.
+parse_switch ROCM_CLI_UPDATE_SHELL_PATH "${ROCM_CLI_UPDATE_SHELL_PATH:-}" 1
+UPDATE_SHELL_PATH="${SWITCH_VALUE}"
+parse_switch ROCM_CLI_DOWNLOAD_ONLY "${ROCM_CLI_DOWNLOAD_ONLY:-}" 0
+DOWNLOAD_ONLY="${SWITCH_VALUE}"
+parse_switch ROCM_CLI_REQUIRE_SIGNATURE "${ROCM_CLI_REQUIRE_SIGNATURE:-}" 0
+REQUIRE_SIGNATURE="${SWITCH_VALUE}"
 
 # Width to draw a download progress bar at, or empty when no bar should be
 # drawn. curl sizes its bar from COLUMNS whenever that variable parses to a
@@ -622,10 +664,6 @@ esac
 # whatever installs it later can repeat every check performed here. Nothing is
 # skipped on either side -- this splits the trust chain across two machines, it
 # does not shorten it.
-DOWNLOAD_ONLY=0
-if truthy "${ROCM_CLI_DOWNLOAD_ONLY:-0}"; then
-  DOWNLOAD_ONLY=1
-fi
 DOWNLOAD_DIR="${ROCM_CLI_DOWNLOAD_DIR:-.}"
 
 # Install from an artifact already on disk instead of downloading one. The
@@ -785,10 +823,7 @@ if [ -n "${PR_NUMBER}" ] && [ -z "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ] && [ 
   public_keys=""
 fi
 
-require_sig=0
-if truthy "${ROCM_CLI_REQUIRE_SIGNATURE:-0}"; then
-  require_sig=1
-fi
+require_sig="${REQUIRE_SIGNATURE}"
 # This floor changes no outcome while a release key is pinned:
 # resolve_public_keys then always returns a key, and that alone makes the check
 # below verify. If both pinned slots were emptied, has_pinned_release_keys is
@@ -934,7 +969,7 @@ ensure_installer_process_path
 
 case ":${PATH}:" in
   *:"${INSTALL_DIR}":*)
-    if [ "${UPDATE_SHELL_PATH}" = "1" ]; then
+    if [ "${UPDATE_SHELL_PATH}" -eq 1 ]; then
       profile_path="$(profile_path_for_shell)"
       path_expr="$(path_expr_for_profile "${INSTALL_DIR}")"
       profile_result="$(append_path_snippet "${profile_path}" "$(shell_name)" "${path_expr}")" || true
@@ -983,7 +1018,7 @@ case ":${PATH}:" in
     ;;
 esac
 
-if [ "${UPDATE_SHELL_PATH}" = "1" ]; then
+if [ "${UPDATE_SHELL_PATH}" -eq 1 ]; then
   cmd="rocm"
   next_hint="Open a new terminal, then run: rocm examine"
 else

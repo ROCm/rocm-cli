@@ -577,9 +577,76 @@ async fn assert_driver_available(world: &mut E2eWorld) {
 #[then("the inspection reports the install as pre-existing")]
 async fn assert_rocm_unmanaged(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
-    assert!(
-        output.contains("detected_unmanaged") || output.contains("legacy"),
+    assert_eq!(
+        field_value(output, "legacy_rocm_status"),
+        Some("detected_unmanaged"),
         "expected unmanaged ROCm status:\n{output}"
+    );
+}
+
+/// Both forms of one inspection of the planted machine. The scenario's fixture is
+/// handed to one `rocm` run only, so it is handed to the second again: the full
+/// detail stays in `cli_output` for the usual steps, the machine-readable form
+/// goes in `cli_other_output`.
+#[when("the user inspects that machine both in full detail and for scripting")]
+async fn user_inspects_planted_machine_both_ways(world: &mut E2eWorld) {
+    let env = world.command_env.clone();
+    let env_remove = world.command_env_remove.clone();
+    let dir = world.command_dir.clone();
+    let (text, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    world.command_env = env;
+    world.command_env_remove = env_remove;
+    world.command_dir = dir;
+    let (json, _, _) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+    world.cli_output = Some(text);
+    world.cli_other_output = Some(json);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The machine-readable inspection lists the repository files it read under the
+/// simulated host root, so this shows the probe saw the planted repository
+/// rather than assuming it did.
+#[then("the inspection shows it saw AMD's driver repository")]
+async fn assert_saw_amd_driver_repository(world: &mut E2eWorld) {
+    let output = world
+        .cli_other_output
+        .as_ref()
+        .expect("no machine-readable inspection was run");
+    let json: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{output}"));
+    let seen: Vec<&str> = json
+        .get("rocm_repos_seen")
+        .and_then(serde_json::Value::as_array)
+        .map(|files| files.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        seen.contains(&"/etc/apt/sources.list.d/amdgpu.list"),
+        "the planted driver repository was not seen: {seen:?}\n{json:#}"
+    );
+}
+
+/// The machine-readable inspection's install method for the planted machine: the
+/// AMD driver repository was seen, so the method is the repository's, as it was
+/// before distribution SDKs were detected, which keeps what `rocm diagnose` does
+/// on such a host unchanged.
+#[then("the inspection labels the install as AMD's repository install, as it always has")]
+async fn assert_install_method_is_repo_native(world: &mut E2eWorld) {
+    let output = world
+        .cli_other_output
+        .as_ref()
+        .expect("no machine-readable inspection was run");
+    let json: serde_json::Value = serde_json::from_str(output)
+        .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{output}"));
+    let method = json
+        .get("rocm_install_method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert_eq!(
+        method, "repo-native",
+        "a host with AMD's driver repository keeps its repo-native label:\n{json:#}"
     );
 }
 
@@ -595,16 +662,20 @@ async fn assert_reports_legacy_version(world: &mut E2eWorld) {
     );
 }
 
+/// Whether the summary greets the machine with the bare "no installs" line.
+fn says_nothing_installed(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "No ROCm installs saved yet")
+}
+
 #[then("the inspection does not claim nothing is installed")]
 async fn assert_does_not_claim_empty(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
     // The summary line counted only CLI-managed runtimes, so a machine with ROCm
     // already installed was greeted with a bare "No ROCm installs saved yet".
-    let claims_empty = output
-        .lines()
-        .any(|line| line.trim() == "No ROCm installs saved yet");
     assert!(
-        !claims_empty,
+        !says_nothing_installed(output),
         "an install was detected, so the summary must not say there is none:\n{output}"
     );
 }
@@ -615,6 +686,414 @@ async fn assert_suggests_managed_runtime(world: &mut E2eWorld) {
     assert!(
         output.contains("rocm install sdk"),
         "expected guidance to install sdk:\n{output}"
+    );
+}
+
+// ── A ROCm Core SDK installed from the distribution's packages ─────
+
+/// What one distribution's ROCm Core package looks like to its package manager.
+struct InBoxSdk {
+    /// `ID` and `VERSION_ID` of the planted `os-release`.
+    os_id: &'static str,
+    os_version: &'static str,
+    /// The package's own version string, as the package manager records it.
+    package_version: &'static str,
+    /// The ROCm release that version names.
+    rocm_version: &'static str,
+    /// `dpkg` keeps a text record the CLI reads; `rpm` keeps a database, so its
+    /// answer comes from a stand-in `rpm` on `PATH`.
+    family: PackageFamily,
+}
+
+#[derive(Clone, Copy)]
+enum PackageFamily {
+    Dpkg,
+    Rpm,
+}
+
+/// The ROCm Core package each distribution ships, and the version its archive
+/// carries: Ubuntu's `librocm-core1` 7.1.0 (26.04), Debian's 7.2.4 (experimental
+/// only at the time of writing), Fedora's `rocm-core` 7.1.1 (44) and EPEL 10's
+/// 7.2.2, which is how RHEL 10 gets it.
+fn in_box_sdk_for(distro: &str) -> InBoxSdk {
+    match distro {
+        "Ubuntu" => InBoxSdk {
+            os_id: "ubuntu",
+            os_version: "26.04",
+            package_version: "7.1.0-0ubuntu1",
+            rocm_version: "7.1.0",
+            family: PackageFamily::Dpkg,
+        },
+        "Debian" => InBoxSdk {
+            os_id: "debian",
+            os_version: "13",
+            package_version: "7.2.4-1~exp1",
+            rocm_version: "7.2.4",
+            family: PackageFamily::Dpkg,
+        },
+        "RHEL" => InBoxSdk {
+            os_id: "rhel",
+            os_version: "10.1",
+            package_version: "7.2.2",
+            rocm_version: "7.2.2",
+            family: PackageFamily::Rpm,
+        },
+        "Fedora" => InBoxSdk {
+            os_id: "fedora",
+            os_version: "44",
+            package_version: "7.1.1",
+            rocm_version: "7.1.1",
+            family: PackageFamily::Rpm,
+        },
+        other => panic!("no simulated in-box SDK for {other}"),
+    }
+}
+
+/// A `dpkg` status stanza for an installed package.
+fn dpkg_stanza(package: &str, version: &str) -> String {
+    format!(
+        "Package: {package}\nStatus: install ok installed\nPriority: optional\n\
+         Section: libs\nArchitecture: amd64\nVersion: {version}\n\
+         Description: simulated package\n\n"
+    )
+}
+
+/// Plant a simulated host root for `os_id`/`os_version` whose package manager has
+/// recorded `rocm_core` (a package name and version) as installed, or nothing
+/// ROCm at all, and hand the root to the next `rocm` invocation.
+///
+/// A `lsmod` that names no `amdgpu` module goes first on `PATH` so the driver
+/// answer is the same on every runner.
+fn plant_package_record(
+    world: &mut E2eWorld,
+    os_id: &str,
+    os_version: &str,
+    family: PackageFamily,
+    rocm_core: Option<(&str, &str, &str)>,
+) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::create_dir_all(root.join("etc")).expect("failed to create planted /etc");
+    std::fs::write(
+        root.join("etc").join("os-release"),
+        format!("ID={os_id}\nVERSION_ID=\"{os_version}\"\n"),
+    )
+    .expect("failed to write planted os-release");
+    let mut executables = vec![(
+        "lsmod",
+        "#!/bin/sh\nprintf 'Module Size Used by\\nsnd 1 0\\n'\n".to_owned(),
+    )];
+    match family {
+        PackageFamily::Dpkg => {
+            let dir = root.join("var/lib/dpkg");
+            std::fs::create_dir_all(&dir).expect("failed to create planted dpkg dir");
+            let mut status = dpkg_stanza("coreutils", "9.4-3ubuntu6");
+            if let Some((package, version, _vendor)) = rocm_core {
+                status.push_str(&dpkg_stanza(package, version));
+            }
+            std::fs::write(dir.join("status"), status).expect("failed to write dpkg status");
+            // A dpkg host's `rpm`, where the runner has one, is not this host's: the
+            // detector asks `rpm` when the dpkg record names no SDK, and a runner
+            // with a distribution `rocm-core` would otherwise give this machine one.
+            executables.push((
+                "rpm",
+                "#!/bin/sh\nfor last; do :; done\necho \"package $last is not installed\"\nexit 1\n"
+                    .to_owned(),
+            ));
+        }
+        PackageFamily::Rpm => {
+            // The query the CLI makes: `rpm -q --qf '%{NAME} %{VERSION} %{VENDOR}\n'
+            // <package>`. The stand-in names the vendor only where the format asks for
+            // it, as the real `rpm` does.
+            let answer = rocm_core.map_or_else(
+                || "echo \"package $last is not installed\"; exit 1".to_owned(),
+                |(package, version, vendor)| {
+                    format!(
+                        "if [ \"$last\" = \"{package}\" ]; then\n\
+                         case \"$fmt\" in *'%{{VENDOR}}'*) echo \"{package} {version} {vendor}\";; *) echo \"{package} {version}\";; esac\n\
+                         exit 0\nfi\n\
+                         echo \"package $last is not installed\"; exit 1"
+                    )
+                },
+            );
+            executables.push((
+                "rpm",
+                format!(
+                    "#!/bin/sh\nfmt=''; prev=''\nfor last; do\n  \
+                     if [ \"$prev\" = \"--qf\" ]; then fmt=\"$last\"; fi\n  prev=\"$last\"\ndone\n{answer}\n"
+                ),
+            ));
+        }
+    }
+    let executables: Vec<(&str, &str)> = executables
+        .iter()
+        .map(|(name, script)| (*name, script.as_str()))
+        .collect();
+    put_fake_executables_on_path(world, &executables);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", root.into_os_string()));
+}
+
+/// Shared with `diagnose_steps`, which runs the same fixture through
+/// `rocm diagnose`.
+#[given(
+    expr = "a(n) {word} machine with the ROCm Core SDK installed from its distribution packages"
+)]
+pub(crate) async fn setup_in_box_sdk(world: &mut E2eWorld, distro: String) {
+    let sdk = in_box_sdk_for(&distro);
+    let package = match sdk.family {
+        PackageFamily::Dpkg => "librocm-core1",
+        PackageFamily::Rpm => "rocm-core",
+    };
+    plant_package_record(
+        world,
+        sdk.os_id,
+        sdk.os_version,
+        sdk.family,
+        // Fedora's own packages, and EPEL's, carry the Fedora Project as vendor.
+        Some((package, sdk.package_version, "Fedora Project")),
+    );
+    world.in_box_sdk_version = Some(sdk.rocm_version.to_owned());
+}
+
+/// The distribution's package is installed but its version does not read as a ROCm
+/// release.
+#[given("an Ubuntu machine with a ROCm Core package whose version cannot be read")]
+async fn setup_in_box_sdk_with_unreadable_version(world: &mut E2eWorld) {
+    plant_package_record(
+        world,
+        "ubuntu",
+        "26.04",
+        PackageFamily::Dpkg,
+        Some(("librocm-core1", "unreleased", "Fedora Project")),
+    );
+}
+
+/// AMD's own `rocm-core` on an rpm host: the package name is the distribution's,
+/// the vendor is not.
+#[given("a RHEL machine with the ROCm Core package installed from AMD's repository")]
+async fn setup_amd_rocm_core_package(world: &mut E2eWorld) {
+    let sdk = in_box_sdk_for("RHEL");
+    plant_package_record(
+        world,
+        sdk.os_id,
+        sdk.os_version,
+        sdk.family,
+        Some((
+            "rocm-core",
+            sdk.package_version,
+            "Advanced Micro Devices, Inc.",
+        )),
+    );
+}
+
+/// A driver repository file in the simulated host's `/etc`. It says AMD's driver
+/// repository is configured; it does not say whose ROCm Core package is installed.
+#[given("the machine has AMD's driver repository configured")]
+async fn setup_amd_driver_repository(world: &mut E2eWorld) {
+    let dir = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root/etc/apt/sources.list.d");
+    std::fs::create_dir_all(&dir).expect("failed to create planted apt dir");
+    std::fs::write(
+        dir.join("amdgpu.list"),
+        "deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/amdgpu/latest/ubuntu noble main\n",
+    )
+    .expect("failed to write planted amdgpu.list");
+}
+
+#[given("the machine also has a ROCm install that was not set up by the CLI")]
+async fn setup_path_install_beside_package(world: &mut E2eWorld) {
+    world.plant_unmanaged_rocm();
+}
+
+#[given("a machine with no ROCm Core SDK installed")]
+async fn setup_no_sdk(world: &mut E2eWorld) {
+    plant_package_record(world, "ubuntu", "26.04", PackageFamily::Dpkg, None);
+}
+
+#[then("the inspection reports the SDK as installed from the distribution")]
+async fn assert_reports_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    // The summary line and the report's own field must both say where it came from.
+    assert!(
+        output.contains(&format!("ROCm {version} installed from the distribution")),
+        "the summary must say the SDK is installed from the distribution:\n{output}"
+    );
+    assert!(
+        field_value(output, "distro_rocm").is_some_and(|value| value.starts_with(version)),
+        "the report's distro_rocm field must name the SDK:\n{output}"
+    );
+}
+
+#[then("the inspection shows the SDK's version")]
+async fn assert_shows_distro_sdk_version(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    assert_eq!(
+        field_value(output, "legacy_rocm_version"),
+        Some(version),
+        "the SDK's version must be the one in the package record:\n{output}"
+    );
+}
+
+#[then("the inspection reports no SDK")]
+async fn assert_reports_no_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert_eq!(
+        field_value(output, "legacy_rocm_status"),
+        Some("not_detected"),
+        "no SDK is installed:\n{output}"
+    );
+    assert_eq!(
+        field_value(output, "distro_rocm"),
+        Some("<none>"),
+        "no distribution SDK is installed:\n{output}"
+    );
+}
+
+#[then("the inspection reports that nothing is installed")]
+async fn assert_reports_nothing_installed(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert!(
+        says_nothing_installed(output),
+        "a machine with no SDK must still be told so:\n{output}"
+    );
+}
+
+/// `rocm version` on the planted machine, with the same fixture the examination
+/// scenarios use.
+#[when("the user asks that machine for its versions")]
+async fn user_asks_planted_machine_for_versions(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["version"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the inspection reports the distribution's SDK without a version")]
+async fn assert_reports_unversioned_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert!(
+        output.contains("ROCm installed from the distribution"),
+        "the summary must say the SDK is installed from the distribution:\n{output}"
+    );
+    assert!(
+        field_value(output, "legacy_rocm_version") == Some("<unknown>"),
+        "no version can be named:\n{output}"
+    );
+}
+
+#[then("the version output names the distribution's SDK and says its version is unknown")]
+async fn assert_version_names_unversioned_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert_eq!(
+        output.lines().find(|line| line.starts_with("ROCm SDK:")),
+        Some("ROCm SDK: installed from the distribution (version unknown)"),
+        "`rocm version` must report the unversioned distribution SDK:\n{output}"
+    );
+}
+
+#[given("a ready managed ROCm runtime is active")]
+async fn setup_active_managed_runtime(world: &mut E2eWorld) {
+    crate::e2e::comfyui_steps::plant_active_ready_runtime(world);
+    // The planted runtime would otherwise make the run look up updates.
+    crate::e2e::comfyui_steps::disable_startup_update_check(world);
+}
+
+#[when("the user asks in plain words what ROCm is installed")]
+async fn user_asks_in_plain_words(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["what ROCm is installed on this machine?"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the answer says the managed runtime is in use and not the distribution's SDK")]
+async fn assert_answer_separates_runtime_from_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    assert!(
+        output.contains("ROCm/TheRock: installed and active for ROCm CLI"),
+        "the managed runtime must be reported as active:\n{output}"
+    );
+    assert!(
+        output.contains("not the distribution-packaged ROCm SDK on this host"),
+        "the answer must separate the managed runtime from the distribution's SDK:\n{output}"
+    );
+}
+
+#[then("the version output names the SDK and its version as installed from the distribution")]
+async fn assert_version_names_distro_sdk(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    assert_eq!(
+        output.lines().find(|line| line.starts_with("ROCm SDK:")),
+        Some(format!("ROCm SDK: {version} (installed from the distribution)").as_str()),
+        "`rocm version` must report the distribution's SDK:\n{output}"
+    );
+}
+
+#[given("the machine also has a ROCm install whose version cannot be read")]
+async fn setup_path_install_with_no_version(world: &mut E2eWorld) {
+    world.plant_unmanaged_rocm();
+    let root = world.legacy_rocm_path.clone().expect("no install planted");
+    // The directory name must carry no `rocm-X.Y` version, or the resolver would
+    // read one from it and the install would not be unversioned.
+    assert!(
+        !root
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("rocm-"))
+    );
+    std::fs::write(root.join(".info").join("version"), "").expect("empty the version marker");
+}
+
+#[then("the version output names both the pre-existing install and the distribution's SDK")]
+async fn assert_version_names_both(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("ROCm SDK:"))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with("ROCm SDK: 6.0.0 (unmanaged install at ")
+            && line.ends_with(&format!("); {version} (installed from the distribution)")),
+        "`rocm version` must name both installs:\n{output}"
+    );
+}
+
+#[then("the version output names the install and says its version is unknown")]
+async fn assert_version_names_unversioned_install(world: &mut E2eWorld) {
+    let output = world.cli_output.as_ref().expect("no command was run");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("ROCm SDK:"))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with("ROCm SDK: unmanaged install at ") && line.ends_with("(version unknown)"),
+        "`rocm version` must name an install whose version is unknown:\n{output}"
     );
 }
 
@@ -1718,6 +2197,13 @@ fn plant_gpu_fixtures(world: &mut E2eWorld) {
     )
     .expect("failed to write planted KFD node properties");
     put_fake_executables_on_path(world, &[("lspci", "#!/bin/sh\nexit 0\n")]);
+}
+
+/// On top of whatever host root the scenario already planted: one GPU the
+/// compatibility matrix lists, so a report is prepared for the machine.
+#[given("the machine has a GPU the compatibility matrix lists")]
+async fn machine_has_a_released_gpu(world: &mut E2eWorld) {
+    plant_gpu_fixtures(world);
 }
 
 #[given("a GPU machine whose release file runs a command on line 3")]

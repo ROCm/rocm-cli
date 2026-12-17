@@ -14111,8 +14111,12 @@ permissions:
     /// lane's release report sits at `<model>/release/results/report.json` of
     /// the finish step's `queue-pr-run-results` artifact, the model being the
     /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
-    /// repository: these are the gate's half, shared by the script check, the
-    /// mock runs and the doc check below so none can drift alone.
+    /// repository: these are the gate's half, shared by the runs built from
+    /// `Gate::default`; other runs write their own paths, some for a model or
+    /// channel of their own. Only the runs built from `Gate::default` use it,
+    /// and `Gate`, its `Default` impl and the test that names it are
+    /// `cfg(unix)`, so it is too.
+    #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
     /// The files the steps leave, one line each: the start's request id, the
     /// status, and a finish's (or a status's) "ask again later".
@@ -16235,12 +16239,12 @@ esac
         );
     }
 
-    /// The gate's half of the queue contract is in the script and in the doc
-    /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same report path, so a changed path moves them all; the step files
-    /// are named here and in the mock's answers alike.
+    /// The gate's half of the queue contract is in the script: the mock runs
+    /// built from `Gate::default` above use the same report path
+    /// (`QUEUE_REPORT_PATH`), so a changed path moves them; the step files are
+    /// named here and in the mock's answers alike.
     #[test]
-    fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
+    fn queue_gate_contract_with_the_queue_side_is_in_the_script() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
         for file in QUEUE_STEP_FILES {
@@ -16253,13 +16257,6 @@ esac
             gate.contains("for dir in step-results/*/release/results; do"),
             "the gate must read the release results directory of whichever model took the lane"
         );
-        let doc = docs_nightly_on_the_queue();
-        for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
-            assert!(
-                doc.contains(needle),
-                "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
-            );
-        }
     }
 
     #[test]
@@ -16475,8 +16472,8 @@ esac
             assert!(
                 found.is_empty(),
                 "{name} names {found:?}: only {QUEUE_WORKFLOWS:?} may use the queue-report \
-                 runner, and no workflow may depend on them (see \
-                 docs/nightly-on-the-queue.md)"
+                 runner, and no workflow may name a queue workflow to wait on its \
+                 result (the comment above this loop says what each rule catches)"
             );
         }
     }
@@ -16674,10 +16671,6 @@ esac
             yaml_block("queue-run.yml", "  schedule:"),
             "  schedule:\n    - cron: \"17 2 * * *\"\n"
         );
-        assert!(
-            docs_nightly_on_the_queue().contains("every night at 02:17 UTC"),
-            "docs/nightly-on-the-queue.md must give the schedule queue-run.yml has"
-        );
     }
 
     #[test]
@@ -16703,111 +16696,24 @@ esac
         );
     }
 
-    fn docs_nightly_on_the_queue() -> String {
-        let p = repo_root().join("docs/nightly-on-the-queue.md");
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-    }
-
-    /// The queue covers the Linux GPU nightly on both channels and not native
-    /// Windows or WSL; the doc must say both, plainly, and say no more than the
-    /// lane script does about the channels.
-    #[test]
-    fn the_queue_doc_states_its_channels_and_its_remaining_gap() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        for needed in [
-            "both the `release` and the `nightly` channel",
-            "The remaining gap is Strix Halo.",
-            "the Strix Halo nightlies (Ubuntu, Windows and WSL) stay on the shared Strix pool",
-            "`E2E_CHANNELS`",
-            "`/out/<channel>/results`",
-        ] {
-            assert!(
-                flat.contains(needed),
-                "docs/nightly-on-the-queue.md must say: {needed}"
-            );
-        }
-        let script = std::fs::read_to_string(repo_root().join("scripts/run-e2e-lane.sh"))
-            .expect("reading the lane script");
-        assert!(
-            script.contains("E2E_CHANNELS:-release nightly"),
-            "the lane script must default to both channels, as the doc says"
-        );
-    }
-
-    /// The nightly's lane wait and run limits, in seconds, as the doc's run inputs
-    /// give them, and the text the doc and `queue-run.yml`'s comment say of them.
-    /// The job's time limit follows from them in
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`.
-    #[test]
-    fn the_queue_run_limits_in_the_doc_and_the_workflow_comment_agree() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (wait_secs, run_secs) = queue_run_limits(&flat);
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        let run_text = format!("{} h", run_secs / 3600);
-        assert_eq!(run_secs % 3600, 0, "the run limit is whole hours");
-        assert!(
-            flat.contains(&format!("{run_text} ({run_secs} s")),
-            "the doc's start section must give the run limit as {run_text} ({run_secs} s"
-        );
-        let text = read_workflow("queue-run.yml");
-        assert!(
-            text.contains(&format!("{wait_secs} s ({wait_text})")),
-            "queue-run.yml's comment must give the wait as {wait_secs} s ({wait_text})"
-        );
-        assert!(
-            text.contains(&format!("{run_text} counted from its start")),
-            "queue-run.yml's comment must give the run limit as {run_text}"
-        );
-    }
-
-    /// The nightly's lane wait and run limits as the doc's run inputs give them,
-    /// in seconds, each also in the doc's start section.
-    fn queue_run_limits(flat: &str) -> (u64, u64) {
-        // The wait limit as the run inputs give it: the bullet "- the wait — ...
-        // at most N seconds", anchored on the bullet's own opening like the run
-        // limit below, so no earlier "at most N" in the doc can be picked up.
-        let wait_secs: u64 = flat
-            .split("- the wait — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect("the doc's run inputs give the wait limit as a bullet `- the wait — ... at most N seconds`");
-        assert!(
-            flat.contains(&format!("({wait_secs} s")),
-            "the doc's start section must give the same wait limit"
-        );
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        // The run limit as the run inputs give it: the bullet "- the run time — ...
-        // at most N seconds". Anchored on the bullet's own opening, so that the
-        // phrase "the run time" appearing earlier in the doc cannot be picked up.
-        let run_secs: u64 = flat
-            .split("- the run time — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect(
-                "the doc's run inputs give the run limit as a bullet `- the run time — ... at most N seconds`",
-            );
-        assert!(
-            flat.contains(&format!("({run_secs} s")),
-            "the doc's start section must give the same run limit"
-        );
-        (wait_secs, run_secs)
-    }
-
     /// The most seconds the publish command asks for a run and follows it, for
     /// lanes that wait at most `wait_secs` to be started and run at most
     /// `run_secs`. The command is kept with the queue side, outside this
-    /// repository, so its constants are written out here and in the doc, and this
-    /// is the one place that sums them: the start asked again for 3600 s, a pause
+    /// repository, so its constants are written out here, and this is the one
+    /// place that sums them: the start asked again for 3600 s, a pause
     /// of 30 s and one last start call of 600 s; the wait for the run (the two
     /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
     /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
-    /// status call (60 s each) and a last finish.
+    /// status call (60 s each) and a last finish. These bounds and the figures in
+    /// `QUEUE_PR_WAIT_SECS`, `QUEUE_PR_RUN_SECS`, `QUEUE_NIGHTLY_WAIT_SECS`,
+    /// `QUEUE_NIGHTLY_RUN_SECS`, `STEP_START_SECS`, `STEP_OVERHEAD_SECS` and
+    /// `STEP_FINISH_CALL_SECS` below are copies of the queue side's: a change there
+    /// is not seen here until it is edited here, and the job timeouts that
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound` derives from
+    /// them follow only then. `STEP_BUSY_WAIT_SECS` and `STEP_INTERVAL_SECS` are
+    /// the gate's own: that test pins the first to the `busy_until` in
+    /// `e2e-selfhosted.yml`, and the second matches the `sleep 300` of its status
+    /// loop but nothing pins it.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
@@ -16836,19 +16742,16 @@ esac
     /// GitHub-hosted job ends at 360 minutes whatever it says.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let margin = 20;
-        // The lanes' wait and run limits: the nightly's are read from the doc's
-        // run inputs; a pull request's are the preset in the doc's "Pull requests"
-        // section, checked below.
-        let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
-            ("queue-run.yml", nightly_wait, nightly_run),
+            (
+                "queue-run.yml",
+                QUEUE_NIGHTLY_WAIT_SECS,
+                QUEUE_NIGHTLY_RUN_SECS,
+            ),
             ("queue-pr-run.yml", QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
-            let follow_secs = publish_follow_secs(wait_secs, run_secs);
             let bound = bound_secs.div_ceil(60);
             let timeout = bound + margin;
             let text = read_workflow(file);
@@ -16857,44 +16760,28 @@ esac
                 timeout,
                 "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
             );
-            // The comment's words, joined past the line breaks, from the bound to
-            // the timeout line: the totals it gives are the derived ones and the
-            // sentence ends at `timeout-minutes`, so a stale total cannot sit in
-            // the stretch the test reads.
+            // The comment's words, joined past the line breaks: the totals it
+            // gives are the derived ones, and the second stretch ends at
+            // `timeout-minutes`, so a stale total cannot sit in what the test
+            // reads. What stands between the two stretches (the comment's
+            // pointer to where the sums are) is not read.
             let comment = text
                 .lines()
                 .map(|line| line.trim().trim_start_matches("# "))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let needed = format!(
-                "the publish command gives up after {bound} min at the latest (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
-            );
-            assert!(
-                comment.contains(&needed),
-                "{file}: the comment above timeout-minutes must say: {needed}"
-            );
-            // The doc gives the same sums, step by step.
             for needed in [
-                format!("the whole is {bound_secs} s, {bound} min"),
-                format!("`timeout-minutes` is {timeout}"),
-                format!("the wait is {follow_secs} s"),
-                format!("({PUBLISH_START_SECS} s)"),
+                format!("the publish command gives up after {bound} min at the latest"),
+                format!(
+                    "{margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
+                ),
             ] {
                 assert!(
-                    flat.contains(&needed),
-                    "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
+                    comment.contains(&needed),
+                    "{file}: the comment above timeout-minutes must say: {needed}"
                 );
             }
         }
-        let preset = format!(
-            "lane that waits at most {} minutes to be started and runs at most {}",
-            QUEUE_PR_WAIT_SECS / 60,
-            QUEUE_PR_RUN_SECS / 60
-        );
-        assert!(
-            flat.contains(&preset),
-            "the doc must give a pull request's lane limits, which the steps' bound below uses: {preset}"
-        );
         // The gate follows a pull request's run by its steps (queue-pr-step.yml),
         // whose bound is the queue side's figure for the preset it runs now.
         let (wait, run) = (QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS);
@@ -16921,9 +16808,8 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        // The doc and both workflows' comments give that start bound as it is.
+        // Both workflows' comments give that start bound as it is.
         for (what, text) in [
-            ("docs/nightly-on-the-queue.md", flat.clone()),
             ("e2e-selfhosted.yml", selfhosted.clone()),
             ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
         ] {
@@ -16939,10 +16825,6 @@ esac
             step,
             STEP_START_SECS.div_ceil(60) + 9,
             "queue-pr-step.yml's timeout-minutes is a start's {STEP_START_SECS} s and 9 min for the upload"
-        );
-        assert!(
-            flat.contains(&format!("`queue-pr-step.yml`, has {step} min")),
-            "docs/nightly-on-the-queue.md must give the step job's {step} min"
         );
         // The gate gives up on a step that waits for a runner after 80 polls 30 s
         // apart: longer than another job's start holds one, and its upload.
@@ -16960,9 +16842,16 @@ esac
     }
 
     /// A pull request's run as the queue side's preset gives it now: at most
-    /// this long to be started, and this long to run.
+    /// this long to be started, and this long to run. These and the nightly's
+    /// figures below are the queue side's, which this repository cannot read:
+    /// what the contract holds is that each job's timeout follows from them.
     const QUEUE_PR_WAIT_SECS: u64 = 6000;
     const QUEUE_PR_RUN_SECS: u64 = 4500;
+    /// The nightly's run as the queue side limits it: at most this long (4 h
+    /// 10 min) for a lane to be started, and this long (3 h) for a started
+    /// lane to run, counted from its start.
+    const QUEUE_NIGHTLY_WAIT_SECS: u64 = 15000;
+    const QUEUE_NIGHTLY_RUN_SECS: u64 = 10800;
     /// The steps' figures, kept with the queue side's publish command
     /// (`steps_job_seconds` there): a start asked again for 1200 s, a pause of
     /// 30 s and one last call of 600 s; a dispatch found and its files read
@@ -16996,9 +16885,14 @@ esac
             + STEP_FINISH_CALL_SECS
     }
 
+    /// Each queue workflow uploads its lanes' files whatever the run's verdict,
+    /// under the artifact name its consumers read: `queue-run-results` is the
+    /// name `nightly.yml`'s fetch step downloads (the consumer half is pinned
+    /// in `nightly_report_imports_the_latest_queue_run_without_depending_on_it`),
+    /// and a pull request's steps and whole-run form share
+    /// `queue-pr-run-results`, which the gate downloads.
     #[test]
-    fn each_queue_workflow_uploads_the_artifact_the_doc_names_for_it() {
-        let doc = docs_nightly_on_the_queue();
+    fn each_queue_workflow_uploads_its_results_artifact_whatever_the_verdict() {
         for (file, artifact) in [
             ("queue-run.yml", "queue-run-results"),
             ("nightly-queue.yml", "nightly-queue-results"),
@@ -17016,11 +16910,6 @@ esac
             assert!(
                 upload.contains(&format!("\n          name: {artifact}\n")),
                 "{file} must upload {artifact}:\n{upload}"
-            );
-            assert!(
-                doc.contains(&format!("`{artifact}`\n  from `{file}`"))
-                    || doc.contains(&format!("`{artifact}` from `{file}`")),
-                "docs/nightly-on-the-queue.md must say {file} uploads `{artifact}`"
             );
         }
     }

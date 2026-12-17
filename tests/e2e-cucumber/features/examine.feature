@@ -1281,6 +1281,159 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form
     Then the inspection reports amdgpu as blacklisted only in the file with the real blacklist
 
+  # A ROCm Core SDK installed from the distribution's own packages lives under
+  # `/usr`, not under the `/opt/rocm` roots the unmanaged-install search walks, so
+  # `examine` used to report no SDK on it at all and greet the user with "No ROCm
+  # installs saved yet". The fixture is a simulated host root per distribution: its
+  # `os-release`, and the installed-package record its package manager keeps. dpkg's
+  # is a text file under the host root; rpm's is a database, so the fixture puts a
+  # stand-in `rpm` first on PATH that answers the one query the CLI makes. Linux
+  # only, and `@requires-no-gpu` (the mock lane): a GPU host can carry a real
+  # `/opt/rocm`, which the unmanaged-install search still reads from the real
+  # filesystem and which would change the version these scenarios expect. One
+  # scenario per distribution because each family records the package differently.
+  @id:examine-recognises-a-distribution-packaged-sdk-on-ubuntu @requires-os:linux @requires-no-gpu
+  Scenario: examine-87 - A ROCm Core SDK installed from Ubuntu's packages is recognised
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-debian @requires-os:linux @requires-no-gpu
+  Scenario: examine-88 - A ROCm Core SDK installed from Debian's packages is recognised
+    Given a Debian machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-rhel @requires-os:linux @requires-no-gpu
+  Scenario: examine-89 - A ROCm Core SDK installed from RHEL's packages is recognised
+    Given a RHEL machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-recognises-a-distribution-packaged-sdk-on-fedora @requires-os:linux @requires-no-gpu
+  Scenario: examine-90 - A ROCm Core SDK installed from Fedora's packages is recognised
+    Given a Fedora machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection shows the SDK's version
+    And the inspection does not claim nothing is installed
+
+  # The distribution's SDK is reported, and the CLI's own runtime stays on offer:
+  # the two live side by side, as a pre-existing `/opt/rocm` does (examine-06).
+  @id:examine-offers-a-managed-install-beside-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-91 - A CLI-managed install is still offered beside a distribution-packaged SDK
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection suggests setting up a CLI-managed install
+
+  # The other side of examine-87..90: a host root with a package record that holds
+  # no ROCm Core package must not be reported as having one. Skipped where a GPU is
+  # usable: those hosts can carry a real `/opt/rocm`, which the unmanaged-install
+  # search still reads from the real filesystem, and that would be a ROCm install
+  # this scenario's premise denies.
+  @id:examine-still-reports-no-sdk-where-none-is-installed @requires-os:linux @requires-no-gpu
+  Scenario: examine-92 - A machine with no ROCm Core SDK is still reported as having none
+    Given a machine with no ROCm Core SDK installed
+    When the user inspects that machine in full detail
+    Then the inspection reports no SDK
+    And the inspection reports that nothing is installed
+
+  # An AMD driver repository (`rocm install driver` writes `amdgpu.list`) does not
+  # say whose ROCm Core package is installed: Debian and Ubuntu name the
+  # distribution's `librocm-core1` where AMD's is `rocm-core`, so the
+  # distribution's SDK is still reported beside it. The install-method label is a
+  # deliberate, known limitation: a repository marker has always labelled the host
+  # `repo-native`, and it still does, so the repository repair in `rocm diagnose` is
+  # unchanged.
+  @id:examine-reports-a-distribution-sdk-beside-an-amd-driver-repository @requires-os:linux @requires-no-gpu
+  Scenario: examine-93 - A distribution SDK is still reported on a machine with AMD's driver repository
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine has AMD's driver repository configured
+    When the user inspects that machine both in full detail and for scripting
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection does not claim nothing is installed
+    And the inspection shows it saw AMD's driver repository
+    And the inspection labels the install as AMD's repository install, as it always has
+
+  # A ROCm root a person put under `/opt` is its own install with its own version.
+  # The distribution's package is a second one, and the inspection reports both.
+  @id:examine-reports-a-distribution-sdk-beside-a-path-install @requires-os:linux @requires-no-gpu
+  Scenario: examine-94 - A distribution SDK and a pre-existing install are both reported
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine also has a ROCm install that was not set up by the CLI
+    When the user inspects that machine in full detail
+    Then the inspection reports the SDK as installed from the distribution
+    And the inspection reports the install as pre-existing
+    And the inspection names that install's version
+
+  # On an rpm host the package name is shared with AMD's own `rocm-core`, so the
+  # package's vendor says whose it is: AMD's is AMD's install, which the CLI
+  # reports through the other probes, and not one the distribution installed.
+  @id:examine-does-not-take-amds-rocm-core-for-the-distributions @requires-os:linux @requires-no-gpu
+  Scenario: examine-95 - A ROCm Core package from AMD's repository is not reported as the distribution's
+    Given a RHEL machine with the ROCm Core package installed from AMD's repository
+    When the user inspects that machine in full detail
+    Then the inspection reports no SDK
+    And the inspection reports that nothing is installed
+
+  # `rocm version` reads the same detection as `rocm examine`, so a machine whose
+  # only SDK is the distribution's package is not told it has none.
+  @id:examine-version-reports-a-distribution-packaged-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-96 - The version command reports a ROCm Core SDK installed from the distribution's packages
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    When the user asks that machine for its versions
+    Then the version output names the SDK and its version as installed from the distribution
+
+  # A ROCm root a person put under `/opt` and the distribution's package are two
+  # installs, and the version command names both rather than one in place of the other.
+  @id:examine-version-reports-a-path-install-beside-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-97 - The version command reports a pre-existing install and the distribution's SDK together
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And the machine also has a ROCm install that was not set up by the CLI
+    When the user asks that machine for its versions
+    Then the version output names both the pre-existing install and the distribution's SDK
+
+  # An install whose version cannot be read is still an install, and the version
+  # command says so, not that none was found.
+  @id:examine-version-reports-a-path-install-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-98 - The version command reports a pre-existing install whose version cannot be read
+    Given a machine with no ROCm Core SDK installed
+    And the machine also has a ROCm install whose version cannot be read
+    When the user asks that machine for its versions
+    Then the version output names the install and says its version is unknown
+
+  # A package whose version cannot be read is still the distribution's SDK, and the
+  # inspection says so without inventing a version.
+  @id:examine-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-99 - A distribution SDK whose version cannot be read is reported without a version
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    When the user inspects that machine in full detail
+    Then the inspection reports the distribution's SDK without a version
+    And the inspection does not claim nothing is installed
+
+  @id:examine-version-reports-a-distribution-sdk-whose-version-is-unreadable @requires-os:linux @requires-no-gpu
+  Scenario: examine-100 - The version command reports a distribution SDK whose version cannot be read
+    Given an Ubuntu machine with a ROCm Core package whose version cannot be read
+    When the user asks that machine for its versions
+    Then the version output names the distribution's SDK and says its version is unknown
+
+  # `rocm <request>` answers a plain question about ROCm from the same detection.
+  # With the CLI's own runtime ready and active, it says which one is in use rather
+  # than leaving the distribution's SDK to be mistaken for it.
+  @id:examine-plain-answer-separates-the-managed-runtime-from-a-distribution-sdk @requires-os:linux @requires-no-gpu
+  Scenario: examine-101 - A plain question about ROCm separates the managed runtime from the distribution's SDK
+    Given an Ubuntu machine with the ROCm Core SDK installed from its distribution packages
+    And a ready managed ROCm runtime is active
+    When the user asks in plain words what ROCm is installed
+    Then the answer says the managed runtime is in use and not the distribution's SDK
+
   # ROCMAI-775. The report used to end on a static paragraph (on WSL) or on the
   # pointer to the full report, whatever state the machine was in. It now ends on
   # the command to run next, chosen from the same facts as the support sentence
@@ -1293,27 +1446,27 @@ Feature: GPU detection and system inspection
   # is not ready. Only the second reaches the clause that lets a driver that is
   # not ready outrank a detected target.
   @id:examine-report-ends-on-the-install-for-a-ready-machine @requires-os:linux
-  Scenario: examine-87 - A machine that is ready but has no SDK is told to install one
+  Scenario: examine-102 - A machine that is ready but has no SDK is told to install one
     Given a machine with a supported AMD GPU and a working driver
     When the user checks the machine and then asks for the full report
     Then the report ends by telling the user to run "rocm install sdk"
     And the full report ends by telling the user to run "rocm install sdk"
 
   @id:examine-report-ends-on-diagnose-when-the-gpu-is-out-of-reach @requires-os:linux
-  Scenario: examine-88 - A machine whose GPU is out of reach is told to diagnose it first
+  Scenario: examine-103 - A machine whose GPU is out of reach is told to diagnose it first
     Given a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user checks the machine
     Then the driver line says "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
     And the report ends by telling the user to run "rocm diagnose"
 
   @id:examine-report-ends-on-the-vulkan-engine-for-an-unsupported-gpu @requires-os:linux
-  Scenario: examine-89 - A GPU that only Vulkan can use is pointed at the Vulkan engine
+  Scenario: examine-104 - A GPU that only Vulkan can use is pointed at the Vulkan engine
     Given a machine whose GPU has no official support but has a working Vulkan driver
     When the user checks the machine
     Then the report ends by telling the user to run "rocm serve <model> --engine lemonade"
 
   @id:examine-report-ends-on-diagnose-for-a-host-gpu-the-distro-cannot-reach @requires-os:linux
-  Scenario: examine-90 - A GPU the Windows host reports but the distro cannot reach is sent to diagnose, not to an install
+  Scenario: examine-105 - A GPU the Windows host reports but the distro cannot reach is sent to diagnose, not to an install
     Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user checks the machine
     Then the report says an AMD GPU was detected
@@ -1326,7 +1479,7 @@ Feature: GPU detection and system inspection
   # decision, including this one, is held by
   # `the_next_step_command_follows_the_state_of_the_host` in `rocm-core`.
   @id:examine-report-names-no-next-step-without-a-rocm-command @requires-os:linux
-  Scenario: examine-91 - A GPU with no Vulkan driver and no ROCm support gets no closing command
+  Scenario: examine-106 - A GPU with no Vulkan driver and no ROCm support gets no closing command
     Given a machine whose GPU has no official support and no Vulkan driver
     When the user checks the machine
     Then the report names no next step
@@ -1341,7 +1494,7 @@ Feature: GPU detection and system inspection
   # detected first: without that the cross-check would pass through its no-GPU
   # branch and never reach the WSL one.
   @id:examine-support-level-yields-to-a-wsl-path-that-is-not-ready @requires-os:linux
-  Scenario: examine-92 - The support level sends a WSL host with a GPU path that is not ready to diagnose it
+  Scenario: examine-107 - The support level sends a WSL host with a GPU path that is not ready to diagnose it
     Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
     When the user inspects that machine in full detail
     Then the report says an AMD GPU was detected
@@ -1354,13 +1507,13 @@ Feature: GPU detection and system inspection
   # `rocm diagnose`; these two pin the other two, for a machine whose setup is
   # complete and for one with no GPU device or library at all.
   @id:examine-driver-line-says-the-wsl-setup-is-complete @requires-os:linux
-  Scenario: examine-93 - A WSL machine whose GPU setup is complete says so in plain words
+  Scenario: examine-108 - A WSL machine whose GPU setup is complete says so in plain words
     Given a WSL machine whose ROCDXG library is on LD_LIBRARY_PATH but not in the linker cache
     When the user checks the machine
     Then the driver line says "WSL GPU setup complete"
 
   @id:examine-driver-line-says-the-wsl-gpu-device-or-library-is-missing @requires-os:linux
-  Scenario: examine-94 - A WSL machine with no GPU device or library says so in plain words
+  Scenario: examine-109 - A WSL machine with no GPU device or library says so in plain words
     Given a WSL machine with no GPU device or library
     When the user checks the machine
     Then the driver line says "WSL GPU setup incomplete: GPU device or library missing"
@@ -1373,20 +1526,20 @@ Feature: GPU detection and system inspection
   # `rocm install sdk` would resolve to the installed family again), and a GPU
   # this version does not recognize is sent to serve too.
   @id:examine-report-ends-on-serve-when-the-sdk-is-installed @requires-os:linux
-  Scenario: examine-95 - A machine with the SDK for its GPU installed is told to serve a model
+  Scenario: examine-110 - A machine with the SDK for its GPU installed is told to serve a model
     Given a machine with a supported AMD GPU, a working driver and the ROCm SDK for that GPU installed
     When the user checks the machine and then asks for the full report
     Then the report ends by telling the user to run "rocm serve <model>"
     And the full report ends by telling the user to run "rocm serve <model>"
 
   @id:examine-report-ends-on-install-with-family-for-another-gpus-sdk @requires-os:linux
-  Scenario: examine-96 - A machine with an SDK for a different GPU is told which family to install
+  Scenario: examine-111 - A machine with an SDK for a different GPU is told which family to install
     Given a machine with a supported AMD GPU, a working driver and a ROCm SDK installed for a different GPU
     When the user checks the machine
     Then the report ends by telling the user to run "rocm install sdk --family gfx1100"
 
   @id:examine-report-ends-on-serve-for-a-gpu-this-version-does-not-recognize @requires-os:linux
-  Scenario: examine-97 - A GPU this version does not recognize is told to serve a model
+  Scenario: examine-112 - A GPU this version does not recognize is told to serve a model
     Given a machine with an AMD GPU this version does not recognize and a working driver
     When the user checks the machine
     Then the report ends by telling the user to run "rocm serve <model>"
