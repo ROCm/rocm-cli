@@ -2209,9 +2209,9 @@ mod tests {
 
     /// Where these tests build their fake homes: the temp folder, unless it
     /// is inside a folder of homes. There a fake home's siblings are judged
-    /// as other users' homes (`homes_parents_on` in rocm-core's `runtime.rs`
-    /// lists `/home` and `/Users`), which these tests do not mean, so such a
-    /// temp folder is swapped for `/tmp`.
+    /// as other users' homes (`homes_parents_on` in rocm-core's
+    /// `runtime/deletion_guards.rs` lists `/home` and `/Users`), which these
+    /// tests do not mean, so such a temp folder is swapped for `/tmp`.
     fn sandbox_base() -> PathBuf {
         let temp = std::env::temp_dir();
         if cfg!(unix) && (temp.starts_with("/home") || temp.starts_with("/Users")) {
