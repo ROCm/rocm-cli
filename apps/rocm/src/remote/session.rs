@@ -198,7 +198,7 @@ impl RemoteSessionRecord {
         let path = self.path(paths);
         let bytes =
             serde_json::to_vec_pretty(self).context("failed to serialize the remote session")?;
-        publish(&path, &bytes).with_context(|| format!("failed to write {}", path.display()))
+        publish(&path, &bytes)
     }
 
     /// Forget this session locally. Best-effort and idempotent, so a teardown
@@ -1059,33 +1059,56 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// The record is published through the shared writer, so what an
-    /// interrupted write leaves behind carries that writer's staging name. That
-    /// name must not read as a record: it is skipped, not refused, because a
-    /// refusal would tell the user about a session that does not exist. The
-    /// leftover is made by the writer's own staging function, with a complete
-    /// record in it, so a loader that took it for one would list it.
+    /// While `write` is between staging the record and renaming it over, a
+    /// reader (another `rocm` running `status`, or `stop`) lists the sessions
+    /// directory and finds the shared writer's staging file next to the old
+    /// record. That file holds a complete record, so a loader that took it for
+    /// one would list a second session, and one that refused it would tell the
+    /// user about a session that does not exist. The load happens inside the
+    /// write itself, at the point the shared writer calls `before_publish`, so
+    /// this holds for the staging name `write` really produces and fails if
+    /// `write` stops staging beside the record or the loader stops skipping it.
     #[test]
-    fn a_staging_file_the_shared_writer_leaves_is_not_loaded() {
-        let (root, paths) = temp_paths("staged-leftover");
-        ensure_sessions_dir(&paths).unwrap();
-        let record = sample("gpu-box.example-tailnet.ts.net", 11434);
-        let bytes = serde_json::to_vec_pretty(&record).unwrap();
-        let staged =
-            rocm_core::atomic_write::stage_file_for_atomic_publish(&record.path(&paths), &bytes)
-                .unwrap();
-        assert!(staged.is_file());
-        assert_eq!(
-            rocm_core::atomic_write::staged_destination_name(
-                &staged.file_name().unwrap().to_string_lossy()
-            ),
-            Some(format!("{}.json", record.session_id).as_str()),
-            "the leftover does not carry the shared writer's staging name"
-        );
+    fn a_record_being_written_is_not_read_as_a_second_session() {
+        let (root, paths) = temp_paths("write-in-flight");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
 
-        let loaded = load_all(&paths).unwrap();
-        assert!(loaded.records.is_empty(), "{:?}", loaded.records);
+        let mut second = first.clone();
+        second.model = "a-different-model".to_owned();
+        let mut in_flight = None;
+        second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| {
+                        std::ffi::OsString::from(format!("{}-1-{attempt}", std::process::id()))
+                    },
+                    || {
+                        in_flight = Some((
+                            rocm_core::atomic_write::staged_siblings(path),
+                            load_all(&paths),
+                        ));
+                    },
+                    rocm_core::atomic_write::publish_temp_file,
+                )
+            })
+            .unwrap();
+
+        let (staged, loaded) = in_flight.expect("the write never reached its publish step");
+        assert_eq!(
+            staged.len(),
+            1,
+            "the write did not stage beside the record: {staged:?}"
+        );
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.records, vec![first], "{:?}", loaded.records);
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
+
+        let after = load_all(&paths).unwrap();
+        assert_eq!(after.records, vec![second]);
+        assert!(!staged[0].exists(), "the staging file outlived the write");
 
         let _ = fs::remove_dir_all(root);
     }
