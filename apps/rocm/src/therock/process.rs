@@ -122,16 +122,37 @@ fn capture_command_output_with_temp_files(program: &Path, args: &[&str]) -> Resu
     })
 }
 
+/// How long a probe that only reads Python metadata or imports pure-Python
+/// packages may run (the `rocm_sdk` probe, the torch alignment read and the
+/// installed torch stack read): none of them imports torch, so two minutes is
+/// the cold-start allowance the end-to-end lanes give a managed runtime's
+/// interpreter (`E2E_PROBE_TIMEOUT_SECS`).
+pub(super) const PYTHON_METADATA_PROBE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// How long the runtime device probe may run: it imports torch, lists the GPUs
+/// and launches one kernel on a GPU. The same five minutes as ComfyUI's GPU
+/// check (`GPU_CHECK_TIMEOUT` in `comfyui.rs`), which also imports torch and
+/// lists the GPUs, so a slow but healthy first import does not fail an install.
+pub(super) const RUNTIME_DEVICE_PROBE_TIMEOUT: Duration = Duration::from_mins(5);
+
 /// Run a probe script with extra environment set and return its stdout.
 ///
 /// The script goes to a temp file rather than `python -c`, because the loader
 /// search path this exists to set must reach the child through its environment,
 /// and a file keeps the invocation identical on every platform.
+///
+/// The probe has `timeout` to finish. One still running at it is stopped and is
+/// an error naming `context_text` and the deadline, never an empty answer that
+/// a caller could read as "no GPU". The shared executor stops the interpreter it
+/// started and nothing else: a process that interpreter started in turn is not
+/// ended, which on Windows can include the real interpreter behind a virtual
+/// environment's `python.exe` launcher.
 pub(super) fn capture_python_stdout_with_env(
     python_executable: &Path,
     script: &str,
     env: &[(String, String)],
     context_text: &str,
+    timeout: Duration,
 ) -> Result<String> {
     let temp_root = if runtime_is_windows() {
         windows_temp_dir("rocm-cli-python-probe")?
@@ -147,12 +168,8 @@ pub(super) fn capture_python_stdout_with_env(
     for (key, value) in env {
         command.env(key, value);
     }
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("failed to launch {}", python_executable.display()));
+    let output = rocm_core::process::run_with_timeout(command, timeout, context_text)
+        .with_context(|| format!("failed to run {}", python_executable.display()));
     let _ = fs::remove_dir_all(&temp_root);
     let output = output?;
 
@@ -730,6 +747,58 @@ mod tests {
             r"D:\path\to\rocm-cli\file.ps1"
         );
         assert_eq!(windows_child_path(Path::new("/c")), r"C:\");
+    }
+
+    /// The program a probe runs is the planted shell script itself, which hands
+    /// over to `sleep` so the process the executor stops is the one that hangs.
+    #[cfg(unix)]
+    fn plant_probe_python(root: &Path, body: &str) -> std::path::PathBuf {
+        let python = root.join("python3");
+        rocm_core::fake_executable::write_fake_executable(&python, body)
+            .expect("the planted interpreter is written");
+        python
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_python_probe_that_never_finishes_is_an_error_naming_the_deadline() {
+        let (root, _paths) = test_paths("python-probe-hang");
+        let python = plant_probe_python(&root, "#!/bin/sh\nexec sleep 600\n");
+        let started = Instant::now();
+        let error = capture_python_stdout_with_env(
+            &python,
+            "print('unused')",
+            &[],
+            "launch runtime device probe",
+            Duration::from_secs(1),
+        )
+        .expect_err("a probe past its deadline must fail, not return an answer");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("launch runtime device probe exceeded 1s timeout"),
+            "{text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the probe was waited on far past its deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_python_probe_that_finishes_in_time_returns_what_it_printed() {
+        let (root, _paths) = test_paths("python-probe-ok");
+        let python = plant_probe_python(&root, "#!/bin/sh\necho '{\"ok\": true}'\n");
+        let text = capture_python_stdout_with_env(
+            &python,
+            "print('unused')",
+            &[],
+            "launch runtime device probe",
+            Duration::from_secs(30),
+        )
+        .expect("a probe that finishes in time returns its output");
+        assert_eq!(text.trim(), r#"{"ok": true}"#);
     }
 }
 
