@@ -72,6 +72,7 @@ rocm install sdk\n  \
 rocm install sdk --channel nightly --build-date 2026-08-19\n  \
 rocm install sdk --family gfx1100 --dry-run\n  \
 rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
+rocm install sdk --version 10.1 --family gfx1200\n  \
 rocm install sdk --devel\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
@@ -88,9 +89,10 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// Full folder path where the ROCm Python environment should be created.
         #[arg(long)]
         prefix: Option<std::path::PathBuf>,
-        /// Exact TheRock package version to install; with none, the channel's
-        /// newest build. An earlier ROCm 7 release such as 7.14.1 is supported,
-        /// for a wheel install only.
+        /// TheRock version to install; with none, the channel's newest build.
+        /// `major.minor.patch` is exact, including a prerelease suffix, and
+        /// `major.minor` (e.g. `10.1`) is the newest stable release of that
+        /// line. An earlier ROCm 7 release (7.14.1, or the 7.14 line) is wheel-only.
         #[arg(long, conflicts_with = "build_date")]
         version: Option<String>,
         /// Pick the TheRock package built on this date; nightlies from before
