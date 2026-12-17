@@ -263,11 +263,13 @@ follow-up.
 
 **Transitional copies.** Copies held against their owner by a test exist today.
 This paragraph governs them over the delete clause above until a change removes
-them, and goes with them. Each stays: a change that makes one wrong corrects it
-in that same change and keeps its test passing, and a change that touches one
-names its owner beside it. Unless its bullet below says otherwise, a change may
-remove one and its test (§8's rule on deleting a test applies), and none is
-required to. The ban on adding more applies as to any copy. The examples are not the full list:
+them, and goes with them. They stay until then: a change that makes one wrong
+corrects it in that same change and keeps its test passing. Unless its bullet
+below says otherwise, a change may remove one and its test (§8's rule on
+deleting a test applies), and none is required to. The ban on adding text or a
+test above applies to them as to any copy.
+
+The examples are not the full list:
 
 - the [reference.md](skills/rocm-doctor/reference.md) table and the
   [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
