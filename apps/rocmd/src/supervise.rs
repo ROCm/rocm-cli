@@ -247,6 +247,7 @@ fn supervise_service_on(
                 current.startup_phase = Some(phase.to_owned());
             });
         },
+        || engine_child.is_running(),
     );
     if became_ready {
         update_supervised_record(paths, &record, |current| {
@@ -442,6 +443,17 @@ fn engine_healthcheck_ready(
 /// Poll a freshly-spawned service until its healthcheck reports ready (or the
 /// timeout elapses), tailing its log file meanwhile and reporting each coarse
 /// startup phase transition via `on_phase`.
+///
+/// `still_alive` is sampled once per poll, after the healthcheck probe and
+/// before the 200ms sleep (ROCMAI-482), the same way `rocm`'s
+/// `wait_for_service_http_ready_with_progress` samples its own liveness
+/// check — but `on_phase` already ran earlier in this same iteration (above),
+/// unlike that function's `on_tick`, which the liveness check gates. Without
+/// `still_alive`, an engine that died was still health-checked for whatever
+/// was left of `timeout` (up to the full 3 minutes `supervise_service`
+/// waits), each check a failing IPC round-trip through the engine's own
+/// stdio process that answered nothing.
+#[allow(clippy::too_many_arguments)]
 fn wait_for_service_ready(
     daemon_host: &DaemonHost,
     paths: &AppPaths,
@@ -450,6 +462,7 @@ fn wait_for_service_ready(
     log_path: &Path,
     timeout: Duration,
     mut on_phase: impl FnMut(&str),
+    mut still_alive: impl FnMut() -> bool,
 ) -> bool {
     let start = std::time::Instant::now();
     let mut log_pos: u64 = 0;
@@ -463,6 +476,9 @@ fn wait_for_service_ready(
         }
         if engine_healthcheck_ready(daemon_host, paths, engine, service_id).unwrap_or(false) {
             return true;
+        }
+        if !still_alive() {
+            return false;
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -959,6 +975,40 @@ impl<'a> EngineChild<'a> {
         self.identity.pid
     }
 
+    /// Whether the engine is still running, without consuming the guard's
+    /// wait the way `wait()` does — a non-blocking check over the same
+    /// `Child` (ROCMAI-482). The policy is [`still_running_from_wait`]:
+    /// `Ok(Some(_))` is the only case read as exited; an `Ok(None)` (still
+    /// running) or an `Err` (the check itself failed) are both read as still
+    /// running.
+    ///
+    /// That is the opposite of `rocm-core`'s `ManagedChildLiveness::is_running`,
+    /// which reads an `Err` as exited — deliberately, since this call site's
+    /// consequence runs the other way: a false "still running" here only costs
+    /// one more poll, while a false "dead" ends the wait early on an engine
+    /// that is actually healthy, so `supervise_service_on` never records it
+    /// `"ready"` or clears its `startup_phase` — it stays `"running"` (the
+    /// status `supervise_service_on` writes right after the spawn, well
+    /// before this wait) until the real `engine_child.wait()` below
+    /// eventually returns, whenever the (healthy) engine itself exits. A
+    /// stuck `"starting"`/`"recovering"` record is reconsidered as stale by
+    /// `manifest_service_recovery_reason`; `"running"` is not, so this is not
+    /// a delay the daemon's own recovery watcher later corrects — the record
+    /// is wrong for as long as the engine keeps running.
+    fn is_running(&mut self) -> bool {
+        Self::still_running_from_wait(self.child.try_wait())
+    }
+
+    /// The policy [`EngineChild::is_running`] reads a `try_wait` result
+    /// through, split out so a test can drive the `Err` arm directly: nothing
+    /// in this crate can make a real `Child::try_wait()` return one on
+    /// demand (`ManagedChildLiveness`'s own doc says the same of its
+    /// `Unix` arm — "in practice only reachable if the pid had already been
+    /// reaped by something else").
+    fn still_running_from_wait(result: std::io::Result<Option<std::process::ExitStatus>>) -> bool {
+        !matches!(result, Ok(Some(_)))
+    }
+
     /// Wait for the engine to exit.
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let waited = self.child.wait();
@@ -1224,11 +1274,21 @@ mod tests {
     /// happened twice in this crate's history — the guard being *wired up* with
     /// the wrong value at its call site.
     ///
-    /// Bounded, and the bound is the assertion. A guard that fails to refuse
-    /// does not return an error — it falls through to the engine spawn and
-    /// supervises a child that never exits, so an unbounded call would hang the
-    /// suite instead of failing it. Both callers below are regression tests for
-    /// a fail-*open*, which is exactly the shape that turns into a hang.
+    /// Bounded, and the bound is the assertion for a guard that fails to
+    /// refuse: every caller below expects an early refusal — from one of the
+    /// two guard checks, or (for `a_registry_that_cannot_be_read_refuses_recovery_rather_than_assuming_no_key`)
+    /// from the registry read `supervise_at_the_guard_reading` makes before
+    /// either check — all of which return well before any engine spawn, so
+    /// in their passing shape none of them reaches it.
+    /// A fail-*open* regression would fall through to a real spawn instead —
+    /// since ROCMAI-482 made dead-engine detection fast, a spawn that lives
+    /// long enough to answer this function's 30s bound also lives long
+    /// enough to reach `supervise_service_on`'s `std::process::exit`, which
+    /// would take the whole test binary with it rather than failing this one
+    /// test cleanly. Unlike `guard_admits`, nothing here defends against
+    /// that — `guard_admits`'s callers deliberately let the call through, so
+    /// it reaches that spawn in its normal, passing shape and has to stop it
+    /// there; these callers never reach it unless the guard itself regresses.
     fn supervise_at_the_guard(paths: &AppPaths, service_id: &str) -> Result<()> {
         supervise_at_the_guard_on(paths, service_id, "127.0.0.1")
     }
@@ -1245,6 +1305,12 @@ mod tests {
 
     /// [`supervise_at_the_guard_on`] with the supervisor's key reader supplied, so a
     /// test can give the two guard checks different answers.
+    ///
+    /// Deliberately carries none of `guard_admits`'s escape hatch: a caller
+    /// here needs the first check to pass and the record written and the log
+    /// file created, so it can reach the second, spawn-site check — stopping
+    /// early the way `guard_admits` does would make every caller here
+    /// indistinguishable from one testing only the first check.
     fn supervise_at_the_guard_reading(
         paths: &AppPaths,
         service_id: &str,
@@ -1278,9 +1344,12 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap_or_else(|_| {
                 panic!(
-                    "supervise_service did not return within 30s: the key guard let the call \
-                     through and it reached the engine spawn, which is the fail-open this test \
-                     exists to catch"
+                    "supervise_service did not return within 30s: this almost certainly means \
+                     the key guard let the call through to a real engine spawn, the fail-open \
+                     this test exists to catch — but since ROCMAI-482 that spawn is usually \
+                     noticed dead and reaches `std::process::exit` well under 30s instead, which \
+                     takes the whole test binary with it rather than reaching this panic (see \
+                     `supervise_at_the_guard`'s doc comment)"
                 )
             })
             .map_err(anyhow::Error::msg)
@@ -1320,6 +1389,16 @@ mod tests {
     /// spawn. So the guard's refusal is the only thing that comes back quickly,
     /// and it is identified by its message rather than by the mere fact of an
     /// error — a later, unrelated failure must not read as a refusal.
+    ///
+    /// The caller must stop the admitted call just past the guard — making
+    /// `service_id`'s log path a directory first, as
+    /// `supervise_service_persists_the_supervisor_identity_token` does, works —
+    /// rather than letting it reach a real engine spawn. Since ROCMAI-482 the
+    /// readiness wait notices a dead stand-in engine within one poll instead
+    /// of the full budget, so an admitted call that reaches the spawn finishes
+    /// (or dies) quickly enough to hit `supervise_service_on`'s failure path
+    /// *before* this function's own timeout would have abandoned it — and that
+    /// path's `std::process::exit` takes the whole test binary with it.
     fn guard_admits(paths: &AppPaths, service_id: &str) -> bool {
         let owned_paths = paths.clone();
         let owned_id = service_id.to_owned();
@@ -1347,9 +1426,20 @@ mod tests {
         match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
             // The key guard refused, by its own words.
             Ok(Err(rendered)) if rendered.contains("without authentication") => false,
-            // Anything else means it got past the guard: it either finished, or
-            // failed later for a reason that is not this guard, or is still
-            // running because it reached the spawn.
+            // Anything else means it got past the guard. The caller's own
+            // escape hatch (see this function's doc comment) must be what
+            // stopped it, at `fs::File::create` — not a silent change in
+            // scope that leaves this assertion passing over nothing, the way
+            // `supervise_service_persists_the_supervisor_identity_token`
+            // guards its own use of the same trick.
+            Ok(Err(rendered)) => {
+                assert!(
+                    rendered.contains("failed to create"),
+                    "admitted past the guard, but stopped somewhere other than the caller's \
+                     log-path escape hatch: {rendered}"
+                );
+                true
+            }
             _ => true,
         }
     }
@@ -1441,6 +1531,14 @@ mod tests {
         let (root, paths) = temp_app_paths("supervise-no-key-needed");
         seed_registry(&paths, "svc-needs-key", true);
         seed_registry(&paths, "svc-plain", false);
+        // Stop `guard_admits` just past the guard, same trick and same reason
+        // as `supervise_service_persists_the_supervisor_identity_token`: since
+        // ROCMAI-482 the engine spawned here (the test binary itself,
+        // answering nothing `rocm` understands) is noticed dead within one
+        // poll instead of the readiness budget, so without this the engine
+        // spawn is reached for real and its failure path's `std::process::exit`
+        // would take the whole suite with it.
+        fs::create_dir_all(identity_probe_record(&paths, "svc-plain", 11434).log_path).unwrap();
 
         assert!(
             guard_admits(&paths, "svc-plain"),
@@ -1718,6 +1816,161 @@ mod tests {
             Path::new("state.json"),
         );
         assert!(!auto.iter().any(|arg| arg == "--gpu"));
+    }
+
+    /// ROCMAI-482: no real engine answers the healthcheck here (the stand-in
+    /// binary serves no such service), so every probe reports not-ready;
+    /// without the liveness check added to `wait_for_service_ready` this
+    /// would have to run out the whole `timeout` below to finish.
+    #[test]
+    fn wait_for_service_ready_ends_promptly_when_the_engine_is_reported_dead() {
+        let (_root, paths) = temp_app_paths("wait-for-service-ready-dead");
+        let log_path = paths.data_dir.join("nonexistent.log");
+        let mut checks = 0_u32;
+        let started = std::time::Instant::now();
+        let became_ready = wait_for_service_ready(
+            &DaemonHost::test_binary_standing_in_for_rocm(),
+            &paths,
+            "llamacpp",
+            "svc-dead",
+            &log_path,
+            Duration::from_secs(45),
+            |_phase| {},
+            || {
+                checks += 1;
+                // A fixed count, not derived from the wait's own internals:
+                // alive for the first check, reported dead from the second
+                // on, so a regression that stops calling `still_alive` at all
+                // is caught too.
+                checks < 2
+            },
+        );
+
+        assert!(
+            !became_ready,
+            "a healthcheck nothing ever answers must not report ready"
+        );
+        assert!(
+            checks >= 2,
+            "the liveness check must run at least until it reports the engine dead"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a dead engine must end the wait almost immediately, not poll out the \
+             45s timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    /// ROCMAI-482: the test above drives `wait_for_service_ready` directly
+    /// with its own injected `still_alive` closure, which proves nothing about
+    /// `supervise_service_on`'s own call site (`|| engine_child.is_running()`)
+    /// — mutating `is_running` to always report alive would leave that test
+    /// green. This one drives the real production wiring with a real spawned
+    /// engine that actually dies: reuses `supervise_on_stand_in_rocm`, whose
+    /// stand-in `rocm` script exits 0 at once for `__engine-serve-http` and
+    /// never reports ready for `__engine-stdio`. Exiting 0 (not a failure) is
+    /// deliberate: it keeps `supervise_service_on` on its `Ok(())` return
+    /// rather than its `std::process::exit` failure path, so this engine
+    /// death is real without the hazard `guard_admits`'s doc comment warns
+    /// about. Reusing the shared helper (rather than a direct call) also
+    /// picks up its `ETXTBSY` retry and its one-minute bound, both of which
+    /// apply regardless of a registered spawn seam; the bound's engine
+    /// cleanup does not apply here, though, since this test registers none
+    /// (`register_engine_spawn_seam`) — inert given the stand-in always
+    /// exits 0 well inside the bound, but worth knowing if this test is ever
+    /// copied for an engine that can hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn still_alive_wiring_ends_the_wait_promptly_when_the_real_engine_dies() {
+        let _serial = lock_script_tests();
+        let tools = script_tools();
+        let (root, paths) = temp_app_paths("supervise-is-running-wiring");
+        paths.ensure().unwrap();
+        write_executable_script(
+            &root.join("rocm"),
+            &tools,
+            "case \"$1\" in\n  __engine-serve-http) exit 0 ;;\n  __engine-stdio) exit 1 ;;\n  *) exit 2 ;;\nesac\n",
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = supervise_on_stand_in_rocm(
+            &root,
+            &paths,
+            "svc-is-running-wiring",
+            free_loopback_port(),
+        );
+        let elapsed = started.elapsed();
+        fs::remove_dir_all(&root).ok();
+
+        outcome.expect("an engine that exits 0 must let the supervisor finish cleanly");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a dead engine must end the readiness wait almost immediately, not poll \
+             out the 3-minute budget (took {elapsed:?})"
+        );
+    }
+
+    /// ROCMAI-482: `is_running`'s "still running" arm had no coverage —
+    /// `wait_for_service_ready_ends_promptly…` injects its own closure, the
+    /// test above's engine is dead by design, and
+    /// `supervise_runs_the_engine_on_the_rocm_beside_rocmd`'s stand-in answers
+    /// ready on the very first healthcheck probe, before `still_alive` is ever
+    /// reached (the loop checks the healthcheck first). So `fn is_running(&mut
+    /// self) -> bool { false }`, or the condition it reads inverted, passed
+    /// every test here. Drives `EngineChild::is_running` itself, with no
+    /// supervisor involved: a real live child and a real exited one, spawned
+    /// portably (`spawn_sleeper` and the re-exec-with-no-matching-filter
+    /// trick `an_engine_child_that_was_waited_for_is_not_signalled_on_drop`
+    /// uses below) rather than shelling out to Unix-only `sleep`/`true`,
+    /// which this test ran on until review caught it as the one spawn in
+    /// this crate with no platform gate and no portable alternative. The
+    /// `Err` arm is driven directly through `still_running_from_wait`, the
+    /// pure policy `is_running` reads a `try_wait` result through — no real
+    /// `Child::try_wait()` can be made to return one on demand.
+    #[test]
+    fn engine_child_is_running_reflects_the_real_child() {
+        let (mut alive, _) = spawn_sleeper("is-running-alive", 5, false);
+        let mut engine = EngineChild::new(&mut alive);
+        assert!(
+            engine.is_running(),
+            "a child that has not exited must read as running"
+        );
+        // Dropping the still-armed guard here terminates and reaps the
+        // sleeper; nothing further is needed to clean it up.
+        drop(engine);
+
+        let mut exited = ProcessCommand::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("no-test-has-this-name")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a child that exits at once");
+        let status = exited.wait().expect("wait for the child");
+        let mut engine = EngineChild::new(&mut exited);
+        assert!(
+            !engine.is_running(),
+            "a child that has already exited and been reaped must read as not running"
+        );
+        let _ = engine.wait();
+
+        assert!(
+            EngineChild::still_running_from_wait(Ok(None)),
+            "no exit status yet means still running"
+        );
+        assert!(
+            !EngineChild::still_running_from_wait(Ok(Some(status))),
+            "an exit status means not running"
+        );
+        assert!(
+            EngineChild::still_running_from_wait(Err(std::io::Error::other(
+                "test: try_wait failed"
+            ))),
+            "a failed check must read as still running, never as a false crash report"
+        );
     }
 
     /// The identity check is only as good as the token the launcher writes down.
