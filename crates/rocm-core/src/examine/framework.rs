@@ -1378,6 +1378,10 @@ mod empty_probe_note_tests {
             (CommandOutcome::TimedOut, 124),
             (CommandOutcome::WaitFailed, 124),
             (CommandOutcome::NotFound, 127),
+            (
+                CommandOutcome::SpawnFailed(std::io::ErrorKind::PermissionDenied),
+                127,
+            ),
         ] {
             let untouched = Examination::default();
             let mut e = Examination::default();
