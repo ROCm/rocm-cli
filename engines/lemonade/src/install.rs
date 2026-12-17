@@ -824,8 +824,6 @@ mod tests {
     use rocm_core::crypto::sha256_hex;
     use rocm_core::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use std::io::Write;
-    #[cfg(windows)]
-    use std::process::{Command as ProcessCommand, Stdio};
 
     /// The e2e harness reads this manifest back to describe a failed serve
     /// (`tests/e2e-cucumber/src/lemonade_diagnostics.rs`), by the same path
@@ -1028,16 +1026,8 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
 
         let junction = package.join("linked-directory");
-        let status = ProcessCommand::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&outside)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "mklink /J failed");
+        rocm_core::directory_link::plant_directory_junction(&outside, &junction)
+            .unwrap_or_else(|error| panic!("mklink /J failed: {error}"));
         assert!(
             fs::symlink_metadata(&junction)
                 .unwrap()

@@ -2312,13 +2312,13 @@ mod tests {
 
     /// Plants `link` as a directory symlink to `target`, falling back to a
     /// junction when the host grants no `SeCreateSymbolicLinkPrivilege` (common
-    /// on self-hosted CI runners) — the same fallback `E2eWorld::link_directory`
-    /// in `tests/e2e-cucumber/tests/e2e.rs` uses, reimplemented here because that
-    /// helper lives in a different crate.
+    /// on self-hosted CI runners) — `rocm_core::directory_link`'s fixture
+    /// helper, which `tests/e2e-cucumber/tests/e2e.rs`'s `link_directory` uses
+    /// for the same fallback, so the two never drift apart under separate
+    /// copies.
     #[cfg(windows)]
     fn plant_directory_symlink(target: &Path, link: &Path) {
-        std::os::windows::fs::symlink_dir(target, link)
-            .or_else(|_| plant_junction_io(target, link))
+        rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
             .unwrap_or_else(|error| {
                 panic!(
                     "failed to plant a directory link at {}: {error}",
@@ -2332,23 +2332,9 @@ mod tests {
     /// [`plant_directory_symlink`] already fell back to one itself.
     #[cfg(windows)]
     fn plant_junction(target: &Path, link: &Path) {
-        plant_junction_io(target, link).unwrap_or_else(|error| {
+        rocm_core::directory_link::plant_directory_junction(target, link).unwrap_or_else(|error| {
             panic!("failed to plant a junction at {}: {error}", link.display())
         });
-    }
-
-    #[cfg(windows)]
-    fn plant_junction_io(target: &Path, link: &Path) -> io::Result<()> {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("mklink /J exited with {status}")))
-        }
     }
 
     /// A function that plants a directory link of one kind or another

@@ -709,7 +709,11 @@ impl E2eWorld {
     ///
     /// Self-hosted Windows runners commonly lack `SeCreateSymbolicLinkPrivilege`,
     /// so a failed symlink falls back to a directory junction, which needs neither
-    /// developer mode nor an elevated token and looks the same to the CLI.
+    /// developer mode nor an elevated token and looks the same to the CLI. The
+    /// Windows branch is `rocm_core::directory_link::plant_directory_symlink_or_junction`,
+    /// the same fixture helper `apps/rocm`'s `uninstall_plan.rs` tests plant
+    /// their own symlink/junction fixtures with, so the fallback is defined
+    /// once rather than drifting between two copies.
     #[allow(unused_variables)]
     fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -718,20 +722,7 @@ impl E2eWorld {
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_dir(target, link).or_else(|_| {
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "mklink /J exited with {status}"
-                    )))
-                }
-            })
+            rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -777,7 +768,12 @@ impl E2eWorld {
         }
         let link = data.join("runtimes");
         let _ = std::fs::remove_dir_all(&link);
-        if Self::link_directory(&shared, &link).is_err() {
+        if let Err(error) = Self::link_directory(&shared, &link) {
+            eprintln!(
+                "use_shared_runtimes: falling back to an isolated install, linking {} to {} failed: {error}",
+                link.display(),
+                shared.display()
+            );
             let _ = std::fs::create_dir_all(&link);
         }
     }

@@ -83,6 +83,8 @@ pub mod terminal;
 pub mod user_path;
 
 #[cfg(any(test, feature = "test-support"))]
+pub mod directory_link;
+#[cfg(any(test, feature = "test-support"))]
 pub mod foreign_temp_probe;
 pub mod tensorizer_override;
 #[cfg(test)]
