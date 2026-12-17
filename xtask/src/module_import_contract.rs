@@ -18,7 +18,8 @@
 //!   carrier `command_capture.rs` imports neither `process` nor `probe_exec`, and
 //!   `process` imports `command_capture` but not `probe_exec`. The order was
 //!   restored by moving `truncate_to_chars` into `process/bounded.rs` and
-//!   `run_rocm_capture_with_env` into `rocm_capture.rs`.
+//!   `run_rocm_capture_with_env` into `rocm_capture.rs`, which imports both
+//!   `process` and `command_capture`, so neither of those imports it back.
 //!
 //! Without this test a later change can put an import back and nothing fails.
 //!
@@ -88,8 +89,9 @@ mod tests {
     ///
     /// The first rule lists the freeform planner, then the leaf modules it
     /// reaches the shared tool policy, argv helpers and prompt text through. The
-    /// other two are the `rocm-core` subprocess runners, whose order is
-    /// `command_capture` (the carrier), then `process`, then `probe_exec`.
+    /// other three are the `rocm-core` subprocess runners, whose order is
+    /// `command_capture` (the carrier), then `process`, then `probe_exec`, with
+    /// `rocm_capture` above `process` and the carrier.
     const RULES: &[Rule] = &[
         Rule {
             cycle: "`chat` -> freeform planner -> `chat`",
@@ -123,6 +125,18 @@ mod tests {
                      what is under it import nothing from `probe_exec.rs`. Move the \
                      helper to the lower module, as `truncate_to_chars` was moved into \
                      `process/bounded.rs`.",
+        },
+        Rule {
+            cycle: "`rocm_capture` -> `command_capture` or `process` -> `rocm_capture`",
+            paths: &[
+                "crates/rocm-core/src/command_capture.rs",
+                "crates/rocm-core/src/process.rs",
+                "crates/rocm-core/src/process/",
+            ],
+            forbidden: &["rocm_capture"],
+            advice: "`rocm_capture.rs` imports `process::run_with_timeout` and the \
+                     `command_capture` carrier, so neither imports it back. Code they \
+                     need from it belongs in the lower module.",
         },
     ];
 
@@ -403,7 +417,9 @@ mod tests {
     fn collect_rust_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
         let entries = std::fs::read_dir(dir)
             .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry
+                .unwrap_or_else(|err| panic!("cannot read an entry of {}: {err}", dir.display()));
             let path = entry.path();
             if path.is_dir() {
                 collect_rust_files(root, &path, found);
@@ -516,6 +532,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_listed_directory_is_covered_to_any_depth() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let nested = tmp.path().join("guarded/one/two");
+        std::fs::create_dir_all(&nested).expect("create nested directories");
+        for file in [
+            "guarded/top.rs",
+            "guarded/one/mid.rs",
+            "guarded/one/two/deep.rs",
+        ] {
+            std::fs::write(tmp.path().join(file), "").expect("write a source file");
+        }
+        std::fs::write(nested.join("notes.txt"), "").expect("write a non-source file");
+
+        let mut found = Vec::new();
+        collect_rust_files(tmp.path(), &tmp.path().join("guarded"), &mut found);
+        found.sort();
+
+        assert_eq!(
+            found,
+            [
+                "guarded/one/mid.rs",
+                "guarded/one/two/deep.rs",
+                "guarded/top.rs"
+            ]
+        );
     }
 
     #[test]
