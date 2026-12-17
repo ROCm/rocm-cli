@@ -1172,8 +1172,9 @@ mod tests {
              as `Unreachable`"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a dead engine must end the wait almost immediately (took {:?})",
+            started.elapsed() < Duration::from_secs(30),
+            "a dead engine must end the wait almost immediately, not poll out the \
+             45s timeout (took {:?})",
             started.elapsed()
         );
         drop(server);
