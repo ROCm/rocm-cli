@@ -181,9 +181,13 @@ the PR text.
 **Platform-gated code gets a test that runs on its gate.** When a `cfg(windows)` path
 cannot be driven by e2e, put its logic behind a pure helper or an injectable function
 (a script runner, a clock) so a unit test runs on the Windows CI job, including the error
-and timeout paths. A value matched across files (a version tag, a sentinel string) gets
-one shared constant and a test tying the producer to the consumer. If a path stays
-untested, say which and why in the PR text.
+and timeout paths. If a path stays untested, say which and why in the PR text.
+
+**A value two programs or files act on is defined once, and the other reads it.** A
+version tag or a sentinel string lives in one constant, or one file, that the other side
+imports, loads or is generated from. A test ties the two sides together only where neither
+can read the other: a workflow file and a Rust constant, say, where no build step passes
+one to the other. Where one side can read the other, it reads, and no test is needed.
 
 ## 4) Live State Verification Before Any External Claim
 
@@ -238,16 +242,68 @@ silent CPU fallback, still binds whatever the user answers.
 Fix at the correct layer (root cause), not by shrinking symptom visibility.
 If approach choice is ambiguous, present alternatives and recommend one.
 
-Keep docs and behavior claims in sync while editing:
+**One owner per fact.** The owner is what makes the fact true: the code,
+config, workflow, help text or generated file, with the comments beside it; for
+a policy no artifact enforces, the document that states it. A document states
+intent, rules and how a user or an agent uses the product, and names the owner
+of any detail the owner holds exactly (a figure, a name or version, the list of
+flags, which job runs a check). Do not add text whose only job is to restate
+such a detail, or a test whose only job is to hold a copy of it against its
+owner (a copy of a helper function that has to stay is §6's case, whose test is
+wanted): the copy drifts from what runs with nothing to notice, and the test
+keeps it alive by making every change to the owner edit it too. When a change
+leaves such a copy wrong, delete it and any assertion whose only job is to hold
+it, and name the owner (§8 says what deleting a test owes), except the
+transitional copies below. A copy that has to stay names its owner beside it; a
+README names it by the command or setting a user knows, never a source symbol
+(the README bullet below). Text with another job is not such a copy, whichever
+document holds it: a step that tells a user what to run, or a statement of what
+a file is for, is corrected in the same change that makes it wrong, never in a
+follow-up.
+
+**Transitional copies.** Copies held against their owner by a test exist today.
+This paragraph governs them over the delete clause above until a change removes
+them, and goes with them. They stay until then: a change that makes one wrong
+corrects it in that same change and keeps its test passing. Unless its bullet
+below says otherwise, a change may remove one and its test (§8's rule on
+deleting a test applies), and none is required to. The ban on adding text or a
+test above applies to them as to any copy.
+
+The examples are not the full list:
+
+- the [reference.md](skills/rocm-doctor/reference.md) table and the
+  [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
+  fixture bullet describes: they stay until ROCMAI-1822 decides on them
+- the tests in [cli.rs](apps/rocm/src/cli.rs),
+  [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
+  [service_control.rs](apps/rocm/src/service_control.rs) and
+  [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
+  [manual-testing.md](docs/manual-testing.md) sentence to help text or a
+  constant: ROCMAI-1885 removes each or states why it stays
+- the tool-version pins in [CONTRIBUTING.md](CONTRIBUTING.md) and
+  [MANIFEST.md](MANIFEST.md), which
+  `pinned_tool_versions_match_across_docs_and_workflows` in
+  [workflow_contract.rs](xtask/src/workflow_contract.rs) and
+  `pinned_version_matches_ci_and_contributing` in
+  [lychee.rs](xtask/src/lychee.rs) hold to the workflows and to the version
+  constants in xtask
+- the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
+  in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
+  the workflows declare
+
+The pin tests also tie a workflow to a Rust constant (`ci.yml` to
+`ABOUT_VERSION`, say). That is not a transitional copy but §3's case, where
+neither side can read the other.
+
+For the docs, PR text and commit messages a change touches or owes:
 
 - when a command's flags, defaults, arguments, or observable behavior
-  change, update its --help/doc comment and README.md in the same change —
-  do not leave user-facing docs for a follow-up
+  change, update its --help/doc comment in the same change: it owns the
+  flags, defaults and arguments
 - README.md and the pages under `docs/rocm-docs/` are written for someone
   installing and trying ROCm CLI: words a user would use, no source symbol
   names (function or type names), and no changelog wording (what changed or
   was fixed in a version), which belongs in the release notes
-- a fact about CI or the hooks stays in the file that runs it (§8)
 - cite a specific repo file in markdown as a link relative to the citing
   file — `[fix.rs](../crates/rocm-core/src/fix.rs)` from `docs/` — not as a
   bare backtick path: the link check ([lychee.toml](lychee.toml)) fails when a
@@ -395,18 +451,17 @@ on two counts, and both change how you edit it:
   failure mode means changing the CLI **first**, then the two docs. That feature is what
   catches you if you forget. Some sentences in
   [SKILL.md](skills/rocm-doctor/SKILL.md) are fixtures too: tests find them by a
-  fixed phrase and read the number or list after it, so reword one only together
-  with the test that reads it. The module doc of
-  [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) says which test
-  reads which; scenario skill-07 holds the `contract_version` N that Phase 0
-  requires equal to the one `rocm fix --json` publishes, and skill-08 holds the
-  apply replay in the skill's `evals/` equal to what `rocm fix` prints. Raise N
-  only after a release publishes that contract. The
-  skill is federated from `main`, and the installer that Phase 0 offers installs
-  the release channel, so an earlier raise would make the published skill stop
-  on every released CLI. N moves only for a removal or a type change, so an added
-  flag, fix id or field never moves it and cannot tell the skill that the
-  installed CLI lacks it. Text a change adds or edits in `SKILL.md` or
+  fixed phrase and read the number or list after it. The module doc of
+  [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) names those
+  phrases and the test that reads each, so read it before rewording one. Scenario
+  skill-07 holds the `contract_version` N that Phase 0 requires equal to the one
+  `rocm fix --json` publishes, and skill-08 holds the apply replay in the skill's
+  `evals/` equal to what `rocm fix` prints. Raise N only after a release
+  publishes that contract. The skill is federated from `main`, and the installer
+  that Phase 0 offers installs the release channel, so an earlier raise would
+  make the published skill stop on every released CLI. N moves only for a
+  removal or a type change, so an added flag, fix id or field never moves it
+  and cannot tell the skill that the installed CLI lacks it. Text a change adds or edits in `SKILL.md` or
   `reference.md` that depends on such an addition names the release that first
   has it, or says no release has it yet and is revised when one does, as the
   `symptom_matched` note does ("absent before v0.3.0"): an agent on a released
@@ -414,7 +469,8 @@ on two counts, and both change how you edit it:
   addition is in a release when its pull request is in that tag's history, so
   look for its number there (`git log <tag> --grep='(#<n>)'`) and not with
   `git tag --contains`: releases are cut from `release/vX.Y.Z` by cherry-picking,
-  so the commit that merged to `main` is in no tag.
+  so the commit that merged to `main` is in no tag. §5's transitional copies
+  include the table and these sentences.
 
 Files in the folder carry no license header; [licenserc.toml](licenserc.toml)
 says why, and where the licence is stated instead.
@@ -431,7 +487,7 @@ These checks cover it, and they cover different things:
 
 Gating is automated in two tiers, and the PR author is responsible for the checks passing.
 
-A fact about CI or the hooks (which job, hook or stage runs a check, on which events or files, under which name, with which flags or version, and whether it is required) is written in the workflow, config or code that runs it, as a comment beside it, where whoever changes that file reads it. A doc, this file included, states the rule or intent and names that file, because a prose copy drifts from what runs with nothing to notice. So when your change would leave such a copy wrong, delete it, and any assertion whose only job is to hold it against its source, and name the owner instead of updating it. Do not add such an assertion either: it keeps the copy alive by making every change to the source edit it too. A value a workflow and code both act on (a feature name) is not a prose copy: §3's test tying producer to consumer covers it. Where a CI or hook fact genuinely has to appear in two files, derive both from one source or say beside each where the other is.
+A fact about CI or the hooks (which job, hook or stage runs a check, on which events or files, under which name, with which flags or version, and whether it is required) is owned by the workflow, config or code that runs it (§5), with a comment beside it where whoever changes that file reads it. A value a workflow and code both act on (a feature name) falls under §3's rule for a value two programs or files act on.
 
 - Hooks run checks locally, before CI does. Install them as [CONTRIBUTING.md](CONTRIBUTING.md) says; [`.pre-commit-config.yaml`](.pre-commit-config.yaml) owns which hook runs at which stage, on which files, and why. A hook that skipped is a check CI still runs, so it needs no disclosure: saying exactly what was not run applies to the by-hand checks below.
 - CI is the authority: the workflows under `.github/workflows/` (start at [`ci.yml`](.github/workflows/ci.yml)) own what runs where and when, and §12 says to drive it to green.
@@ -492,6 +548,7 @@ If a vendored upstream tree is introduced in the future, apply the following rul
 - when reviewing, ask for the search and what became of each site when a PR fixes, guards or hardens one place (§3)
 - when reviewing, look for an existing equivalent of every non-trivial helper the diff adds, in the places §6 names, before accepting it; one that exists is a finding whether the new helper is a verbatim copy or a near-copy
 - when reviewing a change to README.md or a page under `docs/rocm-docs/`, check what it adds against the audience §5 states for them
+- when reviewing, check the diff against "One owner per fact" (§5)
 - when reviewing, before marking an objection blocking because it rests on a timing, ordering, concurrency or "this cannot happen" argument, name the mechanism it assumes and where that is defined (file and symbol); an objection whose mechanism you cannot locate is posted as a question, not a blocking finding
 - when reviewing, read the commit messages as well as the diff: each lands in public history on `main`, in the squash commit's body or, under rebase-merge, as a commit of its own (§5)
 
@@ -549,6 +606,7 @@ Run this checklist before any upstream push, PR update, issue update, or public 
 20. Every commit message describes its own commit in words still true at the branch head — *§5*
 21. A fix, guard or hardening applied at one place checked against the other sites that share its defect — *§3*
 22. Every helper this change adds checked against existing ones before it was written; a copy that stays says why and has a test holding it equal to its original — *§6*
+23. "One owner per fact" followed — *§5*
 
 ## 14) Related Internal Workflows
 
