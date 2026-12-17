@@ -797,7 +797,9 @@ Feature: Release install lifecycle
   # A reinstall deletes the files the previous install recorded. The record is a
   # plain file a user can edit or a crash can corrupt, so an entry that climbs out
   # of the install directory must not take a file outside it along. install.ps1
-  # refuses the same entry (lifecycle-16 covers its reinstall purge).
+  # refuses the same entry, but no Windows scenario feeds it one (lifecycle-16
+  # only purges an ordinary stale entry). The other entry shapes are covered by
+  # tests/install-sh/run.sh; lifecycle-07 is this scenario's Linux sibling.
   @id:lifecycle-linux-reinstall-refuses-record-entry-outside-install-dir @lifecycle @requires-os:linux
   Scenario: lifecycle-64 - Linux - a reinstall does not delete a file outside the install directory named by a recorded entry with ..
     Given a freshly built release tree

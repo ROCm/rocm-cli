@@ -607,6 +607,15 @@ mkdir -p "${rec_nl_outside}"
 printf '%s\n' 'keep newline' > "${rec_nl_outside}/newline.txt"
 ln -s "${rec_nl_outside}" "${rec_bin}/escape-newline"
 printf '%s\n' stale > "${rec_bin}/rocm-engine-stale"
+# Resolves to a file inside the install folder, so only the refusal by name
+# keeps it.
+printf '%s\n' 'keep by name' > "${rec_bin}/rocm-engine-kept"
+# A symlink recorded as an entry is removed as a link, never followed.
+printf '%s\n' 'keep link target' > "${rec_outside}/link-target.txt"
+mkdir -p "${rec_outside}/link-target-dir"
+printf '%s\n' 'keep dir target' > "${rec_outside}/link-target-dir/inner.txt"
+ln -s "${rec_outside}/link-target.txt" "${rec_bin}/link-to-file"
+ln -s "${rec_outside}/link-target-dir" "${rec_bin}/link-to-dir"
 {
   printf '%s\n' "${rec_bin}/../sibling.txt"
   printf '%s\n' "${rec_bin}/../../outside/dotdot-deep.txt"
@@ -617,6 +626,10 @@ printf '%s\n' stale > "${rec_bin}/rocm-engine-stale"
   printf '%s\n' "${rec_bin}/."
   printf '%s\n' "${rec_bin}/sub/"
   printf '%s\n' "${rec_bin}/sub"
+  printf '%s\n' "${rec_bin}/sub/../rocm-engine-kept"
+  printf '%s\n' "${rec_bin}/gone/"
+  printf '%s\n' "${rec_bin}/link-to-file"
+  printf '%s\n' "${rec_bin}/link-to-dir"
   printf '%s\n' relative/path.txt
   printf '%s\n' "${rec_bin}/rocm-engine-stale"
 } >> "${rec_bin}/.rocm-cli-manifest"
@@ -627,6 +640,13 @@ assert_file_eq "entry that dips into a folder before .. left alone" "${rec_outsi
 assert_file_eq "entry through a symlinked folder left alone" "${rec_outside}/linked.txt" 'keep linked.txt'
 assert_file_eq "entry through a symlink to a folder named like the install folder plus a newline left alone" "${rec_nl_outside}/newline.txt" 'keep newline'
 assert_absent_file "${rec_bin}/rocm-engine-stale" "a stale entry inside the install folder was not removed"
+assert_file_eq "entry that resolves inside the folder but names .. left alone" "${rec_bin}/rocm-engine-kept" 'keep by name'
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/sub/../rocm-engine-kept" "an entry with .. that resolves inside the folder was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/gone/" "an entry with a trailing slash was not reported as skipped"
+assert_absent_file "${rec_bin}/link-to-file" "a symlink recorded as an entry was not removed"
+assert_absent_file "${rec_bin}/link-to-dir" "a symlink to a folder recorded as an entry was not removed"
+assert_file_eq "target of a recorded symlink to a file left alone" "${rec_outside}/link-target.txt" 'keep link target'
+assert_file_eq "target of a recorded symlink to a folder left alone" "${rec_outside}/link-target-dir/inner.txt" 'keep dir target'
 if [ ! -d "${rec_bin}/sub" ]; then
   fail "an entry naming a folder was removed"
 fi
@@ -668,4 +688,4 @@ if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} failed" >&2
   exit 1
 fi
-echo "all install.sh fish checks passed"
+echo "all install.sh checks passed"
