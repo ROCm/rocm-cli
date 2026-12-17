@@ -3248,4 +3248,38 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("not Unicode"), "{error}");
     }
+
+    /// A GPU check that finishes and reports no GPU stops `start` before
+    /// anything is launched, and says no CPU mode was used. This is the
+    /// check's other way to refuse, beside one that never returns.
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_when_the_gpu_check_reports_no_gpu_and_starts_nothing() -> Result<()> {
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-start-no-gpu")?;
+        plant_installable_release(&paths, &app_root)?;
+        install(&paths, &config, reinstall_options(false))?;
+        let manifest = load_manifest(&paths)?.context("manifest")?;
+        // From now on the runtime's Python says torch sees no GPU.
+        rocm_core::fake_executable::write_fake_executable(
+            &manifest.python_executable,
+            "#!/bin/sh\nprintf '%s' '{\"torch_version\": \"2.4.0\", \"torch_cuda_available\": false, \"device_count\": 0, \"devices\": []}' > \"$2\"\n",
+        )?;
+
+        let refused = start(
+            &paths,
+            ComfyUiStartOptions {
+                host: "127.0.0.1".to_owned(),
+                port: unused_local_port()?,
+                no_open_browser: true,
+            },
+        )
+        .expect_err("start must refuse when the GPU check reports no GPU");
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "ComfyUI cannot start because the AMD GPU check failed. No CPU mode was used."
+        );
+        assert!(!state_path(&paths).exists(), "start saved a run record");
+        Ok(())
+    }
 }
