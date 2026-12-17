@@ -2800,18 +2800,14 @@ Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
 native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
 only an explicit user approval may add.
 
-Known defect: anything in `rocmd` that captures `rocm`'s output through
-`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
-`examine` call above among them, the `sandbox-run` tools `check_updates` and
-`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
-fails with `unrecognized subcommand` from any `rocmd`
-outside a cargo `deps/` folder, the release bundle and `target/release/`
-included. Both commands still exit 0: `mcp-call` with the error inside an
-`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
-`"error"` and the message in `output.stderr`. `daemon_binary_path` in
-[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
-spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
-itself. Until that is fixed, expect this failure rather than a result.
+The `examine` call answers with the full report: `isError` is `false` and the
+text has a `driver_status:` line. `rocmd` runs the `rocm` installed beside it
+for this and for every other tool that runs a `rocm` command, so it needs both
+binaries in one folder (the release bundle and `target/release/` have them).
+With no `rocm` beside it the call exits with an error that names the file it
+looked for. The scenario `examine-85` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature) covers the
+`examine` call.
 
 ## 13. Context-Size Estimate for a GGUF Model
 

@@ -238,8 +238,13 @@ pub fn command_capture_text(output: &CommandCapture) -> String {
     }
 }
 
-/// Run the `rocm` binary ([`daemon_binary_path`]) with `args`, `env` set on
-/// top of the inherited environment, bounded by `timeout`.
+/// Run the current executable ([`daemon_binary_path`]) with `args`, `env` set
+/// on top of the inherited environment, bounded by `timeout`.
+///
+/// That is the `rocm` binary only when the caller is `rocm` (or a cargo test
+/// binary with a built `rocm` beside it). A caller that may be another binary,
+/// such as `rocmd`, locates `rocm` itself and passes it to
+/// [`run_program_capture_with_env`].
 ///
 /// A non-zero exit is not an error: it comes back as a [`CommandCapture`]
 /// carrying that exit status. `Err` means the call itself failed — the binary
@@ -254,10 +259,21 @@ pub fn run_rocm_capture_with_env(
     env: &[(&str, &Path)],
     timeout: Duration,
 ) -> Result<CommandCapture> {
-    capture_program(&daemon_binary_path()?, args, env, timeout)
+    run_program_capture_with_env(&daemon_binary_path()?, args, env, timeout)
 }
 
-fn capture_program(
+/// Run `program` with `args`, `env` set on top of the inherited environment,
+/// bounded by `timeout`, and capture what it printed.
+///
+/// The result is the one [`run_rocm_capture_with_env`] returns: a non-zero
+/// exit comes back as a [`CommandCapture`], and `Err` means the call itself
+/// failed.
+///
+/// # Errors
+///
+/// Fails when [`run_with_timeout`] fails to spawn `program` or the child
+/// outlives `timeout`.
+pub fn run_program_capture_with_env(
     program: &Path,
     args: &[&str],
     env: &[(&str, &Path)],
@@ -321,8 +337,8 @@ mod tests {
 
     /// The caller-supplied `env` reaches the child, and a non-zero exit comes
     /// back as a capture — argv, exit status and both streams — rather than an
-    /// error. Exercised through `capture_program` because the public entry point
-    /// spawns `daemon_binary_path()`, which from this crate's unit tests is the
+    /// error. Exercised through `run_program_capture_with_env` because
+    /// `run_rocm_capture_with_env` spawns `daemon_binary_path()`, which from this crate's unit tests is the
     /// built `rocm` next to the harness when there is one and the harness itself
     /// when there is not — neither a child this test can script.
     #[test]
@@ -349,8 +365,9 @@ mod tests {
             )
         };
 
-        let output = capture_program(program, args, &[(VAR, value)], Duration::from_secs(10))
-            .expect("a non-zero exit must be captured, not returned as an error");
+        let output =
+            run_program_capture_with_env(program, args, &[(VAR, value)], Duration::from_secs(10))
+                .expect("a non-zero exit must be captured, not returned as an error");
 
         assert_eq!(
             output.argv,
@@ -551,14 +568,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_child_killed_by_a_signal_reads_as_exit_status_1() {
-        let killed = capture_program(
+        let killed = run_program_capture_with_env(
             Path::new("sh"),
             &["-c", "echo partial; kill -9 $$"],
             &[],
             Duration::from_secs(10),
         )
         .expect("a signal death is captured, not an error");
-        let exited = capture_program(
+        let exited = run_program_capture_with_env(
             Path::new("sh"),
             &["-c", "echo partial; exit 1"],
             &[],
@@ -582,7 +599,7 @@ mod tests {
     #[test]
     fn a_program_that_cannot_be_started_is_an_error_naming_it() {
         let missing = Path::new("/nonexistent-dir-for-the-runner-pair/tool");
-        let error = capture_program(missing, &[], &[], Duration::from_secs(10))
+        let error = run_program_capture_with_env(missing, &[], &[], Duration::from_secs(10))
             .expect_err("a spawn failure is an error here");
 
         let rendered = format!("{error:#}");
