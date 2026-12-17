@@ -475,8 +475,12 @@ pub(crate) enum ServicesCommand {
     /// except six keys that a record leaves out until it has a value for them:
     /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
     /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
-    /// `relaunch_started_unix_ms`. Read a missing one as unknown. The last two
-    /// are written only by stopping or restarting a server.
+    /// `relaunch_started_unix_ms`. Read a missing one as unknown.
+    /// `relaunch_started_unix_ms` is written by `rocm services restart`, between
+    /// stopping a server and recording its replacement. `settled_stop_unix_ms`
+    /// is written once a requested stop is confirmed, and whichever of
+    /// `rocm services stop`, a later `rocm services list`, `rocm dash` or the
+    /// daemon sees the stopped processes first is the one that writes it.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]
