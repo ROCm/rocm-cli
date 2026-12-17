@@ -119,7 +119,7 @@ impl RocmToolExecutor for BinToolExecutor {
             // `approved_command_failure_stays_a_collapsed_envelope` in
             // `crates/rocm-dash-tui/src/app/tool_approval.rs`. [`failure_text`] renders
             // the whole chain, so a failure of the capture itself shows its cause
-            // and not only that the program failed to run (`capture_program` in
+            // and not only that the program failed to run (`run_program_capture_with_env` in
             // `rocm-core`'s `rocm_capture.rs` adds that context).
             Err(e) => RocmToolOutcome::Error(failure_text(&e)),
         }

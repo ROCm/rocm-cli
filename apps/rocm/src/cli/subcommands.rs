@@ -18,6 +18,7 @@ use crate::cli_args::{
     InstallFormat, PermissionsModeArg, Provider, TelemetryModeArg, WatcherModeArg,
 };
 use crate::service_records::DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS;
+use crate::therock::TheRockChannel;
 use crate::{comfyui, storage};
 use clap::Subcommand;
 use std::path::PathBuf;
@@ -75,13 +76,13 @@ rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
 rocm install sdk --devel\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
-        /// TheRock ROCm SDK channel to install from: `release` or `nightly`.
+        /// TheRock ROCm SDK channel to install from.
         ///
         /// This picks the ROCm SDK stream only. It is separate from the channel
         /// the `rocm` binary itself was installed from (`install.sh`,
         /// `install.ps1`); `rocm update` updates SDK runtimes, not the binary.
-        #[arg(long, default_value = "release")]
-        channel: String,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = TheRockChannel::Release)]
+        channel: TheRockChannel,
         /// Package format to install [possible values: wheel, tarball].
         #[arg(long, default_value = "wheel")]
         format: InstallFormat,
@@ -317,9 +318,10 @@ undo more than one activation."
         /// Runtime key to assign.
         #[arg(long)]
         runtime_key: Option<String>,
-        /// Channel label to assign.
-        #[arg(long)]
-        channel: Option<String>,
+        /// ROCm SDK channel to record for the runtime; with none, the channel
+        /// of --runtime-id, or release when that is not given either.
+        #[arg(long, value_enum, ignore_case = true)]
+        channel: Option<TheRockChannel>,
         /// Replace an existing record with the same key.
         #[arg(long)]
         replace: bool,

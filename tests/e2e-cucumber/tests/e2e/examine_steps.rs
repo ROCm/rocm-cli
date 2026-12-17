@@ -363,6 +363,44 @@ async fn assert_supervisor_version_matches_cli(world: &mut E2eWorld) {
     );
 }
 
+#[when("a tool-using client calls the examine tool through the supervisor")]
+async fn client_calls_supervisor_examine_tool(world: &mut E2eWorld) {
+    let mut command = std::process::Command::new(crate::rocmd_binary());
+    command.args(["mcp-call", "examine"]);
+    world.isolate_cmd(&mut command);
+    let output = command
+        .output()
+        .expect("failed to run rocmd mcp-call examine");
+    world.cli_rc = output.status.code();
+    world.cli_output = Some(String::from_utf8_lossy(&output.stdout).into_owned());
+    world.cli_other_output = Some(String::from_utf8_lossy(&output.stderr).into_owned());
+}
+
+#[then("the supervisor answers with the full report and no error")]
+async fn assert_supervisor_examine_tool_answers_with_the_report(world: &mut E2eWorld) {
+    let stdout = world.cli_output.as_ref().expect("no tool call was made");
+    let stderr = world.cli_other_output.as_deref().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "rocmd mcp-call examine failed:\n{stdout}\n{stderr}"
+    );
+    let reply: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|error| panic!("the tool reply is not JSON ({error}):\n{stdout}"));
+    let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+    assert_eq!(
+        reply["isError"],
+        serde_json::Value::Bool(false),
+        "the examine tool reported an error instead of the report:\n{text}"
+    );
+    // `driver_status` is a line only the full report has, and the key a client
+    // reads the driver from, so an answer without it is not the report.
+    assert!(
+        field_value(text, "driver_status").is_some(),
+        "the examine tool's text is not the CLI's full report:\n{text}"
+    );
+}
+
 #[then("the plan's repo version is a concrete version, not a shell placeholder")]
 async fn assert_driver_plan_repo_version_resolved(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
@@ -3512,15 +3550,15 @@ async fn assert_both_report_the_hardware_line_cpu(world: &mut E2eWorld) {
 }
 
 #[then(
-    "the summary reports that CPU model, and the examination reports no CPU model and an unknown vendor"
+    "on WSL the summary and the examination report that CPU model, and the examination reports its vendor as amd"
 )]
-async fn assert_only_the_summary_reports_the_cpu_on_wsl(world: &mut E2eWorld) {
+async fn assert_both_report_the_planted_amd_cpu_on_wsl(world: &mut E2eWorld) {
     assert_eq!(
         cpu_answers(world),
         (
             Some(PLANTED_AMD_CPU_MODEL.to_owned()),
-            String::new(),
-            "unknown".to_owned(),
+            PLANTED_AMD_CPU_MODEL.to_owned(),
+            "amd".to_owned(),
             true
         ),
         "(summary.cpu, cpu_model, cpu_vendor, is_wsl)"
