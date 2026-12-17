@@ -1396,7 +1396,15 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
     };
     let path = path.as_path();
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+        // `remove_file` unlinks a file or any symlink on Unix, but on Windows
+        // it is `DeleteFileW`, which rejects a directory symlink or junction —
+        // those need `remove_dir` (`RemoveDirectoryW`) instead, and it removes
+        // only the link itself rather than recursing into the target. Try the
+        // common case first rather than branching on OS, and keep the
+        // original error if both fail.
+        fs::remove_file(path)
+            .or_else(|error| fs::remove_dir(path).map_err(|_| error))
+            .with_context(|| format!("failed to remove {}", path.display()))?;
     } else if metadata.is_dir() {
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;
     } else {
@@ -2300,6 +2308,93 @@ mod tests {
         assert!(spelling.len() > 260, "{spelling}");
         removed.unwrap();
         assert!(gone, "the long root is still there");
+    }
+
+    /// Plants `link` as a directory symlink to `target`, falling back to a
+    /// junction when the host grants no `SeCreateSymbolicLinkPrivilege` (common
+    /// on self-hosted CI runners) — the same fallback `E2eWorld::link_directory`
+    /// in `tests/e2e-cucumber/tests/e2e.rs` uses, reimplemented here because that
+    /// helper lives in a different crate.
+    #[cfg(windows)]
+    fn plant_directory_symlink(target: &Path, link: &Path) {
+        std::os::windows::fs::symlink_dir(target, link)
+            .or_else(|_| plant_junction_io(target, link))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to plant a directory link at {}: {error}",
+                    link.display()
+                )
+            });
+    }
+
+    /// Plants `link` as a directory junction to `target` unconditionally, so
+    /// junction removal is covered even on a host where
+    /// [`plant_directory_symlink`] already fell back to one itself.
+    #[cfg(windows)]
+    fn plant_junction(target: &Path, link: &Path) {
+        plant_junction_io(target, link).unwrap_or_else(|error| {
+            panic!("failed to plant a junction at {}: {error}", link.display())
+        });
+    }
+
+    #[cfg(windows)]
+    fn plant_junction_io(target: &Path, link: &Path) -> io::Result<()> {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("mklink /J exited with {status}")))
+        }
+    }
+
+    /// `remove_path` unlinks a directory symlink or junction root itself,
+    /// never following it into its target — the Windows side of the bug this
+    /// module's `remove_path` fixed: `fs::remove_file` alone (`DeleteFileW`)
+    /// rejects a directory symlink or junction, which needs `fs::remove_dir`
+    /// (`RemoveDirectoryW`) instead. Covers both kinds of link, each with and
+    /// without a trailing `\` in the path handed to `remove_path` (`entry_path`
+    /// already strips that before the metadata check, so this does not repeat
+    /// the Linux trailing-slash scenarios' own coverage of that part).
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_symlink_or_junction_root_is_unlinked_not_followed() {
+        let root = sandbox("windows-link-removal");
+        let kinds: [(&str, fn(&Path, &Path)); 2] = [
+            ("symlink", plant_directory_symlink),
+            ("junction", plant_junction),
+        ];
+        for (kind, plant) in kinds {
+            for trailing_slash in [false, true] {
+                let target = root.join(format!("{kind}-{trailing_slash}-target"));
+                let link = root.join(format!("{kind}-{trailing_slash}-link"));
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("keep.txt"), b"user data").unwrap();
+                plant(&target, &link);
+                let spelling = if trailing_slash {
+                    PathBuf::from(format!(r"{}\", link.display()))
+                } else {
+                    link.clone()
+                };
+                super::remove_path(&spelling).unwrap_or_else(|error| {
+                    panic!(
+                        "failed to remove the {kind} link (trailing_slash={trailing_slash}): {error}"
+                    )
+                });
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the {kind} link is still there"
+                );
+                assert!(
+                    target.join("keep.txt").exists(),
+                    "the {kind}'s target was followed and deleted"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The review's dry run planned all of these for deletion. Each is refused
