@@ -28,7 +28,7 @@
 //! `#[cfg(test)] mod name { .. }` block is blanked too, so a unit test may drive
 //! a buffer by hand. A `#[cfg(test)]` on anything else exempts nothing. An
 //! out-of-line test module (`#[cfg(test)] mod x;`) is a separate file, which is
-//! scanned in full. [`crate::chat_import_contract`] blanks test modules over a
+//! scanned in full. [`crate::module_import_contract`] blanks test modules over a
 //! token stream instead; this one works over the stripped text because it needs
 //! only the module's extent, and the two are not shared.
 //!
