@@ -268,8 +268,9 @@ async fn service_evidence(
 /// its archive, the router's health and the host state), for a request to the
 /// served model that failed in a way the step itself could not explain.
 ///
-/// Takes the world's two inputs by value for the reason [`service_evidence`]
-/// does: the world is not `Sync`, so it cannot be held across the await.
+/// Takes the world's two inputs by value for the reason
+/// [`crate::chat_failure_report`] does: the world is not `Sync`, so it cannot be
+/// held across the await.
 async fn fail_with_service_evidence(
     endpoint: Option<String>,
     inputs: (std::path::PathBuf, String),
@@ -3607,8 +3608,12 @@ async fn assert_service_lists_anthropic_endpoint(world: &mut E2eWorld) {
         let evidence = missing_anthropic_endpoint_evidence(world);
         // The service log, router health and host state say whether the engine was
         // still there when the listing was read.
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no `anthropic endpoint:` row in `services list`:\n{evidence}"),
+        )
+        .await
     };
     assert!(
         endpoint.starts_with("http://") && !endpoint.contains("/v1"),
@@ -3634,25 +3639,30 @@ async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) 
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no Anthropic endpoint is listed for the served model:\n{evidence}"),
+        )
+        .await
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     let sent = tokio::spawn(async move {
         let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
-            .expect("failed to build HTTP client")
+            .map_err(|error| format!("failed to build HTTP client: {error}"))?
             .post(format!("{base}/v1/messages"))
             .header("anthropic-version", "2023-06-01")
             .json(&body)
             .send()
             .await
             .map_err(|error| format!("POST {base}/v1/messages failed: {error}"))?;
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|error| format!("POST {base}/v1/messages returned non-JSON: {error}"))
+        let status = response.status();
+        let text = response.text().await.map_err(|error| {
+            format!("reading the reply from {base}/v1/messages failed: {error}")
+        })?;
+        e2e_cucumber::serve_log::anthropic_reply(status.is_success(), status, &text)
     })
     .await
     .expect("the Anthropic request task panicked");
@@ -3804,8 +3814,12 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no Anthropic endpoint is listed for the served model:\n{evidence}"),
+        )
+        .await
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     // Same budget and model name as the non-streaming request above.
@@ -3819,7 +3833,7 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
         let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
-            .expect("failed to build HTTP client")
+            .map_err(|error| format!("failed to build HTTP client: {error}"))?
             .post(format!("{base}/v1/messages"))
             .header("anthropic-version", "2023-06-01")
             .json(&body)

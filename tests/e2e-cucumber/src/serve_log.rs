@@ -445,9 +445,11 @@ const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// could not run, then the same sockets read from `/proc` with the process that
 /// holds each ([`crate::host_state::port_listing`]), which needs neither tool.
 /// Best-effort and Linux-only; elsewhere it says so. Each tool
-/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s), so this returns within a few
-/// seconds, but it still blocks its thread for that long: async callers use
-/// [`port_holders_async`].
+/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s) and the `/proc` read gives up
+/// after the owner scan's own budget (2 s,
+/// [`crate::host_state::port_listing`]), so this returns within about twelve
+/// seconds at worst, but it still blocks its thread for that long: async callers
+/// use [`port_holders_async`].
 pub fn port_holders(port: u16) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -700,6 +702,29 @@ fn clip_body(body: &str) -> String {
     body.chars().take(MAX_HEALTH_BYTES).collect()
 }
 
+/// The JSON reply to a non-streaming Anthropic request, or one failure line.
+///
+/// `success` is whether `status` is a success status. A non-success status is a
+/// failure whatever its body looks like, so a gateway's `{}` or an HTML page is
+/// not taken for a reply; a success status whose body is not JSON is one too. A
+/// success status with an error envelope is returned as the reply, for
+/// [`anthropic_error_reply`] to report.
+///
+/// # Errors
+/// The failure line: the status and the start of the body, or why the body is
+/// not JSON.
+pub fn anthropic_reply(
+    success: bool,
+    status: impl std::fmt::Display,
+    body: &str,
+) -> Result<serde_json::Value, String> {
+    if !success {
+        return Err(http_status_failure("request", status, body));
+    }
+    serde_json::from_str(body)
+        .map_err(|error| format!("the reply was not JSON ({error}): {}", clip_body(body)))
+}
+
 /// `reply` as one failure line when it is an Anthropic error envelope (`{"type":
 /// "error", "error": {"type": ..., "message": ...}}`), and `None` for any other
 /// reply.
@@ -853,9 +878,9 @@ mod tests {
 
     use super::{
         MAX_ARCHIVED_LOG_BYTES, SERVE_CLI_MARGIN_SECS, ServeAttempt, anthropic_error_reply,
-        archive_service_log, chat_failure_evidence, engine_from_serve_args, health_report,
-        http_status_failure, parse_log_path, port_is_bindable, probe_text, read_clamped,
-        read_clamped_file, reported_endpoint, reported_engine, serve_attempt_report,
+        anthropic_reply, archive_service_log, chat_failure_evidence, engine_from_serve_args,
+        health_report, http_status_failure, parse_log_path, port_is_bindable, probe_text,
+        read_clamped, read_clamped_file, reported_endpoint, reported_engine, serve_attempt_report,
         serve_cli_budget, service_log_for_endpoint, service_log_tail, slugify, tail_lines,
         wait_for_port_usable,
     };
@@ -1768,5 +1793,33 @@ managed service launched
         let line = http_status_failure("streaming request", 500, &long);
         let prefix = "streaming request answered HTTP 500: ";
         assert_eq!(line.chars().count(), prefix.len() + super::MAX_HEALTH_BYTES);
+    }
+
+    /// A non-success status is a failure whatever the body looks like, so a
+    /// gateway's `{}` or an HTML page is not taken for a reply; a success status
+    /// returns the JSON, an error envelope included, and a success status with a
+    /// body that is not JSON is a failure that quotes it.
+    #[test]
+    fn a_non_success_status_is_never_taken_for_an_anthropic_reply() {
+        assert_eq!(
+            anthropic_reply(false, 502, "{}"),
+            Err("request answered HTTP 502: {}".to_owned())
+        );
+        assert_eq!(
+            anthropic_reply(false, 503, "<html>bad gateway</html>"),
+            Err("request answered HTTP 503: <html>bad gateway</html>".to_owned())
+        );
+        assert_eq!(
+            anthropic_reply(true, 200, r#"{"type":"message"}"#),
+            Ok(serde_json::json!({"type": "message"}))
+        );
+        let envelope = r#"{"type":"error","error":{"type":"api_error","message":"gone"}}"#;
+        let reply = anthropic_reply(true, 200, envelope).expect("an envelope is returned");
+        assert!(anthropic_error_reply(&reply).is_some(), "{reply}");
+        let failure = anthropic_reply(true, 200, "not json").expect_err("not JSON");
+        assert!(
+            failure.starts_with("the reply was not JSON (") && failure.ends_with("): not json"),
+            "{failure}"
+        );
     }
 }
