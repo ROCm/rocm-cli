@@ -58,6 +58,7 @@ mod provider_keys;
 mod providers;
 mod python_install;
 mod remote;
+mod remove_with_fallback;
 mod rocm_argv;
 mod runtime_adopt;
 mod runtime_advisory;

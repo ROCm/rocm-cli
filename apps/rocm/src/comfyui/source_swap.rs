@@ -748,8 +748,14 @@ fn remove_path_io(path: &Path) -> io::Result<()> {
     if file_type.is_dir() {
         fs::remove_dir_all(path)
     } else {
-        // A directory symlink on Windows is removed with `remove_dir`.
-        fs::remove_file(path).or_else(|error| fs::remove_dir(path).map_err(|_| error))
+        // A directory symlink on Windows is removed with `remove_dir`;
+        // `remove_with_fallback::first_then_on_failure`'s own doc comment
+        // covers why this is shared with `uninstall_plan::remove_path`
+        // instead of duplicated.
+        crate::remove_with_fallback::first_then_on_failure(
+            || fs::remove_file(path),
+            || fs::remove_dir(path),
+        )
     }
 }
 
