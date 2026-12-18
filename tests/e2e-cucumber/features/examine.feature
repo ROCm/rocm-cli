@@ -1602,3 +1602,15 @@ Feature: GPU detection and system inspection
     Then the check succeeds
     And the machine-readable report says the machine is ready
     And the machine-readable report names "rocm serve <model> --engine lemonade" as the next step
+
+  # Only the machine-readable report probes a framework, so `--framework` used
+  # to be accepted on the short and full reports and do nothing. Naming one now
+  # needs `--json`, as asking for both reports needs one of them left out
+  # (`examine-82`). Leaving the flag off keeps working in every other scenario
+  # here, and `--framework skip --json` in the ones that inspect a machine for
+  # scripting.
+  @id:examine-refuses-a-framework-choice-without-the-machine-readable-report
+  Scenario: examine-120 - Naming a framework without asking for the machine-readable report is refused
+    When the user names a framework without asking for the machine-readable report
+    Then the command is refused and asking for the machine-readable report as well gives it
+    And naming a framework together with the full report is refused too
