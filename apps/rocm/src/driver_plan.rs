@@ -9,7 +9,7 @@
 //! dnf, zypper, or the WSL rocDXG plan in the child module `rocdxg`).
 //!
 //! The plan's struct fields are `pub(crate)` because `driver_install.rs`, which
-//! runs the plan and records its state, reads and builds them.
+//! runs the plan and records its state, reads them.
 //!
 //! Production code in this file uses only `std` and `rocm_core` (the child
 //! module also reads `truthy_env` from `therock.rs`), and nothing in this module

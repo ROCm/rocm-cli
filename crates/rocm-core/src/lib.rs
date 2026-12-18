@@ -351,7 +351,10 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`].
+/// [`test_work_dir_from`]. xtask reaches `rocm-core` through a normal dependency, and
+/// enabling `test-support` on one would, by Cargo's feature unification, compile the test
+/// support into `rocm` and `rocmd` in any build that includes xtask; the feature is
+/// enabled only from `[dev-dependencies]` entries (see `crates/rocm-core/Cargo.toml`).
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

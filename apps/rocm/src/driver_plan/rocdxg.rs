@@ -7,9 +7,8 @@
 //! build a plan when the package cannot be authenticated.
 //!
 //! `ROCDXG_PINNED_DIGESTS` is the trust anchor: the digests an unattended root
-//! install is checked against. The package is staged in a root-only directory
-//! (`ROCDXG_STAGING_DIR`), and that same file is checked and installed, so the
-//! bytes checked are the bytes installed.
+//! install is checked against. The package is staged in a root-owned directory
+//! (`ROCDXG_STAGING_DIR`) before it is installed.
 //!
 //! A child of `driver_plan.rs`: it builds the plan with the model, the command
 //! helper and the version-template resolver that stay in the parent, and the

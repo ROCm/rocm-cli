@@ -368,6 +368,8 @@ pub struct AppState {
     pub last_footer_chips: Vec<FooterChip>,
     /// Background-job model for operational screens (Phase 3 Wave 1). The
     /// job-bridge runtime streams `StateEvent`s into this from the event loop.
+    /// One `State` holds every job, so `close_overlays` (which clears the overlay
+    /// states) leaves a closed overlay's jobs in the table.
     pub jobs: rocm_dash_core::state::State,
     /// Services manager overlay (Phase 3 Wave 1). `None` = closed.
     pub services: Option<crate::ui::services_manager::ServicesManagerState>,

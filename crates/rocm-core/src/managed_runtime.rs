@@ -10,13 +10,12 @@
 //! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps. It also
 //! holds the library shims a runtime's processes need on their loader path
 //! (`ensure_amd_smi_compat`, `runtime_loader_path_entries`) and `newest_install_first_key`, the
-//! one newest-install-first order every registry reader sorts by (`rocm`, the vLLM engine and
-//! this module's fallbacks).
+//! newest-install-first sort key for registry records.
 //!
-//! The shim directory (`RUNTIME_COMPAT_DIR_NAME`) is written by every caller that puts it on a
-//! loader path: `ensure_amd_smi_compat` (the vLLM launch and the ComfyUI launch) and
-//! `runtime_loader_path_entries` (the install device probe). `rocm examine` only reads it
-//! (`runtime_loader_path_entries_read_only`). When `ensure_amd_smi_compat` writes the link it also
+//! The shim directory (`RUNTIME_COMPAT_DIR_NAME`) is written by `ensure_amd_smi_compat` (the
+//! vLLM launch and the ComfyUI launch) and `runtime_loader_path_entries` (the install device
+//! probe). `runtime_loader_path_entries_read_only`, which `rocm examine` uses, reads it without
+//! writing. When `ensure_amd_smi_compat` writes the link it also
 //! clears a leftover `libmpi_cxx` stub, where the host has a real library, and a `libnuma.so.1`
 //! link an older release wrote.
 //!

@@ -7,8 +7,6 @@
 //!
 //! The adapter is GPU-only: a CPU-only policy is refused, never served on the CPU. A server that
 //! never becomes ready is torn down by `fail_unready_server` and recorded as `failed`.
-//! `vllm_extension_import_problem` is the extension-import probe: `detect` reads it (read-only) to
-//! mark the runtime unavailable, and `spawn_vllm_server` runs it first as the serve gate.
 
 use anyhow::{Context, Result, anyhow, bail};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_PORT, require_nonempty};

@@ -179,11 +179,11 @@ pub(crate) enum Command {
     /// edge outside the allowlist pinned in `xtask/src/crate_edges.rs`.
     /// Dev-dependency edges are exempt (Cargo permits those to cycle).
     CheckCrateEdges,
-    /// Fail if any source file has more production lines than the limit in
-    /// `xtask/src/module_size.rs`, naming each offender with its count. Production lines exclude test-gated items
-    /// (inline `#[cfg(test)]` modules and the like) and test-only files. There
-    /// is one limit for every file and no way to exempt one; the definition is
-    /// in `xtask/src/module_size.rs`.
+    /// Fail if any source file has more production lines than the limit,
+    /// naming each offender with its count. Production lines exclude test-gated
+    /// items (inline `#[cfg(test)]` modules and the like) and test-only files.
+    /// There is one limit for every file and no way to exempt one; the limit
+    /// and the definition are in `xtask/src/module_size.rs`.
     CheckModuleSize,
     /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
     /// body spans at least five lines is token-identical to one in another file, or

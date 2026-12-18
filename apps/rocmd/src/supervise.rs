@@ -13,7 +13,7 @@
 //! may still be running: the guard writes it to stderr, the respawn adds it to the error
 //! it returns. An external kill of the supervisor bypasses the guard.
 //!
-//! After its first write, every write to a supervisor's record goes through
+//! In `supervise_service`, every write to its service's record after the first goes through
 //! `update_supervised_record`, which applies only the supervisor's own fields and never
 //! the stop marker; `watchers/server_recover.rs` calls it too. The engine's log is
 //! truncated for each run and then opened for append.

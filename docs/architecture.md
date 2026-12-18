@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 This is the high-level map of rocm-cli: what the workspace members are for, how they fit together, where new code goes, and the rules that span more than one file. It is for a contributor who is new to the code base.
 
-It does not describe individual source files. Each source file opens with a `//!` module doc that states its role and the rules it keeps, and that doc is the one place the role is written. To learn what a file does, open the file. A rule that a check enforces is owned by the check, and this document only names it.
+It does not describe individual source files: to learn what a file does, read its `//!` module doc ([AGENTS.md](../AGENTS.md) section 6 has the rule for new files). A rule that a check enforces is owned by the check, and this document only names it.
 
 ## How the pieces fit
 
@@ -49,7 +49,7 @@ Dashboard crates:
 Tooling and tests:
 
 - **`xtask`.** Repository tooling, run as `cargo xtask <command>`; nothing in it ships in a release bundle. Each command has its own module, and [main.rs](../xtask/src/main.rs) holds the command tree and dispatch. The `*_contract.rs` modules are static contract tests over repository files that `cargo test -p xtask` runs.
-- **`tests/e2e-cucumber`.** The black-box suite: Gherkin features under `features/` with Rust step definitions that drive `rocm` (and `rocmd` where a scenario needs it) against a mock server or real GPU serving. `cargo xtask e2e` runs it; its [README](../tests/e2e-cucumber/README.md) and [testing.md](testing.md) say how. The library target depends on no product crate. Where a step needs product logic it keeps a copy, and a test on each side holds the copy and the original to one shared case table, as [powershell_text_rule.rs](../tests/e2e-cucumber/src/powershell_text_rule.rs) does.
+- **`tests/e2e-cucumber`.** The black-box suite: Gherkin features under `features/` with Rust step definitions that drive `rocm` (and `rocmd` where a scenario needs it) against a mock server or real GPU serving. `cargo xtask e2e` runs it; its [README](../tests/e2e-cucumber/README.md) and [testing.md](testing.md) say how. The library target depends on no product crate.
 - **`crates/e2e-report`.** The HTML and markdown reporting for the suite. It is a separate crate so that `xtask` can use it without the harness's dependency tree.
 
 ## Where new code goes
@@ -90,7 +90,7 @@ Policy:
 `apps/rocm` domains:
 
 - **Chat and the freeform planner.** `chat/turn.rs` is the top of the `chat/` call graph, and `freeform_planner.rs` and the leaf modules it shares with `chat` never import `chat`. A freeform plan is built once and that value is executed, because a cloud planner may not be deterministic. `validate_serve_command_safety` in [tool_policy.rs](../apps/rocm/src/tool_policy.rs) holds the rules a model-proposed `serve` must pass, and the planner keeps no copy.
-- **Services.** Crash versus stop comes from the stop markers, never from the `status` string. [service_hints.rs](../apps/rocm/src/service_hints.rs) builds the `rocm services stop|restart|remove <id> --yes` and `rocm logs --service <id>` hint text for every caller in `apps/rocm`; `rocm-core` and the dashboard TUI cannot import it and write their own.
+- **Services.** Crash versus stop comes from the stop markers, never from the `status` string. `rocm-core` and the dashboard TUI cannot import [service_hints.rs](../apps/rocm/src/service_hints.rs), which builds the `rocm services stop|restart|remove <id> --yes` and `rocm logs --service <id>` hint text, and write their own.
 - **Dashboard seam.** `rocm-dash-tui` may not depend on `rocm-core` in normal builds. `rocm-core` data reaches it as plain values in `ResolvedArgs`, which [dash.rs](../apps/rocm/src/dash.rs) fills at launch, and through two traits: `RocmToolExecutor` ([tool_exec.rs](../crates/rocm-dash-tui/src/tool_exec.rs), implemented in [dash_seam.rs](../apps/rocm/src/dash_seam.rs)) and `ManagedRegistryProbe` ([registry_probe.rs](../crates/rocm-dash-tui/src/registry_probe.rs), implemented in [dash.rs](../apps/rocm/src/dash.rs)). A value the TUI copies from the CLI, such as the default serve port, is held equal to its original by a test in `apps/rocm`, the one crate that sees both sides.
 - **Dashboard approvals.** A mutating action in a manager screen stages an `ApprovalRequest`; the job starts only on approval, and the `rocm` CLI does the mutation. Chat tool calls go through a separate approval on the same modal. The bench-run form, which starts `rocm bench load`, is the exception that starts without one.
 

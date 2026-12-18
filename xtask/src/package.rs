@@ -21,8 +21,7 @@
 //! `ROCM_CLI_REQUIRE_SIGNATURE` to a truthy value to fail unless a key is
 //! configured and a signature is produced.
 //!
-//! `write_checksum` is the one sidecar writer: `wheel.rs` calls it for the wheel's
-//! `.sha256` too.
+//! `write_checksum` writes the `.sha256` sidecar: `wheel.rs` calls it for the wheel's too.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The one place every `rocm services <action> <id> --yes` hint is built, and
-//! the `rocm logs --service <id>` hints beside them.
+//! The `rocm services <action> <id> --yes` hints for a named service, and the
+//! `rocm logs --service <id>` hints beside them.
 //!
 //! A caller that needs this text calls a function here instead of writing
 //! another `format!`, so the callers cannot drift apart: a hint that names a

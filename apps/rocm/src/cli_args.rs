@@ -7,10 +7,7 @@
 //! `--permissions` style arguments, and the conversions from them to the
 //! library types they stand for.
 //!
-//! `cli.rs` re-exports `Provider`, `DevicePolicyArg`, `FrameworkArg`,
-//! `InstallFormat` and `DiagnoseEngineArg` (so `crate::cli::Provider` resolves);
-//! the other enums are imported from here directly. A new value enum belongs in
-//! this file rather than growing `cli.rs`.
+//! A new value enum belongs in this file rather than growing `cli.rs`.
 
 use clap::ValueEnum;
 use rocm_core::{

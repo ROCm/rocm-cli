@@ -7,7 +7,7 @@
 //! Freezes `ui::draw` behaviour for every tab in the 5-tab IA
 //! (Home / ROCm / Serving / Observe / Chat) as TestBackend buffer-text
 //! assertions, plus a squeezed-height no-panic sweep and the contract that an open manager
-//! renders as a centered modal on every tab. Two tests at the end pin that the
+//! renders as a centered modal. Two tests at the end pin that the
 //! popup helpers and the Modal renderers stay reachable through their
 //! pre-split `ui::modal` paths.
 //!
@@ -365,8 +365,8 @@ fn control_legend_is_on_the_bottom_row_not_the_top() {
 }
 
 /// Modal contract: when a manager is open it renders as a centered modal over
-/// the body (on every tab) — the manager's bento title is painted. One assertion
-/// per manager (all 12). The Details bento + Start affordance stay underneath; an
+/// the body — the manager's bento title is painted. One assertion per case below.
+/// The Details bento + Start affordance stay underneath; an
 /// inline-in-pane render was the old behavior (orphaned on tab switch).
 #[test]
 fn managers_render_as_centered_modal() {

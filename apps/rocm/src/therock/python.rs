@@ -10,10 +10,7 @@
 //!
 //! The requirement narrows to an explicit `--python-version`
 //! (`python_requirement_for_version`) or to the wheel tag a runtime recorded
-//! (`python_requirement_for_tag`). A preview or update check goes through
-//! `plan_python_launcher`, which finds an interpreter without preparing one;
-//! `python_for_install` is the one place that picks between it and
-//! `resolve_python_launcher`.
+//! (`python_requirement_for_tag`).
 //!
 //! Builds on `io`, `process` and `source` (`python_requirement` takes a
 //! `SourceLayout`); nothing in those depends on this module. The one item it

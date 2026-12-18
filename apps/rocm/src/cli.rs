@@ -10,9 +10,7 @@
 //! arguments are defined in `cli_args.rs`; this module re-exports the verb enums and the
 //! value enums other modules use. Declaration order, here and in `cli/subcommands.rs`,
 //! sets the order of the help lists, so a reorder is a visible change. `main.rs` keeps
-//! the dispatch over `Command`, the process entry and the completion builder, and
-//! re-imports these types so every other module reaches them as `crate::Command`,
-//! `crate::Provider` and so on.
+//! the dispatch over `Command`, the process entry and the completion builder.
 
 pub(crate) use crate::cli_args::{
     DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,
@@ -1021,9 +1019,7 @@ rocm logs --search error timeout")]
 
 mod subcommands;
 
-// Re-exported so the move stays invisible to callers: every other module
-// reaches these as `crate::ServicesCommand`, `crate::InstallTarget` and so
-// on, and the root `Command` above names them directly.
+// The root `Command` above names these directly.
 pub(crate) use subcommands::{
     AutomationsCommand, BenchCommand, ComfyuiCommand, ConfigCommand, EnginesCommand, InstallTarget,
     RuntimesCommand, ServicesCommand, SetupCommand, StorageCommand,

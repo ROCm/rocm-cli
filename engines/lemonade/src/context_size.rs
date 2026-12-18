@@ -31,6 +31,13 @@
 //! already about to serve. Where the window cannot be chosen, or would come out
 //! smaller than the 4096 tokens Lemonade falls back to anyway, the load is left
 //! exactly as it would have been and the reason goes to the serve log.
+//!
+//! This module and `direct_llama.rs` import each other. On the router route this module
+//! resolves a checkpoint to a cached GGUF through `direct_llama.rs`'s hub-cache and
+//! split-shard helpers (`reference_for_checkpoint`), which own that lookup; on the direct
+//! route `serve_direct_llama_server_within` asks `direct_context_size` for a window once the
+//! model file is resolved. Breaking the cycle means lifting those helpers into a module both
+//! can reach.
 
 use rocm_core::gguf::parse_gguf_header;
 use rocm_core::gguf_fit::{CannotEstimateReason, FitRequest, KvCacheType, estimate_fit};

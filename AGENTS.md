@@ -322,7 +322,7 @@ For the docs, PR text and commit messages a change touches or owes:
 
 ## 6) rocm-cli Architecture Guardrails
 
-- new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; [docs/architecture.md](docs/architecture.md) gives the overview of the code layout, and the module docs of [`cli.rs`](apps/rocm/src/cli.rs) and [`main.rs`](apps/rocm/src/main.rs) say where a command's enum and dispatch go
+- new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; the "Where new code goes" section of [docs/architecture.md](docs/architecture.md#where-new-code-goes) says where a new command's enum, dispatch and handler go
 - a new production source file opens with a `//!` doc stating its role; that doc is the one place the role is written, nothing checks it, and no document needs an entry for the file
 - `crates/rocm-engine-protocol` is a contract surface; verify all impacted engines after protocol changes
 - first-party crate-layering invariants (e.g. `rocmd` must never depend on `rocm`) are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`); a new first-party dependency edge failing that check means the edge needs review, not a bypass

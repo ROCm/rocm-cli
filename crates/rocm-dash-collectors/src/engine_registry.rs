@@ -5,9 +5,11 @@
 //! Engine registry seam: maps a discovered serving engine to its label, fallback port
 //! and per-engine sample parser.
 //!
-//! The daemon picks a parser per service instead of hard-coding vLLM. The vLLM
-//! Prometheus parser (`vllm_prom::parse`) is reachable through this seam
-//! **unchanged**; Lemonade adds a second parser.
+//! The daemon maps a record's engine name to a kind through `from_label`
+//! (`engine_kind_for` in `rocm-dash-daemon`'s `registry.rs`). `parse_sample` and
+//! `default_port` have no production caller: the daemon runner builds its collectors
+//! directly. The vLLM Prometheus parser (`vllm_prom::parse`) is reachable through
+//! `parse_sample` **unchanged**; Lemonade adds a second parser.
 
 use rocm_dash_core::traits::InstanceSample;
 

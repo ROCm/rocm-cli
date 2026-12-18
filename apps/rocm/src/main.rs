@@ -13,9 +13,7 @@
 //! Every module is a private `mod` declared here. Domain modules such as `comfyui`
 //! are reached by qualified path; the `use crate::x::{...}` block below re-imports
 //! the handlers and helpers reached unqualified, from `dispatch()` and, through
-//! `crate::`, from other modules. The few items several modules share stay at the
-//! crate root: `engine_inventory` (the table of built-in engine ids),
-//! `status_for_readiness`, `device_policy_name` and `ROLLBACK_RECOVERY_HINT`.
+//! `crate::`, from other modules.
 
 #[cfg(test)]
 mod advised_commands;
