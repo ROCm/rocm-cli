@@ -49,6 +49,16 @@
 //! is no robust way to do it on a stable toolchain for inline `#[cfg(test)]`
 //! modules, and a line-counting heuristic would silently mis-attribute code the
 //! day somebody writes `#[cfg(test)]` on an item rather than a module.
+//!
+//! # Running it locally
+//!
+//! `cargo xtask coverage` runs `cargo llvm-cov` ([`measure`]), which needs the
+//! `cargo-llvm-cov` subcommand (`cargo install cargo-llvm-cov --locked`) and,
+//! in the toolchain, the `llvm-tools-preview` component
+//! (`rustup component add llvm-tools-preview`). The CI job that runs
+//! it installs both (the `components:` input of its toolchain step and its
+//! `Install cargo-llvm-cov` step in ci.yml); `measure` does not check for the
+//! component, so a missing one surfaces as a `cargo llvm-cov` failure.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -341,7 +351,11 @@ fn measure(root: &Path) -> Result<LlvmCovReport> {
         "failed to run `cargo llvm-cov`; install it with `cargo install cargo-llvm-cov`",
     )?;
     if !status.success() {
-        bail!("`cargo llvm-cov` failed; fix the failing tests before checking coverage floors");
+        bail!(
+            "`cargo llvm-cov` failed; fix the failing tests before checking coverage floors, \
+             or, if cargo reported no such command or a missing component, install them as \
+             the module doc of xtask/src/coverage.rs says"
+        );
     }
 
     let raw = fs::read(&report_path)

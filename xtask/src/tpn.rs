@@ -29,8 +29,8 @@ const ABOUT_CONFIG: &str = "about.toml";
 /// cargo-about version the committed notices are reproducible with. Different
 /// versions format the output differently, so regenerating with anything else
 /// produces a file that fails the byte-for-byte `--check` gate in CI. Kept in
-/// sync with the workflows, CONTRIBUTING.md and MANIFEST.md by
-/// `pinned_tool_versions_match_across_docs_and_workflows` in
+/// sync with the cargo-about pins in ci.yml and dependabot-manifests.yml by
+/// `cargo_about_pins_in_workflows_match_tpn_about_version` in
 /// `workflow_contract.rs`, which needs crate visibility to read this.
 pub(crate) const ABOUT_VERSION: &str = "0.9.1";
 
