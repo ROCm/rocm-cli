@@ -5,7 +5,7 @@
 //! The binary's side of `rocm diagnose --model`'s GGUF context-size estimate.
 //!
 //! The estimate itself lives in `rocm-core` ([`rocm_core::model_readiness`] and
-//! the `gguf*` modules). What is here is what only the binary knows: the flags
+//! the `gguf*` modules). What is here is the binary's side: the flags
 //! as clap parsed them ([`KvCacheTypeArg`], [`ModelQuery`]), what `--report`
 //! says when it is handed a model question it will not answer, and the mask
 //! caveat: whether a device-visibility variable is set (read here), over the

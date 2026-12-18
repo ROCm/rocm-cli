@@ -18,12 +18,10 @@
 //! conversation text the chat builds around it, so older words in the
 //! conversation never steer these heuristics.
 //!
-//! A leaf of the `chat` module: nothing here calls back into `chat.rs`. The
-//! edges out are `prompt_text.rs` (the phrase and install-detail extraction),
-//! `rocm_argv.rs`, `tool_policy.rs` (`ChatToolApprovalRequest`),
-//! `freeform_planner.rs` (`format_structured_tool_call`) and `providers` (the
-//! tool-call type). The turn loop in `chat/turn.rs` reads this module's items
-//! through `super::intent`.
+//! A child of the `chat` module that does not call back into `chat.rs`. It builds
+//! on `prompt_text.rs` (the phrase and install-detail extraction), `rocm_argv.rs`,
+//! `tool_policy.rs` (`ChatToolApprovalRequest`), `freeform_planner.rs`
+//! (`format_structured_tool_call`) and `providers` (the tool-call type).
 
 use crate::freeform_planner::format_structured_tool_call;
 use crate::prompt_text::{

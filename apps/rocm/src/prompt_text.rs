@@ -13,12 +13,9 @@
 //! `requested_therock_version_from_prompt` and their private helpers), and
 //! which serving engine it asks for (`infer_engine_from_request`).
 //!
-//! A leaf module: it depends only on `therock::RuntimeVersionSelector`, so neither
-//! `chat.rs` nor `freeform_planner.rs` has to import the other for these helpers.
-//! `chat` calls the freeform planner, so this module must not import `chat`;
-//! `xtask`'s `module_import_contract.rs` enforces it. `tool_policy.rs` does not use
-//! it. `chat.rs` re-exports `any_substring`, which `freeform_answer.rs` reaches as
-//! `chat::any_substring`.
+//! A leaf module: it depends only on `therock::RuntimeVersionSelector`, and does
+//! not import `chat`, so a caller does not have to import `chat` or
+//! `freeform_planner.rs` for these helpers.
 
 use crate::therock;
 

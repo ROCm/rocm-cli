@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Unique scratch directories behind TheRock installs. Atomic file writes are not
-//! here: they are `rocm_core::atomic_write`, shared with `rocmd`.
+//! here: they are `rocm_core::atomic_write`.
 //!
 //! A leaf of the `therock` module: nothing here depends on the rest of it.
 

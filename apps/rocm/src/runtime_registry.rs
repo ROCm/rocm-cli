@@ -16,12 +16,12 @@
 //! along with a few `therock` helpers. So `runtimes_cmd` depends on `therock`,
 //! while `therock` does not depend on `runtimes_cmd` in production code.
 //!
-//! `write_runtime_manifest` is the one writer of a registry entry (install, import,
-//! adopt and setup recovery all call it); `only_the_shared_routine_writes_a_registry_entry`
-//! catches a second one by scanning the source for the ordinary write forms.
+//! `write_runtime_manifest` writes a registry entry;
+//! `only_the_shared_routine_writes_a_registry_entry` scans the source for the
+//! ordinary write forms that would bypass it.
 //! `RuntimeProvenance`, built by `InstalledRuntimeManifest::provenance`, is the
-//! recorded channel, package source, layout generation and GPU target that the
-//! runtime list and `rocm examine` both print.
+//! recorded channel, package source, layout generation and GPU target of an
+//! installed runtime.
 //!
 //! This module also holds `paths_equivalent` and `normalize_path_for_compare`,
 //! which adopt and uninstall both need, and the on-disk active-runtime marker
@@ -629,8 +629,8 @@ pub(crate) fn load_runtime_manifests_reporting_unparsed(
     Ok((manifests, unparsed))
 }
 
-/// The sort key that puts an installed runtime in the registry's one
-/// newest-install-first order: [`rocm_core::newest_install_first_key`] over the
+/// The sort key that puts an installed runtime in newest-install-first order:
+/// [`rocm_core::newest_install_first_key`] over the
 /// manifest's install time and runtime key. A manifest carries no path, so full
 /// ties keep the order they were read in.
 pub(crate) fn manifest_sort_key(

@@ -27,8 +27,7 @@
 //!
 //! A keyed launch is refused, not started with a weaker guard, when the `AIM_ENGINE_ARGS` it
 //! would extend cannot carry the middleware; the refusal's remedy depends on where that value
-//! came from ([`protect_container_env`]). `process::run_container` also refuses one whose
-//! image config cannot be read.
+//! came from ([`protect_container_env`]).
 
 use anyhow::{Context, Result, bail};
 use rocm_engine_protocol::endpoint_auth::{

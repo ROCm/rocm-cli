@@ -18,11 +18,7 @@
 //! `watcher_last_check`, `watcher_plain_name`, `watcher_plain_trigger`,
 //! `watcher_plain_action`, `watcher_policy_note`).
 //!
-//! `automations` and the two renderers are `pub(crate)`: `main.rs` reaches
-//! `automations` and `render_daemon_text` through a `use crate::automations::{...}`
-//! re-import, and `chat/mcp_bridge.rs`'s read-only command runner calls both
-//! renderers. Everything else here has no caller outside this module and stays
-//! private.
+//! `automations` and the two renderers are `pub(crate)`; the other items are private.
 //!
 //! The regression tests live in this module's own `mod tests`, reaching the shared
 //! `test_paths` fixture through `crate::tests::`.

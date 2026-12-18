@@ -8,8 +8,7 @@
 //! runtime folder (`runtime_key()` folds the version into the key), so old ones
 //! accumulate. This module provides a read-only report of what is on disk and a
 //! bounded, heavily guarded way to reclaim the space. `report_output` returns the
-//! report, as text or JSON, for the assistant's in-process read-only commands
-//! (`chat/mcp_bridge.rs`).
+//! report, as text or JSON.
 //!
 //! Runtime removal deliberately owns no deletion logic of its own: it delegates
 //! to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so

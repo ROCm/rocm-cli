@@ -9,9 +9,7 @@
 //! from the PID rocm-cli recorded for the engine (or for its supervisor), so a
 //! walk up `/proc/<pid>/stat` parent links reaches a recorded root. This is the
 //! managed-service counterpart of [`crate::cgroup`], which only recognises
-//! docker/containerd ids and can never name a managed service. The daemon runner
-//! tries that cgroup join first and this walk second, so container ids and service
-//! ids key the one per-container VRAM map.
+//! docker/containerd ids and can never name a managed service.
 //!
 //! The matcher is pure: the `/proc/<pid>/stat` reader is injected, so the
 //! whole thing is testable on any host. Only [`owner_of_pid`] reads `/proc`,

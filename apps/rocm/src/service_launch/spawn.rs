@@ -10,11 +10,10 @@
 //! `MANAGED_ENGINE_STARTUP_SETTLE`) fails a launch whose engine exited inside the
 //! window with the typed `EngineDiedAtStartup`. Its stop-or-crash verdict
 //! (`settle_startup_death`) decides the message only and writes no status,
-//! deliberately: such an engine never became ready, and `rocmd` restarts a
-//! `failed` record that carries no stop marker, so the cleanup's
-//! `mark_launch_abandoned` leaves it `stopped`. The paths that stamp `failed` are
-//! the ones where the engine had come up and then died, in `readiness.rs`,
-//! `attach.rs` and `service_control.rs`.
+//! deliberately: such an engine never became ready, so the cleanup's
+//! `mark_launch_abandoned` leaves it `stopped` rather than `failed`. An engine
+//! that had come up and then died is stamped `failed` by `readiness.rs`'s
+//! `mark_service_failed`.
 //!
 //! On Windows the spawn goes through `adopt_watched_engine_spawn`, which records
 //! the engine's pid only after the check passes and reads the exit code through

@@ -6,9 +6,8 @@
 //! allowlist for the `rocm_command` tool and the builders that turn the JSON
 //! arguments of `install_sdk`, `install_engine`, `launch_server` and
 //! `watcher_enable` into a `rocm` argv, with their acknowledgement checks.
-//! Nothing here spawns a process or writes anything. [`crate::mcp`] owns the
-//! dispatch and calls the builders, and builds the argv of `watcher_disable`
-//! itself; `rocm_command_is_read_only` in `lib.rs` calls the allowlist.
+//! Nothing here spawns a process or writes anything. The dispatch is owned by
+//! [`crate::mcp`].
 
 use anyhow::{Context, Result, bail};
 use rocm_core::DEFAULT_LOCAL_HOST;

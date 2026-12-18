@@ -19,27 +19,20 @@
 //! every card, and the assessment attaches the GGUF estimate.
 //!
 //! The host facts the curated `rocm model` listing is narrowed against come from
-//! `host_model_listing_facts`, returning `ModelListingHostFacts`. `rocm model`
-//! (`main.rs`) and the tool-use path (`chat/mcp_bridge.rs`) both call it, so they
-//! measure one host the same way. It owns the two types that carry those facts:
+//! `host_model_listing_facts`, returning `ModelListingHostFacts`. This module owns
+//! the two types that carry those facts:
 //! `ModelListingHostFacts` (the GPU figure plus installed RAM) and
 //! `ListingGpuMemory`, which keeps a measured figure together with whether it is a
 //! pool shared with the operating system rather than a card's own VRAM. In
-//! production `ListingGpuMemory` is built only by `from_accelerator`, so the kind is
-//! always decided by what was measured: its `dedicated` and `shared_pool`
-//! constructors are `#[cfg(test)]`, and the `e2e-test-hooks` build names the fields
-//! directly in one literal that scenario `model-catalog-06` guards.
+//! production `ListingGpuMemory` is built by `from_accelerator`, so the kind is
+//! decided by what was measured; its `dedicated` and `shared_pool` constructors are
+//! `#[cfg(test)]`.
 //!
 //! This is a module of its own, rather than part of the `rocm diagnose` handler, so
-//! `examine_report_text.rs` (which reads `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform`) and `model_catalog_text.rs` (which reads
-//! `PlatformRuleOut`, `engine_ruled_out_by_platform_with` and `ListingGpuMemory`)
-//! do not have to depend on a command module. `main.rs` re-imports those names so
-//! both reach them as `crate::<name>`. `dash.rs` reaches
-//! `engine_ruled_out_by_platform_on` and `unsupported_here_for` to decide which
-//! recipes and engines the serve wizard may offer on this host. Its own
-//! dependencies are `serve_engine_select.rs` and `gpu_policy.rs`; neither depends
-//! on this module.
+//! the platform rule (`PlatformRuleOut`, `engine_ruled_out_by_platform`,
+//! `engine_ruled_out_by_platform_on`, `engine_ruled_out_by_platform_with`,
+//! `unsupported_here_for`) and `ListingGpuMemory` can be read without depending on
+//! a command module.
 //!
 //! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the test
 //! binary on `docker_unreachable_subprocess_helper` by its full path,

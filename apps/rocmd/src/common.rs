@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Small helpers shared by the MCP server and the sandbox tools.
+//! Small helpers for running the `rocm` binary and reading payload strings.
 //!
 //! `run_rocm_capture_for_paths` runs the `rocm` binary that `DaemonHost` names, with the
 //! `ROCM_CLI_*_DIR` variables of the given `AppPaths` set on the child, through

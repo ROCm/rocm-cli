@@ -9,9 +9,8 @@
 //! runs `serve_direct_llama_server` with its readiness wait. The wait is bounded by the CLI's
 //! startup deadline and by how long the server log stays silent, ends at once when the server
 //! exits, and fails with the log tail (escape sequences and `\r` progress frames reduced by
-//! `quoted_startup_log_tail` in `process.rs`). Only this route stops a silent server; the router
-//! route (`router_serve.rs`) does not. The ready state it writes publishes the ROCm version of
-//! the backend that is serving.
+//! `quoted_startup_log_tail` in `process.rs`), and a server whose log stays silent is stopped.
+//! The ready state it writes publishes the ROCm version of the backend that is serving.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, format_http_base_url, http_get_text_with_auth, runtime_home_dir};

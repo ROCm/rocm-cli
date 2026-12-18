@@ -11,14 +11,12 @@
 //! update-source/installed-runtime pickers behind it
 //! (`select_runtime_update_source`, `select_installed_update_runtime`).
 //!
-//! `dispatch()` calls `update`, which calls `update_should_preview_or_apply`,
-//! `apply_runtime_update` and `render_update_text`. `chat/mcp_bridge.rs` also
-//! calls `render_update_text` for its `rocm update` check, and
-//! `therock_version_proptests.rs` reaches `select_runtime_update_source`.
+//! `update` calls `update_should_preview_or_apply`, `apply_runtime_update` and
+//! `render_update_text`; `render_update_text` and `select_runtime_update_source`
+//! are `pub(crate)` for callers outside this module.
 //!
-//! `ROLLBACK_RECOVERY_HINT` is a shared constant at the crate root, not an item
-//! of this module: `runtimes_cmd.rs`'s activate handler and
-//! `runtime_install_finalize.rs`'s SDK install report print it too.
+//! `ROLLBACK_RECOVERY_HINT` is a constant at the crate root, not an item of this
+//! module; this module imports it.
 
 use std::fmt::Write as _;
 

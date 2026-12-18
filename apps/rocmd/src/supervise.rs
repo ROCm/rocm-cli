@@ -15,8 +15,7 @@
 //!
 //! In `supervise_service`, every write to its service's record after the first goes through
 //! `update_supervised_record`, which applies only the supervisor's own fields and never
-//! the stop marker; `watchers/server_recover.rs` calls it too. The engine's log is
-//! truncated for each run and then opened for append.
+//! the stop marker. The engine's log is truncated for each run and then opened for append.
 
 use crate::daemon_host::DaemonHost;
 use crate::persistence::load_service_record;

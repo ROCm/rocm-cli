@@ -11,7 +11,7 @@
 //! a block in `<crate>/src/<path>.rs` reads and writes
 //! `<crate>/proptest-regressions/<path>.txt`, where `src/` stands for the
 //! nearest ancestor directory of the source file that holds a `main.rs` or
-//! `lib.rs` (it is `src/` for every crate in this tree). Move the test to another file
+//! `lib.rs`. Move the test to another file
 //! and its seed file is no longer read: no warning, no failure, and the
 //! recorded counterexample is silently never replayed again, which a module
 //! split makes easy to do without noticing.

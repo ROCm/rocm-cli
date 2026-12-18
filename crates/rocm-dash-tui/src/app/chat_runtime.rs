@@ -12,14 +12,13 @@
 //! persist edges do not touch the backend and stay in `event_loop`. A drain that
 //! reverts a failed switch or rebuild also owns the liveness bookkeeping the
 //! revert implies: `forget_chat_probe()` for the endpoint it left, and
-//! `on_local_provider_restored()` when the revert lands back on `Local`, which
-//! nothing else would ask for.
+//! `on_local_provider_restored()` when the revert lands back on `Local`.
 //!
 //! [`chat_error_message`] sits on the dispatch edge: it turns a failed round
 //! trip into the line the transcript shows, logging the raw body and showing
 //! the plain-language rewrite [`rocm_dash_core::chat_error`] decides on, and
 //! leaving every other error as it is. The rewrite itself lives in that leaf
-//! crate because the `rocm` CLI's chat funnels apply the same one.
+//! crate.
 
 use tokio::sync::mpsc;
 

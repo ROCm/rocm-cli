@@ -11,11 +11,11 @@
 //! [`config_with_chat`]).
 //!
 //! The `/v1/models` request behind both the liveness question and the model
-//! discovery never follows redirects: a 3xx is an answer like any other, and following one is
-//! the one way a request aimed at loopback could leave this machine.
+//! discovery never follows redirects: a 3xx is an answer like any other, so a request aimed
+//! at loopback is not sent on to another host.
 //!
-//! The one reducer method here, [`AppState::set_chat_config`], lives with the
-//! rest of the chat-backend resolution group it configures.
+//! [`AppState::set_chat_config`] is a reducer method kept here, beside the
+//! chat-backend resolution it configures.
 
 use tokio::sync::mpsc;
 

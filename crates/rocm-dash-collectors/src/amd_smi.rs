@@ -9,7 +9,7 @@
 //!
 //! The device pre-flight is mandatory outside tests, because `amd-smi` can block
 //! in uninterruptible kernel sleep on a host with no readable `/dev/kfd`. Its one
-//! relaxation is the `gpu_reachable` verdict the caller computes and passes in.
+//! relaxation is the `gpu_reachable` verdict the caller passes in.
 //! The `parse_*` functions read the JSON tolerantly: a missing field defaults, or
 //! an unreadable entry is skipped, rather than failing the parse.
 

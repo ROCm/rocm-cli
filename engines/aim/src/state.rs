@@ -5,8 +5,7 @@
 //! Service state file I/O and the healthcheck, endpoint and logs protocol answers.
 //!
 //! Also holds the model name the container actually serves (`served_model_id`) and `endpoint_url`,
-//! the `/v1` base URL for a host and port. This module uses no `process` item: `process` imports
-//! it, not the reverse.
+//! the `/v1` base URL for a host and port. This module imports nothing from `process`.
 
 use anyhow::{Context, Result};
 use rocm_core::{AppPaths, openai_models_endpoint_has_model, require_nonempty};

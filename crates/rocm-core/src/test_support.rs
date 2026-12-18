@@ -7,9 +7,8 @@
 //! `automation.rs`'s tests drive. `jsonl_store.rs`'s tests use only the
 //! throwaway directory: the engine is generic, so they carry their own record.
 //!
-//! The crate's module tests share these fixtures so they stay in one place rather
-//! than drifting across copies; the directories themselves come from
-//! [`crate::test_scratch`].
+//! Fixtures for the crate's module tests, kept in one place rather than drifting
+//! across copies; the directories themselves come from [`crate::test_scratch`].
 
 pub(crate) use crate::test_scratch::TestRoot;
 use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord, unix_time_millis};

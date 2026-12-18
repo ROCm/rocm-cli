@@ -8,7 +8,7 @@
 //! `setup`.
 //!
 //! The parent module, [`super`], keeps `Cli` and the root `Command` these verbs hang
-//! off, and re-exports everything here. Declaration order is load-bearing, because it
+//! off, and re-exports these verb enums. Declaration order is load-bearing, because it
 //! sets the order of each command's help list.
 
 use super::SUPPORTED_ENGINES;

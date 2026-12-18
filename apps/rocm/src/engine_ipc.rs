@@ -16,17 +16,15 @@
 //! engine binary with `stdio`) and what `rocm` asks of the client for it
 //! ([`engine_stdio_child_request`]).
 //!
-//! `dispatch()` in `main.rs` calls `run_builtin_engine_stdio` (the hidden
-//! `__engine-stdio <engine>` command, which reads its request through the shared
-//! `answer_engine_request` so the version is judged before the method) and
-//! `run_builtin_engine_serve_http` (the hidden `__engine-serve-http` command a
-//! managed engine runs under).
+//! `run_builtin_engine_stdio` is the hidden `__engine-stdio <engine>` command,
+//! which reads its request through the shared `answer_engine_request` so the
+//! version is judged before the method; `run_builtin_engine_serve_http` is the
+//! hidden `__engine-serve-http` command a managed engine runs under.
 //!
 //! A built-in engine answers in-process, so `with_scoped_builtin_engine_env`
 //! sets the `ROCM_CLI_*` variables process-wide for the duration of one call,
 //! serialized on `BUILTIN_ENGINE_ENV_LOCK`; such calls therefore run one at
-//! a time. That is why the per-service device probes (`fetch_service_device` and
-//! its siblings) run sequentially under a time budget.
+//! a time.
 //!
 //! The serve-http path stamps the engine state file `failed`, and appends a
 //! `failed:` line to the service log, when the engine exits with an error. It

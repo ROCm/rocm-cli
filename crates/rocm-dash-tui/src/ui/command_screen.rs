@@ -7,8 +7,8 @@
 //! A general escape hatch: type any `rocm …` subcommand and run it through the
 //! job-bridge. Because arbitrary subcommands can't be statically classified as
 //! read-only, **every** freeform command routes through the approval gate first
-//! — the user reviews the exact argv before anything runs. This is the general
-//! job-bridge consumer. Zero `std::thread::spawn`/`try_recv`.
+//! — the user reviews the exact argv before anything runs. It consumes the
+//! job-bridge, with zero `std::thread::spawn`/`try_recv`.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;

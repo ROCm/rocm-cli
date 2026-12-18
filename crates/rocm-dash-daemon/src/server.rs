@@ -6,8 +6,7 @@
 //!
 //! On `Subscribe` a client is sent the snapshot and benchmark-row history. [`run`] documents
 //! the socket path's single-owner contract, which `SocketClaim` enforces. `socket_answers` is
-//! that claim's liveness probe, which `apps/rocm`'s `dash_daemon.rs` also uses;
-//! `socket_answers_blocking` is the same probe for a caller that cannot await. Only `unix:`
+//! that claim's liveness probe; `socket_answers_blocking` is the same probe for a caller that cannot await. Only `unix:`
 //! addresses are served, and only on Unix: on Windows [`run`] returns an error.
 
 // On Windows the listener/handler are #[cfg(unix)] stubs, so these imports are

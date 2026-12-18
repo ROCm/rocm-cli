@@ -12,7 +12,7 @@
 //! it clears the record, so Lemonade does not keep naming deleted files.
 //!
 //! A protected install folder is refused, with the reason `ProtectedLocation::describe`
-//! gives, for every caller (`ensure_runtime_install_root_is_safe_to_remove`).
+//! gives (`ensure_runtime_install_root_is_safe_to_remove`).
 //! `runtimes_cmd.rs` calls into this module from `runtimes()` and re-exports
 //! `uninstall_runtime`, `should_remove_runtime_install_root`,
 //! `InstallRootDecision` and `lemonade_record_report_line` for `storage.rs`.

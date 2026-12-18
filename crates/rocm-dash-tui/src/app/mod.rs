@@ -12,8 +12,8 @@
 //! `app/chat_state.rs` (chat consent, detection and turns),
 //! `app/quit_confirm.rs` and `app/tool_approval.rs` (the two confirmation
 //! prompts), `app/slash.rs` (slash-command routing) and `app/chat.rs`
-//! (`set_chat_config`, plus the chat-agent and endpoint helpers). The other
-//! child modules hold no `AppState` methods: `app/types.rs` (shared type/enum
+//! (`set_chat_config`, plus the chat-agent and endpoint helpers). Further child
+//! modules: `app/types.rs` (shared type/enum
 //! defs and the menu data), `app/actions.rs` (`KeyAction` dispatch:
 //! `handle_key`, `apply_action`), `app/scrollbar.rs` (mouse hit-testing),
 //! `app/event_loop.rs` (the tick loop), `app/chat_runtime.rs` (the live chat
@@ -22,9 +22,8 @@
 //! (the Updates-tile check) and `app/summary.rs`. The public surface the child
 //! modules define is re-exported below, so `crate::app::*` paths resolve.
 //!
-//! `enter_tab` is the single gateway every tab arrival goes through, so arrival
-//! work (the Chat tab's liveness question in particular) cannot be skipped by
-//! whichever route the user took. `on_connected` runs on every (re)connection
+//! `enter_tab` runs the work a tab arrival needs (the Chat tab's liveness question
+//! in particular). `on_connected` runs on every (re)connection
 //! and clears the benchmark rows so the daemon's replay is not added twice.
 
 use std::collections::{HashMap, VecDeque};
@@ -368,7 +367,7 @@ pub struct AppState {
     pub last_footer_chips: Vec<FooterChip>,
     /// Background-job model for operational screens (Phase 3 Wave 1). The
     /// job-bridge runtime streams `StateEvent`s into this from the event loop.
-    /// One `State` holds every job, so `close_overlays` (which clears the overlay
+    /// One `State` holds the jobs of all overlays, so `close_overlays` (which clears the overlay
     /// states) leaves a closed overlay's jobs in the table.
     pub jobs: rocm_dash_core::state::State,
     /// Services manager overlay (Phase 3 Wave 1). `None` = closed.

@@ -4,7 +4,7 @@
 
 //! The vLLM install handler: installs vLLM through `uv` by the static-pin or the ROCm 10.x
 //! discovery route, then checks tensorizer and the `flash-attn` wheel. It reads `wheel_builds.rs`
-//! (route choice), `discover_builds.rs` and `repair.rs`; none of them imports this module.
+//! (route choice), `discover_builds.rs` and `repair.rs`.
 
 use anyhow::{Context, Result, anyhow, bail};
 use rocm_core::{

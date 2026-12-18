@@ -18,8 +18,7 @@
 //! matching is the engine's: a version is read by `rocm_release_triple`, as the engine
 //! reads it, a discovery row matches on `major.minor`, a static pin on
 //! `major.minor.patch`, both ignoring any `aYYYYMMDD` suffix. It is stricter than the
-//! engine in one place on purpose: a
-//! version with no row whose major has no discovery row makes the engine fall
+//! engine in one place on purpose: a version with no row whose major has no discovery row makes the engine fall
 //! back to the default static pin (a ROCm 7.2.3 vLLM wheel) rather than refuse,
 //! and this reports that too, because that wheel is not built for the SDK.
 //! Nothing is installed and no GPU is needed.

@@ -12,9 +12,8 @@
 //! `daemon_run_argv`, `managed_service_launcher_path`), the `ROCM_CLI_*`
 //! environment variables every managed child inherits
 //! (`app_path_env_var_values`/`app_path_env_var_refs`, over
-//! [`AppPaths::env_vars`]; a command gets them from `AppPaths::apply_env`, and a
-//! `rocm` child also gets the folders' sources from `rocm_child_app_path_env`),
-//! and polling a freshly launched service until it can
+//! [`AppPaths::env_vars`]; `rocm_child_app_path_env` adds the folders' sources
+//! for a `rocm` child), and polling a freshly launched service until it can
 //! actually answer inference requests
 //! (`wait_for_service_http_ready_with_progress`,
 //! `service_http_readiness_paths`, `http_get_local_service`,
@@ -26,24 +25,19 @@
 //! `wait_for_service_http_ready_with_progress` also takes a per-caller liveness
 //! check (`still_alive`), sampled every poll rather than only once the whole
 //! timeout elapses, so an engine that exits mid-poll ends the wait promptly
-//! instead of being polled over HTTP for the rest of the readiness budget. Its
-//! callers are `service_launch/readiness.rs` (`wait_for_record_ready`, passing
-//! `service_still_live`) and `service_control.rs`
-//! (`restart_internal_managed_service_with`, passing `ManagedChildLiveness`'s
-//! `is_running`; it uses the per-tick hook to sample a stop request).
+//! instead of being polled over HTTP for the rest of the readiness budget; the
+//! per-tick hook lets the caller sample a stop request.
 //! `service_http_lists_model` and `service_http_inference_answers` are the two
-//! halves of the readiness probe; `serve_progress.rs` calls them directly, so
-//! its status line and this wait cannot disagree about "ready".
+//! halves of the readiness probe.
 //!
 //! `single_ready_runtime_key` does not decide which runtime counts as "the one
 //! ready runtime" itself: it asks `runtime_adopt::select_single_ready_runtime`,
-//! the rule `rocm comfyui install` shares. `service_model_gpu_ready` counts a
+//! which owns that rule. `service_model_gpu_ready` counts a
 //! Lemonade router entry as ready only when it reports a ROCm or Vulkan backend,
 //! so one served on Vulkan is ready and one on the CPU is not.
 //!
 //! `status_for_readiness`, which turns the wait's result into a status word,
-//! stays at the crate root in `main.rs` because `service_launch/readiness.rs`
-//! and `service_control.rs` share it.
+//! is not here: it lives at the crate root in `main.rs`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

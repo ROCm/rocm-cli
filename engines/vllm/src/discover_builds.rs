@@ -5,9 +5,8 @@
 //! The ROCm 10.x discovery table: one row per supported ROCm `major.minor` line, its lookup and
 //! the series matcher.
 //!
-//! A leaf: it imports no other module of the crate, so `runtime.rs` and `wheel_builds.rs` match
-//! against it without importing each other's discover-build code. The table is the only list of
-//! the SDK versions installed by discovery (see [`VLLM_ROCM_DISCOVER_BUILD_TABLE`]).
+//! A leaf: it imports no other module of the crate. The table lists the SDK versions installed
+//! by discovery (see [`VLLM_ROCM_DISCOVER_BUILD_TABLE`]).
 
 /// Whether `recorded` and `table_key` name the same ROCm `major.minor` line,
 /// ignoring patch and any dev/pre-release suffix. See

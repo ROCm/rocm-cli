@@ -6,8 +6,8 @@
 //! route validates a request into an `AutomationTriggerEvent`.
 //!
 //! A request must name a built-in watcher, and its `kind` must be one that watcher
-//! accepts (`local_webhook_kind_allowed`). The event is only queued: dispatch applies
-//! the watcher's existing policy, so a webhook payload grants no new action.
+//! accepts (`local_webhook_kind_allowed`). This module only queues the event and takes
+//! no action itself; `evaluate_watchers` in `watchers.rs` dispatches it.
 
 use anyhow::{Context, Result, bail};
 use axum::extract::State;

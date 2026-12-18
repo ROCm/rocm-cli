@@ -15,10 +15,10 @@
 //!
 //! The registry's retirement of a vanished service is driven through the loop
 //! here too, for an empty registry and for one whose directory cannot be read.
-//! Lemonade's change of id is not driven through the loop here; it is covered only
-//! by the unit tests in `runner/discovery.rs`. The Docker source has no seam that works
-//! without a container daemon, so its reconcile is covered only by the unit tests next to
-//! the shared helper in `runner/discovery.rs`.
+//! Lemonade's change of id is not driven through the loop here; the unit tests in
+//! `runner/discovery.rs` cover it. The Docker source has no seam that works without a
+//! container daemon, so this file does not drive its reconcile either; the unit tests next
+//! to the shared helper in `runner/discovery.rs` cover it.
 
 #![allow(
     clippy::unwrap_used,

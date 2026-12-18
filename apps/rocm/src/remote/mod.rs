@@ -24,7 +24,7 @@
 //! tailnet.
 //!
 //! This module owns the `rocm remote` command enum, [`RemoteCommand`], and its dispatch,
-//! [`run`]; `main.rs` only hands the parsed command over.
+//! [`run`].
 
 use std::fmt::Write as _;
 

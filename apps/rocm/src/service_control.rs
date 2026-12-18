@@ -33,16 +33,10 @@
 //! `ServiceStart::Restart`. The wait for a lingering socket only runs on the
 //! canonical loopback host.
 //!
-//! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
-//! `pub(crate)` for production callers. `run_internal_sandbox_tool` is read from
-//! `main.rs`'s `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with`
-//! and `serve_cmd.rs`, which hands it to `service_launch.rs`'s
-//! `run_attached_service` as the stop for a Ctrl-C;
-//! `restart_internal_managed_service` from `runtime_services.rs`.
-//! `stop_internal_managed_service_with` is `pub(crate)` only so other modules'
-//! tests can drive the real stop path with a stand-in for the process
-//! termination. Every other item has no caller outside this module and stays
-//! private.
+//! `run_internal_sandbox_tool` and `restart_internal_managed_service` are this
+//! module's `pub(crate)` entry points. `stop_internal_managed_service_with` is
+//! `pub(crate)` so a test can drive the real stop path with a stand-in for the
+//! process termination. The rest of this module's items are private.
 //!
 //! The stop path reads the record through `services_text.rs`
 //! (`load_managed_service`, `read_managed_service_manifest`) and shapes the

@@ -7,14 +7,11 @@
 //! from the examination, config, automation state and managed services,
 //! `build_codex_bridge_gpu_snapshot` builds its GPU part, and
 //! `builtin_codex_bridge_engine_inventory` its engine list, which it derives
-//! from `main.rs`'s `engine_inventory`, the single table of built-in engine
-//! ids and summaries that `rocm examine`, `rocm update` and the `cli.rs` test
-//! checking `serve --engine`'s help read too.
+//! from `main.rs`'s `engine_inventory`, the table of built-in engine ids and
+//! summaries.
 //!
-//! `dispatch()`'s `InternalBridgeSnapshot` arm calls `build_codex_bridge_snapshot`
-//! through a re-import in `main.rs`, and `chat/mcp_bridge.rs`'s internal MCP tools
-//! (`bridge_snapshot`, `gpu_snapshot` and `engines`) reach the three
-//! `pub(crate)` builders as `crate::<name>` through the same re-import.
+//! The three builders are `pub(crate)`; `main.rs` re-imports them as
+//! `crate::<name>`.
 
 use anyhow::Result;
 use rocm_core::{

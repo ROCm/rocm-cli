@@ -8,9 +8,9 @@
 //!
 //! The verdict, gate rows, and commit/issue counts are computed entirely from
 //! `git`/`gh` data and the caller-supplied job results and E2E report — never
-//! by the LLM step. That step is only ever handed [`Facts`] and asked to draft
-//! prose from them, so a bad or missing narrative pass can never change what
-//! the table says.
+//! by the LLM step. The narrative step is handed [`Facts`] to draft prose from,
+//! and the table does not depend on its output, so a bad or missing narrative
+//! pass does not change what the table says.
 //!
 //! Not the release dist verifier: `cargo xtask verify-dist` (`verify_dist.rs`)
 //! checks the assets before publication.

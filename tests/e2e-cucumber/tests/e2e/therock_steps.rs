@@ -7,8 +7,8 @@
 //! The install and preview runs and the `uv` install wait on a blocking thread
 //! (`run_rocm_with_scenario_env_off_executor`, `spawn_blocking`), so they do not
 //! stall the other scenarios the suite polls from one thread. `ampersand_folder`
-//! is the install folder chat-22's assistant asks for, shared with `chat_steps.rs`
-//! so the assistant and the user's own preview name the same folder.
+//! is the install folder chat-22's assistant asks for, so the user's own preview names
+//! the same folder.
 //!
 //! Scenarios 01-05 serve both the canonical release layout and the ROCm 10
 //! ("next") layout from one loopback server, under `current/` and `next/`

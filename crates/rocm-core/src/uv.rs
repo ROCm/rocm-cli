@@ -7,8 +7,7 @@
 //!
 //! `uv` provisions the managed Python runtimes (virtual environments and their
 //! packages). This module owns downloading a standalone `uv` binary into the managed
-//! cache and the small set of argument/environment helpers shared by `apps/rocm` and
-//! the vLLM engine, which reach them through `rocm-core` rather than each other.
+//! cache and the small set of argument/environment helpers for invoking it.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

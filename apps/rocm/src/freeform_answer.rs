@@ -8,13 +8,10 @@
 //! and `render_freeform_examine_answer` renders the plain-language ROCm status
 //! (or install location) that the `examine` case prints.
 //!
-//! `run_freeform` in `main.rs` is the only caller of
-//! `render_freeform_read_only_answer`, which is therefore `pub(crate)`;
-//! `render_freeform_examine_answer` has no caller outside this module and stays
-//! private. It uses `chat::any_substring` and, besides `chat.rs`, depends on
-//! `comfyui.rs`, `runtimes_cmd.rs` and `therock.rs`; none of those calls back
-//! into this module. The note the examine answer ends on is
-//! `managed_runtime_note`.
+//! `render_freeform_read_only_answer` is `pub(crate)`;
+//! `render_freeform_examine_answer` is private to this module. It uses
+//! `chat::any_substring`, `comfyui.rs`, `runtimes_cmd.rs` and `therock.rs`. The
+//! note the examine answer ends on is `managed_runtime_note`.
 
 use std::fmt::Write as _;
 

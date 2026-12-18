@@ -8,8 +8,8 @@
 //! `deterministic_*_tool_summary` function recognises one tool's text, reads
 //! the values it needs out of it and returns a short plain-language summary,
 //! or `None` when the text is not that tool's. `deterministic_chat_tool_summary`
-//! is the entry point the turn loop calls; when it returns a summary the chat
-//! shows it instead of asking the local model to restate the output.
+//! is the entry point; a summary it returns is meant to replace asking the local
+//! model to restate the output.
 //!
 //! The model summary is the exception to "reads the values it needs out of
 //! it": it recognises the `rocm model` listing from the text
@@ -23,11 +23,10 @@
 //! `DeterministicEngineRow`) and `managed_service_running_state`, the mapping
 //! from a managed service's status to `running`, `starting`, `not_running` or
 //! `unknown`, live here too. The services tool text itself is rendered by
-//! `chat/mcp_bridge.rs` (`render_services_tool_result_text`), which reads
-//! `managed_service_running_state` from this module.
+//! `chat/mcp_bridge.rs` (`render_services_tool_result_text`).
 //!
-//! A leaf of the `chat` module: nothing here calls back into `chat.rs`. The
-//! only edges out are `providers` (the assistant model ids),
+//! A child of the `chat` module that does not call back into `chat.rs`. It builds
+//! on `providers` (the assistant model ids),
 //! `managed_service_status::friendly_engine_label` and the two model-catalog
 //! helpers above.
 

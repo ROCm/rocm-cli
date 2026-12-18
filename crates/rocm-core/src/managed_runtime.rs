@@ -12,16 +12,12 @@
 //! (`ensure_amd_smi_compat`, `runtime_loader_path_entries`) and `newest_install_first_key`, the
 //! newest-install-first sort key for registry records.
 //!
-//! The shim directory (`RUNTIME_COMPAT_DIR_NAME`) is written by `ensure_amd_smi_compat` (the
-//! vLLM launch and the ComfyUI launch) and `runtime_loader_path_entries` (the install device
-//! probe). `runtime_loader_path_entries_read_only`, which `rocm examine` uses, reads it without
-//! writing. When `ensure_amd_smi_compat` writes the link it also
-//! clears a leftover `libmpi_cxx` stub, where the host has a real library, and a `libnuma.so.1`
-//! link an older release wrote.
+//! The shim directory (`RUNTIME_COMPAT_DIR_NAME`) is written by `ensure_amd_smi_compat` and
+//! `runtime_loader_path_entries`; `runtime_loader_path_entries_read_only` reads it without
+//! writing. When `ensure_amd_smi_compat` writes the link it also clears a leftover `libmpi_cxx`
+//! stub, where the host has a real library, and a `libnuma.so.1` link an older release wrote.
 //!
-//! amd-smi binary resolution (`resolve_amd_smi_binary*`) reads those same
-//! registry records from [`crate::amd_smi`] — a distinct concern that lives
-//! in its own module.
+//! amd-smi binary resolution (`resolve_amd_smi_binary*`) lives in [`crate::amd_smi`].
 
 use crate::gfx_target::normalize_therock_family;
 use crate::{

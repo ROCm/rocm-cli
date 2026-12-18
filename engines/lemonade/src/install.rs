@@ -9,6 +9,10 @@
 //! is built in a staging directory beside `runtime/` and swapped in only after extraction
 //! succeeds, under a `StepProgress` heartbeat. The pinned archives' digests and what the
 //! Linux `lemond` needs from the host (`LINUX_LEMOND_NEEDS`) are recorded here.
+//!
+//! `LemonadeRuntime` and `resolve_runtime` are defined here, not in `backend_alignment`, so a
+//! module that needs the persisted manifest can import this one without importing
+//! `backend_alignment`.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::step_progress::{ProgressConfig, StepProgress};

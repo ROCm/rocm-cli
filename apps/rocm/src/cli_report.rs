@@ -3,14 +3,12 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared formatter for the "headline, then indented `key: value` details"
-//! convention already used ad hoc across the CLI (SDK install success,
-//! service stop/restart, runtime activation). Every action a user approves
-//! should produce an equally clear reaction; this gives commands a single
-//! place to build that reaction instead of hand-rolling `println!`/`writeln!`
-//! sequences.
+//! convention. An action a user approves should get an equally clear reaction;
+//! this gives commands one place to build that reaction instead of hand-rolling
+//! `println!`/`writeln!` sequences.
 //!
 //! It also holds [`write_marked_row`], the marker-column layout for a listing that
-//! flags a row with a glyph, and [`JsonOrText`] and [`print_json_or_text`], the one
+//! flags a row with a glyph, and [`JsonOrText`] and [`print_json_or_text`], the shared
 //! way a command with a `--json` flag prints a single value as either JSON or text.
 
 use std::fmt::Write as _;

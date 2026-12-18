@@ -14,12 +14,11 @@
 //! pid may belong to another process. Nor is an engine the startup check saw die,
 //! whose record and log are kept.
 //!
-//! `update_managed_record_on_disk` is the guarded read-modify-write every launch
-//! write after the claim goes through. It applies only while `launch_still_owns`
+//! `update_managed_record_on_disk` is the guarded read-modify-write for the
+//! launch's writes after the claim. It applies only while `launch_still_owns`
 //! (or, for the readiness verdict, `live_and_no_stop_requested`) accepts the
-//! record on disk, and says which of `RecordUpdate` happened, so a `rocm services
-//! stop` or `remove`, which do not take the launch lock, is not overwritten or
-//! undone. A stop counts from the moment it writes its marker, not once it has
+//! record on disk, and says which of `RecordUpdate` happened, so a concurrent
+//! `rocm services stop` or `remove` is not overwritten or undone. A stop counts from the moment it writes its marker, not once it has
 //! settled. The cleanup keeps the endpoint key of a record a restart or a stop
 //! has taken over. The reuse refusal is asked through `launch_recipe.rs`.
 

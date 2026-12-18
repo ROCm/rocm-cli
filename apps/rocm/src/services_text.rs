@@ -73,8 +73,7 @@
 //! The tests that drive the stop and restart paths live in `service_control.rs`
 //! and the ones that drive the `--follow` tail in `service_log_follow.rs`;
 //! `assert_no_retry_line` stays here as a `pub(crate)` helper because it checks
-//! this module's unconfirmed-stop rendering and `service_launch.rs`'s tests read
-//! it too. Two
+//! this module's unconfirmed-stop rendering. Two
 //! tests that call `load_managed_service` only incidentally — their primary
 //! subject is `runtime_services::pin_service_record_to_runtime`/
 //! `restore_service_record_pin` and

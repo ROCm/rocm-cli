@@ -7,9 +7,7 @@
 //!
 //! Consumes [`crate::consolidated::PlatformReport`] but shares no type with
 //! the `Grid`/reconciliation model itself — this is a separate concern
-//! bolted onto the same consolidated markdown output. Its only production caller
-//! is `consolidated/markdown.rs`; no production code in `consolidated/mod.rs`
-//! uses it.
+//! bolted onto the same consolidated markdown output.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

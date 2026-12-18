@@ -4,10 +4,10 @@
 
 //! Prepare the shared managed runtime the GPU E2E lanes serve against.
 //!
-//! Nearly every GPU serve scenario points its `data/runtimes` at ONE shared,
-//! pre-warmed runtime tree (see `E2E_SHARED_RUNTIMES_DIR` and
-//! `E2eWorld::use_shared_runtimes`) so a multi-GiB `install sdk` happens once per
-//! runner instead of once per scenario.
+//! GPU serve scenarios can point their `data/runtimes` at one shared, pre-warmed
+//! runtime tree (see `E2E_SHARED_RUNTIMES_DIR` and `E2eWorld::use_shared_runtimes`)
+//! so a multi-GiB `install sdk` happens once per runner instead of once per
+//! scenario.
 //!
 //! A guard on directory existence alone, such as
 //!
@@ -42,11 +42,9 @@
 //! * `rocm storage remove-old-installs --keep N` bounds the resulting multi-version
 //!   cache with a per-channel/format/family retention policy.
 //!
-//! Living in xtask rather than the workflows is deliberate: the pre-warm block is
-//! duplicated across multiple jobs in two shells (bash on the Linux lanes,
-//! PowerShell on Strix Windows), so the decision logic would otherwise drift across
-//! copies and be untestable. Same reasoning as `e2e.rs` — the recipe belongs in
-//! one cross-platform place instead of a shell wrapper.
+//! Living in xtask rather than in workflow shell is deliberate: the decision logic
+//! is then one cross-platform, testable implementation instead of a copy per shell
+//! (bash, PowerShell) that could drift. Same reasoning as `e2e.rs`.
 //!
 //! The SDK install and `rocm update --apply` retry when the index answers with an
 //! HTTP 5xx (`retry_transient_http`). When the default engine's install refuses

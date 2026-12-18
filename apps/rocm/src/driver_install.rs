@@ -5,16 +5,15 @@
 //! `rocm install driver` command handlers and reconciliation: running an approved
 //! plan's commands and persisting the driver install state.
 //!
-//! `install_driver` and `reconcile_driver_install` are called by `install()` in
-//! `install_cmd.rs`. `DriverInstallResult` and `DriverInstallError` are
-//! `pub(crate)` and read there (`result.output`/`result.executed`,
-//! `error.source`/`error.executed`); the state types stay private to this file.
+//! `install_driver` and `reconcile_driver_install` are the `pub(crate)` entry
+//! points. `DriverInstallResult` and `DriverInstallError` are `pub(crate)` too
+//! (`result.output`/`result.executed`, `error.source`/`error.executed`); the state
+//! types stay private to this file.
 //!
 //! The plan this module runs (its model, rendering, per-distro builders and the
-//! WSL rocDXG plan) lives in `driver_plan.rs`, which does not depend on this
-//! module; the host's os-release comes from `rocm_core::hardware_root`'s
-//! `real_os_release`. This module re-exports `host_install_driver_only_reports`
-//! for `tool_policy.rs` and `freeform_planner.rs`.
+//! WSL rocDXG plan) lives in `driver_plan.rs`; the host's os-release comes from
+//! `rocm_core::hardware_root`'s `real_os_release`. This module re-exports
+//! `host_install_driver_only_reports`.
 
 use std::fmt::Write as _;
 use std::fs;

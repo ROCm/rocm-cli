@@ -4,8 +4,8 @@
 
 //! NDJSON framing for the client: `write_line` and `read_line`.
 //!
-//! The same two functions as `rocm-dash-daemon`'s `transport.rs`, copied because this
-//! crate does not depend on the daemon crate; a framing change must be made in both.
+//! These two functions are the client-side counterpart of the framing in
+//! `rocm-dash-daemon`'s `transport.rs`; a framing change must be made in both.
 
 use std::io;
 

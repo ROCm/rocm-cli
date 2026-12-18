@@ -12,14 +12,12 @@
 //! is asked `[y/N]` (default no) naming the server, engine and model, and
 //! otherwise it refuses with the command that carries `--yes`. At a terminal it
 //! reads the record as it is on disk, so an unknown id fails before the question
-//! and a no changes nothing.
+//! and answering no changes nothing.
 //!
 //! `ServicesCommand`, the clap enum `services` matches on, lives in
-//! `cli/subcommands.rs` with the other subcommand enums. `main.rs`'s `dispatch()`
-//! calls `services` through the re-import `use crate::services_cmd::services;`,
-//! and `advised_commands.rs`'s test reaches the approval step as
-//! `super::service_action_approved` through a test-only re-import in `main.rs`.
-//! Both are `pub(crate)` for those callers.
+//! `cli/subcommands.rs` with the other subcommand enums. `services` and
+//! `service_action_approved` are `pub(crate)`; `main.rs` re-imports them as
+//! `use crate::services_cmd::services;` and a test-only re-import.
 //!
 //! This module reads from `services_text.rs` (the status, logs and action-result
 //! text), `service_control.rs` (the sandbox tool call), `service_records.rs`

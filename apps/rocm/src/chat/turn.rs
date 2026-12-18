@@ -15,12 +15,9 @@
 //! sanitized where it is composed with the CLI's own lines, and the whole rendered
 //! turn once more by `sanitize_chat_prompt_result`.
 //!
-//! A child of the `chat` module and the top of its call graph: it calls into
-//! the prompt-intent heuristics (`chat/intent.rs`), the MCP bridge
-//! (`chat/mcp_bridge.rs`), the summaries (`chat/summaries.rs`) and
-//! `tool_policy.rs`, and none of them calls back into it. `chat.rs` reads
-//! `render_chat_prompt_result_with_progress` from here, and re-exports
-//! `rocm_chat_tool_system_prompt_for_host` for `dash.rs`.
+//! A child of the `chat` module that calls into the prompt-intent heuristics
+//! (`chat/intent.rs`), the MCP bridge (`chat/mcp_bridge.rs`), the summaries
+//! (`chat/summaries.rs`) and `tool_policy.rs`.
 
 use super::intent::{
     fallback_engine_list_tool_call, fallback_rocm_tool_call_for_prompt,

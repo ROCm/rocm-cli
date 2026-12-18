@@ -323,7 +323,7 @@ For the docs, PR text and commit messages a change touches or owes:
 ## 6) rocm-cli Architecture Guardrails
 
 - new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; the "Where new code goes" section of [docs/architecture.md](docs/architecture.md#where-new-code-goes) says where a new command's enum, dispatch and handler go
-- a new production source file opens with a `//!` doc stating its role; that doc is the one place the role is written, nothing checks it, and no document needs an entry for the file
+- a new production source file opens with a `//!` doc stating what the file is for and its own contract, naming an owner by file and symbol where it points elsewhere; it makes no claim about other callers or files
 - `crates/rocm-engine-protocol` is a contract surface; verify all impacted engines after protocol changes
 - first-party crate-layering invariants (e.g. `rocmd` must never depend on `rocm`) are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`); a new first-party dependency edge failing that check means the edge needs review, not a bypass
 - source file size is checked by `cargo xtask check-module-size` ([`module_size.rs`](xtask/src/module_size.rs), which owns the limit): a PR that would push a file past it splits the file in the same change; do not raise the limit or opt a file out. A file over it is split before anything else merges, for the reason the module-size step's comment in [`ci.yml`](.github/workflows/ci.yml) gives

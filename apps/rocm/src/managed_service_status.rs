@@ -20,12 +20,11 @@
 //!
 //! A recorded process counts as gone only when `probe_process` confirms its exit
 //! (`recorded_pids_may_be_running`): one that cannot be queried counts as possibly
-//! running. That one reading drives the deferred stop cleanup
-//! (`settle_pending_stop_key_cleanup`), the reconciliation to `stopped`, and the
-//! in-use check behind `rocm services remove` and `prune`. An unconfirmed stop of a
-//! container-backed engine is decided by the engine `Stop`, never completed or read
-//! as stopped from the supervisor's PID, and `container_stop_unresolved` makes the
-//! in-use check treat it as in use.
+//! running. That reading drives the deferred stop cleanup
+//! (`settle_pending_stop_key_cleanup`) and the reconciliation to `stopped`. An
+//! unconfirmed stop of a container-backed engine is decided by the engine `Stop`,
+//! never completed or read as stopped from the supervisor's PID, and
+//! `container_stop_unresolved` reports it as unresolved.
 //!
 //! The reconciliation demotes any record whose recorded PIDs are gone, whatever
 //! the reason, so the crash-versus-stop verdict cannot read the `status` string:

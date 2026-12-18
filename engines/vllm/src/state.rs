@@ -6,8 +6,8 @@
 //! probing its health and inference endpoint.
 //!
 //! State writes go through the shared `rocm_core` JSON state helpers (`write_json_state_file`,
-//! `merge_json_state_file`), which take the state directory's lock. This module never reaches back
-//! into `process.rs`; the `VllmRuntime`-derived fields come from `runtime.rs`.
+//! `merge_json_state_file`), which take the state directory's lock. The `VllmRuntime`-derived
+//! fields come from `runtime.rs`.
 
 use anyhow::{Context, Result};
 use rocm_core::{
@@ -247,12 +247,12 @@ pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
 /// Replace the service's state file whole, under the state directory's lock
 /// and published atomically ([`rocm_core::write_json_state_file`]).
 ///
-/// [`write_running_state`] is the only caller; the terminal status is a patch
+/// [`write_running_state`] writes through it; the terminal status is a patch
 /// ([`write_terminal_state`]). The document it writes includes a host GPU
 /// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
 /// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
 /// its endpoint into the same file in that window. Going through
-/// `write_json_state_file` both orders this against every merge and carries
+/// `write_json_state_file` both orders this against a concurrent merge and carries
 /// that publication through the rewrite, as `engines/lemonade`'s
 /// `write_state` does.
 fn write_state(path: &Path, value: &Value) -> Result<()> {

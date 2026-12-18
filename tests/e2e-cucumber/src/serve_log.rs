@@ -38,9 +38,7 @@
 //! until it does, or report who holds it), [`kill_listeners_on_port_async`] (the
 //! bounded kill that wait retries with) and [`port_holders`] /
 //! [`port_holders_async`] / [`probe_text`] (the holder listing a failure
-//! quotes). The serve steps call all but the listing; `http_server.rs`
-//! calls only [`port_holders_async`], from the bind-failure path of its in-process
-//! test servers, which is not a serve step.
+//! quotes).
 
 use std::path::Path;
 use std::time::Duration;

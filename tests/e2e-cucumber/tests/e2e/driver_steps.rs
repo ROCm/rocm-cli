@@ -5,7 +5,7 @@
 //! Steps for `driver_install.feature`: `rocm install driver` on WSL, bare-metal Linux and
 //! Windows hosts, as a `--dry-run` preview, a review without approval, or an approval.
 //!
-//! No scenario installs a driver: each previews, reviews unapproved, or approves a plan
+//! These steps never install a driver: each previews, reviews unapproved, or approves a plan
 //! that is refused or only reports. The two Windows steps that run `rocm` (ask and
 //! approve) call `require_native_windows` first, so an explicit cucumber filter cannot
 //! send them at a Linux or WSL host, where `--yes` would approve a real plan;

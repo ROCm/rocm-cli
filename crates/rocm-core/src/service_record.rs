@@ -11,11 +11,10 @@
 //! (`INFERENCE_VERIFIED_STATE_KEY`, `BACKEND_ROCM_VERSION_STATE_KEY` and
 //! `INFERENCE_PROBE_ATTEMPTED_STATE_KEY`) are defined here too.
 //!
-//! Used by `apps/rocm` and `apps/rocmd`; `rocm-dash-daemon` reads this on-disk
-//! format at runtime through its own `ServiceRecord` mirror struct in
-//! `registry.rs` rather than this type, and tests in that file (for example
-//! `managed_service_record_startup_phase_survives_cross_crate_serde`) serialize
-//! this type and read it back through the mirror.
+//! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
+//! format in `registry.rs`; its test
+//! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes
+//! this type and reads it back through the mirror.
 
 use anyhow::{Context, Result};
 use serde::Serialize;

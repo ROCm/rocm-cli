@@ -6,8 +6,7 @@
 //! process, plus the endpoint-key/auth checks that gate it.
 //!
 //! This file has no code of its own: it declares the submodules and re-exports
-//! the items other modules call, so callers reach them as
-//! `crate::service_launch::name`. `main.rs` only declares this module.
+//! their items, so they are reached as `crate::service_launch::name`.
 //!
 //! The attached path reaches the stop action only through `AttachOutcome::Stop`,
 //! and the stop is passed into `run_attached_service` by `serve_cmd.rs`

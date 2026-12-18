@@ -10,10 +10,9 @@
 //! included) or `help` is a command, and anything else is prose for the freeform
 //! planner (`is_structured_verb`, `treat_as_natural_language`).
 //!
-//! Every module is a private `mod` declared here. Domain modules such as `comfyui`
-//! are reached by qualified path; the `use crate::x::{...}` block below re-imports
-//! the handlers and helpers reached unqualified, from `dispatch()` and, through
-//! `crate::`, from other modules.
+//! The `mod` declarations below are private. Domain modules such as `comfyui` are
+//! reached by qualified path; the `use crate::x::{...}` block below re-imports the
+//! handlers and helpers that `dispatch()` and `crate::` paths use unqualified.
 
 #[cfg(test)]
 mod advised_commands;

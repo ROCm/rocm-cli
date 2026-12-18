@@ -4,8 +4,8 @@
 
 //! Live metric types. snake_case + units encoded in field names.
 //!
-//! `InstanceStatus`'s predicates and labels are the shared ones for that status; the colours
-//! that show it are chosen in the dash-TUI's `ui/theme.rs`.
+//! `InstanceStatus`'s predicates and labels are defined here; this module assigns it no
+//! colours.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

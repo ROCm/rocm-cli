@@ -4,9 +4,8 @@
 
 //! Reusable folder browser.
 //!
-//! A shared input primitive: pick (or create-under) a directory. Dependency of
-//! serve / install / runtime / onboarding. Its entry kinds are `UseCurrent`, `NewChild`,
-//! `Parent` and `Directory`, so no screen re-implements the picker.
+//! A shared input primitive: pick (or create-under) a directory. Its entry kinds are
+//! `UseCurrent`, `NewChild`, `Parent` and `Directory`.
 //!
 //! Navigation/selection is pure and unit-testable; only [`build_entries`]
 //! touches the filesystem (tolerantly — an unreadable dir yields no children).

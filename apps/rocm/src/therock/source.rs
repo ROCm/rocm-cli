@@ -10,7 +10,7 @@
 //! (`FamilyResolution`) that travel with a request, because choosing the layout
 //! reads both.
 //!
-//! `layout_serving` is the one rule that routes a request to a layout;
+//! `layout_serving` routes a request to a layout;
 //! `select_source_layout` and `gate_install_layout` add the refusals.
 //!
 //! Depends on `version` for the pin grammar; `family` builds on the types here.

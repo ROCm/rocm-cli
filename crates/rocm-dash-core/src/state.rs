@@ -4,10 +4,8 @@
 
 //! Pure reducer. `State::apply(StateEvent) -> Vec<SideEffect>`.
 //!
-//! Only `SideEffect::SpawnJob` is acted on: the TUI's `jobs.rs` (`run_effects`) interprets it.
-//! `SideEffect::Persist` and the `Broadcast*` effects are produced but nothing consumes them;
-//! the daemon runner drops what `apply` returns and broadcasts and persists through its own
-//! `broadcast_and_persist`.
+//! `apply` only mutates the state and returns the `SideEffect`s (`SpawnJob`, `Persist` and the
+//! `Broadcast*` effects) for the caller to carry out; performing them is not done here.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

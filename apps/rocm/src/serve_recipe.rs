@@ -22,8 +22,8 @@
 //!
 //! The note about that default and the read-backs of the reservation a launch ran
 //! with ([`shared_memory_default_note`], [`launch_reservation`],
-//! [`recorded_launch_reservation`]) live here too, so the serve outputs and the
-//! wait-death paths in `service_launch/readiness.rs` name the same value.
+//! [`recorded_launch_reservation`]) live here too, so a caller names the reservation
+//! from one place.
 
 use std::fmt::Write as _;
 

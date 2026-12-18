@@ -13,8 +13,7 @@
 //! string, which a liveness reconciliation writes too (`settle_exited_service`,
 //! `managed_service_stop_was_requested`): a death nobody asked for is recorded
 //! `failed` instead of reading as a clean stop. `UnexplainedDeath` names per call
-//! site which exit points record a crash, because `failed` is also `rocmd`'s
-//! restart trigger. `died_during_wait` and `managed_engine_exit_failure_detail`
+//! site which exit points record a crash. `died_during_wait` and `managed_engine_exit_failure_detail`
 //! turn the verdict into what the user is told. `record_wait_outcome` fails the
 //! serve for a record a stop was requested for, or that settled without a stop
 //! marker, or that was removed during the wait, and does not re-create it.

@@ -6,9 +6,9 @@
 //! `terminate_pid`, the bounded stop of a still-unreaped child (`lemond` or a direct
 //! `llama-server`).
 //!
-//! Every write to the service's state file goes through rocm-core's locked, atomic
-//! `write_json_state_file` or `merge_json_state_file` (`write_state`, `merge_json_state`), so a
-//! merge into an empty, torn or non-object state file is refused and leaves it as it was.
+//! `write_state` and `merge_json_state` write the service's state file through rocm-core's
+//! locked, atomic `write_json_state_file` and `merge_json_state_file`, so a merge into an empty,
+//! torn or non-object state file is refused and leaves it as it was.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, format_http_base_url};

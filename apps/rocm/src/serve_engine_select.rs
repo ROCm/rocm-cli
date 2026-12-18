@@ -4,8 +4,8 @@
 
 //! Which engine serves a model, and what model ref that engine wants.
 //!
-//! The resolution order is the contract every other surface reads rather than
-//! re-deriving: an explicit `--engine`, then the configured default, then the host
+//! The resolution order, which callers read from here rather than re-deriving, is:
+//! an explicit `--engine`, then the configured default, then the host
 //! GPU's preference, then the recipe's own list, then the platform default. The
 //! dash's serve wizard asks [`select_serve_engine_on`] the same question for a host
 //! it is only describing, which is why the OS is a parameter rather than read from

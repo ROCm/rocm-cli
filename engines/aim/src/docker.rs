@@ -6,8 +6,7 @@
 //! dependency: shelling out mirrors the pattern `engines/lemonade/src/process.rs`
 //! already uses for its own CLI (`run_lemonade_pull_with_parent`).
 //!
-//! `container_name`, a service's deterministic Docker-safe container name, lives here so that
-//! `state` reaches it without depending on `process`.
+//! `container_name`, a service's deterministic Docker-safe container name, lives here.
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;

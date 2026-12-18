@@ -8,7 +8,7 @@
 //! The verb lists nested under the root commands are the enums in `cli/subcommands.rs`,
 //! and the clap value enums behind `--provider`, `--device`, `--framework` and similar
 //! arguments are defined in `cli_args.rs`; this module re-exports the verb enums and the
-//! value enums other modules use. Declaration order, here and in `cli/subcommands.rs`,
+//! value enums. Declaration order, here and in `cli/subcommands.rs`,
 //! sets the order of the help lists, so a reorder is a visible change. `main.rs` keeps
 //! the dispatch over `Command`, the process entry and the completion builder.
 

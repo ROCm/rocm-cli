@@ -11,7 +11,7 @@
 //! adopt a newer runtime side by side with the old one, so the tree may hold more
 //! than one. The CLI's auto-selection is deliberately all-or-nothing — with two
 //! installed it refuses to guess and serve fails with "no active ROCm runtime is
-//! configured" — so relying on the count would break every GPU serve scenario.
+//! configured" — so relying on the count would make `rocm serve` fail.
 //! The count is not something the suite controls: it follows whatever the upstream
 //! channel index has published.
 //!

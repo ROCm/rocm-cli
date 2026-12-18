@@ -9,18 +9,14 @@
 //! refuses one that still has placeholders or came from a planner provider, and
 //! grants it the consent the outer `--yes` already carries.
 //! `render_freeform_execution_header` prints the `execution` section shown before
-//! the action runs. `execute_freeform_next_action` and `run_freeform` stay in
-//! `main.rs`: the first hands the argv to `Cli::try_parse_from`/`dispatch()`, and
-//! the second is the `rocm <request>` entry point that decides whether to execute
-//! at all.
+//! the action runs. Running the action is not done here: `execute_freeform_next_action`
+//! and `run_freeform` live in `main.rs`.
 //!
 //! `prepare_freeform_execution` takes the already-built `plan` by value rather than
 //! the request, paths and config: the caller already built and rendered it, and a
 //! second build could call a configured cloud `planner_provider` again, which is not
 //! guaranteed deterministic. `FreeformExecution`, `prepare_freeform_execution` and
-//! `render_freeform_execution_header` are `pub(crate)`; `main.rs` reaches them through
-//! a `use crate::freeform_execution::{...}` re-import, as does `providers.rs`'s
-//! `freeform_execution_reuses_the_rendered_plan_without_rebuilding` test.
+//! `render_freeform_execution_header` are `pub(crate)`;
 //! `validate_freeform_execution_action` and `apply_freeform_execution_consent` are
 //! private.
 

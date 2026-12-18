@@ -19,8 +19,7 @@
 //! way is the first test only:
 //!
 //! - On Windows the SDK's `bin` holds `amdhip64_7.dll`, which the probe accepts,
-//!   so the SDK root is offered as it is. A `lemond` start that logs its output is not
-//!   given it (`process::without_sdk_vars` says why).
+//!   so the SDK root is offered as it is.
 //! - On Linux the probe wants an unversioned `libamdhip64.so` under `lib` or
 //!   `lib64`, and the wheel layout of the SDK has only `libamdhip64.so.7`. A
 //!   `rocm[devel]` install adds the unversioned name, but that pulls in the

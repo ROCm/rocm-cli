@@ -5,9 +5,7 @@
 //! The shared `[y/N]` confirmation prompt.
 //!
 //! The print-prompt / flush stdout / read a line / normalize / match `"y"`/`"yes"`
-//! sequence that `fix/consent.rs`, `apps/rocm/src/uninstall_plan.rs`,
-//! `apps/rocm/src/therock/consent.rs` and `apps/rocm/src/services_cmd.rs` share,
-//! split into the two fallible steps callers compose.
+//! sequence, split into the two fallible steps callers compose.
 //!
 //! [`print_prompt`] and [`read_answer`] stay two calls rather than one bundled
 //! "ask and read" function because `fix/consent.rs`'s `confirm()` attempts the read

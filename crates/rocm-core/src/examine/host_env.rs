@@ -5,9 +5,8 @@
 //! Host environment probes: the OS and distro, the CPU, the tracked environment
 //! variables, the shared-memory filesystem, the container check and the kernel log.
 //!
-//! The kernel release, the CPU model and vendor and the usable RAM come from the host
-//! summary's readers in `host_gpu`, so the examination and the summary report the same
-//! values. It also reads the `amdgpu.gttsize` and `ttm.pages_limit` kernel parameters.
+//! The kernel release, the CPU model and vendor and the usable RAM come from the readers
+//! in `host_gpu`. It also reads the `amdgpu.gttsize` and `ttm.pages_limit` kernel parameters.
 //! The kernel-log selection (`amdgpu_log_hits`) reserves part of the kept window for the
 //! amdkfd SVM failures, so unrelated amdgpu lines cannot evict them.
 

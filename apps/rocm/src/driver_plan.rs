@@ -4,7 +4,7 @@
 
 //! The `rocm install driver` plan: the model (`DriverInstallPlan`, its commands
 //! and their phases, how a command reaches root), the text the plan is printed
-//! as, the helpers every plan builder shares, and the builders themselves, which
+//! as, the helpers the plan builders share, and the builders themselves, which
 //! turn the host's examine summary and os-release into a per-distro plan (apt,
 //! dnf, zypper, or the WSL rocDXG plan in the child module `rocdxg`).
 //!

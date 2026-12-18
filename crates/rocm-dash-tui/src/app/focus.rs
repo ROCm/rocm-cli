@@ -10,8 +10,7 @@
 //! owns it: those keys reach it, and approving stops the launch on the way out
 //! (`ui::serve_wizard`'s `focused_host`).
 //!
-//! A leaf module: `app/event_loop.rs`'s `run` and event loop call these helpers,
-//! and nothing here calls back into it.
+//! `app/event_loop.rs`'s `run` and event loop apply these helpers.
 
 use crossterm::event::KeyCode;
 

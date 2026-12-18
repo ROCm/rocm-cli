@@ -4,19 +4,18 @@
 
 //! The embedded telemetry daemon behind a live `rocm dash`.
 //!
-//! Every live dashboard of a user points at the same unix socket, and the
-//! daemon runs inside a dashboard process rather than on its own. So each live
-//! dashboard runs a *keeper*: a task that tries to serve the socket, and while
-//! another dashboard's daemon owns it, keeps trying a few times a second. The
-//! daemon's own socket claim (`rocm_dash_daemon::server`) lets exactly one of
-//! them bind and refuses the rest with `SocketInUse`, which is what the keeper
-//! retries on. When the owning dashboard closes -- or is killed -- one of the
+//! A live dashboard points at the user's unix socket, and the daemon runs inside
+//! a dashboard process rather than on its own. So a live dashboard runs a
+//! *keeper*: a task that tries to serve the socket, and while another
+//! dashboard's daemon owns it, keeps trying a few times a second. The daemon's
+//! own socket claim (`rocm_dash_daemon::server`) refuses a second binder with
+//! `SocketInUse`, which is what the keeper retries on. When the owning dashboard closes -- or is killed -- one of the
 //! dashboards still open takes over within a poll, and every client's
 //! reconnect loop finds the socket served again.
 //!
-//! `dash.rs` starts the keeper with `spawn_keeper` and stops it with `stop_keeper`, and
-//! prints the failure the keeper's daemon was stuck in (`failure_report`) once the TUI has
-//! left the terminal. A signal or a typed Ctrl-C ends the process inside the TUI, so
+//! `spawn_keeper` starts the keeper and `stop_keeper` stops it; `failure_report`
+//! describes the failure the keeper's daemon was stuck in, for printing once the TUI
+//! has left the terminal. A signal or a typed Ctrl-C ends the process inside the TUI, so
 //! `stop_keeper` never runs then; `report_on_forced_exit` covers those exits.
 //!
 //! Unix only: there is no daemon socket on Windows, where the dashboard

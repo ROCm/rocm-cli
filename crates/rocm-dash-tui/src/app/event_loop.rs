@@ -25,7 +25,6 @@
 //! live in `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
 //! Updates-tile check in `app/update_check.rs` and the live chat backend (its
 //! startup and the edges that rebuild or call it) in `app/chat_runtime.rs`.
-//! None of those calls back into this file.
 
 use std::io;
 use std::sync::atomic::AtomicBool;

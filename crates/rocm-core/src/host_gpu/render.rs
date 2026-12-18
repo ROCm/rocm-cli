@@ -4,8 +4,7 @@
 
 //! The `rocm examine` text rendering of an [`ExamineSummary`].
 //!
-//! The ROCm support sentence reads the managed SDK through `ExamineSummary::managed_sdk`,
-//! the same comparison `next_step_command` (in `readiness.rs`) makes for the closing command.
+//! The ROCm support sentence reads the managed SDK through `ExamineSummary::managed_sdk`.
 
 use super::ExamineSummary;
 use super::os_facts::format_gib_value;

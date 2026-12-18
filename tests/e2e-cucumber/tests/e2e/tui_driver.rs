@@ -9,7 +9,7 @@
 //! the CLI only enters the crossterm raw-mode event loop when both stdin and
 //! stdout are a real terminal (`rocm_core::interactive_terminal`), and a pipe is
 //! not. A piped run therefore cannot reach the dash (e.g. the chat privacy
-//! notice), which otherwise has only in-process render tests.
+//! notice).
 //!
 //! This driver closes that gap the way a user's terminal does: it spawns the
 //! real binary under a pseudo-terminal (`portable-pty`), feeds keystrokes to the

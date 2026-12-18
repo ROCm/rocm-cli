@@ -11,8 +11,8 @@
 //! `THEROCK_NEXT_MIN_MAJOR` in `apps/rocm/src/therock/source.rs`). The three
 //! newest final releases are therefore taken from the union of both listings,
 //! so `n-1` can sit on one host and `n-2` on the other. The pins come from the
-//! same indexes the pre-warm installs from, so nothing here needs a hand edit
-//! when a release ships. The listing is read as plain text with no check of
+//! release channel's own indexes, so nothing here needs a hand edit when a
+//! release ships. The listing is read as plain text with no check of
 //! wheel platform or Python tag, so a version published for only some platforms
 //! would still be pinned.
 //!
@@ -20,8 +20,8 @@
 //! no fallback to a remembered list: a stale pin is the bug this replaced.
 //!
 //! `current` has no pin: it resolves to none without touching the network. `n-1` and `n-2`
-//! are resolved once per run, by `cargo xtask release-pins` in the workflow's `changes`
-//! job, and every leg reads them from [`PINS_ENV`].
+//! are resolved once per run by `cargo xtask release-pins`; [`PINS_ENV`] is the
+//! variable that carries them to a leg, and [`pins_from_env`] reads it.
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;

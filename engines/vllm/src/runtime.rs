@@ -5,8 +5,7 @@
 //! TheRock managed-runtime resolution for the vLLM engine, and the derivation of the runtime's
 //! library and bin paths.
 //!
-//! Path derivation writes nothing. The compat-shim writes live in `ensure_therock_compat_shims`,
-//! which only the launch environment (`apply_therock_env` in `process.rs`) calls.
+//! Path derivation writes nothing. The compat-shim writes live in `ensure_therock_compat_shims`.
 
 use crate::discover_builds::vllm_rocm_discover_build;
 use anyhow::{Context, Result, bail};
@@ -349,9 +348,8 @@ fn load_runtime_manifests_in(
         .collect())
 }
 
-/// Order newest install first by [`rocm_core::newest_install_first_key`], the
-/// one registry order the CLI and `rocm-core` use too, keyed on each manifest's
-/// own file path as the last tiebreak.
+/// Order newest install first by [`rocm_core::newest_install_first_key`], keyed on
+/// each manifest's own file path as the last tiebreak.
 fn sort_manifests_newest_install_first(manifests: &mut [(PathBuf, TheRockRuntimeManifest)]) {
     fn key((path, manifest): &(PathBuf, TheRockRuntimeManifest)) -> impl Ord + '_ {
         rocm_core::newest_install_first_key(

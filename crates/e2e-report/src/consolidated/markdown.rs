@@ -12,8 +12,7 @@
 //!
 //! Its Platform cell carries the GFX target and package source
 //! (`PlatformVersions::provenance()`) and the queue worker line
-//! (`QueueHardware::line()`); the HTML renderer shows only the latter. Neither
-//! renderer calls the other.
+//! (`QueueHardware::line()`).
 
 use super::{
     CellOutcome, Grid, LEGEND_ENTRIES, MOCK_GATES_PR, OTHER_LANES_NON_BLOCKING,

@@ -4,8 +4,8 @@
 
 //! NDJSON framing for the daemon's socket: `write_line` and `read_line`.
 //!
-//! The TUI's `transport.rs` holds a copy of the same two functions, because `rocm-dash-tui` does
-//! not depend on this crate; a framing change must be made in both.
+//! `rocm-dash-tui`'s `transport.rs` carries its own copy of these two functions, because that
+//! crate does not depend on this one; keep a framing change here in step with it.
 
 use std::io;
 

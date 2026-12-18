@@ -5,8 +5,8 @@
 //! The catalog: which check runs on which platform family, in what order, and how
 //! the family is resolved from an [`Examination`].
 //!
-//! This is the only module that names every checker: the platform children
-//! (`engine`, `host`, `linux`, `windows`, `wsl`) do not import each other.
+//! The checkers it orders come from the child modules `engine`, `host`, `linux`,
+//! `windows` and `wsl`.
 
 use super::engine::{
     check_16_vllm_oom, check_17_torch_dlpack_cuda_variant, check_18_comgr_conflict,

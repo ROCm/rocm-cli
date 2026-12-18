@@ -10,7 +10,7 @@
 //!
 //! Non-ASCII text from the host or the user's paste is escaped, not edited:
 //! [`render_report_json`] escapes it on the wire and [`ascii_for_display`] where a line is printed.
-//! [`SYMPTOM_DID_NOT_CONTRIBUTE_NOTE`] is exported so the e2e steps read the same wording.
+//! [`SYMPTOM_DID_NOT_CONTRIBUTE_NOTE`] holds the wording of that note.
 
 use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, PythonEnvironment, Route};
 use crate::examine::Examination;

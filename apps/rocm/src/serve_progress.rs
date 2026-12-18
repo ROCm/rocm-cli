@@ -6,10 +6,7 @@
 //!
 //! This module decides the status line from the endpoint and the engine log,
 //! and when that wait is allowed to stop, so a server that is still loading is
-//! not reported as "not ready yet" after a fixed budget. The callers around it:
-//! `service_launch/readiness.rs` samples the manifest for it,
-//! `service_launch/start.rs` turns its stop into `ServeStartupFailed`, and
-//! `serve_cmd.rs` picks the policy and draws its view.
+//! not reported as "not ready yet" after a fixed budget.
 //!
 //! State matrix for the wait. Every pending row has an exit when nothing
 //! new arrives; a download that stops advancing does not spin until the

@@ -8,8 +8,7 @@
 //!
 //! Everything here reads the environment through an injected lookup, so a test
 //! drives each source and each blank value without touching the process
-//! environment, and a run reports exactly the source it used. [`crate::verify_pinned_keys`]
-//! reads the same variable names from here.
+//! environment, and a run reports exactly the source it used.
 //!
 //! Verification has to fail closed. GitHub expands an unset secret to the empty
 //! string, so a missing key looks the same as a deliberately absent one; a run

@@ -7,8 +7,8 @@
 //!
 //! Over `stdio` a request is read through the shared `rocm_engine_protocol::answer_engine_request`,
 //! which refuses one for an incompatible protocol before its payload is read. Besides dispatch the
-//! root keeps only the few items shared across modules, and the `rocm install sdk` lookups
-//! (`verified_torchaudio_release`, `verified_torch_stack_series`) that read the discovery table.
+//! root holds the `rocm install sdk` lookups (`verified_torchaudio_release`,
+//! `verified_torch_stack_series`) that read the discovery table.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

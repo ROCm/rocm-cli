@@ -14,32 +14,17 @@
 //! `render_engine_inventory_text_with_paths`, `append_examine_runtime_state` and
 //! `append_examine_engine_inventory`. `DEFAULT_ENGINE_MARKER` is shared by both
 //! engine-inventory renderers and their legend line so the rendered marker and
-//! the legend cannot drift apart. `engine_inventory_note` is the one place the
-//! lemonade note is chosen for a host, so `rocm engines`, `rocm examine` and the
-//! bridge's engine inventory cannot disagree about the same host.
+//! the legend cannot drift apart. `engine_inventory_note` chooses the lemonade
+//! note for a host.
 //!
-//! Callers: `examine_cmd.rs`'s `examine()` calls `examine_concise_report` by
-//! default and `examine_human_report` for `--verbose`. The full report is the one
-//! `render_examine_text*` return: the assistant and the bridge read its keys
-//! (`chat/summaries.rs` scrapes `driver_detail`, `detected_gfx_target` and
-//! others), so they do not get the short form. `main.rs`'s `launch_default` calls
-//! `render_launch_summary`. `render_examine_text`, `render_examine_text_with_paths`
-//! and `render_engine_inventory_text_with_paths` are read from
-//! `chat/mcp_bridge.rs`'s read-only command runner;
-//! `render_engine_inventory_text_with_paths` is also read from
-//! `engines_cmd.rs`'s `render_engine_inventory_text`.
-//! `append_examine_runtime_state` is also `pub(crate)`, read only from
-//! `runtimes_cmd.rs`'s own test module, so `main.rs`'s re-import of it is itself
-//! `#[cfg(test)]`. `next_step_line` is `pub(crate)` too, called from
-//! `examine_cmd.rs`'s `examine()`.
+//! `examine_concise_report` is the short default report and
+//! `examine_human_report` the full `--verbose` one. `render_examine_text*` return
+//! the full report with its keys (`driver_detail`, `detected_gfx_target` and
+//! others), not the short form.
 //!
-//! This module reaches items that live at the crate root because they have other
-//! callers: `engine_inventory()` (the built-in engine list, also read from
-//! `update_cmd.rs` and `bridge_snapshot.rs`), and `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform` (defined in `model_fit.rs`, re-imported in
-//! `main.rs`). The note the `rocm model --verbose` listing prints for a rule-out
-//! engine is tested in `model_catalog_text.rs`, next to the renderer that prints
-//! it.
+//! This module reaches `engine_inventory()` (the built-in engine list, at the
+//! crate root), and `PlatformRuleOut` and `engine_ruled_out_by_platform` (defined
+//! in `model_fit.rs`).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

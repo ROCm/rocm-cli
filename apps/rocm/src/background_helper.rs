@@ -6,12 +6,10 @@
 //! whether it is running, and the note shown to the user about it after a
 //! service stop or when planning an uninstall.
 //!
-//! `services_text.rs` and `uninstall_plan.rs` read the note from here without
-//! importing the module that spawns services. Spawning the helper
-//! (`ensure_background_helper_running` and its autostart lock) lives in
-//! `service_launch/helper_autostart.rs`, which reads
-//! `background_helper_already_running` from here. This module imports nothing from
-//! the service modules.
+//! Spawning the helper (`ensure_background_helper_running` and its autostart lock)
+//! is owned by `service_launch/helper_autostart.rs`. This module imports nothing
+//! from the service modules, so the note can be read without importing the module
+//! that spawns services.
 
 use anyhow::Result;
 use rocm_core::{AppPaths, AutomationRuntimeState};

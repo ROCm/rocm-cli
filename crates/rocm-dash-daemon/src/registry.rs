@@ -18,10 +18,8 @@
 //! drift-tolerant because rocm-cli serializes the record as a JSON object and we
 //! read only the fields the scrape seam needs.
 //!
-//! **Port authority:** the bound port comes from the registry record
-//! (`ServiceRecord.port`), never a hardcoded default. The engine defaults
-//! (`EngineKind::default_port`, `docker.rs`, `lemonade.rs`) remain only as a
-//! fallback for *unmanaged/external* discovery.
+//! **Port authority:** within this module the bound port comes from the registry
+//! record (`ServiceRecord.port`), never a hardcoded default.
 //!
 //! **Lifecycle ownership:** only this registry seam marks discovered services
 //! as managed. External protocol and container discovery remain read-only;

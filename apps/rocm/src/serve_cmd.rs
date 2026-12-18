@@ -17,13 +17,13 @@
 //! file; `DevicePolicyArg` (part of the clap arg tree) is, via `use crate::DevicePolicyArg`.
 //!
 //! Before launching, `serve()` prints the `runtime_advisory.rs` warning to stderr
-//! (`advise_serve`, the one call this file makes into that module). Ahead of the
+//! (`advise_serve`). Ahead of the
 //! no-usable-GPU bail it runs a model-keyed reuse pre-gate (`reuse_pregate_opens`);
 //! the comment on that function says when it may probe, and the comment at its call
 //! site says what the serve path does today.
 //!
 //! `collect_serve_notes` folds the GPU and device warnings into the interactive
-//! summary; `serve` is its only production caller. The interactive startup wait is
+//! summary. The interactive startup wait is
 //! split across modules: `serve_progress.rs` decides when the wait stops, and
 //! this file picks the policy (`ServeStartupPolicy::for_background_serve`), draws the
 //! view on the spinner, and starts supervision (`supervise_after_launch_error`) only
@@ -34,8 +34,7 @@
 //! `serve_gpu_low_memory_warning`, `validate_pinned_gpu_index`) live in `gpu_policy.rs`;
 //! `resolve_engine_selection` and `validate_engine_selection_runtime` live in
 //! `engine_runtime_select.rs`; engine selection (`select_serve_engine`) lives in
-//! `serve_engine_select.rs`, which `model_fit.rs`'s `assess_model_for_host` also calls
-//! directly. The managed-service-spawning tail this file calls into
+//! `serve_engine_select.rs`. The managed-service-spawning tail this file calls into
 //! (`start_managed_service`, `run_attached_service`, `resolve_endpoint_auth`,
 //! `ensure_public_bind_engine_supported`, `drop_orphaned_endpoint_key_on_already_running`,
 //! `print_managed_launch_plain`, `validate_bind_host`,

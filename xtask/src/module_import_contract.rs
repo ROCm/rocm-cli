@@ -13,14 +13,12 @@
 //!   so a planner that also imported `chat` would be a cycle. What the planner
 //!   shares with `chat.rs` lives in leaf modules (`prompt_text.rs`, `rocm_argv.rs`,
 //!   `tool_policy.rs`) that import nothing from either side.
-//! * In `rocm-core` the subprocess runners import in one direction only: the
+//! * In `rocm-core` the subprocess runners import in one direction: the
 //!   carrier `command_capture.rs` imports neither `process` nor `probe_exec`, and
 //!   `process` imports `command_capture` but not `probe_exec`. `rocm_capture.rs`
 //!   (home of `run_rocm_capture_with_env`) sits above both and imports `process`
 //!   and `command_capture`, so neither of those imports it back; `truncate_to_chars`
 //!   lives in `process/bounded.rs` so `process` needs nothing from `probe_exec`.
-//!
-//! Without this test a later change can put an import back and nothing fails.
 //!
 //! The scan is on `use` paths, not on the word `chat`: modules in this crate are
 //! full of identifiers such as `chat_cli_arg_value` and of prose about the chat

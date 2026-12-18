@@ -11,18 +11,11 @@
 //! occupancy (`amd-smi metric --json`, with an amdgpu DRM sysfs fallback that
 //! returns `None` off Linux), and builds the serve-plan low-VRAM warning from it.
 //! `host_gpu_shares_system_memory` says whether the GPU a serve launches on is an
-//! APU part sharing system memory; `serve_cmd.rs` asks it before `serve_recipe.rs`
-//! gives vLLM a smaller default memory reservation, and its doc comment states when
-//! the answer is withheld.
+//! APU part sharing system memory; its doc comment states when the answer is
+//! withheld. `GpuVramUsage` is `pub(crate)` with its fields.
 //!
-//! `dispatch()` in `main.rs` calls `parse_gpu_indices_arg` for the
-//! `Command::EngineServeHttp` arm. `serve_cmd.rs` and `service_launch/spawn.rs`
-//! reach the selection and warning entry points, and `model_fit.rs` and
-//! `diagnose_model.rs` read `GpuVramUsage`, which is `pub(crate)` with its fields
-//! for that reason.
-//!
-//! `device_policy_name`, the `DevicePolicy` display helper, is not here: it stays
-//! in `main.rs` with the other crate-root items several modules use.
+//! `device_policy_name`, the `DevicePolicy` display helper, is not here: it lives
+//! in `main.rs`.
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;

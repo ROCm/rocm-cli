@@ -11,9 +11,8 @@
 //! not ready also ends the command with `rocm_core::NOT_READY_EXIT_CODE` once
 //! the report is printed (`exit_unless_ready`).
 //!
-//! `examine` is `pub(crate)` for `dispatch()` in `main.rs`; the two document
-//! types have no user outside this module and stay private. The `--json`
-//! summary includes the `readiness` object. Both text reports end with the WSL
+//! `examine` is the `pub(crate)` entry point; the two document types are
+//! private to this module. The `--json` summary includes the `readiness` object. Both text reports end with the WSL
 //! note on WSL, then the `Next step:` line.
 
 use anyhow::Result;

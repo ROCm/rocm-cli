@@ -2,15 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The library every first-party app and engine crate shares: host probing and diagnosis,
-//! managed runtimes and service records, and the process, file, download and quoting primitives.
+//! The shared library of the workspace: host probing and diagnosis, managed runtimes and
+//! service records, and the process, file, download and quoting primitives.
 //!
 //! Private modules are reached through re-exports in this file, so callers use
 //! `rocm_core::` paths.
-//! This file itself holds the small primitives that several modules or crates use and no module's
-//! domain owns: the torch-alignment opt-out, the vLLM out-of-memory advice wording, the test work
-//! directory name, `command_failure_detail`, `sanitize_component`, `unix_time_millis` and
-//! `require_nonempty`.
+//! This file itself holds a few small primitives that sit outside any module's domain: the
+//! torch-alignment opt-out, the vLLM out-of-memory advice wording, the test work directory name,
+//! `command_failure_detail`, `sanitize_component`, `unix_time_millis` and `require_nonempty`.
 
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -351,10 +350,9 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`]. xtask reaches `rocm-core` through a normal dependency, and
-/// enabling `test-support` on one would, by Cargo's feature unification, compile the test
-/// support into `rocm` and `rocmd` in any build that includes xtask; the feature is
-/// enabled only from `[dev-dependencies]` entries (see `crates/rocm-core/Cargo.toml`).
+/// [`test_work_dir_from`]. It sits outside the gate because xtask depends on `rocm-core`
+/// normally, and enabling `test-support` through that dependency would, by Cargo's feature
+/// unification, compile the test support into `rocm` and `rocmd` in a build that includes xtask.
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

@@ -7,14 +7,14 @@
 //!
 //! Running each step over the whole workspace whatever the push contained would
 //! make a one-file change in a leaf crate pay for every crate. The
-//! selection is the one CI uses ([`affected::select_with_readers`]): the crates
+//! selection is [`affected::select_with_readers`]'s: the crates
 //! whose files changed plus every crate that transitively depends on them, with
 //! a fall back to the whole workspace for anything that cannot be attributed to
 //! one crate (the lockfile, the root manifest, the toolchain file, workflow
 //! files, a doc an xtask test reads, an unrecognized path), widened with the
 //! crates whose tests read a changed file from outside their own crate
-//! directory ([`crate::cross_crate_reads`]). CI stays the complete gate; this
-//! only makes the local early warning cheaper.
+//! directory ([`crate::cross_crate_reads`]). This only narrows the local
+//! early warning; it is not the complete gate.
 //!
 //! A narrowed step passes `-p` for each selected crate, and Cargo unifies
 //! features across only the packages it builds. A dependency can therefore get
@@ -33,7 +33,7 @@
 //! `PRE_COMMIT_FROM_REF` is the commit the remote already has (the remote
 //! branch tip for an update, the parent of the first unpushed commit for a new
 //! branch) and `PRE_COMMIT_TO_REF` is what is being pushed. With neither, for a
-//! manual run, it diffs `origin/main...HEAD` like `cargo xtask affected` does.
+//! manual run, it diffs `origin/main...HEAD`.
 //! `--base` overrides the from-ref.
 //!
 //! A step that already passed on this exact tree is skipped, and a green run is

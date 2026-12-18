@@ -81,9 +81,8 @@
 //! write the same file are still last-writer-wins. That takes a lock around the
 //! whole sequence, as `config.json` has in [`crate::ConfigLock`].
 //!
-//! New code that replaces a file's contents or swaps a symbolic link goes
-//! through this module rather than a temp-then-rename or temporary-link swap of
-//! its own.
+//! Use this module to replace a file's contents or swap a symbolic link
+//! atomically, in place of a temp-then-rename or temporary-link swap of one's own.
 
 use crate::disk_space;
 use crate::unix_time_millis;

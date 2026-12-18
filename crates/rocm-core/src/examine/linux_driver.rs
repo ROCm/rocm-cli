@@ -6,7 +6,7 @@
 //! them, and Secure Boot.
 //!
 //! It also records which of the groups the render-group fix can name the host's group
-//! database has (`getent group`), which `rocm diagnose` reads to name the groups to add.
+//! database has (`getent group`).
 
 use super::{Device, Examination};
 use crate::probe_exec::{SHORT, read_host_text, read_text, run, which};

@@ -10,11 +10,8 @@
 //! quoted one-line command shown in plans and prompts
 //! (`format_structured_tool_call`).
 //!
-//! A leaf module whose only `crate::` dependency is the leaf `shell_quote.rs`:
-//! `chat.rs`, `tool_policy.rs` and `freeform_planner.rs` all call into it, so
-//! the planner does not have to import `chat` for these helpers. `chat.rs`
-//! re-exports `ensure_flag` and `freeform_planner.rs` re-exports
-//! `format_structured_tool_call`, so other modules reach them under either name.
+//! A leaf module whose only `crate::` dependency is the leaf `shell_quote.rs`, so
+//! a caller such as the planner does not have to import `chat` for these helpers.
 
 use crate::shell_quote::shell_quote;
 use anyhow::{Result, bail};

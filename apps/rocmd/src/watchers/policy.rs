@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The watcher policy: what a watcher does in each mode, and the automation
-//! proposals it queues for review. `pending_proposal_exists` is the one duplicate-proposal
-//! check the thermal-protect and server-recover handlers share.
+//! proposals it queues for review. `pending_proposal_exists` is the duplicate-proposal
+//! check: it reports whether a watcher already has a pending proposal for a service.
 
 use anyhow::Result;
 use rocm_core::{

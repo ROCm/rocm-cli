@@ -5,9 +5,9 @@
 //! The Windows display-adapter inventory: the PowerShell queries, the parsers for
 //! their output, and the assembly of one inventory from several sources.
 //!
-//! `WindowsVideoRead` is the one video-controller answer (every AMD and NVIDIA adapter it
-//! lists) that an inspection shares between the examination's GPU list and this inventory.
-//! The system query's CPU row is the one the CPU reader in `os_facts.rs` takes.
+//! `WindowsVideoRead` holds one video-controller answer (every AMD and NVIDIA adapter it
+//! lists), so one query of it can be handed to more than one reader.
+//! The system query also returns a CPU row.
 
 #[cfg(windows)]
 use super::capture::{capture_optional_command, capture_optional_command_with_timeout};

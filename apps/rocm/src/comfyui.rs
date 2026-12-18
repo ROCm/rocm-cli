@@ -8,16 +8,14 @@
 //! `install`, `process`, `runtime_env` and `source_swap` hold the install, the process
 //! control, the runtime choice and the reinstall's code swap. This module keeps:
 //!
-//! - the manifest and the saved run state, both written atomically. The state is read
-//!   only through `read_saved_state`, whose `SavedRunState` tells an absent, a saved and
-//!   an unparseable state apart, while a failed read is an error.
-//! - the check of ComfyUI's default address (`DefaultAddressCheck`) that `status`, the
-//!   chat's status answer and `stop` share.
+//! - the manifest and the saved run state, both written atomically. `read_saved_state`
+//!   reads the state: its `SavedRunState` tells an absent, a saved and an unparseable
+//!   state apart, while a failed read is an error.
+//! - the check of ComfyUI's default address (`DefaultAddressCheck`).
 //! - the `status`, `logs` and models-path text.
-//! - the GPU check (`probe_comfyui`) and `capture_configured_command`, the one helper
-//!   every command this module captures runs through. It stops a command at a deadline
-//!   chosen per kind of command and reports one that did not finish as an error. The
-//!   `uv` runs of the install do not go through it.
+//! - the GPU check (`probe_comfyui`) and `capture_configured_command`, which runs a
+//!   command and captures its output. It stops a command at a deadline chosen per kind
+//!   of command and reports one that did not finish as an error.
 
 use crate::cli::ComfyuiCommand;
 use crate::cli_audit::record_cli_audit_event;
@@ -1217,11 +1215,8 @@ struct CapturedCommandOutput {
 }
 
 /// Runs `command` to the end with both streams captured, stopping it at
-/// `timeout`. Every command this module captures the output of goes through here,
-/// so the deadline is one change in one place: a command still running at it is an
-/// error ([`CommandTimedOut`]), never an output that reads like success. The `uv`
-/// runs of the install, which stream to the install log, the detached start of the
-/// ComfyUI process on Linux and the `kill` and `taskkill` calls that end it do not.
+/// `timeout`. A command still running at it is an error ([`CommandTimedOut`]),
+/// never an output that reads like success.
 ///
 /// The shared executor stops the child it started and nothing else: a process
 /// that child had started in turn is not ended. A `tasklist` listing and the GPU

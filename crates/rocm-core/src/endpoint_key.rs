@@ -9,9 +9,8 @@
 //! (see [`ensure_public_service_has_endpoint_key`]).
 //!
 //! The guard refuses a service that was launched with `--require-api-key`, or is bound to
-//! a public host ([`is_public_bind_host`]), when it has no usable key. Its caller passes
-//! a [`ServiceStart`] that only words the refusal; the rules are the same for every caller.
-//! It lives in `rocm-core` because `rocmd` must not depend on `rocm`.
+//! a public host ([`is_public_bind_host`]), when it has no usable key. The
+//! [`ServiceStart`] argument only words the refusal; the rules do not depend on it.
 //!
 //! The key is drawn from a CSPRNG — deliberately never derived from
 //! [`crate::service_identity`]'s timestamp-based, guessable

@@ -38,7 +38,7 @@
 //! start of stdout.
 //!
 //! The request and the child's lifetime are not bounded by a timeout: an engine
-//! install legitimately runs for minutes, and no caller sets one. That
+//! install legitimately runs for minutes, and this client takes no timeout. That
 //! holds for the `capabilities` child that goes before an `install` or a
 //! `launch` too, so those requests wait, unbounded, on two children in turn.
 //!

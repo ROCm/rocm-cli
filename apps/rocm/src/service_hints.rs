@@ -5,9 +5,9 @@
 //! The `rocm services <action> <id> --yes` hints for a named service, and the
 //! `rocm logs --service <id>` hints beside them.
 //!
-//! A caller that needs this text calls a function here instead of writing
-//! another `format!`, so the callers cannot drift apart: a hint that names a
-//! command that refuses without `--yes` outside a terminal carries `--yes`. The
+//! Each function builds its hint from the service id and the action, so a hint
+//! that names a command that refuses without `--yes` outside a terminal carries
+//! `--yes`. The
 //! hints are `service_action_hint` (and `service_stop_hint`,
 //! `remote_service_stop_hint`), the forced-removal hint
 //! (`service_forced_remove_hint`, `rocm services remove <id> --force --yes`) and
@@ -19,12 +19,7 @@
 //! are built from — the command (`service_action_command`), the progressive
 //! verb (`service_action_verb`) and the past tense (`service_action_past_tense`)
 //! — plus `sandbox_tool_arg_from_service_tool`, which maps the tool name to its
-//! `SandboxToolArg`. `services_cmd.rs` calls all four: `service_action_approved`
-//! uses `service_action_verb` and `service_action_command`,
-//! `run_approved_service_action_with` uses
-//! `service_action_past_tense` and `sandbox_tool_arg_from_service_tool`, and
-//! `finish_service_action` uses `service_action_past_tense`. `services_text.rs`
-//! reads `service_action_past_tense` from here too.
+//! `SandboxToolArg`.
 //!
 //! The service id goes through [`shell_quote`] here, once, so every hint is a
 //! line whose words are exactly the argv it names: an id that is not a single

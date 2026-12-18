@@ -4,8 +4,7 @@
 
 //! Read Doctor reports out of mail exported from the report mailbox.
 //!
-//! The transport adapter for the rollup, and the only part of it that knows
-//! reports arrive by mail. It turns an exported `.eml` file into the report
+//! The transport adapter for the rollup: it knows reports arrive by mail. It turns an exported `.eml` file into the report
 //! body and nothing else; [`rocm_core::read_report`] decides what the body
 //! says. When reports move to a tracker, this file is what gets replaced.
 //!
@@ -19,12 +18,11 @@
 //! only the JSON value in the body is read. So no other header can leave this
 //! module, whatever a later change prints. The subject does leave it, because it
 //! is what tells a report from other mail; for a report the CLI wrote it, but
-//! the subject of a reply or of unrelated mail is free text, which the caller
-//! prints only on request.
+//! the subject of a reply or of unrelated mail is free text.
 //!
 //! `Date` is the one kept header that is itself sender-identifying: its zone is.
 //! It is kept, despite that, because it is
-//! the only place a report's time is recorded, and the weekly trend needs a time
+//! where a report's time is recorded, and the weekly trend needs a time
 //! axis. It is reduced to the week it falls in inside [`week_of`], which
 //! converts it to UTC, takes the day and then the week, and returns nothing
 //! else. The time of day, the zone and the day itself never leave that function,

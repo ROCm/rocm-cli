@@ -4,11 +4,9 @@
 
 //! Running the `rocm` CLI as a child process and capturing what it printed.
 //!
-//! Both apps run `rocm` as a child — `rocmd`'s sandbox and MCP clusters, and
-//! `rocm`'s chat tool bridge when it replays an approved mutating command — so
-//! both use the spawn wrappers here: [`run_rocm_capture_with_env`] runs the
-//! current executable and [`run_program_capture_with_env`] a program the caller
-//! located, as `rocmd` does. Each returns the shared [`CommandCapture`], which
+//! The spawn wrappers here are [`run_rocm_capture_with_env`], which runs the
+//! current executable, and [`run_program_capture_with_env`], which runs a program
+//! the caller located. Each returns the shared [`CommandCapture`], which
 //! [`crate::command_capture_text`] formats.
 //!
 //! The bounded-execution half — draining both pipes, the deadline, quoting a

@@ -5,9 +5,8 @@
 //! llama.cpp backend discovery and selection for the Lemonade engine: ask `lemonade backends`
 //! what the host supports, pick the best GPU backend, install it and find its `llama-server`.
 //!
-//! Installing goes through `backend_install`. `find_llama_server_binary_for_backend` is also
-//! what the crate root's backend test run resolves to probe a backend before a serve. Only
-//! GPU backends are candidates (`LLAMACPP_BACKEND_PRIORITY`): selection never picks `cpu`.
+//! Installing goes through `backend_install`. Only GPU backends are candidates
+//! (`LLAMACPP_BACKEND_PRIORITY`): selection never picks `cpu`.
 
 use anyhow::{Context, Result, bail};
 use std::fs;

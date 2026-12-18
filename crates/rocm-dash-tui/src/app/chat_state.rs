@@ -8,18 +8,16 @@
 //!
 //! The liveness half folds two sources into one rule
 //! ([`AppState::chat_endpoint_health`]): what the managed-instance registry
-//! reports, and the answer to asking the endpoint itself, which is the only
-//! evidence available for an endpoint the registry never registered. The
+//! reports, and the answer to asking the endpoint itself, which is what
+//! decides for an endpoint the registry never registered. The
 //! asking happens in `event_loop`; everything here stays I/O-free.
 //!
-//! `refuse_dispatch_if_endpoint_down` is the one guard every site that raises the
-//! `chat_dispatch` edge goes through (`submit_chat`, the `/chat` passthrough in
-//! `app/slash.rs`, and the tool-approval follow-up in `app/tool_approval.rs`),
-//! because the drain behind that edge has no liveness check of its own.
+//! `refuse_dispatch_if_endpoint_down` is the liveness guard in front of the
+//! `chat_dispatch` edge: it refuses with a transcript line instead of raising the
+//! edge while the endpoint cannot answer.
 //!
-//! A further `impl AppState` block of the reducer in `app/mod.rs`. Distinct from
-//! `app/chat.rs`, which holds the chat-config and agent-factory free functions
-//! this state calls into.
+//! A further `impl AppState` block of the reducer in `app/mod.rs`. The chat-config
+//! and agent-factory free functions this state calls into are in `app/chat.rs`.
 
 use rocm_dash_core::metrics::InstanceStatus;
 

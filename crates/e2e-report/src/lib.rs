@@ -8,8 +8,8 @@
 //! `e2e-cucumber` test harness and `xtask` can depend on it without pulling the
 //! harness's heavy tree (cucumber/axum/reqwest/tokio) into `xtask`.
 //!
-//! The modules are private: consumers reach the crate only through the re-exports
-//! and constants in this file.
+//! The modules are private; the crate's public surface is the re-exports and
+//! constants in this file.
 
 mod command_coverage;
 mod components;

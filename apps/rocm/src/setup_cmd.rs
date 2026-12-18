@@ -8,12 +8,9 @@
 //! prompt state (`reset_setup_prompt_state`).
 //!
 //! `SetupCommand`, the clap enum `setup` matches on, lives in `cli/subcommands.rs`
-//! with the other subcommand enums. `dispatch()` calls `setup` through the
-//! re-import `use crate::setup_cmd::{...};`, and `chat/mcp_bridge.rs`'s read-only
-//! handling of `rocm setup` and `rocm setup status` reaches
-//! `render_setup_status_text` as `crate::render_setup_status_text` through the
-//! same re-import; both are `pub(crate)`. `reset_setup_prompt_state` has no
-//! caller outside this module and stays private.
+//! with the other subcommand enums. `setup` and `render_setup_status_text` are
+//! `pub(crate)`, re-imported in `main.rs` as `use crate::setup_cmd::{...};`.
+//! `reset_setup_prompt_state` is private.
 //!
 //! The regression tests live in this module's own `mod tests`, reaching the
 //! shared `test_paths` fixture through `crate::tests::` and

@@ -6,7 +6,7 @@
 //! fetches from.
 //!
 //! The manifest's "Runtime-Downloaded Assets" section is hand-written, so
-//! nothing but this test ties it to the code: a host the code fetches from but
+//! this test ties it to the code: a host the code fetches from but
 //! the manifest omits would leave that download's integrity invisible to anyone
 //! reading the manifest. The generated Cargo table is checked by `cargo xtask
 //! manifest --check`; this is the same kind of check for the prose section.

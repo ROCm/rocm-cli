@@ -5,10 +5,10 @@
 //! How `rocmd` talks to an engine and threads a service's endpoint key into its children.
 //!
 //! `engine_request` runs the stdio client `rocm-engine-protocol` shares with `rocm`, against
-//! `__engine-stdio <engine>` on the `rocm` binary that `DaemonHost::rocm_binary` finds, since
-//! that command is `rocm`'s alone. The healthcheck readiness checks and the endpoint-key helpers
-//! live here too: `usable_endpoint_key_file` is the one answer to which usable key file a service
-//! has, and `has_usable_endpoint_key` derives from it. The guard that refuses to respawn a
+//! `__engine-stdio <engine>` on the `rocm` binary that `DaemonHost::rocm_binary` finds. The
+//! healthcheck readiness checks and the endpoint-key helpers live here too:
+//! `usable_endpoint_key_file` answers which usable key file a service has, and
+//! `has_usable_endpoint_key` derives from it. The guard that refuses to respawn a
 //! service that needs a key and has none is not here; it is `rocm_core`'s
 //! `ensure_public_service_has_endpoint_key`.
 

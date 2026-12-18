@@ -6,8 +6,7 @@
 //! component versions, per-scenario expectations), the `commands.jsonl` record
 //! of `rocm` invocations and the `queue-hardware.json` record of the worker that
 //! took a pull request's queue lane, all read from beside a platform's
-//! `report.json`. A leaf of `consolidated`: it imports nothing from the parent
-//! module. `platform.json` also carries the per-lane `gfx_target` and package
+//! `report.json`. `platform.json` also carries the per-lane `gfx_target` and package
 //! `source` that [`PlatformVersions::provenance`] formats.
 
 use std::path::Path;

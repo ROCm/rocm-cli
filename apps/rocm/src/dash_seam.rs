@@ -11,9 +11,8 @@
 //! engine functions. Plain data in/out only — no dash internals leak here.
 //!
 //! A failed call is reported through `failure_text`, which keeps the whole chain of
-//! causes. `execute_model_call`, which the dashboard agent's tools use, puts
-//! `tool_policy.rs`'s `validate_model_chosen_tool_call` in front of `execute`, which
-//! the operator's slash commands use.
+//! causes. `execute_model_call` puts `tool_policy.rs`'s
+//! `validate_model_chosen_tool_call` in front of `execute`.
 
 use rocm_core::AppPaths;
 use rocm_dash_tui::tool_exec::{ApprovalIntent, RocmToolExecutor, RocmToolOutcome};

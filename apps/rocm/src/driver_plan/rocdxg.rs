@@ -11,9 +11,8 @@
 //! (`ROCDXG_STAGING_DIR`) before it is installed.
 //!
 //! A child of `driver_plan.rs`: it builds the plan with the model, the command
-//! helper and the version-template resolver that stay in the parent, and the
-//! parent re-exports `wsl_rocdxg_driver_plan` and calls it from its per-distro
-//! builder. It also reads `truthy_env` from `therock.rs`.
+//! helper and the version-template resolver that stay in the parent. It also
+//! reads `truthy_env` from `therock.rs`.
 
 use super::{
     DriverCommandPhase, DriverInstallPlan, PrivilegeEscalation, driver_command,

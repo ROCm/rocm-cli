@@ -19,9 +19,8 @@
 //!
 //! Also here: the text-to-image workflow the scenario submits, the bounds of the
 //! checkpoint download (`CHECKPOINT_DOWNLOAD`, handed to the shared downloader by the
-//! steps because `rocm-core` is only a dev-dependency of this crate), `run_logs_in`
-//! (the `start-*.log` files a `start` saved, which `comfyui-25` expects to be none
-//! after a GPU check that never finishes) and `check_examine_result`, which requires
+//! steps because `rocm-core` is a dev-dependency of this crate), `run_logs_in`
+//! (the `start-*.log` files a `start` saved) and `check_examine_result`, which requires
 //! one of the product's two `rocm examine` result lines.
 
 use std::path::{Path, PathBuf};

@@ -9,12 +9,8 @@
 //! `telemetry_policy_summary` for its telemetry line).
 //!
 //! `ConfigCommand`, the clap enum the handler matches on, is defined in
-//! `cli/subcommands.rs`, and `dispatch()` calls `config` through the re-import
-//! `use crate::config_cmd::{...};` in `main.rs`. `render_config_text` is also
-//! `pub(crate)`: `chat/mcp_bridge.rs`'s read-only handling of `rocm config show` reaches
-//! it as `crate::render_config_text` through that re-import.
-//! `read_provider_key_from_user` and `telemetry_policy_summary` have no caller outside
-//! this module and stay private.
+//! `cli/subcommands.rs`. `config` and `render_config_text` are `pub(crate)`;
+//! `read_provider_key_from_user` and `telemetry_policy_summary` are private.
 //!
 //! The two `render_config_text` regression tests live in this module's own
 //! `mod tests`, reaching the shared `test_paths` fixture through

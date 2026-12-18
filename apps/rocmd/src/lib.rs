@@ -5,11 +5,10 @@
 //! Crate root of `rocmd`, the background daemon, and the library `rocm daemon` embeds.
 //!
 //! The entry points are `run_bin_cli`, `run_from_args` and `parse_args`, re-exported from `cli`,
-//! and `rocm_command_is_read_only`. `parse_args` is exported for `rocm`'s test-only
-//! `advised_commands` module, which checks the `rocmd` commands `rocm` advises with it.
-//! `rocm_command_is_read_only` is exported for `rocm`'s `tool_policy` tests, which ask it, for
-//! every command in `rocm`'s clap tree, whether the daemon agrees with the chat classifier;
-//! `rocmd` cannot see that tree, since it must not depend on `rocm`.
+//! and `rocm_command_is_read_only`. `parse_args` parses a `rocmd` command line with the real
+//! tree and runs nothing; `rocm_command_is_read_only` reports whether the daemon treats a `rocm`
+//! command as read-only. `rocmd` must not depend on `rocm`, so a `rocm` command is passed to
+//! it as an argument rather than looked up in `rocm`'s tree.
 
 #![allow(clippy::items_after_test_module)]
 

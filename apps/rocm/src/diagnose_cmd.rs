@@ -9,11 +9,10 @@
 //! which acts on a delivery decision with an injected `Opener`, and
 //! `established_entry` picks the catalog entry a report names.
 //!
-//! `diagnose` and `fix` are `pub(crate)` for `dispatch()` in `main.rs`.
+//! `diagnose` and `fix` are `pub(crate)`.
 //! `SymptomQuery` carries the `--symptom` text and the `--engine` it came from
 //! into `diagnose`. `probe_this_host` is the examination `rocm diagnose`
-//! (without `--python`) reasons over; `therock/no_gpu_cause.rs` calls it too, so
-//! the no-GPU refusals cannot rank differently from the command they name.
+//! (without `--python`) reasons over.
 //!
 //! `--model` carries the GGUF estimate's flags (`diagnose_model.rs`), and its
 //! verdict comes from `model_fit.rs`'s `assess_model_on_this_host`. `--report`

@@ -15,9 +15,7 @@
 //!
 //! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
 //! and it refuses a plan with a protected root on its own. It also checks each
-//! entry again before removing it, from the plan's `PlannedAs` and `entry_path`;
-//! `uninstall_plan.rs` in turn calls back here to plan the PATH changes and to
-//! render the parts of the review only uninstall has.
+//! entry again before removing it, from the plan's `PlannedAs` and `entry_path`.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;

@@ -4,11 +4,10 @@
 
 //! Shared workspace-path resolution for the repository tasks.
 //!
-//! Several subcommands need to answer the same questions — where is the
+//! A repository task needs to answer the same few questions — where is the
 //! workspace root, which `target/` directory is active, where do the built
-//! release binaries land, and what is a binary's platform file name. A task uses
-//! these functions rather than recomputing the answers, so there is a single
-//! definition that honors `CARGO_TARGET_DIR`, an optional cross-compilation
+//! release binaries land, and what is a binary's platform file name. These
+//! functions are the definition of those answers, and honor `CARGO_TARGET_DIR`, an optional cross-compilation
 //! target triple, and the platform executable suffix.
 //!
 //! Each function that reads an environment variable is a thin wrapper over a

@@ -8,7 +8,7 @@
 //! signals the diagnosis catalog reasons over and serializes them as the
 //! **Examination** JSON document (`rocm examine --json`). The field names and
 //! shapes mirror `examine.py`'s, plus a few CLI-only additions such as `status` and
-//! `wsl`, so the catalog consumes the CLI's output unchanged.
+//! `wsl`.
 //!
 //! This file holds the document types and `Examination::probe`, which runs the
 //! probes in order. The probes live in child modules: `linux_gpus` (Linux GPU

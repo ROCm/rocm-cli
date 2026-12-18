@@ -9,9 +9,8 @@
 //! and so is already net of firmware reservations such as an integrated GPU's
 //! BIOS carve-out. It is not the RAM installed on the board.
 //!
-//! The kernel release and the CPU model and vendor each have one reader here, which the
-//! examination (`Examination::probe`) also calls where it records the same fact, so the
-//! two stacks read one value: [`detect_kernel_version`] and [`CpuFacts`].
+//! The kernel release is read by [`detect_kernel_version`] and the CPU model and vendor by
+//! [`CpuFacts`].
 
 use super::capture::{
     OPTIONAL_COMMAND_TIMEOUT, capture_optional_command, capture_optional_command_with_timeout,

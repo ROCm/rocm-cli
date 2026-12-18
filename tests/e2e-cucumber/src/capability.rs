@@ -33,9 +33,9 @@
 //! failed, non-zero exit, no output, still running at its deadline, or output left
 //! open after exit). [`serve_target`] names the model,
 //! engine and ready substring a GPU serve precondition uses, and panics for an engine
-//! it has no target for rather than serving another one. [`output_within`], the
+//! it has no target for rather than serving another one. [`output_within`] is the
 //! bounded run behind the probes (kill and reap at a deadline, keep stderr and exit
-//! status), is shared with the `serve_log` holder probes and `host_state`'s `ps`.
+//! status).
 
 use std::sync::OnceLock;
 

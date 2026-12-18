@@ -13,10 +13,9 @@
 //! have actually exited within a bounded grace period, escalating to `SIGKILL`
 //! only when the caller opts into a forced stop.
 //!
-//! [`terminate_recorded_service_pids`] is the one managed-stop routine: it walks the
-//! processes a service record names and returns one [`RecordedPidStop`] per PID.
-//! `rocm services stop` and `rocmd`'s managed-service stop both call it, and each
-//! clears the record's recorded processes only once every one is confirmed gone.
+//! [`terminate_recorded_service_pids`] walks the processes a service record names and
+//! returns one [`RecordedPidStop`] per PID, so a caller can clear the record's recorded
+//! processes only once every one is confirmed gone.
 
 use std::time::{Duration, Instant};
 
