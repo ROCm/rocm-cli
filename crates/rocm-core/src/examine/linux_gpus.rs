@@ -143,12 +143,18 @@ pub(super) fn is_lspci_gpu_line(line: &str) -> bool {
 }
 
 pub(super) fn probe_gpus_lspci(e: &mut Examination) {
-    if !which("lspci") {
+    probe_gpus_lspci_with(e, "lspci", MEDIUM);
+}
+
+/// [`probe_gpus_lspci`] with the program and its limit passed in, so a test runs
+/// a stand-in program and a limit it can wait out.
+fn probe_gpus_lspci_with(e: &mut Examination, program: &str, timeout: Duration) {
+    if !which(program) {
         e.probe_failures
             .push("lspci not found; cannot enumerate PCI GPUs".to_owned());
         return;
     }
-    let capture = run("lspci", &["-nn", "-D"], MEDIUM);
+    let capture = run(program, &["-nn", "-D"], timeout);
     if !capture.succeeded() {
         e.probe_failures
             .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
@@ -344,13 +350,19 @@ fn gpu_name_is_unknown(name: &str) -> bool {
 }
 
 fn probe_gpus_rocminfo(e: &mut Examination) {
-    if !which("rocminfo") {
+    probe_gpus_rocminfo_with(e, "rocminfo", Duration::from_secs(15));
+}
+
+/// [`probe_gpus_rocminfo`] with the program and its limit passed in, for the
+/// reason [`probe_gpus_lspci_with`] is.
+fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duration) {
+    if !which(program) {
         e.rocminfo_present = false;
         e.rocminfo_status = "missing".to_owned();
         return;
     }
     e.rocminfo_present = true;
-    let capture = run("rocminfo", &[], Duration::from_secs(15));
+    let capture = run(program, &[], timeout);
     if !capture.succeeded() {
         let merged = format!("{}\n{}", capture.stdout, capture.stderr).to_lowercase();
         e.rocminfo_status = if merged.contains("rock module is not loaded") {
@@ -3552,5 +3564,140 @@ mod tests {
             notes[0].contains("more rocminfo readings at this address than listed GPUs"),
             "{notes:?}"
         );
+    }
+}
+
+/// What the `lspci` and `rocminfo` probes make of each way their program can end,
+/// run through the real executor against stand-in programs.
+#[cfg(all(test, unix))]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::fake_executable::write_fake_executable;
+    use std::path::PathBuf;
+
+    const LSPCI_ROW: &str = "0000:c3:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX] [1002:744c] (rev c8)";
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    /// The ways a probe's program can end, as the stand-in's script.
+    enum Ending {
+        Missing,
+        PrintsThenExits(i32),
+        PrintsThenHangs,
+        PrintsThenExitsLeavingAWriter,
+    }
+
+    /// Plant the stand-in for `ending` that prints `text` first, and return its
+    /// directory (to keep it alive) and its absolute path.
+    fn plant(ending: &Ending, text: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path: PathBuf = dir.path().join("probe");
+        let script = match ending {
+            Ending::Missing => String::new(),
+            Ending::PrintsThenExits(code) => {
+                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexit {code}\n")
+            }
+            Ending::PrintsThenHangs => {
+                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexec sleep 30\n")
+            }
+            // A descendant that keeps writing after the program exited 0: the
+            // executor stops waiting for it once its grace ends.
+            Ending::PrintsThenExitsLeavingAWriter => {
+                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\n(sleep 2; echo late) &\nexit 0\n")
+            }
+        };
+        if !matches!(ending, Ending::Missing) {
+            write_fake_executable(&path, script).expect("plant stand-in");
+        }
+        let program = path.display().to_string();
+        (dir, program)
+    }
+
+    fn lspci(ending: &Ending) -> Examination {
+        let (_dir, program) = plant(ending, LSPCI_ROW);
+        let mut e = Examination::default();
+        probe_gpus_lspci_with(&mut e, &program, LIMIT);
+        e
+    }
+
+    fn rocminfo(ending: &Ending, text: &str) -> Examination {
+        let (_dir, program) = plant(ending, text);
+        let mut e = Examination::default();
+        probe_gpus_rocminfo_with(&mut e, &program, LIMIT);
+        e
+    }
+
+    #[test]
+    fn lspci_that_is_not_installed_is_a_probe_failure() {
+        let e = lspci(&Ending::Missing);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci not found; cannot enumerate PCI GPUs"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_that_exits_non_zero_is_a_probe_failure_that_lists_nothing() {
+        let e = lspci(&Ending::PrintsThenExits(3));
+        assert_eq!(
+            e.probe_failures,
+            ["lspci returned non-zero; PCI enumeration incomplete"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_that_times_out_reads_as_one_that_returned_non_zero() {
+        // The gap this pins: nothing in the entry says the run was cut off.
+        let e = lspci(&Ending::PrintsThenHangs);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci returned non-zero; PCI enumeration incomplete"]
+        );
+    }
+
+    #[test]
+    fn lspci_that_exits_zero_with_a_writer_left_behind_lists_the_gpu_and_says_nothing() {
+        // The gap this pins: the listing may be short and nothing says so.
+        let e = lspci(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.gpus.len(), 1, "{:#?}", e.gpus);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn rocminfo_that_is_not_installed_reads_as_missing() {
+        let e = rocminfo(&Ending::Missing, "");
+        assert!(!e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "missing");
+    }
+
+    #[test]
+    fn rocminfo_that_exits_non_zero_reports_its_code() {
+        let e = rocminfo(&Ending::PrintsThenExits(3), "boom");
+        assert!(e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "error rc=3");
+    }
+
+    #[test]
+    fn rocminfo_that_says_the_module_is_not_loaded_reads_as_not_loaded() {
+        let e = rocminfo(&Ending::PrintsThenExits(1), "ROCk module is NOT loaded");
+        assert_eq!(e.rocminfo_status, "not-loaded");
+    }
+
+    #[test]
+    fn rocminfo_that_times_out_reads_as_error_rc_124() {
+        // The gap this pins: a run that was cut off reads as one that exited 124.
+        let e = rocminfo(&Ending::PrintsThenHangs, "");
+        assert_eq!(e.rocminfo_status, "error rc=124");
+    }
+
+    #[test]
+    fn rocminfo_that_exits_zero_with_a_writer_left_behind_is_ok_and_says_nothing() {
+        // The gap this pins: the agent list may be short and nothing says so.
+        let e = rocminfo(&Ending::PrintsThenExitsLeavingAWriter, "");
+        assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
 }
