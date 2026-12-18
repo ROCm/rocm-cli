@@ -389,6 +389,18 @@ fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duratio
     }
     e.rocminfo_present = true;
     let capture = run(program, &[], timeout);
+    if capture.outcome == CommandOutcome::TimedOut {
+        // Its own status and a failure, unlike the other endings below: reading
+        // a timeout as `error rc=124` named an exit code the run never had. Only
+        // `not-loaded` is read by another module (`diagnose/linux.rs`), so a new
+        // value changes no verdict.
+        e.rocminfo_status = "timed-out".to_owned();
+        e.probe_failures.push(format!(
+            "rocminfo timed out after {} s; GPU agents not listed",
+            timeout.as_secs()
+        ));
+        return;
+    }
     if !capture.succeeded() {
         let merged = format!("{}\n{}", capture.stdout, capture.stderr).to_lowercase();
         e.rocminfo_status = if merged.contains("rock module is not loaded") {
@@ -402,6 +414,13 @@ fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duratio
         return;
     }
     e.rocminfo_status = "ok".to_owned();
+    // The agents it did list are used; the shortfall is a note and not a failure,
+    // for the reason `probe_gpus_lspci_with` gives.
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "rocminfo output may be incomplete ({why}); a GPU agent may be missing from the list"
+        ));
+    }
     apply_rocminfo_gpu_agents(e, &capture.stdout);
 }
 
@@ -3766,18 +3785,41 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
-    fn rocminfo_that_times_out_reads_as_error_rc_124() {
-        // The gap this pins: a run that was cut off reads as one that exited 124.
+    fn rocminfo_that_times_out_says_so_in_its_status_and_as_a_failure() {
         let e = rocminfo(&Ending::PrintsThenHangs, "");
-        assert_eq!(e.rocminfo_status, "error rc=124");
+        assert!(e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 1 s; GPU agents not listed"]
+        );
     }
 
     #[test]
-    fn rocminfo_that_exits_zero_with_a_writer_left_behind_is_ok_and_says_nothing() {
-        // The gap this pins: the agent list may be short and nothing says so.
+    fn rocminfo_that_exits_non_zero_is_not_a_probe_failure() {
+        // Only a timeout is one: `error rc=N` and its siblings stay a status.
+        let e = rocminfo(&Ending::PrintsThenExits(3), "boom");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn rocminfo_that_exits_zero_with_a_writer_left_behind_is_ok_with_a_note() {
         let e = rocminfo(&Ending::PrintsThenExitsLeavingAWriter, "");
         assert_eq!(e.rocminfo_status, "ok");
-        assert!(e.notes.is_empty(), "{:?}", e.notes);
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("rocminfo output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn rocminfo_that_exits_zero_with_a_whole_listing_has_no_note() {
+        let e = rocminfo(&Ending::PrintsThenExits(0), "");
+        assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
     }
 }
