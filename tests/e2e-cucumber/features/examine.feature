@@ -1614,3 +1614,15 @@ Feature: GPU detection and system inspection
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too
+
+  # `lspci` is the one probe that lists a machine's GPUs, and a hung one used to
+  # be recorded as "returned non-zero", an exit it never made. The stand-in
+  # never answers, so the run lasts the probe's own limit (a few seconds), and
+  # the inspection must name the timeout. A slow `lspci` that exits 0 is
+  # `examine-48`'s; the other probes (rocminfo, the framework probes) are covered
+  # by unit tests, because a scenario for each would wait out its limit again.
+  @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-121 - A PCI listing tool that never answers is reported as having timed out
+    Given a machine whose lspci never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection reports that lspci timed out and not that it returned non-zero

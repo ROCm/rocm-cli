@@ -4,6 +4,7 @@
 
 //! The framework probes: PyTorch (through the active runtime, a project
 //! environment the user named, or `PATH`) and llama.cpp.
+//! A probe run that timed out or whose output may be short is noted as such.
 
 use super::{Examination, FrameworkProbe};
 use crate::command_capture::{CommandCapture, CommandOutcome};

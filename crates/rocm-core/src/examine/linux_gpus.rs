@@ -5,6 +5,7 @@
 //! Linux GPU enumeration: the `lspci` scan, the `rocminfo` agents, the sysfs
 //! fallback and the kernel topology that reconciles them, plus the marketing-name
 //! and APU classification they share.
+//! An `lspci` or `rocminfo` run that timed out or came back short is reported as such.
 
 use super::{Examination, Gpu};
 use crate::command_capture::CommandOutcome;
@@ -3614,7 +3615,9 @@ mod tests {
 
 /// What the `lspci` and `rocminfo` probes make of each way their program can end,
 /// run through the real executor against stand-in programs.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
 mod fact_probe_outcome_tests {
     use super::*;
     use crate::fake_executable::write_fake_executable;
