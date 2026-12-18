@@ -72,6 +72,7 @@ pub mod report;
 pub mod report_delivery;
 pub mod report_rollup;
 pub mod report_trend;
+mod rocm_capture;
 pub mod rocm_install;
 pub mod runtime;
 pub mod runtime_rocdxg;
@@ -113,10 +114,7 @@ pub use binary_paths::{
     daemon_binary_path, engine_binary_path, sibling_binary_path, sibling_binary_path_from,
 };
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
-pub use command_capture::{
-    CommandCapture, CommandOutcome, command_capture_text, run_program_capture_with_env,
-    run_rocm_capture_with_env,
-};
+pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
     AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
     DashboardDaemonConfig, DashboardTuiConfig, EngineUserConfig, ManagedToolConfig,
@@ -270,6 +268,7 @@ pub use report_trend::{
     RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
     Week as ReportWeek,
 };
+pub use rocm_capture::{run_program_capture_with_env, run_rocm_capture_with_env};
 pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
