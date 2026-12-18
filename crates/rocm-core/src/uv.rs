@@ -939,7 +939,9 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_uv_release_overrides_the_pin_and_latest_is_still_available() {
+    fn the_default_uv_release_is_an_exact_pin_and_a_chosen_release_overrides_it() {
+        assert_ne!(resolve_uv_version(None), "latest");
+        assert_eq!(resolve_uv_version(None), DEFAULT_UV_VERSION);
         assert_eq!(resolve_uv_version(Some(" 0.8.4 ")), "0.8.4");
         assert_eq!(resolve_uv_version(Some("latest")), "latest");
     }
