@@ -70,8 +70,8 @@ Feature: Stopping a managed service
     Given a managed server whose recorded process is running
     When the daemon's stop_server tool stops that server
     Then the tool reports the server stopped, naming the process it stopped
-    And the service's log notes that rocmd requested the stop
     And the tool asked the engine to stop and the engine answered
+    And the service's log notes that rocmd requested the stop
     And the recorded process is no longer running
     And the server's record reads stopped and names no process
     And the server's endpoint key file is gone
@@ -351,6 +351,7 @@ Feature: Stopping a managed service
     Then the CLI refuses the restart because approval in advance is required outside a terminal
     And the refusal names the command that restarts it with approval given
     And the service record on disk is not marked stopped
+    And the server is still listed as running
 
   # A stop is asked for in the manifest (`stop_requested_unix_ms`) and also in the
   # service's own log, beside the engine's output. A reader of that log alone,
@@ -365,4 +366,3 @@ Feature: Stopping a managed service
     When the user stops it with --yes
     Then the CLI reports the service as stopped
     And the service's log notes that rocm requested the stop
-    And the server is still listed as running
