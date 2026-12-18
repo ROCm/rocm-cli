@@ -50,7 +50,7 @@ prek install -t pre-push    # heavier checks on push (clippy + tests of the crat
 
 `prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes (the `license-headers` hook is the exception: its comment in `.pre-commit-config.yaml` says what it does without `hawkeye`). A hook that can skip is `verbose`, so the reason it skipped prints under its `Passed` line.
 
-`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set.
+`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set. Most hooks that run a repository check call `cargo hooks <command>`; the comment on the `hooks` alias in `.cargo/config.toml` says what that is, and `cargo xtask <command>` runs the same checks.
 
 The pre-push hooks check only the crates your push affects, selected the way CI's `cargo xtask affected` does, and skip a step that already passed on the same tree. Each step prints the scope it chose and why, or why it skipped. The module docs of `xtask/src/prepush.rs` and `xtask/src/prepush_stamp.rs` say how. To see what a push would check without compiling anything (the steps are `clippy`, `clippy-e2e`, and `test`), run:
 

@@ -16,7 +16,13 @@
 //! pure `*_from` core that takes the resolved override as a parameter, so the
 //! resolution logic is unit-testable without mutating process-global state
 //! (which is `unsafe` under edition 2024 and denied workspace-wide).
+//!
+//! `xtask-hooks` compiles this file without the `full` feature (see
+//! `hook_commands.rs`), and only the workspace root and `cargo metadata` helpers
+//! are used there. The target-directory and binary-name helpers serve commands
+//! that exist only in `full` builds, so they are gated to match.
 
+#[cfg(feature = "full")]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,11 +55,13 @@ pub fn workspace_root() -> Result<PathBuf> {
 
 /// Active cargo target directory: `CARGO_TARGET_DIR` if set, otherwise
 /// `<root>/target`. A relative override is resolved against `root`.
+#[cfg(feature = "full")]
 pub fn target_dir(root: &Path) -> PathBuf {
     target_dir_from(root, std::env::var_os("CARGO_TARGET_DIR"))
 }
 
 /// Pure core of [`target_dir`]: resolve against an explicit override value.
+#[cfg(feature = "full")]
 fn target_dir_from(root: &Path, cargo_target_dir: Option<OsString>) -> PathBuf {
     match cargo_target_dir {
         Some(dir) => {
@@ -74,6 +82,7 @@ fn target_dir_from(root: &Path, cargo_target_dir: Option<OsString>) -> PathBuf {
 /// `root`). Otherwise it is `<target-dir>/release`, and when `target_triple` is
 /// supplied — as cross-platform release/nightly builds do — the triple segment
 /// is inserted (`<target-dir>/<triple>/release`) to match cargo's layout.
+#[cfg(feature = "full")]
 pub fn release_binary_dir(root: &Path, target_triple: Option<&str>) -> PathBuf {
     release_binary_dir_from(
         root,
@@ -84,6 +93,7 @@ pub fn release_binary_dir(root: &Path, target_triple: Option<&str>) -> PathBuf {
 }
 
 /// Pure core of [`release_binary_dir`]: resolve against explicit override values.
+#[cfg(feature = "full")]
 fn release_binary_dir_from(
     root: &Path,
     target_triple: Option<&str>,
@@ -106,6 +116,7 @@ fn release_binary_dir_from(
 }
 
 /// A binary's platform file name (`rocm` on Unix, `rocm.exe` on Windows).
+#[cfg(feature = "full")]
 pub fn binary_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }

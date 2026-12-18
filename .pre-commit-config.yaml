@@ -31,13 +31,22 @@ default_install_hook_types: [pre-commit, pre-push]
 #            rewritten while another hook reads it and prek can say which hook
 #            changed one
 #   100      the read-only checks, one group: each only reads the tree, so they
-#            run together and the group takes about as long as its slowest check
+#            run together and, once `xtask-hooks` is built, the group takes about
+#            as long as its slowest check
 #   200-420  hooks that compile and test, or rewrite a generated file, one
 #            priority each (the pre-push cargo steps are the last)
 # Only a hook that never writes to the tree may share a priority. The test
 # `every_hook_sets_a_priority_and_only_read_only_hooks_share_one` in
 # xtask/src/workflow_contract.rs holds that, and lists the hooks it counts as
 # read-only: a new hook is treated as one that writes until it is added there.
+#
+# Commands. A hook that runs a repository check calls `cargo hooks <command>`, the
+# `xtask-hooks` binary built without `rocm-core` (the `hooks` alias in
+# .cargo/config.toml says why), so a change to `rocm-core` does not rebuild it before
+# the first hook can start. `cargo-catalog` and the pre-push cargo steps need
+# `rocm-core` and run through `cargo xtask`. The test
+# `hooks_run_the_commands_both_binaries_share_through_the_slim_one` in
+# xtask/src/workflow_contract.rs holds that.
 
 # Vendored sources are checked into third_party/ and must not be reformatted or
 # linted by our hooks.
@@ -96,7 +105,7 @@ repos:
     hooks:
       - id: commit-signing-configured
         name: commit signing configured
-        entry: cargo xtask verify-commits --check-config
+        entry: cargo hooks verify-commits --check-config
         language: system
         pass_filenames: false
         stages: [pre-commit]
@@ -104,7 +113,7 @@ repos:
         priority: 100
       - id: verify-commits
         name: verify commits are signed and signed-off
-        entry: cargo xtask verify-commits
+        entry: cargo hooks verify-commits
         language: system
         pass_filenames: false
         stages: [pre-push]
@@ -150,7 +159,7 @@ repos:
     hooks:
       - id: lychee
         name: markdown links resolve (lychee)
-        entry: cargo xtask lychee --if-available
+        entry: cargo hooks lychee --if-available
         language: system
         verbose: true # surfaces the skip/version warnings
         # A rename or deletion anywhere can break a link without touching any
@@ -174,12 +183,12 @@ repos:
     hooks:
       - id: architecture-doc
         name: every source file is in docs/architecture.md
-        entry: cargo xtask check-architecture-doc
+        entry: cargo hooks check-architecture-doc
         language: system
         always_run: true
         pass_filenames: false
         stages: [pre-commit, pre-push]
-        groups: [local-tools] # runs in the `clippy` CI job (compiles xtask)
+        groups: [local-tools] # runs in the `clippy` CI job (compiles the hook binary)
         priority: 100
 
   # E2E scenario naming: the `<key>-<NN>` scenario names and `@id:` tags in the
@@ -296,7 +305,7 @@ repos:
         # that fails to parse is reported as a ParseError). `run` in
         # xtask/src/powershell.rs says when it skips instead.
         # On CI the dedicated `powershell-lint` job runs this under both editions.
-        entry: cargo xtask powershell-lint
+        entry: cargo hooks powershell-lint
         language: system
         files: \.ps1$
         verbose: true # shows why it skipped
@@ -320,12 +329,12 @@ repos:
     hooks:
       - id: cargo-manifest
         name: MANIFEST.md dependency table is current
-        entry: cargo xtask manifest
+        entry: cargo hooks manifest
         language: system
         files: '^((.*/)?Cargo\.(toml|lock)|xtask/.*|MANIFEST\.md)$'
         pass_filenames: false
         stages: [pre-commit]
-        groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        groups: [local-tools] # compiles the hook binary; CI covers it in the `clippy` job
         priority: 300
       - id: cargo-catalog
         name: Published Doctor catalog is current
@@ -354,12 +363,12 @@ repos:
         # over-limit file is split across several commits (CI only sees the final
         # state). Do the split in one commit, or commit the intermediate steps with
         # `SKIP=cargo-module-size git commit ...`.
-        entry: cargo xtask check-module-size
+        entry: cargo hooks check-module-size
         language: system
         types: [rust]
         pass_filenames: false
         stages: [pre-commit]
-        groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        groups: [local-tools] # compiles the hook binary; CI covers it in the `clippy` job
         priority: 100
       - id: cargo-duplicate-helpers
         name: Helper functions are not duplicated beyond duplicate-helpers.toml
@@ -378,12 +387,12 @@ repos:
         # steps with `SKIP=cargo-duplicate-helpers git commit ...`. Its file walk is
         # the module-size check's, so a `.rs` file under a crate's `src/` that no
         # `mod` declares fails it too, with that check's wording.
-        entry: cargo xtask check-duplicate-helpers
+        entry: cargo hooks check-duplicate-helpers
         language: system
         files: '^(.*\.rs|duplicate-helpers\.toml)$'
         pass_filenames: false
         stages: [pre-commit]
-        groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        groups: [local-tools] # compiles the hook binary; CI covers it in the `clippy` job
         priority: 100
       - id: cargo-tpn
         name: THIRD_PARTY_NOTICES.txt is current
@@ -392,7 +401,7 @@ repos:
         # missing optional tool — and a mismatched version cannot rewrite the
         # notices into a format that fails CI. The `third-party-notices` job
         # remains the hard gate; clap forbids `--if-available` with `--check`.
-        entry: cargo xtask tpn --if-available
+        entry: cargo hooks tpn --if-available
         language: system
         # Generating takes minutes of CPU, so this lists only what changes the
         # notices: the dependency tree (any Cargo.toml, Cargo.lock), the
