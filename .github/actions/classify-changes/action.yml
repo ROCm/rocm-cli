@@ -198,10 +198,10 @@ runs:
             # The containerised control-channel lane; its Dockerfile matches
             # none of the extension globs above.
             - 'tests/remote-ssh/**'
-            # skills/rocm-doctor/reference.md is an e2e FIXTURE: the
-            # rocm_doctor_skill.feature scenarios parse its catalog table and
-            # compare it to `rocm fix`. A skill-only edit must therefore run
-            # the E2E jobs, which gate on `heavy`.
+            # skills/rocm-doctor/ is read by the e2e crate: the
+            # rocm_doctor_skill.feature scenarios hold what its prose claims
+            # to the real `rocm`. A skill-only edit must therefore run the
+            # E2E jobs, which gate on `heavy`.
             - 'skills/**'
             - 'install*'
             # `cargo xtask package` copies the licence into every bundle.

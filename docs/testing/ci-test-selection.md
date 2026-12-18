@@ -66,7 +66,7 @@ so the selection is widened, in the hook and in CI's `test` job alike: any Rust 
 `xtask` (its contract tests scan every source file), `docs/` and `skills/` also select `rocm` and `xtask` (the
 advised-commands test reads them and `rocm` compiles in the assistant skill), `README.md` also selects those two
 and `rocm-core` (which holds the quantization cap the README prints), `skills/rocm-doctor/` also selects
-`e2e-cucumber` (its `skill_reference` test parses the skill's catalog table; CI runs that test in the `test`
+`e2e-cucumber` (its `skill_reference` test reads the skill's lists; CI runs that test in the `test`
 job's `cargo nextest` over the selection and in the `windows-debug` job's `cargo test --workspace --all-targets`,
 whose steps run when the `heavy` category matches, as every `skills/` change does, while the hook's `test` step
 never tests `e2e-cucumber`, so in the hook this entry only adds the two clippy steps),

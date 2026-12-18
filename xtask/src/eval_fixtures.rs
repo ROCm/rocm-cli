@@ -35,7 +35,7 @@
 //! layout and the dry-run notice, so they carry the command's wording. Only the
 //! `Will run:` line the runner adds is not there, because it names the user and the
 //! machine. A rocm-core unit test holds that preview to the runner's own output,
-//! and the e2e scenario skill-08 holds the committed replay to the real command.
+//! and the e2e scenario skill-05 holds the committed replay to the real command.
 //! The refusal's exit code and message are the CLI's own constants
 //! ([`rocm_core::fix_exit`], [`rocm_core::NON_INTERACTIVE_REFUSAL`]).
 //!

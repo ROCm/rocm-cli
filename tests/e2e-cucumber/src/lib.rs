@@ -111,14 +111,8 @@ pub fn number_after_phrase(md: &str, phrase: &str) -> Option<(u64, String)> {
 /// nothing checks that the list is complete.
 pub mod skill_anchors {
     /// "requires `contract_version` N or higher": the catalog contract Phase 0
-    /// requires, read by `skill-07` in `tests/e2e/skill_steps.rs`.
+    /// requires, read by `skill-04` in `tests/e2e/skill_steps.rs`.
     pub const REQUIRED_CONTRACT: &str = "requires `contract_version` ";
-    /// "The other N are **print-only**": the print-only count, read with
-    /// [`PRINT_ONLY_CLAUSE`] by `free_standing_catalog_counts_match_the_table`.
-    pub const PRINT_ONLY_COUNT: &str = "The other ";
-    /// What has to follow the number after [`PRINT_ONLY_COUNT`], so the number
-    /// is the count of print-only entries and not of something else.
-    pub const PRINT_ONLY_CLAUSE: &str = " are **print-only**";
     /// Starts the list of `rocm fix` exit-code names, read by
     /// `exit_code_names_listed_in_the_skill_are_the_manifest_failure_exits`.
     pub const EXIT_CODES: &str = "by its `exit_codes` name";
@@ -135,8 +129,6 @@ pub mod skill_anchors {
     /// Every anchor above.
     pub const ALL: &[&str] = &[
         REQUIRED_CONTRACT,
-        PRINT_ONLY_COUNT,
-        PRINT_ONLY_CLAUSE,
         EXIT_CODES,
         FIX_FIELDS_START,
         FIX_FIELDS_END,

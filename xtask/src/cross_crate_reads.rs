@@ -58,7 +58,7 @@ use crate::affected::{self, Graph, Selection};
 ///   so editing that sentence alone has to run this crate's tests or the pin is
 ///   a figure nothing checks.
 /// - `skills/rocm-doctor/`: the e2e crate's `skill_reference` test (a plain
-///   test target) parses the skill's catalog table. CI runs it in the `test`
+///   test target) reads the skill's lists. CI runs it in the `test`
 ///   job's `cargo nextest` over this selection and in the `windows-debug`
 ///   job's `cargo test --workspace --all-targets`, whose steps run when the
 ///   `heavy` category matches (`skills/**` is in it); the pre-push hook's `test`
