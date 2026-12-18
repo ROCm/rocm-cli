@@ -21,7 +21,7 @@ use super::runtime_env::{
 };
 use super::{
     APP_ID, APP_NAME, COMFYUI_SOURCE_ARCHIVE_NAME, ComfyUiInstallOptions, ComfyUiManifest,
-    ComfyUiProbe, ComfyUiRuntimeEnvironment, capture_configured_command,
+    ComfyUiProbe, ComfyUiRuntimeEnvironment, TORCH_STACK_PROBE_TIMEOUT, capture_configured_command,
     comfyui_source_archive_url, install_log_path_from_app_root, interrupted_reinstall_advice,
     models_folder_for_source, probe_comfyui, quote_log_arg, reused_source_url, runtime_app_root,
     save_manifest, source_path_from_app_root, source_swap, unfinished_install_advice,
@@ -730,6 +730,7 @@ fn probe_torch_stack_versions(
     let output = capture_configured_command(
         command,
         &format!("probe managed torch stack with {}", python.display()),
+        TORCH_STACK_PROBE_TIMEOUT,
     )?;
     if !output.status.success() {
         bail!(

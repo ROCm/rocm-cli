@@ -2456,14 +2456,23 @@ Expected result:
 Interrupting the code swap itself is hard to time by hand; the unit test
 `interrupted_swap_converges_when_run_again` stops it at every step instead.
 
-For the stricter developer GPU test:
+For the stricter developer GPU test, run the nightly scenario `comfyui-24` from
+a source checkout on a host with an AMD GPU:
 
 ```powershell
-python scripts\comfyui_therock_gpu_test.py
+$env:E2E_INCLUDE_NIGHTLY = "1"
+cargo xtask e2e -- -n comfyui-24
 ```
 
-This test may download a small checkpoint and submit a cat image workflow
-through the ComfyUI HTTP API.
+The scenario works in a ROCm CLI state folder of its own, so it leaves your
+installed runtimes and ComfyUI alone; only the system packages that
+`rocm install sdk` itself may add are shared with the host. It installs a
+managed ROCm runtime and ComfyUI there, downloads a small checkpoint of about 2 GiB, starts ComfyUI,
+checks that it runs on the AMD GPU and not the CPU, and has it draw a picture
+through the ComfyUI HTTP API. The picture is saved under the results folder of
+`tests/e2e-cucumber`. A normal `cargo xtask e2e` run skips it. Name it with
+`-n` only on a GPU host: a name selection bypasses the gates that skip it
+elsewhere.
 
 ## 9. Optional Cloud Provider Key
 

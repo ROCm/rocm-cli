@@ -10725,13 +10725,6 @@ exit "$rc"
             ),
             (
                 "windows-debug",
-                "Acceptance harness self-test (ComfyUI)",
-                &["comfyui_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-debug",
                 "Acceptance harness self-test (local assistant)",
                 &["local_assistant_therock_gpu_test.py --self-test"],
                 &[],
@@ -13277,9 +13270,9 @@ permissions:
     #[test]
     fn unchecked_native_commands_finds_the_masking_shape() {
         let merged = [
-            "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
-            "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\triage_issue.py --self-test",
+            "python .\\scripts\\first_check.py --self-test",
+            "python .\\scripts\\second_check.py --self-test",
+            "python .\\scripts\\last_check.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
