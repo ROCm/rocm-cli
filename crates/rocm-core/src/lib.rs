@@ -65,6 +65,7 @@ pub mod owner_only_file;
 mod package_plan;
 pub mod paths;
 pub mod placeholder;
+pub mod port_sockets;
 mod probe_exec;
 pub mod proc_lifecycle;
 pub mod process;
