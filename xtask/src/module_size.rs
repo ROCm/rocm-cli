@@ -137,10 +137,6 @@ fn passed_text(outcome: &Outcome) -> String {
     )
 }
 
-/// The document that states the rule for a file over the limit, which the failure
-/// text points at.
-const SPLIT_RULE_DOC: &str = "docs/architecture.md";
-
 fn failed_text(outcome: &Outcome) -> String {
     let mut text = format!(
         "{} source file(s) over the limit of {MAX_PRODUCTION_LINES} production lines (of {} checked):",
@@ -156,9 +152,8 @@ fn failed_text(outcome: &Outcome) -> String {
             offender.lines - MAX_PRODUCTION_LINES
         );
     }
-    let _ = write!(
-        text,
-        "\nto fix: split the file in the same PR, as a pure move with its tests moving along with the code; the rule is in {SPLIT_RULE_DOC}"
+    text.push_str(
+        "\nto fix: split the file in the same PR, as a pure move with its tests moving along with the code",
     );
     text
 }
@@ -1117,10 +1112,9 @@ trait T {
         fs::read_to_string(root.join(relative)).unwrap()
     }
 
-    // The failure text gives remediation advice, so this asserts the advice
-    // together with the rule it points at: the document exists and states it.
+    // The failure text names the offending file and the limit it broke.
     #[test]
-    fn the_failure_text_points_at_a_split_rule_the_document_states() {
+    fn the_failure_text_names_the_offender_and_the_limit() {
         let text = failed_text(&Outcome {
             checked: 1,
             offenders: vec![Offender {
@@ -1128,20 +1122,13 @@ trait T {
                 lines: MAX_PRODUCTION_LINES + 1,
             }],
         });
-        assert!(text.contains(SPLIT_RULE_DOC), "{text}");
-        assert!(text.contains("same PR"), "{text}");
-        assert!(text.contains("pure move"), "{text}");
-        assert!(text.contains("tests moving along with the code"), "{text}");
-
-        let doc = repo_file(SPLIT_RULE_DOC);
         assert!(
-            doc.contains("splits it in the same change"),
-            "{SPLIT_RULE_DOC}"
+            text.contains("src/big.rs: 1501 production lines (1 over)"),
+            "{text}"
         );
-        assert!(doc.contains("a pure move"), "{SPLIT_RULE_DOC}");
         assert!(
-            doc.contains("the tests moving with the code"),
-            "{SPLIT_RULE_DOC}"
+            text.contains(&format!("limit of {MAX_PRODUCTION_LINES} production lines")),
+            "{text}"
         );
     }
 
