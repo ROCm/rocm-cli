@@ -371,10 +371,10 @@ has vLLM installed, run the nightly scenario that serves a model and inspects
 the running server:
 
 ```bash
-E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n serve-88
+E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n serve-90
 ```
 
-The scenario is `serve-88` in `tests/e2e-cucumber/features/model_serving.feature`.
+The scenario is `serve-90` in `tests/e2e-cucumber/features/model_serving.feature`.
 It does the following:
 
 - Serves a model on the GPU through `rocm serve` with the active runtime.

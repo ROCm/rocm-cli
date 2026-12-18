@@ -583,7 +583,7 @@ Expected result:
   and `rocm services list` gains it once the server is up. After
   `rocm services restart`, the version is cleared and the next `rocm` command that
   reads the server (`rocm services list`) adopts the new process's, so the dashboard
-  can show none until then. The scenario `serve-89` in
+  can show none until then. The scenario `serve-91` in
   [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
   covers the services-list row from a planted record, and each hop has a unit test:
   the engine's pin read (`backend_rocm_version` in
@@ -617,11 +617,21 @@ process is still up, the message names `rocm logs --service <service-id>` and
 `rocm services stop <service-id> --yes`, and `rocm services` still lists the
 server.
 
-If the llama.cpp server exits at start with an access violation (`0xC0000005`
-in `MSVCP140.dll`), the Visual C++ runtime on the machine is probably older than
-14.40. Run `rocm diagnose` and expect `fix-21-msvc-redist-outdated`. `rocm fix
-fix-21-msvc-redist-outdated` prints the update plan and changes nothing. After
-the update, restart Lemonade and repeat the serve command above.
+A llama.cpp backend that dies at start with an access violation (`0xC0000005`
+in `MSVCP140.dll`, from a Visual C++ runtime older than 14.40) no longer reaches
+a running server at all. `rocm engines install lemonade` and `rocm serve`
+test-run the backend with `--version` and `--list-devices` before trusting it,
+so the refusal arrives in seconds, naming the binary, the exit code in decimal
+and hexadecimal (or, on a Linux host where a signal killed the backend, the
+signal, which is what there is instead of an exit code), and
+`rocm fix fix-27-llamacpp-backend-crash` — whose Windows step is
+`fix-21-msvc-redist-outdated`, which prints the update plan and changes nothing.
+After the update, repeat the serve command above. A backend that starts but
+lists no GPU device is refused with a different message and no fix id, pointing
+at `rocm examine` and `rocm diagnose`. To get past either refusal on a host
+where it is wrong, set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
+the empty string included); the old behaviour returns with it — a readiness
+wait that runs out minutes later with no exit code anywhere.
 
 That server is in the background — `rocm serve` returns to the shell once it is
 ready — so stop it before continuing, or it keeps the GPU and port 11435:
