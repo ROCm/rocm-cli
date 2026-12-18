@@ -1469,10 +1469,13 @@ pub(crate) mod tests {
         // The summary names what was installed and that it is active, then the
         // next step, and nothing follows it. The same install left that runtime
         // active (asserted above), which is what the first line claims.
+        // The version goes through the same display the install uses, which adds
+        // a build date to a dated version, so a dated fixture would not break this.
         let summary = format!(
             "Installed ROCm SDK {} for {} (now the active runtime).\n\
              \x20 Next: run `rocm help` to see how to use rocm-cli.\n",
-            manifest.version, manifest.family
+            therock::runtime_version_display(&manifest.version),
+            manifest.family
         );
         assert!(
             success.ends_with(&summary),
