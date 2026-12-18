@@ -352,10 +352,14 @@ pub(crate) fn install_sdk_for_update(
 /// family, or no published payload for it), so the advice names the condition
 /// rather than one fix. It never offers `--dry-run`: the preview refuses the same
 /// way.
-fn undetermined_target_refusal(channel: TheRockChannel, reason: &str) -> String {
-    // `rocm diagnose` ranks why no GPU is visible, so it helps only when none was
-    // detected; a GPU of another family or a missing payload is not what it checks.
-    let diagnose = if reason == NO_DETECTED_TARGET_REASON {
+fn undetermined_target_refusal(channel: TheRockChannel, reason: &str, windows: bool) -> String {
+    // `rocm diagnose` ranks why no GPU is visible (`check_4_render_group`,
+    // `check_5_amdgpu_blacklisted` in `diagnose/linux.rs`; `check_wsl_1_gpu_not_exposed`
+    // in `diagnose/wsl.rs`), so it helps only when none was detected; a GPU of another
+    // family or a missing payload is not what it checks. Native Windows has no such
+    // check (see `unresolved_family_message` in `therock/family.rs`), so it is not
+    // named there either.
+    let diagnose = if reason == NO_DETECTED_TARGET_REASON && !windows {
         "\nRun `rocm diagnose` to see which check fails."
     } else {
         ""
@@ -580,7 +584,7 @@ fn install_wheel_runtime(
             );
             return Ok(SdkInstallResult::refused_plan(
                 output,
-                undetermined_target_refusal(channel, reason),
+                undetermined_target_refusal(channel, reason, runtime_is_windows()),
             ));
         }
         return Ok(SdkInstallResult::plan(output));
@@ -626,7 +630,7 @@ fn install_wheel_runtime(
     if let Some(reason) = device_target.reason() {
         bail!(
             "{}\n\n{}",
-            undetermined_target_refusal(channel, reason),
+            undetermined_target_refusal(channel, reason, runtime_is_windows()),
             detect_host_gpu_diagnostics()
         );
     }
@@ -1298,6 +1302,7 @@ mod tests {
         let text = undetermined_target_refusal(
             TheRockChannel::Release,
             "no AMD GPU target was detected on this host",
+            false,
         );
         assert!(text.contains("no AMD GPU target was detected on this host"));
         assert!(!text.contains("--dry-run"), "{text}");
@@ -1310,14 +1315,14 @@ mod tests {
         );
     }
 
-    /// `rocm diagnose` is named only when no GPU was detected, the one cause it
-    /// ranks. Scenario `runtime-install-sdk-without-gpu-names-cause` proves the
+    /// `rocm diagnose` is named only when no GPU was detected on Linux or WSL, the
+    /// one cause it ranks there. Scenario `runtime-install-sdk-without-gpu-names-cause` proves the
     /// command runs and reports a cause on a host with no GPU.
     #[test]
     fn the_undetermined_target_refusal_names_diagnose_only_for_a_missing_gpu() {
         use clap::CommandFactory;
         let missing =
-            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON);
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, false);
         assert!(missing.contains("`rocm diagnose`"), "{missing}");
         assert!(
             crate::cli::Cli::command()
@@ -1328,8 +1333,13 @@ mod tests {
         let other_family = undetermined_target_refusal(
             TheRockChannel::Release,
             "detected GPU target `gfx1100` belongs to family `gfx110X-all`, not the resolved target family `gfx120X-all`",
+            false,
         );
         assert!(!other_family.contains("rocm diagnose"), "{other_family}");
+        // Native Windows: no registered check ranks a missing GPU there.
+        let windows =
+            undetermined_target_refusal(TheRockChannel::Release, NO_DETECTED_TARGET_REASON, true);
+        assert!(!windows.contains("rocm diagnose"), "{windows}");
     }
 
     /// `--format tarball` installs no Python, so a Python choice cannot be honoured
