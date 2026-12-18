@@ -8,8 +8,10 @@
 //! isolated root: `--keep-binaries` so the binary under test survives, and
 //! HOME, the cache folder, `UV_CACHE_DIR` and `HF_HOME` pointed inside the root
 //! so no uninstall can reach a shared cache the runner keeps between
-//! scenarios. The one setting that names a folder outside the root, a data
-//! folder of `/`, is only ever used with `--dry-run`.
+//! scenarios. The one run that leaves `HF_HOME` unset (the default Hugging Face
+//! cache) is confined by HOME alone, which lands the default inside the root.
+//! The one setting that names a folder outside the root, a data folder of `/`,
+//! is only ever used with `--dry-run`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -627,6 +629,19 @@ fn data_cache(world: &E2eWorld) -> PathBuf {
 /// own, so a cache resolved to the default lands in [`default_cache`], not the
 /// runner's.
 fn run_without_cache_setting(world: &mut E2eWorld, args: &[&str]) {
+    run_isolated_without_cache_setting(world, args, false);
+}
+
+/// [`run_without_cache_setting`], optionally with no Hugging Face setting either:
+/// `HF_HOME` and `HUGGINGFACE_HUB_CACHE` are cleared instead of `HF_HOME` being
+/// pointed into the root, so the lookup falls back to the default under HOME. The
+/// harness may inherit `HUGGINGFACE_HUB_CACHE` from the runner, and it would
+/// redirect a lookup this means to leave default.
+fn run_isolated_without_cache_setting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    default_hugging_face_cache: bool,
+) {
     let root = root(world).to_path_buf();
     let home = home(world);
     std::fs::create_dir_all(&home).expect("failed to create isolated HOME");
@@ -635,16 +650,20 @@ fn run_without_cache_setting(world: &mut E2eWorld, args: &[&str]) {
     let data = isolated_data(world).display().to_string();
     let uv = root.join("uv-cache").display().to_string();
     let hf = root.join("hf-home").display().to_string();
-    let envs = [
+    let mut envs = vec![
         ("HOME", home.as_str()),
         ("USERPROFILE", home.as_str()),
         ("ROCM_CLI_CONFIG_DIR", config.as_str()),
         ("ROCM_CLI_DATA_DIR", data.as_str()),
         ("UV_CACHE_DIR", uv.as_str()),
-        ("HF_HOME", hf.as_str()),
     ];
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_env_and_unset(world, args, &envs, &["ROCM_CLI_CACHE_DIR"]);
+    let mut unset = vec!["ROCM_CLI_CACHE_DIR"];
+    if default_hugging_face_cache {
+        unset.extend(["HF_HOME", "HUGGINGFACE_HUB_CACHE"]);
+    } else {
+        envs.push(("HF_HOME", hf.as_str()));
+    }
+    let (stdout, stderr, rc) = crate::run_rocm_with_env_and_unset(world, args, &envs, &unset);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1722,30 +1741,7 @@ async fn default_hub_holds_model(world: &mut E2eWorld) {
 
 #[when("the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting")]
 async fn storage_without_hugging_face_setting(world: &mut E2eWorld) {
-    let home = home(world);
-    std::fs::create_dir_all(&home).expect("failed to create isolated HOME");
-    let home = home.display().to_string();
-    let config = isolated_config(world).display().to_string();
-    let data = isolated_data(world).display().to_string();
-    let uv = root(world).join("uv-cache").display().to_string();
-    let envs = [
-        ("HOME", home.as_str()),
-        ("USERPROFILE", home.as_str()),
-        ("ROCM_CLI_CONFIG_DIR", config.as_str()),
-        ("ROCM_CLI_DATA_DIR", data.as_str()),
-        ("UV_CACHE_DIR", uv.as_str()),
-    ];
-    // `HUGGINGFACE_HUB_CACHE` is cleared too: the harness may inherit it from the
-    // runner, and it would redirect a lookup this scenario means to leave default.
-    let (stdout, stderr, rc) = crate::run_rocm_with_env_and_unset(
-        world,
-        &["storage", "report"],
-        &envs,
-        &["ROCM_CLI_CACHE_DIR", "HF_HOME", "HUGGINGFACE_HUB_CACHE"],
-    );
-    world.cli_output = Some(stdout);
-    world.cli_stderr = Some(stderr);
-    world.cli_rc = Some(rc);
+    run_isolated_without_cache_setting(world, &["storage", "report"], true);
 }
 
 #[then(
