@@ -153,11 +153,11 @@ async fn plant_running_service(world: &mut E2eWorld) {
         states.join(format!("{SERVICE_ID}.json")),
         serde_json::json!({ "status": "starting" }).to_string(),
     )
+    .expect("failed to write engine state");
     // A service that was started has a log; the stop's note is appended to it
     // and never creates one.
     std::fs::write(services.join(format!("{SERVICE_ID}.log")), "")
         .expect("failed to write service log");
-    .expect("failed to write engine state");
 
     // Guard the premise: the default (live-only) list must show it, or this
     // scenario would be exercising a stop on something not actually running.
@@ -438,11 +438,11 @@ fn plant_server_record(
 ) {
     let pid = process.id();
     world.recorded_process = Some(process);
+    write_server_record(world, host, "ready", pid, ticks);
     // A server that was started has a log; a stop's note is appended to it and
     // never creates one.
     std::fs::write(services_dir(world).join(format!("{SERVICE_ID}.log")), "")
         .expect("failed to write service log");
-    write_server_record(world, host, "ready", pid, ticks);
     if with_key {
         std::fs::write(endpoint_key_path(world), "e2e-endpoint-key")
             .expect("failed to write endpoint key");
@@ -884,6 +884,7 @@ fn assert_refusal_names(world: &E2eWorld, action: &str) {
         "{combined}"
     );
 }
+
 /// The stop is written into the service's own log as well as the manifest, in
 /// the form `ManagedServiceRecord::note_stop_requested_in_log` writes, naming the
 /// program that asked. Both planted records point their log at the same file.
@@ -891,14 +892,13 @@ fn assert_refusal_names(world: &E2eWorld, action: &str) {
 async fn log_notes_the_stop_request(world: &mut E2eWorld, requester: String) {
     let log_path = services_dir(world).join(format!("{SERVICE_ID}.log"));
     let log = std::fs::read_to_string(&log_path)
-        .unwrap_or_else(|error| panic!("the service log {}: {error}", log_path.display()))
+        .unwrap_or_else(|error| panic!("the service log {}: {error}", log_path.display()));
     let wanted = format!("stop of service {SERVICE_ID} requested by {requester} (pid ");
     assert!(
         log.lines().any(|line| line.contains(&wanted)),
         "the service log must say who asked for the stop (`{wanted}`), got:\n{log}"
     );
 }
-
 
 #[then("the service record on disk is marked stopped")]
 async fn record_marked_stopped(world: &mut E2eWorld) {
