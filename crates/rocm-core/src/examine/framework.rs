@@ -1414,3 +1414,148 @@ mod empty_probe_note_tests {
         assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
     }
 }
+
+/// What the torch and llama.cpp probes make of a run that was cut short: one that
+/// timed out after printing something, and one that exited `0` with output a
+/// descendant was still writing. Scripted captures reach every host and every
+/// ending, as in `empty_probe_note_tests`; the last test runs a real stand-in
+/// interpreter through the real executor.
+#[cfg(test)]
+mod cut_short_probe_tests {
+    use super::{
+        CommandCapture, CommandOutcome, FrameworkInterpreter, FrameworkProbe, InterpreterOrigin,
+        probe_framework, record_llama_cpp_probe, record_pytorch_probe,
+    };
+    use crate::examine::Examination;
+
+    const WHOLE_JSON: &str =
+        r#"{"ok": true, "version": "2.5.0", "hip": "6.4.0", "arch_list": ["gfx1100"]}"#;
+    const STILL_ARRIVING: &str = "output was still arriving when the drain grace ended";
+
+    fn capture(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> CommandCapture {
+        CommandCapture::from_run(
+            vec!["probe".to_owned()],
+            outcome,
+            None,
+            stdout.as_bytes().to_vec(),
+            Vec::new(),
+            detail.map(str::to_owned),
+        )
+    }
+
+    fn torch(capture: &CommandCapture) -> Examination {
+        let mut e = Examination {
+            framework_source: "path".to_owned(),
+            ..Examination::default()
+        };
+        record_pytorch_probe(&mut e, capture);
+        e
+    }
+
+    fn llama(capture: &CommandCapture) -> Examination {
+        let mut e = Examination::default();
+        record_llama_cpp_probe(&mut e, "llama-cli", capture);
+        e
+    }
+
+    #[test]
+    fn a_torch_probe_that_timed_out_after_a_partial_answer_reads_as_non_json() {
+        // The gap this pins: the note never says the run was cut off.
+        let e = torch(&capture(CommandOutcome::TimedOut, r#"{"ok": tr"#, None));
+        assert_eq!(
+            e.framework_notes,
+            [r#"torch probe returned non-JSON: {"ok": tr"#]
+        );
+    }
+
+    #[test]
+    fn a_torch_probe_that_timed_out_after_a_whole_answer_is_described_without_a_note() {
+        // The gap this pins: a probe that hung after answering reads as a clean one.
+        let e = torch(&capture(CommandOutcome::TimedOut, WHOLE_JSON, None));
+        assert_eq!(e.framework, "pytorch");
+        assert!(
+            !e.framework_notes.iter().any(|n| n.contains("timed out")),
+            "{:?}",
+            e.framework_notes
+        );
+    }
+
+    #[test]
+    fn a_torch_probe_that_exited_zero_with_output_still_arriving_says_nothing_of_it() {
+        // The gap this pins: both a whole and a partial answer lose the detail.
+        let whole = torch(&capture(
+            CommandOutcome::Exited(0),
+            WHOLE_JSON,
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(whole.framework, "pytorch");
+        assert!(
+            whole.framework_notes.is_empty(),
+            "{:?}",
+            whole.framework_notes
+        );
+
+        let partial = torch(&capture(
+            CommandOutcome::Exited(0),
+            r#"{"ok": tr"#,
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(
+            partial.framework_notes,
+            [r#"torch probe returned non-JSON: {"ok": tr"#]
+        );
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_timed_out_after_printing_answers_without_a_note() {
+        // The gap this pins: a version cut off by the deadline reads as a whole one.
+        let e = llama(&capture(
+            CommandOutcome::TimedOut,
+            "version: 4000 (HIP)\n",
+            None,
+        ));
+        assert_eq!(e.framework, "llama-cpp");
+        assert_eq!(e.framework_version, "version: 4000 (HIP)");
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
+    }
+
+    #[test]
+    fn a_llama_cpp_version_run_that_exited_zero_with_output_still_arriving_says_nothing_of_it() {
+        let e = llama(&capture(
+            CommandOutcome::Exited(0),
+            "version: 4000 (HIP)\n",
+            Some(STILL_ARRIVING),
+        ));
+        assert_eq!(e.framework, "llama-cpp");
+        assert!(e.framework_notes.is_empty(), "{:?}", e.framework_notes);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_interpreter_that_exits_zero_and_leaves_a_writer_is_described_and_says_nothing_of_it() {
+        use crate::fake_executable::write_fake_executable;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let python = dir.path().join("python");
+        write_fake_executable(
+            &python,
+            format!("#!/bin/sh\nprintf '%s' '{WHOLE_JSON}'\n(sleep 2; echo late) &\nexit 0\n"),
+        )
+        .expect("plant interpreter");
+        let interpreter = FrameworkInterpreter {
+            python,
+            library_paths: Vec::new(),
+            origin: InterpreterOrigin::PythonFlag,
+        };
+        let mut e = Examination::default();
+        probe_framework(&mut e, FrameworkProbe::PyTorch, Some(&interpreter));
+
+        assert_eq!(e.framework, "pytorch");
+        assert_eq!(
+            e.framework_notes.len(),
+            1,
+            "only the line naming the interpreter: {:?}",
+            e.framework_notes
+        );
+    }
+}
