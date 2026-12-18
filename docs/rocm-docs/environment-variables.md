@@ -106,6 +106,7 @@ See [Inference engines](commands.md#inference-engines) and [vLLM adapter](engine
 | `ROCM_CLI_AIM_READY_TIMEOUT_SECS` | `300` | The same wait for an AIM container. A number of seconds. |
 | `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT` | off | With any value, `rocm engines install lemonade` does not align Lemonade's llama.cpp ROCm backend with the active ROCm SDK, and Lemonade keeps the backend it pins. See [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install). |
 | `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK` | off | With any value, a host whose glibc or OpenSSL is too old for Lemonade gets a warning and Lemonade goes ahead, instead of being refused. Linux only. The check reads the `ldconfig` cache, so this is for hosts that provide the libraries another way. |
+| `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` | off | With any value, `rocm engines install lemonade` and `rocm serve` do not test-run the installed llama.cpp backend (`llama-server --version` and `--list-devices`) before trusting it. Without it, a backend that will not start, or that starts and lists no GPU device, is refused there instead of failing minutes later at a readiness wait. See [Lemonade backend test run](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-test-run). |
 
 ## Serving, GPUs and downloads
 
@@ -119,7 +120,7 @@ See [Model serving](commands.md#model-serving).
 | `CUDA_VISIBLE_DEVICES` | not set | When this or either variable above is set, `rocm diagnose --model` says that the GPU memory it compared with may be for a different card on a host whose GPUs differ in memory. |
 | `HF_TOKEN` | not set | A Hugging Face token. A gated AIM image needs it forwarded with `rocm serve --engine aim --engine-env HF_TOKEN`; without it `rocm serve` refuses before pulling the image. `rocmd sandbox-run` also reads it; see the last row of this table. |
 | `HF_ENDPOINT` | `https://huggingface.co` | The Hugging Face base URL, for example a mirror. `rocm diagnose --model` and the context-window sizing that `rocm serve` does for Lemonade use it to read a GGUF file's header. A trailing `/` is dropped and a blank value is ignored. |
-| `HF_HOME` | `~/.cache/huggingface` | Where `rocm storage report` and `rocm uninstall` look for the shared Hugging Face model cache. With it set, both use `$HF_HOME/hub`. When it is not set, `rocm uninstall` uses `HUGGINGFACE_HUB_CACHE` if that is set, and otherwise `~/.cache/huggingface/hub`, while `rocm storage report` measures `~/.cache/huggingface`, the folder above `hub`. |
+| `HF_HOME` | `~/.cache/huggingface` | Where `rocm storage report` and `rocm uninstall` look for the shared Hugging Face model cache. With it set, both use `$HF_HOME/hub`. When it is not set, both use `~/.cache/huggingface/hub`, except that `rocm uninstall` uses `HUGGINGFACE_HUB_CACHE` first if that is set, which `rocm storage report` does not read. |
 | `ROCM_CLI_HUGGINGFACE_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | not set | Read only by `rocmd sandbox-run --allow-huggingface-download`, which uses the first of `ROCM_CLI_HUGGINGFACE_TOKEN`, `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` that is not blank, for authenticated Hugging Face downloads. The token is sent only to HTTPS Hugging Face URLs. |
 
 ## Chat and dashboard

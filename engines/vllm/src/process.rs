@@ -2010,7 +2010,7 @@ mod tests {
     }
     #[test]
     fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
-        // These variables are what the nightly `serve-88` scenario reads back from
+        // These variables are what the nightly `serve-90` scenario reads back from
         // the running server process (`vllm_server_env::check_managed_env`).
         let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
         let bin = root.join("bin");

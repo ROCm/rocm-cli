@@ -591,7 +591,8 @@ pub struct Examination {
     pub probe_failures: Vec<String>,
 
     // CLI addition (not in examine.py): a coarse machine-readable verdict so
-    // callers branch on this field instead of the process exit code.
+    // callers branch on this field instead of the process exit code. Whether a
+    // model can be served here is `summary.readiness` in `rocm examine --json`.
     // One of: "ok" | "no-amd-gpu" | "wsl" | "unsupported-os" | "degraded".
     pub status: String,
 }
@@ -881,8 +882,11 @@ impl Examination {
     }
 
     /// Coarse machine-readable verdict reported via the `status` field. The
-    /// process exit code does NOT encode this — `rocm examine` always exits 0
-    /// when it ran; callers branch on `status` instead.
+    /// process exit code does NOT encode this — `rocm examine` exits 0 when it ran.
+    /// `rocm examine --check` exits non-zero on `summary.readiness` instead, a
+    /// different question (can a model be served here) that also reads the managed
+    /// ROCm runtime and, on WSL, the driver path, which this verdict never does:
+    /// it answers `wsl` before it asks about a GPU.
     ///
     /// Public so that a tool which edits a recorded examination (the skill-eval
     /// recordings do) can recompute the verdict from the same rule the probe uses,

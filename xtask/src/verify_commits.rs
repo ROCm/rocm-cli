@@ -9,6 +9,35 @@
 //! collected per-commit data so it can be unit-tested without git or network
 //! access. The git/`gh` I/O lives at the edges ([`collect_commits`],
 //! [`verified_via_github`]).
+//!
+//! # Where it runs
+//!
+//! - `--check-config` is the pre-commit hook `commit-signing-configured` in
+//!   `.pre-commit-config.yaml`: it asserts that signing is set up locally.
+//! - The bare command is the pre-push hook `verify-commits` in the same file:
+//!   it checks every commit in `<base>..HEAD` for a signature that is present
+//!   and not bad, and for the trailer. The base comes from `--base`, else
+//!   `GITHUB_BASE_REF`, else [`detect_base`].
+//! - `--require-verified` is the strict mode the `commit-signatures` job in
+//!   `.github/workflows/ci.yml` passes: GitHub must report the commit as
+//!   "Verified" ([`verified_via_github`]), instead of the local signature
+//!   check above (the trailer check still runs). For a pull request's own
+//!   commits that needs the signing key registered on the committer's GitHub
+//!   account and the committer email verified there; [`remediation`] is the
+//!   text a failing contributor is shown.
+//!
+//! # Why a check here beside GitHub's signed-commits ruleset
+//!
+//! GitHub can require signed commits through a repository ruleset, but that
+//! rule reads signatures only, so the DCO trailer needs a check of its own:
+//! [`collect_commits`] reads it into `CommitInfo::has_signoff` with
+//! [`body_has_signoff`], and [`evaluate_commits`] fails a commit without it, in
+//! both modes. A ruleset also guards the branches it targets, not the head
+//! branch of a pull request from a fork. The `commit-signatures` job is gated on
+//! the `pull_request` and `merge_group` events only, never on where the head
+//! branch lives, so it covers every pull request and every merge-queue run the
+//! workflow is triggered for. The job's `if:` and the `merge_group` branch
+//! filter, both in ci.yml, decide which runs those are.
 
 use std::process::Command;
 
@@ -35,9 +64,15 @@ fn closest_base(candidates: &[(String, usize)]) -> Option<&str> {
     best.map(|(name, _)| name.as_str())
 }
 
-/// The base for a push with no explicit `--base`: whichever of `origin/main`
-/// and `origin/release/*` is closest to HEAD. Falls back to [`DEFAULT_BASE`]
-/// when no candidate resolves (e.g. nothing fetched).
+/// The base when neither `--base` nor `GITHUB_BASE_REF` is given: whichever of
+/// `origin/main` and `origin/release/*` is closest to HEAD.
+///
+/// The candidates are the remote-tracking refs as last fetched. A stale one
+/// changes which is closest, and so how many commits get checked; a missing one
+/// is not a candidate, and when none resolves (e.g. nothing fetched) the base
+/// falls back to [`DEFAULT_BASE`], which [`collect_commits`] then fails on.
+/// `--base`, or `GITHUB_BASE_REF` in CI, replaces this choice: [`run`] calls
+/// this function only when neither is set.
 fn detect_base() -> String {
     let mut refs = vec![DEFAULT_BASE.to_string()];
     if let Ok(listing) = git(&[

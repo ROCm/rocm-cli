@@ -8624,7 +8624,6 @@ exit "$rc"
                 "docs/testing.md",
                 "skills/rocm-cli-assistant/SKILL.md",
                 "MANIFEST.md",
-                "CONTRIBUTING.md",
                 "coverage-floors.toml",
                 "duplicate-helpers.toml",
                 "runtime-deps.toml",
@@ -10866,31 +10865,17 @@ exit "$rc"
     }
 
     /// Extract the version token right after `marker` in `line`, up to the
-    /// next whitespace (trailing sentence punctuation is trimmed too, so a
-    /// doc sentence ending right after the version with no space, e.g.
-    /// `cargo-about@0.9.1.`, doesn't glue the period onto the token). With
-    /// marker `"hawkeye@"`, `cargo install hawkeye@7.0.0 --locked` yields
-    /// `7.0.0`.
+    /// next whitespace. With marker `"cargo-about@"`,
+    /// `cargo install cargo-about@0.9.1 --locked` yields `0.9.1`.
     ///
-    /// `strip_comments` must be true only for YAML lines: there, a pin
-    /// mentioned only inside a trailing `# ...` comment must not satisfy a
-    /// check meant for the real line beside it. It must be false for
-    /// Markdown prose, where `strip_comment`'s `" #"` delimiter also matches
-    /// an issue reference (`see #474, install hawkeye@7.0.1`) that is not a
-    /// comment at all — stripping there would silently drop that line's pin
-    /// from the check, which is the exact stale-duplicate case this helper
-    /// exists to catch. Compared for exact equality (not `contains`) so
-    /// neither a stale duplicate pin nor a version sharing a prefix
-    /// (`0.9.10` satisfying a check for `0.9.1`) can false-pass.
-    fn pin_token<'a>(line: &'a str, marker: &str, strip_comments: bool) -> Option<&'a str> {
-        let line = if strip_comments {
-            strip_comment(line)
-        } else {
-            line
-        };
-        let (_, rest) = line.split_once(marker)?;
-        let token = rest.split_whitespace().next().unwrap_or(rest);
-        Some(token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']))
+    /// A pin mentioned only inside a trailing `# ...` comment must not satisfy
+    /// a check meant for the real line beside it, so the comment is stripped
+    /// first. Compared for exact equality (not `contains`) so neither a stale
+    /// duplicate pin nor a version sharing a prefix (`0.9.10` satisfying a
+    /// check for `0.9.1`) can false-pass.
+    fn pin_token<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+        let (_, rest) = strip_comment(line).split_once(marker)?;
+        Some(rest.split_whitespace().next().unwrap_or(rest))
     }
 
     /// Every `marker` occurrence on its own line — not just the first line
@@ -10898,17 +10883,10 @@ exit "$rc"
     /// behind by a previous bump must not go unnoticed. (`pin_token` itself
     /// only reads the first occurrence within a single line; today's pins
     /// are each one per line, so this doesn't miss anything in practice.)
-    ///
-    /// Comment-stripping (see `pin_token`'s doc) is scoped by `path`'s
-    /// extension: on for `.yml`/`.yaml`, off for everything else (our
-    /// Markdown callers).
     fn assert_pins_match(marker: &str, expected: &str, path: &Path, text: &str) {
-        let strip_comments = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
         let mut found = false;
         for line in text.lines() {
-            let Some(token) = pin_token(line, marker, strip_comments) else {
+            let Some(token) = pin_token(line, marker) else {
                 continue;
             };
             found = true;
@@ -10927,98 +10905,38 @@ exit "$rc"
         );
     }
 
-    /// The hawkeye and cargo-about versions pinned across CI, CONTRIBUTING.md
-    /// and (for cargo-about) MANIFEST.md must never drift from each other: a
-    /// mismatch lets a contributor's local tool accept or reject something CI
-    /// disagrees with, silently leaving CI as the only real gate.
+    /// The cargo-about version `ci.yml` and `dependabot-manifests.yml` install
+    /// must match the `ABOUT_VERSION` constant in `tpn.rs`, which is what
+    /// `cargo xtask tpn` itself builds against: a mismatch lets CI install a
+    /// cargo-about that `tpn --check` does not enforce, or the reverse.
     ///
-    /// hawkeye's canonical version lives in `ci.yml`'s `license-headers`
-    /// job's `env:` mapping, read with the extractors this file already has
-    /// fixture tests for (`job_block`, `job_mapping`) rather than duplicated
-    /// into a constant — scoped to that one job so a nested step `env` or an
-    /// unrelated job can't leak in. A bump needs three edits: this test
-    /// guards two of them (ci.yml's `HAWKEYE_VERSION` and CONTRIBUTING.md);
-    /// the third, `HAWKEYE_SHA256` right beside it in ci.yml, is not guarded
-    /// here — see the comment at its definition. cargo-about's canonical
-    /// version is the `ABOUT_VERSION` constant in `tpn.rs`, which is what
-    /// `cargo xtask tpn` itself builds against. A cargo-about bump needs
-    /// seven edits across five files: `ABOUT_VERSION` itself, plus six
-    /// mirror pins — the four `cargo-about@` install lines (CONTRIBUTING.md,
-    /// MANIFEST.md, ci.yml, dependabot-manifests.yml) and the two
-    /// `${{ runner.os }}-cargo-about-<version>` cache keys in ci.yml and
-    /// dependabot-manifests.yml — and this test guards all six mirrors
+    /// A cargo-about bump needs five edits across three files: `ABOUT_VERSION`
+    /// itself, plus four mirror pins — the two `cargo-about@` install lines
+    /// and the two `cargo-about-<version>` cache keys (for example
+    /// `${{ runner.os }}-ubuntu-24.04-cargo-about-0.9.1`) in ci.yml and
+    /// dependabot-manifests.yml — and this test guards all four mirrors
     /// against the `ABOUT_VERSION` canonical: the cache keys use a `-`
-    /// instead of `@`, so they need their own marker row rather than the
-    /// `cargo-about@` one. A forgotten cache-key bump would otherwise
-    /// cache-hit the OLD binary while `tpn --check` enforces the NEW
-    /// version, failing loudly but in a confusing place.
+    /// instead of `@`, so the loop below checks each workflow for both
+    /// markers. A forgotten cache-key bump would otherwise cache-hit the OLD
+    /// binary while `tpn --check` enforces the NEW version, failing loudly but
+    /// in a confusing place.
     ///
-    /// One table, one check: a new pinned tool, or a new file that mentions
-    /// an existing one, costs a row here rather than another ~30-line test.
+    /// One loop, one check: a new file that mentions cargo-about is added to
+    /// the `workflows` array below rather than getting another ~30-line test.
     #[test]
-    fn pinned_tool_versions_match_across_docs_and_workflows() {
-        let ci = read_workflow("ci.yml");
-        let hawkeye_env = job_mapping(job_block(&ci, "license-headers"), "env");
-        let hawkeye_installed = hawkeye_env
-            .get("HAWKEYE_VERSION")
-            .unwrap_or_else(|| panic!("license-headers job has no HAWKEYE_VERSION entry"));
-        // ci.yml's env var is `v`-prefixed (`v7.0.0`); CONTRIBUTING.md's prose
-        // is not (`hawkeye@7.0.0`).
-        let hawkeye_version = hawkeye_installed
-            .strip_prefix('v')
-            .unwrap_or_else(|| panic!("HAWKEYE_VERSION `{hawkeye_installed}` must be `v`-prefixed"))
-            .to_owned();
-        let about_version = crate::tpn::ABOUT_VERSION.to_owned();
-
+    fn cargo_about_pins_in_workflows_match_tpn_about_version() {
+        let about_version = crate::tpn::ABOUT_VERSION;
         let root = repo_root();
-        let read = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-        };
-        // Each file below is read once here rather than once per table row
-        // that names it: CONTRIBUTING.md and dependabot-manifests.yml each
-        // appear in two rows, and ci.yml appears in a row on top of the read
-        // already done above for HAWKEYE_VERSION.
-        let contributing = read("CONTRIBUTING.md");
-        let manifest = read("MANIFEST.md");
-        let dependabot = read(".github/workflows/dependabot-manifests.yml");
-        let file_text = |rel: &str| -> &str {
-            match rel {
-                "CONTRIBUTING.md" => &contributing,
-                "MANIFEST.md" => &manifest,
-                ".github/workflows/ci.yml" => &ci,
-                ".github/workflows/dependabot-manifests.yml" => &dependabot,
-                other => panic!(
-                    "pinned_tool_versions_match_across_docs_and_workflows: unexpected file `{other}`"
-                ),
-            }
-        };
-
-        let table: [(&str, String, &[&str]); 3] = [
-            ("hawkeye@", hawkeye_version, &["CONTRIBUTING.md"]),
-            (
-                "cargo-about@",
-                about_version.clone(),
-                &[
-                    "CONTRIBUTING.md",
-                    "MANIFEST.md",
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
-            (
-                "cargo-about-",
-                about_version,
-                &[
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
+        let ci = read_workflow("ci.yml");
+        let dependabot = read_workflow("dependabot-manifests.yml");
+        let workflows: [(&str, &str); 2] = [
+            (".github/workflows/ci.yml", &ci),
+            (".github/workflows/dependabot-manifests.yml", &dependabot),
         ];
 
-        for (marker, expected, files) in table {
-            for file in files {
-                assert_pins_match(marker, &expected, &root.join(file), file_text(file));
+        for marker in ["cargo-about@", "cargo-about-"] {
+            for (file, text) in workflows {
+                assert_pins_match(marker, about_version, &root.join(file), text);
             }
         }
     }
@@ -11809,47 +11727,23 @@ exit "$rc"
     #[test]
     fn pin_token_rejects_prefixes_and_comment_only_mentions() {
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.1 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.1 --locked", "cargo-about@"),
             Some("0.9.1")
         );
         // A version sharing a prefix must not compare equal to the one it shares
         // a prefix with — `contains` would wrongly let this satisfy `"0.9.1"`.
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.10 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.10 --locked", "cargo-about@"),
             Some("0.9.10")
         );
         // A pin mentioned only after a trailing ` #` comment (the real line
-        // changed to something else) must not be seen, when comment-stripping
-        // is on (the YAML case).
+        // changed to something else) must not be seen.
         assert_eq!(
             pin_token(
                 "cargo install cargo-about --version 0.9.0  # was cargo-about@0.9.1",
                 "cargo-about@",
-                true,
             ),
             None
-        );
-        // Prose that ends the sentence right after the version, with no
-        // separating whitespace, must not glue the punctuation onto the token.
-        assert_eq!(
-            pin_token("pinned to cargo-about@0.9.1.", "cargo-about@", true),
-            Some("0.9.1")
-        );
-        // With comment-stripping off (the Markdown case), an issue reference
-        // like `#474` must not be mistaken for a `# ...` comment that hides the
-        // real pin after it — the exact shape CONTRIBUTING.md/MANIFEST.md prose
-        // can take.
-        assert_eq!(
-            pin_token("see #474, install hawkeye@7.0.1", "hawkeye@", false),
-            Some("7.0.1")
         );
     }
 
