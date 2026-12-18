@@ -518,11 +518,13 @@ pub(super) fn detect_linux_amdgpu_driver_version() -> Option<String> {
             return Some(version.to_owned());
         }
     }
-    let (rc, out, _) = probe_exec::run("modinfo", &["amdgpu"], probe_exec::SHORT);
-    if rc != 0 {
+    let capture = probe_exec::run("modinfo", &["amdgpu"], probe_exec::SHORT);
+    if !capture.succeeded() {
         return None;
     }
-    out.lines()
+    capture
+        .stdout
+        .lines()
         .find_map(|line| line.strip_prefix("version:"))
         .map(str::trim)
         .filter(|version| !version.is_empty())

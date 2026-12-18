@@ -6,7 +6,9 @@
 //! which live repository files configure it.
 
 use super::Examination;
+use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk};
 use crate::probe_exec::{MEDIUM, run, which};
+use crate::rocm_install::RocmInstall;
 use std::path::Path;
 
 /// AMD ROCm/AMDGPU repo files: `amdgpu.list` / `amdgpu.repo` are written by
@@ -85,50 +87,131 @@ fn live_rocm_repo_paths_in_dir(dir: &str) -> Vec<String> {
         .collect()
 }
 
+/// `rocm_install_method` for a host with no AMD repository marker and no AMD
+/// package: a root on disk is an installer's, and a distribution's package is its
+/// own kind. Not `apt`/`dnf`: those say AMD's package installed it, which fix-12
+/// reads as a repo-native install to repair, so a distribution's package must not
+/// be fed to it.
+///
+/// A host that has a distribution package and an AMD repository marker never
+/// reaches this: the marker decides first and labels it `repo-native`, as it did
+/// before distribution SDKs were detected. That is a deliberate choice, not an
+/// oversight: it keeps fix-12 (repo-native repair) exactly as it was on every host
+/// with a repository marker. The package is still detected there (`rocm_version`,
+/// the summary's `distro_sdk`); only the install-method label stays as before.
+const fn install_method_without_a_repo(has_root: bool, distro_sdk: bool) -> &'static str {
+    if has_root {
+        "runfile-or-tarball"
+    } else if distro_sdk {
+        DISTRO_PACKAGE_METHOD
+    } else {
+        "none"
+    }
+}
+
 pub(super) fn probe_rocm_install(e: &mut Examination) {
     // Shared with the human `rocm examine` report and the fix-6 PATH runner so
     // all three agree on which install is the active one. Handles versioned
     // roots (`/opt/rocm-6.4.1`) as well as the conventional `/opt/rocm`.
-    let install = crate::discover_rocm_installs().into_iter().next();
-    let rocm_dir = install
+    probe_rocm_install_from(
+        e,
+        crate::discover_rocm_installs().into_iter().next(),
+        crate::distro_sdk::detect_distro_sdk(),
+        installed_runtime_package_method,
+    );
+}
+
+/// The probe's decisions over what the host reported, so a test can supply every
+/// answer that would otherwise come from the machine running it: the root search,
+/// the distribution-SDK package query and the runtime-package query.
+fn probe_rocm_install_from(
+    e: &mut Examination,
+    install: Option<RocmInstall>,
+    distro_sdk: Option<DistroSdk>,
+    runtime_package_method: impl FnOnce() -> Option<&'static str>,
+) {
+    let distro_sdk = record_install(e, install, distro_sdk);
+    e.distro_sdk_installed = distro_sdk;
+    record_install_method(e, distro_sdk, runtime_package_method);
+}
+
+/// `apt` or `dnf` when the package manager reports `rocm-hip-runtime` installed.
+fn installed_runtime_package_method() -> Option<&'static str> {
+    if which("dpkg") {
+        let capture = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
+        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
+            return Some("apt");
+        }
+    }
+    if which("rpm") {
+        let capture = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
+        if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
+            return Some("dnf");
+        }
+    }
+    None
+}
+
+/// Fills the ROCm root and version, and returns whether the distribution's SDK is
+/// installed.
+///
+/// The distribution's own package lives under `/usr`, where the root search does
+/// not look. The same detector backs the human report's summary, so the two cannot
+/// disagree about whether an SDK is installed. A root found by path and the
+/// package can both be there: the examination describes the root, so a root's own
+/// version, read or not, is never replaced by the package's. `rocm_path` stays
+/// empty for a package: the SDK has no root of its own to name, and `/usr` as one
+/// would make the PATH fix and the library-copy scan treat the whole system as an
+/// install.
+fn record_install(
+    e: &mut Examination,
+    install: Option<RocmInstall>,
+    distro_sdk: Option<DistroSdk>,
+) -> bool {
+    let has_root = install.is_some();
+    e.rocm_path = install
         .as_ref()
         .map(|install| install.path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    e.rocm_path = rocm_dir.clone();
     e.rocm_version = install
         .and_then(|install| install.version)
         .unwrap_or_default();
+    let Some(sdk) = distro_sdk else {
+        return false;
+    };
+    if !has_root && let Some(version) = sdk.version {
+        e.rocm_version = version;
+    }
+    true
+}
 
+/// Decides `rocm_install_method`: a driver-repository marker means `repo-native`,
+/// checked before any package query, whether or not a distribution's SDK is also
+/// installed (see [`install_method_without_a_repo`] for why that is deliberate).
+/// Markers are read through `host_path` so a simulated host root decides them.
+fn record_install_method(
+    e: &mut Examination,
+    distro_sdk: bool,
+    runtime_package_method: impl FnOnce() -> Option<&'static str>,
+) {
     let existing_markers: Vec<&str> = REPO_NATIVE_INSTALL_MARKERS
         .iter()
         .copied()
-        .filter(|m| Path::new(m).exists())
+        .filter(|m| crate::host_path(m).exists())
         .collect();
     if let Some((method, seen)) = repo_native_method_from_markers(&existing_markers) {
         e.rocm_install_method = method.to_owned();
         e.rocm_repos_seen.extend(seen);
     }
 
-    if e.rocm_install_method.is_empty() {
-        if which("dpkg") {
-            let (rc, out, _) = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
-                e.rocm_install_method = "apt".to_owned();
-            }
-        }
-        if e.rocm_install_method.is_empty() && which("rpm") {
-            let (rc, out, _) = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
-            if rc == 0 && out.contains("rocm-hip-runtime") {
-                e.rocm_install_method = "dnf".to_owned();
-            }
-        }
+    if e.rocm_install_method.is_empty()
+        && let Some(method) = runtime_package_method()
+    {
+        method.clone_into(&mut e.rocm_install_method);
     }
     if e.rocm_install_method.is_empty() {
-        e.rocm_install_method = if rocm_dir.is_empty() {
-            "none".to_owned()
-        } else {
-            "runfile-or-tarball".to_owned()
-        };
+        e.rocm_install_method =
+            install_method_without_a_repo(!e.rocm_path.is_empty(), distro_sdk).to_owned();
     }
 
     merge_live_repo_paths(e, &REPO_SCAN_DIRS);
@@ -304,6 +387,167 @@ mod tests {
                 e.rocm_repos_seen
             );
         }
+    }
+
+    #[test]
+    fn install_method_names_where_an_sdk_without_a_repo_came_from() {
+        assert_eq!(
+            install_method_without_a_repo(true, false),
+            "runfile-or-tarball"
+        );
+        // A root on disk is the installer's, whatever else is installed.
+        assert_eq!(
+            install_method_without_a_repo(true, true),
+            "runfile-or-tarball"
+        );
+        assert_eq!(install_method_without_a_repo(false, true), "distro-package");
+        assert_eq!(install_method_without_a_repo(false, false), "none");
+    }
+
+    fn package(version: Option<&str>) -> DistroSdk {
+        DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_root_found_by_path_keeps_its_own_version_beside_a_package() {
+        let mut e = Examination::default();
+        let root = RocmInstall {
+            path: "/opt/rocm-7.2.0".into(),
+            version: None,
+        };
+
+        let distro = record_install(&mut e, Some(root), Some(package(Some("7.1.0"))));
+
+        assert!(distro, "the package is there beside the root");
+        assert_eq!(e.rocm_path, "/opt/rocm-7.2.0");
+        assert_eq!(e.rocm_version, "", "the package's version is not its own");
+
+        let mut e = Examination::default();
+        let root = RocmInstall {
+            path: "/opt/rocm-7.2.0".into(),
+            version: Some("7.2.0".to_owned()),
+        };
+        record_install(&mut e, Some(root), Some(package(Some("7.1.0"))));
+        assert_eq!(e.rocm_version, "7.2.0");
+    }
+
+    #[test]
+    fn a_package_with_an_unreadable_version_is_still_recorded_as_installed() {
+        let mut e = Examination::default();
+
+        probe_rocm_install_from(&mut e, None, Some(package(None)), || None);
+
+        assert!(e.distro_sdk_installed);
+        assert_eq!(e.rocm_version, "");
+        assert_eq!(e.rocm_path, "");
+
+        let mut e = Examination::default();
+        probe_rocm_install_from(&mut e, None, None, || None);
+        assert!(!e.distro_sdk_installed);
+    }
+
+    #[test]
+    fn a_package_alone_fills_the_version_and_no_root() {
+        let mut e = Examination::default();
+
+        let distro = record_install(&mut e, None, Some(package(Some("7.1.0"))));
+
+        assert!(distro);
+        assert_eq!(e.rocm_path, "");
+        assert_eq!(e.rocm_version, "7.1.0");
+    }
+
+    /// What the probe records for a simulated host root whose dpkg record holds the
+    /// distribution's SDK (or not) and which has an AMD driver repository file (or
+    /// not). The root search, the rpm query and the runtime-package query are answered here, so the
+    /// machine running the test cannot change the outcome.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    fn probe_simulated_host(distro_package: bool, amd_repository: bool) -> Examination {
+        use crate::hardware_root::TEST_HOST_ROOT_ENV;
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        if distro_package {
+            std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+            std::fs::write(
+                root.path().join("var/lib/dpkg/status"),
+                "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+            )
+            .expect("write dpkg status");
+        }
+        if amd_repository {
+            let apt = root.path().join("etc/apt/sources.list.d");
+            std::fs::create_dir_all(&apt).expect("create apt dir");
+            std::fs::write(apt.join("amdgpu.list"), "deb https://repo.amd.com/\n")
+                .expect("write the AMD driver repository");
+        }
+        let mut e = Examination::default();
+        let _guard = crate::hardware_root::HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        // No rpm database either: a runner's own `rocm-core` is not the simulated
+        // host's.
+        let sdk = crate::distro_sdk::detect_distro_sdk_with(|| None);
+        probe_rocm_install_from(&mut e, None, sdk, || None);
+        e
+    }
+
+    /// The distribution's SDK reaches the examination `rocm diagnose` reads: its
+    /// version fills `rocm_version` and `rocm_path` stays empty because the SDK has
+    /// no root of its own. With no AMD repository on the host the install method is
+    /// the distribution's own, which fix-12 does not read as a repo-native install.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_rocm_install_labels_a_distribution_sdk_with_no_repository_distro_package() {
+        let e = probe_simulated_host(true, false);
+
+        assert_eq!(e.rocm_version, "7.1.0");
+        assert_eq!(e.rocm_path, "");
+        assert_eq!(e.rocm_install_method, DISTRO_PACKAGE_METHOD);
+        assert!(e.distro_sdk_installed);
+        assert!(e.rocm_repos_seen.is_empty(), "{:?}", e.rocm_repos_seen);
+    }
+
+    /// The deliberate choice: a distribution's SDK beside an AMD repository marker
+    /// is still detected (version recorded, repository seen) and the install method
+    /// is `repo-native`, the label the marker gave before distribution SDKs were
+    /// detected, so fix-12 behaves on this host exactly as it always did.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn a_distribution_sdk_beside_an_amd_repository_is_detected_and_labelled_repo_native() {
+        let e = probe_simulated_host(true, true);
+
+        assert_eq!(e.rocm_version, "7.1.0");
+        assert_eq!(e.rocm_path, "");
+        assert!(
+            e.distro_sdk_installed,
+            "the package is recorded beside the marker that labels the host repo-native"
+        );
+        assert!(
+            e.rocm_repos_seen.iter().any(|p| p.ends_with("amdgpu.list")),
+            "the simulated host's repository was read: {:?}",
+            e.rocm_repos_seen
+        );
+        assert_eq!(e.rocm_install_method, "repo-native");
+    }
+
+    /// The marker check reads the simulated host root, so a driver repository
+    /// file there decides the install method with no distribution package too.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn probe_rocm_install_reads_the_simulated_hosts_repository_for_the_method() {
+        let e = probe_simulated_host(false, true);
+
+        assert_eq!(e.rocm_install_method, "repo-native");
+        // The simulated host has no ROCm Core package, whatever the runner's own
+        // package database holds.
+        assert_eq!(e.rocm_version, "");
+        assert!(!e.distro_sdk_installed);
     }
 
     #[test]

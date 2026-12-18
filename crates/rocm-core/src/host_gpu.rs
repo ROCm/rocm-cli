@@ -104,7 +104,9 @@ use wsl::detect_wsl_windows_display_probe_text;
 pub use wsl::ldconfig_cache;
 #[cfg(test)]
 use wsl::local_windows_host_driver_probe;
-pub use wsl::{WSL_ROCDXG_READY, WslHostDriverProbe, is_wsl_host};
+pub use wsl::{
+    WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY, WslHostDriverProbe, is_wsl_host,
+};
 pub(crate) use wsl::{
     detect_local_windows_host_driver, detect_wsl_host_driver, detect_wsl_summary, is_wsl1_kernel,
     ldconfig_lists_librocdxg,
@@ -211,6 +213,39 @@ impl DriverSummary {
             self.status.as_str(),
             AMDGPU_AVAILABLE | WSL_ROCDXG_READY | AMD_DISPLAY_DRIVER_DETECTED
         )
+    }
+
+    /// The status in words a reader needs no WSL knowledge for, for the
+    /// `Driver:` line of the text reports. The three WSL statuses get their own
+    /// wording; any other status, including one a later change adds, prints as
+    /// itself with its underscores read as spaces, so it still shows.
+    ///
+    /// The status word itself, which `--json` and the full report's
+    /// `driver_status` key carry, is not changed: those are the stable form.
+    ///
+    /// The WSL wordings state how far the distro's GPU setup goes and nothing
+    /// about whether a GPU was found. The status is derived from the distro's
+    /// files (`wsl_driver_summary`) and the target can come from the Windows host,
+    /// so the `Driver:` line can sit under either `AMD GPU detected` or `AMD GPU
+    /// not detected yet`, and a wording about the GPU itself could contradict the
+    /// line above it. The `wsl_gpu_plumbing_missing` wording says "device or
+    /// library" and does not name `/dev/dxg`, because that status is reported
+    /// when either `/dev/dxg` or the dxcore library is missing (see
+    /// `wsl_driver_summary`); the detail line under the `Driver:` line lists
+    /// which.
+    #[must_use]
+    pub fn plain_label(&self) -> String {
+        match self.status.as_str() {
+            WSL_GPU_PLUMBING_MISSING => {
+                "WSL GPU setup incomplete: GPU device or library missing".to_owned()
+            }
+            WSL_ROCDXG_MISSING => {
+                "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
+                    .to_owned()
+            }
+            WSL_ROCDXG_READY => "WSL GPU setup complete".to_owned(),
+            other => other.replace('_', " "),
+        }
     }
 }
 
@@ -814,12 +849,104 @@ mod tests {
         for not_ready in [
             "not_detected",
             "unsupported_platform",
-            "wsl_rocdxg_missing",
-            "wsl_gpu_plumbing_missing",
+            WSL_ROCDXG_MISSING,
+            WSL_GPU_PLUMBING_MISSING,
             "a_status_added_later",
         ] {
             assert!(!driver(not_ready).is_ready(), "{not_ready} needs attention");
         }
+    }
+
+    /// The `Driver:` line says what the status means for each of the three WSL
+    /// statuses, never the status word. The label matches on the constants the
+    /// producer emits, so a rename of one keeps the two together; a fourth
+    /// status the producer gains would print through the fallback until it gets
+    /// a wording of its own, which is the behaviour the next test pins.
+    #[test]
+    fn the_wsl_driver_statuses_read_in_plain_words() {
+        let driver = |status: &str| DriverSummary {
+            policy: "wsl_rocdxg".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        assert_eq!(
+            driver(WSL_GPU_PLUMBING_MISSING).plain_label(),
+            "WSL GPU setup incomplete: GPU device or library missing"
+        );
+        assert_eq!(
+            driver(WSL_ROCDXG_MISSING).plain_label(),
+            "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
+        );
+        assert_eq!(
+            driver(WSL_ROCDXG_READY).plain_label(),
+            "WSL GPU setup complete"
+        );
+        for status in [
+            WSL_GPU_PLUMBING_MISSING,
+            WSL_ROCDXG_MISSING,
+            WSL_ROCDXG_READY,
+        ] {
+            assert!(
+                !driver(status).plain_label().contains("plumbing")
+                    && !driver(status).plain_label().contains('_'),
+                "{status} still reads as jargon"
+            );
+        }
+    }
+
+    /// Every status that is not a WSL one keeps its old reading, and a status no
+    /// producer emits yet still prints rather than disappearing.
+    #[test]
+    fn other_driver_statuses_keep_their_underscore_reading() {
+        let driver = |status: &str| DriverSummary {
+            policy: "test".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        for (status, label) in [
+            (AMDGPU_AVAILABLE, "amdgpu available"),
+            (AMD_DISPLAY_DRIVER_DETECTED, "amd display driver detected"),
+            ("not_detected", "not detected"),
+            ("a_status_added_later", "a status added later"),
+        ] {
+            assert_eq!(driver(status).plain_label(), label);
+        }
+    }
+
+    /// The producer emits the constants the label matches on for the two states
+    /// of the WSL driver path that are not ready (no device or dxcore, and both
+    /// present with the library missing); the ready one is derived by the
+    /// `on_wsl` fixture in `host_gpu/render.rs`, which asserts the status the
+    /// producer gives for a complete chain.
+    #[test]
+    fn the_wsl_driver_producer_emits_the_statuses_the_label_names() {
+        let wsl = |dxg_device: bool, dxcore: bool| WslSummary {
+            is_wsl: true,
+            dxg_device,
+            dxcore,
+            librocdxg: false,
+            rocdxg_dids: false,
+            ldconfig_librocdxg: false,
+            librocdxg_on_ld_library_path: false,
+            librocdxg_beside_runtime: false,
+            rocminfo: false,
+            cargo: false,
+            detail: None,
+        };
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(false, false)).status,
+            WSL_GPU_PLUMBING_MISSING
+        );
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(true, false)).status,
+            WSL_GPU_PLUMBING_MISSING
+        );
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(true, true)).status,
+            WSL_ROCDXG_MISSING
+        );
     }
 
     /// The summary's CPU on Windows is the inventory's CPU row and nothing else:
@@ -918,6 +1045,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,

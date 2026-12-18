@@ -47,7 +47,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn is_root() -> bool {
-    run("id", &["-u"], QUERY_TIMEOUT).1.trim() == "0"
+    run("id", &["-u"], QUERY_TIMEOUT).stdout.trim() == "0"
 }
 
 /// Pick the shell rc file to append to (.zshrc for zsh, else .bashrc).
