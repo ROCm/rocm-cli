@@ -1788,11 +1788,11 @@ mod tests {
 
     #[test]
     fn an_archive_built_by_the_package_code_passes_header_by_header() {
-        // The `tar` crate's `Builder`, driven by `targz_bundle`, which `cargo xtask
-        // package` runs for a Linux release, writes the headers this reader accepts and
-        // nothing else: every one of them is read here, files and directories, with the
-        // modes and times of real files. It runs on every host, the tar being built
-        // through a seam that does not pick the format by host (`package.rs`).
+        // The `tar` crate's `Builder`, driven by `archive::write_targz`, which `cargo
+        // xtask package` runs for a Linux release, writes the headers this reader accepts
+        // and nothing else: every one of them is read here, files and directories, with
+        // the modes and times every entry is stamped with. It runs on every host, the tar
+        // being built through a seam that does not pick the format by host (`package.rs`).
         let dir = tempfile::tempdir().expect("scratch");
         let archive =
             crate::package::tar_bundle_from_package_code(dir.path(), "rocm-cli-v1.2.3-linux-amd64");
@@ -1806,17 +1806,11 @@ mod tests {
             assert!(names.contains(&expected), "{expected} in {names:?}");
         }
         assert!(members.iter().all(|member| member.kind != Kind::Special));
-        if cfg!(unix) {
-            validate_archive_contents(&archive).expect("the bundle passes");
-        } else {
-            // A Windows file has no execute bit, so the tar the seam writes there is
-            // refused for that alone: every file is present and every header is read.
-            let text = message(&archive);
-            assert!(
-                text.contains("required executable is not executable"),
-                "{text}"
-            );
-        }
+        // `archive::entry_mode` looks only at the entry's path, not at the staged
+        // file's on-disk permission bits (which `mark_executable` is a no-op for on
+        // Windows), so `bin/rocm`, `bin/rocmd` and the installer are recorded as
+        // executable on every host and the bundle passes everywhere alike.
+        validate_archive_contents(&archive).expect("the bundle passes");
     }
 
     #[test]

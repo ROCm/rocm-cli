@@ -18,7 +18,12 @@ clap.workspace = true
 e2e-report = { path = "../crates/e2e-report" }
 # `cargo xtask package` writes `.tar.gz` on Unix and `.zip` on Windows, but
 # `cargo xtask verify-dist` reads both formats on every host: a Linux job verifies
-# the Windows archive it downloaded.
+# the Windows archive it downloaded. Both archive backends are dependencies on
+# every platform for that reason, so both writers in `src/package/archive.rs`
+# are also compiled, linted and tested on Linux and on Windows; a writer built
+# only for the platform that ships its format would reach the compiler on that
+# platform alone. `rocm-engine-lemonade` already depends on all three on every
+# platform, so the workspace gains no crate.
 flate2 = "1.1"
 proc-macro2.workspace = true
 quote = "1"
