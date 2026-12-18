@@ -2,13 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm setup`: the command handler (`setup`, which runs `setup status` by
-//! default and `setup reset`), the text `rocm setup status` prints
-//! (`render_setup_status_text`) and the reset that clears the saved first-time
-//! prompt state (`reset_setup_prompt_state`).
-//!
-//! `SetupCommand`, the clap enum `setup` matches on, lives in `cli/subcommands.rs`
-//! with the other subcommand enums.
+//! `rocm setup`: the command handler.
 //!
 //! `setup_reset_cli_output_is_plain_and_persists_first_time_prompt` pins the
 //! wording of the reset message; the behavior it describes is proven by the

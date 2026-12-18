@@ -588,7 +588,7 @@ fn keep_existing_permissions(path: &Path, tmp: &Path) -> Result<()> {
 
 /// Nothing is copied on Windows: a publish by rename leaves the new file with
 /// the staged file's attributes and the ACL its directory hands down (see the
-/// module doc), and no caller sets a mode-like attribute it needs kept.
+/// module doc).
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 // Platform stub. The `cfg` sibling calls non-const code, so making only this

@@ -2,18 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Model fit: answering "can this host run this model" for `rocm diagnose
-//! --model`. `assess_model_on_this_host` and `assess_model_with_host_paths`
-//! gather what the verdict needs (the examination, system RAM, the model
-//! catalog, the saved config and the host GPU summary) and hand it to
-//! `assess_model_for_host`, which picks the engine through
-//! `serve_engine_select::select_serve_engine` and asks `rocm_core`'s readiness check for
-//! the verdict. `host_accelerator_memory`, `classify_accelerator_memory` and
-//! `examination_reports_amd_gpu` turn the examination and per-GPU VRAM
-//! readings into the accelerator-memory fact, and `PlatformRuleOut`,
-//! `engine_ruled_out_by_platform` and `unsupported_here_for` rule an engine
-//! out for the platform (native Windows for vLLM and AIM, an unreachable Docker
-//! daemon for AIM) and word the reason.
+//! Model fit: answering "can this host run this model" for `rocm diagnose --model`.
 //!
 //! This is a module of its own, rather than part of the `rocm diagnose` handler, so
 //! the platform rule and `ListingGpuMemory` can be read without depending on a

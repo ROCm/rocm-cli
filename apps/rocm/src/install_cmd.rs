@@ -2,16 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm install`: the command handler (`install`, which handles the `sdk` and
-//! `driver` targets), the `--version`/`--build-date` selector parsing and
-//! display it uses (`therock_install_version_selector`,
-//! `therock_install_version_selector_display`), and `sdk_install_request`,
-//! which maps the parsed `install sdk` arguments onto a
-//! `therock::SdkInstallRequest`.
+//! `rocm install`: the command handler.
 //!
-//! `InstallTarget` (in `cli/subcommands.rs`) and `InstallFormat` (in `cli_args.rs`)
-//! are the clap types `install` matches on. `sdk_install_request` lives here
-//! rather than in `chat.rs` so this module does not depend on `chat.rs`.
+//! `sdk_install_request` lives here rather than in `chat.rs` so this module does
+//! not depend on `chat.rs`.
 
 use std::path::PathBuf;
 

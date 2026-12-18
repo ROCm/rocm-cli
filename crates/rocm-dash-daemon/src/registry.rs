@@ -24,13 +24,10 @@
 //! vLLM metrics host is `RunnerOptions::vllm_metrics_host` in `runner.rs`, not the
 //! record's.
 //!
-//! **A registry that cannot be read in full (trade-off):** a record file that
-//! exists but cannot be opened (a root-owned file left by `sudo rocm serve`, a
-//! symlink loop) makes [`read_service_records`] fail the pass, because the
-//! service that file held cannot be told apart from one that is gone. The failure
-//! carries what the pass did read ([`RegistryReadError::partial`]). How the daemon
-//! acts on such a pass is owned by `Reconcile` and `RegistryHealth` in
-//! `runner/discovery.rs`.
+//! A pass that read only part of the registry is handled by
+//! `DiscoveryState::keep_through_partial_registry` and
+//! `DiscoveryState::keep_lemonade_through_partial_registry` in `runner/discovery.rs`;
+//! [`read_service_records`] says when a read fails.
 
 use std::collections::HashSet;
 use std::fs;

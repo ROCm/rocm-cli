@@ -2,16 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Text extraction from a natural-language request, shared by `chat/intent.rs`'s
-//! prompt-intent heuristics (`fallback_rocm_tool_call_for_prompt`,
-//! `fallback_config_tool_call_for_prompt`, `install_sdk_chat_approval_for_prompt`
-//! and the `prompt_*` predicates) and the freeform planner: which of a list of
-//! phrases a prompt contains (`any_substring`), which install folder, TheRock
-//! build date or TheRock version it names
-//! (`requested_install_prefix_from_prompt`,
-//! `requested_therock_build_date_from_prompt`,
-//! `requested_therock_version_from_prompt` and their private helpers), and
-//! which serving engine it asks for (`infer_engine_from_request`).
+//! Text extraction from a natural-language request.
 //!
 //! A leaf module that does not import `chat`, so a caller does not have to import
 //! `chat` or `freeform_planner.rs` for these helpers.
