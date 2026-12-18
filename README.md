@@ -250,7 +250,7 @@ request channel in either installer, nor can `ROCM_CLI_ARCHIVE` or
 
 ### Verify the installation
 
-Open a new terminal so the updated `PATH` takes effect, then run:
+If `rocm` is not found, open a new terminal so the updated `PATH` takes effect, then run:
 
 ```bash
 rocm version
@@ -363,7 +363,7 @@ Before you start, you need:
 Follow these steps:
 
 1. Install ROCm CLI with the command for your platform in
-   [Installation](#installation). Then open a new terminal and confirm that
+   [Installation](#installation). Then, if `rocm` is not found, open a new terminal and confirm that
    `rocm version` prints the CLI version.
 
 2. Check the GPU, the ROCm runtime, and the serving engine:

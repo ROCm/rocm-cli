@@ -1663,15 +1663,23 @@ async fn then_rocm_by_name_is_other(world: &mut E2eWorld) {
 #[then("a new terminal that reads the shell profile runs rocm by name")]
 async fn then_new_terminal_runs_rocm(world: &mut E2eWorld) {
     // A fresh terminal starts from a PATH without the install directory and
-    // reads the profile the installer wrote.
-    let profile = shell_profile(state(world)).to_string_lossy().into_owned();
-    let installed = installed_binary(&state(world).install_dir, "rocm")
+    // reads the profile the installer wrote. Where the scenario has another
+    // `rocm` earlier on the terminal's PATH, the fresh terminal starts with that
+    // folder first too, so the check shows that the profile entry puts the
+    // install directory ahead of it, not only that nothing else is on PATH.
+    let st = state(world);
+    let profile = shell_profile(st).to_string_lossy().into_owned();
+    let installed = installed_binary(&st.install_dir, "rocm")
         .to_string_lossy()
         .into_owned();
+    let start_path = match &st.other_rocm_dir {
+        Some(other) => format!("{}:/usr/bin:/bin", other.display()),
+        None => "/usr/bin:/bin".to_owned(),
+    };
     assert_rocm_version_runs(
         world,
         r#". "$1" && [ "$(command -v rocm)" = "$2" ] && rocm version"#,
-        "/usr/bin:/bin",
+        &start_path,
         &[&profile, &installed],
     );
 }

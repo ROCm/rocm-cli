@@ -799,6 +799,19 @@ chmod +x "${ts_home}/.local/bin/rocm"
 install_case "${WORK}/path-trailing-slash.log" "${ts_home}" /bin/bash "${ts_home}/.local/bin/:${BASE_PATH}" 1
 assert_no_restart_needed "${WORK}/path-trailing-slash.log" "${ts_home}" "install folder on PATH with a trailing slash"
 
+# The install folder reached through a symlink the shell has on PATH: the shell
+# runs the installed rocm, so no restart is needed.
+sl_home="${WORK}/homes/path-symlinked-dir"
+mkdir -p "${sl_home}/.local/bin"
+printf '#!/bin/sh\necho previous rocm\n' > "${sl_home}/.local/bin/rocm"
+chmod +x "${sl_home}/.local/bin/rocm"
+ln -s "${sl_home}/.local/bin" "${sl_home}/linked-bin"
+install_case "${WORK}/path-symlinked-dir.log" "${sl_home}" /bin/bash "${sl_home}/linked-bin:${BASE_PATH}" 1
+assert_log_contains "${WORK}/path-symlinked-dir.log" "${NO_RESTART}" "a symlinked install folder on PATH did not get the no restart line"
+assert_log_lacks "${WORK}/path-symlinked-dir.log" "${NEW_TERMINAL}" "a symlinked install folder on PATH was asked to open a new terminal"
+found="$(PATH="${sl_home}/linked-bin:${BASE_PATH}" command -v rocm || true)"
+assert_eq "rocm by name through the symlinked folder" "${found}" "${sl_home}/linked-bin/rocm"
+
 if [ "${FAILURES}" -eq 0 ]; then
   pass "the closing hint asks for a new terminal only when rocm is not already on the PATH"
 fi

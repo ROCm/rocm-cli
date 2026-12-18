@@ -1001,10 +1001,15 @@ done < "${manifest_path}"
 # Read before ensure_installer_process_path puts the folder on the installer's
 # own PATH: whether asking for `rocm` on the PATH the installer inherited from
 # the user's shell runs the binary just installed (`-ef` also accepts another
-# spelling of the same file, such as a trailing slash or a symlinked folder).
-# This decides whether the closing hint asks for a new terminal. Another `rocm`
-# found first, or none, counts as not found: a new terminal puts the install
-# directory first on PATH.
+# spelling of the same file, such as a trailing slash or a symlinked folder;
+# tests/install-sh/run.sh covers both). This decides whether the closing hint
+# asks for a new terminal. Another `rocm` found first, or none, counts as not
+# found: a new terminal puts the install directory first on PATH.
+# This describes the terminal the installer runs from, not every terminal the
+# user will open (a login shell or an ssh session can start with another PATH).
+# `-ef` is not in POSIX `test`, but dash and bash have it. A shell without it
+# makes the test fail, which counts as not found, so the hint falls back to the
+# new-terminal or full-path advice and never claims `rocm` already works.
 if found_rocm="$(command -v rocm 2>/dev/null)" && [ -n "${found_rocm}" ] \
   && [ "${found_rocm}" -ef "${INSTALL_DIR}/rocm" ]; then
   rocm_found_at_start=1
