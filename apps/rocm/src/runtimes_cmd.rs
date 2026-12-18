@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
         // active (asserted above), which is what the first line claims.
         let summary = format!(
             "Installed ROCm SDK {} for {} (now the active runtime).\n\
-             Next: run `rocm help` to see how to use rocm-cli.\n",
+             \x20 Next: run `rocm help` to see how to use rocm-cli.\n",
             manifest.version, manifest.family
         );
         assert!(

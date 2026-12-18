@@ -1045,13 +1045,15 @@ fn render_sdk_install_success_on(finalized: &SdkInstallFinalization, is_wsl: boo
     // Last, so the user's final lines say what happened and what to do next.
     // The runtime's key and install folder are in `rocm install sdk --verbose`
     // and `rocm runtimes list`.
-    let _ = writeln!(
-        output,
-        "Installed ROCm SDK {} for {} (now the active runtime).",
-        therock::runtime_version_display(&finalized.sdk_version),
-        finalized.family
+    output.push_str(
+        &crate::cli_report::ActionReport::new(format!(
+            "Installed ROCm SDK {} for {} (now the active runtime).",
+            therock::runtime_version_display(&finalized.sdk_version),
+            finalized.family
+        ))
+        .detail("Next", "run `rocm help` to see how to use rocm-cli.")
+        .render(),
     );
-    let _ = writeln!(output, "Next: run `rocm help` to see how to use rocm-cli.");
     output
 }
 
@@ -1789,7 +1791,7 @@ pub(crate) mod tests {
         };
         let rendered = render_sdk_install_success_on(&finalized, true);
         let summary = "Installed ROCm SDK 10.2.0 for gfx94X-dcgpu (now the active runtime).\n\
-                       Next: run `rocm help` to see how to use rocm-cli.\n";
+                       \x20 Next: run `rocm help` to see how to use rocm-cli.\n";
         assert!(
             rendered.ends_with(summary),
             "the summary must be the last lines:\n{rendered}"
