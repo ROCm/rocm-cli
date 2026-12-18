@@ -162,6 +162,9 @@ pub fn interactive_terminal() -> bool {
 /// `--yes` is checked first, so it never touches the terminal probe. Commands
 /// whose refusal deliberately differs (a different exit code, or two consents
 /// that are not interchangeable) do not use this.
+///
+/// A new `--yes`-gated command that confirms with the `[y/N]` prompt calls this
+/// instead of re-deriving the `yes` / [`interactive_terminal`] / `bail!` sequence.
 pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
     require_yes_or_interactive_with(yes, action, interactive_terminal)
 }
@@ -171,6 +174,10 @@ pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
 /// The refusal is then testable without depending on how the test runner's
 /// streams are wired, here and in a caller that adds to the refusal. The probe
 /// is only called when `yes` is false.
+///
+/// A command whose refusal needs a `Try:` footer calls this and passes the
+/// refusal through [`advise`](crate::recovery_hint::advise), as `uninstall.rs`
+/// and `services_cmd.rs` in `apps/rocm` do.
 pub fn require_yes_or_interactive_with(
     yes: bool,
     action: &str,

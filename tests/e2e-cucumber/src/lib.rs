@@ -11,6 +11,7 @@
 pub mod binary_path;
 pub mod capability;
 pub mod chat_request;
+pub mod comfyui_gpu;
 pub mod dash_screen;
 pub mod device_memory;
 pub mod expectation;

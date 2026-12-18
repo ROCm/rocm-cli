@@ -42,7 +42,7 @@ use windows_sys::Win32::System::Threading::{
 
 mod bounded;
 mod tree;
-pub(crate) use bounded::MAX_QUOTED_OUTPUT_CHARS;
+pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
 #[cfg(not(windows))]
 pub(crate) use tree::signal_process_scope;

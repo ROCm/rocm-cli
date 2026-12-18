@@ -73,6 +73,19 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// Both text reports end with a `Next step:` line naming the command to run
+    /// next for this machine, for example `rocm diagnose` when the GPU is not
+    /// visible yet (including a WSL host whose driver path is not ready) or
+    /// `rocm install sdk` when it is and no matching SDK is installed. It is
+    /// left out where no `rocm` command applies, such as a GPU with no Vulkan
+    /// driver found, or one the probe could not confirm.
+    ///
+    /// A ROCm install counts whether or not the CLI set it up: one under
+    /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
+    /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report
+    /// names as installed from the distribution. The CLI leaves both alone and
+    /// offers its own managed install beside them.
+    ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,
     /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
@@ -121,6 +134,10 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// It reads the same ROCm install `rocm examine` reports, so a ROCm Core
+    /// package a distribution installed from its own packages counts as
+    /// installed here too.
     ///
     /// On Linux it also sizes an integrated GPU's share of system memory
     /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
@@ -400,6 +417,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
