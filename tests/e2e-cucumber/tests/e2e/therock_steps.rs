@@ -1780,8 +1780,18 @@ async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
 /// A real `uv` that finds no interpreter for the version it is asked about downloads
 /// one, unless it was told not to; the stand-in does the same, so a scenario can
 /// tell whether the CLI told it not to.
+///
+/// Whether it was told not to must come from the CLI alone, so the two variables a
+/// runner may export about `uv`'s Pythons are removed: `UV_PYTHON_DOWNLOADS=never`
+/// would stop the stand-in's download whatever the CLI did, and a
+/// `UV_PYTHON_INSTALL_DIR` would send it to a folder [`no_python_was_downloaded`]
+/// does not read. With both gone the stand-in downloads into the CLI's own
+/// `<data>/python`.
 #[given("the recording uv downloads a Python of its own whenever it is allowed to")]
 async fn recording_uv_downloads_python_when_allowed(world: &mut E2eWorld) {
+    world
+        .command_env_remove
+        .extend(["UV_PYTHON_DOWNLOADS", "UV_PYTHON_INSTALL_DIR"]);
     world
         .command_env
         .push(("FAKE_UV_COMPILE_DOWNLOADS_PYTHON", "1".into()));
