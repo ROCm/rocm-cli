@@ -57,7 +57,6 @@ pub(crate) struct SdkInstallFinalization {
     pub(crate) runtime_key: String,
     /// The SDK version the installed manifest records, for host-specific advisories.
     sdk_version: String,
-    install_root: PathBuf,
     family: String,
     pub(crate) previous_runtime_key: Option<String>,
     services: runtime_services::RuntimeServiceReconciliation,
@@ -673,12 +672,17 @@ fn engine_auto_install_failure_is_fatal(error: &anyhow::Error) -> bool {
 /// runtime this install left unable to open a device must not — reporting success
 /// for that is the defect being fixed. The SDK's own audit event is recorded
 /// either way, before the command fails, because the SDK install did complete.
+///
+/// `report_success` prints the summary that ends the command. It runs last, after
+/// the engine step and the audit record, and not at all when the install fails, so
+/// a run that exits non-zero never prints that it installed the SDK.
 pub(crate) fn finish_sdk_install(
     paths: &AppPaths,
     finalized: Option<&SdkInstallFinalization>,
     audit_action: &str,
     audit_detail: String,
     auto_install: impl FnOnce(&AppPaths, &SdkInstallFinalization) -> Result<()>,
+    report_success: impl FnOnce(&SdkInstallFinalization),
 ) -> Result<()> {
     let mut unusable_runtime = None;
     if let Some(finalized) = finalized
@@ -708,6 +712,9 @@ pub(crate) fn finish_sdk_install(
     record_cli_audit_event(paths, "runtime", audit_action, "info", audit_detail, None);
     if let Some(error) = unusable_runtime {
         return Err(error);
+    }
+    if let Some(finalized) = finalized {
+        report_success(finalized);
     }
     Ok(())
 }
@@ -1020,11 +1027,7 @@ pub(crate) fn render_sdk_install_success(finalized: &SdkInstallFinalization) -> 
 
 /// [`render_sdk_install_success`] for a host that is (`is_wsl`) or is not WSL2.
 fn render_sdk_install_success_on(finalized: &SdkInstallFinalization, is_wsl: bool) -> String {
-    let mut output = format!(
-        "ROCm SDK installed successfully.\n  install folder: {}\n  active runtime: {}\n  next step: run `rocm help` to see how to use rocm-cli.\n",
-        finalized.install_root.display(),
-        finalized.runtime_key
-    );
+    let mut output = String::new();
     let _ = write!(
         output,
         "{}",
@@ -1039,6 +1042,18 @@ fn render_sdk_install_success_on(finalized: &SdkInstallFinalization, is_wsl: boo
     if let Some(advisory) = crate::runtime_advisory::advisory_for(is_wsl, &finalized.sdk_version) {
         let _ = writeln!(output, "{advisory}");
     }
+    // Last, so the user's final lines say what happened and what to do next.
+    // The runtime's key and install folder are in `rocm install sdk --verbose`
+    // and `rocm runtimes list`.
+    output.push_str(
+        &crate::cli_report::ActionReport::new(format!(
+            "Installed ROCm SDK {} for {} (now the active runtime).",
+            therock::runtime_version_display(&finalized.sdk_version),
+            finalized.family
+        ))
+        .detail("Next", "run `rocm help` to see how to use rocm-cli.")
+        .render(),
+    );
     output
 }
 
@@ -1079,7 +1094,6 @@ pub(crate) fn finalize_successful_sdk_install(
         runtime_key: activation.runtime_key,
         sdk_version: manifest.version.clone(),
         sdk_python_version: therock::recorded_python_version(&manifest),
-        install_root: manifest.install_root,
         family: manifest.family,
         previous_runtime_key: activation.previous_runtime_key,
         services: activation.services,
@@ -1609,7 +1623,6 @@ pub(crate) mod tests {
         SdkInstallFinalization {
             runtime_key: "wheel-gfx942-7.13.0".to_owned(),
             sdk_version: "7.13.0".to_owned(),
-            install_root: PathBuf::from("/tmp/does-not-need-to-exist"),
             family: "gfx94X-dcgpu".to_owned(),
             previous_runtime_key: None,
             services: runtime_services::RuntimeServiceReconciliation::default(),
@@ -1629,8 +1642,31 @@ pub(crate) mod tests {
             "install_sdk",
             "sdk install completed".to_owned(),
             |_, _| outcome,
+            |_| {},
         );
         (result, finalized)
+    }
+
+    /// The same completion path, recording the order in which the engine step and
+    /// the summary ran.
+    fn finish_sdk_install_logging(
+        paths: &AppPaths,
+        outcome: Result<()>,
+    ) -> (Result<()>, Vec<&'static str>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let finalized = sdk_install_finalization();
+        let result = finish_sdk_install(
+            paths,
+            Some(&finalized),
+            "install_sdk",
+            "sdk install completed".to_owned(),
+            |_, _| {
+                log.borrow_mut().push("engine step");
+                outcome
+            },
+            |_| log.borrow_mut().push("summary"),
+        );
+        (result, log.into_inner())
     }
 
     /// vLLM is the one engine with a Python of its own: for ROCm 10 it exists for 3.14
@@ -1731,13 +1767,55 @@ pub(crate) mod tests {
             "{on_wsl}"
         );
         assert!(
-            on_wsl.contains("active runtime: release-wheel-multi-arch-10-2-0-abc"),
+            on_wsl.contains("Installed ROCm SDK 10.2.0 for gfx94X-dcgpu (now the active runtime)."),
             "the warning rides on a report that says what became active:\n{on_wsl}"
         );
         for (finalized, is_wsl) in [(&slow, false), (&sdk_install_finalization(), true)] {
             let rendered = render_sdk_install_success_on(finalized, is_wsl);
             assert!(!rendered.contains("warning:"), "{rendered}");
         }
+    }
+
+    /// The user's last lines say what was installed, for which target, that it is
+    /// active and what to run next, whatever else the install had to report: the
+    /// rollback hint, the services left on the old runtime and the WSL2 warning
+    /// all come first. Moving the summary up, or letting one of those follow it,
+    /// fails the position checks.
+    #[test]
+    fn render_sdk_install_success_ends_with_the_summary_after_every_other_notice() {
+        let finalized = SdkInstallFinalization {
+            runtime_key: "release-wheel-multi-arch-10-2-0-abc".to_owned(),
+            sdk_version: "10.2.0".to_owned(),
+            previous_runtime_key: Some("wheel-gfx942-7.12.0".to_owned()),
+            ..sdk_install_finalization()
+        };
+        let rendered = render_sdk_install_success_on(&finalized, true);
+        let summary = "Installed ROCm SDK 10.2.0 for gfx94X-dcgpu (now the active runtime).\n\
+                       \x20 Next: run `rocm help` to see how to use rocm-cli.\n";
+        assert!(
+            rendered.ends_with(summary),
+            "the summary must be the last lines:\n{rendered}"
+        );
+        let summary_at = rendered.len() - summary.len();
+        for earlier in [
+            "services_on_previous_runtime:",
+            "rocm runtimes rollback",
+            "warning: ROCm SDK 10.2.0 on WSL2",
+        ] {
+            let at = rendered
+                .find(earlier)
+                .unwrap_or_else(|| panic!("`{earlier}` is missing:\n{rendered}"));
+            assert!(
+                at < summary_at,
+                "`{earlier}` must precede the summary:\n{rendered}"
+            );
+        }
+        // The key and folder are `--verbose` and `rocm runtimes list` detail.
+        assert!(!rendered.contains("install folder"), "{rendered}");
+        assert!(
+            !rendered.contains("release-wheel-multi-arch-10-2-0-abc"),
+            "{rendered}"
+        );
     }
 
     /// The version in the warning comes from the manifest the install left, through
@@ -1797,6 +1875,46 @@ pub(crate) mod tests {
             "the successful SDK install was not recorded before failing: {actions:?}"
         );
         Ok(())
+    }
+
+    /// The summary tells the user the install worked, so it is the last thing a
+    /// successful install prints: after the engine step, never before it.
+    #[test]
+    fn the_install_summary_prints_after_the_engine_step() {
+        let (_root, paths) = test_paths("install-sdk-summary-order");
+
+        let (result, log) = finish_sdk_install_logging(&paths, Ok(()));
+
+        result.expect("a clean install succeeds");
+        assert_eq!(log, ["engine step", "summary"]);
+    }
+
+    /// An install that exits non-zero must not also say it installed the SDK:
+    /// the one failure that reaches here is a runtime unable to open a device.
+    #[test]
+    fn a_failed_install_prints_no_summary() {
+        let (_root, paths) = test_paths("install-sdk-no-summary-on-failure");
+
+        let (result, log) = finish_sdk_install_logging(
+            &paths,
+            Err(unusable_runtime_error("vllm", "wheel-gfx942-7.13.0")),
+        );
+
+        result.expect_err("an unusable runtime must fail `install sdk`");
+        assert_eq!(log, ["engine step"], "the summary printed before a failure");
+    }
+
+    /// A failed engine install that leaves the SDK usable is only a warning, so
+    /// the install succeeded and still ends with its summary.
+    #[test]
+    fn a_failed_engine_install_that_leaves_the_sdk_usable_still_ends_with_the_summary() {
+        let (_root, paths) = test_paths("install-sdk-summary-after-engine-warning");
+
+        let (result, log) =
+            finish_sdk_install_logging(&paths, Err(anyhow::anyhow!("uv exited with status 1")));
+
+        result.expect("a retryable engine failure keeps the install successful");
+        assert_eq!(log, ["engine step", "summary"]);
     }
 
     #[test]

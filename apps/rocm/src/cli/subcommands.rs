@@ -74,6 +74,7 @@ rocm install sdk --channel nightly --build-date 2026-08-19\n  \
 rocm install sdk --family gfx1100 --dry-run\n  \
 rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
 rocm install sdk --devel\n  \
+rocm install sdk --verbose\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
         /// TheRock ROCm SDK channel to install from.
@@ -146,6 +147,16 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// made from them, as not resolved.
         #[arg(long)]
         dry_run: bool,
+        /// Also print the install's details: where the packages came from, the
+        /// resolved package list and the folders and manifest it wrote.
+        ///
+        /// Without it a finished install prints a short summary: the version
+        /// and GPU target installed, that it is now the active runtime, and
+        /// what to run next, after any notice about something the install did
+        /// to your machine. `--dry-run` always prints the whole plan, with or
+        /// without this flag.
+        #[arg(long)]
+        verbose: bool,
         /// Approve replacing the current active default ROCm runtime (and
         /// required system-package installs such as OpenMPI for vLLM) without
         /// prompting; required outside an interactive terminal whenever a

@@ -1466,9 +1466,21 @@ pub(crate) mod tests {
         assert!(active_runtime_marker_path(&rebased_paths).is_file());
 
         let success = render_sdk_install_success(&finalized);
-        assert!(success.contains("ROCm SDK installed successfully."));
-        assert!(success.contains("next step: run `rocm help`"));
-        assert!(success.contains(&manifest.install_root.display().to_string()));
+        // The summary names what was installed and that it is active, then the
+        // next step, and nothing follows it. The same install left that runtime
+        // active (asserted above), which is what the first line claims.
+        // The version goes through the same display the install uses, which adds
+        // a build date to a dated version, so a dated fixture would not break this.
+        let summary = format!(
+            "Installed ROCm SDK {} for {} (now the active runtime).\n\
+             \x20 Next: run `rocm help` to see how to use rocm-cli.\n",
+            therock::runtime_version_display(&manifest.version),
+            manifest.family
+        );
+        assert!(
+            success.ends_with(&summary),
+            "the summary must be the last thing printed:\n{success}"
+        );
         assert!(!success.contains("config:"));
         assert!(!success.contains("marker:"));
         assert!(

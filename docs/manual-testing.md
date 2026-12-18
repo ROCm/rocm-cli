@@ -215,9 +215,16 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
+- A finished install ends with two lines: `Installed ROCm SDK <version> for
+  <target> (now the active runtime).` and an indented ``Next: run `rocm help` ...``. The
+  version and target match the active runtime's row in `rocm runtimes list`,
+  and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
+  printed. With `--verbose` it is printed, and the install still ends with those
+  two lines.
 - `rocm install sdk ... --dry-run` never prompts, whatever the active default
   is: the preview stops before the consent gate. It does refuse what the install
-  would refuse before that gate: see the no-GPU line below.
+  would refuse before that gate: see the no-GPU line below. It prints its whole
+  plan with or without `--verbose`.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads

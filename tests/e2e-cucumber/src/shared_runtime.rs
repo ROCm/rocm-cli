@@ -360,9 +360,13 @@ fn manifest_evidence(dir: &Path, key: &str) -> String {
     out
 }
 
-/// `python_executable` as the manifest of `key` records it. `Ok(None)` is a
-/// manifest that records none; `Err` says why the manifest could not be read.
-fn recorded_interpreter(dir: &Path, key: &str) -> Result<Option<std::path::PathBuf>, String> {
+/// `python_executable` as the manifest of `key` records it.
+///
+/// `dir` is the runtimes folder that holds `registry/`. `Ok(None)` is a manifest
+/// that records none; `Err` says why the manifest could not be read. The steps
+/// that probe an installed runtime's interpreter read it through here, so how a
+/// manifest is parsed and how a failure is worded stay in one place.
+pub fn recorded_interpreter(dir: &Path, key: &str) -> Result<Option<std::path::PathBuf>, String> {
     let path = dir.join("registry").join(format!("{key}.json"));
     let text = std::fs::read_to_string(&path).map_err(|why| format!("not readable ({why})"))?;
     let json = serde_json::from_str::<serde_json::Value>(&text)
