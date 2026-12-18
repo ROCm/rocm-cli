@@ -545,7 +545,10 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-fn rust_files_under(dir: &Path) -> Result<Vec<PathBuf>> {
+/// Every `.rs` file under `dir`, at any depth, in no particular order. A
+/// directory or entry that cannot be read is an error; a `dir` that does not
+/// exist yields no files.
+pub(crate) fn rust_files_under(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     if !dir.is_dir() {
         return Ok(found);

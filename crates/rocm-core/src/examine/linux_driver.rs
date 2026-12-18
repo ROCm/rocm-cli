@@ -74,9 +74,16 @@ fn driver_states(modules: Option<&[&str]>) -> (Option<bool>, Option<bool>) {
 /// The kernel's module list, one module per line with its name first: `lsmod`
 /// without its header, else `/proc/modules`. `None` when neither can be read.
 fn read_module_list() -> Option<String> {
-    let (rc, out, _) = run("lsmod", &[], SHORT);
-    if rc == 0 {
-        Some(out.lines().skip(1).collect::<Vec<_>>().join("\n"))
+    let capture = run("lsmod", &[], SHORT);
+    if capture.succeeded() {
+        Some(
+            capture
+                .stdout
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     } else {
         let txt = read_host_text("/proc/modules");
         if txt.is_empty() { None } else { Some(txt) }
@@ -166,9 +173,10 @@ pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -
         return device;
     }
     let format = crate::fix::DEVICE_STAT_FORMAT;
-    let (rc, out, _) = run("stat", &["-c", format, &host.to_string_lossy()], SHORT);
-    if rc == 0
-        && let Some((mode, owner_user, owner_group)) = crate::fix::parse_device_stat(&out)
+    let capture = run("stat", &["-c", format, &host.to_string_lossy()], SHORT);
+    if capture.succeeded()
+        && let Some((mode, owner_user, owner_group)) =
+            crate::fix::parse_device_stat(&capture.stdout)
     {
         device.mode = mode;
         device.owner_user = owner_user;
@@ -215,9 +223,13 @@ pub(super) fn probe_user(e: &mut Examination) {
     e.user_name = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
-    let (rc, out, _) = run("id", &["-Gn"], Duration::from_secs(3));
-    if rc == 0 {
-        e.user_groups = out.split_whitespace().map(str::to_owned).collect();
+    let capture = run("id", &["-Gn"], Duration::from_secs(3));
+    if capture.succeeded() {
+        e.user_groups = capture
+            .stdout
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
     }
     e.in_render_group = Some(e.user_groups.iter().any(|g| g == "render"));
     e.in_video_group = Some(e.user_groups.iter().any(|g| g == "video"));
@@ -228,18 +240,23 @@ pub(super) fn probe_user(e: &mut Examination) {
 /// [`probe_devices`], whose `/dev/kfd` owner is one of the groups asked about.
 pub(super) fn probe_device_groups(e: &mut Examination) {
     let owner = e.kfd.as_ref().map_or("", |kfd| kfd.owner_group.as_str());
-    let (rc, out, _) = run("getent", &crate::fix::getent_args(owner), SHORT);
-    e.groups_on_host =
-        crate::fix::getent_answered(rc).then(|| crate::fix::parse_getent_group(&out));
+    let capture = run("getent", &crate::fix::getent_args(owner), SHORT);
+    // Only an exit that carries a code can be an answer: a timeout, a failure to
+    // wait, a signal and a `getent` that could not be started are not one.
+    e.groups_on_host = capture
+        .outcome
+        .exit_code()
+        .is_some_and(crate::fix::getent_answered)
+        .then(|| crate::fix::parse_getent_group(&capture.stdout));
 }
 
 pub(super) fn probe_secure_boot(e: &mut Examination) {
     if !which("mokutil") {
         return;
     }
-    let (rc, out, _) = run("mokutil", &["--sb-state"], Duration::from_secs(3));
-    if rc == 0 {
-        let o = out.to_lowercase();
+    let capture = run("mokutil", &["--sb-state"], Duration::from_secs(3));
+    if capture.succeeded() {
+        let o = capture.stdout.to_lowercase();
         if o.contains("enabled") {
             e.secure_boot = "enabled".to_owned();
         } else if o.contains("disabled") {

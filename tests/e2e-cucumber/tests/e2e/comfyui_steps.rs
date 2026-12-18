@@ -117,6 +117,19 @@
 //! record. `comfyui-21` and `comfyui-22` also run a chat turn with tools on
 //! and no assistant model running, which the CLI answers from its own
 //! read-only `comfyui status` call, and read its "ROCm CLI summary".
+//!
+//! `comfyui-25` plants the same kind of install with a `fake-python` that, set
+//! by `FAKE_PYTHON_HANG_GPU_CHECK`, writes its process id and never returns from
+//! the GPU check, and gives the check three seconds through
+//! `ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE` (read only by
+//! `e2e-test-hooks` builds), so the five-minute deadline is not waited for. The
+//! `start` step runs under its own bound (`GPU_CHECK_HANG_START_WAIT`), so a
+//! `rocm` that ignores the deadline fails the scenario instead of holding the
+//! lane, and records the stand-in's identity so teardown ends it if `rocm` did
+//! not. It asserts the error and its advice, that the stand-in's process was
+//! ended, that no record or run log was left and nothing answers on the port,
+//! then runs the command the error named. The real GPU run of the same commands
+//! is `comfyui-24`, in `comfyui_gpu_steps.rs`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -247,6 +260,18 @@ fn plant_ready_runtime(data: &Path, key: &str) {
         serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
     )
     .unwrap_or_else(|e| panic!("failed to write the planted runtime manifest: {e}"));
+}
+
+/// A ready runtime that is also the active one, for scenarios outside this
+/// module that need the CLI to report a managed runtime in use. It replaces the
+/// scenario's `config.json`, so it is for scenarios that wrote none.
+pub(crate) fn plant_active_ready_runtime(world: &E2eWorld) {
+    plant_ready_runtime(&data_dir(world), RUNTIME_KEY);
+    write_fixture(
+        &root(world).join("config").join("config.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({ "active_runtime_key": RUNTIME_KEY }))
+            .expect("config serialises"),
+    );
 }
 
 /// The on-disk half of [`plant_ready_runtime`]: the install root and what the
@@ -682,6 +707,10 @@ async fn plant_two_ready_runtimes(world: &mut E2eWorld) {
 
 #[when("the user installs ComfyUI without choosing a runtime")]
 async fn install_comfyui_without_runtime(world: &mut E2eWorld) {
+    // On a real runtime this installs ComfyUI's dependencies and takes minutes;
+    // the heartbeat speaks only after eight seconds of silence, so the quick
+    // installs against a planted runtime print nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm comfyui install");
     let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -1678,7 +1707,7 @@ fn spawn_stand_in() -> u32 {
 }
 
 /// Where `rocm comfyui start` records the ComfyUI it started.
-fn running_state_path(world: &E2eWorld) -> PathBuf {
+pub fn running_state_path(world: &E2eWorld) -> PathBuf {
     data_dir(world)
         .join("apps")
         .join("comfyui")
@@ -2599,6 +2628,11 @@ async fn setup_isolated_runtime(world: &mut E2eWorld) {
     // throwaway runtime prefix. The runtime lands under the World's per-scenario
     // data dir (only the download caches are shared), so a plain `install sdk` here
     // lands in this scenario's own tree.
+    //
+    // A multi-gigabyte install the step waits for with nothing to print: the
+    // heartbeat tells the nightly log it is still running, after eight seconds
+    // of silence and not before, so a quick install prints nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm install sdk --yes");
     crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
 }
 
@@ -2743,4 +2777,193 @@ fn nvidia_added(baseline: &[String], after: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|name| !baseline.contains(name))
         .collect()
+}
+
+// ---- comfyui-25: a GPU check that never finishes ----------------------------
+
+/// How long the harness lets `rocm comfyui start` run in `comfyui-25`: far above
+/// the few seconds the product is given for the check and far below the five
+/// minutes it has without the test hook, so a `rocm` that ignores the deadline
+/// fails the scenario with a message instead of holding the lane.
+const GPU_CHECK_HANG_START_WAIT: Duration = Duration::from_secs(90);
+
+/// Where the stand-in Python writes its process id when it is run for the GPU
+/// check and never returns.
+fn hung_gpu_check_pid_file(world: &E2eWorld) -> PathBuf {
+    root(world).join("hung-gpu-check.pid")
+}
+
+#[given("the Python ComfyUI runs on never finishes the GPU check")]
+async fn python_never_finishes_the_gpu_check(world: &mut E2eWorld) {
+    let python = data_dir(world)
+        .join("runtimes")
+        .join("roots")
+        .join(RUNTIME_KEY)
+        .join("bin")
+        .join(fixture_target_name("python3"));
+    install_fake_python(&python);
+    write_fixture(
+        &comfyui_source_dir(world).join("main.py"),
+        "# stand-in for ComfyUI's main.py\n",
+    );
+    let pid_file = hung_gpu_check_pid_file(world);
+    world
+        .command_env
+        .push(("FAKE_PYTHON_HANG_GPU_CHECK", pid_file.into_os_string()));
+}
+
+#[given(expr = "the GPU check is given {int} seconds to finish")]
+async fn gpu_check_is_given_seconds(world: &mut E2eWorld, seconds: u32) {
+    world.command_env.push((
+        "ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE",
+        seconds.to_string().into(),
+    ));
+}
+
+#[when("the user starts ComfyUI on a free local port and waits for the command to end")]
+async fn start_comfyui_waiting_for_it_to_end(world: &mut E2eWorld) {
+    let port = rocm_core::net::free_loopback_port().expect("a free loopback port");
+    world.comfyui_gpu_port = Some(port);
+    let port_text = port.to_string();
+    let args = [
+        "comfyui",
+        "start",
+        "--no-open-browser",
+        "--port",
+        port_text.as_str(),
+    ];
+    let env: Vec<(String, String)> = world
+        .command_env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let (stdout, stderr, rc) =
+        crate::run_rocm_bounded_with_env(world, &args, &env, GPU_CHECK_HANG_START_WAIT);
+    // Recorded before anything is asserted, so a failing step still has teardown
+    // end the stand-in if `rocm` left it running.
+    if let Some(pid) = std::fs::read_to_string(hung_gpu_check_pid_file(world))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    {
+        world.recorded_descendant = Some(rocm_core::ProcessIdentity::capture(pid));
+    }
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(expr = "start ends with an error saying the GPU check did not finish within {int} seconds")]
+async fn start_ends_saying_the_gpu_check_did_not_finish(world: &mut E2eWorld, seconds: u32) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let rc = world.cli_rc.expect("no `rocm comfyui start` was run");
+    assert_ne!(
+        rc, -1,
+        "`rocm comfyui start` did not end by itself:\n{stderr}"
+    );
+    assert_ne!(
+        rc, 0,
+        "start must fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let expected =
+        format!("ComfyUI's AMD GPU check did not finish within {seconds} seconds and was stopped.");
+    assert!(
+        stderr.contains(&expected),
+        "wanted `{expected}` in:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("No CPU mode was used"),
+        "the error must say no CPU mode was used:\n{stderr}"
+    );
+    for fallback in ["falling back", "CPU fallback", "Running on CPU"] {
+        assert!(!stderr.contains(fallback), "{stderr}");
+    }
+    assert!(
+        !stdout.contains("status:") && !stdout.contains("URL:"),
+        "start must print no result:\n{stdout}"
+    );
+}
+
+#[then("the Python that was checking the GPU was ended")]
+async fn the_hung_python_was_ended(world: &mut E2eWorld) {
+    let text = std::fs::read_to_string(hung_gpu_check_pid_file(world)).unwrap_or_default();
+    let pid: u32 = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("the stand-in Python never wrote its process id: {text:?}"));
+    assert_eq!(
+        rocm_core::identity_state(&rocm_core::ProcessIdentity::capture(pid)),
+        rocm_core::IdentityState::Gone,
+        "the Python the GPU check started (pid {pid}) was left running"
+    );
+}
+
+#[then("rocm-cli saved no record of a started ComfyUI and nothing answers on that port")]
+async fn nothing_was_started(world: &mut E2eWorld) {
+    assert!(
+        !running_state_path(world).exists(),
+        "start saved a record of a ComfyUI it did not start at {}",
+        running_state_path(world).display()
+    );
+    // The folder `start` writes its run log to, the one the logs scenario above
+    // plants `start-e2e.log` in and `rocm comfyui logs` then shows.
+    let logs = comfyui_run_log_path(world)
+        .parent()
+        .expect("the run log has a folder")
+        .to_path_buf();
+    let run_logs = e2e_cucumber::comfyui_gpu::run_logs_in(&logs)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", logs.display()));
+    assert!(
+        run_logs.is_empty(),
+        "start began a run log in {}: {run_logs:?}",
+        logs.display()
+    );
+    let port = world
+        .comfyui_gpu_port
+        .expect("no step started ComfyUI, so there is no port to ask");
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(1),
+        )
+        .is_err(),
+        "something answers on port {port}"
+    );
+}
+
+#[when("the user runs the command the error named")]
+async fn run_the_command_the_error_named(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // Taken from the error itself, so the advice is what gets run.
+    let command = stderr
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .find(|text| text.starts_with("rocm "))
+        .unwrap_or_else(|| panic!("the error names no `rocm ...` command:\n{stderr}"));
+    let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("that command succeeds and says whether the AMD GPU is detected")]
+async fn named_command_says_whether_the_gpu_is_detected(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the command the error named failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // A result line of `rocm examine`, not any text about a GPU: the error's
+    // advice has to be a command that answers the question it raised.
+    if let Err(why) = e2e_cucumber::comfyui_gpu::check_examine_result(&stdout) {
+        panic!("the command the error named does not say whether an AMD GPU is detected: {why}");
+    }
 }
