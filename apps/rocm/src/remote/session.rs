@@ -201,6 +201,40 @@ impl RemoteSessionRecord {
         publish(&path, &bytes)
     }
 
+    /// Drop the record a failed write left behind, and the advice to use it.
+    ///
+    /// On Windows a publish can fail after taking the old record away, and the
+    /// shared writer then keeps the new record in its staging file and advises
+    /// renaming it into place (`rocm_core::atomic_write::KeptReplacement`). A
+    /// caller rolling a `serve` back, which has already stopped the model and
+    /// withdrawn its endpoint, must not leave that file for someone to rename:
+    /// it would bring back a record of a session that no longer exists. So the
+    /// file is removed and the error rebuilt without the advice; if it cannot be
+    /// removed the error names it and says to delete it. The same reasoning as
+    /// `discard_failed_marker_replacement` in `runtimes_cmd.rs`, whose message
+    /// is specific to the runtime marker.
+    pub(crate) fn discard_failed_write(error: anyhow::Error) -> anyhow::Error {
+        let Some(kept) = error.downcast_ref::<rocm_core::atomic_write::KeptReplacement>() else {
+            return error;
+        };
+        let failure = format!(
+            "failed to publish {}: {}",
+            kept.destination().display(),
+            kept.cause()
+        );
+        match fs::remove_file(kept.kept()) {
+            Ok(()) => anyhow::anyhow!(failure),
+            Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!(failure)
+            }
+            Err(remove_error) => anyhow::anyhow!(
+                "{failure}; {} holds the record of the session that was rolled back and could \
+                 not be removed ({remove_error}): delete it, do not rename it into place",
+                kept.kept().display()
+            ),
+        }
+    }
+
     /// Forget this session locally. Best-effort and idempotent, so a teardown
     /// that has already removed it can call this without special-casing.
     pub(crate) fn remove(&self, paths: &AppPaths) {
@@ -1111,6 +1145,66 @@ mod tests {
         assert!(!staged[0].exists(), "the staging file outlived the write");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A write that takes the old record away and cannot put the new one back
+    /// (Windows' partial replace) keeps the new record in its staging file and
+    /// advises renaming it into place. `serve` rolls back when its write fails,
+    /// so that advice would bring back a session it just tore down; the rollback
+    /// removes the file and drops the advice. The publish failure is injected
+    /// with the shared writer's own seam for this case, so it runs everywhere.
+    #[test]
+    fn a_rolled_back_write_drops_the_kept_record_and_the_advice_to_restore_it() {
+        let (root, paths) = temp_paths("kept-record");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+
+        let mut second = first;
+        second.model = "a-different-model".to_owned();
+        let error = second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| std::ffi::OsString::from(format!("kept-{attempt}")),
+                    || {},
+                    |_, _| {
+                        Err(rocm_core::atomic_write::destination_removed_error(
+                            std::io::Error::other("replace failed"),
+                            std::io::Error::other("retry failed"),
+                        ))
+                    },
+                )
+            })
+            .expect_err("the injected failure must fail the write");
+        let kept = error
+            .downcast_ref::<rocm_core::atomic_write::KeptReplacement>()
+            .expect("the write must report the kept replacement")
+            .kept()
+            .to_path_buf();
+        assert!(kept.is_file(), "the staging file was not kept");
+
+        let rendered = format!("{:#}", RemoteSessionRecord::discard_failed_write(error));
+        assert!(!kept.exists(), "the kept record was left behind");
+        assert!(
+            !rendered.contains("rename that file"),
+            "the advice to restore the record survived: {rendered}"
+        );
+        assert!(
+            rendered.contains("retry failed"),
+            "the cause was dropped: {rendered}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An error that is not a kept replacement passes through untouched, so
+    /// the rollback does not rewrite an ordinary failure's message.
+    #[test]
+    fn discarding_a_failed_write_leaves_other_errors_alone() {
+        let error = anyhow::anyhow!("failed to publish /x: disk full");
+        let rendered = format!("{:#}", RemoteSessionRecord::discard_failed_write(error));
+        assert_eq!(rendered, "failed to publish /x: disk full");
     }
 
     /// Replacing a record keeps the permission bits the file had, which the
