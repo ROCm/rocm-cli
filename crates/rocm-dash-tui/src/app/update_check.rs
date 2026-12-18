@@ -30,6 +30,13 @@ pub(crate) const HOME_UPDATE_CHECK_JOB_ID: &str = "home-update-check";
 /// not the reverse), so this value isn't required to match it.
 const HOME_UPDATE_CHECK_TIMEOUT_SECS: u64 = 5;
 
+/// Overall bound on one background check, from spawn to exit. The per-lookup
+/// timeout above does not cover the whole `rocm update --json` process (for
+/// example a wheel runtime resolved through Python or uv), so without this a
+/// hung child would leave the tile on "Checking…" and, since `pending` blocks
+/// the next spawn, stop every later check for the session.
+const UPDATE_CHECK_DEADLINE: Duration = Duration::from_mins(1);
+
 /// Reduce a parsed `rocm update --json` document's `runtimes` array into an
 /// [`UpdateStatus`]. Empty ⇒ nothing managed to check; any update-available or
 /// repair-available row wins over up-to-date/error rows (the tile surfaces the
@@ -95,8 +102,25 @@ pub(super) fn refresh_update_status(
             return Vec::new();
         };
         if !job.is_terminal() {
-            return Vec::new();
+            if state
+                .update_check_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                // `CancelJob` marks the job `Cancelled` at once and signals
+                // `jobs::run_job` to kill the child; the terminal-job path
+                // below then resolves it to `Error` on this same call.
+                state
+                    .jobs
+                    .apply(rocm_dash_core::state::StateEvent::CancelJob(
+                        HOME_UPDATE_CHECK_JOB_ID.to_owned(),
+                    ));
+            } else {
+                return Vec::new();
+            }
         }
+        let Some(job) = state.jobs.job(HOME_UPDATE_CHECK_JOB_ID) else {
+            return Vec::new();
+        };
         state.update_status = match &job.status {
             rocm_dash_core::state::JobStatus::Done { code: 0 } => job
                 .output
@@ -107,6 +131,7 @@ pub(super) fn refresh_update_status(
             _ => UpdateStatus::Error,
         };
         state.update_status_pending = false;
+        state.update_check_deadline = None;
         state.update_check_due_at = std::time::Instant::now() + UPDATE_CHECK_INTERVAL;
         return Vec::new();
     }
@@ -133,6 +158,7 @@ pub(super) fn refresh_update_status(
         });
     if !fx.is_empty() {
         state.update_status_pending = true;
+        state.update_check_deadline = Some(std::time::Instant::now() + UPDATE_CHECK_DEADLINE);
     }
     fx
 }
@@ -162,6 +188,33 @@ mod tests {
         assert!(!fx.is_empty(), "a due check spawns a job");
         assert!(s.update_status_pending);
         assert!(s.jobs.job(HOME_UPDATE_CHECK_JOB_ID).is_some());
+    }
+
+    #[test]
+    fn refresh_update_status_abandons_a_check_that_outlives_its_deadline() {
+        let _guard = UPDATE_CHECK_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = st();
+        let _ = refresh_update_status(&mut s);
+        assert!(s.update_status_pending);
+        assert!(s.update_check_deadline.is_some(), "spawn arms the deadline");
+        let cancel = s.jobs.job(HOME_UPDATE_CHECK_JOB_ID).unwrap().cancel.clone();
+
+        // Before the deadline the still-running job is left alone.
+        let _ = refresh_update_status(&mut s);
+        assert!(s.update_status_pending);
+
+        // Past it: the tile leaves "Checking…", the child is told to die, and
+        // the next check is re-armed rather than blocked forever.
+        s.update_check_deadline = Some(std::time::Instant::now());
+        let fx = refresh_update_status(&mut s);
+        assert!(fx.is_empty());
+        assert!(!s.update_status_pending, "tile must not stay on Checking…");
+        assert_eq!(s.update_status, UpdateStatus::Error);
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(s.update_check_deadline.is_none());
+        assert!(s.update_check_due_at > std::time::Instant::now());
     }
 
     #[test]
