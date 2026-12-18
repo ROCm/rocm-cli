@@ -761,6 +761,16 @@ By default it prints a short result that fits one screen: whether a GPU and a
 ROCm install were found, the driver state (with what is missing when the driver
 is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
 report instead: every host detail, the runtime state and the engine inventory.
+Both reports end with a `Next step:` line naming the command to run next for
+this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
+is not complete; `rocm install sdk` when the GPU is supported by ROCm and no SDK
+is installed; `rocm install sdk --family <arch>` (your GPU's arch) when an SDK for a
+different GPU is installed, so that one is not picked again; `rocm serve <model>` once it is, or for a GPU this
+version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
+that only the Vulkan backend can use. A command with `<model>` says that it
+stands for a model name, and that `rocm model` lists recommended ones. The line
+is left out when no `rocm` command applies: when no Vulkan
+driver was found, or when the Vulkan driver could not be confirmed.
 `--json` emits the machine-readable report for diagnosis tooling. `--verbose`
 and `--json` cannot be combined, since the JSON report is always the full one.
 The keys this README names, such as `active_runtime_status` and
@@ -2659,6 +2669,17 @@ rocm services restart <service-id> [--yes]
 rocm services remove <service-id> --yes [--force]
 rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
+
+`rocm services list --json` prints the stored records. A field with no value is
+`null`, except six keys that a record leaves out until it has a value for them:
+`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+`relaunch_started_unix_ms`. Read a missing one as unknown.
+`relaunch_started_unix_ms` is written by `rocm services restart`, between
+stopping a server and recording its replacement. `settled_stop_unix_ms` is
+written once a requested stop is confirmed, and whichever of
+`rocm services stop`, a later `rocm services list`, `rocm dash` or the daemon
+sees the stopped processes first is the one that writes it.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no

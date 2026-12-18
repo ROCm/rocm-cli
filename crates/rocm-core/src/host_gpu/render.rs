@@ -7,7 +7,15 @@
 use super::ExamineSummary;
 use super::os_facts::format_gib_value;
 use super::vulkan::VulkanStatus;
-use crate::gfx_target::{GpuSupportLevel, gpu_support_level};
+use crate::gfx_target::{GpuSupportLevel, gpu_support_level, gpu_support_level_for_examine};
+
+/// What [`ExamineSummary::managed_sdk`] found: no managed SDK, one built for the
+/// GPU detected now, or one for another GPU family.
+enum ManagedSdk<'a> {
+    Missing,
+    ForThisGpu(&'a str),
+    ForOtherFamily(&'a str),
+}
 
 impl ExamineSummary {
     /// What the Vulkan probe found, or [`VulkanStatus::Unknown`] when this
@@ -107,6 +115,86 @@ impl ExamineSummary {
         }
     }
 
+    /// How the managed ROCm SDK on disk relates to the GPU detected now.
+    ///
+    /// One comparison for [`Self::rocm_support_sentence`] and
+    /// [`Self::next_step_command`], so the sentence and the closing command cannot
+    /// reach different conclusions about whether `rocm install sdk` has work left.
+    /// The two families come from unrelated facts and really can differ: see the
+    /// `RocmHip` arm of the sentence.
+    fn managed_sdk(&self) -> ManagedSdk<'_> {
+        let compatible = self.compatible_therock_family.as_deref();
+        match self.detected_therock_family.as_deref() {
+            Some(installed) if Some(installed) == compatible => ManagedSdk::ForThisGpu(installed),
+            Some(installed) => ManagedSdk::ForOtherFamily(installed),
+            None => ManagedSdk::Missing,
+        }
+    }
+
+    /// Whether this is WSL and the driver path is not ready, so the distro cannot
+    /// use a GPU that the report may still have a target for.
+    ///
+    /// The target can come from the Windows host's display adapter
+    /// (`detect_examine_gfx_target_fast` in `host_gpu.rs` falls back to
+    /// `detect_wsl_windows_display_gfx_target_fast`), so on WSL a target can be
+    /// known while the distro has no path to it. An SDK install or a serve cannot
+    /// help there until `rocm diagnose` has cleared that.
+    ///
+    /// There is no equivalent clause for the other platforms: on Linux the target
+    /// is read from sysfs (`detect_linux_sysfs_gfx_target`) and the driver status
+    /// only records whether `/sys/module/amdgpu` exists (`detect_driver_summary`),
+    /// a separate read that does not outrank a target that was found; on Windows
+    /// the target and the driver status both come from the one display inventory
+    /// (`windows_driver_summary_from_inventory` in `host_gpu.rs`).
+    fn wsl_path_not_ready(&self) -> bool {
+        self.wsl.as_ref().is_some_and(|wsl| wsl.is_wsl) && !self.driver.is_ready()
+    }
+
+    /// The one `rocm` command that is the next step for this host, for the
+    /// closing line of the text reports, or `None` when the support sentence's
+    /// advice is not a `rocm` command.
+    ///
+    /// Derived from the same facts as [`Self::rocm_support_sentence`]
+    /// ([`gpu_support_level`], `managed_sdk` and the not-ready WSL state), and a
+    /// test holds the command to appear in the sentence wherever it names one. A
+    /// GPU that is out of reach (no target detected, or WSL with the driver path
+    /// not ready) is sent to `rocm diagnose` before anything else, because an
+    /// install or a serve cannot work until the GPU is visible; the sentence says
+    /// the same for a WSL host whose target is known and whose driver path is not
+    /// ready, and for a host with no target it already did.
+    ///
+    /// A managed SDK built for another family is replaced with
+    /// `rocm install sdk --family <target>`, not a bare `rocm install sdk`: the
+    /// resolver (`resolve_family` in `apps/rocm/src/therock/family.rs`) prefers
+    /// the managed runtime's family over the host GPU when `--family` is absent,
+    /// so a bare install after a GPU swap would pick the old family again.
+    /// `resolve_family_uses_managed_runtime_before_host_detection` pins that
+    /// preference and `resolve_family_prefers_an_explicit_family_over_the_managed_runtime`
+    /// pins that the flag outranks it.
+    ///
+    /// `VulkanUnconfirmed` and `NoGpuBackend` have no command: their advice is to
+    /// install a Vulkan driver, or to repair one, which `rocm` does not do.
+    #[must_use]
+    pub fn next_step_command(&self) -> Option<String> {
+        let target = match self.detected_gfx_target.as_deref() {
+            Some(target) if !self.wsl_path_not_ready() => target,
+            _ => return Some("rocm diagnose".to_owned()),
+        };
+        match gpu_support_level_for_examine(self) {
+            GpuSupportLevel::RocmHip => Some(match self.managed_sdk() {
+                ManagedSdk::ForThisGpu(_) => "rocm serve <model>".to_owned(),
+                ManagedSdk::ForOtherFamily(_) => format!("rocm install sdk --family {target}"),
+                ManagedSdk::Missing => "rocm install sdk".to_owned(),
+            }),
+            GpuSupportLevel::VulkanOnly => Some("rocm serve <model> --engine lemonade".to_owned()),
+            // A target was detected here (the not-visible case returned above),
+            // so `rocm serve` runs and the engine's own `device:` row settles
+            // what this build's catalog could not.
+            GpuSupportLevel::Unknown => Some("rocm serve <model>".to_owned()),
+            GpuSupportLevel::VulkanUnconfirmed | GpuSupportLevel::NoGpuBackend => None,
+        }
+    }
+
     /// The `rocm_support` line of the full examine text: the sentence with its key and newline.
     fn rocm_support_line(&self) -> String {
         format!("  rocm_support: {}\n", self.rocm_support_sentence())
@@ -143,6 +231,19 @@ impl ExamineSummary {
     pub fn rocm_support_sentence(&self) -> String {
         let detected = self.detected_gfx_target.as_deref();
         let vulkan = self.vulkan_status();
+        // A target the Windows host reported, with the WSL driver path not ready:
+        // whichever support level the target has, the advice has to come first
+        // from `rocm diagnose`, which is also what the closing `Next step:` line
+        // names. Without this the sentence would send the user to an install or a
+        // serve and the line below it to `rocm diagnose`.
+        if self.wsl_path_not_ready()
+            && let Some(target) = detected
+        {
+            return format!(
+                "GPU detected ({target}) but the WSL GPU path is not ready; run \
+                 `rocm diagnose` to find out what is missing"
+            );
+        }
         match gpu_support_level(detected, self.compatible_therock_family.as_deref(), vulkan) {
             // `VulkanOnly` is only ever returned for a detected target, so the
             // fallback below is unreachable; it keeps the arm total without a
@@ -258,24 +359,27 @@ impl ExamineSummary {
             // that sentence rather than an assumption behind it.
             GpuSupportLevel::RocmHip => {
                 let compatible = self.compatible_therock_family.as_deref();
-                match self.detected_therock_family.as_deref() {
-                    Some(installed) if Some(installed) == compatible => format!(
+                match self.managed_sdk() {
+                    ManagedSdk::ForThisGpu(installed) => format!(
                         "GPU detected ({}) with full ROCm/HIP support, and the \
                          managed ROCm SDK for {installed} is already installed - serve on it with \
                          `rocm serve <model>`",
                         detected.unwrap_or("<unknown>")
                     ),
-                    // An install is present but for another family, so
-                    // `rocm install sdk` still has something to do and is still
-                    // advice that can clear the condition it is printed for.
-                    Some(installed) => format!(
+                    // An install is present but for another family, so an install
+                    // still has something to do. It names the GPU's target with
+                    // `--family`: a bare `rocm install sdk` resolves to the managed
+                    // runtime's family before the host GPU, so it would install the
+                    // old family again (see `next_step_command`).
+                    ManagedSdk::ForOtherFamily(installed) => format!(
                         "GPU detected ({}) with full ROCm/HIP support, but the \
                          managed ROCm SDK installed here is for {installed}, not {} - install the \
-                         one this GPU needs with `rocm install sdk`",
+                         one this GPU needs with `rocm install sdk --family {}`",
                         detected.unwrap_or("<unknown>"),
-                        compatible.unwrap_or("<unknown>")
+                        compatible.unwrap_or("<unknown>"),
+                        detected.unwrap_or("<unknown>")
                     ),
-                    None => format!(
+                    ManagedSdk::Missing => format!(
                         "GPU detected ({}) with full ROCm/HIP support; \
                          install the SDK for it with `rocm install sdk`",
                         detected.unwrap_or("<unknown>")
@@ -627,6 +731,205 @@ mod tests {
             }],
             ..VulkanSupport::default()
         })
+    }
+
+    /// A host with a ROCm-supported GPU (gfx1100) and the given managed SDK family.
+    fn rocm_supported_summary(installed_family: Option<&str>) -> ExamineSummary {
+        let family = normalize_therock_family("gfx1100");
+        let mut summary = examine_summary_with_gpu(Some("gfx1100"), family.as_deref());
+        summary.detected_therock_family = installed_family.map(str::to_owned);
+        summary
+    }
+
+    /// How far the distro's GPU path is complete, as the facts the WSL probe reads.
+    #[derive(Clone, Copy)]
+    enum WslPath {
+        NoDevice,
+        LibraryMissing,
+        Ready,
+    }
+
+    /// The same host seen from WSL, with the driver status the real producer
+    /// (`wsl_driver_summary`) derives from the facts of the given path state, so
+    /// the fixture holds only a status and a set of facts that go together.
+    fn on_wsl(mut summary: ExamineSummary, path: WslPath) -> ExamineSummary {
+        let (dxg_device, dxcore, library, status) = match path {
+            WslPath::NoDevice => (
+                false,
+                false,
+                false,
+                crate::host_gpu::WSL_GPU_PLUMBING_MISSING,
+            ),
+            WslPath::LibraryMissing => (true, true, false, crate::host_gpu::WSL_ROCDXG_MISSING),
+            WslPath::Ready => (true, true, true, crate::host_gpu::WSL_ROCDXG_READY),
+        };
+        let wsl = crate::host_gpu::WslSummary {
+            is_wsl: true,
+            dxg_device,
+            dxcore,
+            librocdxg: library,
+            rocdxg_dids: false,
+            ldconfig_librocdxg: library,
+            librocdxg_on_ld_library_path: false,
+            librocdxg_beside_runtime: false,
+            rocminfo: false,
+            cargo: false,
+            detail: None,
+        };
+        let driver = crate::host_gpu::wsl::wsl_driver_summary(&wsl);
+        assert_eq!(driver.status, status, "the facts do not produce the status");
+        summary.os = "linux".to_owned();
+        summary.driver = driver;
+        summary.wsl = Some(wsl);
+        summary
+    }
+
+    /// One row per state the closing `Next step:` line can be in, with the command
+    /// it must name, or `None` where the support sentence's advice is not a `rocm`
+    /// command.
+    fn next_step_hosts() -> Vec<(&'static str, ExamineSummary, Option<&'static str>)> {
+        let family = normalize_therock_family("gfx1100");
+        let other_family = Some("gfx110X-all-not-this-gpu");
+        let mut unknown_target = examine_summary_with_gpu(Some("gfx9999"), None);
+        unknown_target.vulkan = None;
+        let mut vulkan_only = gfx90c_summary_with_vulkan(vulkan_support(
+            VulkanStatus::Available,
+            "AMD Radeon Graphics (RADV RENOIR) through radv",
+        ));
+        vulkan_only.driver.status = "amdgpu_available".to_owned();
+        vec![
+            (
+                "no GPU detected",
+                examine_summary_with_gpu(None, None),
+                Some("rocm diagnose"),
+            ),
+            (
+                "WSL, GPU path missing, target known from the host",
+                on_wsl(rocm_supported_summary(None), WslPath::NoDevice),
+                Some("rocm diagnose"),
+            ),
+            (
+                "WSL, ROCDXG library missing, target known from the host",
+                on_wsl(rocm_supported_summary(None), WslPath::LibraryMissing),
+                Some("rocm diagnose"),
+            ),
+            (
+                "WSL, driver path not ready, no GPU target at all",
+                on_wsl(examine_summary_with_gpu(None, None), WslPath::NoDevice),
+                Some("rocm diagnose"),
+            ),
+            (
+                "WSL, driver ready, no SDK",
+                on_wsl(rocm_supported_summary(None), WslPath::Ready),
+                Some("rocm install sdk"),
+            ),
+            (
+                "ROCm-supported GPU, no managed SDK",
+                rocm_supported_summary(None),
+                Some("rocm install sdk"),
+            ),
+            (
+                "ROCm-supported GPU, SDK for another family",
+                rocm_supported_summary(other_family),
+                Some("rocm install sdk --family gfx1100"),
+            ),
+            (
+                "ROCm-supported GPU, matching SDK",
+                rocm_supported_summary(family.as_deref()),
+                Some("rocm serve <model>"),
+            ),
+            (
+                "no ROCm family, Vulkan backend available",
+                vulkan_only,
+                Some("rocm serve <model> --engine lemonade"),
+            ),
+            (
+                "GPU this build does not know",
+                unknown_target,
+                Some("rocm serve <model>"),
+            ),
+            (
+                "no ROCm family, Vulkan unconfirmed",
+                gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Inconclusive, "unread")),
+                None,
+            ),
+            (
+                "no ROCm family, no Vulkan driver",
+                gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Absent, "none")),
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_next_step_command_follows_the_state_of_the_host() {
+        for (state, summary, expected) in next_step_hosts() {
+            assert_eq!(summary.next_step_command().as_deref(), expected, "{state}");
+        }
+    }
+
+    /// The closing command and the support sentence are two renderings of one
+    /// judgement: wherever the closing line names a command, the sentence names
+    /// that same command, so the report never advises one thing in the middle and
+    /// another at the end. This includes the WSL hosts whose target is known and
+    /// whose driver path is not ready, where both name `rocm diagnose`.
+    #[test]
+    fn the_next_step_command_is_the_one_the_support_sentence_names() {
+        for (state, summary, _) in next_step_hosts() {
+            let Some(command) = summary.next_step_command() else {
+                continue;
+            };
+            let sentence = summary.rocm_support_sentence();
+            assert!(
+                sentence.contains(&format!("`{command}`")),
+                "{state}: the sentence does not name `{command}`: {sentence}"
+            );
+        }
+    }
+
+    /// An SDK install cannot help while the distro has no path to the GPU, even
+    /// though WSL reports the Windows host's GPU as detected. The same host with a
+    /// ready driver is told to install the SDK, so the override is the driver
+    /// state and not the target.
+    #[test]
+    fn on_wsl_a_driver_that_is_not_ready_outranks_a_detected_gpu() {
+        for (name, not_ready) in [
+            ("no device", WslPath::NoDevice),
+            ("library missing", WslPath::LibraryMissing),
+        ] {
+            let host = on_wsl(rocm_supported_summary(None), not_ready);
+            assert!(host.detected_gfx_target.is_some());
+            assert_eq!(
+                host.next_step_command().as_deref(),
+                Some("rocm diagnose"),
+                "{name}"
+            );
+            let sentence = host.rocm_support_sentence();
+            assert!(sentence.contains("`rocm diagnose`"), "{name}: {sentence}");
+            assert!(
+                !sentence.contains("rocm install sdk") && !sentence.contains("rocm serve"),
+                "{name}: the sentence sends the user past `rocm diagnose`: {sentence}"
+            );
+        }
+        let ready = on_wsl(rocm_supported_summary(None), WslPath::Ready);
+        assert_eq!(
+            ready.next_step_command().as_deref(),
+            Some("rocm install sdk")
+        );
+    }
+
+    /// Off WSL a target read from sysfs is not outranked by the driver status,
+    /// which only records whether `/sys/module/amdgpu` exists, so a status that is
+    /// not "ready" does not send the user to `rocm diagnose` over a detected GPU.
+    #[test]
+    fn off_wsl_a_detected_gpu_is_not_sent_to_diagnose_over_the_driver_status() {
+        let mut host = rocm_supported_summary(None);
+        host.os = "linux".to_owned();
+        host.driver.status = "not_detected".to_owned();
+        assert_eq!(
+            host.next_step_command().as_deref(),
+            Some("rocm install sdk")
+        );
     }
 
     #[test]

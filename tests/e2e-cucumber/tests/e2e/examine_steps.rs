@@ -3508,6 +3508,29 @@ fn push_planted_wsl_machine_env(world: &mut E2eWorld, loader_path: &str) {
     ));
 }
 
+/// The WSL machine of the ROCDXG-missing scenarios, plus a Windows host that
+/// answers the guest's display query with one AMD adapter, so the report has a
+/// GPU target while the distro has no usable path to it. The answer is a stand-in
+/// `powershell.exe` on the planted `PATH`, which is where the guest looks for the
+/// host's PowerShell.
+#[given(
+    "a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH"
+)]
+async fn wsl_machine_with_a_host_gpu_and_no_rocdxg(world: &mut E2eWorld) {
+    plant_wsl_machine_with_unregistered_rocdxg(world, "");
+    let bin = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("fake-bin");
+    rocm_core::fake_executable::write_fake_executable(
+        &bin.join("powershell.exe"),
+        "#!/bin/sh\ncat <<'ROW'\nGPU\tAMD Radeon RX 9070 XT\t32.0.21013.1000\tPCI\\VEN_1002&DEV_7550&SUBSYS_24161002&REV_C0\\6&3a1b7c2&0&00000019\t2026-05-02\tAMD\nROW\n",
+    )
+    .expect("failed to write the stand-in powershell.exe");
+}
+
 #[given("a WSL machine whose ROCDXG library is on LD_LIBRARY_PATH but not in the linker cache")]
 async fn wsl_machine_with_rocdxg_on_the_loader_path(world: &mut E2eWorld) {
     plant_wsl_machine_with_unregistered_rocdxg(world, "/opt/rocm/lib");
@@ -3516,6 +3539,33 @@ async fn wsl_machine_with_rocdxg_on_the_loader_path(world: &mut E2eWorld) {
 #[given("a WSL machine whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH")]
 async fn wsl_machine_with_rocdxg_nowhere_the_loader_looks(world: &mut E2eWorld) {
     plant_wsl_machine_with_unregistered_rocdxg(world, "");
+}
+
+/// A WSL machine with no GPU device and no dxcore library: the kernel's own
+/// build string says WSL2 (`wsl_signals_indicate_wsl` trusts it on its own) and
+/// nothing else is planted, so the distro has no path to the GPU at all.
+///
+/// Unlike its sibling WSL Given steps it leaves `PATH` and `LD_LIBRARY_PATH`
+/// alone: `wsl_driver_summary` decides `wsl_gpu_plumbing_missing` from the
+/// missing device and dxcore library before it looks at where the ROCDXG library
+/// is, so nothing about the loader can change the answer.
+#[given("a WSL machine with no GPU device or library")]
+async fn wsl_machine_with_no_gpu_device_or_library(world: &mut E2eWorld) {
+    let host_root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::create_dir_all(host_root.join("proc")).expect("failed to create planted /proc");
+    std::fs::write(
+        host_root.join("proc/version"),
+        "Linux version 6.6.87.2-microsoft-standard-WSL2 (root@build) (gcc) #1 SMP\n",
+    )
+    .expect("failed to plant /proc/version");
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
 }
 
 #[given(
@@ -4742,6 +4792,51 @@ fn disable_startup_update_check(world: &mut E2eWorld) {
         .push(("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK", "1".into()));
 }
 
+/// Write a managed wheel runtime's manifest into the planted runtime registry:
+/// plain JSON in the registry schema, as `rocm install sdk` would have written
+/// it, naming `family` and `channel`. `rocm_sdk` adds the import record of a
+/// runtime whose libraries a scenario plants; a scenario that only needs the
+/// family on disk leaves it out. Disables the startup update check, which a
+/// planted runtime would otherwise start.
+fn write_planted_runtime_manifest(
+    world: &mut E2eWorld,
+    runtime_key: &str,
+    channel: &str,
+    family: &str,
+    version: &str,
+    rocm_sdk: Option<serde_json::Value>,
+) {
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let registry = root.join("data/runtimes/registry");
+    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
+    let mut manifest = serde_json::json!({
+        "runtime_key": runtime_key,
+        "runtime_id": format!("therock-{channel}:{family}"),
+        "channel": channel,
+        "format": "wheel",
+        "family": family,
+        "family_source": "e2e",
+        "version": version,
+        "install_root": root.join("wheel-runtime").display().to_string(),
+        "selected_artifact_url": "https://example.invalid/e2e.whl",
+        "installed_at_unix_ms": 1,
+    });
+    if let Some(rocm_sdk) = rocm_sdk {
+        manifest["rocm_sdk"] = rocm_sdk;
+    }
+    std::fs::write(
+        registry.join(format!("{runtime_key}.json")),
+        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
+    )
+    .expect("failed to write the planted runtime manifest");
+    disable_startup_update_check(world);
+}
+
 /// Plant a managed wheel runtime in the registry, with the library directory its
 /// HSA runtime lives in. `with_unversioned` also plants `librocdxg.so` beside the
 /// versioned copy, which is the layout where the runtime loads its own copy.
@@ -4764,32 +4859,20 @@ fn plant_managed_runtime_with_rocdxg(world: &mut E2eWorld, with_unversioned: boo
     if with_unversioned {
         std::fs::write(lib.join("librocdxg.so"), "").expect("failed to plant librocdxg.so");
     }
-    let registry = root.join("data/runtimes/registry");
-    std::fs::create_dir_all(&registry).expect("failed to create the runtime registry");
-    let manifest = serde_json::json!({
-        "runtime_key": "wsl-rocdxg-runtime",
-        "runtime_id": "therock-nightly:gfx1151",
-        "channel": "nightly",
-        "format": "wheel",
-        "family": "gfx1151",
-        "family_source": "e2e",
-        "version": "10.3.0a20261113",
-        "install_root": root.join("wheel-runtime").display().to_string(),
-        "selected_artifact_url": "https://example.invalid/e2e.whl",
-        "installed_at_unix_ms": 1,
-        "rocm_sdk": {
-            "import_ok": true,
-            "root_path": root.join("wheel-runtime").display().to_string(),
-            "bin_path": root.join("wheel-runtime/bin").display().to_string(),
-            "library_paths": [lib.display().to_string()],
-        },
+    let rocm_sdk = serde_json::json!({
+        "import_ok": true,
+        "root_path": root.join("wheel-runtime").display().to_string(),
+        "bin_path": root.join("wheel-runtime/bin").display().to_string(),
+        "library_paths": [lib.display().to_string()],
     });
-    std::fs::write(
-        registry.join("wsl-rocdxg-runtime.json"),
-        serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
-    )
-    .expect("failed to write the planted runtime manifest");
-    disable_startup_update_check(world);
+    write_planted_runtime_manifest(
+        world,
+        "wsl-rocdxg-runtime",
+        "nightly",
+        "gfx1151",
+        "10.3.0a20261113",
+        Some(rocm_sdk),
+    );
 }
 
 #[given("a WSL machine with a managed runtime that ships only a versioned librocdxg")]
@@ -4950,6 +5033,17 @@ fn detected_gpu_facts(output: &str) -> (Option<&str>, Option<&str>) {
     )
 }
 
+/// Whether the report is for a WSL host whose driver path is not ready, read from
+/// the report's own `wsl` and `driver_status` fields. On such a host the support
+/// sentence sends the user to `rocm diagnose` whatever GPU target the report has,
+/// because the target can come from the Windows host while the distro has no
+/// usable path to it (`ExamineSummary::rocm_support_sentence` in `rocm-core`).
+/// `wsl_rocdxg_ready` is the one status that means the path is ready.
+fn wsl_driver_path_not_ready(output: &str) -> bool {
+    field_value(output, "wsl") == Some("true")
+        && field_value(output, "driver_status").is_some_and(|status| status != "wsl_rocdxg_ready")
+}
+
 /// ROCMAI-550: the report answers the support question on every host, including
 /// the ones where the honest answer is "this build cannot tell".
 #[then("the inspection states this host's ROCm support level")]
@@ -4978,6 +5072,25 @@ async fn assert_support_level_agrees_with_detection(world: &mut E2eWorld) {
     let output = world.cli_output.as_ref().expect("no command was run");
     let line = rocm_support_line(output).expect("no rocm_support line");
     let (detected, family) = detected_gpu_facts(output);
+
+    // A WSL host whose driver path is not ready is told to fix that first, even
+    // with a GPU target and a covering package family: the target can come from
+    // the Windows host, and no install or serve can use the GPU until the
+    // distro's own path to it works. So the line must neither claim full support
+    // nor point at an install, and it names the command that clears the path.
+    if detected.is_some() && wsl_driver_path_not_ready(output) {
+        assert!(
+            line.contains("WSL GPU path is not ready") && line.contains("`rocm diagnose`"),
+            "a WSL host whose driver path is not ready is sent to `rocm diagnose`: \
+             {line}\n{output}"
+        );
+        assert!(
+            !line.contains("full ROCm/HIP support") && !line.contains("rocm install sdk"),
+            "no support or install may be promised while the WSL GPU path is not \
+             ready: {line}\n{output}"
+        );
+        return;
+    }
 
     match (detected, family) {
         // A package family covers this GPU: full ROCm/HIP support, and the
@@ -5057,6 +5170,12 @@ async fn assert_support_level_advice_fits(world: &mut E2eWorld) {
         .filter(|value| *value != "<not detected>" && *value != "<unknown>");
 
     let (expected, forbidden): (&str, &[&str]) = match (detected, family, installed_sdk) {
+        // A WSL host whose driver path is not ready: the path comes first, for
+        // every tier below, because neither an install nor a serve can use a GPU
+        // the distro cannot reach.
+        (Some(_), _, _) if wsl_driver_path_not_ready(output) => {
+            ("rocm diagnose", &["rocm install sdk", "rocm serve"])
+        }
         // ROCm-capable with the managed SDK for THIS GPU's family already in
         // place: installing one clears nothing, so the line must point at
         // serving instead.
@@ -5067,7 +5186,7 @@ async fn assert_support_level_advice_fits(world: &mut E2eWorld) {
         // a GPU swap, an eGPU, or a second card. The install on disk was never
         // built for this GPU, so the one it needs is still the next step and
         // the line must not offer to serve on what is there.
-        (_, Some(_), Some(_)) => ("rocm install sdk", &["serve on it"]),
+        (_, Some(_), Some(_)) => ("rocm install sdk --family", &["serve on it"]),
         // ROCm-capable with no managed SDK yet: that install is the next step.
         (_, Some(_), None) => ("rocm install sdk", &[]),
         // A GPU no package family covers. Two different tiers land here and
@@ -5654,6 +5773,12 @@ const KFD_GFX1100_TARGET_VERSION: &str = "110000";
 /// an empty-bus `lspci` so the probe answers without describing the runner's
 /// real cards.
 fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
+    plant_gpu_with_driver(world, KFD_GFX1100_TARGET_VERSION);
+}
+
+/// [`plant_supported_gpu_with_driver`] for any KFD `gfx_target_version`, so a
+/// scenario can plant a target the CLI does not map to a package family.
+fn plant_gpu_with_driver(world: &mut E2eWorld, target_version: &str) {
     let host_root = world
         .isolated_root
         .as_ref()
@@ -5664,9 +5789,7 @@ fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
     std::fs::create_dir_all(&node).expect("failed to create planted KFD node");
     std::fs::write(
         node.join("properties"),
-        format!(
-            "cpu_cores_count 0\nsimd_count 96\ngfx_target_version {KFD_GFX1100_TARGET_VERSION}\n"
-        ),
+        format!("cpu_cores_count 0\nsimd_count 96\ngfx_target_version {target_version}\n"),
     )
     .expect("failed to write planted KFD node properties");
     std::fs::create_dir_all(host_root.join("sys/module/amdgpu"))
@@ -5680,6 +5803,44 @@ fn plant_supported_gpu_with_driver(world: &mut E2eWorld) {
 #[given("a machine with a supported AMD GPU and a working driver")]
 async fn supported_gpu_with_a_working_driver(world: &mut E2eWorld) {
     plant_supported_gpu_with_driver(world);
+}
+
+/// Plant a managed ROCm SDK for `family` in the runtime registry, as `rocm
+/// install sdk` would have written it (plain JSON in the registry schema). The
+/// planted GPU's family is `gfx110X-all`; a different one stands for an SDK left
+/// over from another card.
+fn plant_managed_sdk_for_family(world: &mut E2eWorld, family: &str) {
+    write_planted_runtime_manifest(
+        world,
+        "e2e-next-step-runtime",
+        "release",
+        family,
+        "10.3.0",
+        None,
+    );
+}
+
+#[given(
+    "a machine with a supported AMD GPU, a working driver and the ROCm SDK for that GPU installed"
+)]
+async fn supported_gpu_with_its_sdk_installed(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+    plant_managed_sdk_for_family(world, "gfx110X-all");
+}
+
+#[given(
+    "a machine with a supported AMD GPU, a working driver and a ROCm SDK installed for a different GPU"
+)]
+async fn supported_gpu_with_another_gpus_sdk_installed(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+    plant_managed_sdk_for_family(world, "gfx1151");
+}
+
+/// gfx1300, packed as `13 * 10000 + 0 * 100 + 0`: a target this build's catalog
+/// has no package family for and does not mark as Vulkan-only either.
+#[given("a machine with an AMD GPU this version does not recognize and a working driver")]
+async fn unrecognized_gpu_with_a_working_driver(world: &mut E2eWorld) {
+    plant_gpu_with_driver(world, "130000");
 }
 
 #[when("the user checks the machine")]
@@ -5783,10 +5944,100 @@ async fn assert_report_says_driver_not_ready(world: &mut E2eWorld) {
         .lines()
         .find(|line| line.trim_start().starts_with("Driver:"))
         .unwrap_or_else(|| panic!("the report has no driver line:\n{report}"));
+    // The plain-words labels a WSL host with a driver that is not ready prints
+    // (`DriverSummary::plain_label`), not the status word itself: the line has to
+    // be understandable without knowing what a status word means.
     assert!(
-        line.contains("missing"),
+        line.contains("setup incomplete"),
         "the driver line does not say the driver is not ready: {line}\n{report}"
     );
+}
+
+/// Pins the wording of the `Driver:` line for the status the scenario's machine
+/// produces. `the_wsl_driver_statuses_read_in_plain_words` in `rocm-core` proves
+/// the mapping from every WSL status; this proves that the command a user runs
+/// prints it, for a machine whose status the Given plants, so a wording that is
+/// right in the unit test but never reaches the report still fails here.
+#[then(expr = "the driver line says {string}")]
+async fn assert_driver_line_says(world: &mut E2eWorld, label: String) {
+    let report = short_report(world);
+    let line = report
+        .lines()
+        .find(|line| line.trim_start().starts_with("Driver:"))
+        .unwrap_or_else(|| panic!("the report has no driver line:\n{report}"));
+    assert_eq!(
+        line.trim(),
+        format!("Driver: {label}"),
+        "the driver line is not the plain-words one:\n{report}"
+    );
+}
+
+#[then("the report says an AMD GPU was detected")]
+async fn assert_report_says_gpu_detected(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        report.lines().any(|line| line.trim() == "AMD GPU detected"),
+        "premise: the planted machine has a GPU target:\n{report}"
+    );
+}
+
+#[then("the report does not send the user to install an SDK or serve a model")]
+async fn assert_report_does_not_send_past_diagnose(world: &mut E2eWorld) {
+    let report = short_report(world);
+    for command in ["rocm install sdk", "rocm serve"] {
+        assert!(
+            !report.contains(command),
+            "the report names `{command}` for a machine whose GPU path is not ready:\n{report}"
+        );
+    }
+}
+
+#[then("the report names no next step")]
+async fn assert_report_names_no_next_step(world: &mut E2eWorld) {
+    let report = short_report(world);
+    assert!(
+        !report.contains("Next step:"),
+        "the report names a next step where there is no `rocm` command to name:\n{report}"
+    );
+}
+
+/// The last non-empty line of a report.
+fn last_line(report: &str) -> &str {
+    report
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("the report is empty"))
+}
+
+/// The closing line of a report names `command` as the next step. A command with
+/// the `<model>` placeholder also says what goes there and where to find one
+/// (`rocm model`), because pasted as printed it is a shell syntax error.
+fn assert_ends_on_next_step(report: &str, command: &str) {
+    let line = last_line(report);
+    let start = format!("Next step: run `{command}`");
+    assert!(
+        line.starts_with(&start) && line.ends_with('.'),
+        "the report does not end on the next step `{command}`:\n{report}"
+    );
+    if command.contains("<model>") {
+        assert!(
+            line.contains("`<model>` is a model name") && line.contains("`rocm model`"),
+            "the closing line leaves `<model>` unexplained:\n{report}"
+        );
+    } else {
+        assert_eq!(line, format!("{start}."), "{report}");
+    }
+}
+
+#[then(expr = "the report ends by telling the user to run {string}")]
+async fn assert_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
+    assert_ends_on_next_step(short_report(world), &command);
+}
+
+#[then(expr = "the full report ends by telling the user to run {string}")]
+async fn assert_full_report_ends_with_next_step(world: &mut E2eWorld, command: String) {
+    assert_ends_on_next_step(full_report(world), &command);
 }
 
 #[then("the report says what is missing from the driver, as the full report does")]
