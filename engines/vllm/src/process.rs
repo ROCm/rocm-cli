@@ -237,20 +237,96 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         fail_unready_server(&mut child, &request.state_path);
         return Err(e);
     }
+    let status =
+        wait_for_ready_server_to_end(&mut child, &request.state_path, request.log_path.as_deref())?;
+    if status.success() {
+        Ok(())
+    } else {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
 
+/// Sends the server's output to the service log, starting the log over and
+/// through an append-mode handle (`rocm_core::start_service_log`).
+///
+/// The handle the server writes through has to append: the CLI and the daemon
+/// append a line to this log when they stop the service, while the server is
+/// still writing, and a handle with its own offset would write over that line.
+fn attach_service_log(command: &mut ProcessCommand, log_path: &Path) -> Result<()> {
+    let log = rocm_core::start_service_log(log_path)
+        .with_context(|| format!("failed to start {}", log_path.display()))?;
+    command.stdout(Stdio::from(
+        log.try_clone().context("failed to clone log handle")?,
+    ));
+    command.stderr(Stdio::from(log));
+    Ok(())
+}
+
+/// What `serve_http` does once the server has reported ready: wait for it to
+/// end, write how it ended to the service log ([`note_ready_server_exit`]), and
+/// record the terminal state, `stopped` for a clean exit and `failed` otherwise.
+fn wait_for_ready_server_to_end(
+    child: &mut std::process::Child,
+    state_path: &Path,
+    log_path: Option<&Path>,
+) -> Result<std::process::ExitStatus> {
+    let ready_at = Instant::now();
+    let server_pid = child.id();
+
+    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     let status = child.wait().context("failed waiting for vLLM server")?;
     crate::state::write_terminal_state(
-        &request.state_path,
+        state_path,
         if status.success() {
             "stopped"
         } else {
             "failed"
         },
     )?;
-    if status.success() {
-        Ok(())
-    } else {
-        std::process::exit(status.code().unwrap_or(1));
+    Ok(status)
+}
+
+/// The line the service log gets when the server this process spawned ends
+/// after it reported ready: its PID, how long after ready it ended, and how,
+/// as the platform words it (`signal: 9 (SIGKILL)`, `exit status: 1`).
+///
+/// The service state records only `stopped` or `failed`, and the log held only
+/// what vLLM itself printed before it went. A server killed from outside (the
+/// out-of-memory killer sends `SIGKILL`) prints nothing, so without this line
+/// it cannot be told from one that crashed or was stopped.
+fn ready_server_exit_note(
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) -> String {
+    format!(
+        "rocm: vLLM server (pid {pid}) ended {}s after it reported ready: {status}",
+        after_ready.as_secs()
+    )
+}
+
+/// Appends [`ready_server_exit_note`] to the service log, when there is one.
+///
+/// Written through the log path, not to this process's stderr: the stderr
+/// attach is what `record_engine_serve_http_failure` in `apps/rocm`'s
+/// `engine_ipc.rs` calls "exactly what can be missing". There is a log path only
+/// for a launch that passes `--log-path`, as `rocm serve` and `rocm services
+/// restart` do; a server `rocmd` supervises has none, and writes no note. The
+/// note is also written by the process that supervises the server, so a
+/// supervisor that is itself killed writes nothing. Best-effort, through
+/// [`rocm_core::append_to_service_log`]: a log that cannot be written to must not
+/// change how the server's exit is recorded.
+fn note_ready_server_exit(
+    log_path: Option<&Path>,
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) {
+    if let Some(log_path) = log_path {
+        rocm_core::append_to_service_log(
+            log_path,
+            &ready_server_exit_note(pid, after_ready, status),
+        );
     }
 }
 
@@ -345,12 +421,7 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         vllm_enforce_eager_enabled(),
     )?;
     if let Some(log_path) = log_path {
-        let log = fs::File::create(log_path)
-            .with_context(|| format!("failed to create {}", log_path.display()))?;
-        command.stdout(Stdio::from(
-            log.try_clone().context("failed to clone log handle")?,
-        ));
-        command.stderr(Stdio::from(log));
+        attach_service_log(&mut command, log_path)?;
     }
 
     command.spawn().map_err(|error| {
@@ -2378,6 +2449,167 @@ mod tests {
             .expect("the teardown reaps the server");
         (status, worker_gone, elapsed)
     }
+    /// The server's output reaches the log through [`attach_service_log`], and a
+    /// line appended meanwhile, as a stop does, is still there after the
+    /// server's next write: its handle appends rather than keeping its own
+    /// offset.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_appended_beside_the_servers_log_handle_survives_its_next_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        let go = dir.path().join("go");
+        fs::write(&log, "an earlier run\n").expect("plant an old log");
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                r#"echo serving; while [ ! -e "$1" ]; do sleep 0.05; done; echo shutting down"#,
+                "sh",
+            ])
+            .arg(&go);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+        // Wait until the server has written its first line.
+        let started = Instant::now();
+        while fs::read_to_string(&log).expect("read log").is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        rocm_core::append_to_service_log(&log, "rocm: a stop was requested");
+        fs::write(&go, "").expect("let the server go on");
+        child.wait().expect("wait");
+
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            "serving\nrocm: a stop was requested\nshutting down\n",
+            "the log starts over for the run, and the note survives"
+        );
+    }
+
+    /// `serve_http`'s part after readiness, with a real server that is killed
+    /// from outside: the log ends with how it ended and the state reads `failed`.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_killed_from_outside_is_noted_in_the_log_and_recorded_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (log, state) = (dir.path().join("svc.log"), dir.path().join("state.json"));
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; kill -KILL $$"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status =
+            wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait for it");
+
+        assert_eq!(status.signal(), Some(9), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ")
+                && lines[1].ends_with("signal: 9 (SIGKILL)"),
+            "{text}"
+        );
+        let state = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// A clean exit is recorded `stopped`, and a server without a log path still
+    /// has its end recorded: the note is bookkeeping and never the record.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_that_exits_cleanly_is_recorded_stopped_with_or_without_a_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state.json");
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, None).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+    }
+
+    /// The exit status of a real process that runs `script` under `sh`.
+    #[cfg(unix)]
+    fn exit_status_of(script: &str) -> std::process::ExitStatus {
+        ProcessCommand::new("sh")
+            .args(["-c", script])
+            .status()
+            .expect("run sh")
+    }
+
+    /// A server killed from outside, as the out-of-memory killer does, is named
+    /// by its signal; one that exits on its own is named by its code. The two
+    /// are what the service log could not tell apart before.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_names_the_signal_of_a_killed_server_and_the_code_of_one_that_exited() {
+        let killed = ready_server_exit_note(
+            4242,
+            Duration::from_millis(12_900),
+            exit_status_of("kill -KILL $$"),
+        );
+        assert_eq!(
+            killed,
+            "rocm: vLLM server (pid 4242) ended 12s after it reported ready: signal: 9 (SIGKILL)"
+        );
+
+        let exited = ready_server_exit_note(7, Duration::ZERO, exit_status_of("exit 3"));
+        assert_eq!(
+            exited,
+            "rocm: vLLM server (pid 7) ended 0s after it reported ready: exit status: 3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_appended_after_what_the_server_printed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "INFO Application startup complete.\n").expect("write log");
+
+        note_ready_server_exit(
+            Some(&log),
+            4242,
+            Duration::from_secs(5),
+            exit_status_of("kill -TERM $$"),
+        );
+
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"INFO Application startup complete."));
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].ends_with("signal: 15 (SIGTERM)"), "{text}");
+    }
+
+    /// A service without a log, or whose log cannot be opened, ends the same way
+    /// it always did: the note is bookkeeping and never an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_skipped_without_a_writable_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        note_ready_server_exit(None, 1, Duration::ZERO, exit_status_of("exit 0"));
+        // A directory where the log should be: opening it for append fails.
+        note_ready_server_exit(
+            Some(dir.path()),
+            1,
+            Duration::ZERO,
+            exit_status_of("exit 0"),
+        );
+        assert!(
+            fs::read_dir(dir.path()).expect("read dir").next().is_none(),
+            "nothing was written"
+        );
+    }
+
 
     /// The readiness-failure teardown with a real stop and a short grace: a
     /// server that ignores `SIGTERM`, and its worker, are killed, the teardown
