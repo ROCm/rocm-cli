@@ -31,14 +31,20 @@ pub(super) fn root(world: &E2eWorld) -> &Path {
         .path()
 }
 
-/// Where the scenario's cache setting points: a link in the isolated root.
+/// Where the scenario's cache setting points: a link inside the scenario's own
+/// home, like [`isolated_config`]/[`isolated_data`] below, rather than outside
+/// it: on Windows the scenario root is itself under `C:\\Users\\<runner>`, so a
+/// folder outside the scenario home would count as another user's home there
+/// (`homes_parents_on` in rocm-core's `runtime.rs` lists the Windows system
+/// drive's `Users` folder, refused by `uninstall_root_verdict_on`'s
+/// `OtherUsersHome` branch there).
 fn cache_link(world: &E2eWorld) -> PathBuf {
-    root(world).join("rocm-cache")
+    home(world).join("rocm-cache")
 }
 
 /// The folder the link points at, holding a file ROCm CLI never created.
 fn link_target(world: &E2eWorld) -> PathBuf {
-    root(world).join("relocated-cache")
+    home(world).join("relocated-cache")
 }
 
 /// A config setting that is a link, to a folder on "another disk" that holds
@@ -280,6 +286,10 @@ async fn cache_is_dangling_link(world: &mut E2eWorld) {
         std::fs::symlink_metadata(&gone).is_err(),
         "the link target must not exist"
     );
+    // Unlike `cache_is_live_link`/`cache_is_link_into_config` above, this step
+    // plants nothing under `home` as a side effect, so nothing has created it
+    // yet; the link itself now lives there.
+    std::fs::create_dir_all(home(world)).expect("failed to create isolated HOME");
     E2eWorld::link_directory(&gone, &cache_link(world)).expect("failed to plant cache link");
 }
 

@@ -49,8 +49,10 @@ object = { version = "0.41", default-features = false, features = ["read_core", 
 [dev-dependencies]
 # The shared engine protocol contract check (`engine_contract`).
 rocm-engine-protocol = { path = "../../crates/rocm-engine-protocol", features = ["test-support"] }
-# The tests' scratch directories (`test_scratch::TestRoot`) and the foreign
-# temp-file probe (`foreign_temp_probe`).
+# The tests' scratch directories (`test_scratch::TestRoot`), the foreign
+# temp-file probe (`foreign_temp_probe`), and the Windows directory junction
+# fixture the external-directory-junction rejection test plants
+# (`directory_link::plant_directory_junction`).
 rocm-core = { path = "../../crates/rocm-core", features = ["test-support"] }
 # Archive-extraction property tests; see `crates/rocm-core/src/archive_props.rs`.
 proptest = { version = "1", default-features = false, features = ["std"] }

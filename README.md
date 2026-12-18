@@ -3251,12 +3251,12 @@ since is left in place, and the review says so under `Left alone:`. If the
 file cannot be removed, uninstall prints a warning naming it and carries on,
 because the completions are only a convenience; delete it yourself then.
 
-On Linux, if a config, data, or cache folder is a link to somewhere else (for
-example a cache moved to a bigger disk), `rocm uninstall` removes the link and
-does not follow it, whether or not the setting ends in a `/`, so the folder it
-points to is left alone unless it is, or lies inside, another folder being
-removed (a cache link into the config folder, say).
-When that link is itself being removed, a folder spelled through it, like the
+If a config, data, or cache folder is a link to somewhere else (for example a
+cache moved to a bigger disk), `rocm uninstall` removes the link and does not
+follow it, whether or not the setting ends in a `/`, so the folder it points
+to is left alone unless it is, or lies inside, another folder being removed (a
+cache link into the config folder, say).
+On Linux, when that link is itself being removed, a folder spelled through it, like the
 default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
 that path once the link is gone (the link is removed first, because removals run
 in the order of the paths as written), so `rocm uninstall` does not remove it by
