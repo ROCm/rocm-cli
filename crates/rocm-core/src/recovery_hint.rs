@@ -59,7 +59,9 @@ const BACKTRACE_SECTION_START: &str = "\n\nStack backtrace:";
 /// the blank line before it; all of `text` when it has none.
 ///
 /// Only the label after a blank line starts the section, so a message that
-/// merely mentions the words keeps them.
+/// merely mentions the words keeps them. A test that compares a whole `{e:?}`
+/// rendering should cut the backtrace off with this, not with a `split_once` of
+/// its own.
 #[must_use]
 pub fn without_backtrace(text: &str) -> &str {
     text.split_once(BACKTRACE_SECTION_START)

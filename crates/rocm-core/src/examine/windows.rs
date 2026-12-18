@@ -8,7 +8,7 @@
 use super::linux_gpus::{apu_verdict_from_target, classify_amd_marketing_name, gfx_is_apu_family};
 use super::{Examination, Gpu};
 use crate::host_gpu::{AdapterVendor, VideoControllerAdapter, WindowsVideoRead};
-use crate::probe_exec::{MEDIUM, run};
+use crate::probe_exec::{MEDIUM, reported_rc, run};
 use std::path::Path;
 use std::time::Duration;
 
@@ -110,12 +110,12 @@ pub(super) fn probe_hip_sdk_windows(e: &mut Examination) {
     let hipinfo = Path::new(&root).join("bin").join("hipInfo.exe");
     if hipinfo.is_file() {
         e.hipinfo_present = true;
-        let (rc, out, _) = run(&hipinfo.to_string_lossy(), &[], Duration::from_secs(15));
-        if rc == 0 {
+        let capture = run(&hipinfo.to_string_lossy(), &[], Duration::from_secs(15));
+        if capture.succeeded() {
             e.hipinfo_status = "ok".to_owned();
-            fill_unidentified_gpus_from_hipinfo(&mut e.gpus, &out);
+            fill_unidentified_gpus_from_hipinfo(&mut e.gpus, &capture.stdout);
         } else {
-            e.hipinfo_status = format!("error rc={rc}");
+            e.hipinfo_status = format!("error rc={}", reported_rc(capture.outcome));
         }
     } else {
         e.hipinfo_present = false;
@@ -219,9 +219,9 @@ pub(super) fn probe_msvc_redist_windows(e: &mut Examination) {
     // be found on PATH and says nothing about the one Windows loads for
     // programs that do not ship their own.
     let script = "foreach ($n in 'msvcp140.dll','vcruntime140.dll') { $f = Join-Path $env:SystemRoot ('System32\\' + $n); if (Test-Path -LiteralPath $f) { (Get-Item -LiteralPath $f).VersionInfo.FileVersion } }";
-    let (rc, out, _) = run("powershell", &["-NoProfile", "-Command", script], MEDIUM);
-    if rc == 0 {
-        e.msvc_redist_version = oldest_runtime_version(&out);
+    let capture = run("powershell", &["-NoProfile", "-Command", script], MEDIUM);
+    if capture.succeeded() {
+        e.msvc_redist_version = oldest_runtime_version(&capture.stdout);
     }
 }
 

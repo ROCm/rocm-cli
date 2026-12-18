@@ -6,9 +6,9 @@
 //! `apply_char_key` / `apply_char_key_filtered` in `ui/widgets.rs`, not through
 //! its own "`Char` appends, `Backspace` pops one char" code.
 //!
-//! The helper replaced the hand-rolled copies, and the convention lives in
-//! `AGENTS.md` and `docs/architecture.md`. Prose does not stop the next copy, so
-//! this scan does.
+//! The helper replaced the hand-rolled copies, and the convention is stated in
+//! `docs/architecture.md` and in the failure text of the scan below. Prose does
+//! not stop the next copy, so this scan does.
 //!
 //! The rule is per file, not per `match` arm, because the copies were not all
 //! arms: `install_manager.rs` had `KeyCode::Char(c) => i.type_char(c)` with the
@@ -28,7 +28,7 @@
 //! `#[cfg(test)] mod name { .. }` block is blanked too, so a unit test may drive
 //! a buffer by hand. A `#[cfg(test)]` on anything else exempts nothing. An
 //! out-of-line test module (`#[cfg(test)] mod x;`) is a separate file, which is
-//! scanned in full. [`crate::chat_import_contract`] blanks test modules over a
+//! scanned in full. [`crate::module_import_contract`] blanks test modules over a
 //! token stream instead; this one works over the stripped text because it needs
 //! only the module's extent, and the two are not shared.
 //!

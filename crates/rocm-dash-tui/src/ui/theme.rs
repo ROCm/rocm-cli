@@ -32,6 +32,17 @@ pub struct Theme {
     pub border: Color,
 }
 
+/// The shared status-to-color mapping.
+///
+/// A status enum should get one exhaustive `…_tone` function returning a
+/// `StatusTone` (`job_status_tone` and `instance_status_tone`, in this file) and
+/// a `Theme::…_color` wrapper over [`Theme::tone_color`] (`job_status_color`,
+/// `instance_status_color`), so a new variant forces a decision in one place. A
+/// screen calls the wrapper, or `tone_color` on a tone, rather than matching the
+/// status to `theme.ok`/`warn`/`err` itself.
+///
+/// New code follows this convention; some existing screens still match a
+/// status directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Neutral,

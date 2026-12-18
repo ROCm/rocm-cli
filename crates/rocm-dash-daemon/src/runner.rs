@@ -458,6 +458,16 @@ pub async fn run_loop(
     let mut lemonade_discovery_warn: Option<String> = None;
 
     loop {
+        // A tick polls its sources one after another in this loop body, so a
+        // slow source delays each one after it in the same tick, and the `Skip`
+        // behavior set on `ticker` above drops the ticks the overrun covered.
+        // Apart from the `tokio::spawn`ed amd-smi detection above the loop, the
+        // concurrency is inside one source: the `tokio::join!` below pairs the
+        // power-cap fetch with the GPU metrics, and `parallel_scrape`
+        // (`rocm-dash-collectors`' `parallel.rs`) fans out across the endpoints
+        // of one scrape. This is a known deviation from the ticker rule in
+        // AGENTS.md section 6, that a slow source must not block the fast ones
+        // sharing its tick.
         ticker.tick().await;
         tick_count += 1;
         // Single wall-clock anchor for this loop iteration. All counter/direct

@@ -19,7 +19,7 @@
 //! Builds on `process` for running the interpreter; nothing in `process` depends
 //! on this module.
 
-use super::process::capture_python_stdout_with_env;
+use super::process::{PYTHON_METADATA_PROBE_TIMEOUT, capture_python_stdout_with_env};
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -141,6 +141,7 @@ pub(super) fn installed_torch_stack(env_python: &Path) -> Result<Vec<(String, St
         INSTALLED_TORCH_SCRIPT,
         &[],
         "read the installed torch stack",
+        PYTHON_METADATA_PROBE_TIMEOUT,
     )
     .with_context(|| {
         format!(

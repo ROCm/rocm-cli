@@ -98,6 +98,10 @@ pub struct Sample<'a> {
 /// The trailing `" <bytes> / <total> (<pct>%)"` (or `" <bytes>"` when the
 /// total is unknown) portion of a progress label, kept apart from the
 /// operation prefix so a caller can always keep it visible.
+///
+/// This is the one "bytes / total (percent)" formatter, shared by the CLI's
+/// spinners and [`StepProgress`]: a new progress display reuses it rather than
+/// formatting its own.
 pub fn format_progress_suffix(bytes: u64, total: Option<u64>) -> String {
     match total {
         Some(total) if total > 0 => {

@@ -2,32 +2,23 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The result of running a command, and running the `rocm` CLI as a child
-//! process and capturing what it printed.
+//! The result of running a command.
 //!
 //! [`CommandCapture`] is the one carrier of a command's result: the raw bytes
 //! of both streams, a typed [`CommandOutcome`] and the status, for the host
 //! probes the bounded executor ([`crate::process`]) runs as well as for the
-//! `rocm` captures below. Both apps run `rocm` as a child — `rocmd`'s sandbox
+//! `rocm` captures [`crate::rocm_capture`] runs, and [`command_capture_text`] is
+//! the one text formatter. Both apps run `rocm` as a child — `rocmd`'s sandbox
 //! and MCP clusters, and `rocm`'s chat tool bridge when it replays an approved
-//! mutating command — so both use the one [`CommandCapture`], spawn wrapper and
-//! text formatter here.
+//! mutating command — so both use these.
 //!
-//! The bounded-execution half — draining both pipes, the deadline, quoting a
-//! timed-out child's output — is [`run_with_timeout`]'s, not this module's.
-//!
-//! The environment the child gets is the caller's to choose: each app passes
-//! the variables it wants set (in practice the `ROCM_CLI_*_DIR` overrides that
-//! keep the child on the same config/data/cache roots as its parent) rather
-//! than this crate deciding for both.
+//! This is the bottom of the subprocess modules: it imports neither
+//! [`crate::process`] nor [`crate::probe_exec`], which import it. Running a
+//! child, bounded or not, is theirs; `xtask`'s `module_import_contract.rs` fails
+//! the build if an import of either is added here.
 
-use crate::binary_paths::daemon_binary_path;
-use crate::process::run_with_timeout;
-use anyhow::{Context, Result};
 use std::io::ErrorKind;
-use std::path::Path;
-use std::process::{Command, ExitStatus, Output};
-use std::time::Duration;
+use std::process::{ExitStatus, Output};
 
 /// How a command ended, as far as the bounded executor
 /// ([`crate::process::run_with_timeout`]'s core) can tell.
@@ -85,6 +76,15 @@ impl CommandOutcome {
             _ => None,
         }
     }
+
+    /// Whether the child exited with code `0`: the one ending a caller that only
+    /// asks "did it work" counts as working. A timeout, a failure to wait, a
+    /// program that could not be started and a signal are not, and neither is any
+    /// other exit code.
+    #[must_use]
+    pub const fn succeeded(self) -> bool {
+        matches!(self, Self::Exited(0))
+    }
 }
 
 /// The outcome of a child that was waited for to the end of its life.
@@ -98,7 +98,7 @@ pub(crate) fn outcome_of_status(status: ExitStatus) -> CommandOutcome {
 
 /// What a command printed, and how it ended.
 ///
-/// Filled in by [`run_rocm_capture_with_env`] from a real child, and by the
+/// Filled in by [`crate::run_rocm_capture_with_env`] from a real child, and by the
 /// bounded executor for the host probes. The chat tool bridge also builds one by
 /// hand ([`Self::from_text`]) for read-only commands it answers in-process, with
 /// no child at all (the daemon's tests build them the same way), so the shape is
@@ -153,7 +153,7 @@ impl CommandCapture {
     }
 
     /// A capture of a finished child's [`Output`].
-    fn from_output(argv: Vec<String>, output: Output) -> Self {
+    pub(crate) fn from_output(argv: Vec<String>, output: Output) -> Self {
         let outcome = outcome_of_status(output.status);
         Self::from_run(
             argv,
@@ -187,6 +187,29 @@ impl CommandCapture {
             detail,
         }
     }
+
+    /// Whether the command exited with code `0` ([`CommandOutcome::succeeded`]).
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        self.outcome.succeeded()
+    }
+
+    /// Why the stdout of a run that exited `0` may be shorter than the program
+    /// wrote: a descendant still writing when the executor stopped waiting for
+    /// it, or a pipe that failed to read. The bytes that arrived are in
+    /// [`Self::stdout_raw`] either way, so this is the only place the shortfall
+    /// shows.
+    ///
+    /// `None` for a capture that is whole, and for any run that did not exit `0`:
+    /// those have a failure of their own to report, and the note would add
+    /// nothing to it. The words are [`Self::detail`]'s, the executor's.
+    #[must_use]
+    pub(crate) fn incomplete_output_note(&self) -> Option<&str> {
+        match self.outcome {
+            CommandOutcome::Exited(0) => self.detail.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Render a capture as the text shown to a tool caller: stdout alone when
@@ -204,63 +227,6 @@ pub fn command_capture_text(output: &CommandCapture) -> String {
             output.stderr.trim()
         )
     }
-}
-
-/// Run the current executable ([`daemon_binary_path`]) with `args`, `env` set
-/// on top of the inherited environment, bounded by `timeout`.
-///
-/// That is the `rocm` binary only when the caller is `rocm` (or a cargo test
-/// binary with a built `rocm` beside it). A caller that may be another binary,
-/// such as `rocmd`, locates `rocm` itself and passes it to
-/// [`run_program_capture_with_env`].
-///
-/// A non-zero exit is not an error: it comes back as a [`CommandCapture`]
-/// carrying that exit status. `Err` means the call itself failed — the binary
-/// could not be located or spawned, or the deadline passed.
-///
-/// # Errors
-///
-/// Fails when [`daemon_binary_path`] cannot resolve the binary, or when
-/// [`run_with_timeout`] fails to spawn it or the child outlives `timeout`.
-pub fn run_rocm_capture_with_env(
-    args: &[&str],
-    env: &[(&str, &Path)],
-    timeout: Duration,
-) -> Result<CommandCapture> {
-    run_program_capture_with_env(&daemon_binary_path()?, args, env, timeout)
-}
-
-/// Run `program` with `args`, `env` set on top of the inherited environment,
-/// bounded by `timeout`, and capture what it printed.
-///
-/// The result is the one [`run_rocm_capture_with_env`] returns: a non-zero
-/// exit comes back as a [`CommandCapture`], and `Err` means the call itself
-/// failed.
-///
-/// # Errors
-///
-/// Fails when [`run_with_timeout`] fails to spawn `program` or the child
-/// outlives `timeout`.
-pub fn run_program_capture_with_env(
-    program: &Path,
-    args: &[&str],
-    env: &[(&str, &Path)],
-    timeout: Duration,
-) -> Result<CommandCapture> {
-    let mut command = Command::new(program);
-    // Stdio left to `run_with_timeout`, which sets it itself.
-    command.args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = run_with_timeout(command, timeout, "process")
-        .with_context(|| format!("failed to run {}", program.display()))?;
-    Ok(CommandCapture::from_output(
-        std::iter::once(program.display().to_string())
-            .chain(args.iter().map(|value| (*value).to_owned()))
-            .collect(),
-        output,
-    ))
 }
 
 #[cfg(test)]
@@ -301,51 +267,6 @@ mod tests {
             command_capture_text(&output),
             "stdout:\nout\n\nstderr:\nerr"
         );
-    }
-
-    /// The caller-supplied `env` reaches the child, and a non-zero exit comes
-    /// back as a capture — argv, exit status and both streams — rather than an
-    /// error. Exercised through `run_program_capture_with_env` because
-    /// `run_rocm_capture_with_env` spawns `daemon_binary_path()`, which from this crate's unit tests is the
-    /// built `rocm` next to the harness when there is one and the harness itself
-    /// when there is not — neither a child this test can script.
-    #[test]
-    fn a_failing_child_is_captured_with_the_env_it_was_given() {
-        const VAR: &str = "ROCM_CLI_COMMAND_CAPTURE_TEST_VALUE";
-        let value = Path::new("marker-value");
-        let (program, args): (&Path, &[&str]) = if cfg!(windows) {
-            // No space around `&`: cmd would carry a trailing one into the
-            // echoed text.
-            (
-                Path::new("cmd"),
-                &[
-                    "/C",
-                    "echo %ROCM_CLI_COMMAND_CAPTURE_TEST_VALUE%&echo oops 1>&2&exit 3",
-                ],
-            )
-        } else {
-            (
-                Path::new("sh"),
-                &[
-                    "-c",
-                    "echo \"$ROCM_CLI_COMMAND_CAPTURE_TEST_VALUE\"; echo oops >&2; exit 3",
-                ],
-            )
-        };
-
-        let output =
-            run_program_capture_with_env(program, args, &[(VAR, value)], Duration::from_secs(10))
-                .expect("a non-zero exit must be captured, not returned as an error");
-
-        assert_eq!(
-            output.argv,
-            std::iter::once(program.display().to_string())
-                .chain(args.iter().map(|arg| (*arg).to_owned()))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(output.exit_status, 3);
-        assert_eq!(output.stdout.trim(), "marker-value");
-        assert_eq!(output.stderr.trim(), "oops");
     }
 
     #[test]
@@ -389,6 +310,76 @@ mod tests {
             CommandOutcome::from_spawn_error(ErrorKind::PermissionDenied),
             CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn only_an_exit_with_code_0_succeeded() {
+        assert!(CommandOutcome::Exited(0).succeeded());
+        for outcome in [
+            CommandOutcome::Exited(1),
+            CommandOutcome::Exited(124),
+            CommandOutcome::Exited(127),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::Signaled(None),
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            assert!(!outcome.succeeded(), "{outcome:?}");
+        }
+        // The capture asks its outcome, not the legacy `exit_status`, which reads
+        // `1` for a run with no code and `0` for a hand-built success alike.
+        assert!(CommandCapture::from_text(Vec::new(), 0, String::new(), String::new()).succeeded());
+        assert!(
+            !CommandCapture::from_run(
+                Vec::new(),
+                CommandOutcome::TimedOut,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None
+            )
+            .succeeded()
+        );
+    }
+
+    #[test]
+    fn only_a_run_that_exited_0_with_something_cutting_its_output_short_is_called_incomplete() {
+        let capture = |outcome, detail: Option<&str>| {
+            CommandCapture::from_run(
+                vec!["tool".to_owned()],
+                outcome,
+                None,
+                b"x".to_vec(),
+                Vec::new(),
+                detail.map(str::to_owned),
+            )
+        };
+        let note = "output was still arriving when the drain grace ended";
+        assert_eq!(
+            capture(CommandOutcome::Exited(0), Some(note)).incomplete_output_note(),
+            Some(note)
+        );
+        assert_eq!(
+            capture(CommandOutcome::Exited(0), None).incomplete_output_note(),
+            None,
+            "a whole capture has nothing to report"
+        );
+        // Every other ending already has a failure of its own to report.
+        for outcome in [
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::NotFound,
+        ] {
+            assert_eq!(
+                capture(outcome, Some(note)).incomplete_output_note(),
+                None,
+                "{outcome:?}"
+            );
+        }
     }
 
     #[test]
@@ -457,54 +448,5 @@ mod tests {
             None,
         );
         assert_eq!(exited.exit_status, 7);
-    }
-
-    /// Subprocess-runners pair of `docs/host-probing.md`: a child killed by a
-    /// signal has no exit code, so the legacy `exit_status` reads `1`, which is
-    /// also what a child that exits with `1` reads; the typed `outcome` is what
-    /// tells them apart.
-    #[cfg(unix)]
-    #[test]
-    fn a_child_killed_by_a_signal_reads_as_exit_status_1() {
-        let killed = run_program_capture_with_env(
-            Path::new("sh"),
-            &["-c", "echo partial; kill -9 $$"],
-            &[],
-            Duration::from_secs(10),
-        )
-        .expect("a signal death is captured, not an error");
-        let exited = run_program_capture_with_env(
-            Path::new("sh"),
-            &["-c", "echo partial; exit 1"],
-            &[],
-            Duration::from_secs(10),
-        )
-        .expect("a non-zero exit is captured, not an error");
-
-        assert_eq!(killed.exit_status, 1);
-        assert_eq!(killed.stdout.trim(), "partial");
-        assert_eq!(
-            killed.exit_status, exited.exit_status,
-            "the two cannot be told apart from the exit status"
-        );
-        assert_eq!(killed.outcome, CommandOutcome::Signaled(Some(9)));
-        assert_eq!(exited.outcome, CommandOutcome::Exited(1));
-    }
-
-    /// A program that cannot be started is an error carrying the program, not a
-    /// capture, so a caller cannot tell "not installed" from a timeout except by
-    /// the text of the message.
-    #[test]
-    fn a_program_that_cannot_be_started_is_an_error_naming_it() {
-        let missing = Path::new("/nonexistent-dir-for-the-runner-pair/tool");
-        let error = run_program_capture_with_env(missing, &[], &[], Duration::from_secs(10))
-            .expect_err("a spawn failure is an error here");
-
-        let rendered = format!("{error:#}");
-        assert!(
-            rendered.contains(&format!("failed to run {}", missing.display())),
-            "{rendered}"
-        );
-        assert!(rendered.contains("failed to spawn process"), "{rendered}");
     }
 }
