@@ -273,20 +273,14 @@ The examples are not the full list:
   [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
   [manual-testing.md](docs/manual-testing.md) sentence to help text or a
   constant: ROCMAI-1885 removes each or states why it stays
-- the tool-version pins in [CONTRIBUTING.md](CONTRIBUTING.md) and
-  [MANIFEST.md](MANIFEST.md), which
-  `pinned_tool_versions_match_across_docs_and_workflows` in
-  [workflow_contract.rs](xtask/src/workflow_contract.rs) and
-  `pinned_version_matches_ci_and_contributing` in
-  [lychee.rs](xtask/src/lychee.rs) hold to the workflows and to the version
-  constants in xtask
 - the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
   in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
   the workflows declare
 
-The pin tests also tie a workflow to a Rust constant (`ci.yml` to
-`ABOUT_VERSION`, say). That is not a transitional copy but §3's case, where
-neither side can read the other.
+A test that ties a workflow to a Rust constant (`ci.yml` to `ABOUT_VERSION`,
+say, in `cargo_about_pins_in_workflows_match_tpn_about_version` in
+[workflow_contract.rs](xtask/src/workflow_contract.rs)) is not a transitional
+copy but §3's case, where neither side can read the other.
 
 For the docs, PR text and commit messages a change touches or owes:
 

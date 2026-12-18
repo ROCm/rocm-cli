@@ -7,11 +7,11 @@
 use super::ExamineSummary;
 use super::os_facts::format_gib_value;
 use super::vulkan::VulkanStatus;
-use crate::gfx_target::{GpuSupportLevel, gpu_support_level, gpu_support_level_for_examine};
+use crate::gfx_target::{GpuSupportLevel, gpu_support_level};
 
 /// What [`ExamineSummary::managed_sdk`] found: no managed SDK, one built for the
 /// GPU detected now, or one for another GPU family.
-enum ManagedSdk<'a> {
+pub(super) enum ManagedSdk<'a> {
     Missing,
     ForThisGpu(&'a str),
     ForOtherFamily(&'a str),
@@ -122,7 +122,7 @@ impl ExamineSummary {
     /// reach different conclusions about whether `rocm install sdk` has work left.
     /// The two families come from unrelated facts and really can differ: see the
     /// `RocmHip` arm of the sentence.
-    fn managed_sdk(&self) -> ManagedSdk<'_> {
+    pub(super) fn managed_sdk(&self) -> ManagedSdk<'_> {
         let compatible = self.compatible_therock_family.as_deref();
         match self.detected_therock_family.as_deref() {
             Some(installed) if Some(installed) == compatible => ManagedSdk::ForThisGpu(installed),
@@ -150,49 +150,10 @@ impl ExamineSummary {
         self.wsl.as_ref().is_some_and(|wsl| wsl.is_wsl) && !self.driver.is_ready()
     }
 
-    /// The one `rocm` command that is the next step for this host, for the
-    /// closing line of the text reports, or `None` when the support sentence's
-    /// advice is not a `rocm` command.
-    ///
-    /// Derived from the same facts as [`Self::rocm_support_sentence`]
-    /// ([`gpu_support_level`], `managed_sdk` and the not-ready WSL state), and a
-    /// test holds the command to appear in the sentence wherever it names one. A
-    /// GPU that is out of reach (no target detected, or WSL with the driver path
-    /// not ready) is sent to `rocm diagnose` before anything else, because an
-    /// install or a serve cannot work until the GPU is visible; the sentence says
-    /// the same for a WSL host whose target is known and whose driver path is not
-    /// ready, and for a host with no target it already did.
-    ///
-    /// A managed SDK built for another family is replaced with
-    /// `rocm install sdk --family <target>`, not a bare `rocm install sdk`: the
-    /// resolver (`resolve_family` in `apps/rocm/src/therock/family.rs`) prefers
-    /// the managed runtime's family over the host GPU when `--family` is absent,
-    /// so a bare install after a GPU swap would pick the old family again.
-    /// `resolve_family_uses_managed_runtime_before_host_detection` pins that
-    /// preference and `resolve_family_prefers_an_explicit_family_over_the_managed_runtime`
-    /// pins that the flag outranks it.
-    ///
-    /// `VulkanUnconfirmed` and `NoGpuBackend` have no command: their advice is to
-    /// install a Vulkan driver, or to repair one, which `rocm` does not do.
-    #[must_use]
-    pub fn next_step_command(&self) -> Option<String> {
-        let target = match self.detected_gfx_target.as_deref() {
-            Some(target) if !self.wsl_path_not_ready() => target,
-            _ => return Some("rocm diagnose".to_owned()),
-        };
-        match gpu_support_level_for_examine(self) {
-            GpuSupportLevel::RocmHip => Some(match self.managed_sdk() {
-                ManagedSdk::ForThisGpu(_) => "rocm serve <model>".to_owned(),
-                ManagedSdk::ForOtherFamily(_) => format!("rocm install sdk --family {target}"),
-                ManagedSdk::Missing => "rocm install sdk".to_owned(),
-            }),
-            GpuSupportLevel::VulkanOnly => Some("rocm serve <model> --engine lemonade".to_owned()),
-            // A target was detected here (the not-visible case returned above),
-            // so `rocm serve` runs and the engine's own `device:` row settles
-            // what this build's catalog could not.
-            GpuSupportLevel::Unknown => Some("rocm serve <model>".to_owned()),
-            GpuSupportLevel::VulkanUnconfirmed | GpuSupportLevel::NoGpuBackend => None,
-        }
+    /// Whether the GPU is out of reach, so nothing else can be run on it yet: no
+    /// GPU was detected, or this is WSL and the driver path is not ready.
+    pub(super) fn gpu_not_visible(&self) -> bool {
+        self.detected_gfx_target.is_none() || self.wsl_path_not_ready()
     }
 
     /// The `rocm_support` line of the full examine text: the sentence with its key and newline.
@@ -583,7 +544,7 @@ mod tests {
     use crate::LegacyRocmSummary;
     use crate::gfx_target::normalize_therock_family;
     use crate::host_gpu::tests::windows_summary_with_driver;
-    use crate::host_gpu::{DriverSummary, VulkanDevice, VulkanSupport};
+    use crate::host_gpu::{DriverSummary, SetupStage, VulkanDevice, VulkanSupport};
     use std::path::PathBuf;
 
     #[test]
@@ -786,8 +747,13 @@ mod tests {
 
     /// One row per state the closing `Next step:` line can be in, with the command
     /// it must name, or `None` where the support sentence's advice is not a `rocm`
-    /// command.
-    fn next_step_hosts() -> Vec<(&'static str, ExamineSummary, Option<&'static str>)> {
+    /// command, and the setup stage the host is in.
+    fn next_step_hosts() -> Vec<(
+        &'static str,
+        ExamineSummary,
+        Option<&'static str>,
+        SetupStage,
+    )> {
         let family = normalize_therock_family("gfx1100");
         let other_family = Some("gfx110X-all-not-this-gpu");
         let mut unknown_target = examine_summary_with_gpu(Some("gfx9999"), None);
@@ -802,70 +768,148 @@ mod tests {
                 "no GPU detected",
                 examine_summary_with_gpu(None, None),
                 Some("rocm diagnose"),
+                SetupStage::GpuNotVisible,
             ),
             (
                 "WSL, GPU path missing, target known from the host",
                 on_wsl(rocm_supported_summary(None), WslPath::NoDevice),
                 Some("rocm diagnose"),
+                SetupStage::GpuNotVisible,
             ),
             (
                 "WSL, ROCDXG library missing, target known from the host",
                 on_wsl(rocm_supported_summary(None), WslPath::LibraryMissing),
                 Some("rocm diagnose"),
+                SetupStage::GpuNotVisible,
             ),
             (
                 "WSL, driver path not ready, no GPU target at all",
                 on_wsl(examine_summary_with_gpu(None, None), WslPath::NoDevice),
                 Some("rocm diagnose"),
+                SetupStage::GpuNotVisible,
             ),
             (
                 "WSL, driver ready, no SDK",
                 on_wsl(rocm_supported_summary(None), WslPath::Ready),
                 Some("rocm install sdk"),
+                SetupStage::RuntimeMissing,
             ),
             (
                 "ROCm-supported GPU, no managed SDK",
                 rocm_supported_summary(None),
                 Some("rocm install sdk"),
+                SetupStage::RuntimeMissing,
             ),
             (
                 "ROCm-supported GPU, SDK for another family",
                 rocm_supported_summary(other_family),
                 Some("rocm install sdk --family gfx1100"),
+                SetupStage::RuntimeMissing,
             ),
             (
                 "ROCm-supported GPU, matching SDK",
                 rocm_supported_summary(family.as_deref()),
                 Some("rocm serve <model>"),
+                SetupStage::Ready,
             ),
             (
                 "no ROCm family, Vulkan backend available",
                 vulkan_only,
                 Some("rocm serve <model> --engine lemonade"),
+                SetupStage::VulkanOnly,
             ),
             (
                 "GPU this build does not know",
                 unknown_target,
                 Some("rocm serve <model>"),
+                SetupStage::UnrecognizedGpu,
             ),
             (
                 "no ROCm family, Vulkan unconfirmed",
                 gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Inconclusive, "unread")),
                 None,
+                SetupStage::VulkanUnconfirmed,
             ),
             (
                 "no ROCm family, no Vulkan driver",
                 gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Absent, "none")),
                 None,
+                SetupStage::NoGpuBackend,
             ),
         ]
     }
 
     #[test]
     fn the_next_step_command_follows_the_state_of_the_host() {
-        for (state, summary, expected) in next_step_hosts() {
+        for (state, summary, expected, _) in next_step_hosts() {
             assert_eq!(summary.next_step_command().as_deref(), expected, "{state}");
         }
+    }
+
+    #[test]
+    fn the_setup_stage_follows_the_state_of_the_host() {
+        for (state, summary, _, expected) in next_step_hosts() {
+            assert_eq!(summary.setup_stage(), expected, "{state}");
+        }
+    }
+
+    /// Only a host a model can be served on is ready. The oracle is the host's
+    /// description, not [`SetupStage::is_ready`], so a stage mapped to the wrong
+    /// answer fails here rather than agreeing with itself.
+    #[test]
+    fn only_a_host_that_can_serve_a_model_is_ready() {
+        let ready = [
+            "ROCm-supported GPU, matching SDK",
+            "no ROCm family, Vulkan backend available",
+        ];
+        for (state, summary, _, _) in next_step_hosts() {
+            assert_eq!(summary.readiness().ready, ready.contains(&state), "{state}");
+        }
+    }
+
+    /// The `readiness` object in `--json` is the stage and the command the
+    /// closing `Next step:` line names, so the two cannot disagree.
+    #[test]
+    fn the_readiness_object_names_the_stage_and_the_next_step() {
+        for (state, summary, command, stage) in next_step_hosts() {
+            let readiness = summary.readiness();
+            assert_eq!(readiness.state, stage.as_str(), "{state}");
+            assert_eq!(readiness.next_step.as_deref(), command, "{state}");
+        }
+        let not_visible = examine_summary_with_gpu(None, None).readiness();
+        assert_eq!(
+            serde_json::to_value(&not_visible).expect("serialize"),
+            serde_json::json!({
+                "ready": false,
+                "state": "gpu-not-visible",
+                "next_step": "rocm diagnose",
+            })
+        );
+        let no_backend =
+            gfx90c_summary_with_vulkan(vulkan_support(VulkanStatus::Absent, "none")).readiness();
+        assert_eq!(
+            serde_json::to_value(&no_backend).expect("serialize"),
+            serde_json::json!({
+                "ready": false,
+                "state": "no-gpu-backend",
+                "next_step": null,
+            })
+        );
+    }
+
+    #[test]
+    fn every_setup_stage_has_its_own_name() {
+        let stages = [
+            SetupStage::GpuNotVisible,
+            SetupStage::RuntimeMissing,
+            SetupStage::Ready,
+            SetupStage::VulkanOnly,
+            SetupStage::UnrecognizedGpu,
+            SetupStage::VulkanUnconfirmed,
+            SetupStage::NoGpuBackend,
+        ];
+        let names: std::collections::BTreeSet<_> = stages.iter().map(|s| s.as_str()).collect();
+        assert_eq!(names.len(), stages.len());
     }
 
     /// The closing command and the support sentence are two renderings of one
@@ -875,7 +919,7 @@ mod tests {
     /// whose driver path is not ready, where both name `rocm diagnose`.
     #[test]
     fn the_next_step_command_is_the_one_the_support_sentence_names() {
-        for (state, summary, _) in next_step_hosts() {
+        for (state, summary, _, _) in next_step_hosts() {
             let Some(command) = summary.next_step_command() else {
                 continue;
             };

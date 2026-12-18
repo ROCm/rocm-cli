@@ -58,6 +58,7 @@ mod provider_keys;
 mod providers;
 mod python_install;
 mod remote;
+mod remove_with_fallback;
 mod rocm_argv;
 mod runtime_adopt;
 mod runtime_advisory;
@@ -233,8 +234,9 @@ fn reset_sigpipe() {
 fn reset_sigpipe() {}
 
 /// Marker error carrying a command's chosen exit code back through `main()`'s
-/// ordinary return path (`rocm fix`'s codes, and the declined status other
-/// commands end a "no" with, see [`declined`]), instead of calling `std::process::exit` mid-stack
+/// ordinary return path (`rocm fix`'s codes, the declined status other
+/// commands end a "no" with, see [`declined`], and `rocm examine --check`'s
+/// not-ready code), instead of calling `std::process::exit` mid-stack
 /// and skipping the `_log_guard` destructor held in `run()`.
 ///
 /// `exit_code_for` recovers the code via `downcast_ref`, which searches the
@@ -731,9 +733,10 @@ fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Some(Command::Examine {
             json,
+            check,
             verbose,
             framework,
-        }) => examine(json, verbose, framework.into()),
+        }) => examine(json, check, verbose, framework.into()),
         Some(Command::Diagnose {
             symptom,
             symptom_file,

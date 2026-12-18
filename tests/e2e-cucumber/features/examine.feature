@@ -1544,6 +1544,65 @@ Feature: GPU detection and system inspection
     When the user checks the machine
     Then the report ends by telling the user to run "rocm serve <model>"
 
+  # `rocm examine --check` and the `readiness` object of `--json` are one answer
+  # to "can a model be served here", read from the same decision as the closing
+  # `Next step:` line. The exit code is opt-in: the plain forms keep exiting 0
+  # for a machine that is not ready (examine-117, examine-118), because callers
+  # such as `rocm remote doctor` examine machines that are not ready on purpose.
+  @id:examine-check-fails-for-a-machine-without-a-gpu @requires-os:linux
+  Scenario: examine-113 - A script learns that a machine without a GPU is not ready
+    Given a machine with no AMD GPU
+    When a script checks whether the machine is ready
+    Then the check reports the machine as not ready, distinctly from an error
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-check-fails-for-a-gpu-without-a-rocm-runtime @requires-os:linux
+  Scenario: examine-114 - A machine with a working GPU but no ROCm runtime is not ready
+    Given a machine with a supported AMD GPU and a working driver
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check reports the machine as not ready, distinctly from an error
+    And the machine-readable report says the machine is not ready
+    And the machine-readable report gives the reason "runtime-missing"
+    And the machine-readable report names "rocm install sdk" as the next step
+
+  @id:examine-check-passes-for-a-ready-machine @requires-os:linux
+  Scenario: examine-115 - A machine with a GPU, its driver and a ROCm runtime for that GPU is ready
+    Given a machine with a supported AMD GPU, a working driver and a ROCm runtime installed for that GPU
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check succeeds
+    And the machine-readable report says the machine is ready
+    And the machine-readable report names "rocm serve <model>" as the next step
+
+  @id:examine-check-fails-when-wsl-cannot-reach-the-host-gpu @requires-os:linux
+  Scenario: examine-116 - On WSL, a GPU the Windows host sees but the distro cannot reach is not ready
+    Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check reports the machine as not ready, distinctly from an error
+    And the machine-readable report gives the reason "gpu-not-visible"
+    And the machine-readable report names "rocm diagnose" as the next step
+
+  @id:examine-without-check-still-succeeds-when-not-ready @requires-os:linux
+  Scenario: examine-117 - Without the check, a machine that is not ready is still reported without failing
+    Given a machine with no AMD GPU
+    When the user checks the machine
+    Then the short report is printed with a successful exit
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-json-without-check-still-succeeds-when-not-ready @requires-os:linux
+  Scenario: examine-118 - The machine-readable report of a machine that is not ready is printed without failing
+    Given a machine with no AMD GPU
+    When the user inspects that machine in machine-readable form
+    Then the machine-readable report is printed with a successful exit
+    And the machine-readable report says the machine is not ready
+
+  @id:examine-check-passes-for-a-gpu-that-only-vulkan-can-use @requires-os:linux
+  Scenario: examine-119 - A GPU with no ROCm build but a working Vulkan driver is ready for the Vulkan engine
+    Given a machine whose GPU has no official support but has a working Vulkan driver
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check succeeds
+    And the machine-readable report says the machine is ready
+    And the machine-readable report names "rocm serve <model> --engine lemonade" as the next step
+
   # Only the machine-readable report probes a framework, so `--framework` used
   # to be accepted on the short and full reports and do nothing. Naming one now
   # needs `--json`, as asking for both reports needs one of them left out
@@ -1551,7 +1610,7 @@ Feature: GPU detection and system inspection
   # here, and `--framework skip --json` in the ones that inspect a machine for
   # scripting.
   @id:examine-refuses-a-framework-choice-without-the-machine-readable-report
-  Scenario: examine-113 - Naming a framework without asking for the machine-readable report is refused
+  Scenario: examine-120 - Naming a framework without asking for the machine-readable report is refused
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too

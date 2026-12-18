@@ -738,6 +738,18 @@ mod tests {
     /// the account create one, so the caller can skip instead of failing on a
     /// condition of the machine and not of the code. Every other error still
     /// panics.
+    ///
+    /// Deliberately does not fall back to a junction the way
+    /// `rocm_core::directory_link::plant_directory_symlink_or_junction` does
+    /// for `apps/rocm`'s and the `e2e` binary's own fixtures: this helper
+    /// backs this file's own `#[cfg(test)] mod tests` unit tests — e.g.
+    /// `resolves_a_tree_reached_through_a_symlinked_parent` below — added
+    /// under ROCMAI-942 (#1012) specifically so an unprivileged developer's
+    /// local `cargo test --workspace --all-targets` does not go red — a
+    /// different concern from the self-hosted-CI coverage the junction
+    /// fallback exists for. Falling back here would also change what these
+    /// tests exercise (a real symlink vs. a junction), not only whether
+    /// they run.
     fn try_dir_symlink(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         let result = std::os::unix::fs::symlink(target, link);

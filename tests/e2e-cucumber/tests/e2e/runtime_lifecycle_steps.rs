@@ -70,7 +70,7 @@ const SERVICE_PORT: u16 = 58_921;
 /// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
 /// scenario is about one version). Returns the install_root so a scenario can
 /// assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
+pub(crate) fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),

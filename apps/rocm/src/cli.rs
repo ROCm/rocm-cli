@@ -99,10 +99,25 @@ pub(crate) enum Command {
     /// catalog does not recognize: those are detection gaps, not a verdict on
     /// the hardware, which is why an empty `compatible_therock_family` does not
     /// read as a failed probe.
+    ///
+    /// A script can test whether this machine is ready to run a model without
+    /// reading the text: with --check the command exits with code 3 when it is
+    /// not, after printing the report as usual, and --json carries the same
+    /// answer in `summary.readiness` (`ready`, `state` and `next_step`). Ready
+    /// means a GPU is visible and a ROCm runtime built for it is installed, or a
+    /// GPU with no ROCm build has a Vulkan backend. Without --check the exit code
+    /// stays 0 whatever was found; an examination that could not run exits 1.
     Examine {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
         json: bool,
+        /// Exit with code 3 when this machine is not ready to run a model.
+        ///
+        /// The report is printed first, in whichever form was asked for. Ready
+        /// means the same as `summary.readiness.ready` in --json. Without this
+        /// flag the exit code does not depend on what was found.
+        #[arg(long)]
+        check: bool,
         /// Print the full report instead of the short result.
         ///
         /// Every host detail, the runtime state and the engine inventory. Cannot
@@ -1325,6 +1340,26 @@ mod tests {
             flat.contains("(needs --json)") && !flat.contains("affects --json only"),
             "{help}"
         );
+    }
+
+    /// `--check` changes only the exit code, so it goes with every report form
+    /// and is off unless asked for.
+    #[test]
+    fn examine_check_combines_with_every_report_form() {
+        for (args, expected_check) in [
+            (&[][..], false),
+            (&["--check"][..], true),
+            (&["--check", "--json"][..], true),
+            (&["--check", "--verbose"][..], true),
+        ] {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).expect("--check parses with any report form");
+            let Some(Command::Examine { check, .. }) = cli.command else {
+                panic!("expected the examine command for {args:?}");
+            };
+            assert_eq!(check, expected_check, "{args:?}");
+        }
     }
 
     #[test]

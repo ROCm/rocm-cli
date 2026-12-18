@@ -84,6 +84,8 @@ pub mod terminal;
 pub mod user_path;
 
 #[cfg(any(test, feature = "test-support"))]
+pub mod directory_link;
+#[cfg(any(test, feature = "test-support"))]
 pub mod foreign_temp_probe;
 pub mod tensorizer_override;
 #[cfg(test)]
@@ -166,9 +168,9 @@ pub use examine::{
 };
 pub use fix::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
-    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
-    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
-    list_recipes as list_fix_recipes,
+    LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit, fix_plan_text,
+    fix_preview_text, list_recipes as list_fix_recipes,
 };
 pub use gfx_target::{
     GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
@@ -182,9 +184,10 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
-    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING,
-    WSL_ROCDXG_READY, WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary,
+    NOT_READY_EXIT_CODE, Readiness, SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY,
+    WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
     default_engine_for_platform, detect_gpu_driver_version, detect_host_gfx_target,
     detect_host_gpu_diagnostics, detect_host_gpu_summary, detect_host_unified_memory_gib,
     detect_system_ram_gib, detect_vulkan_support, gpu_visibility_mask_in_effect,

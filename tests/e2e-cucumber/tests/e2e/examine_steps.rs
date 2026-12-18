@@ -6174,6 +6174,48 @@ async fn assert_both_reports_at_once_is_refused(world: &mut E2eWorld) {
     );
 }
 
+// `rocm examine --check` and the `readiness` object of `--json`.
+
+/// A host with nothing to find: an empty planted root and an `lspci` that lists
+/// no device, so the probes answer without describing the runner's real cards.
+#[given("a machine with no AMD GPU")]
+async fn machine_with_no_amd_gpu(world: &mut E2eWorld) {
+    let host_root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("host-root");
+    std::fs::create_dir_all(&host_root).expect("failed to create the planted host root");
+    put_fake_executables_on_path(world, &[("lspci", "#!/bin/sh\nexit 0\n")]);
+    world
+        .command_env
+        .push(("ROCM_CLI_TEST_HOST_ROOT", host_root.into_os_string()));
+}
+
+/// The runtime is registered under the family that covers the planted GPU
+/// (`KFD_GFX1100_TARGET_VERSION`, which maps to `gfx110X-all`).
+#[given(
+    "a machine with a supported AMD GPU, a working driver and a ROCm runtime installed for that GPU"
+)]
+async fn supported_gpu_with_a_working_driver_and_a_runtime(world: &mut E2eWorld) {
+    plant_supported_gpu_with_driver(world);
+    super::runtime_lifecycle_steps::plant_runtime(
+        world,
+        "release-tarball-gfx110X-all",
+        "gfx110X-all",
+        "7.14.0",
+    );
+}
+
+#[when("a script checks whether the machine is ready")]
+async fn script_checks_readiness(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--check"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
 #[when("the user names a framework without asking for the machine-readable report")]
 async fn user_names_a_framework_without_json(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm(world, &["examine", "--framework", "skip"]);
@@ -6232,4 +6274,94 @@ async fn assert_framework_with_the_full_report_is_refused(world: &mut E2eWorld) 
         stdout.trim().is_empty(),
         "a refused command prints no report:\n{stdout}"
     );
+}
+
+#[when("a script checks whether the machine is ready and reads the machine-readable report")]
+async fn script_checks_readiness_from_json(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
+        world,
+        &["examine", "--check", "--json", "--framework", "skip"],
+    );
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// Exit code 3, and no `Error:` line: an examination that could not run exits 1
+/// with one, which is the case a script must be able to tell this from.
+#[then("the check reports the machine as not ready, distinctly from an error")]
+async fn assert_check_reports_not_ready(world: &mut E2eWorld) {
+    assert_eq!(
+        world.cli_rc,
+        Some(3),
+        "`examine --check` did not report a machine that is not ready with exit code 3:\n{}\n{}",
+        world.cli_output.as_deref().unwrap_or_default(),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    assert!(
+        !stderr.contains("Error"),
+        "the not-ready exit was reported as an error:\n{stderr}"
+    );
+}
+
+#[then("the check succeeds")]
+async fn assert_check_succeeds(world: &mut E2eWorld) {
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "`examine --check` did not succeed:\n{}\n{}",
+        world.cli_output.as_deref().unwrap_or_default(),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+}
+
+/// The `summary.readiness` object of the machine-readable report the last
+/// command printed.
+fn printed_readiness(world: &E2eWorld) -> serde_json::Value {
+    let json: serde_json::Value =
+        serde_json::from_str(short_report(world)).unwrap_or_else(|error| {
+            panic!(
+                "`examine --json` did not print JSON ({error}):\n{}",
+                short_report(world)
+            )
+        });
+    json.pointer("/summary/readiness")
+        .cloned()
+        .unwrap_or_else(|| panic!("`examine --json` has no summary.readiness:\n{json:#}"))
+}
+
+#[then("the machine-readable report is printed with a successful exit")]
+async fn assert_json_report_exits_successfully(world: &mut E2eWorld) {
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the machine-readable report failed:\n{}\n{}",
+        short_report(world),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+}
+
+#[then("the machine-readable report says the machine is ready")]
+async fn assert_json_says_ready(world: &mut E2eWorld) {
+    let readiness = printed_readiness(world);
+    assert_eq!(readiness["ready"], true, "{readiness:#}");
+}
+
+#[then("the machine-readable report says the machine is not ready")]
+async fn assert_json_says_not_ready(world: &mut E2eWorld) {
+    let readiness = printed_readiness(world);
+    assert_eq!(readiness["ready"], false, "{readiness:#}");
+}
+
+#[then(expr = "the machine-readable report gives the reason {string}")]
+async fn assert_json_gives_the_reason(world: &mut E2eWorld, state: String) {
+    let readiness = printed_readiness(world);
+    assert_eq!(readiness["state"], state.as_str(), "{readiness:#}");
+}
+
+#[then(expr = "the machine-readable report names {string} as the next step")]
+async fn assert_json_names_the_next_step(world: &mut E2eWorld, command: String) {
+    let readiness = printed_readiness(world);
+    assert_eq!(readiness["next_step"], command.as_str(), "{readiness:#}");
 }

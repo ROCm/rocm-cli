@@ -184,6 +184,11 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "fix-24-vllm-gpu-memory-fault",
     "fix-25-apu-unified-memory",
     "fix-26-mixed-vendor-gpus",
+    // No checker produces this one: the Lemonade engine's backend test run
+    // raises it, with the binary and the exit code in hand. `rocm fix` still
+    // has to resolve it, because the engine prints `apply with: rocm fix
+    // fix-27-llamacpp-backend-crash` for it (ROCMAI-545).
+    "fix-27-llamacpp-backend-crash",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.

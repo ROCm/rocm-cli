@@ -85,7 +85,18 @@ repos:
         groups: [local-tools] # local-only; CI uses the `commit-signatures` job
 
   # License headers: mirrors the fast/hawkeye CI check.
-  # Requires: hawkeye, pinned version documented in CONTRIBUTING.md
+  # Requires: the `hawkeye` binary on PATH, at the version the `license-headers`
+  # job in .github/workflows/ci.yml pins (`HAWKEYE_VERSION`; its comment says how
+  # to install it). prek does not provision it and this hook does not check the
+  # installed version. Unlike the lychee hook below, it does not skip when the
+  # tool is missing: the entry has no skip wrapper, so without the binary the
+  # hook fails. hawkeye scans the whole working tree, including untracked
+  # files that are not gitignored, so a file you have not committed yet and that
+  # has no header fails the hook locally, where CI's clean checkout never sees
+  # it. The hook runs at both commit and push, so to bypass it name it at each:
+  #   SKIP=license-headers git commit ...
+  #   SKIP=license-headers git push ...
+  # The CI job still enforces the check.
   - repo: local
     hooks:
       - id: license-headers
@@ -102,7 +113,8 @@ repos:
 
   # Markdown links: mirrors the `docs-links` CI job, the only check that a
   # relative link (e.g. a docs/architecture.md path citation) still resolves.
-  # Optional: lychee, pinned version documented in CONTRIBUTING.md. When it is
+  # Optional: lychee, at the version `LYCHEE_VERSION` in xtask/src/lychee.rs
+  # pins (its output names the install command). When it is
   # not installed the hook warns and passes, so a missing tool never blocks a
   # commit; `docs-links` stays the hard gate. See xtask/src/lychee.rs for why
   # it walks `.` rather than using CI's glob.
@@ -246,8 +258,8 @@ repos:
       - id: powershell-script-analyzer
         name: PSScriptAnalyzer
         # Lints every .ps1 with PSScriptAnalyzer, which also covers syntax (a file
-        # that fails to parse is reported as a ParseError). CONTRIBUTING.md says
-        # when it skips instead.
+        # that fails to parse is reported as a ParseError). `run` in
+        # xtask/src/powershell.rs says when it skips instead.
         # On CI the dedicated `powershell-lint` job runs this under both editions.
         entry: cargo xtask powershell-lint
         language: system

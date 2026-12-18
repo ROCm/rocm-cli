@@ -12,12 +12,19 @@ Feature: Uninstall
   # shared caches. The one setting that names a folder outside it, a data
   # folder of `/`, is only ever previewed with --dry-run.
   #
-  # The link scenarios are Linux-only, and the behaviour they pin is only
-  # claimed for Linux: on Windows a directory symlink or junction needs
-  # `remove_dir` rather than `remove_file`, which `rocm uninstall` does not do
-  # yet and nothing here verifies.
+  # The link scenarios that only plant and remove a link run on both
+  # platforms: `remove_path` now falls back to `remove_dir` when `remove_file`
+  # rejects a directory symlink or junction, the case Windows needs that Unix's
+  # `unlink` never distinguishes (ROCMAI-709). Their Windows coverage rests on
+  # a non-blocking lane (`tests/e2e-cucumber/README.md`'s job table), and
+  # `link_directory`'s own doc comment says why that lane commonly takes the
+  # junction branch rather than a real symlink. `uninstall_plan.rs`'s own
+  # `a_directory_symlink_or_junction_root_is_unlinked_not_followed` is what
+  # pins both kinds and both spellings together on every Windows run.
+  # Every link scenario here runs on both platforms unless its own comment
+  # says otherwise.
 
-  @id:uninstall-trailing-slash-link-unlinks-only @requires-os:linux
+  @id:uninstall-trailing-slash-link-unlinks-only
   Scenario: uninstall-01 - A linked cache folder written with a trailing slash is unlinked, not emptied
     Given the cache folder is a link to another folder holding the user's files
     When the user uninstalls only the cache, writing its folder with a trailing slash
@@ -26,7 +33,7 @@ Feature: Uninstall
     And the cache link is gone
     And the folder the link pointed to still holds the user's files
 
-  @id:uninstall-dangling-link-is-removed @requires-os:linux
+  @id:uninstall-dangling-link-is-removed
   Scenario: uninstall-02 - A cache folder that is a broken link is listed and really removed
     Given the cache folder is a link to a folder that no longer exists
     When the user uninstalls only the cache
@@ -34,6 +41,11 @@ Feature: Uninstall
     And the uninstall reports the cache link as removed
     And the cache link is gone
 
+  # Linux-only, unlike uninstall-01/-02/-31/-32/-33 above and below: this pins
+  # ELOOP detection while *checking* a self-referencing link, before `rocm
+  # uninstall` ever reaches `remove_path` — a different layer from the
+  # `remove_file`/`remove_dir` choice ROCMAI-709 fixed, and not proven the same
+  # on Windows.
   @id:uninstall-unreadable-root-stops-before-removing @requires-os:linux
   Scenario: uninstall-03 - A cache folder that cannot be checked stops the uninstall before anything is removed
     Given the config folder holds the user's files
@@ -407,8 +419,8 @@ Feature: Uninstall
   # its lifecycle is unit-tested in `uninstall_plan.rs`
   # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
   # spinner itself in `cli_progress.rs`.
-  # Linux only like the rest of this file: the size is platform-neutral code,
-  # but nothing here has been run on Windows, so the claim is not made there.
+  # Linux only: the size is platform-neutral code, but nothing here has been
+  # run on Windows, so the claim is not made there.
   @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
   Scenario: uninstall-29 - The review shows how much space an entry holds
     Given the config folder holds a file of two mebibytes
@@ -431,7 +443,7 @@ Feature: Uninstall
   # crediting the link with its target's size would overstate what goes. The line
   # says what this entry does and promises nothing about the target, because
   # whether the target survives depends on the other entries (uninstall-33).
-  @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
+  @id:uninstall-review-shows-a-link-as-a-link
   Scenario: uninstall-31 - A linked cache folder is shown as a link that is unlinked, not as its target's size
     Given the cache folder is a link to another folder holding the user's files
     When the user previews an uninstall of only the cache
@@ -440,16 +452,29 @@ Feature: Uninstall
   # The same line when the link points into the config folder, which the
   # uninstall removes whole: the review must not tell the user the target is
   # kept, and uninstall-33 shows it is not.
-  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config @requires-os:linux
+  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config
   Scenario: uninstall-32 - A cache link into the config folder is not said to keep its target
     Given the cache folder is a link to a folder inside the config folder
     When the user previews an uninstall of the config and the linked cache
     Then the review shows the linked cache as a link that is unlinked and not followed
     And the review does not say what the link points to is kept
 
-  @id:uninstall-link-target-inside-the-config-goes-with-it @requires-os:linux
+  @id:uninstall-link-target-inside-the-config-goes-with-it
   Scenario: uninstall-33 - A folder a cache link points to inside the config folder is removed with the config folder
     Given the cache folder is a link to a folder inside the config folder
     When the user uninstalls the config and the linked cache
     Then the uninstall succeeds
     And the folder inside the config folder that the link pointed to is gone
+
+  # With no `HF_HOME`, the report measured `~/.cache/huggingface`, the folder
+  # above the one Hugging Face downloads models into, while with `HF_HOME` set it
+  # measured `$HF_HOME/hub`. So the size it printed for the default install was
+  # not the size of the model cache, and the path beside it named the wrong
+  # folder. The unit test `model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set`
+  # in `apps/rocm/src/storage.rs` covers the choice of folder; this is the
+  # command's own output. The report runs in the scenario's own HOME.
+  @id:uninstall-storage-report-names-the-default-hugging-face-hub-folder
+  Scenario: uninstall-34 - Without a Hugging Face setting, the storage report names the hub folder inside the user's home
+    Given a Hugging Face model cache in the user's home holds a downloaded model
+    When the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting
+    Then the storage report names the Hugging Face model cache as the hub folder in the user's home
