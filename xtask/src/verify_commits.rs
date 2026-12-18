@@ -73,10 +73,19 @@ pub struct CommitInfo {
     pub short_sha: String,
     /// First line of the commit message.
     pub subject: String,
+    /// Whether the raw commit object carries a signature header (`gpgsig` or
+    /// `gpgsig-sha256`), read by [`header_has_signature`].
+    ///
+    /// This, not `%G?`, decides whether a commit is signed: `%G?` reports
+    /// whether git could *verify* the signature, and prints `N` for an SSH
+    /// signature when `gpg.ssh.allowedSignersFile` is unset (git's default),
+    /// exactly as it does for an unsigned commit.
+    pub has_signature: bool,
     /// Signature status as reported by `git log --format=%G?`.
     ///
-    /// `N` = no signature, `B` = bad signature; any other value
-    /// (`G`/`U`/`E`/`X`/`Y`/`R`) means a signature is present.
+    /// Only `B` (bad signature) is acted on, and only when
+    /// [`Self::has_signature`] is set; see that field for why `N` is not
+    /// read as "unsigned".
     pub signature_status: char,
     /// Whether GitHub reports the signature as `verified` (strict mode only;
     /// `None` when strict mode is not in effect).
@@ -119,19 +128,21 @@ pub fn evaluate_commits(commits: &[CommitInfo], require_verified: bool) -> Vec<C
             }
         } else {
             // Default/local mode: a signature must be present and not bad.
-            // `N` (none) and `B` (bad) fail; everything else passes.
-            match commit.signature_status {
-                'N' => failures.push(CommitFailure {
+            // Presence comes from the commit header, not `%G?` (see
+            // `CommitInfo::has_signature`); of the `%G?` states only `B`
+            // (bad) fails a present signature.
+            if !commit.has_signature {
+                failures.push(CommitFailure {
                     short_sha: commit.short_sha.clone(),
                     subject: commit.subject.clone(),
                     reason: "commit is not signed".to_string(),
-                }),
-                'B' => failures.push(CommitFailure {
+                });
+            } else if commit.signature_status == 'B' {
+                failures.push(CommitFailure {
                     short_sha: commit.short_sha.clone(),
                     subject: commit.subject.clone(),
                     reason: "commit has a bad signature".to_string(),
-                }),
-                _ => {}
+                });
             }
         }
     }
@@ -151,6 +162,20 @@ fn body_has_signoff(message: &str) -> bool {
             .to_ascii_lowercase()
             .starts_with("signed-off-by:")
     })
+}
+
+/// Whether a raw commit object (`git cat-file commit <sha>`) carries a
+/// signature header.
+///
+/// Only the header block is read — it ends at the first blank line — so a
+/// commit message that mentions `gpgsig` cannot pass for a signature. git
+/// writes `gpgsig` for SHA-1 signatures (OpenPGP, SSH and X.509 alike) and
+/// `gpgsig-sha256` for SHA-256 repositories.
+fn header_has_signature(raw_commit: &str) -> bool {
+    raw_commit
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 "))
 }
 
 /// Run `git` with the given args and return trimmed stdout, failing on a
@@ -175,6 +200,16 @@ fn git(args: &[&str]) -> Result<String> {
 /// When `require_verified` is set, each commit is additionally queried against
 /// the GitHub API for its `verification.verified` status.
 fn collect_commits(base: &str, require_verified: bool) -> Result<Vec<CommitInfo>> {
+    collect_commits_with(&git, base, require_verified)
+}
+
+/// [`collect_commits`] with the `git` runner injected, so a test can run the
+/// same git reads against a scratch repository with its own configuration.
+fn collect_commits_with(
+    git: &dyn Fn(&[&str]) -> Result<String>,
+    base: &str,
+    require_verified: bool,
+) -> Result<Vec<CommitInfo>> {
     let range = format!("{base}..HEAD");
     // One line per commit: "<short-sha> <full-sha> <signature-status>". `%h` is
     // the abbreviated hash (for reporting), `%H` the full hash (for the API and
@@ -201,6 +236,7 @@ fn collect_commits(base: &str, require_verified: bool) -> Result<Vec<CommitInfo>
 
         let subject = git(&["log", "-1", "--format=%s", full_sha])?;
         let message = git(&["log", "-1", "--format=%B", full_sha])?;
+        let raw_commit = git(&["cat-file", "commit", full_sha])?;
 
         let github_verified = match &repo_slug {
             Some(slug) => Some(verified_via_github(slug, full_sha)?),
@@ -210,6 +246,7 @@ fn collect_commits(base: &str, require_verified: bool) -> Result<Vec<CommitInfo>
         commits.push(CommitInfo {
             short_sha,
             subject,
+            has_signature: header_has_signature(&raw_commit),
             signature_status,
             github_verified,
             has_signoff: body_has_signoff(&message),
@@ -372,6 +409,10 @@ mod tests {
         CommitInfo {
             short_sha: "abc1234".to_string(),
             subject: "example commit".to_string(),
+            // A commit built from a `%G?` char alone carries a signature
+            // header unless the char is `N`; tests for the case where the two
+            // disagree build `CommitInfo` with `has_signature` set explicitly.
+            has_signature: status != 'N',
             signature_status: status,
             github_verified: verified,
             has_signoff,
@@ -416,7 +457,8 @@ mod tests {
 
     #[test]
     fn lenient_signature_states_pass_local() {
-        // Local mode only rejects `N` (none) and `B` (bad). Every other `%G?`
+        // Local mode rejects a commit with no signature header, and a present
+        // signature only when `%G?` reports it bad (`B`). Every other `%G?`
         // state — including expired (`X`/`Y`), revoked (`R`), and
         // can't-verify (`E`) keys — is intentionally accepted here; strict
         // mode (GitHub "Verified") is the gate that judges trust in CI.
@@ -427,6 +469,168 @@ mod tests {
                 "status {status:?} should pass in local mode"
             );
         }
+    }
+
+    #[test]
+    fn unverifiable_present_signature_passes_local() {
+        // An SSH-signed commit checked without `gpg.ssh.allowedSignersFile`
+        // reads `N` from `%G?` although it carries a signature. Local mode
+        // must not report it as unsigned.
+        let commits = [CommitInfo {
+            has_signature: true,
+            ..commit('N', None, true)
+        }];
+        assert!(evaluate_commits(&commits, false).is_empty());
+    }
+
+    #[test]
+    fn missing_signature_header_fails_local_whatever_g_reports() {
+        // Presence is decided by the header alone: no header means unsigned
+        // even if a `%G?` value suggested otherwise.
+        let commits = [CommitInfo {
+            has_signature: false,
+            ..commit('G', None, true)
+        }];
+        let failures = evaluate_commits(&commits, false);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].reason.contains("not signed"));
+    }
+
+    // Header block of a real SSH-signed commit, as `git cat-file commit`
+    // prints it (signature body shortened).
+    const SSH_SIGNED_COMMIT: &str = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+        parent 6acb5e33d454df260fa26be708e0f847c69cb3a8\n\
+        author T <t@example.com> 1796030136 +0200\n\
+        committer T <t@example.com> 1796030136 +0200\n\
+        gpgsig -----BEGIN SSH SIGNATURE-----\n \
+        U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgS0tEuGdhpnWnaOt\n \
+        -----END SSH SIGNATURE-----\n\
+        \n\
+        signed one\n";
+
+    #[test]
+    fn signature_header_detected_in_ssh_signed_commit() {
+        assert!(header_has_signature(SSH_SIGNED_COMMIT));
+    }
+
+    #[test]
+    fn signature_header_detected_for_sha256_repositories() {
+        assert!(header_has_signature(
+            "tree abc\nauthor A <a@example.com> 1 +0000\ngpgsig-sha256 -----BEGIN PGP SIGNATURE-----\n -----END PGP SIGNATURE-----\n\nmsg\n"
+        ));
+    }
+
+    #[test]
+    fn unsigned_commit_has_no_signature_header() {
+        assert!(!header_has_signature(
+            "tree abc\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\n\nmsg\n"
+        ));
+    }
+
+    #[test]
+    fn gpgsig_in_message_body_is_not_a_signature() {
+        assert!(!header_has_signature(
+            "tree abc\nauthor A <a@example.com> 1 +0000\n\nmsg\n\ngpgsig -----BEGIN SSH SIGNATURE-----\n"
+        ));
+    }
+
+    /// Run `git` in `repo` with the user's global and system configuration
+    /// shut out, so what git reports does not depend on the machine.
+    fn scratch_git(
+        repo: &std::path::Path,
+        global_config: &std::path::Path,
+        args: &[&str],
+        stdin: Option<&str>,
+    ) -> Result<String> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", global_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Dev")
+            .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_NAME", "Dev")
+            .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut pipe = child.stdin.take().expect("stdin is piped");
+        pipe.write_all(stdin.unwrap_or_default().as_bytes())?;
+        drop(pipe);
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!(
+                "`git {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// The reported bug end to end through the real git reads: in a
+    /// repository with no `gpg.ssh.allowedSignersFile`, an SSH-signed commit
+    /// and an unsigned one both read `N` from `%G?`, and only the unsigned one
+    /// may fail.
+    #[test]
+    fn collect_commits_tells_an_unverifiable_ssh_signature_from_none() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        let global_config = dir.path().join("empty-global-gitconfig");
+        std::fs::write(&global_config, "")?;
+        std::fs::create_dir(&repo)?;
+        let run =
+            |args: &[&str], stdin: Option<&str>| scratch_git(&repo, &global_config, args, stdin);
+
+        run(&["init", "-q"], None)?;
+        let tree = run(&["hash-object", "-t", "tree", "-w", "--stdin"], Some(""))?;
+        let base = run(&["commit-tree", "-m", "base", &tree], None)?;
+        let unsigned = run(
+            &["commit-tree", "-p", &base, &tree],
+            Some("unsigned\n\nSigned-off-by: Dev <dev@example.com>\n"),
+        )?;
+        // git cannot check an SSH signature without an allowed-signers file,
+        // so the signature body is never read; the header is what matters.
+        let signed_object = format!(
+            "tree {tree}\nparent {unsigned}\n\
+             author Dev <dev@example.com> 1700000000 +0000\n\
+             committer Dev <dev@example.com> 1700000000 +0000\n\
+             gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQ==\n -----END SSH SIGNATURE-----\n\
+             \nsigned\n\nSigned-off-by: Dev <dev@example.com>\n"
+        );
+        let signed = run(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            Some(&signed_object),
+        )?;
+        run(&["update-ref", "refs/heads/base", &base], None)?;
+        run(&["update-ref", "HEAD", &signed], None)?;
+
+        let commits = collect_commits_with(&|args| run(args, None), "base", false)?;
+        let by_subject = |subject: &str| {
+            commits
+                .iter()
+                .find(|commit| commit.subject == subject)
+                .unwrap_or_else(|| panic!("commit {subject:?} collected: {commits:?}"))
+        };
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        let (signed_info, unsigned_info) = (by_subject("signed"), by_subject("unsigned"));
+        // The fixture reproduces the bug's condition: `%G?` cannot tell them apart.
+        assert_eq!(signed_info.signature_status, 'N');
+        assert_eq!(unsigned_info.signature_status, 'N');
+        assert!(signed_info.has_signature);
+        assert!(!unsigned_info.has_signature);
+
+        let failures = evaluate_commits(&commits, false);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].subject, "unsigned");
+        assert!(failures[0].reason.contains("not signed"));
+        Ok(())
     }
 
     #[test]
