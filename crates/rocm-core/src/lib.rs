@@ -62,6 +62,7 @@ pub mod os_release;
 pub mod owner_only_file;
 mod package_plan;
 pub mod paths;
+pub mod port_sockets;
 pub mod placeholder;
 mod probe_exec;
 pub mod proc_lifecycle;
