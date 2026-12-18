@@ -202,6 +202,9 @@ fn stop_internal_managed_service_confirmed_with(
     let requested_at = rocm_core::unix_time_millis();
     stopping.stop_requested_unix_ms = Some(requested_at);
     stopping.write()?;
+    // Also in the service log, where the engine's own output is: the manifest
+    // alone never reaches a reader of that log tail.
+    stopping.note_stop_requested_in_log("rocm");
     let engine_stop = if stopping.engine == "lemonade" {
         unload_lemonade_service_model(&stopping).map(|()| StopResponse {
             stopped: true,
