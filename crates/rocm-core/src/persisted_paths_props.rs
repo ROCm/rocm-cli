@@ -9,10 +9,9 @@
 //! `AppPaths::discover` reads the same file a second way, through
 //! `configured_managed_root_from_config`, for the one field that decides where
 //! the runtime registry, the active-runtime marker and the service records
-//! live. It used to turn any read or parse error into "no managed root", so a
-//! config one reader called corrupt the other called "absent", and the data
-//! dir moved to the default with no message. Discovery must now either fail
-//! or still find the recorded root.
+//! live. Turning a read or parse error into "no managed root" would let a config one
+//! reader calls corrupt be "absent" to the other, moving the data dir to the default
+//! with no message. Discovery must either fail or still find the recorded root.
 //!
 //! No environment is read or written: `discover_from_paths` is the env-free
 //! core of `discover`. Run them alone with

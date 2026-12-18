@@ -16,7 +16,10 @@
 //! place, never as a second modal. Because the defaults are genuinely
 //! automatic, the default invocation is exactly `rocm serve MODEL`: the CLI
 //! stays the single resolution authority for engine choice, the GPU-required
-//! policy, the loopback host, the port, and managed mode.
+//! policy, the loopback host, the port, and managed mode. The default host and port are
+//! literal copies of the CLI's, because this crate cannot depend on `rocm-core`; the
+//! `rocm` binary's test `dash_serve_wizard_defaults_are_the_cli_defaults` (in `serve_port.rs`)
+//! holds them equal.
 //!
 //! The model field can be typed directly (a recipe name, alias, or path) or
 //! filled from the reusable [`FolderBrowser`] for a local model path

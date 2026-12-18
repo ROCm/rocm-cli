@@ -5,34 +5,20 @@
 //! Spawn, attach to, and stream logs from a managed background service
 //! process, plus the endpoint-key/auth checks that gate it.
 //!
-//! Relocated from `main.rs`, since extended with the port-allocation and
-//! launch-lock transaction. This module
-//! is the managed-service-spawning tail that was deliberately deferred out of
-//! the earlier relocation of the service-record code: `start_managed_service`,
-//! `run_attached_service`, `spawn_managed_engine_child`, `stream_attached_logs`,
-//! and the rest of what was then a single file. It was entangled with crate-root launch helpers
-//! — `record_cli_audit_event`, `existing_live_managed_service_in`, and the stop
-//! action of the service-record-management cluster (this module reaches only
-//! stop, via `AttachOutcome::Stop`; restart/remove/prune are not called here)
-//! — and this later pass separates the spawning tail out
-//! from them; see below for where they live now.
+//! This file has no code of its own: it declares the submodules and re-exports
+//! the items other modules call, so callers reach them as
+//! `crate::service_launch::name`. `main.rs` only declares this module.
 //!
-//! `dispatch()`'s call sites are unaffected: `Command::Services { command } =>
-//! services(command)` doesn't call anything in this cluster directly.
-//! `ServicesCommand` lives in `cli.rs` with the rest of the clap command
-//! tree. Since this
-//! split, `services()` has moved to `services_cmd.rs`, the record removal and
-//! pruning it dispatches to to `service_records.rs`, `record_cli_audit_event`
-//! to `cli_audit.rs` (still reached as `crate::record_cli_audit_event` through
-//! a re-import in `main.rs`), and `existing_live_managed_service_in` (which the port allocation transaction
-//! here uses) to `managed_service_status.rs`. Several functions here are `pub(crate)`
-//! because other modules call into this cluster across the module boundary;
-//! `main.rs` only declares the module.
+//! The attached path reaches the stop action only through `AttachOutcome::Stop`,
+//! and the stop is passed into `run_attached_service` by `serve_cmd.rs`
+//! (`service_control.rs`'s `run_internal_sandbox_tool`), so this module does not
+//! import `service_control.rs`, which imports it. Restart, removal and pruning
+//! are not called from here. The port allocation transaction reads live
+//! services through `managed_service_status.rs`'s
+//! `existing_live_managed_service_in`.
 //!
 //! # Layout
 //!
-//! This file only declares the submodules and re-exports the items that other
-//! modules call, so callers keep reaching them as `crate::service_launch::name`.
 //! Items a submodule shares with its siblings are `pub(super)` and reached through
 //! `super::<submodule>`; nothing is wider than that unless a module outside this
 //! one calls it.
@@ -89,11 +75,9 @@ pub(crate) use spawn::ManagedLaunchReport;
 pub(crate) use spawn::{
     attach_background_stdio, detach_background_command, managed_service_process_command,
 };
-// Platform-independent, and now called on both: `service_control.rs`'s Windows
-// restart branch renders it for a child the liveness probe found already gone,
-// the same way the Unix branch renders it for one `try_wait()` caught. It used
-// to be `#[cfg(all(windows, test))]` here, for the `services_text` log-tail
-// tests, because no Windows production path reached it.
+// Platform-independent: `service_control.rs`'s Windows restart branch renders it
+// for a child the liveness probe found already gone, the same way the Unix
+// branch renders it for one `try_wait()` caught.
 pub(crate) use spawn::managed_engine_startup_failure_detail;
 pub(crate) use start::{
     print_managed_launch_plain, start_managed_service, wait_begin_client_config,

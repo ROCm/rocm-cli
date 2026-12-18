@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `examine.feature`: `rocm examine`, the active runtime's provenance,
+//! version and help output, engine listing and the driver plan preview.
+//!
+//! Many scenarios plant a simulated host under `host-root` (`ROCM_CLI_TEST_HOST_ROOT`)
+//! and stub probe tools such as `amd-smi` on `PATH`. `windows_driver_record` is shared
+//! with `driver_steps.rs`.
+
 use std::path::PathBuf;
 
 use cucumber::{given, then, when};

@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The `cache-warm` watcher: checking that a recipe artifact is known and
-//! queueing a reviewed prefetch proposal for it.
+//! queueing a reviewed prefetch proposal for it. Contained mode queues the same
+//! review rather than downloading, because an artifact download needs explicit
+//! source-policy approval.
 
 use super::policy::queue_proposal_with_arguments;
 use crate::common::payload_string;

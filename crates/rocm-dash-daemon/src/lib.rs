@@ -5,8 +5,8 @@
 //! rocm-dash-daemon — daemon library.
 //!
 //! Runs on the GPU host and serves NDJSON snapshot/bench streams to `rocm`
-//! TUI clients over a Unix socket. The composition-root binary (`rocm`)
-//! drives this library via its `serve` subcommand.
+//! TUI clients over a Unix socket. The composition-root binary (`rocm`) drives this
+//! library from `rocm dash`, through its `dash_daemon.rs` keeper.
 
 pub mod bench_ring;
 pub mod demo;

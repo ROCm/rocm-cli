@@ -16,38 +16,28 @@
 //! engine binary with `stdio`) and what `rocm` asks of the client for it
 //! ([`engine_stdio_child_request`]).
 //!
-//! `dispatch()` calls directly into this module at two points —
-//! `Command::EngineStdio { engine } => run_builtin_engine_stdio(&engine)` and
-//! the `__engine-serve-http` arm's `run_builtin_engine_serve_http(...)` call —
-//! both re-imported via `use crate::engine_ipc::{run_builtin_engine_serve_http,
-//! run_builtin_engine_stdio};`.
+//! `dispatch()` in `main.rs` calls `run_builtin_engine_stdio` (the hidden
+//! `__engine-stdio <engine>` command, which reads its request through the shared
+//! `answer_engine_request` so the version is judged before the method) and
+//! `run_builtin_engine_serve_http` (the hidden `__engine-serve-http` command a
+//! managed engine runs under).
 //!
-//! This module owns: resolving an engine's binary path
-//! (`resolve_engine_binary_path`, `resolve_engine_binary_path_with_paths`,
-//! `find_engine_plugin_binary`), the request entry points
-//! (`engine_request`, `engine_request_with_env_root`,
-//! `engine_stdio_child_request`), the `ScopedEnvVar`/
-//! `with_scoped_builtin_engine_env` env-scoping helpers and the
-//! `BUILTIN_ENGINE_ENV_LOCK` mutex they serialize on, `builtin_engine_handler`,
-//! `builtin_engine_request`, `run_builtin_engine_stdio` with
-//! `answer_builtin_engine_stdio`, and the built-in HTTP-serving path
-//! (`builtin_engine_available`, `run_builtin_engine_serve_http`,
-//! `builtin_engine_serve_http_args`).
+//! A built-in engine answers in-process, so `with_scoped_builtin_engine_env`
+//! sets the `ROCM_CLI_*` variables process-wide for the duration of one call,
+//! serialized on `BUILTIN_ENGINE_ENV_LOCK`; such calls therefore run one at
+//! a time. That is why the per-service device probes (`fetch_service_device` and
+//! its siblings) run sequentially under a time budget.
 //!
-//! `main.rs` calls into it for `resolve_engine_binary_path`,
-//! `resolve_engine_binary_path_with_paths`, `engine_request`,
-//! `builtin_engine_available`, and `builtin_engine_serve_http_args`, plus the
-//! two `dispatch()` call sites above; `engines_cmd.rs` and `serve_cmd.rs` call
-//! into it for `engine_request`; `engines_cmd.rs` and
-//! `runtime_install_finalize.rs` call into it for
-//! `engine_request_with_env_root`; `service_launch.rs` calls into it for
-//! `builtin_engine_serve_http_args`. `find_engine_plugin_binary`,
-//! `with_scoped_builtin_engine_env`, `builtin_engine_request`, and
-//! `ScopedEnvVar` have no callers outside this module and stay private. The
-//! one helper this module calls back into at the crate root, `device_policy_name`,
-//! stays in `main.rs` and is reached via `use crate::device_policy_name;`.
-//! `parse_device_policy` is in `gpu_policy.rs`, `engine_recipe_json_arg` is in
-//! `engine_runtime_select.rs`, and `optional_arg` is in `rocm_engine_protocol`.
+//! The serve-http path stamps the engine state file `failed`, and appends a
+//! `failed:` line to the service log, when the engine exits with an error. It
+//! tells a deliberate stop apart first (`engine_stop_was_deliberate`: the engine
+//! state says `stopping`/`stopped`, or the service manifest records a stop
+//! request), so an operator's own stop writes a `stopped:` line and stamps
+//! nothing. It also starts the Anthropic endpoint beside the engine, on a thread
+//! of the `__engine-serve-http` process, so that endpoint ends with the service.
+//! With the `e2e-test-hooks` feature, `ROCM_E2E_SCRIPTED_ENGINE` makes the path
+//! run a scripted stand-in for a real engine (`run_scripted_e2e_engine_serve_http`);
+//! production builds do not compile it.
 
 use std::ffi::OsString;
 use std::fs;

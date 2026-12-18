@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The `driver-upgrade` watcher: turning an available driver update into a
-//! reviewed driver-plan proposal, or a read-only plan in contained mode.
+//! reviewed driver-plan proposal, or a read-only plan in contained mode. Contained mode
+//! runs only the read-only `driver_plan` sandbox tool and executes no driver command.
 
 use super::policy::queue_proposal;
 use crate::common::payload_string;

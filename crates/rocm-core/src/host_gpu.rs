@@ -26,10 +26,9 @@
 //! (the GPU detection diagnostics text) and `engine_default` (the default serve
 //! engine).
 //!
-//! The `examine` child modules and `fix.rs` still reach several items here
-//! through `lib.rs`'s flat `crate::` re-export paths rather than
-//! `crate::host_gpu::` — a deliberate transitional step from the mechanical
-//! extraction, not an oversight.
+//! The `examine` and `fix` modules reach several items here through `lib.rs`'s flat
+//! `crate::` names (`crate::is_wsl_host`, `crate::detect_wsl_summary`) as well as
+//! through `crate::host_gpu::`; both paths name the same items.
 
 pub use crate::confirm::interactive_terminal;
 pub use crate::gfx_target::{

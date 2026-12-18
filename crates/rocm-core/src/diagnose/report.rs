@@ -7,6 +7,10 @@
 //! [`upstream_route`] is the one place a [`Route`] is built, so every command that
 //! has to say "I don't recognise this" sends the user to the same tracker for the
 //! same target. [`render_report_text`] renders a [`DiagnoseReport`] for people.
+//!
+//! Non-ASCII text from the host or the user's paste is escaped, not edited:
+//! [`render_report_json`] escapes it on the wire and [`ascii_for_display`] where a line is printed.
+//! [`SYMPTOM_DID_NOT_CONTRIBUTE_NOTE`] is exported so the e2e steps read the same wording.
 
 use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, PythonEnvironment, Route};
 use crate::examine::Examination;

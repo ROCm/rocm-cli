@@ -12,23 +12,29 @@
 //! `format_bytes`, the human-readable size formatter the verbose listing uses,
 //! lives here too and is also read from `storage.rs` and `automations.rs`.
 //!
+//! The curated list of the built-in catalog is narrowed to what this host can
+//! run: by memory, by the first-choice engine's platform, and by GPU family
+//! (`recipe_engine_allowed`). Both renderers take the host's memory as
+//! `model_fit.rs`'s `ListingGpuMemory`, so every place the figure is printed says
+//! which kind of memory it is: the per-row verdict (`model_recipe_gpu_fit_label`),
+//! the `--verbose` `reason`/`action`/`note` lines, and the closing
+//! `SHARED_POOL_NOTE` that qualifies a narrowing made against a pool the operating
+//! system also draws on.
+//!
 //! Two items here exist so that nothing has to read a listing back as prose:
 //! `text_is_model_catalog_listing` recognises either listing from the header
 //! each one writes, and `model_recipe_engine_availability` answers "can this
 //! host run this recipe's preferred engines" as values. `chat/summaries.rs`
-//! uses both to build the chat's deterministic model summary, which used to be
-//! parsed out of the verbose listing's `aliases=[…] min_gpu_mem=…` rows.
+//! uses both to build the chat's deterministic model summary.
 //!
-//! Relocated verbatim from `examine_report_text.rs`, which keeps the
-//! `rocm examine` report and the engine-inventory listing. The two halves do not
-//! call each other: this module reaches only the engine-availability helpers in
-//! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
-//! `select_serve_engine`.
-//!
+//! `examine_report_text.rs` keeps the `rocm examine` report and the
+//! engine-inventory listing. The two modules do not call each other: this one
+//! reaches only the engine-availability helpers in `engine_ipc.rs`,
+//! `PlatformRuleOut` and the platform-gate functions that `main.rs` re-imports
+//! from `model_fit.rs`, and `serve_engine_select.rs`'s `select_serve_engine`.
 //! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them
 //! and `chat/mcp_bridge.rs`, `storage.rs` and `automations.rs` reach them as
-//! `crate::<name>`. Every other item is private.
+//! `crate::<name>`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

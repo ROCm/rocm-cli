@@ -2,6 +2,21 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the `rocm` binary: `main` and `run`, `dispatch()` over the clap
+//! `Command` tree, and the handlers for `version` and bare `rocm`.
+//!
+//! It also holds the clap command builders and freeform-invocation routing: a first
+//! word that names a top-level command in the clap tree (hidden ones and aliases
+//! included) or `help` is a command, and anything else is prose for the freeform
+//! planner (`is_structured_verb`, `treat_as_natural_language`).
+//!
+//! Every module is a private `mod` declared here. Domain modules such as `comfyui`
+//! are reached by qualified path; the `use crate::x::{...}` block below re-imports
+//! the handlers and helpers reached unqualified, from `dispatch()` and, through
+//! `crate::`, from other modules. The few items several modules share stay at the
+//! crate root: `engine_inventory` (the table of built-in engine ids),
+//! `status_for_readiness`, `device_policy_name` and `ROLLBACK_RECOVERY_HINT`.
+
 #[cfg(test)]
 mod advised_commands;
 /// Shared archive generator and filesystem oracle for the extraction property

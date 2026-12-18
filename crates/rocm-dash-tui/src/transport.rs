@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! NDJSON helpers. (Mirror of the daemon's transport module — duplicated here so we
-//! don't add a circular dep on the daemon crate. Refactor to a shared crate later.)
+//! NDJSON framing for the client: `write_line` and `read_line`.
+//!
+//! The same two functions as `rocm-dash-daemon`'s `transport.rs`, copied because this
+//! crate does not depend on the daemon crate; a framing change must be made in both.
 
 use std::io;
 

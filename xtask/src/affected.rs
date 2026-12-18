@@ -31,7 +31,9 @@
 //! As with [`crate::verify_commits`], the decision logic
 //! ([`select`], [`select_with_readers`], [`owning_crate`],
 //! [`reverse_closure`]) is pure and unit-tested without git or cargo; the I/O
-//! lives at the edges ([`load_graph`], [`printed_selection`]).
+//! lives at the edges ([`load_graph`], [`printed_selection`]). `printed_selection`
+//! builds the whole line the command prints, so a test of it drives the same code
+//! as [`run`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

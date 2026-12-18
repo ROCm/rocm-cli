@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm chat`: the command handler (`run_chat_command`), the body of the
-//! `Command::Chat` arm of `dispatch()` relocated here. In a terminal with no
+//! `Command::Chat` arm of `dispatch()`. In a terminal with no
 //! `--prompt` it hands off to the dashboard chat (`dash::run_chat`), noting on
 //! standard error that `--provider` is not applied there (`chat_route` makes
 //! that decision); otherwise it takes the prompt from `--prompt` or piped
@@ -11,14 +11,13 @@
 //! or the status screen through `chat::render_chat_text` when there is no
 //! prompt at all.
 //!
-//! Relocated from `main.rs`; see `docs/architecture.md`. This is a module of
-//! its own, not part of `chat.rs`, because the handler calls into both
-//! `chat.rs` and `dash.rs` while `dash.rs` already calls into `chat.rs`:
-//! placing it in `chat.rs` would make the two
-//! depend on each other. This module depends on both, and neither depends on
-//! it. `Provider`, the clap enum behind `--provider`, lives in `cli.rs`, and
-//! `ChatInferenceParams` stays in `main.rs`; `run_chat_command` is `pub(crate)` for `dispatch()`,
-//! which calls it through the re-import `use crate::chat_cmd::run_chat_command;`.
+//! This is a module of its own, not part of `chat.rs`, because the handler calls
+//! into both `chat.rs` and `dash.rs` while `dash.rs` already calls into `chat.rs`:
+//! placing it in `chat.rs` would make the two depend on each other. This module
+//! depends on both, and neither depends on it. `Provider`, the clap enum behind
+//! `--provider`, is defined in `cli_args.rs`, and `ChatInferenceParams` lives in
+//! `main.rs`; `run_chat_command` is `pub(crate)` for `dispatch()`, which calls it
+//! through the re-import `use crate::chat_cmd::run_chat_command;`.
 //!
 //! The source-text tests in this module's own `mod tests`
 //! (`command_chat_interactive_routes_to_dash_run_chat_not_tui`,

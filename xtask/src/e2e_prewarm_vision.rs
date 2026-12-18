@@ -9,6 +9,10 @@
 //! engine check. A persisted runtime can pass every freshness check and still hold
 //! a torch and a torchvision that do not match; this finds that once, before the
 //! suite, instead of in every vLLM serve scenario after its readiness timeout.
+//!
+//! Both checks apply only where the default engine imports torch
+//! (`engine_imports_torch`): for the Lemonade engine the repair does nothing and
+//! the verification only warns.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

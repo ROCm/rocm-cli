@@ -22,12 +22,20 @@
 //! `rocminfo` or the sysfs fallback found, so a scenario whose premise is a
 //! multi-GPU host cannot gate on it.
 //!
-//! `examine`'s `default_engine` now reports the host's real engine rather than the
-//! old hardcoded `"lemonade"` constant, so this could in principle be replaced by
-//! reading the product's own answer. Deliberately KEEP the re-implementation: the
-//! `examine-reports-host-default-engine` scenario asserts the product's value
-//! against this one, and that check is only meaningful while the two are derived
-//! independently. Reading the product value here would turn it into a tautology.
+//! `examine`'s `default_engine` reports the host's real engine, so this could in
+//! principle be replaced by reading the product's own answer. Deliberately KEEP the
+//! re-implementation: the `examine-reports-host-default-engine` scenario asserts the
+//! product's value against this one, and that check is only meaningful while the two
+//! are derived independently. Reading the product value here would turn it into a
+//! tautology.
+//!
+//! A probe that cannot be read is a [`ProbeError`] saying why (not started, wait
+//! failed, non-zero exit, no output, still running at its deadline, or output left
+//! open after exit), with the stderr read so far. [`serve_target`] names the model,
+//! engine and ready substring a GPU serve precondition uses, and panics for an engine
+//! it has no target for rather than serving another one. [`output_within`], the
+//! bounded run behind the probes (kill and reap at a deadline, keep stderr and exit
+//! status), is shared with the `serve_log` holder probes and `host_state`'s `ps`.
 
 use std::sync::OnceLock;
 

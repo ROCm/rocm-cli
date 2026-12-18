@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Live metric types. snake_case + units encoded in field names.
+//!
+//! `InstanceStatus`'s predicates and labels are the shared ones for that status; the colours
+//! that show it are chosen in the dash-TUI's `ui/theme.rs`.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

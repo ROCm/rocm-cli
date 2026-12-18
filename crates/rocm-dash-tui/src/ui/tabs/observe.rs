@@ -4,13 +4,12 @@
 
 //! Observe tab — the AI-serving telemetry surface.
 //!
-//! P5 reorients Observe around AI-serving efficiency/throughput: a top band of
+//! Observe is built around AI-serving efficiency/throughput: a top band of
 //! two hero panels — **Node efficiency** (tok/watt + trend) and **Node
 //! throughput** (Σ gen_tps + total power W) — over an AI per-instance table
 //! (model · tok/s · tok/watt · TTFT · TPOT · power · queue · kv%). The deep
-//! hardware (GPU/host) cluster and the bench rollup are kept reachable below so
-//! nothing is lost. The selectable list is the instances table (wired via the
-//! main selection model in `AppState`).
+//! hardware (GPU/host) cluster and the bench rollup sit below it. The selectable list is
+//! the instances table (wired via the main selection model in `AppState`).
 //!
 //! The amber no-live-data banner is shown iff live daemon telemetry is
 //! absent — driven by `ConnState` / snapshot presence, never a hardcoded flag.

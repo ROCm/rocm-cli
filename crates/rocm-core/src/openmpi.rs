@@ -14,7 +14,8 @@
 //! It also owns the related compatibility shims and checks for the other system
 //! libraries the ROCm torch wheel needs on minimal hosts: a compiled
 //! `libmpi_cxx.so.40` stub that supplies the legacy OpenMPI C++ binding symbols
-//! OpenMPI 5.x dropped (see [`ensure_mpi_cxx_compat`]) and the runtime checks
+//! OpenMPI 5.x dropped (see [`ensure_mpi_cxx_compat`]; [`remove_stale_mpi_cxx_stub`] removes a
+//! leftover stub where the host has a real library) and the runtime checks
 //! plus install plans for the `libatomic.so.1` (see [`libatomic_present`] /
 //! [`build_libatomic_install_plan`]) and `libnuma.so.1` (see [`libnuma_present`]
 //! / [`build_libnuma_install_plan`]) runtimes. The ROCm SDK bundles numa only

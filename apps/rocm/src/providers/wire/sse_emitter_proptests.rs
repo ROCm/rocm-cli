@@ -14,8 +14,8 @@
 //!   not: CRLF line endings (what Python SSE servers emit by default),
 //!   multi-byte UTF-8 content so that a split can land inside a UTF-8 sequence,
 //!   `data:` with no space before content, a role-only delta, a usage chunk with
-//!   empty `choices`, a `message.content` chunk, malformed JSON, in-band OpenAI error payloads in each shape
-//!   servers send, Anthropic's
+//!   empty `choices`, a `message.content` chunk, malformed JSON, in-band OpenAI
+//!   error payloads in each shape servers send, Anthropic's
 //!   `message_start`, `content_block_start` and `error` events, a non-text
 //!   delta, a `[DONE]` line in an Anthropic stream, lines after the end of the
 //!   stream, and bodies whose last line is cut off before its terminator, so

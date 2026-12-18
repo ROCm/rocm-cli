@@ -5,38 +5,35 @@
 //! Managed-service liveness classification and the dashboard-sidebar
 //! status/counts helpers derived from it.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). `dispatch()`'s call sites are
-//! unaffected: none of this module's functions are called directly from
-//! `dispatch()`.
+//! It loads the on-disk managed-service registry, refreshing each record's
+//! liveness (`load_managed_services`), or reads the records as they are on disk
+//! (`read_managed_service_records`, for a caller that holds the launch lock). It
+//! also answers "is this record live" (`managed_service_is_live`) and finds an
+//! already-live service for an engine and model: the duplicate-launch guard
+//! `existing_live_managed_service_in`, the records-in-hand rule
+//! `find_live_managed_service` that serve's reuse check uses, and the pre-gate
+//! `live_managed_services_for_model` that decides whether asking the engine about
+//! reuse is worth a round-trip. The dashboard sidebar's ready/starting/past-attempts
+//! counts and one-line status text (`managed_service_sidebar_counts`,
+//! `local_server_sidebar_status`) and the engine display-name helper
+//! `friendly_engine_label` are here too.
 //!
-//! This module owns: reading and liveness-refreshing the on-disk managed-service
-//! registry (`load_managed_services`, `read_managed_service_records`, which reads
-//! the records without refreshing them, `refresh_managed_service_runtime_liveness`,
-//! `recorded_service_pids`, `settle_pending_stop_key_cleanup`), the idempotency
-//! guard that finds an already-live service for a given engine+model
-//! (`existing_live_managed_service_in`, and the records-in-hand match rule
-//! `find_live_managed_service` serve's reuse check uses), the serve reuse pre-gate that decides whether
-//! asking the engine about reuse is worth a round-trip
-//! (`live_managed_services_for_model`), the "is this record live" classifier
-//! (`managed_service_is_live`), and the dashboard sidebar's ready/starting/past-
-//! attempts counts and one-line status text
-//! (`ManagedServiceSidebarCounts`/`managed_service_sidebar_counts`/
-//! `local_server_sidebar_status`) plus the engine display-name helper
-//! (`friendly_engine_label`), which only `chat/summaries.rs` reads. `service_records.rs`
-//! calls into it for the in-use check behind service-record removal and pruning
-//! (`managed_service_is_live`, `recorded_service_pids`) and for
-//! `load_managed_services` in prune planning, and `bridge_snapshot.rs` calls
-//! `load_managed_services` for the codex-bridge snapshot;
-//! `services_text.rs` reads the sidebar helpers for the local-servers view;
-//! `chat/turn.rs` and `chat/mcp_bridge.rs` call into it for the services tool
-//! and the local-assistant readiness check;
-//! `runtime_services.rs` calls into it when reconciling live servers against a
-//! runtime activation; `service_launch.rs` is the only caller of the
-//! `existing_live_managed_service_in` duplicate-launch guard it runs before
-//! spawning a new managed service. Shared types/config (`ManagedServiceRecord`,
-//! `AppPaths`) and the `endpoint_keys` module stay reachable through
-//! `crate::`/`rocm_core::`, as for other mechanically relocated modules.
+//! A recorded process counts as gone only when `probe_process` confirms its exit
+//! (`recorded_pids_may_be_running`): one that cannot be queried counts as possibly
+//! running. That one reading drives every destructive decision made from a
+//! record's processes: the deferred stop cleanup
+//! (`settle_pending_stop_key_cleanup`), the reconciliation to `stopped`, and the
+//! in-use check behind `rocm services remove` and `prune`. When the deferred
+//! cleanup completes it also forgets the recorded processes and reads the record as
+//! stopped, so a later stop cannot signal a recycled PID. An unconfirmed stop of a
+//! container-backed engine is decided by the engine `Stop`, never completed or read
+//! as stopped from the supervisor's PID, and `container_stop_unresolved` makes the
+//! in-use check treat it as in use.
+//!
+//! The reconciliation demotes any record whose recorded PIDs are gone, whatever
+//! the reason, so the crash-versus-stop verdict cannot read the `status` string:
+//! `settle_pending_stop_key_cleanup` moves a consumed stop marker to
+//! `settled_stop_unix_ms`, the durable evidence that a stop was asked for.
 
 use std::fs;
 use std::time::Duration;

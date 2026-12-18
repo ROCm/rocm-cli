@@ -8,6 +8,11 @@
 //! `rocm` and `rocmd` both apply before bringing a recorded service back up
 //! (see [`ensure_public_service_has_endpoint_key`]).
 //!
+//! The guard refuses a service that was launched with `--require-api-key`, or is bound to
+//! a public host ([`is_public_bind_host`]), when it has no usable key. Its caller passes
+//! a [`ServiceStart`] that only words the refusal; the rules are the same for every caller.
+//! It lives in `rocm-core` because `rocmd` must not depend on `rocm`.
+//!
 //! The key is drawn from a CSPRNG — deliberately never derived from
 //! [`crate::service_identity`]'s timestamp-based, guessable
 //! [`crate::generate_service_id`] — and the two meet only at the filesystem

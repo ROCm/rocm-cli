@@ -17,9 +17,8 @@
 //! runtime whose install root contains it, and `record_engine_install` records
 //! a finished install in `config.json` under the config lock.
 //!
-//! The resolvers were relocated from `engines_cmd.rs` with no behavior change;
-//! `record_engine_install` was added here because both modules record an
-//! install. It imports
+//! `record_engine_install` lives here because both modules record an install.
+//! The module imports
 //! `recover_setup_runtime_registration` from `runtime_adopt.rs`,
 //! `select_runtime_manifest` and `validate_runtime_manifest_for_activation`
 //! from `runtime_registry.rs`, and the runtime-manifest model from

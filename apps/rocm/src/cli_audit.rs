@@ -10,17 +10,14 @@
 //! with `sanitize_log_component`/`sanitize_log_value` keeping file names and
 //! log lines to one safe line each.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. This module depends only on `rocm_core`. Callers in
-//! other modules keep reaching these items as `crate::<name>` through the
-//! `use crate::cli_audit::{...};` re-import in `main.rs`; `git grep` for the
-//! name finds them, so they are not listed here. `record_cli_audit_event`,
-//! `cli_lifecycle_log_path` and `sanitize_log_value` are `pub(crate)`; every
-//! other item has no caller outside this module and stays private.
+//! This module depends only on `rocm_core`. Other modules reach
+//! `record_cli_audit_event`, `cli_lifecycle_log_path` and `sanitize_log_value`
+//! (the `pub(crate)` items) as `crate::<name>` through the
+//! `use crate::cli_audit::{...};` re-import in `main.rs`; every other item has no
+//! caller outside this module and stays private.
 //!
-//! The two regression tests for this log live in this module's own
-//! `mod tests`, reaching the shared `test_paths` fixture through
-//! `crate::tests::`.
+//! The regression tests for this log live in this module's own `mod tests`,
+//! reaching the shared `test_paths` fixture through `crate::tests::`.
 
 use std::fs;
 use std::io::Write;

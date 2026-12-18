@@ -25,14 +25,11 @@
 //! mutating tool never runs inside that loop: it posts its intent on the
 //! approval channel for the operator and the model is told it was surfaced.
 //!
-//! Split into submodules mirroring the crate's `app/mod.rs` → `app/chat.rs`/
-//! `slash.rs`/`summary.rs` mechanical-relocation convention: this file holds
-//! the shared `AgentClient` seam; `snapshot` holds the pure JSON telemetry
-//! helpers; `tools` holds the rig `Tool` wrappers and dispatch; `clients`
-//! holds the four backend implementations. Like `app/mod.rs`, this file
-//! re-exports the submodules' public items — this module (and its pre-split
-//! `crate::agent::*` surface) has in-crate and cross-crate consumers, so the
-//! existing paths must keep resolving.
+//! Submodules: this file holds the shared `AgentClient` seam; `snapshot` holds
+//! the pure JSON telemetry helpers; `tools` holds the rig `Tool` wrappers and
+//! dispatch; `clients` holds the four backend implementations. This file
+//! re-exports the submodules' public items, so the `crate::agent::*` paths that
+//! in-crate and cross-crate consumers use keep resolving.
 
 use async_trait::async_trait;
 

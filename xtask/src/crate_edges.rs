@@ -5,8 +5,7 @@
 //! Guard the first-party crate dependency graph against undeclared layering
 //! edges.
 //!
-//! `rocm-cli`'s workspace has three layering invariants that are otherwise
-//! enforced and documented nowhere else in the repo:
+//! `rocm-cli`'s workspace has three layering invariants, enforced here:
 //!
 //! 1. `rocmd` must never depend on `rocm` (the reverse holds: `rocm` depends
 //!    on `rocmd` for the in-process `rocm daemon` foreground path).
@@ -31,7 +30,7 @@
 //! [`ALLOWLIST`] fails, and so does an [`ALLOWLIST`] entry with no
 //! matching edge — a removed dependency must have its entry removed too,
 //! or it could be silently reintroduced later without the review this
-//! guard exists to force. This file is the only written record of these
+//! guard exists to force. This file is the source of truth for these
 //! rules; keep this comment and [`ALLOWLIST`] in sync with reality.
 //!
 //! Dev-dependencies are exempt: Cargo permits dev-dependency cycles (e.g.

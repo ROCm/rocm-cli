@@ -9,21 +9,16 @@
 //! which maps the parsed `install sdk` arguments onto a
 //! `therock::SdkInstallRequest`.
 //!
-//! Mechanically relocated from `main.rs` (and, for `sdk_install_request`, from
-//! `chat.rs`) with no behavior change; see `docs/architecture.md`.
-//! `InstallTarget` and `InstallFormat`, the clap types `install` matches on,
-//! live in `cli.rs` with the rest of the `Command`/`Cli` definition.
-//! `dispatch()` calls `install` through the re-import `use
-//! crate::install_cmd::{...};`. `therock_install_version_selector` is also
-//! `pub(crate)`: `chat/mcp_bridge.rs`'s `render_install_sdk_dry_run_for_args`
-//! calls it as `crate::therock_install_version_selector` through that re-import, which is
-//! why `sdk_install_request` moved here rather than staying in `chat.rs` —
-//! this module does not depend on `chat.rs`. `sdk_install_request` keeps the
-//! `pub(crate)` it had in `chat.rs`, although only `install` and this module's
-//! tests call it now; `therock_install_version_selector_display` is private.
-//!
-//! The two `sdk_install_request` regression tests moved with it out of
-//! `chat.rs`'s `mod tests`.
+//! `InstallTarget` (in `cli/subcommands.rs`) and `InstallFormat` (in `cli_args.rs`)
+//! are the clap types `install` matches on. `dispatch()` calls `install` through a
+//! `use crate::install_cmd::{...};` re-import in `main.rs`.
+//! `therock_install_version_selector` is `pub(crate)` because
+//! `chat/mcp_bridge.rs`'s `render_install_sdk_dry_run_for_args` calls it as
+//! `crate::therock_install_version_selector` through that re-import;
+//! `sdk_install_request` lives here rather than in `chat.rs` so this module does
+//! not depend on `chat.rs`. `sdk_install_request` is `pub(crate)` although only
+//! `install` and this module's tests call it; `therock_install_version_selector_display`
+//! is private.
 
 use std::path::PathBuf;
 

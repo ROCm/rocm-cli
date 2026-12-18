@@ -9,6 +9,9 @@
 //! and the torch-pin helpers (`split_local_version`, `requirement_pinned_version`,
 //! `install_pinned_package`) the engine install uses to put the SDK's torch back.
 //!
+//! Each probe runs under a deadline from `process`; one that does not finish is an
+//! error naming the probe and the deadline, never an empty answer.
+//!
 //! Builds on `process` and `python`; nothing in those depends on this module.
 
 use super::process::{

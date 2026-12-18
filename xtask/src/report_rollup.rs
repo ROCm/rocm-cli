@@ -32,6 +32,9 @@
 //! and the day never reach a count or an output. A report with no usable date is
 //! counted and is in no week; the output says how many.
 //!
+//! A raw JSON report body (a `.json` file) is read too; it has no mail around it, so it
+//! has no date and is counted in no week.
+//!
 //! Running it. Export each message as an `.eml` file into one directory:
 //! Outlook on the web and the new Outlook save `.eml`, and Graph's
 //! `GET /me/messages/{id}/$value` returns the same bytes. One message per file

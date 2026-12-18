@@ -14,6 +14,9 @@
 //! the same container image is checked by the `@requires-docker` scenarios in
 //! `tests/e2e-cucumber/features/remote.feature`.
 //!
+//! The container is built and started from `tests/remote-ssh/`, which holds the
+//! stand-in `rocm` and `tailscale` scripts the checks run against.
+//!
 //! Requires `docker`, `ssh`, `scp`, `ssh-keygen` and a POSIX `sh`; `script` is
 //! used for one check that is skipped without it. No GPU, no ROCm, no tailnet.
 //!

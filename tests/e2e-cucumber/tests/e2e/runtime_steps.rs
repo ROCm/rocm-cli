@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `runtime_setup.feature`: SDK install previews and installs, adopting an existing
+//! install, and the refusals an install gives (replacement without consent, no visible GPU).
+//!
+//! Also the steps for runtime folders reached through a link, the managed runtime an install
+//! leaves active, and the opt-outs from realigning torch or Lemonade's backend.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;

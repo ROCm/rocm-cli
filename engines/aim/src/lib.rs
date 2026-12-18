@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the AIM engine: CLI and engine-protocol envelope dispatch.
+//!
+//! The `stdio` request is read through the shared `answer_engine_request`, so a request for an
+//! incompatible engine protocol is refused before its payload is read. The `builtin_*` entry
+//! points are what the `rocm` binary calls in-process; the detect and capabilities responses and
+//! the constants shared across the modules live here too.
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rocm_engine_protocol::{

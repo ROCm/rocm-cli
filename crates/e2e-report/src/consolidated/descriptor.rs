@@ -10,6 +10,9 @@
 //! `platform.json` `platform_slug` back to an artifact name
 //! ([`artifact_name_for_platform_slug`], used by `xtask` for a report downloaded
 //! without its per-artifact directory), so the two directions read one table.
+//! [`pr_queue_platform`] gives a pull request's queue lane the `MI350X (queue)`
+//! label of the GPU model the queue recorded, which its `platform_slug` cannot
+//! say. A leaf of `consolidated`: it imports nothing from the parent module.
 
 /// The platform/OS a report belongs to, parsed from its artifact name.
 ///

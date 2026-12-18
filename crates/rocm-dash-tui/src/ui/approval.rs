@@ -13,9 +13,8 @@
 //! It must never gain a mutating capability and never touches the read-only
 //! chat seam ([`crate::agent::AgentClient`]).
 //!
-//! Keymap mirrors the frozen rocm-cli `pending_approval` screen: Up/Down/Tab
-//! move the cursor; `y` approves; `n` denies; Esc cancels; Enter performs the
-//! highlighted choice.
+//! Keymap: Up/Down/Tab move the cursor; `y` approves; `n` denies; Esc (or `q`) cancels;
+//! Enter performs the highlighted choice.
 
 use crossterm::event::KeyCode;
 use ratatui::Frame;

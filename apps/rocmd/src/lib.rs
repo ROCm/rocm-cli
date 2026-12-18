@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of `rocmd`, the background daemon, and the library `rocm daemon` embeds.
+//!
+//! The entry points are `run_bin_cli`, `run_from_args` and `parse_args`, re-exported from `cli`,
+//! and `rocm_command_is_read_only`. `parse_args` is exported for `rocm`'s test-only
+//! `advised_commands` module, which checks the `rocmd` commands `rocm` advises with it.
+//! `rocm_command_is_read_only` is exported for `rocm`'s `tool_policy` tests, which ask it, for
+//! every command in `rocm`'s clap tree, whether the daemon agrees with the chat classifier;
+//! `rocmd` cannot see that tree, since it must not depend on `rocm`.
+
 #![allow(clippy::items_after_test_module)]
 
 pub mod anthropic_proxy;

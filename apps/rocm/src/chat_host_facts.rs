@@ -4,25 +4,24 @@
 
 //! Host facts injected into the chat assistant's system prompt.
 //!
-//! The assistant used to answer platform questions purely from pretraining —
-//! "ROCm is not compatible with Windows, use CUDA" was the reported result. It
-//! never learned which machine it was running on, even though `rocm-core`
-//! detects all of it. This module turns that detection into a short, plain-text
-//! block the bin appends to the assistant prompt.
+//! Without it the assistant answers platform questions purely from pretraining
+//! ("ROCm is not compatible with Windows, use CUDA"), because it cannot know which
+//! machine it runs on, even though `rocm-core` detects all of it. This module turns
+//! that detection into a short, plain-text block the bin appends to the assistant
+//! prompt.
 //!
 //! Two constraints shape it:
 //!
-//! - **Cheap.** It is built in [`crate::dash::resolved_args`], on the
-//!   synchronous pre-runtime path, before the dashboard draws. So it uses the
+//! - **Cheap.** It is built from [`crate::dash::resolved_args`] (through
+//!   `rocm_chat_tool_system_prompt_for_host`), on the synchronous pre-runtime
+//!   path, before the dashboard draws. So it uses the
 //!   fast public getters (`runtime_os_name`, `is_wsl_host`,
 //!   `detect_host_gpu_summary`) and never `ExamineSummary::gather()`, whose
 //!   Windows path chains several process-spawning inventory queries.
 //! - **Plain data.** `rocm-dash-tui`, which owns `ResolvedArgs`, carries no
-//!   `rocm-core` dependency and is forbidden one by `xtask/src/crate_edges.rs`.
+//!   `rocm-core` runtime dependency and is forbidden one by `xtask/src/crate_edges.rs`.
 //!   So the bin detects and renders, and the rendered `String` rides down
-//!   through `ResolvedArgs`. (`rocm-dash-collectors` did gain a `rocm-core`
-//!   edge in EAI-8457, for the bounded `/dev/kfd` probe; nothing on this path
-//!   runs there.)
+//!   through `ResolvedArgs`.
 //!
 //! Rendering is separated from detection ([`HostFacts::render`] is pure) so the
 //! wording is unit-testable without a machine.

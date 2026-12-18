@@ -5,11 +5,11 @@
 //! The instance Detail modal: a summary strip, a "recent throughput" panel,
 //! scrollable launch-args and env-vars panes, and a footer, drawn over a dimmed backdrop.
 //!
-//! Split out of `ui/tabs/instances.rs`. It reads `sorted_instances`,
-//! `clamp_sel` and `status_meta` from there, which stay single-sourced beside
-//! the table code that also uses them; nothing in `instances.rs` calls
-//! back into this module. `ui/mod.rs` calls `draw_detail` for `Modal::Detail`
-//! on the Observe tab and writes the returned max scroll offset to
+//! It reads `sorted_instances`, `clamp_sel` and `status_meta` from `ui/tabs/instances.rs`,
+//! which stay single-sourced beside the table code that also uses them; nothing in
+//! `instances.rs` calls back into this module. The runtime line names the backend's ROCm
+//! version only when the engine reported one. `ui/mod.rs` calls `draw_detail` for
+//! `Modal::Detail` on the Observe tab and writes the returned max scroll offset to
 //! `AppState::instance_detail_max_scroll`.
 
 use chrono::{DateTime, Utc};

@@ -15,41 +15,36 @@
 //! out for the platform (native Windows for vLLM and AIM, an unreachable Docker
 //! daemon for AIM) and word the reason.
 //!
-//! Relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. Since then the memory classification answers "no GPU
-//! is visible" when a device mask hides every card (it reported a card of 0 GiB,
-//! or an APU's unreadable pool), and the assessment attaches the GGUF estimate.
-//! It is a module of its own, rather than part of the
-//! `rocm diagnose` handler, so `examine_report_text.rs` (which reads
-//! `PlatformRuleOut` and `engine_ruled_out_by_platform`) and
-//! `model_catalog_text.rs` (which reads `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform_with`) do not have to depend on a command
-//! module. Its own dependencies are `serve_engine_select.rs` and `gpu_policy.rs`;
-//! neither depends on this module. `assess_model_on_this_host`
-//! (called from `diagnose()` in `diagnose_cmd.rs`), `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform` are `pub(crate)`; `main.rs` re-imports the
-//! last two so `examine_report_text.rs` keeps reaching them as
-//! `crate::<name>`; `model_catalog_text.rs` reaches `PlatformRuleOut` and
-//! `engine_ruled_out_by_platform_with` the same way, and takes
-//! `ListingGpuMemory` from here as the renderers' host argument.
-//! `host_model_listing_facts` and its `ModelListingHostFacts` are reached from
-//! `main.rs` and `chat/mcp_bridge.rs`, so `rocm model` and the tool-use path
-//! measure one host the same way; `assess_model_for_host` is reached from
-//! `diagnose_model.rs`'s test module. `dash.rs` reaches
-//! `engine_ruled_out_by_platform_on` and `unsupported_here_for` to decide which
-//! recipes and engines the serve wizard may offer on this host.
-//! `ListingGpuMemory`'s `dedicated` and `shared_pool` constructors are
-//! `#[cfg(test)]`, so the only production route to that type is
-//! `from_accelerator` -- except in the `e2e-test-hooks` build, where the hook
-//! below names the fields directly and `model-catalog-06` is what guards that
-//! one literal. Every other item has no caller outside this module and stays
-//! private.
+//! The memory classification answers "no GPU is visible" when a device mask hides
+//! every card, and the assessment attaches the GGUF estimate.
 //!
-//! The cluster's regression tests live in this module's own `mod tests`.
-//! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the
-//! test binary on `docker_unreachable_subprocess_helper` by its full path,
-//! `model_fit::tests::docker_unreachable_subprocess_helper`; that path moved
-//! with the helper.
+//! The host facts the curated `rocm model` listing is narrowed against come from
+//! `host_model_listing_facts`, returning `ModelListingHostFacts`. `rocm model`
+//! (`main.rs`) and the tool-use path (`chat/mcp_bridge.rs`) both call it, so they
+//! measure one host the same way. It owns the two types that carry those facts:
+//! `ModelListingHostFacts` (the GPU figure plus installed RAM) and
+//! `ListingGpuMemory`, which keeps a measured figure together with whether it is a
+//! pool shared with the operating system rather than a card's own VRAM. In
+//! production `ListingGpuMemory` is built only by `from_accelerator`, so the kind is
+//! always decided by what was measured: its `dedicated` and `shared_pool`
+//! constructors are `#[cfg(test)]`, and the `e2e-test-hooks` build names the fields
+//! directly in one literal that scenario `model-catalog-06` guards.
+//!
+//! This is a module of its own, rather than part of the `rocm diagnose` handler, so
+//! `examine_report_text.rs` (which reads `PlatformRuleOut` and
+//! `engine_ruled_out_by_platform`) and `model_catalog_text.rs` (which reads
+//! `PlatformRuleOut`, `engine_ruled_out_by_platform_with` and `ListingGpuMemory`)
+//! do not have to depend on a command module. `main.rs` re-imports those names so
+//! both reach them as `crate::<name>`. `dash.rs` reaches
+//! `engine_ruled_out_by_platform_on` and `unsupported_here_for` to decide which
+//! recipes and engines the serve wizard may offer on this host. Its own
+//! dependencies are `serve_engine_select.rs` and `gpu_policy.rs`; neither depends
+//! on this module.
+//!
+//! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the test
+//! binary on `docker_unreachable_subprocess_helper` by its full path,
+//! `model_fit::tests::docker_unreachable_subprocess_helper`, so the two must keep
+//! that path in step.
 
 use rocm_core::gguf_source::{GgufSource, LiveGgufSource};
 use rocm_core::model_readiness::{

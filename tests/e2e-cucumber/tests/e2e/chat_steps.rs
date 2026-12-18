@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `chat.feature` and `networking.feature`: a served mock model, the
+//! service listing, and chat requests through the API and the `rocm chat` CLI.
+//!
+//! Includes the one-shot `--prompt` and piped-stdin paths, and mock models whose reply
+//! or tool calls carry text the CLI must clean (terminal escape sequences) or refuse
+//! (nested tool arguments, a folder a Windows shell would split).
+
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,

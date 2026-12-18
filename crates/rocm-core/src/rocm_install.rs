@@ -6,6 +6,10 @@
 //!
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
 //! Linux-siblings/Windows-children layout search, and version ranking.
+//!
+//! `rocm_release_triple` is the one rule for the leading `major.minor.patch` of a
+//! ROCm SDK version: the vLLM engine and `cargo xtask vllm-route-check` both read
+//! it from here.
 
 use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
 use crate::runtime_is_windows;

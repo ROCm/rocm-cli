@@ -10,16 +10,15 @@
 //! it compares crates, not modules inside one crate:
 //!
 //! * `chat.rs` calls the freeform planner (`plan_freeform_request_with_context`),
-//!   so a planner that also imported `chat` would be a cycle. It was broken by
-//!   moving what the planner used from `chat.rs` into leaf modules
-//!   (`prompt_text.rs`, `rocm_argv.rs`, `tool_policy.rs`) that import nothing from
-//!   either side.
+//!   so a planner that also imported `chat` would be a cycle. What the planner
+//!   shares with `chat.rs` lives in leaf modules (`prompt_text.rs`, `rocm_argv.rs`,
+//!   `tool_policy.rs`) that import nothing from either side.
 //! * In `rocm-core` the subprocess runners import in one direction only: the
 //!   carrier `command_capture.rs` imports neither `process` nor `probe_exec`, and
-//!   `process` imports `command_capture` but not `probe_exec`. The order was
-//!   restored by moving `truncate_to_chars` into `process/bounded.rs` and
-//!   `run_rocm_capture_with_env` into `rocm_capture.rs`, which imports both
-//!   `process` and `command_capture`, so neither of those imports it back.
+//!   `process` imports `command_capture` but not `probe_exec`. `rocm_capture.rs`
+//!   (home of `run_rocm_capture_with_env`) sits above both and imports `process`
+//!   and `command_capture`, so neither of those imports it back; `truncate_to_chars`
+//!   lives in `process/bounded.rs` so `process` needs nothing from `probe_exec`.
 //!
 //! Without this test a later change can put an import back and nothing fails.
 //!

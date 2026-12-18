@@ -19,9 +19,13 @@
 //! `app/event_loop.rs` (the tick loop), `app/chat_runtime.rs` (the live chat
 //! backend the loop owns), `app/terminal.rs` (terminal restore, shutdown latch,
 //! signal watcher), `app/focus.rs` (focused-host policy), `app/update_check.rs`
-//! (the Updates-tile check) and `app/summary.rs`.
-//! `crate::app::*` paths for the public surface moved out are unchanged via
-//! the re-exports below.
+//! (the Updates-tile check) and `app/summary.rs`. The public surface the child
+//! modules define is re-exported below, so `crate::app::*` paths resolve.
+//!
+//! `enter_tab` is the single gateway every tab arrival goes through, so arrival
+//! work (the Chat tab's liveness question in particular) cannot be skipped by
+//! whichever route the user took. `on_connected` runs on every (re)connection
+//! and clears the benchmark rows so the daemon's replay is not added twice.
 
 use std::collections::{HashMap, VecDeque};
 

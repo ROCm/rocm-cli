@@ -2,6 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The embeddable Lemonade runtime: download, extraction and manifest persistence, plus the
+//! `LemonadeRuntime` handle and `resolve_runtime` over the persisted manifest.
+//!
+//! The download reports how much has arrived through `rocm_core::step_progress`. The new tree
+//! is built in a staging directory beside `runtime/` and swapped in only after extraction
+//! succeeds, under a `StepProgress` heartbeat. The pinned archives' digests and what the
+//! Linux `lemond` needs from the host (`LINUX_LEMOND_NEEDS`) are recorded here.
+//!
+//! `LemonadeRuntime` and `resolve_runtime` live here so that `state` and `process` reach the
+//! manifest without importing `backend_alignment`.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::step_progress::{ProgressConfig, StepProgress};
 use rocm_core::{

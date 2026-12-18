@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Bench Observe sub-panel — full-screen bench browser with Pass^N / Pass@N rollups + sparkline.
+//! The Observe tab's benchmark panel: Pass^N / Pass@N rollups, a table of benchmark rows
+//! with verdicts that follows the selected row, and a sparkline.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

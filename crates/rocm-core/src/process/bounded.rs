@@ -23,9 +23,8 @@
 //! helper in the tree; converging the others onto it is tracked in
 //! [#623](https://github.com/ROCm/rocm-cli/issues/623).
 //!
-//! It lives in its own file, split out of `process.rs` to keep that file under
-//! the module size limit; the public paths are unchanged, `process.rs`
-//! re-exports them.
+//! This is a private child of `process.rs`, which re-exports the public items, so
+//! callers reach them under `crate::process` (and `rocm_core::process`).
 
 use crate::command_capture::{self, CommandCapture, CommandOutcome};
 use anyhow::{Context, Result, bail};

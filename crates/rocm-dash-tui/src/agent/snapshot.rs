@@ -4,9 +4,8 @@
 
 //! Pure JSON summarization helpers over the cached telemetry [`super::StateSnapshot`].
 //!
-//! Split out of `agent.rs` to keep the `AgentClient` seam focused. No `rig`
-//! dependency at all — testable without Rig / async. The shared seam types
-//! (`StateSnapshot`, `AgentError`, `AgentClient`) stay in `agent/mod.rs`.
+//! No `rig` dependency at all — testable without Rig / async. The shared seam
+//! types (`StateSnapshot`, `AgentError`, `AgentClient`) live in `agent/mod.rs`.
 
 use serde_json::{Value, json};
 

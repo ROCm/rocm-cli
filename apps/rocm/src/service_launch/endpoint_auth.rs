@@ -5,7 +5,10 @@
 //! Bind-host validation and the endpoint API key checks that gate a public
 //! bind: [`validate_bind_host`], [`resolve_endpoint_auth`] and the guards around
 //! them. The guard that keeps a respawn from reopening a service without its key
-//! is `rocm_core::ensure_public_service_has_endpoint_key`, shared with `rocmd`.
+//! is `rocm_core::ensure_public_service_has_endpoint_key`, shared with `rocmd`;
+//! `spawn.rs` calls it with `ServiceStart::Launch` and `service_control.rs` with
+//! `ServiceStart::Restart`. [`ensure_public_bind_engine_supported`] is the one
+//! engine-specific refusal here: a public bind with managed Lemonade on Windows.
 
 use crate::endpoint_keys;
 use anyhow::{Result, bail};

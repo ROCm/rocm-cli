@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Which vLLM wheels to install for a ROCm SDK version: the static build table, the install-route
+//! choice (`vllm_install_route`) and target resolution.
+//!
+//! `ROCM_CLI_VLLM_ROCM_INDEX_URL` overrides the built-in index, and a value that is not a
+//! published release index is rejected rather than installed unpinned. A ROCm line the discovery
+//! table serves, with no static row of its own, fails closed instead of taking the default pin.
+
 use anyhow::{Result, anyhow, bail};
 use rocm_core::rocm_install::rocm_release_triple;
 

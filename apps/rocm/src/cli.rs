@@ -2,15 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `rocm` command line definition: the top-level `Cli` and `Command`, the
-//! subcommand enums nested under it, and the clap value enums behind the
-//! `--provider`, `--device`, `--framework` and similar arguments.
+//! The `rocm` command line definition: the top-level `Cli` and the root
+//! `Command`, and `SUPPORTED_ENGINES`, the engine names user-facing arguments accept.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change: attributes,
-//! help text, defaults, aliases and declaration order (which sets the order of
-//! the nested help lists) are unchanged. `main.rs` keeps the dispatch over `Command`, the process entry and
-//! the completion builder, and re-imports these types so every other module
-//! keeps reaching them as `crate::Command`, `crate::Provider` and so on.
+//! The verb lists nested under the root commands are the enums in `cli/subcommands.rs`,
+//! and the clap value enums behind `--provider`, `--device`, `--framework` and similar
+//! arguments are defined in `cli_args.rs`; this module re-exports the verb enums and the
+//! value enums other modules use. Declaration order, here and in `cli/subcommands.rs`,
+//! sets the order of the help lists, so a reorder is a visible change. `main.rs` keeps
+//! the dispatch over `Command`, the process entry and the completion builder, and
+//! re-imports these types so every other module reaches them as `crate::Command`,
+//! `crate::Provider` and so on.
 
 pub(crate) use crate::cli_args::{
     DevicePolicyArg, DiagnoseEngineArg, FrameworkArg, InstallFormat, Provider, SandboxToolArg,

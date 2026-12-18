@@ -10,7 +10,11 @@
 //! writes there surface live in the dashboard (the D7 registry→scrape→`gen_tps`
 //! seam) — keeps the embedded telemetry daemon available through
 //! [`crate::dash_daemon`] (served by whichever open dashboard owns the socket),
-//! and runs the ratatui dashboard TUI.
+//! and runs the ratatui dashboard TUI. A replay or demo, and a focused host that
+//! draws no telemetry, skip the embedded daemon.
+//!
+//! The other ways into the dashboard are `run_launcher`, `run_focused`, `run_chat`,
+//! `run_bench` and `run_bootstrap`.
 //!
 //! The rest of `rocm` is synchronous; the async daemon/TUI run on a tokio
 //! runtime built here. The TUI lives entirely in the `rocm-dash-tui` crate.

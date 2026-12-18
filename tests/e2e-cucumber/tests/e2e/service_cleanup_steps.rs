@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `rocm services remove` / `rocm services prune`.
+//! Steps for `service_record_cleanup.feature` (`rocm services remove` / `rocm services
+//! prune`) and `service_record_unqueryable.feature` (a record whose process cannot be
+//! queried; the `e2e-test-hooks` build reads `ROCM_E2E_UNQUERYABLE_PIDS`).
 //!
 //! Black-box: each scenario plants a managed-service record as plain JSON in its
 //! own isolated data dir — the same on-disk shape `rocm serve --managed` writes —

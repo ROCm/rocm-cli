@@ -16,10 +16,12 @@
 //! `runtimes(command)` is the entry point `main.rs`'s `dispatch()` calls for
 //! `rocm runtimes`, imported there via
 //! `use crate::runtimes_cmd::{runtimes, ...};`.
-//! `RuntimesCommand` lives in `cli.rs` (part of the `Command`/`Cli` clap
-//! definition) and is reached via `use crate::RuntimesCommand`, a re-import in
-//! `main.rs`, the same way `engines_cmd.rs` reaches `EnginesCommand`.
-//! `RuntimeActivationResult` stays
+//! `RuntimesCommand` is defined in `cli/subcommands.rs` and re-exported by `cli.rs`
+//! with the rest of the `Command`/`Cli` clap definition; this module reaches it as
+//! `crate::RuntimesCommand`, the same way `engines_cmd.rs` reaches `EnginesCommand`.
+//! Activation and rollback each end their report with the `runtime_advisory.rs`
+//! warning for the runtime that became active.
+//! `RuntimeActivationResult` is
 //! `pub(crate)`: it is read by `append_update_activate_summary` in
 //! `update_cmd.rs`'s `apply_runtime_update` flow. The uninstall plan and apply
 //! code lives in `runtime_uninstall.rs`, and the active-runtime marker model and

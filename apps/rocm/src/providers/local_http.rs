@@ -14,11 +14,11 @@
 //!
 //! Both posts answer a non-200 with the engine's own body alongside the status
 //! line ([`local_endpoint_refusal`]), and both take that body through the same
-//! [`read_refusal_body`], so chunk framing is stripped and the text is capped
-//! whichever funnel the caller came down. The transport does not interpret it
-//! beyond that: a context overflow and any other refusal leave here in the
-//! same shape, and `providers.rs` decides which of them is worth rewriting
-//! (ROCMAI-1407).
+//! [`read_refusal_body`], so chunk framing is stripped and the text is capped at
+//! 4 KiB (`LOCAL_REFUSAL_BODY_CAP`) whichever funnel the caller came down, and
+//! neither funnel shows wire detail the other hides. The transport does not
+//! interpret it beyond that: a context overflow and any other refusal leave here
+//! in the same shape, and `providers.rs` decides which of them is worth rewriting.
 
 use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};

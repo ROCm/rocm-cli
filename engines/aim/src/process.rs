@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The AIM container's resolve, launch, readiness, supervise and stop lifecycle.
+//!
+//! `serve_http` is the process `rocmd` supervises: it blocks for the container's lifetime and
+//! records a crash or a vanished container as `failed` with a non-zero exit, so recovery runs.
+//! The model image is pulled at launch when it is not already present locally.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::require_nonempty;
 use rocm_engine_protocol::{

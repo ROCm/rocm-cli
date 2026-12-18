@@ -6,8 +6,8 @@
 //! reconciled (scenario × platform) `Grid`, and the `PlatformReports` bundle the
 //! two renderers draw from. Artifact-name parsing lives in the `descriptor`
 //! submodule, the `platform.json`/`commands.jsonl`/`queue-hardware.json` schema
-//! and parsing in the `sidecars` submodule, and the HTML and markdown renderers in the `html` and
-//! `markdown` submodules.
+//! and parsing in the `sidecars` submodule, and the HTML and markdown renderers in
+//! the `html` and `markdown` submodules.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

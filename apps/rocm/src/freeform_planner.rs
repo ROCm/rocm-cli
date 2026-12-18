@@ -28,11 +28,16 @@
 //! derives both from that same value, so a provider-assisted plan (not
 //! guaranteed deterministic across calls) can never describe one command to
 //! the caller that renders it and a different one to the caller that executes
-//! it. Everything downstream of "is this request freeform at all"
+//! it. A provider-assisted plan's argvs go through `tool_policy.rs`'s
+//! `validate_model_chosen_argv`, and `plan_freeform_request_with_context` also
+//! returns the argv of every action the text lists beside it, so a
+//! `natural_language_plan` result can be checked as printed.
+//!
+//! Everything downstream of "is this request freeform at all"
 //! (`parse_freeform_invocation`/`should_treat_as_freeform`, which stay in
-//! `main.rs`) and "is this action safe to execute" (`validate_freeform_execution_action`,
-//! which moved to `freeform_execution.rs` in a later follow-up, ROCMAI-726) is
-//! out of scope here — this module only builds and renders the plan.
+//! `main.rs`) and "is this action safe to execute"
+//! (`validate_freeform_execution_action`, in `freeform_execution.rs`) is out of
+//! scope here: this module only builds and renders the plan.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser as _;

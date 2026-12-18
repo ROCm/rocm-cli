@@ -15,9 +15,9 @@
 //! it": it recognises the `rocm model` listing from the text
 //! (`model_catalog_text::text_is_model_catalog_listing`) but takes every value
 //! it prints from `load_model_recipe_registry` and
-//! `model_catalog_text::model_recipe_engine_availability`. It used to parse the
-//! `--verbose` listing's `aliases=[…] min_gpu_mem=…` rows instead, so pointing
-//! the chat tool at the curated listing in #1041 silently removed the summary.
+//! `model_catalog_text::model_recipe_engine_availability`. The listing's text only
+//! identifies the tool, so a change to its wording (the `--verbose` rows or the
+//! curated listing) cannot silently remove the summary.
 //!
 //! The parsers that turn tool text back into rows (`DeterministicServiceRow`,
 //! `DeterministicEngineRow`) and `managed_service_running_state`, the mapping

@@ -4,7 +4,7 @@
 
 //! A stand-in `lemond` that answers `POST /api/v1/install` with a scripted
 //! event stream, for the scenarios about what `rocm serve` shows while a
-//! Lemonade backend installs (ROCMAI-788).
+//! Lemonade backend installs.
 //!
 //! Not a Lemonade runtime: it serves one route, with the event names and fields
 //! of the Lemonade release the engine pins (`progress`, `complete` and `error`

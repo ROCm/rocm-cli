@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Whether the model id a server reports names the model a scenario requested.
+//!
+//! One decision, [`model_ids_match`], that tolerates the forms Lemonade (file names, cache
+//! paths) and vLLM (repo ids) report the same model in.
+
 /// Whether a response's model id identifies the model requested by the scenario.
 ///
 /// Lemonade may report only a concrete GGUF artifact filename, while vLLM echoes

@@ -8,6 +8,11 @@
 //! reads the model types defined there (`PlatformReport`, `Grid`,
 //! `CellOutcome`) without those being widened. Re-exported from the crate root
 //! by `lib.rs`.
+//!
+//! It does not render `PlatformVersions::provenance()`: the GFX target and package
+//! source appear only in the markdown output. It does render the queue worker line
+//! (`QueueHardware::line()`) in the Platform cell, as the markdown renderer does;
+//! neither renderer calls the other.
 
 use std::path::Path;
 

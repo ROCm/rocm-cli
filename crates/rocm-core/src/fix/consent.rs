@@ -13,7 +13,10 @@
 //! Also the one way a runner runs a host command ([`run_step`]) and reports
 //! how it ended ([`Step`], [`StepFailure`]): the line printed and the exit
 //! code returned come from the same value, so a timeout cannot be reported as
-//! an exit code, nor an unfinished change as "NOT changed".
+//! an exit code, nor an unfinished change as "NOT changed". [`CheckIn`] says whether
+//! a stopped step's check command runs in any shell or in PowerShell, and
+//! [`read_failure`] is the line and exit code for a read a runner plans from that did
+//! not complete.
 
 use super::options::exit;
 use crate::command_capture::{CommandCapture, CommandOutcome};

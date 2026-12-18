@@ -2,25 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm install driver` command handlers and reconciliation.
+//! `rocm install driver` command handlers and reconciliation: running an approved
+//! plan's commands and persisting the driver install state.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change — the
-//! `install()` dispatcher's call sites stayed byte-identical
-//! (`install_driver(...)`/`reconcile_driver_install(...)`, re-imported via
-//! `use crate::driver_install::{install_driver, reconcile_driver_install};`);
-//! `install()` has since moved to `install_cmd.rs`, which imports them itself.
-//! `InstallTarget`/`Cli` live in `cli.rs`; neither is referenced
-//! from this file. Unlike `automations.rs`/`uninstall.rs`, this cluster owns
-//! private types (`DriverInstallState` and friends), so those moved here too
-//! rather than staying in `main.rs`. `DriverInstallResult`/`DriverInstallError`
-//! are the exception: they're `pub(crate)` and read from `install_cmd.rs`'s
-//! `install()` (`result.output`/`result.executed`, `error.source`/`error.executed`).
+//! `install_driver` and `reconcile_driver_install` are called by `install()` in
+//! `install_cmd.rs`. `DriverInstallResult` and `DriverInstallError` are
+//! `pub(crate)` and read there (`result.output`/`result.executed`,
+//! `error.source`/`error.executed`); the state types stay private to this file.
 //!
 //! The plan this module runs (its model, rendering, per-distro builders and the
 //! WSL rocDXG plan) lives in `driver_plan.rs`, which does not depend on this
-//! module; the host's os-release comes from `system_packages.rs`. This module
-//! re-exports `host_install_driver_only_reports` for `tool_policy.rs` and
-//! `freeform_planner.rs`.
+//! module; the host's os-release comes from `rocm_core::hardware_root`'s
+//! `real_os_release`. This module re-exports `host_install_driver_only_reports`
+//! for `tool_policy.rs` and `freeform_planner.rs`.
 
 use std::fmt::Write as _;
 use std::fs;

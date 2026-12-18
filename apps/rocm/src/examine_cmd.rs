@@ -11,11 +11,10 @@
 //! not ready also ends the command with `rocm_core::NOT_READY_EXIT_CODE` once
 //! the report is printed (`exit_unless_ready`).
 //!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `examine` is `pub(crate)`: `dispatch()` calls it
-//! through the re-import `use crate::examine_cmd::examine;`. The two document
-//! types have no user outside this module and stay private. There is no test
-//! in this crate that calls `examine` or builds the document directly.
+//! `examine` is `pub(crate)` for `dispatch()` in `main.rs`; the two document
+//! types have no user outside this module and stay private. The `--json`
+//! summary includes the `readiness` object. Both text reports end with the WSL
+//! note on WSL, then the `Next step:` line.
 
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};

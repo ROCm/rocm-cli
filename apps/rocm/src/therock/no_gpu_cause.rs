@@ -5,12 +5,13 @@
 //! The finding `rocm diagnose` ranks first, quoted in the refusals `rocm install
 //! sdk` makes when no AMD GPU was detected.
 //!
-//! Those refusals used to say "run `rocm diagnose`" and stop, leaving the user
-//! to copy the command. `rocm diagnose` only reads the machine (it installs
+//! The refusals quote the answer instead of leaving the user to run `rocm
+//! diagnose` and copy it. `rocm diagnose` only reads the machine (it installs
 //! nothing and applies no fix), so there is nothing to ask consent for: the
 //! install runs the same examination in-process and prints the answer. The text
 //! is the same on a terminal, under `--yes`, in CI and for an agent; no prompt is
-//! shown and the refusal and its exit code are unchanged.
+//! shown, and the refusal and its exit code are the same whether or not a cause
+//! is quoted (`resolve_family` in `family.rs` bails either way).
 //!
 //! [`top_cause`] probes through `diagnose_cmd::probe_this_host`, the function
 //! `rocm diagnose` itself calls, and ranks with the same `run_diagnose`, so the

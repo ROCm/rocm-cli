@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Whether an already-resolvable managed vLLM environment violates vLLM's pinned dependencies and
+//! must be reinstalled (`assess_runtime_repair`).
+//!
+//! Three divergences count as intended, not as defects: the SDK's own torch build, the user's torch
+//! stack (torch, torchvision, torchaudio, triton) when torch alignment is disabled, and the
+//! tensorizer upgrade the install makes. Any other unmet pin vLLM requires is repaired.
+
 use rocm_core::{
     AppPaths, DependencyViolation, check_dependencies, split_local_version, violation_subject,
     violations_requiring,

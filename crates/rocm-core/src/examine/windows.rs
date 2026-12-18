@@ -4,6 +4,9 @@
 
 //! The native Windows probes: the GPU query, the HIP SDK, the Adrenalin driver and
 //! the MSVC redistributable.
+//!
+//! The GPU list holds AMD and NVIDIA adapters, built from the video-controller read
+//! the host summary shares.
 
 use super::linux_gpus::{apu_verdict_from_target, classify_amd_marketing_name, gfx_is_apu_family};
 use super::{Examination, Gpu};

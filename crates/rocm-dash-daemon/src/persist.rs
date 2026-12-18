@@ -4,7 +4,7 @@
 
 //! Append-only NDJSON session writer.
 //!
-//! Each daemon session opens exactly one file under `--persist-dir`, named
+//! Each daemon session opens exactly one file under `RunnerOptions::persist_dir`, named
 //! `session-YYYYMMDD-HHMMSS.ndjson`. Every broadcast [`Event`] is written as
 //! a [`PersistedEntry`] line with a wallclock timestamp. The TUI's
 //! `--replay <path>` mode reads these back.

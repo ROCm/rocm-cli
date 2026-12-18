@@ -4,7 +4,7 @@
 
 //! Resolves the self-hosted E2E `sdk_version` matrix labels
 //! (`current` / `n-1` / `n-2`) to concrete TheRock package versions by reading
-//! the release channel's own package indexes at run time (ROCMAI-430).
+//! the release channel's own package indexes at run time.
 //!
 //! The release channel is published in two layouts: ROCm 7.x only on the
 //! canonical index, ROCm 10 and later only on the next layout's index (see
@@ -18,6 +18,10 @@
 //!
 //! A failed fetch, or fewer than three final releases, is an error. There is
 //! no fallback to a remembered list: a stale pin is the bug this replaced.
+//!
+//! `current` has no pin: it resolves to none without touching the network. `n-1` and `n-2`
+//! are resolved once per run, by `cargo xtask release-pins` in the workflow's `changes`
+//! job, and every leg reads them from [`PINS_ENV`].
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;

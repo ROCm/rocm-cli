@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine registry seam — one place that maps a discovered serving engine to its per-engine sample parser.
+//! Engine registry seam: maps a discovered serving engine to its label, fallback port
+//! and per-engine sample parser.
 //!
-//! The daemon can pick a backend per service instead
-//! of hard-coding vLLM. The existing vLLM Prometheus parser
-//! (`vllm_prom::parse`) is reachable through this seam **unchanged**; Lemonade
-//! adds a second parser. This is a focused seam, not a rewrite.
+//! The daemon picks a parser per service instead of hard-coding vLLM. The vLLM
+//! Prometheus parser (`vllm_prom::parse`) is reachable through this seam
+//! **unchanged**; Lemonade adds a second parser.
 
 use rocm_dash_core::traits::InstanceSample;
 

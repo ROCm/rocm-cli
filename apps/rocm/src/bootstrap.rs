@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! `rocm bootstrap`: owns `BootstrapCommand` (referenced from the root `Command` in
+//! `cli.rs`) and its dispatch `run`, which opens the dashboard's setup flow in a
+//! terminal and otherwise prints how to run it.
+
 use anyhow::Result;
 use clap::Subcommand;
 use rocm_core::interactive_terminal;

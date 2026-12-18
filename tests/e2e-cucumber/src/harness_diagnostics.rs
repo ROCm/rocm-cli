@@ -13,7 +13,7 @@
 //!
 //! **Why the message is missing.** cucumber's runner replaces the panic hook with
 //! an empty one for the whole run and restores it afterwards
-//! (`cucumber-0.23.0/src/runner/basic.rs:929`, restored at `:1070`) — deliberately,
+//! (`cucumber-0.23.0/src/runner/basic.rs`, where it is set and restored) — deliberately,
 //! so a step's panic is reported by the writer rather than printed twice. A panic
 //! *raised by the writer itself* escapes that path: it unwinds out of `run()` past
 //! the restore, with the silencing hook still installed. Nothing prints, and the

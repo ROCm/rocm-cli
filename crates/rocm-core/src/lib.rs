@@ -2,6 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The library every first-party app and engine crate shares: host probing and diagnosis,
+//! managed runtimes and service records, and the process, file, download and quoting primitives.
+//!
+//! Private modules are reached through re-exports in this file, so callers use
+//! `rocm_core::` paths.
+//! This file itself holds the small primitives that several modules or crates use and no module's
+//! domain owns: the torch-alignment opt-out, the vLLM out-of-memory advice wording, the test work
+//! directory name, `command_failure_detail`, `sanitize_component`, `unix_time_millis` and
+//! `require_nonempty`.
+
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 

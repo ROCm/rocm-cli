@@ -12,6 +12,9 @@
 //! and that `/prompt` turns a text-to-image workflow into a PNG or JPEG file.
 //! Every verdict is a function of [`e2e_cucumber::comfyui_gpu`], where its own
 //! tests run without a GPU. This file only runs commands and waits.
+//! It also places the workflow's checkpoint in ComfyUI's models folder (downloaded
+//! through the shared downloader on a blocking thread when missing), and every long
+//! wait prints a heartbeat line after eight seconds of silence.
 //!
 //! The ComfyUI it starts is a real detached process. Its identity is recorded
 //! on the World as soon as `start` returns, so teardown ends it when a step

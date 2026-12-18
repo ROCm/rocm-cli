@@ -6,7 +6,9 @@
 //!
 //! `AppPaths` (the config/data/cache root discovery and its derived
 //! per-engine/per-service subpaths), the configured managed-root override,
-//! and engine plugin directories.
+//! and engine plugin directories. `AppPaths::env_vars` is how a parent makes a child process run
+//! on the same roots, and `AppPaths::discover_with_sources` also reports which setting chose each
+//! root (`AppPathSource`), forwarded to children through `APP_PATH_SOURCES_ENV`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

@@ -9,7 +9,8 @@
 //! `fallback_config_tool_call_for_prompt`, `fallback_engine_list_tool_call` and
 //! `fallback_services_list_tool_call` behind it),
 //! `prompt_can_use_read_only_without_local_assistant` says whether a status
-//! question can be answered before any model server is up, and `install_sdk_chat_approval_for_prompt` (with
+//! question can be answered before any model server is up, and
+//! `install_sdk_chat_approval_for_prompt` (with
 //! `install_sdk_without_prefix_chat_approval`) turns an install or setup
 //! request into the `rocm install sdk` approval card. The `prompt_asks_*`,
 //! `prompt_mentions_*` and `prompt_requests_*` predicates hold the phrase

@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The files under a folder, for a scenario asserting a command left none behind.
+//!
+//! [`files_under`] treats a missing folder as holding none, panics on any other
+//! read failure rather than passing as empty, and counts a symlink as a file
+//! without following it.
+
 use std::path::{Path, PathBuf};
 
 /// Every file under `dir`, found by walking its subfolders, for a scenario that

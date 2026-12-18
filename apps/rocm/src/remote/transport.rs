@@ -15,11 +15,9 @@
 //! dependency surface for something as security-sensitive as an SSH client. It
 //! also keeps this code synchronous, matching the command handlers around it.
 //!
-//! Note what is deliberately *absent*: there is no port-forwarding method. An
-//! earlier prototype opened a detached `ssh -L` tunnel and tracked its PID; this
-//! design instead has the remote publish its own service onto the tailnet, so
-//! the data path never runs through the control channel and no local process
-//! outlives the command.
+//! Note what is deliberately *absent*: there is no port-forwarding method. The
+//! remote publishes its own service onto the tailnet, so the data path never runs
+//! through the control channel and no local process outlives the command.
 
 #[cfg(test)]
 use std::cell::RefCell;

@@ -11,6 +11,9 @@
 //! by the LLM step. That step is only ever handed [`Facts`] and asked to draft
 //! prose from them, so a bad or missing narrative pass can never change what
 //! the table says.
+//!
+//! Not the release dist verifier: `cargo xtask verify-dist` (`verify_dist.rs`)
+//! checks the assets before publication.
 
 use std::path::Path;
 use std::process::Command;

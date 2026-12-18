@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Loopback HTTP file server for the install lifecycle E2E scenario.
+//! Loopback HTTP file server for the install lifecycle, artifact, TheRock and update scenarios.
 //!
-//! The scenario points the real installer at this server to exercise its
+//! A scenario points the real installer or CLI at this server to exercise its
 //! native HTTP download path, so the server's only job is to serve one
 //! directory correctly and unremarkably.
 //!

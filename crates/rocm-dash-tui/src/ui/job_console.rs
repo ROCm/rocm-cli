@@ -8,6 +8,10 @@
 //! output ring, and key hints. This is the shared "running job" surface every
 //! operational screen reuses instead of the frozen rocm-cli `running_job`
 //! modal. The widget is read-only over the reducer's job model.
+//!
+//! `draw_job_console` keeps the newest output line on screen while the console follows the
+//! tail, and returns a [`ConsoleFrame`] with what it measured for the caller to store back;
+//! `on_console_key` handles the console's keys.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;

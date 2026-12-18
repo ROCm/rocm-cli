@@ -4,22 +4,23 @@
 
 //! ROCm failure-mode diagnosis.
 //!
-//! Rust port of the `rocm-doctor` skill's `diagnose.py`. It matches an
-//! [`Examination`] (plus optional user symptom text) against a **closed list**
-//! of known misconfigurations and returns ranked [`Diagnosis`] results, each
+//! It matches an [`Examination`] (plus optional user symptom text) against a **closed
+//! list** of known misconfigurations and returns ranked [`Diagnosis`] results, each
 //! with the evidence it used and a [`Fix`] (plan + verify step). When nothing
 //! matches it routes the user upstream rather than guessing.
 //!
 //! The catalog is deliberately closed: new failure modes are added here, not
-//! invented at runtime. Keyword tables, thresholds, and tracker URLs are the
-//! data; the per-check logic mirrors `diagnose.py` field-for-field so the two
-//! stay behaviorally identical.
+//! invented at runtime. Keyword tables, thresholds, and tracker URLs are the data.
 //!
-//! This file keeps the public types, the two score thresholds, [`diagnose`]
-//! itself and the `vllm_*_symptom_is_diagnosable` classifiers that run the
-//! whole catalog. The rest is in child modules: `catalog` holds the `CHECKERS` table,
-//! `scoring` the keyword tables and scoring helpers, `report` the routing and the
-//! text report, and `linux`, `windows`, `wsl`, `host` and `engine` the checks.
+//! This file keeps the public types (including [`SymptomEngine`] and
+//! [`SymptomProvenance`] for `--engine`, and [`PythonEnvironment`] for a project
+//! environment `--python` named), the two score thresholds, [`diagnose`] and
+//! [`diagnose_with_engine`], and the `vllm_*_symptom_is_diagnosable` classifiers that
+//! run the whole catalog. Each finding's `symptom_matched` is set by running the
+//! catalog again with no symptom and comparing, not by the checkers. The rest is in
+//! child modules: `catalog` holds the `CHECKERS` table, `scoring` the keyword tables
+//! and scoring helpers, `report` the routing and the text report, and `linux`,
+//! `windows`, `wsl`, `host` and `engine` the checks.
 
 use crate::examine::Examination;
 use catalog::{

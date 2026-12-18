@@ -14,9 +14,17 @@
 //! `runtime_adopt` and `runtime_uninstall` still reach the manifest model (the
 //! manifest and probe types and the loaders) through `therock`'s re-exports,
 //! along with a few `therock` helpers. So `runtimes_cmd` depends on `therock`,
-//! while `therock` no longer depends on `runtimes_cmd` in production code. It
-//! also holds `paths_equivalent` and `normalize_path_for_compare`, which adopt
-//! and uninstall both need, and the on-disk active-runtime marker
+//! while `therock` does not depend on `runtimes_cmd` in production code.
+//!
+//! `write_runtime_manifest` is the one writer of a registry entry (install, import,
+//! adopt and setup recovery all call it); `only_the_shared_routine_writes_a_registry_entry`
+//! catches a second one by scanning the source for the ordinary write forms.
+//! `RuntimeProvenance`, built by `InstalledRuntimeManifest::provenance`, is the
+//! recorded channel, package source, layout generation and GPU target that the
+//! runtime list and `rocm examine` both print.
+//!
+//! This module also holds `paths_equivalent` and `normalize_path_for_compare`,
+//! which adopt and uninstall both need, and the on-disk active-runtime marker
 //! (`ActiveRuntimeMarker`, `active_runtime_marker_path`,
 //! `active_runtime_marker_matches`, `write_active_runtime_marker`,
 //! `forget_active_runtime_rollback_target`) that activation and rollback write,

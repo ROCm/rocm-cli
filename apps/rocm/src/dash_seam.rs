@@ -4,10 +4,16 @@
 
 //! Bin-side implementation of the dash execution seam.
 //!
-//! The dash crates stay free of `rocm-core`; this module lives in the bin
+//! `rocm-dash-tui` (like `rocm-dash-core`) must stay free of `rocm-core`, which
+//! `cargo xtask check-crate-edges` enforces; this module lives in the bin
 //! (`apps/rocm`, which owns `rocm-core` and the tool engine) and implements the
 //! rocm-core-free [`RocmToolExecutor`] boundary by reusing the existing bin
 //! engine functions. Plain data in/out only — no dash internals leak here.
+//!
+//! A failed call is reported through `failure_text`, which keeps the whole chain of
+//! causes. `execute_model_call`, which the dashboard agent's tools use, puts
+//! `tool_policy.rs`'s `validate_model_chosen_tool_call` in front of `execute`, which
+//! the operator's slash commands use.
 
 use rocm_core::AppPaths;
 use rocm_dash_tui::tool_exec::{ApprovalIntent, RocmToolExecutor, RocmToolOutcome};

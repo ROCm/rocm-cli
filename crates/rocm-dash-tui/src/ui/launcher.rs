@@ -4,7 +4,8 @@
 
 //! Minimal launcher — the bare-`rocm` front door.
 //!
-//! A small pre-dash screen: a live status strip (GPU + serving) over an icon
+//! A small synchronous pre-dash screen (`run_launcher` returns the [`LauncherChoice`]
+//! picked, if any): a live status strip (GPU + serving) over an icon
 //! menu of the headline verbs. Escalating ("Open full dashboard" / `d`) falls
 //! through to the existing dash run loop (ponytail: the launcher is a thin
 //! pre-screen, not a parallel event loop). Per the latest mocks there is no

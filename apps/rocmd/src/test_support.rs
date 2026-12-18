@@ -6,9 +6,9 @@
 //!
 //! Every `#[cfg(test)] mod tests` in this crate that exercises `AppPaths`
 //! needs the same scratch directory, a [`TestRoot`] outside the checkout.
-//! Keeping one copy here (rather than one per
-//! module) avoids re-diverging these helpers as `lib.rs` continues to be
-//! split into focused modules (see `docs/architecture.md`).
+//! One copy here, rather than one per module, keeps those helpers from
+//! diverging. It also holds `RecipeIndexEnv`, the guard that serialises tests
+//! over the model recipe registry environment variables.
 
 use anyhow::Result;
 use rocm_core::{

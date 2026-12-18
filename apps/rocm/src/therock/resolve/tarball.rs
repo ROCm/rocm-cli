@@ -10,8 +10,8 @@
 //!
 //! Builds on `fetch`, `family`, `source` and `version`. The one item it reads
 //! from `therock.rs` is the platform token it matches archive names against,
-//! `platform_tarball_token`, which stays there for good with the other keys and
-//! roots helpers.
+//! `platform_tarball_token`, which lives there with the other keys and roots
+//! helpers.
 
 use super::super::family::{family_resolution_hint, resolve_family};
 use super::super::fetch::download_text_cached;

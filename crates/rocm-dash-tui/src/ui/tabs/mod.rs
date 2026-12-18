@@ -2,9 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Tabbed view modes. Each tab module exposes a single
-//! `pub fn draw(f, area, state, theme)` so they can be implemented in parallel
-//! without touching shared files.
+//! The tab modules, `TAB_LABELS`, the folder-tab panel and the tab-chip geometry.
+//!
+//! Each tab's `draw` takes `&AppState`, except the Chat tab, which takes `&mut AppState` to
+//! write its measured scroll bounds back. `outlined_chip_spans` is the one tab geometry: the
+//! painter (`draw_tab_panel`) and the click hit-test (`compute_chip_layout`, used by
+//! `app/actions.rs`) both go through it, so a click resolves to the tab drawn at that column.
 
 pub mod bench;
 pub mod chat;

@@ -10,7 +10,14 @@
 //! expected-pass, expected-fail (xfail), or not-applicable (skip).
 //!
 //! Skip is for "this behaviour can't exist here" (a required engine can't start
-//! on this host); xfail is for a declared known bug that reproduces here.
+//! on this host, or the pre-warm recorded that vLLM has no install route for the
+//! SDK); xfail is for a declared known bug that reproduces here.
+//!
+//! [`Expectations::applicable_entries`] is the one place that decides which matrix
+//! rows apply: the resolution, the retry budget (`is_xfail`) and the serve window
+//! (`serve_timeout_for`) all read through it, so they cannot disagree about whether a
+//! row is in force. For a scenario that starts a server without `@requires-gpu` and
+//! is backed by the mock, it drops the rows keyed on the engine.
 
 use std::collections::BTreeMap;
 

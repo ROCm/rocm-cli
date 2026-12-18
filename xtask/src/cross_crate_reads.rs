@@ -18,6 +18,11 @@
 //! changed files, they select the same crates. Their changed files can
 //! differ: CI diffs the pull request against its base, while the hook diffs
 //! the pushed range and runs only for a push that changes a Rust file.
+//!
+//! Besides a read the table does not cover, the guard test
+//! `every_cross_crate_read_selects_its_reader` fails when the files a read reaches
+//! are not in CI's `rust` path category or are in its `inert` one, and when a
+//! directory a read names cannot be listed.
 
 use std::collections::BTreeSet;
 

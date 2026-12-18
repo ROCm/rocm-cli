@@ -11,7 +11,8 @@
 //! installs inside the active runtime's folder), the plan says so and applying
 //! it clears the record, so Lemonade does not keep naming deleted files.
 //!
-//! Relocated from `runtimes_cmd.rs`; the Lemonade record handling is new.
+//! A protected install folder is refused, with the reason `ProtectedLocation::describe`
+//! gives, for every caller (`ensure_runtime_install_root_is_safe_to_remove`).
 //! `runtimes_cmd.rs` calls into this module from `runtimes()` and re-exports
 //! `uninstall_runtime`, `should_remove_runtime_install_root`,
 //! `InstallRootDecision` and `lemonade_record_report_line` for `storage.rs`.
@@ -19,7 +20,7 @@
 //! (`active_runtime_marker_matches` and `forget_active_runtime_rollback_target`,
 //! which writes through the same `write_active_runtime_marker` activation uses)
 //! and the path comparison it needs live in `runtime_registry.rs`, so this
-//! module does not depend on `runtimes_cmd.rs`.
+//! module does not depend on `runtimes_cmd.rs` in production code.
 
 use std::fs;
 use std::path::{Path, PathBuf};

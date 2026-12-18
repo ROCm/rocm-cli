@@ -27,6 +27,11 @@
 //! execution while reporting a GPU path -- precisely the silent CPU fallback
 //! `AGENTS.md` §6 forbids -- so it is recognised in order to be excluded, and
 //! named in `detail` so the exclusion is visible rather than mysterious.
+//!
+//! Each source arrives as a [`VulkanEvidence`], which carries whether it *answered* apart
+//! from what it found, so an empty list is never read as an answer by accident. A confirmed
+//! [`VulkanStatus::Absent`] needs `vulkaninfo` to have answered; anything less is
+//! [`VulkanStatus::Inconclusive`], which `gfx_target.rs` maps to `VulkanUnconfirmed`.
 
 use super::capture::capture_optional_command;
 #[cfg(target_os = "linux")]

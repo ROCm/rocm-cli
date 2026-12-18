@@ -13,8 +13,13 @@
 //! The bounded subprocess executor — [`run_with_timeout`], which runs a command
 //! to completion with both streams captured and a real time bound, and
 //! [`run_bounded`], the same executor returning a typed capture — lives in the
-//! private `bounded` submodule, split out to keep this file under the module
-//! size limit, and is re-exported from here under its original paths.
+//! private `bounded` submodule and is re-exported from here.
+//!
+//! [`ProcessProbe`] and [`probe_process`] tell a PID that is gone from one that
+//! cannot be queried (`may_be_running` is the answer for a decision that must not
+//! take an unqueryable process for gone); [`windows_system_tool`] resolves a
+//! Windows tool from the system directory; [`wait_for_lingering_socket`] waits out
+//! a port that cannot be bound although nothing listens on it.
 
 use crate::DEFAULT_LOCAL_HOST;
 use anyhow::{Context, Result, bail};

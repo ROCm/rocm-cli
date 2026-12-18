@@ -7,6 +7,8 @@
 //!
 //! A remote file is found by one repository-listing request (plus a `HEAD`
 //! request for a file the listing does not size), then read in windows.
+//! [`GgufSource::probe_quantizations`] also reads a header for each quantization of a
+//! repository, the listing and every header sharing one deadline.
 //!
 //! The point of the range reader is that a model's *shape* is in the first few
 //! megabytes of a file that may be tens of gigabytes. [`RangedReader`] presents

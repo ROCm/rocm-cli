@@ -13,6 +13,10 @@
 //! whole time and nobody to read the reply, so a server that answered in
 //! milliseconds would be reported as a client timeout. On its own task the
 //! budget times the server, which is what it is for.
+//!
+//! [`Thinking::Off`] switches a reasoning model's thinking off for a scenario that
+//! only asserts a reply. Once the attempts run out, the error carries every attempt's
+//! diagnostics so the caller can add evidence of its own before failing the step.
 
 use std::time::Duration;
 

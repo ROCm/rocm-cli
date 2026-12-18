@@ -8,10 +8,8 @@
 //! reading the runtime's interpreter, library paths, index URL and torch build
 //! from its manifest.
 //!
-//! Relocated from `runtime_install_finalize.rs` with no behavior change.
-//!
 //! A child of `runtime_install_finalize.rs`: it uses the parent's device check
-//! (`RuntimeDeviceCheck`, `device_check_verdict`), which stays there for good.
+//! (`RuntimeDeviceCheck`, `device_check_verdict`), which stays there.
 //! As a crate-level sibling it would form a cycle with the parent, which calls
 //! into it from `settle_engine_install` and `maybe_auto_install_sdk_preferred_engine`.
 

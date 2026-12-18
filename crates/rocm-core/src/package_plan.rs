@@ -17,7 +17,8 @@
 //! `openmpi.rs` owns the per-library builders and detection — OpenMPI,
 //! libatomic and libnuma — and re-exports the public items here, so
 //! `rocm_core::openmpi::...` paths are unchanged. A plan is never executed
-//! here; callers present it for explicit approval and run it themselves.
+//! here; callers present it for explicit approval and run it themselves. The one process this
+//! module starts is `sudo -n true` (Linux only), behind `can_autoinstall`.
 
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};

@@ -18,6 +18,11 @@
 //! environment, and run `rocm uninstall --dry-run --keep-config --keep-data --keep-cache`
 //! from it: it must leave the pip-owned binaries alone.
 //!
+//! A release tag is mapped onto its PEP 440 version (`pep440_version_from_tag`), and a tag
+//! with no PEP 440 spelling builds no wheel (`--skip-unmappable-tag` turns that into a
+//! notice and exit 0). The wheel's `.sha256` sidecar is written by `package.rs`'s
+//! `write_checksum`.
+//!
 //! Replaces the former `scripts/build_wheel.py`, preserving each of its checks.
 //! Its `--self-test` is this module's unit tests. Where it differs from that
 //! script, the difference is deliberate:

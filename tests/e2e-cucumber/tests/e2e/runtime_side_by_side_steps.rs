@@ -6,7 +6,8 @@
 //! managed wheel runtimes for one GPU family — a ROCm 7 runtime installed before
 //! the ROCm 10 layout existed, a ROCm 10 release runtime from that layout, and a
 //! ROCm 10 nightly prerelease — listed, activated, uninstalled and selected by
-//! the name two of them share.
+//! the name two of them share. Where a scenario says a runtime was left alone, its two
+//! install records are compared byte for byte with what was planted.
 //!
 //! The runtimes are planted, not installed: a real install downloads several
 //! GiB of wheels. Each record holds what the wheel install in `therock.rs`

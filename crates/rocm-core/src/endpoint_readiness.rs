@@ -13,7 +13,9 @@
 //!
 //! The engine state file that latch writes into has several writers, so the
 //! locked, atomic writers for it live here too ([`merge_json_state_file`],
-//! [`write_json_state_file`]).
+//! [`write_json_state_file`]). Both hold one cross-process lock per state directory
+//! ([`JSON_STATE_LOCK_FILE_NAME`]) across the whole write, and a merge refuses an existing
+//! file that is empty, not valid JSON or not a JSON object, leaving it untouched.
 //!
 //! The loopback HTTP and TCP primitives these probes are built on live in
 //! `net.rs`; the state-file keys and the probe retry interval that tie the

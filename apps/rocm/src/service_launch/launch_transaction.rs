@@ -6,6 +6,22 @@
 //! decision against live records and the OS, the cleanup of a failed launch
 //! attempt, and the reuse refusals (including the no-usable-GPU wording) that
 //! decide whether a live service may answer a `serve` request.
+//!
+//! The cleanup terminates a spawned child through
+//! `rocm_core::terminate_recorded_pid_within`, the routine a stop uses, so on
+//! Windows its descendants go too. A child whose start token was not captured, on
+//! a host that records tokens, is not signalled (`launch_cleanup_refusal`): its
+//! pid may belong to another process. Nor is an engine the startup check saw die,
+//! whose record and log are kept.
+//!
+//! `update_managed_record_on_disk` is the guarded read-modify-write every launch
+//! write after the claim goes through. It applies only while `launch_still_owns`
+//! (or, for the readiness verdict, `live_and_no_stop_requested`) accepts the
+//! record on disk, and says which of `RecordUpdate` happened, so a `rocm services
+//! stop` or `remove`, which do not take the launch lock, is not overwritten or
+//! undone. A stop counts from the moment it writes its marker, not once it has
+//! settled. The cleanup keeps the endpoint key of a record a restart or a stop
+//! has taken over. The reuse refusal is asked through `launch_recipe.rs`.
 
 use crate::endpoint_keys;
 use crate::managed_service_status::{

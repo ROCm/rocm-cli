@@ -13,6 +13,8 @@
 //! This runs in the ordinary `cargo test` set (unlike the `e2e` target, which
 //! needs a real `rocm` binary), so a mis-numbered scenario is caught without a
 //! full suite run.
+//! The `feature-naming` hook in `.pre-commit-config.yaml` also runs it at commit time
+//! when a `.feature` file or this file changes.
 
 #![allow(
     clippy::unwrap_used,

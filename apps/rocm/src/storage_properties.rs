@@ -4,6 +4,9 @@
 
 //! Property-based tests for the retention policy in [`super`].
 //!
+//! This file is the `properties` test module of `storage.rs`, attached there with
+//! `#[path]`; it is not a module of its own.
+//!
 //! The policy decides which multi-gigabyte install folders get deleted, so the
 //! interesting failures are the ones a hand-written example misses: pointers
 //! spelled in a different case, two installs whose keys differ only in case,

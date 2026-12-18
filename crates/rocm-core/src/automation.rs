@@ -9,7 +9,8 @@
 //! (`AutomationEventRecord`), audit log entries, and review proposals, and
 //! the accessors used to read them back. The built-in watcher catalog
 //! (`BuiltinWatcherSpec`/`builtin_watcher(s)`) lives in `config.rs`, next to
-//! `WatcherMode`, which it and this module both read.
+//! `WatcherMode`, which it and this module both read. `config.rs` imports nothing
+//! back from this module, and keeping the catalog there is what keeps it so.
 //!
 //! The `rocm` CLI and `rocmd` write these stores concurrently. The machinery
 //! that makes that safe — the per-store `.lock` file (`jsonl_lock_path`),

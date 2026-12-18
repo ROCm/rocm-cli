@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Cloud provider (OpenAI, Anthropic) API keys: read from the environment variable
+//! or the OS keyring, stored and removed in the keyring, and described by a status
+//! label.
+//!
+//! The environment variable wins when set and non-blank; otherwise the key comes
+//! from the keyring. There is no plaintext fallback: when the keyring is
+//! unavailable the lookup fails instead of reading a file. Keyring access goes
+//! through the `ProviderKeyStore` trait, so tests can supply their own store.
+
 use anyhow::{Context, Result, anyhow, bail};
 use keyring_core::api::CredentialStoreApi;
 use keyring_core::{Entry, Error as KeyringError};

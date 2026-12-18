@@ -6,7 +6,9 @@
 //! recipe artifact may be fetched under the approved source policy, the
 //! host-scoped Hugging Face URL checks that gate a token, and the streamed,
 //! sha256-verified download that records the cache marker. [`crate::sandbox`]
-//! resolves the artifact reference and calls in; nothing here calls back.
+//! resolves the artifact reference and calls in; nothing here calls back, and the
+//! tool vocabulary comes from `sandbox_tool.rs`. A `source_policy_required`, `cached` or
+//! `blocked` answer is returned without touching the network.
 
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result};

@@ -17,6 +17,13 @@
 //! normalized elsewhere: the health path used for readiness, and whether the
 //! server reports token usage (which only affects whether throughput is
 //! exact, approximated, or `n/a`).
+//!
+//! The shape does not vary, but the notes can carry an entry only a managed vLLM
+//! launch that failed to become ready gets (out of GPU memory, or another fatal
+//! engine error). It is read once from the engine log as an [`EndedLaunchCause`]
+//! ([`launch_ended_cause`]), and the summary and the `--wait` failure each print
+//! from that value, so a launch known to have ended is not also called still
+//! loading.
 
 use std::fmt::Write as _;
 use std::path::Path;

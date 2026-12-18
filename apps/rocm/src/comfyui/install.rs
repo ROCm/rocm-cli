@@ -13,7 +13,9 @@
 //! installed `triton`, which torch requires an exact build of, as that
 //! requirement with an overrides file, and streams uv's output to the install log.
 //!
-//! The manifest, the log paths and the GPU probe stay in the parent module.
+//! The manifest, the log paths and the GPU probe stay in the parent module. A GPU check
+//! that does not finish in time ends the install with an error, not with a report of
+//! no GPU.
 
 use super::process::{refuse_while_running, running_advice, running_from};
 use super::runtime_env::{

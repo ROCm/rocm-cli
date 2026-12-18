@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! TOML config loaded from `~/.config/rocm-dash/config.toml`. Missing = defaults.
+//!
+//! This standalone dashboard config (daemon, TUI and per-engine sections) is separate from the
+//! unified `rocm` configuration, `rocm-core`'s `RocmCliConfig`, whose dashboard section
+//! `rocm dash` reads. Outside tests, only the TUI's chat-endpoint save (`persist_chat_endpoint`
+//! in `rocm-dash-tui`'s `app/chat.rs`) loads and writes this file.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

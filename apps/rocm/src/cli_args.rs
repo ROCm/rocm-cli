@@ -7,11 +7,10 @@
 //! `--permissions` style arguments, and the conversions from them to the
 //! library types they stand for.
 //!
-//! Mechanically relocated from `cli.rs` with no behavior change: attributes,
-//! help text, aliases and declaration order are unchanged. `cli.rs` re-exports
-//! each type, so every module keeps reaching them as `crate::cli::Provider` and
-//! so on. `DiagnoseEngineArg` (`diagnose --engine`) is the exception: it was
-//! added here after the move rather than relocated.
+//! `cli.rs` re-exports `Provider`, `DevicePolicyArg`, `FrameworkArg`,
+//! `InstallFormat` and `DiagnoseEngineArg` (so `crate::cli::Provider` resolves);
+//! the other enums are imported from here directly. A new value enum belongs in
+//! this file rather than growing `cli.rs`.
 
 use clap::ValueEnum;
 use rocm_core::{

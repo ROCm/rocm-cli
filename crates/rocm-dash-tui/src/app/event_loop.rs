@@ -3,22 +3,29 @@
 // SPDX-License-Identifier: MIT
 
 //! The tick loop that drives the dashboard: `run` (set up, run, tear down) and
-//! `event_loop`, plus the frame gate, registry-probe seeding and
-//! mouse-capture-toggle dispatch (`apply_mouse_capture_dispatch`, ROCMAI-405)
-//! they use. It also carries the chat endpoint's liveness question, which is
-//! I/O and so cannot live in the reducer: `run_endpoint_recheck` re-asks a
-//! silent endpoint on the `ENDPOINT_RECHECK` cadence, and every loop iteration
-//! drains `chat_probe_dispatch` into a `ClientMsg::ChatEndpointProbe` whose
-//! answer comes back as an event the reducer folds in. Both sit after the
-//! `select!` rather than inside its `tick.tick()` arm, so a key press, a mouse
-//! event or a daemon message reaches them just as a timer tick does: the 250ms
-//! timer paces the *frame*, while the recheck is paced only by
-//! `run_endpoint_recheck`'s own `due`/`now` comparison. Split
-//! out of `app/mod.rs` to keep the core reducer focused; terminal restoration,
-//! the shutdown latch and the termination-signal watcher live in
-//! `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
+//! `event_loop`.
+//!
+//! It also holds the frame gate, registry-probe seeding and the
+//! mouse-capture-toggle dispatch (`apply_mouse_capture_dispatch`) the loop uses,
+//! and the chat endpoint's liveness question, which is I/O and so cannot live in
+//! the reducer: `run_endpoint_recheck` re-asks a silent endpoint on the
+//! `ENDPOINT_RECHECK` cadence, and every loop iteration drains
+//! `chat_probe_dispatch` into a `ClientMsg::ChatEndpointProbe` whose answer
+//! comes back as an event the reducer folds in. Both sit after the `select!`
+//! rather than inside its `tick.tick()` arm, so a key press, a mouse event or a
+//! daemon message reaches them just as a timer tick does: the 250ms timer paces
+//! the *frame*, while the recheck is paced only by `run_endpoint_recheck`'s own
+//! `due`/`now` comparison.
+//!
+//! On Windows, which has no daemon socket, `spawn_managed_registry_poller`
+//! reads the on-disk managed-service registry on a timer and posts it as
+//! `ClientMsg::ManagedInstances` (gated by `polls_managed_registry`).
+//!
+//! Terminal restoration, the shutdown latch and the termination-signal watcher
+//! live in `app/terminal.rs`, the focused-host policy in `app/focus.rs`, the
 //! Updates-tile check in `app/update_check.rs` and the live chat backend (its
 //! startup and the edges that rebuild or call it) in `app/chat_runtime.rs`.
+//! None of those calls back into this file.
 
 use std::io;
 use std::sync::atomic::AtomicBool;

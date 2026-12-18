@@ -10,10 +10,10 @@
 //! no-usable-GPU bail, the Docker-aware engine gate, the "no active ROCm runtime"
 //! bail and the engine's model-resolution call.
 //! A run that stops at any of them leaves stdout without the line, and the refusal
-//! goes to stderr. The short-name scenarios used to keep stdout only, so every
-//! such run read as "the name was not expanded" whatever actually stopped it. The
-//! lane logs show exactly that: a vLLM serve whose stdout was empty, with nothing
-//! to say which refusal it was.
+//! goes to stderr. Keeping stdout alone would make every such run read as "the
+//! name was not expanded" whatever actually stopped it, with nothing to say which
+//! refusal it was (a vLLM serve whose stdout is empty, say), so [`ServeRun`] keeps
+//! stderr alongside stdout.
 
 /// One `rocm serve` run: the engine it asked for and everything it produced.
 #[derive(Debug, Clone, PartialEq, Eq)]

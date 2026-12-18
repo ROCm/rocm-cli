@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Running a sandbox tool, isolated or natively, and shaping its result.
+//!
+//! `run_sandbox_runner` runs the tool under bubblewrap when `bwrap` is available on Linux;
+//! otherwise it runs only with `--allow-native-fallback`, in process through `run_sandbox_tool`.
+//! `sandbox_check_updates_value`, `sandbox_driver_plan_value` and `sandbox_stop_server_value`
+//! shape the results for `check_updates`, `driver_plan` and `stop_server`. For
+//! `prefetch_artifact` it resolves the artifact reference against the model recipe registry and
+//! hands the artifact to `artifact_prefetch`.
+
 use crate::artifact_prefetch::prefetch_artifact_value_with_policy;
 use crate::common;
 use crate::persistence::load_managed_services;

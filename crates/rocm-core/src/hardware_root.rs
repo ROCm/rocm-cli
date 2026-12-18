@@ -66,9 +66,9 @@
 //!   it is still *handed* the re-rooted path rather than calling [`host_path`]
 //!   itself: the path has to come from the same resolution `apps/rocm` used for
 //!   its own probes, and the daemon that carries it in between
-//!   (`rocm-dash-daemon`) has no dependency on this crate to resolve it with.
-//!   The presentation layer, `rocm-dash-tui`, has no edge to this crate at all
-//!   and is the one the `crate_edges.rs` allowlist still forbids;
+//!   (`rocm-dash-daemon`) has no non-test dependency on this crate to resolve it with.
+//!   The presentation layer, `rocm-dash-tui`, has no non-test edge to this crate
+//!   and is the one `xtask`'s `crate_edges.rs` forbids;
 //! - the synchronous one behind `crate::amd_smi_json`, which `rocm serve` and
 //!   `rocmd` reach and which calls [`host_path`] itself.
 //!

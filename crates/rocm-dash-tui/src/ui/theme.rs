@@ -2,7 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Semantic theme.
+//! Semantic theme, its catalogue, and the shared status-to-color mapping.
+//!
+//! The mapping is `StatusTone` and `Theme::tone_color`, with `job_status_color` and
+//! `instance_status_color` as the per-status wrappers screens call.
 //!
 //! Two construction paths:
 //! 1. Bespoke constructors (`default_dark`, `default_light`) that don't fit a

@@ -5,12 +5,11 @@
 //! Static contract test: `MANIFEST.md` names every host the shipped code
 //! fetches from.
 //!
-//! Structural guard for ROCMAI-1709. The manifest's "Runtime-Downloaded Assets"
-//! section is hand-written, and nothing tied it to the code: ComfyUI's source
-//! archive and the AIM engine's container registry were downloaded at runtime
-//! and recorded nowhere, so their integrity was invisible to anyone reading the
-//! manifest. The generated Cargo table is checked by `cargo xtask manifest
-//! --check`; this is the same kind of check for the prose section.
+//! The manifest's "Runtime-Downloaded Assets" section is hand-written, so
+//! nothing but this test ties it to the code: a host the code fetches from but
+//! the manifest omits would leave that download's integrity invisible to anyone
+//! reading the manifest. The generated Cargo table is checked by `cargo xtask
+//! manifest --check`; this is the same kind of check for the prose section.
 //!
 //! The check reads production source as syntax (the tree
 //! [`crate::module_size::visit_production_files`] walks, so `#[cfg(test)]` items

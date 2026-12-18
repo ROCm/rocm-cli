@@ -4,6 +4,10 @@
 
 //! HTTP protocol fixture, not a real Lemonade runtime or inference engine.
 //! Runs on its own thread so blocking CLI subprocesses cannot stall its routes.
+//!
+//! It answers `GET` of the health and stats routes and records every other request, which
+//! [`LemonadeProtocolServer::stray_requests`] returns, so a scenario can show that a client of
+//! an external server only observed it.
 
 use std::sync::{Arc, Mutex};
 

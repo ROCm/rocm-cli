@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Steps for `vllm_tensorizer.feature`: `rocm engines install vllm` against a
-//! managed runtime whose vLLM pins a tensorizer that cannot be imported.
+//! managed runtime whose vLLM pins a tensorizer that cannot be imported. The install
+//! must upgrade it and report the pin as a deliberate divergence, and where the
+//! upgrade cannot be made it warns or refuses, depending on the run.
 //!
 //! The runtime's Python and `uv` are shell stand-ins that share state files in
 //! the runtime folder, so the scenario can read what the "installed" tensorizer is

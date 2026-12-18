@@ -6,13 +6,11 @@
 //! plus the managed-service record reads and the `stop_server` answer shape the
 //! stop and restart paths build on.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change, and later
-//! narrowed twice: the process-control cluster (stop, restart and the internal
-//! sandbox-tool runner) lives in `service_control.rs`, and the `--follow` tail
+//! The process-control cluster (stop, restart and the internal sandbox-tool
+//! runner) lives in `service_control.rs`, and the `--follow` tail
 //! (`follow_service_logs`, `FollowCursor`, `FollowFooter`) in
-//! `service_log_follow.rs` (see `docs/architecture.md`). The log *views* here
-//! read a bounded tail (`rocm_core::LogTail`), which is not what a
-//! `FollowCursor` does.
+//! `service_log_follow.rs`. The log *views* here read a bounded tail
+//! (`rocm_core::LogTail`), which is not what a `FollowCursor` does.
 //!
 //! This module owns: the CLI/TUI logs browser (`render_logs_text`,
 //! `render_logs_browser_text`, `render_logs_browser_page_text`,
@@ -32,8 +30,11 @@
 //! `lifecycle_event_label`, `humanize_log_label`, `lifecycle_field`,
 //! `read_log_tail`).
 //!
-//! The `LogBrowserEntry` struct moved here with the logs browser and stays
-//! private.
+//! The `LogBrowserEntry` struct stays private to this module.
+//!
+//! `render_services_text` names a server's backend ROCm version on a
+//! `backend ROCm:` line, read from the service record (the value the engine
+//! published once when it reported the server ready), not queried live.
 //!
 //! `dispatch()` calls directly into this module at several points —
 //! `render_internal_status_text`, `render_service_logs_text`,
@@ -68,12 +69,12 @@
 //! list has no caller outside this module and stays private.
 //!
 //! The regression tests for what stays here live in this module's own
-//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`
-//! the same way other mechanically relocated modules do. The tests that drive
-//! the stop and restart paths moved to `service_control.rs` and the ones that
-//! drive the `--follow` tail to `service_log_follow.rs`; `assert_no_retry_line`
-//! stays here as a `pub(crate)` helper because it checks this module's
-//! unconfirmed-stop rendering and `service_launch.rs`'s tests read it too. Two
+//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`.
+//! The tests that drive the stop and restart paths live in `service_control.rs`
+//! and the ones that drive the `--follow` tail in `service_log_follow.rs`;
+//! `assert_no_retry_line` stays here as a `pub(crate)` helper because it checks
+//! this module's unconfirmed-stop rendering and `service_launch.rs`'s tests read
+//! it too. Two
 //! tests that call `load_managed_service` only incidentally — their primary
 //! subject is `runtime_services::pin_service_record_to_runtime`/
 //! `restore_service_record_pin` and

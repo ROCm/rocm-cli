@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Property tests for how the managed-Python step, a `config.json` writer in
-//! this module, treats a `config.json` it cannot read, and for the legacy
-//! rocm-dash TOML migration that could produce one.
+//! this module, treats a `config.json` it cannot read (it never replaces one with
+//! defaults, and a missing one is created), and for the legacy rocm-dash TOML
+//! migration that could produce one.
 //!
 //! A child of `python` so it can drive the private
 //! `record_managed_python_config`. No test here sets the process environment:

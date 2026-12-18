@@ -5,11 +5,10 @@
 //! Installing a llama.cpp backend through `lemond`'s `POST /api/v1/install`
 //! event stream, so rocm-cli renders the progress itself.
 //!
-//! The install used to run `lemonade backends install` and inherit its output.
-//! That command is only a client of this same endpoint, and it draws a bar only
-//! for a file whose first event carries a size, and the 3.3 GB backend in
-//! ROCMAI-788 printed `Total:` and then nothing for half an hour.
-//! Calling the endpoint here puts the stream's per-file bytes in front of
+//! It does not run `lemonade backends install` and inherit its output: that command is
+//! only a client of this same endpoint, and it draws a bar only for a file whose first
+//! event carries a size, so a 3.3 GB backend printed `Total:` and then nothing for half
+//! an hour. Calling the endpoint here puts the stream's per-file bytes in front of
 //! [`StepProgress`], which writes them with a heartbeat for the quiet stretches
 //! (see `rocm_core::step_progress`).
 //!

@@ -11,6 +11,7 @@
 //! `None`, never as an error. A spelling that could not be started or that failed
 //! moves on to the next; one that timed out, or whose wait failed, ends the
 //! capture, because it names a program that is there and hung.
+//! Each run is [`crate::process::run_bounded`].
 
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::tool_path_candidates;

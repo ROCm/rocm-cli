@@ -2,6 +2,29 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The dashboard renderer's front: `draw`, `draw_focused` and the module groups below.
+//!
+//! `draw` lays out the header, body and footer, including the wide layout (GPU wall, tab
+//! panel, dock), and `draw_active_manager` draws the open operational overlay or, while that
+//! overlay has a job running, the shared job console.
+//!
+//! Groups of submodules:
+//! - Shared components a new screen reuses instead of hand-rolling its own: `approval` (the
+//!   approval prompt), `job_console` (`draw_job_console`, `on_console_key`), `spinner`
+//!   (`spinner_frame`, `parse_progress_pct`), `panel` (`bento`, `popup`, popup geometry),
+//!   `theme` (`StatusTone`, `Theme::tone_color`) and `widgets` (`apply_char_key`).
+//! - Further shared widgets and helpers: `core_bars`, `exec`, `folder_browser`, `format`,
+//!   `gradient` and `sparkline`.
+//! - Operational overlays, each an `Option` state on `AppState`: `automations_manager`,
+//!   `bench_run`, `command_screen`, `config_manager`, `engine_manager`, `examine_manager`,
+//!   `install_manager`, `logs_view`, `onboarding`, `runtime_manager`, `serve_wizard`,
+//!   `services_manager` and `update_manager`, with `model_picker` as the serve form's
+//!   sub-step.
+//! - Frame regions and modals: `header`, `footer`, `dock`, `launcher` (the pre-dashboard
+//!   screen), `menu`, `help_modal`, `warnings_modal`, `theme_picker`, `instance_detail` and
+//!   `quit_confirm`; `modal` only re-exports the modal renderers.
+//! - `tabs`: one module per tab, plus the folder-tab panel and tab geometry.
+
 pub mod approval;
 pub mod automations_manager;
 pub mod bench_run;
@@ -321,7 +344,7 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
 
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
-    // source. Centralized so the 13 managers don't each duplicate the branch.
+    // source. Centralized so the managers don't each duplicate the branch.
     if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned) {
         // A manager can point its console at a different job, or restart the
         // same one, without the overlay ever closing — so the view is

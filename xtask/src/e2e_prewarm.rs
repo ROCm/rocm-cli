@@ -7,19 +7,19 @@
 //! Nearly every GPU serve scenario points its `data/runtimes` at ONE shared,
 //! pre-warmed runtime tree (see `E2E_SHARED_RUNTIMES_DIR` and
 //! `E2eWorld::use_shared_runtimes`) so a multi-GiB `install sdk` happens once per
-//! runner instead of once per scenario. The lanes used to guard that install on
-//! directory existence alone:
+//! runner instead of once per scenario.
+//!
+//! A guard on directory existence alone, such as
 //!
 //! ```text
 //! if [ ! -d "$E2E_SHARED_RUNTIMES_DIR/registry" ]; then ... rocm install sdk ...; fi
 //! ```
 //!
-//! which never reinstalls. The tree persists on the runner's PVC, so after the
-//! first run ever the pre-warm was a permanent no-op and every lane kept serving
-//! against whatever runtime happened to be installed that day — 16 days stale on
-//! both MI300X runners when this was measured (EAI-8057). Drift between the
-//! shared tree and what a fresh install produces was therefore untested, and
-//! widened silently.
+//! never reinstalls. The tree persists on the runner's PVC, so after the first
+//! run ever that pre-warm would be a permanent no-op and every lane would keep
+//! serving against whatever runtime happened to be installed that day. Drift
+//! between the shared tree and what a fresh install produces would go untested
+//! and widen silently.
 //!
 //! This keeps the cache and invalidates it when either the channel index
 //! publishes something newer or the package composition the CLI now requires
@@ -47,6 +47,13 @@
 //! PowerShell on Strix Windows), so the decision logic would otherwise drift across
 //! copies and be untestable. Same reasoning as `e2e.rs` — the recipe belongs in
 //! one cross-platform place instead of a shell wrapper.
+//!
+//! The SDK install and `rocm update --apply` retry when the index answers with an
+//! HTTP 5xx (`retry_transient_http`). When the default engine's install refuses
+//! because vLLM has no install route for an unpinned nightly SDK
+//! (`engine_is_not_applicable`), the pre-warm writes `ENGINE_NOT_APPLICABLE_MARKER`
+//! under the runtimes directory and succeeds; the e2e suite reads that file and
+//! reports the engine's scenarios as not applicable.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};

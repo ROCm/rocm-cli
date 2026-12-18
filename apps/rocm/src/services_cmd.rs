@@ -8,12 +8,18 @@
 //! or a `[y/N]` answer at a terminal), with `finish_service_action`, which
 //! renders its result and fails a stop that could not confirm the server gone.
 //!
-//! Relocated from `main.rs`; see `docs/architecture.md`. `ServicesCommand`, the clap enum it matches on,
-//! lives in `cli.rs` with the rest of the `Command`/`Cli` definition.
-//! `main.rs`'s `dispatch()` calls `services` through the re-import
-//! `use crate::services_cmd::services;`, and `advised_commands.rs`'s test
-//! reaches the approval step as `super::service_action_approved` through a
-//! test-only re-import in `main.rs`. Both are `pub(crate)` for those callers.
+//! `service_action_approved` decides the approval: `--yes` approves, a terminal
+//! is asked `[y/N]` (default no) naming the server, engine and model, and
+//! otherwise it refuses with the command that carries `--yes`. At a terminal it
+//! reads the record as it is on disk, so an unknown id fails before the question
+//! and a no changes nothing.
+//!
+//! `ServicesCommand`, the clap enum `services` matches on, lives in
+//! `cli/subcommands.rs` with the other subcommand enums. `main.rs`'s `dispatch()`
+//! calls `services` through the re-import `use crate::services_cmd::services;`,
+//! and `advised_commands.rs`'s test reaches the approval step as
+//! `super::service_action_approved` through a test-only re-import in `main.rs`.
+//! Both are `pub(crate)` for those callers.
 //!
 //! This module reads from `services_text.rs` (the status, logs and action-result
 //! text), `service_control.rs` (the sandbox tool call), `service_records.rs`

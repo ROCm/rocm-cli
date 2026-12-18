@@ -12,9 +12,14 @@
 //! evidence available for an endpoint the registry never registered. The
 //! asking happens in `event_loop`; everything here stays I/O-free.
 //!
-//! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
-//! reducer focused. Distinct from `app/chat.rs`, which holds the chat-config
-//! and agent-factory free functions this state calls into.
+//! `refuse_dispatch_if_endpoint_down` is the one guard every site that raises the
+//! `chat_dispatch` edge goes through (`submit_chat`, the `/chat` passthrough in
+//! `app/slash.rs`, and the tool-approval follow-up in `app/tool_approval.rs`),
+//! because the drain behind that edge has no liveness check of its own.
+//!
+//! A further `impl AppState` block of the reducer in `app/mod.rs`. Distinct from
+//! `app/chat.rs`, which holds the chat-config and agent-factory free functions
+//! this state calls into.
 
 use rocm_dash_core::metrics::InstanceStatus;
 

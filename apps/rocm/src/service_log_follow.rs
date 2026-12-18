@@ -5,11 +5,6 @@
 //! The `--follow` tail behind `rocm logs --service <id> --follow` and
 //! `rocm services logs <id> --follow`.
 //!
-//! Split out of [`services_text.rs`](../services_text.rs) as a pure move when
-//! that module outgrew the file-size limit (see `docs/architecture.md`); this
-//! is the same code, not a rewrite. It is new code to begin with, not one of
-//! the clusters mechanically relocated from `main.rs`.
-//!
 //! This module owns `follow_service_logs` and the seams its tests drive
 //! (`follow_service_logs_with`, `follow_service_logs_via`, `follow_loop`), the
 //! growing-file cursor and the pieces it yields (`FollowCursor`, `LogSegment`,
@@ -32,9 +27,8 @@
 //! `render_service_logs_text` for the snapshot printed before the follow
 //! starts. Nothing in `services_text.rs` calls back into this module.
 //!
-//! The regression tests for everything above moved here with it, reaching
-//! shared fixtures (`test_paths`) through `crate::tests::` the same way the
-//! other split-out modules do.
+//! The regression tests for everything above live in this module's own
+//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`.
 
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom};

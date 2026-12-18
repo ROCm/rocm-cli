@@ -18,10 +18,13 @@
 //! `rocm_chat_tool_requested_command` turn a tool call into the argv and the
 //! one-line command it stands for.
 //!
-//! The module was relocated verbatim from `chat.rs`, whose child modules call
-//! into it and which re-exports the items other modules reach as `chat::<item>`. It calls
-//! nothing in `chat.rs` and nothing in `freeform_planner.rs`, which is what
-//! lets the planner call into it without importing `chat`.
+//! `validate_chat_tool_call` also refuses a call with a nested `arguments` field,
+//! so an approval card and the command it approves cannot read different
+//! payloads. A call the model chose gets `validate_model_chosen_*` too: no
+//! paste-unsafe or invisible character, and a `serve` held to long options, one
+//! model and a plain value alphabet. Outside its tests this module calls nothing
+//! in `chat.rs` (which re-exports its items as `chat::<item>`) or
+//! `freeform_planner.rs`, so the planner can call it without importing `chat`.
 
 use crate::rocm_argv::{
     chat_cli_arg_value, chat_cli_arg_value_checked, chat_cli_has_flag, ensure_flag,

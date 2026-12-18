@@ -4,6 +4,9 @@
 
 //! Collector traits. Impls live in `rocm-dash-collectors`.
 //! These are sync + `Send` so collector code can decide its own async/blocking strategy.
+//!
+//! Also holds the data the traits exchange, and `merge_instance`, which builds an `Instance`
+//! from a discovered service and its live sample.
 
 use thiserror::Error;
 

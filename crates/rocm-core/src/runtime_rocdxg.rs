@@ -33,6 +33,8 @@
 //! 10.2 nightly with a dangling link first on `LD_LIBRARY_PATH` showed the link
 //! tried and skipped, then exit 139 as with no link). So detection lists a
 //! dangling name like an absent one, and the install replaces it atomically.
+//! For a runtime installed earlier, `rocm examine` advises the `ln -sfn` command
+//! that [`link_command`] builds, not the install's own link step.
 //!
 //! Limits. The versioned name is the hard-coded `librocdxg.so.1`: a wheel whose
 //! soname is no longer that is neither detected nor linked, and no globbing is

@@ -23,7 +23,15 @@
 //! ss: No such file or directory` for every entry. A probe that could not be
 //! read is a [`Reading::Unread`] with its reason, never an empty list, so a
 //! missing tool is not read as "nothing is running"; other platforms report both
-//! probes unread.
+//! probes unread. Zombie processes are left out of the listing: they hold no port or
+//! device memory.
+//!
+//! [`audit_teardown_in_background`] also records, in `host-state.log` in the uploaded
+//! results, what a scenario's teardown left running (an unstopped service, a live
+//! socket or engine process, or an unread probe). It takes the snapshot on a thread of
+//! its own because the teardown is a synchronous `Drop` on the thread the whole suite is
+//! polled on; [`finish_background_audits`] waits for the threads still running when the
+//! run ends.
 
 use crate::port_block::{DEFAULT_BASE, PortBlock, UNCLAIMED_SCAN_LAST};
 use std::path::{Path, PathBuf};

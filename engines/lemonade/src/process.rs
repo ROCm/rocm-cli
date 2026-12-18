@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Running `lemond` for the Lemonade engine: spawn, the environment it and Lemonade's CLI run
+//! with, readiness and health polling, and the background relaunch of `serve-http`.
+//!
+//! `LemonadeProcessEnvironment` and `lemonade_process_environment_vars` are also what the
+//! backend test run's probe environment is built from and resolved into (see
+//! `record_backend_test_run` in the crate root). On Linux every `lemond` spawn refuses a host
+//! older than the pinned build needs; `hide_child_console_window` keeps a child's console
+//! window from opening on Windows.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, ManagedRuntimeEnvironment, RocmCliConfig, active_managed_therock_environment,

@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The vLLM service's state file and log: writing and reading its state, tailing its log, and
+//! probing its health and inference endpoint.
+//!
+//! State writes go through the shared `rocm_core` JSON state helpers (`write_json_state_file`,
+//! `merge_json_state_file`), which take the state directory's lock. This module never reaches back
+//! into `process.rs`; the `VllmRuntime`-derived fields come from `runtime.rs`.
+
 use anyhow::{Context, Result};
 use rocm_core::{
     AppPaths, format_http_base_url, openai_models_endpoint_has_model, require_nonempty,
@@ -241,13 +248,12 @@ pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
 /// and published atomically ([`rocm_core::write_json_state_file`]).
 ///
 /// [`write_running_state`] is the only caller; the terminal status is a patch
-/// ([`write_terminal_state`]). It used to be a lock-free `fs::write`, which is
-/// a problem this PR's own change made reachable: the document being written
-/// now includes a host GPU probe (`rocm_core::pinned_gpu_name`, up to seconds
-/// on Windows), and `rocmd`'s Anthropic-proxy thread — a thread of *this*
-/// process — publishes its endpoint into the same file in that window. Going
-/// through `write_json_state_file` both orders this against every merge and
-/// carries that publication through the rewrite, as `engines/lemonade`'s
+/// ([`write_terminal_state`]). The document it writes includes a host GPU
+/// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
+/// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
+/// its endpoint into the same file in that window. Going through
+/// `write_json_state_file` both orders this against every merge and carries
+/// that publication through the rewrite, as `engines/lemonade`'s
 /// `write_state` does.
 fn write_state(path: &Path, value: &Value) -> Result<()> {
     rocm_core::write_json_state_file(path, value)

@@ -5,6 +5,25 @@
 //! Spawning the detached managed engine child shared by the background and
 //! attached serve paths: process and stdio plumbing, [`ManagedLaunchReport`] and
 //! [`ManagedSpawn`], and the serialized spawn transaction itself.
+//!
+//! The startup check (`fail_if_engine_died_at_startup`, settle window
+//! `MANAGED_ENGINE_STARTUP_SETTLE`) fails a launch whose engine exited inside the
+//! window with the typed `EngineDiedAtStartup`. Its stop-or-crash verdict
+//! (`settle_startup_death`) decides the message only and writes no status,
+//! deliberately: such an engine never became ready, and `rocmd` restarts a
+//! `failed` record that carries no stop marker, so the cleanup's
+//! `mark_launch_abandoned` leaves it `stopped`. The paths that stamp `failed` are
+//! the ones where the engine had come up and then died, in `readiness.rs`,
+//! `attach.rs` and `service_control.rs`.
+//!
+//! On Windows the spawn goes through `adopt_watched_engine_spawn`, which records
+//! the engine's pid only after the check passes and reads the exit code through
+//! the process handle (`rocm_core::spawn_detached_with_log_watching_startup`)
+//! rather than re-checking a pid Windows may have reused. That spawn also attaches
+//! the child's output to the service log.
+//! `scripted_managed_engine_startup_failure` is the `e2e-test-hooks` switch that
+//! scripts a startup death, and the stand-in engine an `e2e-oom-fault-injection`
+//! build spawns for `ROCM_E2E_SIMULATE_STARTUP_EXIT` lives here too.
 
 use super::launch_recipe::RequestedRecipe;
 use super::launch_transaction::{

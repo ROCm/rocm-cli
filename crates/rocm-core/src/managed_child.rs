@@ -4,10 +4,10 @@
 
 //! Whether a managed-service child this process spawned is still running.
 //!
-//! Split out of `process.rs` rather than living beside [`process_is_running`]:
-//! that module's checks answer for *any* pid, while this one is only meaningful
-//! for a child the caller still holds, and the distinction is the whole point
-//! of the type (see its doc comment for the zombie case it exists to handle).
+//! Kept apart from `process.rs`: that module's checks answer for *any* pid, while this one is
+//! only meaningful for a child the caller still holds, and the distinction is the whole point
+//! of the type (see its doc comment for the zombie case it exists to handle). On Windows only
+//! the pid is held, so a pid the system has reused would read as the child still running.
 
 use crate::process::ProcessProbe;
 // Only the Windows arm calls it; the Unix arm reaps through the retained

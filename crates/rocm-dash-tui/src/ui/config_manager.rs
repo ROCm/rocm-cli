@@ -4,7 +4,7 @@
 
 //! Config + provider manager overlay.
 //!
-//! Folds the frozen `config_manager` and `provider_manager` into one screen:
+//! One screen for the config and the assistant providers:
 //!
 //! - **Show config** (`rocm config show`) — read-only, straight to the job-bridge.
 //! - **Enable / Disable** the selected assistant provider — mutating, routed

@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! A usable `XDG_RUNTIME_DIR` for the spawned `lemond` on Linux: the parent's own value
+//! when set, else a private directory in the home or temporary-directory tier.
+//!
+//! The tiers are those of `rocm_core::user_runtime_dir`; `child_runtime_dir_var` picks tier 2
+//! when `HOME` is non-empty and tier 3 otherwise. On Unix only tier 3, whose parent is a
+//! predictable path under the shared temporary directory, is created without following
+//! symlinks and refused when its ancestry permits another user to replace an entry.
+
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use anyhow::{anyhow, bail};

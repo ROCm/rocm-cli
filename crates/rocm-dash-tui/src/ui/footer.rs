@@ -12,8 +12,8 @@
 //! compete for, so the one key that leaves the app is never the one an
 //! overflow drops.
 //!
-//! Split out of `ui/mod.rs`; `draw_footer` returns the clickable chips so the
-//! caller can record them in `last_footer_chips` for mouse hit-testing.
+//! `draw_footer` returns the clickable chips so the caller can record them in
+//! `last_footer_chips` for mouse hit-testing.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

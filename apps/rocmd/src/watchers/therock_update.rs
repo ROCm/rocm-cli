@@ -4,6 +4,8 @@
 
 //! The `therock-update` watcher: the scheduled update check, run read-only in
 //! contained mode, and the notification it records when an update is available.
+//! The check is due every six hours (`THEROCK_UPDATE_INTERVAL_MS`). Contained mode runs
+//! only the read-only `check_updates` sandbox tool and never applies an update.
 
 use super::policy::{WatcherPolicyAction, queue_proposal, watcher_policy_action};
 use anyhow::{Context, Result, bail};

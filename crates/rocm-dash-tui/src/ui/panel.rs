@@ -22,6 +22,8 @@
 //! A bordered, titled box is drawn with [`bento`], or [`popup`] for an overlay,
 //! rather than an inline `Block::default()`.
 //!
+//! The scrollbars (`vertical_scrollbar`, `horizontal_scrollbar`) live here as well.
+//!
 //! Popup geometry and framing live here too, beside [`popup`]: [`centered_rect`]
 //! (with [`centered_width`]), [`draw_popup_frame`] and [`grey_overlay`], shared by
 //! `ui/approval.rs`, `ui/job_console.rs` and the other overlays, and by the

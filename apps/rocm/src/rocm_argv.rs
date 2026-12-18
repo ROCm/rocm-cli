@@ -12,10 +12,9 @@
 //!
 //! A leaf module whose only `crate::` dependency is the leaf `shell_quote.rs`:
 //! `chat.rs`, `tool_policy.rs` and `freeform_planner.rs` all call into it, so
-//! the planner does not have to import `chat` for these helpers. They were
-//! relocated from `chat.rs` and `freeform_planner.rs`, which re-export the
-//! items other modules still reach as `chat::ensure_flag` and
-//! `freeform_planner::format_structured_tool_call`.
+//! the planner does not have to import `chat` for these helpers. `chat.rs`
+//! re-exports `ensure_flag` and `freeform_planner.rs` re-exports
+//! `format_structured_tool_call`, so other modules reach them under either name.
 
 use crate::shell_quote::shell_quote;
 use anyhow::{Result, bail};

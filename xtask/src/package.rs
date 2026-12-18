@@ -4,9 +4,7 @@
 
 //! Build a release distribution bundle in pure Rust.
 //!
-//! Produces the same external artifact contract the former
-//! `scripts/package-{linux,windows}-release` scripts did, from one
-//! cross-platform command:
+//! Produces the release artifacts from one cross-platform command:
 //!
 //! * a top-level `<dist>/` directory holding `bin/rocm[.exe]`, `bin/rocmd[.exe]`,
 //!   `README.md`, `LICENSE.TXT`, `THIRD_PARTY_NOTICES.txt`, and the platform
@@ -17,11 +15,14 @@
 //!   (`<lowercase-hex>  <archive-file-name>`, two spaces);
 //! * a detached `<archive>.sig` when a signing key is configured.
 //!
-//! Signing inputs come from the environment for parity with the old scripts:
+//! Signing inputs come from the environment:
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PATH` (a PEM file) or
 //! `ROCM_CLI_SIGNING_PRIVATE_KEY_PEM` (an inline PEM). Set
 //! `ROCM_CLI_REQUIRE_SIGNATURE` to a truthy value to fail unless a key is
 //! configured and a signature is produced.
+//!
+//! `write_checksum` is the one sidecar writer: `wheel.rs` calls it for the wheel's
+//! `.sha256` too.
 
 use std::fs;
 use std::path::{Path, PathBuf};

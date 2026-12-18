@@ -22,6 +22,9 @@
 //! trait with a scripted stand-in, and [`tailnet`]/[`publish`] parsing is pure,
 //! so the flows below are unit tests with no network, no SSH server, and no
 //! tailnet.
+//!
+//! This module owns the `rocm remote` command enum, [`RemoteCommand`], and its dispatch,
+//! [`run`]; `main.rs` only hands the parsed command over.
 
 use std::fmt::Write as _;
 

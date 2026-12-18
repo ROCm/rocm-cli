@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The checks that apply on WSL2 only.
+//! The checks that apply on WSL only: the GPU device the distro is given, the DXCore
+//! handoff, the ROCDXG userspace, the distro floor, the Windows host driver, and a
+//! distro still running under WSL 1.
 
 use super::scoring::{KEYWORDS_WSL_LOADER, KEYWORDS_WSL_NO_DEVICE, finalize, keyword_score, zero};
 use super::{Diagnosis, Fix};

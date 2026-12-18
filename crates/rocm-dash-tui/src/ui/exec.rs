@@ -9,6 +9,7 @@
 //! lives here once instead of being re-implemented per screen. That includes
 //! the `rocm runtimes adopt` argv: the runtime manager and the onboarding
 //! wizard both stage it for approval, so [`adopt_args`] builds it for both.
+//! [`display_args`] quotes an argv for the approval preview so it reads back as that argv.
 
 use std::path::Path;
 

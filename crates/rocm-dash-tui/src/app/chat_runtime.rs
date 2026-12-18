@@ -4,20 +4,22 @@
 
 //! The live chat backend the tick loop owns: which [`AgentClient`] answers the
 //! next chat turn, and the snapshot of the auto-detected local one that
-//! `/provider local` restores. Split out of `app/event_loop.rs`, where the two
-//! were loop locals threaded through the startup block and three drains.
+//! `/provider local` restores.
 //!
 //! [`ChatRuntime::start`] resolves the backend once before the first frame, and
 //! one `drain_*` method per one-shot edge on `AppState` (`provider_switch`,
 //! `chat_endpoint_rebuild`, `chat_dispatch`) consumes that edge. The detect and
-//! persist edges do not touch the backend and stay in `event_loop`.
+//! persist edges do not touch the backend and stay in `event_loop`. A drain that
+//! reverts a failed switch or rebuild also owns the liveness bookkeeping the
+//! revert implies: `forget_chat_probe()` for the endpoint it left, and
+//! `on_local_provider_restored()` when the revert lands back on `Local`, which
+//! nothing else would ask for.
 //!
 //! [`chat_error_message`] sits on the dispatch edge: it turns a failed round
 //! trip into the line the transcript shows, logging the raw body and showing
 //! the plain-language rewrite [`rocm_dash_core::chat_error`] decides on, and
 //! leaving every other error as it is. The rewrite itself lives in that leaf
-//! crate because the `rocm` CLI's chat funnels apply the same one
-//! (ROCMAI-1407).
+//! crate because the `rocm` CLI's chat funnels apply the same one.
 
 use tokio::sync::mpsc;
 

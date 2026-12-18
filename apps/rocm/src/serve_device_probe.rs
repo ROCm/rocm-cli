@@ -4,11 +4,10 @@
 
 //! What `rocm serve`'s summary reads from the engine, and when it may spend a probe.
 //!
-//! The device row is one decision, lifted out of `serve_cmd.rs` so that file stays
-//! inside the module-size limit. It is a pure predicate over what the launch report
-//! says happened, which is also what makes the cost — not just the rendered row —
-//! assertable without a running engine. The `backend ROCm` row beside it reads the
-//! service's record and spends no probe.
+//! The device row is one decision, kept apart from `serve_cmd.rs`. It is a pure
+//! predicate over what the launch report says happened, which is also what makes
+//! the cost, not just the rendered row, assertable without a running engine. The
+//! `backend ROCm` row beside it reads the service's record and spends no probe.
 
 /// Whether the deployment summary may spend a device probe, given what the
 /// launch report says happened.
@@ -39,8 +38,7 @@ pub(crate) fn serve_device_probe_opens<T>(
 /// The `device:` row for a launch this command just performed.
 ///
 /// Pairs [`serve_device_probe_opens`]'s gate with the probe it gates, so
-/// `serve_cmd.rs` carries the call rather than the reasoning — the same
-/// module-size pressure this file was split out for.
+/// `serve_cmd.rs` carries the call rather than the reasoning.
 ///
 /// Reads what the engine actually selected rather than guessing from the
 /// pre-launch GPU plan: that plan's `gpu_indices` can be empty for a

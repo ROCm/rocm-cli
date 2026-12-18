@@ -38,7 +38,7 @@
 //! start of stdout.
 //!
 //! The request and the child's lifetime are not bounded by a timeout: an engine
-//! install legitimately runs for minutes, and no caller has ever set one. That
+//! install legitimately runs for minutes, and no caller sets one. That
 //! holds for the `capabilities` child that goes before an `install` or a
 //! `launch` too, so those requests wait, unbounded, on two children in turn.
 //!
@@ -46,9 +46,7 @@
 //! limit rather than an oversight. The answer is read to the end of the child's
 //! stdout, and the stderr collector is joined, so an engine that leaves a
 //! grandchild holding either pipe open makes the request wait for that grandchild
-//! to exit. Both clients this one replaces behaved the same way (`rocm` read
-//! stdout to the end then joined its stderr thread; `rocmd` used
-//! `wait_with_output`). The `capabilities` check before an `install` or a
+//! to exit. The `capabilities` check before an `install` or a
 //! `launch` is a second child exposed to the same wait, so an engine that
 //! leaves a grandchild holding a pipe can hang the check as well as the
 //! request; the daemon is long lived and a hung request holds its caller.

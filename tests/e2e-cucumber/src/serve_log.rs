@@ -26,12 +26,19 @@
 //!   backend and device it chose), and the temp directory holding the original is
 //!   deleted with the scenario.
 //!
-//! The file also holds the loopback-port probing the harness uses when a fixed
-//! port is not usable: [`port_is_bindable`] (does a bind succeed),
-//! [`wait_for_port_usable`] (poll until it does, or report who holds it),
-//! [`kill_listeners_on_port_async`] (the bounded kill that wait retries with) and
-//! [`port_holders`] / [`port_holders_async`] / [`probe_text`] (the holder listing
-//! a failure quotes). The serve steps call all but the listing; `http_server.rs`
+//! Two more readers live here. [`reported_endpoint`] reads the endpoint a serve
+//! printed (its piped `endpoint:` row or its interactive summary table's
+//! `endpoint` row), so a step probes where the serve went rather than a fixed
+//! port. [`chat_failure_evidence`] attaches the service log tail and archive and
+//! the router's `/health` to a chat that never completed.
+//!
+//! The file also holds the loopback-port probing the harness uses when its serve
+//! port (the first port of its block, 11435 when the lane has none) is not usable:
+//! [`port_is_bindable`] (does a bind succeed), [`wait_for_port_usable`] (poll
+//! until it does, or report who holds it), [`kill_listeners_on_port_async`] (the
+//! bounded kill that wait retries with) and [`port_holders`] /
+//! [`port_holders_async`] / [`probe_text`] (the holder listing a failure
+//! quotes). The serve steps call all but the listing; `http_server.rs`
 //! calls only [`port_holders_async`], from the bind-failure path of its in-process
 //! test servers, which is not a serve step.
 

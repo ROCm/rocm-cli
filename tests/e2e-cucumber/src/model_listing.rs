@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Whether the model a scenario waits for is loaded, as a server's `/v1/models` and
+//! `/v1/health` bodies report it.
+//!
+//! The serve-readiness poll in `tests/e2e/serving_steps.rs` asks [`listing_has_loaded_model`]
+//! first and then [`health_confirms_loaded`]. The decisions over a response body are pure
+//! functions (only the health fetch does I/O), so they have unit tests that need no server.
+
 use std::time::Duration;
 
 use serde_json::Value;

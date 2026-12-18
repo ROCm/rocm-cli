@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The vLLM install handler: installs vLLM through `uv` by the static-pin or the ROCm 10.x
+//! discovery route, then checks tensorizer and the `flash-attn` wheel. It reads `wheel_builds.rs`
+//! (route choice), `discover_builds.rs` and `repair.rs`; none of them imports this module.
+
 use anyhow::{Context, Result, anyhow, bail};
 use rocm_core::{
     AppPaths, TENSORIZER_PYTHON314_FIX, command_failure_detail, ensure_uv_binary,

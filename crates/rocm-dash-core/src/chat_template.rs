@@ -5,12 +5,10 @@
 //! Chat-template defaults a locally served model needs on an
 //! OpenAI-compatible chat request. Pure: a decision over a model id, no I/O.
 //!
-//! Two front ends send that request — the `rocm` CLI's local chat provider and
-//! the dashboard's chat client — and both must decide this the same way. They
-//! did not: the CLI turned hybrid thinking off while the dashboard left it on,
-//! so the same locally served model answered in one and reasoned past the
-//! request deadline in the other. The rule therefore lives here, in the leaf
-//! crate both already depend on, as one copy with one set of tests.
+//! Two front ends send that request and must decide this the same way: the `rocm` CLI's local
+//! chat provider (`providers/wire.rs`) and the dashboard's chat client (`agent/clients.rs` in
+//! `rocm-dash-tui`). The rule lives here, in the leaf crate both already depend on, as one copy
+//! with one set of tests.
 
 /// Whether a locally served `model` should have its chat template's hybrid
 /// "thinking" mode turned off — i.e. whether the request body needs

@@ -9,6 +9,10 @@
 //! the built-in watcher catalog, `BuiltinWatcherSpec`/`builtin_watcher(s)`,
 //! whose entries carry a default `WatcherMode`), and the rocm-dash dashboard
 //! sub-config (daemon + TUI), including its one-shot legacy-TOML migration.
+//!
+//! Production code changes `config.json` only under [`ConfigLock`], taken with
+//! `RocmCliConfig::update` or `RocmCliConfig::lock`. This module imports nothing
+//! from `automation.rs`, which reads `WatcherMode` from here.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

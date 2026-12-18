@@ -5,10 +5,9 @@
 //! The quit-confirm prompt's content: the title, the body listing what is still
 //! being served, and the optional "press s" stop hint.
 //!
-//! Split out of `ui/mod.rs`. `quit_confirm_request` is re-exported from
-//! `ui/mod.rs`, so the pre-dashboard launcher's `crate::ui::quit_confirm_request`
-//! path is unchanged. The gates that decide whether the prompt opens at all live
-//! in `app/quit_confirm.rs`.
+//! `quit_confirm_request` is re-exported from `ui/mod.rs`, so the pre-dashboard launcher
+//! and the dashboard both build the prompt through `crate::ui::quit_confirm_request`. The
+//! gates that decide whether the prompt opens at all live in `app/quit_confirm.rs`.
 
 use crate::app::AppState;
 use crate::ui::{approval, exec, format};

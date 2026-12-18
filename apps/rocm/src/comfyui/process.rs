@@ -13,6 +13,12 @@
 //! [`running_advice`]) tell a running, a still-loading and a stopped ComfyUI
 //! apart. The saved state itself, and the types in it, stay in the parent
 //! module.
+//!
+//! Over a saved state that cannot be parsed, `stop` stops no process: it checks only
+//! ComfyUI's default address, and moves the state aside when nothing answers there but
+//! keeps it and fails when something does. On Windows a process listing that does not
+//! finish counts as the process running, so `stop` tries to end it rather than dropping
+//! the record of one that may still run.
 
 use super::runtime_env::{
     apply_runtime_environment, runtime_environment_assignments, runtime_environment_for_manifest,

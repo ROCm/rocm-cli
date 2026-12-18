@@ -11,13 +11,15 @@
 //! setup registration first; `rocm comfyui install` and the engine paths both
 //! ask it and each words the zero and several cases itself.
 //!
-//! The rest was relocated from `runtimes_cmd.rs` with no behavior change. `runtimes_cmd.rs`
-//! calls into this module for `rocm runtimes import` and `rocm runtimes adopt`,
+//! `runtimes_cmd.rs` calls into this module for `rocm runtimes import` and
+//! `rocm runtimes adopt`,
 //! and re-exports `newest_installed_runtime_manifest`,
 //! `recover_setup_runtime_registration` and `setup_runtime_paths` for the
 //! modules that import them from there. The path comparison both adopt and
 //! uninstall need lives in `runtime_registry.rs`, so this module does not
-//! depend on `runtimes_cmd.rs`.
+//! depend on `runtimes_cmd.rs` in production code. The dashboard builds its own
+//! `rocm runtimes adopt --python` argv, and its interpreter path is held to the one
+//! `rocm-core` lays out by `dash_adopt_python_is_the_path_rocm_core_lays_out`.
 
 use std::fs;
 use std::path::{Path, PathBuf};

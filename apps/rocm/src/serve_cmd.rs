@@ -12,38 +12,35 @@
 //! *decided* in `service_launch/launch_recipe.rs`, under the launch lock, from the
 //! services the launch transaction finds there.
 //!
-//! Originally a mechanical relocation from `main.rs` with no behavior change —
-//! the `dispatch()` call site stays byte-identical (`serve(ServeArgs { .. })`,
-//! re-imported via `use crate::serve_cmd::{ServeArgs, serve};`; `model_fit.rs`'s
-//! `assess_model_for_host` calls `select_serve_engine`, now in
-//! `serve_engine_select.rs`, directly).
-//! `Cli` is not referenced from this file; `DevicePolicyArg` (part of the clap arg tree)
-//! is, via `use crate::DevicePolicyArg`.
+//! `main.rs`'s `dispatch()` calls `serve(ServeArgs { .. })`, re-imported via
+//! `use crate::serve_cmd::{ServeArgs, serve};`. `Cli` is not referenced from this
+//! file; `DevicePolicyArg` (part of the clap arg tree) is, via `use crate::DevicePolicyArg`.
 //!
-//! That "no behavior change" describes the move itself, not the file's history
-//! since: EAI-8059 added the model-keyed reuse pre-gate below, which is new
-//! serve behaviour and the one thing that can run ahead of the no-usable-GPU
-//! bail. Read the comment at the pre-gate, not this paragraph, for what the
-//! serve path does today.
+//! Before launching, `serve()` prints the `runtime_advisory.rs` warning to stderr
+//! (`advise_serve`, the one call this file makes into that module). Ahead of the
+//! no-usable-GPU bail it runs a model-keyed reuse pre-gate (`reuse_pregate_opens`);
+//! the comment on that function says when it may probe, and the comment at its call
+//! site says what the serve path does today.
 //!
-//! `collect_serve_notes`, the GPU/device warnings folded into the interactive
-//! summary, was relocated here from `main.rs` verbatim, with its two tests and
-//! their `vram`/`host_gpu` fixtures; `serve` is its only production caller.
-//! `detect_gpu_count`, `gpu_vram_usage`,
-//! `parse_device_policy`, `parse_gpu_selection`,
-//! `select_gpu_indices_under_launch_lock`, `serve_gpu_low_memory_warning`,
-//! and `validate_pinned_gpu_index` moved out of `main.rs` into
-//! `gpu_policy.rs`; `resolve_engine_selection` and
-//! `validate_engine_selection_runtime` moved out of `main.rs` into
-//! `engine_runtime_select.rs`; this file's `use`
-//! list below points to both now instead of at the crate root. The
-//! managed-service-spawning tail this file calls into — `start_managed_service`,
-//! `run_attached_service`, `resolve_endpoint_auth`,
-//! `ensure_public_bind_engine_supported`,
-//! `drop_orphaned_endpoint_key_on_already_running`, `print_managed_launch_plain`,
-//! `validate_bind_host`, `ensure_background_helper_running_quiet` — was relocated
-//! to `service_launch.rs`, along with its test module;
-//! this file's `use` list below points there now instead of at the crate root.
+//! `collect_serve_notes` folds the GPU and device warnings into the interactive
+//! summary; `serve` is its only production caller. The interactive startup wait is
+//! split across modules: `serve_progress.rs` decides when the wait stops, and
+//! this file picks the policy (`ServeStartupPolicy::for_background_serve`), draws the
+//! view on the spinner, and starts supervision (`supervise_after_launch_error`) only
+//! after a stop that left the server running.
+//!
+//! The GPU selection helpers (`detect_gpu_count`, `gpu_vram_usage`,
+//! `parse_device_policy`, `parse_gpu_selection`, `select_gpu_indices_under_launch_lock`,
+//! `serve_gpu_low_memory_warning`, `validate_pinned_gpu_index`) live in `gpu_policy.rs`;
+//! `resolve_engine_selection` and `validate_engine_selection_runtime` live in
+//! `engine_runtime_select.rs`; engine selection (`select_serve_engine`) lives in
+//! `serve_engine_select.rs`, which `model_fit.rs`'s `assess_model_for_host` also calls
+//! directly. The managed-service-spawning tail this file calls into
+//! (`start_managed_service`, `run_attached_service`, `resolve_endpoint_auth`,
+//! `ensure_public_bind_engine_supported`, `drop_orphaned_endpoint_key_on_already_running`,
+//! `print_managed_launch_plain`, `validate_bind_host`,
+//! `ensure_background_helper_running_quiet`) lives under `service_launch/` and is
+//! reached through `service_launch.rs`'s re-exports.
 
 use anyhow::{Result, bail};
 use rocm_core::{

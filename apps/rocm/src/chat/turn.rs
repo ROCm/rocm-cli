@@ -11,6 +11,9 @@
 //! the bridge, summarizes their output, and renders the transcript
 //! (`append_chat_tool_results`, the `local_*` and display-label helpers). It
 //! owns the turn's result types, `ChatPromptResult` and `ChatToolRunResult`.
+//! Every untrusted piece (the reply, the model name, each tool result) is
+//! sanitized where it is composed with the CLI's own lines, and the whole rendered
+//! turn once more by `sanitize_chat_prompt_result`.
 //!
 //! A child of the `chat` module and the top of its call graph: it calls into
 //! the prompt-intent heuristics (`chat/intent.rs`), the MCP bridge

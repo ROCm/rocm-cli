@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Exponential backoff helper for reconnect loops. Ported from ctux pattern.
+//! `Backoff`: the exponential delay `client.rs` sleeps between connection attempts.
 
 use std::time::Duration;
 

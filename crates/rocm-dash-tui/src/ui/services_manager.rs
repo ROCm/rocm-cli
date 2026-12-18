@@ -6,8 +6,8 @@
 //!
 //! It lists the managed inference services the daemon surfaces (model · port ·
 //! status · live `gen_tps`, or the last request's rate) and runs stop/restart
-//! **through the approval gate and the job-bridge** — never inline. The serve wizard and the engine manager
-//! follow the same pattern.
+//! **through the approval gate and the job-bridge** — never inline. The serve wizard and
+//! the engine manager follow the same pattern.
 //!
 //! Mutating actions invoke the CLI (`rocm services stop|restart <id> --yes`) as
 //! a background job; the approval *decision* is the user's, captured by the

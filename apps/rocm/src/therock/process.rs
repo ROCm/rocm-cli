@@ -7,6 +7,10 @@
 //! bounded waits, the progress-line output with its `--json` suppression
 //! guard, and unpacking the SDK tarball.
 //!
+//! A Python probe that outlives its deadline (`PYTHON_METADATA_PROBE_TIMEOUT`,
+//! `RUNTIME_DEVICE_PROBE_TIMEOUT`) is an error from
+//! `capture_python_stdout_with_env`, never an empty answer.
+//!
 //! Depends on the sibling `io` module for scratch directories; nothing in
 //! `io` depends on this one.
 

@@ -13,10 +13,12 @@
 //! GPU lane runs no scenarios on it (the nightly queue lanes did exactly that on
 //! the 10.3.0a nightly SDKs).
 //!
-//! The tables are read from the engine's own source, so this cannot drift from
-//! them, and the row matching is the engine's: a discovery row matches on
-//! `major.minor`, a static pin on `major.minor.patch`, both ignoring any
-//! `aYYYYMMDD` suffix. It is stricter than the engine in one place on purpose: a
+//! The tables are read from the engine's own source, above each file's test module so a
+//! test fixture cannot count as a route, so this cannot drift from them, and the row
+//! matching is the engine's: a version is read by `rocm_release_triple`, as the engine
+//! reads it, a discovery row matches on `major.minor`, a static pin on
+//! `major.minor.patch`, both ignoring any `aYYYYMMDD` suffix. It is stricter than the
+//! engine in one place on purpose: a
 //! version with no row whose major has no discovery row makes the engine fall
 //! back to the default static pin (a ROCm 7.2.3 vLLM wheel) rather than refuse,
 //! and this reports that too, because that wheel is not built for the SDK.

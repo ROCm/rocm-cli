@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Small UI helpers shared across tabs.
+//!
+//! Includes the append-only text-field edit (`apply_char_key`, `apply_char_key_filtered`)
+//! that form key handlers use, and `shortcut_key`, which folds a letter's case so shortcuts
+//! fire with Caps Lock on.
 
 use crossterm::event::KeyCode;
 use ratatui::style::Style;

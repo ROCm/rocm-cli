@@ -7,7 +7,8 @@
 //! The layout mirrors what the Lemonade engine searches when it serves a model
 //! directly: `bin/llamacpp/<backend dir>/llama-server` under the runtime
 //! directory, either flat or one build-numbered subdirectory down. The `rocm`
-//! backend is a family of directory names; Vulkan never crosses over to ROCm.
+//! backend is a family of directory names; Vulkan never crosses over to ROCm. A CPU or
+//! unknown backend is rejected, not reported as nothing to find.
 
 use std::path::{Path, PathBuf};
 

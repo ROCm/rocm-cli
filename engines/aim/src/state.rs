@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Service state file I/O and the healthcheck, endpoint and logs protocol answers.
+//!
+//! Also holds the model name the container actually serves (`served_model_id`) and `endpoint_url`,
+//! the `/v1` base URL for a host and port. This module uses no `process` item: `process` imports
+//! it, not the reverse.
+
 use anyhow::{Context, Result};
 use rocm_core::{AppPaths, openai_models_endpoint_has_model, require_nonempty};
 use rocm_engine_protocol::{
@@ -281,9 +287,8 @@ pub(crate) fn read_status(state_path: &Path) -> Option<String> {
 /// inference-verification latch and `rocmd`'s Anthropic-endpoint publish take,
 /// so no writer drops a key another writer recorded.
 ///
-/// It used to read, patch and `fs::write` with no lock at all, which could
-/// drop either of those. A state file that is empty, torn or not a JSON object
-/// is now an error and left as it was, rather than replaced wholesale.
+/// A state file that is empty, torn or not a JSON object is an error and is
+/// left as it was, rather than replaced wholesale.
 fn merge_state_field(state_path: &Path, key: &str, value: Value) -> Result<()> {
     rocm_core::merge_json_state_file(state_path, &json!({ key: value }))
 }
@@ -308,14 +313,13 @@ pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
 /// and published atomically ([`rocm_core::write_json_state_file`]).
 ///
 /// [`write_running_state`] is the only caller; the status writers patch
-/// ([`merge_state_field`]) instead. It used to be a lock-free `fs::write`,
-/// which is a problem this PR's own change made reachable: the document being
-/// written now includes a host GPU probe (`rocm_core::pinned_gpu_name`, up to
-/// seconds on Windows), and `rocmd`'s Anthropic-proxy thread — a thread of
-/// *this* process — publishes its endpoint into the same file in that window.
-/// Going through `write_json_state_file` both orders this against every merge
-/// and carries that publication through the rewrite, the way
-/// `engines/lemonade`'s `write_state` does.
+/// ([`merge_state_field`]) instead. The document it writes includes a host GPU
+/// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
+/// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
+/// its endpoint into the same file in that window. Going through
+/// `write_json_state_file` both orders this against every merge and carries
+/// that publication through the rewrite, the way `engines/lemonade`'s
+/// `write_state` does.
 fn write_state(path: &Path, value: &Value) -> Result<()> {
     rocm_core::write_json_state_file(path, value)
 }

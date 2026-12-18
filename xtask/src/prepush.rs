@@ -5,8 +5,8 @@
 //! `cargo xtask pre-push-check`: the three cargo steps of the pre-push hook
 //! (`clippy`, `clippy-e2e`, `test`), narrowed to the crates the push affects.
 //!
-//! Each step used to lint or test the whole workspace whatever the push
-//! contained, so a one-file change in a leaf crate paid for every crate. The
+//! Running each step over the whole workspace whatever the push contained would
+//! make a one-file change in a leaf crate pay for every crate. The
 //! selection is the one CI uses ([`affected::select_with_readers`]): the crates
 //! whose files changed plus every crate that transitively depends on them, with
 //! a fall back to the whole workspace for anything that cannot be attributed to
@@ -24,10 +24,10 @@
 //!
 //! **Fail safe.** Whenever the affected set cannot be determined (`git diff`
 //! fails because the base is not fetched, `cargo metadata` fails, the range lists
-//! no changed files at all, ...) the step runs over the whole workspace, as it
-//! did before, and says why. A step is skipped only when the selection is known
-//! and contains nothing for that step to check, and it prints the reason then
-//! too.
+//! no changed files at all, ...) the step runs over the whole workspace, as an
+//! unnarrowed step would, and says why. A step is skipped only when the selection
+//! is known and contains nothing for that step to check, and it prints the reason
+//! then too.
 //!
 //! The range comes from the refs prek exports to a pre-push hook:
 //! `PRE_COMMIT_FROM_REF` is the commit the remote already has (the remote

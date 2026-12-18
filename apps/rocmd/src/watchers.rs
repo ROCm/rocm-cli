@@ -2,6 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Root of the built-in watchers: the registry (`reconcile_watcher_snapshots`) and the
+//! event collector and dispatcher (`evaluate_watchers`) that route each event to its
+//! watcher's handler.
+//!
+//! A watcher child module imports no sibling watcher except `policy`, and the
+//! thermal-protect watcher, which also reads `gpu_metrics`'s interval and thresholds.
+//! This root re-exports `stop_requested` and `find_recoverable_service` from
+//! `server_recover`; neither is test-only (`supervise.rs` uses `stop_requested` in
+//! production code, and this module calls `find_recoverable_service`).
+
 use anyhow::Result;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, AutomationTriggerEvent, CodexBridgeGpuSnapshot,

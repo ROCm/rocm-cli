@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The foreground `rocmd run` loop (`run_daemon`) and `rocmd status` (`print_status`).
+//!
+//! Each tick the loop re-reads the config, evaluates the watchers and writes the runtime state.
+//! Events from the local webhook source go through the same watcher policy. The loop stops on a
+//! signal, or once no automation watcher is enabled; that exit is confirmed under the autostart
+//! lock, so a concurrent `automations enable` either keeps the loop up or finds it stopped and
+//! starts a fresh one. `LoopHooks` holds the seams the loop's tests use in place of a real
+//! clock and signal.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AutomationRuntimeState, RocmCliConfig, WatcherRuntimeSnapshot, builtin_watchers,

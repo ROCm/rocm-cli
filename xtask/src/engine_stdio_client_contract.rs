@@ -5,13 +5,13 @@
 //! Static contract test: only the shared client may send an engine child its
 //! request.
 //!
-//! `rocm` and `rocmd` used to carry their own copies of the JSON-over-stdio
-//! request to an engine process, and the two drifted (different environment,
-//! different treatment of a failing exit, a SIGPIPE guard in only one). The
-//! single client in `crates/rocm-engine-protocol/src/stdio_client.rs` replaced
-//! both. The behavioural tests of that client and of each caller catch a copy
-//! that *behaves* differently; none of them can see that a second copy exists,
-//! because the regression is a new function nobody calls from a test.
+//! The single client in `crates/rocm-engine-protocol/src/stdio_client.rs` serves
+//! both `rocm` and `rocmd`. Two copies of the JSON-over-stdio request to an engine
+//! process would drift (different environment, different treatment of a failing
+//! exit, a SIGPIPE guard in only one). The behavioural tests of that client and of
+//! each caller catch a copy that *behaves* differently; none of them can see that
+//! a second copy exists, because the regression is a new function nobody calls
+//! from a test.
 //!
 //! So this guard is on the ingredient. A client has to put a request on a
 //! child's stdin, which takes a piped stdin, and the request is an engine

@@ -12,12 +12,10 @@
 //! service half of the activation report, and — behind `--restart-services
 //! --yes` — moves the stale ones onto the new runtime.
 //!
-//! Full domain extraction per `docs/architecture.md`: this file owns
-//! [`ServiceRuntimeState`], [`RuntimeServiceEntry`], [`FailedServiceRestart`],
-//! [`RuntimeServiceReconciliation`] and [`ServiceRuntimePin`]. `RuntimesCommand`
-//! lives in `cli.rs` (part of the `Command`/`Cli` clap definition); `fn
-//! runtimes()` itself lives in `runtimes_cmd.rs`, which calls back into this
-//! file via `crate::runtime_services`.
+//! This file owns [`ServiceRuntimeState`], [`RuntimeServiceEntry`],
+//! [`FailedServiceRestart`], [`RuntimeServiceReconciliation`] and
+//! [`ServiceRuntimePin`]. `fn runtimes()` itself lives in `runtimes_cmd.rs`, which
+//! calls into this file via `crate::runtime_services`.
 
 use std::fmt::Write as _;
 

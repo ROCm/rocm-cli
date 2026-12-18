@@ -4,20 +4,17 @@
 
 //! `rocm engines` command handlers.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change — the
-//! `dispatch()` call site stays byte-identical (`engines(command)`,
-//! re-imported via `use crate::engines_cmd::engines;`). `EnginesCommand`
-//! lives in `cli.rs` and is reached via `use crate::EnginesCommand`, a
-//! re-import in `main.rs`;
-//! `Cli` is not referenced from this file.
+//! `engines` is `pub(crate)` for `dispatch()` in `main.rs`; `EnginesCommand` is
+//! defined in `cli/subcommands.rs`.
 //!
 //! Which runtime an engine installs into and where its environment lives is
 //! answered in `engine_install_env.rs`, which this module imports from;
 //! `runtime_install_finalize.rs` imports from it too, so neither of the two
-//! imports the other for those helpers. `ensure_self_managed_engine_ready` and
-//! `env_root_for_service` stay here and are `pub(crate)` for their callers in
-//! other modules. `render_engine_inventory_text` is `pub(crate)` too, but is
-//! called only from `engines()` in this file.
+//! imports the other for those helpers. `ensure_self_managed_engine_ready` (the
+//! readiness check `serve_cmd.rs` runs for a self-managed engine) and
+//! `env_root_for_service` (used by `service_control.rs`) stay here and are
+//! `pub(crate)` for their callers in other modules. `render_engine_inventory_text`
+//! is `pub(crate)` too, but is called only from `engines()` in this file.
 
 use std::fs;
 use std::path::{Path, PathBuf};

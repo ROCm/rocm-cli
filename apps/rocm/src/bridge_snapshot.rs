@@ -8,17 +8,13 @@
 //! `build_codex_bridge_gpu_snapshot` builds its GPU part, and
 //! `builtin_codex_bridge_engine_inventory` its engine list, which it derives
 //! from `main.rs`'s `engine_inventory`, the single table of built-in engine
-//! ids and summaries that `rocm examine`, `rocm update` and the `main.rs`
-//! test checking `--engine`'s help reads too.
+//! ids and summaries that `rocm examine`, `rocm update` and the `cli.rs` test
+//! checking `serve --engine`'s help read too.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `dispatch()`'s `InternalBridgeSnapshot` arm calls
-//! `build_codex_bridge_snapshot` through a re-import in `main.rs`, and
-//! `chat/mcp_bridge.rs`'s internal MCP tools (`bridge_snapshot`, `gpu_snapshot` and
-//! `engines`) reach `build_codex_bridge_snapshot`,
-//! `build_codex_bridge_gpu_snapshot` and `builtin_codex_bridge_engine_inventory`
-//! as `crate::<name>` through the same re-import, so those three are
-//! `pub(crate)`.
+//! `dispatch()`'s `InternalBridgeSnapshot` arm calls `build_codex_bridge_snapshot`
+//! through a re-import in `main.rs`, and `chat/mcp_bridge.rs`'s internal MCP tools
+//! (`bridge_snapshot`, `gpu_snapshot` and `engines`) reach the three
+//! `pub(crate)` builders as `crate::<name>` through the same re-import.
 
 use anyhow::Result;
 use rocm_core::{

@@ -9,9 +9,13 @@
 //! of an endpoint already in use ([`endpoint_answers`]), and the config
 //! persistence for an accepted endpoint ([`persist_chat_endpoint`] +
 //! [`config_with_chat`]).
-//! Split out of `app/mod.rs` to keep the core reducer focused. The one
-//! reducer method here, [`AppState::set_chat_config`], lives with the rest of
-//! the chat-backend resolution group it configures.
+//!
+//! The `/v1/models` request behind both the liveness question and the model
+//! discovery never follows redirects: a 3xx is an answer like any other, and following one is
+//! the one way a request aimed at loopback could leave this machine.
+//!
+//! The one reducer method here, [`AppState::set_chat_config`], lives with the
+//! rest of the chat-backend resolution group it configures.
 
 use tokio::sync::mpsc;
 

@@ -2,7 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! NDJSON framing helpers.
+//! NDJSON framing for the daemon's socket: `write_line` and `read_line`.
+//!
+//! The TUI's `transport.rs` holds a copy of the same two functions, because `rocm-dash-tui` does
+//! not depend on this crate; a framing change must be made in both.
 
 use std::io;
 

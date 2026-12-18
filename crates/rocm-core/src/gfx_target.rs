@@ -10,6 +10,10 @@
 //! decoding the kernel's gfx-target version. [`crate::host_gpu`] feeds these
 //! the strings its probes read, and [`crate::managed_runtime`] reads the family
 //! mapping from here.
+//!
+//! It also holds the `GpuSupportLevel` classifier (`gpu_support_level` and its helpers
+//! for a host or examine summary) and the shared Vulkan-only claim text. `rocm examine`,
+//! `rocm install sdk` and the engine notes render one support claim from them.
 
 use crate::host_gpu::HostGpuSummary;
 

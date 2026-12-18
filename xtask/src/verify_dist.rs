@@ -47,14 +47,14 @@
 //!   rejected (the invariant in [`crate::verify_dist_archive`]): a tar or zip name
 //!   that is not valid UTF-8 or holds a NUL, and a zip name that is neither ASCII
 //!   nor flagged UTF-8, ends in a backslash, or belongs to an entry with a Unicode
-//!   Path extra field. The gate used to judge a lossy or differently decoded copy,
-//!   so it accepted a bundle split across two roots that differ in a non-UTF-8
-//!   byte and a zip name repeated after a NUL, which the script rejected. It now
-//!   also rejects some archives the script accepted: a bundle whose single root is
-//!   not UTF-8, an unflagged non-ASCII zip name, and a name ending in a backslash.
+//!   Path extra field. Judging a lossy or differently decoded copy would accept a
+//!   bundle split across two roots that differ in a non-UTF-8 byte and a zip name
+//!   repeated after a NUL, which the script rejected. The gate also rejects some
+//!   archives the script accepted: a bundle whose single root is not UTF-8, an
+//!   unflagged non-ASCII zip name, and a name ending in a backslash.
 //! - A file name the gate compares must be valid UTF-8 too: an archive, or a
-//!   publishable file in `dist`, whose name is not is rejected. The gate compared a
-//!   lossy copy of it, so a sidecar could record the copy and be taken to name an
+//!   publishable file in `dist`, whose name is not is rejected. Comparing a lossy
+//!   copy of it would let a sidecar record the copy and be taken to name an
 //!   archive it does not describe, which the script rejected. A checksum sidecar
 //!   is also split into lines and words as Python splits them (a form feed ends a
 //!   line, and U+001F separates words), so a name that holds one of those

@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `model_serving.feature`, and the serve steps other features reuse: `rocm serve` on
+//! each engine, ports, managed services and inference.
+//!
+//! Also plants the records `rocm services list` reads (a failed attempt, a server naming its
+//! backend's ROCm version), and the steps that read the `serve` and `services list` helps side
+//! by side.
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;

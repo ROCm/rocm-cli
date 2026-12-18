@@ -6,9 +6,8 @@
 //!
 //! Wires a file-only, non-blocking `tracing` subscriber so the `info!` /
 //! `warn!` / `debug!` calls scattered across `rocm-dash-tui` and
-//! `rocm-dash-daemon` (previously silently dropped — no subscriber was ever
-//! installed) land in a real log file. CRITICAL: the writer must never touch
-//! stdout/stderr — the TUI owns the raw-mode terminal, and a stray write
+//! `rocm-dash-daemon` land in a real log file. CRITICAL: the writer must never
+//! touch stdout/stderr — the TUI owns the raw-mode terminal, and a stray write
 //! there would corrupt the display.
 
 use std::path::{Component, Path, PathBuf};

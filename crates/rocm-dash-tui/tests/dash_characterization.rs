@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Characterization safety-net for the dash TUI (Supergoal Phase 0, updated P3).
+//! Characterization safety-net for the dash TUI.
 //!
 //! Freezes `ui::draw` behaviour for every tab in the 5-tab IA
 //! (Home / ROCm / Serving / Observe / Chat) as TestBackend buffer-text
-//! assertions, plus a squeezed-height no-panic sweep and the Phase-3 inline-
-//! manager (de-modal) rendering contract. Two tests at the end pin that the
+//! assertions, plus a squeezed-height no-panic sweep and the contract that an open manager
+//! renders as a centered modal on every tab. Two tests at the end pin that the
 //! popup helpers and the Modal renderers stay reachable through their
 //! pre-split `ui::modal` paths.
 //!

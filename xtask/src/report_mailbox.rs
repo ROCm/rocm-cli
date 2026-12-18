@@ -23,7 +23,7 @@
 //! prints only on request.
 //!
 //! `Date` is the one kept header that is itself sender-identifying: its zone is.
-//! An earlier version dropped it for that reason. It is kept now because it is
+//! It is kept, despite that, because it is
 //! the only place a report's time is recorded, and the weekly trend needs a time
 //! axis. It is reduced to the week it falls in inside [`week_of`], which
 //! converts it to UTC, takes the day and then the week, and returns nothing

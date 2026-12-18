@@ -10,6 +10,10 @@
 //! and `local_http.rs` already use (plus the same shape with CRLF line endings
 //! and multi-byte UTF-8 content): it re-chunks it, truncates it, stalls it, or
 //! interrupts its reads. None of them generates body text from scratch.
+//!
+//! For the refusal reader (`read_refusal_body`) they check that de-framing is
+//! layout-invariant, and that what it returns is always a capped, character-aligned
+//! prefix of what the engine sent.
 
 use super::*;
 use crate::test_support::{proptest_cases, split_at_offsets};

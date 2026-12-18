@@ -5,8 +5,8 @@
 //! The dashboard header: the title line, the connection state and the warning
 //! badge, plus the badge's click region.
 //!
-//! Split out of `ui/mod.rs`; `draw_header` returns the badge's rect so the
-//! caller can record it for mouse hit-testing.
+//! `draw_header` returns the badge's rect so the caller can record it for mouse
+//! hit-testing.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

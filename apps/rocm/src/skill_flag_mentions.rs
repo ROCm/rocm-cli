@@ -19,6 +19,9 @@
 //! command. `FOREIGN_FLAGS` names the flags of other tools the skill mentions,
 //! each with its owner, and a test holds each of those to a mention in the skill
 //! so the list cannot outlive its reason.
+//!
+//! One further test holds the KV cache types `reference.md` lists for
+//! `--kv-cache-type` to the possible values of that argument in the clap tree.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -4,12 +4,14 @@
 
 //! The one routine that reads the last lines of a log file.
 //!
-//! The engine adapters, the ComfyUI log view, the services text module and the
-//! `rocmd` MCP `service_logs` tool all go through [`tail_lines_decoded`]
-//! (`tail_lines` is the plain-text form of it), so the seek-boundary handling,
-//! the lossy decoding and the "never read the whole file" bound each have one
-//! implementation. A caller picks how the bytes become text with a
-//! [`LogDecode`]; it does not pick how the file is read.
+//! The vLLM and Lemonade engines, `rocm serve`'s progress display, the ComfyUI log view, the
+//! services text module and the `rocmd` MCP `service_logs` tool all go through
+//! [`tail_lines_decoded`] (`tail_lines` is its plain-text form, `tail_log_decoded` also reports
+//! what was left unread), so the seek-boundary handling, the lossy decoding and the "never read
+//! the whole file" bound each have one implementation. A caller picks how the bytes become text
+//! with a [`LogDecode`]; it does not pick how the file is read. The AIM engine reads container
+//! logs with `docker logs` instead. The routine lives in `rocm-core` because `rocmd` cannot
+//! depend on `rocm`.
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;

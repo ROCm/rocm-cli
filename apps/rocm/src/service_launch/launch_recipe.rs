@@ -21,6 +21,8 @@
 //! ([`rocm_core::AppPaths::managed_launch_lock_path`]) that
 //! [`super::spawn::spawn_managed_engine_child`] runs in. A matching service that
 //! died after the early look therefore no longer costs the launch its default.
+//! The reservation that was applied travels on `ManagedLaunchReport`
+//! (`shared_memory_default`), and the note about it is printed from that value.
 
 use anyhow::{Context, Result};
 use rocm_core::ManagedServiceRecord;

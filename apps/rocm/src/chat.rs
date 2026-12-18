@@ -13,8 +13,8 @@
 //! summaries). The tool-call validation and approval policy lives in
 //! `tool_policy.rs`.
 //!
-//! Callers in other modules, production and test-only, reach the moved items
-//! through the `chat::` module boundary, so this module re-exports each one
+//! Callers in other modules, production and test-only, reach items defined below
+//! `chat` through the `chat::` module boundary, so this module re-exports each one
 //! another module reads (`run_internal_mcp_call`, `mcp_call_cli_arguments`,
 //! `rocm_chat_tool_system_prompt_for_host`, the tool-policy items, `any_substring`
 //! and `ensure_flag`, and the test-only ones under `#[cfg(test)]`).

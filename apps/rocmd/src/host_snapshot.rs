@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The host snapshot behind `rocmd bridge-snapshot` and the `bridge_snapshot` MCP tool.
+//!
+//! `build_bridge_snapshot` gathers the examine summary, the amd-smi GPU snapshot, the config,
+//! the automation state and recent events, the engine inventory and the managed services. The
+//! amd-smi probes are time-bounded and are skipped when the config disables local GPU telemetry
+//! (`gather_gpu_snapshot_for_config`).
+
 use anyhow::Result;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, CodexBridgeEngine, CodexBridgeGpuSnapshot,

@@ -8,7 +8,8 @@
 //! look at code only: a brace, a call or a macro name inside a string literal
 //! or a comment must not count. [`strip_literals_and_comments`] blanks those
 //! out while keeping line structure, so every contract that needs the question
-//! answered gets the same answer.
+//! answered gets the same answer. The module is declared `#[cfg(test)]` in `main.rs`, so it
+//! is not part of the built `xtask` binary.
 
 /// Replace the CONTENTS of string literals, char literals and comments with
 /// spaces, preserving line structure and everything outside them.

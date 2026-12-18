@@ -7,9 +7,8 @@
 //! Interprets [`SideEffect::SpawnJob`]: launches the child process, streams its
 //! stdout+stderr back as [`StateEvent::JobLine`], finishes with
 //! [`StateEvent::JobDone`] / [`StateEvent::JobErr`], and kills the child when
-//! the shared `cancel` flag flips. This is the single async primitive every
-//! operational screen reuses instead of the legacy rocm-cli
-//! `std::thread::spawn` + mpsc + `try_recv` pattern (56 sites).
+//! the shared `cancel` flag flips. This is the one async process runner the
+//! operational screens share.
 //!
 //! The reducer (`rocm-dash-core`) stays pure and `tokio`-free; all process I/O
 //! lives here, on the surviving side of the boundary.

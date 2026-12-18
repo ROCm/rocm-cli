@@ -26,9 +26,8 @@
 //!   line a user is told to run to finish an interrupted or failed reinstall.
 //!
 //! All of them want the same guarantee — *this value is one word and nothing
-//! else* — so they share one implementation. Keeping them apart is how two of
-//! them ended up with quoters that did not escape `$`, backticks or `;`, and
-//! left a lone `"` unquoted entirely.
+//! else* — so they share one implementation rather than each keeping a quoter
+//! that can drift from the others.
 //!
 //! That implementation is [`rocm_core::posix_shell_quote`], the quoter
 //! `rocm-core` keeps for command lines with execution stakes, with its own
@@ -49,11 +48,10 @@
 //!
 //! Single quotes, not double: inside `'...'` POSIX gives no expansion at all,
 //! so the only character needing care is `'` itself. A double-quoted form has
-//! to keep escaping `$`, `` ` `` and `\` correctly forever, and the one that
-//! used to live in `main.rs` escaped the last two and not the first.
+//! to keep escaping `$`, `` ` `` and `\` correctly forever.
 //!
-//! Platform note: this is POSIX quoting on every platform. The previous
-//! double-quoted form happened to paste cleanly into `cmd.exe`; `'…'` does not.
+//! Platform note: this is POSIX quoting on every platform. A double-quoted form
+//! would paste cleanly into `cmd.exe`; `'…'` does not.
 //! It is correct in any POSIX shell (bash, sh, WSL). PowerShell also reads
 //! `'…'` literally, but escapes an embedded `'` as `''` rather than `'\''`, so a
 //! value containing a single quote does not paste cleanly there — and not

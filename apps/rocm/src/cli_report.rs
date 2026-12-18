@@ -9,8 +9,9 @@
 //! place to build that reaction instead of hand-rolling `println!`/`writeln!`
 //! sequences.
 //!
-//! It also holds [`JsonOrText`] and [`print_json_or_text`], the one way a
-//! command with a `--json` flag prints a single value as either JSON or text.
+//! It also holds [`write_marked_row`], the marker-column layout for a listing that
+//! flags a row with a glyph, and [`JsonOrText`] and [`print_json_or_text`], the one
+//! way a command with a `--json` flag prints a single value as either JSON or text.
 
 use std::fmt::Write as _;
 

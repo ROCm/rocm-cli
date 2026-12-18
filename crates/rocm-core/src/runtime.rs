@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The host-platform layer (executable, Python-environment and directory names) and the
+//! deletion guards `rocm uninstall` and runtime removal consult before removing a folder.
+
 use anyhow::{Context, Result, bail};
 use directories::{BaseDirs, ProjectDirs};
 use std::ffi::{OsStr, OsString};

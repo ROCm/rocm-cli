@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Host system metrics via sysinfo. Backs the daemon's per-tick `SystemMetrics`.
+//!
+//! Covers CPU, memory and swap; disk and network rates are not collected yet and stay 0. If
+//! sysinfo cannot initialise, `new` logs one warning and every tick reports empty metrics.
 
 use rocm_dash_core::metrics::SystemMetrics;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};

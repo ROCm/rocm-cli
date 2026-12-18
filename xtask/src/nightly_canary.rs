@@ -46,6 +46,9 @@
 //! is not a fault. What it does not cover: whether a newer listed build is
 //! complete.
 //!
+//! The dry run, the index listing fetch, the clock and the output are parameters of
+//! `run_with`, so its tests drive the code a run executes.
+//!
 //! Exit status: 0 when every family resolves to the current stream, 1 when any
 //! does not, 2 when the check could not run to a verdict (the resolver's constants
 //! cannot be read). Findings are printed as GitHub annotations on standard

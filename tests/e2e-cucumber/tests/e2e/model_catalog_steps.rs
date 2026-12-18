@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `model_catalog.feature`: the verbose catalog's AIM entry, its Docker-unavailable
+//! flag and staleness warning, and what a tool-using client is given.
+//!
+//! Also the steps that narrow the recommendations to the host: a discrete card through the
+//! forced capacity `ROCM_E2E_FORCE_GPU_TOTAL_GIB` (`e2e-test-hooks` build), and a shared pool
+//! through a planted sysfs APU, so the classification runs rather than being stated.
+
 use cucumber::{given, then, when};
 use e2e_cucumber::fixture_binary::fixture_target_name;
 

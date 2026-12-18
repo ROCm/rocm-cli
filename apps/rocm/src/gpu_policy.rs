@@ -3,72 +3,26 @@
 // SPDX-License-Identifier: MIT
 
 //! GPU/device-policy parsing, `--gpu`/`--device` selection, and per-GPU VRAM
-//! usage telemetry/warnings: parsing the `--device`/`--gpu` CLI and internal
-//! arguments into `DevicePolicy`/`GpuSelection`, validating and
-//! auto-selecting GPU ordinals (mask- and busy-service-aware) under the
-//! managed-launch lock, reading per-GPU VRAM occupancy (`amd-smi metric
-//! --json`, with an amdgpu DRM sysfs fallback), and building the serve-plan
-//! low-VRAM warning from it.
+//! usage telemetry and warnings.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). `dispatch()` calls directly
-//! into this module at one point — the `Command::EngineServeHttp` arm's
-//! `parse_gpu_indices_arg(gpu.as_deref())?` — re-imported via `use
-//! crate::gpu_policy::parse_gpu_indices_arg;`; `dispatch()`'s own body is
-//! otherwise unaffected.
+//! It parses the `--device`/`--gpu` CLI and internal arguments into
+//! `DevicePolicy`/`GpuSelection`, validates and auto-selects GPU ordinals (mask-
+//! and busy-service-aware) under the managed-launch lock, reads per-GPU VRAM
+//! occupancy (`amd-smi metric --json`, with an amdgpu DRM sysfs fallback that
+//! returns `None` off Linux), and builds the serve-plan low-VRAM warning from it.
+//! `host_gpu_shares_system_memory` says whether the GPU a serve launches on is an
+//! APU part sharing system memory; `serve_cmd.rs` asks it before `serve_recipe.rs`
+//! gives vLLM a smaller default memory reservation, and its doc comment states when
+//! the answer is withheld.
 //!
-//! This module owns: `parse_device_policy`, `parse_gpu_selection`,
-//! `parse_gpu_indices_arg`, the managed-launch-lock GPU selection
-//! (`select_gpu_indices_under_launch_lock`, `validate_pinned_gpu_index`,
-//! `effective_gpu_count`, `auto_select_gpu_indices`, `select_auto_gpu_index`,
-//! `busy_gpu_indices`), per-GPU VRAM telemetry (the `GpuVramUsage` type,
-//! `gpu_vram_usage`, `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
-//! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`), the serve-plan low-VRAM
-//! warning (`gpu_low_memory_warning`, `vram_capacity_is_meaningful`,
-//! `serve_gpu_low_memory_warning`), the best-effort `amd-smi`-based GPU
-//! count (`detect_gpu_count`), and whether the GPU a serve launches on shares
-//! system memory (`host_gpu_shares_system_memory`, with
-//! `host_gpu_shares_system_memory_with`, `apu_target_shares_system_memory` and
-//! `gpu_selection_leaves_target_attributable` beneath it; added after the
-//! relocation, so not part of it).
+//! `dispatch()` in `main.rs` calls `parse_gpu_indices_arg` for the
+//! `Command::EngineServeHttp` arm. `serve_cmd.rs` and `service_launch/spawn.rs`
+//! reach the selection and warning entry points, and `model_fit.rs` and
+//! `diagnose_model.rs` read `GpuVramUsage`, which is `pub(crate)` with its fields
+//! for that reason.
 //!
-//! One item physically interleaved in this span in `main.rs` stayed there
-//! instead of moving: `const fn device_policy_name` sits immediately after
-//! `detect_gpu_count` and before the engine-selection cluster's
-//! `EngineSelection`/`resolve_engine_selection` (now in
-//! `engine_runtime_select.rs`), but it already had callers
-//! outside this cluster — `engine_ipc.rs` and `service_launch.rs` reach it
-//! unqualified via `use crate::{...}`, same as `serve_cmd.rs` does — plus its
-//! own test, so it is not part of this cluster's relocation.
-//!
-//! `main.rs` calls into it for `GpuVramUsage`, `gpu_vram_usage`,
-//! `parse_gpu_indices_arg` (the `dispatch()` call site above),
-//! `serve_gpu_low_memory_warning`, and `vram_capacity_is_meaningful`;
-//! `service_control.rs` calls into it for `parse_device_policy` (from
-//! `restart_child_argv`); `serve_cmd.rs` calls into it for
-//! `detect_gpu_count`, `gpu_vram_usage`, `host_gpu_shares_system_memory`,
-//! `parse_device_policy`, `parse_gpu_selection`,
-//! `select_gpu_indices_under_launch_lock`, `serve_gpu_low_memory_warning`, and
-//! `validate_pinned_gpu_index`;
-//! `engine_ipc.rs` calls into it for `parse_device_policy` (from
-//! `run_builtin_engine_serve_http`, itself reached from `dispatch()`'s own
-//! `__engine-serve-http` arm one level further down). `effective_gpu_count`,
-//! `auto_select_gpu_indices`, `select_auto_gpu_index`,
-//! `simulated_low_vram_usage`, `gpu_vram_usage_amd_smi`,
-//! `gpu_vram_usage_sysfs`, `read_drm_vram_usage`, `read_sysfs_u64`,
-//! `drm_device_is_amd`, `parse_gpu_vram_usage`, `gpu_low_memory_warning`,
-//! `busy_gpu_indices`, `host_gpu_shares_system_memory_with`,
-//! `apu_target_shares_system_memory`, and `gpu_selection_leaves_target_attributable`
-//! have no callers outside this module and stay private;
-//! `GpuVramUsage` and its fields are `pub(crate)` for the same reason —
-//! `model_fit.rs`'s `classify_accelerator_memory`, `serve_cmd.rs`'s
-//! `collect_serve_notes`, and their own tests construct and read them
-//! directly.
-//!
-//! `gpu_vram_usage_sysfs` has two definitions, `#[cfg(target_os = "linux")]`
-//! and `#[cfg(not(target_os = "linux"))]` — both moved intact, cfg-gates
-//! unchanged, no platform behavior change.
+//! `device_policy_name`, the `DevicePolicy` display helper, is not here: it stays
+//! in `main.rs` with the other crate-root items several modules use.
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;

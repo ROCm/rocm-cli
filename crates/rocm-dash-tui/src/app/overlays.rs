@@ -7,8 +7,10 @@
 //! handlers and the renderer consult to decide whether a key reaches the
 //! dashboard's global hotkeys or backs out of an overlay.
 //!
-//! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
-//! reducer focused.
+//! The overlays are mutually exclusive: opening one first calls `close_overlays`,
+//! which clears the rest, so at most one is open at a time.
+//!
+//! A further `impl AppState` block of the reducer in `app/mod.rs`.
 
 use super::{ActiveTab, AppState, Focus, Modal};
 use crate::ui::job_console::{ConsoleExit, console_esc_closes};

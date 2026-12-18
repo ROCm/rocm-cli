@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Owner task: drives collectors on tick cadences and broadcasts Snapshots.
+//!
+//! `run_loop` also reconciles the services each discovery source reports (Docker, the Lemonade
+//! endpoint, the managed-service registry) and derives rates and efficiency before each broadcast.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

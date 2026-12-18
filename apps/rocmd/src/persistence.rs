@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Automation event and audit-log writes, and managed-service registry reads.
+//!
+//! `record_event` appends the automation event and mirrors it to the audit log.
+//! `load_managed_services` skips records that do not parse and returns the rest newest first.
+//! `load_service_record` validates the id and that the manifest names the service asked for.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, AutomationEventRecord, AutomationRuntimeState,

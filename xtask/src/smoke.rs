@@ -10,6 +10,9 @@
 //! bridge and sandbox tools, and — the reason this gate exists — that every
 //! GPU-required path fails loudly instead of silently falling back to CPU.
 //!
+//! The checks are a data table built by `checks_for`, and the tests pin the table as
+//! rendered for each host (native Windows and every other).
+//!
 //! Replaces the former `scripts/smoke_local.py`, preserving each of its
 //! assertions, on the same commands, in the same order. Where it differs from
 //! that script, the difference is deliberate:

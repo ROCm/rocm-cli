@@ -29,6 +29,11 @@
 //! When the path is `-` and standard input is a terminal, nothing has been
 //! piped in, so the user is told on stderr how to paste the text and end it
 //! ([`TERMINAL_PASTE_HINT`]); otherwise the command would wait silently.
+//!
+//! `dispatch()` in `main.rs` calls `symptom_input::resolve` by qualified path
+//! before `diagnose()` and passes a [`SymptomFileError`] through `usage_error`,
+//! which builds the clap error showing `rocm diagnose`'s usage line, to
+//! `clap_exit_code`, so the diagnose handler only ever receives the resolved text.
 
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write as _};

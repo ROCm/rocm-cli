@@ -11,7 +11,10 @@
 //! Launching goes through [`amd_smi_json`], the one supported way for a
 //! synchronous caller to start the binary: it runs the `/dev/kfd` pre-flight in
 //! `kfd_readable` first, and that pre-flight protects nothing unless every
-//! launch site goes through it.
+//! launch site goes through it. The dashboard collectors do not launch through
+//! here; they pre-flight the same device with [`device_readable_bounded`] before
+//! their own spawn. `xtask`'s `amd_smi_launch_contract.rs` fails a caller of
+//! `resolve_amd_smi_binary` that is not on its reviewed allowlist.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "linux")]

@@ -9,25 +9,29 @@
 //! which acts on a delivery decision with an injected `Opener`, and
 //! `established_entry` picks the catalog entry a report names.
 //!
-//! Relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. Since then `--model` has gained the GGUF estimate's
-//! flags, `--report` ignores a model question and says so on stderr, and
-//! `--python` points the examination at a project's own interpreter
-//! (`project_environment_interpreter`); an activated `VIRTUAL_ENV` only prints
-//! a hint to pass it.
-//! `diagnose` and `fix` are `pub(crate)`: `dispatch()` calls them through the
-//! re-import `use crate::diagnose_cmd::{diagnose, fix};`. The other functions
-//! have no caller outside this module and stay private. `diagnose` gets its `--model` verdict from
-//! `model_fit.rs`'s `assess_model_on_this_host`, and `fix` reports a failing
-//! exit code to `main()` through `FixExitCode`, which stays in `main.rs` with
-//! the rest of the exit-code plumbing and is reached as `crate::FixExitCode`.
+//! `diagnose` and `fix` are `pub(crate)` for `dispatch()` in `main.rs`.
+//! `SymptomQuery` carries the `--symptom` text and the `--engine` it came from
+//! into `diagnose`. `probe_this_host` is the examination `rocm diagnose`
+//! (without `--python`) reasons over; `therock/no_gpu_cause.rs` calls it too, so
+//! the no-GPU refusals cannot rank differently from the command they name.
 //!
-//! The report and delivery regression tests live in this module's own `mod
-//! tests`. The `exit_code_for_*` tests and
-//! `dispatch_carries_fixs_exit_code_through_to_exit_code_for`, whose subject is
-//! that exit-code plumbing, stay in `main.rs`, as does
-//! `the_dashboard_approval_and_the_cli_give_the_same_sender_notice`, which
-//! compares two constants and calls nothing from this module.
+//! `--model` carries the GGUF estimate's flags (`diagnose_model.rs`), and its
+//! verdict comes from `model_fit.rs`'s `assess_model_on_this_host`. `--report`
+//! ignores a model question and says so on stderr. `shared_report` builds the
+//! `--report` payload from the examination and the established entry only, so
+//! neither the pasted symptom nor its `provenance` reaches a document meant to
+//! be mailed. `DiagnoseOutput` overrides `render_json` so `--json` is the ASCII
+//! rendering (`rocm_core::render_diagnose_json`).
+//!
+//! `--python` points the examination at a project's own interpreter
+//! (`project_environment_interpreter`, which refuses a path with no interpreter
+//! rather than reading another one). An activated `VIRTUAL_ENV` is never read as
+//! one; it only gets a stderr note naming the `--python` command to paste
+//! (`activated_environment_hint`).
+//!
+//! `fix` reports a failing exit code to `main()` through `FixExitCode`, which
+//! stays in `main.rs` with the rest of the exit-code plumbing and is reached as
+//! `crate::FixExitCode`.
 
 use anyhow::{Result, bail};
 use rocm_core::browser::Opener;

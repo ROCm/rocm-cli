@@ -11,6 +11,9 @@
 //! arguments with [`usermod_args`], so the line the diagnosis prints and the
 //! command the fix runs cannot name different groups.
 //!
+//! The group that owns `/dev/kfd` comes first, else `render`; `video` follows. Each is
+//! named only if the host has it.
+//!
 //! [`Examination::groups_on_host`]: crate::examine::Examination::groups_on_host
 
 /// The group the fix falls back to when the group that owns `/dev/kfd` cannot

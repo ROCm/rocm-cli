@@ -23,7 +23,12 @@
 //! line. Because the container's vLLM is not under this process's control,
 //! the supervisor does not take the middleware's presence on trust: once the
 //! container is ready it calls [`PROBE_ROUTE`] without the key and refuses to
-//! serve unless that is refused ([`verify_every_route_guarded`]).
+//! serve unless that answers `401` ([`verify_every_route_guarded`]).
+//!
+//! A keyed launch is refused, not started with a weaker guard, when the `AIM_ENGINE_ARGS` it
+//! would extend cannot carry the middleware; the refusal's remedy depends on where that value
+//! came from ([`protect_container_env`]). `process::run_container` also refuses one whose
+//! image config cannot be read.
 
 use anyhow::{Context, Result, bail};
 use rocm_engine_protocol::endpoint_auth::{

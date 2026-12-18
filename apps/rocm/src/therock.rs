@@ -2,6 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! TheRock SDK install orchestration: `install_sdk` and `install_sdk_for_update`
+//! run the wheel and tarball paths.
+//!
+//! Also the helpers that name an install (`runtime_key`, `wheel_runtime_key`) and
+//! its folders (`managed_runtime_root`, `resolved_install_root`). Parent of the
+//! `therock/` child modules, which own the other clusters (source, version,
+//! resolve, update, consent and the rest); it has no command enum of its own, and
+//! re-exports the items the rest of the crate reaches as `therock::<item>`.
+
 /// Property-based tests for version ordering and update-source selection.
 /// A child module so it can reach this module's private items, and the
 /// `pub(super)` comparators in `version`, directly.

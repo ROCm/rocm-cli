@@ -8,8 +8,7 @@
 //! job-bridge. Because arbitrary subcommands can't be statically classified as
 //! read-only, **every** freeform command routes through the approval gate first
 //! — the user reviews the exact argv before anything runs. This is the general
-//! job-bridge consumer that replaces the frozen `command_screen`. Zero
-//! `std::thread::spawn`/`try_recv`.
+//! job-bridge consumer. Zero `std::thread::spawn`/`try_recv`.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;

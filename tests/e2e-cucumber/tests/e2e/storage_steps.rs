@@ -8,6 +8,9 @@
 //! and `remove-old-installs` each ask on a pseudo-terminal, with the files left
 //! or removed after the answer.
 //!
+//! The report is run directly and as the assistant's `rocm_command` tool; the steps
+//! serve `storage.feature` and the report scenario of `local_server_records.feature`.
+//!
 //! Black-box throughout: the report scenario plants a local server record the
 //! same way `rocm serve --managed` would, then reads the real binary's rendered
 //! report; the removal scenarios plant a download, or three runtimes ROCm CLI

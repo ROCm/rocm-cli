@@ -28,7 +28,9 @@
 //! Advisory means a pull request's content never fails the command: every
 //! outcome the content can produce, including a missing matrix, exits 0. A matrix
 //! that cannot be read or parsed is an error, as it is for the e2e harness that
-//! reads the same file. The matrix path is fixed, never an argument, so a pull
+//! reads the same file. Only each row's `bug` field is read, with `toml`, not the e2e
+//! crate's matrix parser, so xtask takes no dependency on that crate. The matrix path is
+//! fixed, never an argument, so a pull
 //! request's text cannot steer which file is read. A matrix that moved would
 //! silence the hint without a sign; `the_hint_reads_every_bug_row_of_the_real_matrix`
 //! fails when the committed file is missing or no longer parses to its rows.

@@ -30,9 +30,10 @@
 //!   figure that bounds it is readable ([`AcceleratorMemory::Unified`]) — but it
 //!   describes what the machine would allow at best, not what is free, so a
 //!   model that fits under it is [`ModelVerdict::Degraded`], never
-//!   [`ModelVerdict::Ready`]. Where even that figure is missing, the `amd-smi`
-//!   carve-out reading is still the wrong pool and still has no remediation, so
-//!   it stays apart from "no telemetry at all":
+//!   [`ModelVerdict::Ready`]. Only a recipe weighed against it is softened: one with no GPU
+//!   memory minimum, or a `cpu_only` one, still reaches `Ready`. Where even that figure is
+//!   missing, the `amd-smi` carve-out reading is still the wrong pool and still has no
+//!   remediation, so it stays apart from "no telemetry at all":
 //!   [`AcceleratorMemory::UnifiedMemoryUnreadable`].
 //!
 //! A model outside the catalog has no recipe, so it is reported
@@ -40,7 +41,8 @@
 //! header allows an *estimate* (weights, KV cache at a context size, compute
 //! buffer) against dedicated VRAM, carried in [`ModelReadiness::estimate`] under
 //! its own label rather than as a verdict: an estimate from a header is not a
-//! recipe's tested minimum.
+//! recipe's tested minimum. A bare `owner/repo` gets the repository-wide answer
+//! ([`ModelReadiness::quantizations`]); this module also renders its heading and label.
 
 use crate::ModelRecipeRecord;
 use crate::ModelRecipeRegistry;

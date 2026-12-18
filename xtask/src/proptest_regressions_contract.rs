@@ -13,10 +13,8 @@
 //! nearest ancestor directory of the source file that holds a `main.rs` or
 //! `lib.rs` (it is `src/` for every crate in this tree). Move the test to another file
 //! and its seed file is no longer read: no warning, no failure, and the
-//! recorded counterexample is silently never replayed again. That happened
-//! twice during module splits in `apps/rocm` -- once for real
-//! (`proptest-regressions/main.txt`, whose test had moved to another file) and
-//! once caught in review before it merged.
+//! recorded counterexample is silently never replayed again, which a module
+//! split makes easy to do without noticing.
 //!
 //! This guard walks the whole tree, finds every file under a
 //! `proptest-regressions/` directory, and maps it back to the source file

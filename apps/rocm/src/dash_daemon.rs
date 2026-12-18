@@ -14,8 +14,14 @@
 //! dashboards still open takes over within a poll, and every client's
 //! reconnect loop finds the socket served again.
 //!
+//! `dash.rs` starts the keeper with `spawn_keeper` and stops it with `stop_keeper`, and
+//! prints the failure the keeper's daemon was stuck in (`failure_report`) once the TUI has
+//! left the terminal. A signal or a typed Ctrl-C ends the process inside the TUI, so
+//! `stop_keeper` never runs then; `report_on_forced_exit` covers those exits.
+//!
 //! Unix only: there is no daemon socket on Windows, where the dashboard
-//! collects in process.
+//! collects in process. The module compiles everywhere, but `spawn_keeper` returns
+//! `None` on Windows.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

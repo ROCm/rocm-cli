@@ -5,8 +5,6 @@
 //! Stopping and restarting a managed local server: the process control behind
 //! `rocm services stop|restart` and the internal sandbox tool.
 //!
-//! Mechanically relocated from `services_text.rs` with no behavior change.
-//!
 //! This module owns: the sandbox-tool runner (`run_internal_sandbox_tool`), the
 //! stop path (`stop_recorded_processes`, which hands the recorded PIDs to the
 //! routine `rocm-core` shares with `rocmd`, the `scripted_stop_outcome`
@@ -22,14 +20,29 @@
 //! `bind_probe_under_launch_lock`, the one bind attempt of that wait, made under
 //! the launch lock).
 //!
+//! A confirmed stop moves its own marker (`stop_requested_unix_ms`) to
+//! `settled_stop_unix_ms`, which is the evidence the crash-versus-stop verdict
+//! later reads instead of the `status` string. The restart path fails loudly on
+//! an engine that dies in the restart's own startup window, and the
+//! `ManagedChildLiveness` it holds also ends the readiness poll as soon as the
+//! engine dies mid-poll. On Windows the restart spawns through
+//! `rocm_core::spawn_detached_with_log_watching_startup`, so the restarted
+//! child's output reaches the service log. A restart whose service needs an
+//! endpoint key and has none is refused before anything is stopped, by
+//! `rocm_core::ensure_public_service_has_endpoint_key` with
+//! `ServiceStart::Restart`. The wait for a lingering socket only runs on the
+//! canonical loopback host.
+//!
 //! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
-//! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
-//! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with` and
-//! `serve_cmd.rs`, which hands it to `service_launch.rs`'s
+//! `pub(crate)` for production callers. `run_internal_sandbox_tool` is read from
+//! `main.rs`'s `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with`
+//! and `serve_cmd.rs`, which hands it to `service_launch.rs`'s
 //! `run_attached_service` as the stop for a Ctrl-C;
-//! `restart_internal_managed_service` from
-//! `runtime_services.rs`. Every other item has no caller outside this module and
-//! stays private.
+//! `restart_internal_managed_service` from `runtime_services.rs`.
+//! `stop_internal_managed_service_with` is `pub(crate)` only so other modules'
+//! tests can drive the real stop path with a stand-in for the process
+//! termination. Every other item has no caller outside this module and stays
+//! private.
 //!
 //! The stop path reads the record through `services_text.rs`
 //! (`load_managed_service`, `read_managed_service_manifest`) and shapes the

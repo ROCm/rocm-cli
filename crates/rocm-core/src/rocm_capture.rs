@@ -6,8 +6,10 @@
 //!
 //! Both apps run `rocm` as a child — `rocmd`'s sandbox and MCP clusters, and
 //! `rocm`'s chat tool bridge when it replays an approved mutating command — so
-//! both use the one spawn wrapper here, which returns the shared
-//! [`CommandCapture`] and is formatted by [`crate::command_capture_text`].
+//! both use the spawn wrappers here: [`run_rocm_capture_with_env`] runs the
+//! current executable and [`run_program_capture_with_env`] a program the caller
+//! located, as `rocmd` does. Each returns the shared [`CommandCapture`], which
+//! [`crate::command_capture_text`] formats.
 //!
 //! The bounded-execution half — draining both pipes, the deadline, quoting a
 //! timed-out child's output — is [`crate::process::run_with_timeout`]'s, not this

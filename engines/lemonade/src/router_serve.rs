@@ -15,6 +15,10 @@
 //! backend can serve the model directly instead and own the final state. A
 //! state file that is empty, torn or not a JSON object refuses the `failed`
 //! mark like any other merge and is left as it was.
+//!
+//! The server is stopped with the bounded `terminate_pid` in `state`. A verification probe
+//! that could not reach the endpoint is not a load failure. The `ready` state publishes the
+//! ROCm version of the serving backend (`backend_alignment::backend_rocm_version`).
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
