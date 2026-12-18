@@ -31,6 +31,7 @@ use e2e_cucumber::loopback_http::LoopbackServer;
 use e2e_cucumber::paced_download::{
     PacedDownloadServer, build_gzip_tarball, deterministic_payload,
 };
+use e2e_cucumber::tls_fixture::{REJECTION_LOG_TIMEOUT, TlsFixtureServer};
 
 use crate::E2eWorld;
 use crate::e2e::tui_driver::TuiSession;
@@ -257,6 +258,13 @@ fn allow_base_overrides(world: &mut E2eWorld) {
 /// so never reaches the next layout.
 #[given("a canonical release pip index fixture")]
 async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
+    write_canonical_release_index(world);
+    serve_pip_fixtures(world);
+}
+
+/// Writes the canonical release index under `therock-pip-fixtures/current` and
+/// returns the folder that holds it.
+fn write_canonical_release_index(world: &E2eWorld) -> std::path::PathBuf {
     let served = root(world).join("therock-pip-fixtures");
     write_pip_index(
         &served.join("current"),
@@ -267,7 +275,7 @@ async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
             ("torchaudio", CURRENT_TORCHAUDIO_VERSION),
         ],
     );
-    serve_pip_fixtures(world);
+    served
 }
 
 /// File the recording `uv` appends to, one line per invocation.
@@ -3199,5 +3207,143 @@ async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
         !world.stdout_and_stderr().contains("UnknownIssuer"),
         "the second preview still reports the certificate failure:\n{}",
         world.stdout_and_stderr()
+    );
+}
+
+const EARLIER_RELEASE_PREVIEW: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    CURRENT_ROCM_VERSION,
+    "--dry-run",
+];
+
+/// The canonical release index over HTTPS, from a server whose certificate
+/// authority the machine does not know. The variables that name extra
+/// certificates are cleared from the CLI's environment so a runner that sets
+/// one cannot make the first preview pass.
+#[given(
+    "the canonical release pip index served over HTTPS by a certificate authority the CLI does not trust"
+)]
+async fn canonical_index_over_untrusted_https(world: &mut E2eWorld) {
+    let served = write_canonical_release_index(world);
+    let certificates = root(world).join("tls-fixture");
+    let mut last_error = String::new();
+    for _ in 0..3 {
+        let port = rocm_core::net::free_loopback_port()
+            .unwrap_or_else(|e| panic!("no free loopback port for the HTTPS server: {e}"));
+        match TlsFixtureServer::start(&certificates, &served, port) {
+            Ok(server) => {
+                world.tls_fixture = Some(server);
+                break;
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    let base = world
+        .tls_fixture
+        .as_ref()
+        .unwrap_or_else(|| panic!("the HTTPS test server did not start: {last_error}"))
+        .base_url();
+    allow_base_overrides(world);
+    world.command_env.push((
+        "ROCM_CLI_THEROCK_RELEASE_PIP_BASE",
+        format!("{base}/current").into(),
+    ));
+    world
+        .command_env_remove
+        .extend(["SSL_CERT_FILE", "SSL_CERT_DIR"]);
+}
+
+#[when(
+    "the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try"
+)]
+async fn try_preview_earlier_release_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_PREVIEW).await;
+}
+
+#[when("the user previews again with SSL_CERT_FILE naming the certificate authority's file")]
+async fn preview_again_with_the_authority_file(world: &mut E2eWorld) {
+    let ca = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .ca_pem()
+        .as_os_str()
+        .to_owned();
+    world.command_env.push(("SSL_CERT_FILE", ca));
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_PREVIEW).await;
+}
+
+/// The CLI's own download is what failed, so the guidance is the one for it: it
+/// follows the client's own error text, names `SSL_CERT_FILE` and the operating
+/// system's certificate store, and leaves out the `uv` variables.
+#[then("the failure ends with the CLI's guidance for a certificate authority it does not trust")]
+async fn failure_ends_with_the_cli_guidance(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    let client_error = out
+        .find("invalid peer certificate: UnknownIssuer")
+        .unwrap_or_else(|| panic!("the HTTP client's certificate error is not shown:\n{out}"));
+    let named = out
+        .rfind("SSL_CERT_FILE")
+        .unwrap_or_else(|| panic!("the failure does not name SSL_CERT_FILE:\n{out}"));
+    assert!(
+        named > client_error,
+        "SSL_CERT_FILE is named before the failure it answers:\n{out}"
+    );
+    assert!(
+        out.contains("operating system's certificate store"),
+        "the failure does not name the operating system's certificate store:\n{out}"
+    );
+    for uv_only in ["UV_SYSTEM_CERTS", "UV_NATIVE_TLS"] {
+        assert!(
+            !out.contains(uv_only),
+            "a failure of the CLI's own download names a variable only uv reads:\n{out}"
+        );
+    }
+}
+
+#[then("the server logged the CLI refusing its certificate")]
+async fn server_logged_the_refusal(world: &mut E2eWorld) {
+    let rejections = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT);
+    assert_eq!(
+        rejections, 1,
+        "the CLI's failure was not the CLI refusing the server's certificate"
+    );
+}
+
+/// The test server answers a folder URL with a line saying it is a folder, not
+/// with the folder's `index.html`, so a preview that got a response ends on the
+/// index's layout. That failure, with the server's record that the CLI refused
+/// its certificate only once, shows the second preview connected and was served.
+#[then("the second preview got past the certificate check and read the package index")]
+async fn second_preview_read_the_index(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        !out.contains("UnknownIssuer"),
+        "the second preview still reports the certificate failure:\n{out}"
+    );
+    assert!(
+        out.contains("aggregate index layout"),
+        "the second preview did not read the package index:\n{out}"
+    );
+    let rejections = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .certificate_rejections();
+    assert_eq!(
+        rejections, 1,
+        "the second preview was logged refusing the server's certificate again"
     );
 }

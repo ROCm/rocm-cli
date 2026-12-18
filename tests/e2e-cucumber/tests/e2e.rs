@@ -74,6 +74,10 @@ pub struct E2eWorld {
     /// Loopback file server used by artifact-prefetch scenarios. Kept on the
     /// World so it remains alive while the real `rocmd` subprocess downloads.
     pub artifact_server: Option<LoopbackServer>,
+    /// HTTPS file server whose certificate authority the machine does not
+    /// trust. Kept on the World so it keeps serving while the real `rocm`
+    /// subprocess downloads, and so its child process is killed with the World.
+    pub tls_fixture: Option<e2e_cucumber::tls_fixture::TlsFixtureServer>,
     /// Paced download server used by the download-progress-spinner PTY
     /// scenario. Kept on the World so it remains alive while the real `rocm`
     /// subprocess downloads.
@@ -482,6 +486,7 @@ impl Default for E2eWorld {
             mock: None,
             lemonade_protocol: None,
             artifact_server: None,
+            tls_fixture: None,
             paced_download_server: None,
             fake_lemond: None,
             comfyui_port_listener: None,
@@ -1058,6 +1063,7 @@ impl Drop for E2eWorld {
         }
         self.lemonade_protocol.take();
         self.artifact_server.take();
+        self.tls_fixture.take();
         self.paced_download_server.take();
         self.fake_lemond.take();
         // A scenario that ran `rocm serve --managed` left a DETACHED supervisor +
