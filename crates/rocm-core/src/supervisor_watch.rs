@@ -62,7 +62,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// the last time. The thread is only writing its engine's last state by then, so
 /// the wait ends at once in practice; the bound is for a thread that is blocked on
 /// something else.
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 const PARK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long each process the host ends gets to exit after `SIGTERM` before it is
