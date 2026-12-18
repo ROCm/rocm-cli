@@ -2,18 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The dashboard footer: the key-hint chips, the Esc chip's context-dependent
-//! label, the chip regions the mouse hit-testing resolves against, and the
-//! width budget that decides which chips an over-subscribed row keeps.
+//! The dashboard footer.
 //!
 //! Each keycap and the label explaining it are laid out as one group, painted
 //! whole or not at all — a part-painted label can state the opposite of the
 //! truth — and `q`/quit's width is withheld from the budget the other chips
 //! compete for, so the one key that leaves the app is never the one an
 //! overflow drops.
-//!
-//! Split out of `ui/mod.rs`; `draw_footer` returns the clickable chips so the
-//! caller can record them in `last_footer_chips` for mouse hit-testing.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

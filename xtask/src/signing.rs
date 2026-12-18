@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Release-artifact signing in pure Rust (RSASSA-PKCS#1 v1.5 over SHA-256), so
-//! the project's signing, CI verification, and test keygen do not depend on the
-//! `openssl` CLI. The cryptography lives in `rocm-core`; this module is the thin
-//! file-I/O layer the CLI dispatches to.
+//! signing, verification and test keygen here do not depend on the `openssl`
+//! CLI. The cryptography lives in `rocm-core`; this module is the thin
+//! file-I/O layer behind the `keygen`, `sign` and `verify` commands.
 
 use std::fs;
 use std::path::Path;

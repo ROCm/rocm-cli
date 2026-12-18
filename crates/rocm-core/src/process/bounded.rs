@@ -11,21 +11,12 @@
 //! reader that cannot finish is abandoned rather than joined, so a grandchild
 //! holding the pipe's write end open cannot outlast the deadline either. The
 //! timeout error quotes a bounded head of the child's own output, because that
-//! text reaches persisted automation logs. `Capture`, `settle`, `run_captured`,
-//! `wait_bounded`, `Waitable` and `assemble_output` exist to serve it.
+//! text reaches persisted automation logs.
 //!
 //! `run_bounded` is the same executor for a caller that wants the run as a
 //! [`CommandCapture`] with a typed [`CommandOutcome`] and the raw bytes, a
-//! timeout included, instead of an `Err`. The host probes' `run` and
-//! `capture_optional_command*` are thin adapters over it, and it is public so
-//! that the repository tooling (`xtask`'s SDK probes) runs its children through
-//! the same executor rather than a copy of it. It is not yet the only such
-//! helper in the tree; converging the others onto it is tracked in
-//! [#623](https://github.com/ROCm/rocm-cli/issues/623).
-//!
-//! It lives in its own file, split out of `process.rs` to keep that file under
-//! the module size limit; the public paths are unchanged, `process.rs`
-//! re-exports them.
+//! timeout included, instead of an `Err`. It is public so that repository
+//! tooling can run its children through this executor rather than a copy of it.
 
 use crate::command_capture::{self, CommandCapture, CommandOutcome};
 use anyhow::{Context, Result, bail};

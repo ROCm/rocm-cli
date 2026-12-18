@@ -43,11 +43,8 @@
 //! reports. The `Date` is what the sender's client claims, so one sender can
 //! move a report to another week inside the plausible range (2026-10-05, when
 //! reports first landed, to a day ahead); that is why a rise is printed for a
-//! person and never acted on automatically. `unrecognised` is never flagged, a
-//! problem with no baseline reports is new rather than risen, and the export's
-//! first weeks and an export shorter than `--baseline-weeks` plus two weeks
-//! cannot hold a rise. Never commit the export, and delete it once the rollup
-//! is taken.
+//! person and not acted on automatically. Never commit the export, and delete it
+//! once the rollup is taken.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;

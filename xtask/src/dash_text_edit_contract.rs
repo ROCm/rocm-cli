@@ -6,13 +6,12 @@
 //! `apply_char_key` / `apply_char_key_filtered` in `ui/widgets.rs`, not through
 //! its own "`Char` appends, `Backspace` pops one char" code.
 //!
-//! The helper replaced the hand-rolled copies, and the convention is stated in
-//! `docs/architecture.md` and in the failure text of the scan below. Prose does
-//! not stop the next copy, so this scan does.
+//! The helper replaced the hand-rolled copies. Prose does not stop the next copy,
+//! so this scan does; its failure text names the helper to use.
 //!
 //! The rule is per file, not per `match` arm, because the copies were not all
-//! arms: `install_manager.rs` had `KeyCode::Char(c) => i.type_char(c)` with the
-//! `push` in a separate `fn type_char(&mut self, c: char)`. In the production
+//! arms: `KeyCode::Char(c) => i.type_char(c)` with the `push` in a separate
+//! `fn type_char(&mut self, c: char)` is the same edit. In the production
 //! code of every file under `crates/rocm-dash-tui/src/` other than `ui/widgets.rs`:
 //!
 //! * a no-argument `.pop()` call in a file that names `KeyCode::Backspace` is
@@ -30,7 +29,7 @@
 //! out-of-line test module (`#[cfg(test)] mod x;`) is a separate file, which is
 //! scanned in full. [`crate::module_import_contract`] blanks test modules over a
 //! token stream instead; this one works over the stripped text because it needs
-//! only the module's extent, and the two are not shared.
+//! only the module's extent.
 //!
 //! Known limits, stated rather than hidden:
 //!
@@ -50,7 +49,7 @@
 //!   different thing, and a second copy of one goes unseen.
 //! * A file that never names `KeyCode::Char(` is not checked for a `char`
 //!   push. A typed key can reach such a file through a call from another one (the
-//!   `install_manager` `type_char` shape, with the arm in a different file), and
+//!   `type_char` shape, with the arm in a different file), and
 //!   that split is not seen. `x: char` counts as a binding wherever it appears,
 //!   as a parameter, a field or a `let`; `x: &char` does not.
 //! * Only `#[cfg(test)]` exactly is read as a test gate. `#[cfg(all(test, ..))]`

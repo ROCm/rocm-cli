@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! AIM image metadata (ROCMAI-553 finding): the image config carries structured
+//! AIM image metadata: the image config carries structured
 //! `Env`/`Labels`. Read it from the local daemon once the image is present (any
-//! registry), or, as a best-effort pre-pull hint, from Docker Hub's v2 API via
-//! two plain HTTP calls. The Docker Hub lookup is only ever a hint: callers must
-//! tolerate its failure (offline, rate-limited, or a non-Docker-Hub registry).
+//! registry), or, as a best-effort pre-pull hint, from Docker Hub's v2 API.
+//! The Docker Hub lookup can fail (offline, rate-limited, or a non-Docker-Hub
+//! registry).
 
 use anyhow::{Context, Result};
 use serde_json::Value;

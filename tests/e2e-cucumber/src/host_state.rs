@@ -5,25 +5,23 @@
 //! A snapshot of the sockets on the serve ports and the engine processes that
 //! are alive, for failure reports and the teardown audit.
 //!
-//! A serve step that fails because a port or the device is still held shows the
-//! client side only. The holder is usually gone by the time the report is
+//! A serve step that fails because a port or the device is still held sees the
+//! client side of it. The holder is usually gone by the time the report is
 //! written, so the report needs a listing taken *before* the launch and another
 //! taken at the moment of failure; the difference between them is the evidence.
 //! A socket row names its state, addresses, uid and inode, not the process that
 //! holds it; the process list beside it names the engines. The helper
 //! [`port_holders`](crate::serve_log::port_holders) answers the narrower question
-//! of who holds one port that never became usable, with `ss` and `fuser`.
+//! of who holds one port that stayed unusable, with `ss` and `fuser`.
 //!
 //! The parsing is separate from the probing so it is tested on fixed text:
-//! [`snapshot`] takes a file reader and a probe runner as arguments, reads the
-//! sockets from `/proc/net/tcp` and `/proc/net/tcp6` and the processes from
-//! `ps -eo pid,ppid,stat,etimes,args`, and [`capture`] runs it for real on Linux.
-//! The sockets come from the kernel's own files because `ss` is not installed on
-//! every lane: the MI325X queue lane's `host-state.log` reported `could not run
-//! ss: No such file or directory` for every entry. A probe that could not be
-//! read is a [`Reading::Unread`] with its reason, never an empty list, so a
-//! missing tool is not read as "nothing is running"; other platforms report both
-//! probes unread.
+//! [`snapshot`] takes its file reader and probe runner as arguments, and
+//! [`capture`] runs it for real on Linux. The sockets come from the kernel's own
+//! files because `ss` may not be installed (a lane's `host-state.log` reported
+//! `could not run ss: No such file or directory` for each entry). A probe that
+//! could not be read is a [`Reading::Unread`] with its reason rather than an
+//! empty list, so a missing tool is not read as "nothing is running"; other
+//! platforms report both probes unread.
 
 use crate::port_block::{DEFAULT_BASE, PortBlock, UNCLAIMED_SCAN_LAST};
 use std::path::{Path, PathBuf};

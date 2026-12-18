@@ -7,11 +7,8 @@
 //! `runtimes`, `storage`, `comfyui`, `services`, `automations`, `config` and
 //! `setup`.
 //!
-//! A pure relocation out of [`super`], which keeps `Cli` and the root
-//! `Command` these verbs hang off, and re-exports everything here so every
-//! caller still reaches them as `crate::ServicesCommand` and so on.
-//! Declaration order is unchanged, because it sets the order of each
-//! command's help list.
+//! Declaration order is load-bearing, because it sets the order of each command's
+//! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
 use crate::cli_args::{

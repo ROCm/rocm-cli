@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! `rocm comfyui`: the dispatch function `run`, and the types, paths and files that
+//! its child modules (`install`, `process`, `runtime_env`, `source_swap`) share.
+
 use crate::cli::ComfyuiCommand;
 use crate::cli_audit::record_cli_audit_event;
 use crate::therock;
@@ -1200,15 +1203,12 @@ struct CapturedCommandOutput {
 }
 
 /// Runs `command` to the end with both streams captured, stopping it at
-/// `timeout`. Every command this app shells out to goes through here, so the
-/// deadline is one change in one place: a command still running at it is an
-/// error ([`CommandTimedOut`]), never an output that reads like success.
+/// `timeout`. A command still running at it is an error ([`CommandTimedOut`]),
+/// never an output that reads like success.
 ///
-/// The shared executor stops the child it started and nothing else: a process
-/// that child had started in turn is not ended. A `tasklist` listing and the GPU
-/// check start none; on Windows a virtual environment's `python.exe` can be a
-/// launcher that runs the real interpreter as a child, which a timeout would not
-/// reach.
+/// A timeout stops the child this started, not a process that child started in
+/// turn: on Windows a virtual environment's `python.exe` can be a launcher that
+/// runs the real interpreter as a child, which a timeout would not reach.
 ///
 /// A command that exited keeps what it wrote, but the capture's `detail` on that
 /// branch, which says a descendant was still writing when the executor's drain

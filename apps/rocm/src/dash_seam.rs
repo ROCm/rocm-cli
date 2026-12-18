@@ -4,7 +4,8 @@
 
 //! Bin-side implementation of the dash execution seam.
 //!
-//! The dash crates stay free of `rocm-core`; this module lives in the bin
+//! `rocm-dash-tui` (like `rocm-dash-core`) must stay free of `rocm-core`, which
+//! `cargo xtask check-crate-edges` enforces; this module lives in the bin
 //! (`apps/rocm`, which owns `rocm-core` and the tool engine) and implements the
 //! rocm-core-free [`RocmToolExecutor`] boundary by reusing the existing bin
 //! engine functions. Plain data in/out only — no dash internals leak here.

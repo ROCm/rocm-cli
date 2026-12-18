@@ -7,59 +7,9 @@
 //! default form and the full `--verbose` one) and the `rocm engines`/`examine`
 //! engine-inventory listing.
 //!
-//! Relocated from `main.rs` with no behavior change (see
-//! `docs/architecture.md`). The `rocm model` catalog renderer used to live
-//! here too; it moved to `model_catalog_text.rs`, which this module does not
-//! call into.
-//!
-//! This module owns: the launch-summary/examine text surfaces
-//! (`render_launch_summary`, `render_examine_text`,
-//! `render_examine_text_with_paths`, `examine_human_report`,
-//! `examine_concise_report`, `render_examine_concise`, `examine_summary_lines`,
-//! `render_examine_plain_header`, `next_step_line`) and the
-//! engine-inventory listing shared by `rocm engines` and `rocm examine`
-//! (`write_default_engine_legend`, the `DEFAULT_ENGINE_MARKER` constant,
-//! `render_engine_inventory_text_with_paths`, `append_examine_runtime_state`,
-//! `append_examine_engine_inventory`, `append_engine_detect_summary`,
-//! `friendly_engine_runtime_kind`, `friendly_engine_detect_notes`,
-//! `friendly_engine_detect_note_fallback`, `engine_runtime_status_label`,
-//! `runtime_status_label_with_extension_check`, `engine_reports_unusable_device`
-//! and `runtime_status_label_for`). `DEFAULT_ENGINE_MARKER` is shared by both
-//! engine-inventory renderers so the two copies cannot drift apart.
-//!
-//! Callers: `examine_cmd.rs`'s `examine()`, which the `Command::Examine` arm
-//! calls, imports and calls `examine_concise_report` by default and
-//! `examine_human_report` for `--verbose`. The full report is the one
-//! `render_examine_text*` return: the assistant and the bridge read its keys
-//! (`chat/summaries.rs` scrapes `driver_detail`, `detected_gfx_target` and
-//! others), so they do not get the short form. `main.rs`'s own
-//! `launch_default` calls `render_launch_summary`, re-imported there.
-//! `render_examine_text`, `render_examine_text_with_paths` and
-//! `render_engine_inventory_text_with_paths` are `pub(crate)`, read from
-//! [`chat/mcp_bridge.rs`](../apps/rocm/src/chat/mcp_bridge.rs)'s read-only
-//! command runner; `render_engine_inventory_text_with_paths` is also read from
-//! [`engines_cmd.rs`](../apps/rocm/src/engines_cmd.rs)'s
-//! `render_engine_inventory_text`. `append_examine_runtime_state` is also
-//! `pub(crate)`, read only from
-//! [`runtimes_cmd.rs`](../apps/rocm/src/runtimes_cmd.rs)'s own test module, so
-//! `main.rs`'s re-import of it is itself `#[cfg(test)]`, since it would
-//! otherwise be an unused import in a non-test build. `next_step_line` is
-//! `pub(crate)` too, called from `examine_cmd.rs`'s `examine()`. Every other
-//! item in this list has no caller outside this module and stays private.
-//!
-//! This module reaches three items that live at the crate root because they
-//! have other callers: `engine_inventory()` (the built-in engine list, also
-//! read from `update_cmd.rs` and `bridge_snapshot.rs`), `PlatformRuleOut`
-//! (which `runtime_status_label_with_extension_check` matches on) and
-//! `engine_ruled_out_by_platform` (both defined in `model_fit.rs` and
-//! re-imported in `main.rs`) — all reached via `use crate::{...};`.
-//!
-//! The regression tests for these surfaces live in this module's own
-//! `mod tests`, reaching the shared `test_paths` fixture through
-//! `crate::tests::` and `write_test_pip_runtime` through
-//! `crate::test_support::`. The note the `rocm model --verbose` listing prints
-//! for a rule-out engine is tested in `model_catalog_text.rs`, next to the
-//! renderer that prints it.
+//! `render_examine_text*` return the full report, not the short form: the
+//! assistant's tool path reads keys from it (`chat/summaries.rs` scrapes
+//! `driver_detail`).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

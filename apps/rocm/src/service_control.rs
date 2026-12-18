@@ -5,46 +5,12 @@
 //! Stopping and restarting a managed local server: the process control behind
 //! `rocm services stop|restart` and the internal sandbox tool.
 //!
-//! Mechanically relocated from `services_text.rs` with no behavior change.
-//!
-//! This module owns: the sandbox-tool runner (`run_internal_sandbox_tool`), the
-//! stop path (`stop_recorded_processes`, which hands the recorded PIDs to the
-//! routine `rocm-core` shares with `rocmd`, the `scripted_stop_outcome`
-//! end-to-end hook, `stop_internal_managed_service`,
-//! `stop_internal_managed_service_with`,
-//! `stop_internal_managed_service_confirmed_with`,
-//! `unload_lemonade_service_model`), and the restart path
-//! (`apply_restart_runtime_pin`, `load_service_for_restart`, `restart_child_argv`,
-//! `restart_internal_managed_service`, `restart_internal_managed_service_with`,
-//! `update_restarting_record`, `record_restarted_child`,
-//! `record_restart_readiness`), including the wait for a socket the stopped server
-//! left on its port (`announce_lingering_socket_wait`, and
-//! `bind_probe_under_launch_lock`, the one bind attempt of that wait, made under
-//! the launch lock).
-//!
-//! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
-//! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
-//! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with` and
-//! `serve_cmd.rs`, which hands it to `service_launch.rs`'s
-//! `run_attached_service` as the stop for a Ctrl-C;
-//! `restart_internal_managed_service` from
-//! `runtime_services.rs`. Every other item has no caller outside this module and
-//! stays private.
-//!
 //! The stop path reads the record through `services_text.rs`
 //! (`load_managed_service`, `read_managed_service_manifest`) and shapes the
-//! `stop_server` answer with its `internal_stop_server_value`, which stays there
-//! next to `service_stop_unconfirmed` and the renderer that reads the same
-//! `stop_unconfirmed` status. This module takes the
-//! spawn helpers from `service_launch.rs`, which does not import this module
-//! back; its keyless-respawn check is `rocm_core`'s shared guard.
-//!
-//! The regression tests for the stop and restart paths live in this module's own
-//! `mod tests`. They reach shared fixtures (`test_paths`, `ScopedTestEnv`,
-//! `plant_service_record_on_runtime`, `OLD_RUNTIME_KEY`, `NEW_RUNTIME_KEY`)
-//! through `crate::tests::`, and `runtime_services::` through its own
-//! `use crate::runtime_services;` for the tests that drive a restart through
-//! `runtime_services`'s public entry points.
+//! `stop_server` answer with its `internal_stop_server_value`. The spawn helpers
+//! come from `service_launch.rs`, which does not import this module back; the
+//! keyless-respawn check on a restart is `rocm_core`'s shared guard
+//! (`ensure_public_service_has_endpoint_key`).
 
 use std::fs;
 use std::io;

@@ -3,16 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! The bearer key that guards a managed service's endpoint.
-//!
-//! The endpoint-API-key generator, its header-safety check, and the one guard
-//! `rocm` and `rocmd` both apply before bringing a recorded service back up
-//! (see [`ensure_public_service_has_endpoint_key`]).
-//!
-//! The key is drawn from a CSPRNG — deliberately never derived from
-//! [`crate::service_identity`]'s timestamp-based, guessable
-//! [`crate::generate_service_id`] — and the two meet only at the filesystem
-//! layer, where a service's endpoint key is stored in a sidecar named after its
-//! [`crate::ServiceId`].
 
 /// Number of random alphanumeric characters in a generated endpoint API key.
 /// 48 chars from a 62-symbol alphabet is ~285 bits of entropy — far beyond what

@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Loopback HTTP file server for the install lifecycle E2E scenario.
-//!
-//! The scenario points the real installer at this server to exercise its
-//! native HTTP download path, so the server's only job is to serve one
-//! directory correctly and unremarkably.
+//! Loopback HTTP file server a scenario points the real installer or CLI at, to
+//! exercise its native HTTP download path.
 //!
 //! It is `tower_http`'s `ServeDir` on the suite's shared server plumbing
 //! ([`crate::http_server`]), rather than a hand-rolled `TcpListener` loop. A
@@ -15,13 +12,11 @@
 //! server this replaced: a request split across TCP segments parsed as `GET /`,
 //! and `accept()` on Windows returns a socket that inherits the listener's
 //! non-blocking mode, so a read failed outright whenever the request bytes had
-//! not landed yet. Traversal was never one — the removed `safe_join` handled
-//! it — but it is a third thing a test server should not be maintaining.
+//! not landed yet.
 //!
 //! One deliberate tradeoff: `ServeDir` rejects `..`, drive prefixes and root
-//! components but does not canonicalise, so unlike `safe_join` it follows
-//! symlinks out of the served root. The root is a test-created `TempDir` with
-//! no attacker-controlled symlinks, so this does not matter here.
+//! components but does not canonicalise, so it follows symlinks out of the
+//! served root. Serve only a tree the scenario built itself.
 
 use std::path::Path;
 

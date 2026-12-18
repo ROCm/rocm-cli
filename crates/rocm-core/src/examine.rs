@@ -7,17 +7,8 @@
 //! Rust port of the `rocm-doctor` skill's `examine.py`. It gathers the host
 //! signals the diagnosis catalog reasons over and serializes them as the
 //! **Examination** JSON document (`rocm examine --json`). The field names and
-//! shapes mirror `examine.py` field-for-field so the catalog consumes the CLI's
-//! output unchanged.
-//!
-//! This file holds the document types and `Examination::probe`, which runs the
-//! probes in order. The probes live in child modules: `linux_gpus` (Linux GPU
-//! enumeration), `linux_driver` (kernel modules, device nodes, Secure Boot),
-//! `rocm_install_probe` (how ROCm was installed, and the repository files),
-//! `library_copies` (the loader library-copy search), `framework` (PyTorch and
-//! llama.cpp), `host_env` (OS, CPU, environment, shared memory, container and
-//! kernel log), `wsl` (the WSL probe and the probe of a named distribution) and
-//! `windows` (the native Windows probes).
+//! shapes mirror `examine.py`'s, plus a few CLI-only additions such as `status` and
+//! `wsl`.
 
 use crate::FrameworkInterpreter;
 use serde::{Deserialize, Serialize};

@@ -3413,7 +3413,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## More docs
 
-- [Architecture and module map](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
+- [Architecture overview](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
 - [Testing and verification](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md)
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)
