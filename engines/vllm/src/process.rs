@@ -237,6 +237,7 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         fail_unready_server(&mut child, &request.state_path);
         return Err(e);
     }
+
     let status =
         wait_for_ready_server_to_end(&mut child, &request.state_path, request.log_path.as_deref())?;
     if status.success() {
@@ -272,9 +273,8 @@ fn wait_for_ready_server_to_end(
 ) -> Result<std::process::ExitStatus> {
     let ready_at = Instant::now();
     let server_pid = child.id();
-
-    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     let status = child.wait().context("failed waiting for vLLM server")?;
+    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     crate::state::write_terminal_state(
         state_path,
         if status.success() {
@@ -2449,6 +2449,7 @@ mod tests {
             .expect("the teardown reaps the server");
         (status, worker_gone, elapsed)
     }
+
     /// The server's output reaches the log through [`attach_service_log`], and a
     /// line appended meanwhile, as a stop does, is still there after the
     /// server's next write: its handle appends rather than keeping its own
@@ -2609,7 +2610,6 @@ mod tests {
             "nothing was written"
         );
     }
-
 
     /// The readiness-failure teardown with a real stop and a short grace: a
     /// server that ignores `SIGTERM`, and its worker, are killed, the teardown
