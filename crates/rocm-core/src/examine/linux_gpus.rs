@@ -7,7 +7,7 @@
 //! and APU classification they share.
 
 use super::{Examination, Gpu};
-use crate::command_capture::CommandOutcome;
+use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::{MEDIUM, reported_rc, run, which};
 use std::path::Path;
 use std::time::Duration;
@@ -388,17 +388,35 @@ fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duratio
         return;
     }
     e.rocminfo_present = true;
-    let capture = run(program, &[], timeout);
-    if capture.outcome == CommandOutcome::TimedOut {
+    apply_rocminfo_capture(e, &run(program, &[], timeout), timeout);
+}
+
+/// Fold one finished `rocminfo` run into the examination, split from the process
+/// launch so a test can hand it an ending the real executor cannot be made to
+/// produce on demand.
+fn apply_rocminfo_capture(e: &mut Examination, capture: &CommandCapture, timeout: Duration) {
+    if matches!(
+        capture.outcome,
+        CommandOutcome::TimedOut | CommandOutcome::WaitFailed
+    ) {
         // Its own status and a failure, unlike the other endings below: reading
-        // a timeout as `error rc=124` named an exit code the run never had. Only
-        // `not-loaded` is read by another module (`diagnose/linux.rs`), so a new
-        // value changes no verdict.
+        // it as `error rc=124` named an exit code the run never had. A failed
+        // wait counts as a timeout because the executor kills the child when it
+        // cannot wait for it (`Settled::WaitFailed` in `process/bounded.rs`), the
+        // reading `ran_out_of_time` in `framework.rs` takes too. It is checked
+        // before the output text, so a run that printed "ROCk module is NOT
+        // loaded" and then hung reads `timed-out`, not `not-loaded`:
+        // `diagnose/linux.rs` adds its "rocminfo says 'ROCk module is NOT
+        // loaded'" evidence only for `not-loaded`, so that evidence is absent for
+        // such a run, and the entry says the probe hung.
         e.rocminfo_status = "timed-out".to_owned();
-        e.probe_failures.push(format!(
-            "rocminfo timed out after {} s; GPU agents not listed",
-            timeout.as_secs()
-        ));
+        let how = if capture.outcome == CommandOutcome::TimedOut {
+            format!("rocminfo timed out after {} s", timeout.as_secs())
+        } else {
+            "rocminfo could not be waited for".to_owned()
+        };
+        e.probe_failures
+            .push(format!("{how}; GPU agents not listed"));
         return;
     }
     if !capture.succeeded() {
@@ -3798,8 +3816,23 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
+    fn rocminfo_whose_wait_failed_reads_as_a_timeout_not_as_error_rc_124() {
+        let mut capture =
+            CommandCapture::from_text(vec!["rocminfo".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::WaitFailed;
+        let mut e = Examination::default();
+        apply_rocminfo_capture(&mut e, &capture, LIMIT);
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo could not be waited for; GPU agents not listed"]
+        );
+    }
+
+    #[test]
     fn rocminfo_that_exits_non_zero_is_not_a_probe_failure() {
-        // Only a timeout is one: `error rc=N` and its siblings stay a status.
+        // Only a run that was cut off is one: `error rc=N` and its siblings stay
+        // a status.
         let e = rocminfo(&Ending::PrintsThenExits(3), "boom");
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
