@@ -1602,3 +1602,15 @@ Feature: GPU detection and system inspection
     Then the check succeeds
     And the machine-readable report says the machine is ready
     And the machine-readable report names "rocm serve <model> --engine lemonade" as the next step
+
+  # `lspci` is the one probe that lists a machine's GPUs, and a hung one used to
+  # be recorded as "returned non-zero", an exit it never made. The stand-in
+  # never answers, so the run lasts the probe's own limit (a few seconds), and
+  # the inspection must name the timeout. A slow `lspci` that exits 0 is
+  # `examine-48`'s; the other probes (rocminfo, the framework probes) are covered
+  # by unit tests, because a scenario for each would wait out its limit again.
+  @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-120 - A PCI listing tool that never answers is reported as having timed out
+    Given a machine whose lspci never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection reports that lspci timed out and not that it returned non-zero

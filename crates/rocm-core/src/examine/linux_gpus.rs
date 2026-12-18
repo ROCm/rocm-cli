@@ -3614,7 +3614,9 @@ mod tests {
 
 /// What the `lspci` and `rocminfo` probes make of each way their program can end,
 /// run through the real executor against stand-in programs.
-#[cfg(all(test, unix))]
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
 mod fact_probe_outcome_tests {
     use super::*;
     use crate::fake_executable::write_fake_executable;

@@ -4150,36 +4150,50 @@ const INSPECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(15
 const LEFTOVER_LSPCI_ADDRESS: &str = "0000:fe:00.0";
 const LEFTOVER_LSPCI_LINE: &str = "0000:fe:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744c] (rev c8)";
 
-#[given(
-    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
-)]
-async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
-    // A simulated native Linux root: the PCI probe is skipped on WSL, so a runner
-    // that is a WSL host would otherwise never reach the stand-in.
+/// Plant a simulated native Linux root whose `lspci` is `script`, a shell script,
+/// and put its directory first on the `PATH` the CLI runs with.
+///
+/// Native Linux because the PCI probe is skipped on WSL, so a runner that is a
+/// WSL host would otherwise never reach the stand-in.
+fn plant_standin_lspci(world: &mut E2eWorld, script: String) {
     plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
     let bin = world
         .isolated_root
         .as_ref()
         .expect("no isolated root")
         .path()
-        .join("leftover-bin");
+        .join("standin-lspci-bin");
     std::fs::create_dir_all(&bin).expect("failed to create the stand-in lspci's directory");
-    // The `sleep` starts in the background of the script, so it inherits the
-    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
-    // outlives the script, which exits 0 straight after printing.
-    rocm_core::fake_executable::write_fake_executable(
-        &bin.join("lspci"),
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
-        ),
-    )
-    .expect("failed to write the stand-in lspci");
+    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), script)
+        .expect("failed to write the stand-in lspci");
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .expect("PATH entries cannot hold a separator");
     world.command_env.retain(|(key, _)| *key != "PATH");
     world.command_env.push(("PATH", path));
+}
+
+#[given(
+    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
+)]
+async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
+    // The `sleep` starts in the background of the script, so it inherits the
+    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
+    // outlives the script, which exits 0 straight after printing.
+    plant_standin_lspci(
+        world,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
+        ),
+    );
+}
+
+#[given("a machine whose lspci never answers")]
+async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
+    // `exec` makes the sleep the process the CLI started, so the CLI's deadline
+    // kills it and no process is left holding the pipes.
+    plant_standin_lspci(world, "#!/bin/sh\nexec sleep 120\n".to_owned());
 }
 
 #[when("the user inspects that machine in machine-readable form and the time it takes is measured")]
@@ -4201,6 +4215,28 @@ async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &m
         elapsed < INSPECTION_BUDGET,
         "the inspection took {elapsed:?}, so it waited for the {LEFTOVER_PROCESS_SECONDS}s \
          background process that held `lspci`'s output open"
+    );
+}
+
+#[then("the inspection reports that lspci timed out and not that it returned non-zero")]
+async fn assert_the_inspection_reports_the_lspci_timeout(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures: Vec<&str> = json
+        .pointer("/probe_failures")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `probe_failures` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the lspci failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("lspci timed out after ") && !failures[0].contains("non-zero"),
+        "{failures:?}"
     );
 }
 
