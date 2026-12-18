@@ -412,18 +412,46 @@ const STDERR_DRAIN_GRACE_ON_SUCCESS: Duration = Duration::from_millis(200);
 /// write, or a reader still running when the grace period ended, leaves it the
 /// kept stderr.
 ///
+/// `stdout` must not be `Stdio::piped()`: only stderr is drained, so a piped
+/// stdout would fill and block the child.
+///
 /// This is not `rocm_core::run_bounded` (`process/bounded.rs`) because it needs
 /// what that executor lacks: live mirroring of stderr, a caller-chosen stdout,
 /// and no overall deadline for an install that may run for many minutes. The
 /// reader is abandoned after a grace period, as there. Converging the ad-hoc
 /// capture helpers is tracked in #623.
 pub(super) fn run_uv_capturing_stderr(
+    command: Command,
+    stdout: Stdio,
+    mirror: bool,
+    heartbeat_label: &str,
+    launch_context: &str,
+    describe_failure: impl FnOnce(ExitStatus, &str) -> String,
+) -> Result<()> {
+    run_uv_capturing_stderr_with_heartbeat(
+        command,
+        stdout,
+        mirror,
+        heartbeat_label,
+        launch_context,
+        describe_failure,
+        ProgressConfig::default(),
+        Box::new(std::io::stderr()),
+    )
+}
+
+/// [`run_uv_capturing_stderr`] with the heartbeat's timing and output given, so a
+/// test can make that output stall.
+#[allow(clippy::too_many_arguments)]
+fn run_uv_capturing_stderr_with_heartbeat(
     mut command: Command,
     stdout: Stdio,
     mirror: bool,
     heartbeat_label: &str,
     launch_context: &str,
     describe_failure: impl FnOnce(ExitStatus, &str) -> String,
+    heartbeat_config: ProgressConfig,
+    heartbeat_out: Box<dyn Write + Send>,
 ) -> Result<()> {
     let mut child = command
         .stdin(Stdio::null())
@@ -442,6 +470,8 @@ pub(super) fn run_uv_capturing_stderr(
     let reader_mirror_failed = Arc::clone(&mirror_failed);
     let abandoned = Arc::new(AtomicBool::new(false));
     let reader_abandoned = Arc::clone(&abandoned);
+    // Abandoning a reader that cannot finish is deliberate: a parked reader holds
+    // a stack and no CPU, the trade `rocm_core::process::bounded` makes for its own.
     thread::spawn(move || {
         copy_and_keep_tail(
             stderr,
@@ -453,14 +483,9 @@ pub(super) fn run_uv_capturing_stderr(
         );
         let _ = finished.send(());
     });
-    let heartbeat = start_heartbeat(
-        mirror,
-        heartbeat_label,
-        ProgressConfig::default(),
-        Box::new(std::io::stderr()),
-    );
+    let heartbeat = start_heartbeat(mirror, heartbeat_label, heartbeat_config, heartbeat_out);
     let waited = child.wait();
-    drop(heartbeat);
+    retire_heartbeat(heartbeat);
     let status = waited.context("failed to wait for uv")?;
     let grace = if status.success() {
         STDERR_DRAIN_GRACE_ON_SUCCESS
@@ -498,6 +523,17 @@ fn start_heartbeat(
     out: Box<dyn Write + Send>,
 ) -> Option<StepProgress> {
     mirror.then(|| StepProgress::start_with(label, config, out))
+}
+
+/// Drops the heartbeat on its own thread, because `StepProgress::drop` joins a
+/// thread that may be blocked writing to a stalled stderr, and the caller's
+/// bounded drain grace must not wait on that. The stop flag is set on that thread
+/// once the lock is free, so a line due at that instant can still print after the
+/// caller's next output.
+fn retire_heartbeat(heartbeat: Option<StepProgress>) {
+    if let Some(heartbeat) = heartbeat {
+        thread::spawn(move || drop(heartbeat));
+    }
 }
 
 /// What a failure message shows of the kept stderr: nothing when it was mirrored
@@ -1515,6 +1551,95 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A heartbeat output that parks its first write until released, like a
+    /// terminal paused with Ctrl-S.
+    #[cfg(unix)]
+    struct StalledSink {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl Write for StalledSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(30));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs a stand-in `uv` that outlives the heartbeat period and exits with
+    /// `exit_code`, while the heartbeat's output is stalled, and returns how it
+    /// ended if it returned within the deadline.
+    #[cfg(unix)]
+    fn run_uv_with_stalled_heartbeat(label: &str, exit_code: i32) -> Option<Result<()>> {
+        let (root, _paths) = test_paths(label);
+        fs::create_dir_all(&root).unwrap();
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\nsleep 0.3\nexit {exit_code}\n"),
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = run_uv_capturing_stderr_with_heartbeat(
+                Command::new(&uv),
+                Stdio::null(),
+                true,
+                "fake uv",
+                "failed to launch fake uv",
+                |status, _| format!("install step: uv exited with {status}"),
+                ProgressConfig {
+                    heartbeat_period: Duration::from_millis(20),
+                    min_progress_interval: Duration::from_millis(10),
+                },
+                Box::new(StalledSink {
+                    entered: entered_tx,
+                    release: release_rx,
+                }),
+            );
+            let _ = result_tx.send(result);
+        });
+        let stalled = entered_rx.recv_timeout(Duration::from_secs(5));
+        let outcome = result_rx.recv_timeout(Duration::from_secs(3));
+        drop(release_tx);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            stalled.is_ok(),
+            "the heartbeat never wrote, so the sink was never stalled"
+        );
+        outcome.ok()
+    }
+
+    /// `StepProgress::drop` joins the heartbeat thread, which holds the lock while
+    /// it writes: a write that never returns must not keep the run from returning.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_heartbeat_write_does_not_hold_up_a_uv_that_exited_zero() {
+        let outcome = run_uv_with_stalled_heartbeat("uv-heartbeat-stalled-success", 0)
+            .expect("the run was still waiting on the stalled heartbeat write after 3s");
+        outcome.expect("a uv that exits 0 must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_heartbeat_write_does_not_hold_up_a_uv_that_failed() {
+        let outcome = run_uv_with_stalled_heartbeat("uv-heartbeat-stalled-failure", 1)
+            .expect("the run was still waiting on the stalled heartbeat write after 3s");
+        let message = format!("{:#}", outcome.expect_err("a uv that exits 1 must fail"));
+        assert!(
+            message.contains("install step: uv exited with"),
+            "{message}"
+        );
     }
 
     #[test]

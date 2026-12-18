@@ -5,11 +5,12 @@
 //! How a failed wheel resolution is worded: the headline every failure starts
 //! with, the channel and format advice a failure gets unless it is a
 //! certificate failure (`canonical_wheel_resolution_hint`), and the guidance a
-//! certificate failure of the CLI's own index fetch ends with
-//! (`rocm_cli_certificate_failure`). `wheel_resolution_error` wraps the error of
+//! certificate failure of the CLI's own download of `uv` ends with
+//! (`guided_cli_download_failure`). `wheel_resolution_error` wraps the error of
 //! the resolution proper and `headline_index_fetch_failure` the earlier fetch of
-//! the aggregate root, whose guidance the fetch itself added; `wheel` calls both
-//! and decides nothing about wording.
+//! the aggregate root, whose guidance `download_text_cached` in `fetch` added;
+//! `wheel` calls both for those two failures. The `uv pip compile` metadata
+//! failure words its own certificate case in `resolve_published_pip_package_versions`.
 
 use super::super::source::TheRockChannel;
 use rocm_core::{
@@ -37,10 +38,13 @@ fn wheel_resolution_failure_message(
     format!("{headline}\n\n{}", canonical_wheel_resolution_hint(channel))
 }
 
-/// A certificate failure of the CLI's own index fetch, flattened so the
-/// guidance comes last. `None` for any other failure, and for one that already
-/// carries guidance, as a `uv` failure does.
-fn rocm_cli_certificate_failure(chain_text: &str, headline: &str) -> Option<anyhow::Error> {
+/// A certificate failure of the CLI's own download of `uv`, flattened so the
+/// guidance comes last. That download is `ensure_uv_binary` in rocm-core's
+/// `uv.rs`, reached through `uv_for_compile`; it goes through
+/// `download_file_to_path`, which adds no guidance, unlike the index fetches
+/// `download_text_cached` guides. `None` for any other failure, and for one that
+/// already carries guidance, as a `uv` failure does.
+fn guided_cli_download_failure(chain_text: &str, headline: &str) -> Option<anyhow::Error> {
     if !reports_untrusted_certificate(chain_text)
         || carries_untrusted_certificate_guidance(chain_text)
     {
@@ -62,7 +66,7 @@ pub(super) fn wheel_resolution_error(
     index_url: &str,
 ) -> anyhow::Error {
     let chain_text = format!("{error:#}");
-    rocm_cli_certificate_failure(&chain_text, &wheel_resolution_headline(channel, index_url))
+    guided_cli_download_failure(&chain_text, &wheel_resolution_headline(channel, index_url))
         .unwrap_or_else(|| {
             error.context(wheel_resolution_failure_message(
                 channel,
@@ -91,15 +95,9 @@ pub(super) fn headline_index_fetch_failure(
     )
 }
 
-/// Recovery guidance appended to family/index resolution failures so a clean
-/// first run can recover without the user having to guess a `--family`.
-///
-/// `source` is the [`FamilyResolution::source`](crate::therock::source::FamilyResolution) that produced `family`:
-/// auto-detected (`host`, `managed-runtime`) versus user-supplied (`manifest`
-/// from `--family`, `env` from `ROCM_CLI_THEROCK_FAMILY`). The wording differs
-/// so an auto-detected miss points the user at `--family`, while a user-supplied
-/// miss confirms the family they already named. Both point at the other channel
-/// and, where valid for the platform, the other install format.
+/// Advice appended to a failed resolution that is not a certificate failure. It
+/// names the other channel and, off Windows, `--format tarball`; it never
+/// suggests `--family`, and reads the same however the family was chosen.
 fn canonical_wheel_resolution_hint(channel: TheRockChannel) -> String {
     let other_channel = match channel {
         TheRockChannel::Release => "nightly",
@@ -166,15 +164,20 @@ mod tests {
     const INDEX_URL: &str = "https://example.test/simple";
     const UREQ_CERTIFICATE_TEXT: &str = "failed to GET https://example.test/simple/rocm/: \
          tls connection init failed: invalid peer certificate: UnknownIssuer";
+    const UV_DOWNLOAD_CERTIFICATE_TEXT: &str = "failed to download uv from \
+         https://example.test/uv/uv.tar.gz: tls connection init failed: \
+         invalid peer certificate: UnknownIssuer";
 
     fn rocm_cli_guidance() -> String {
         rocm_core::untrusted_certificate_guidance(CertificateClient::RocmCli, cfg!(windows))
     }
 
+    // Stands for `ensure_uv_binary`'s download failing: unlike the index fetches,
+    // nothing before `wheel_resolution_error` adds guidance to it.
     #[test]
-    fn a_certificate_failure_of_the_clis_own_fetch_ends_with_the_cli_guidance() {
+    fn a_certificate_failure_of_the_uv_binary_download_ends_with_the_cli_guidance() {
         let error = wheel_resolution_error(
-            anyhow::anyhow!(UREQ_CERTIFICATE_TEXT),
+            anyhow::anyhow!(UV_DOWNLOAD_CERTIFICATE_TEXT),
             TheRockChannel::Release,
             INDEX_URL,
         );
@@ -185,8 +188,8 @@ mod tests {
             "starts with the headline"
         );
         assert!(
-            message.contains(UREQ_CERTIFICATE_TEXT),
-            "keeps the fetch failure"
+            message.contains(UV_DOWNLOAD_CERTIFICATE_TEXT),
+            "keeps the download failure"
         );
         assert!(
             message.ends_with(&rocm_cli_guidance()),

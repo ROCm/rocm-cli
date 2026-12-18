@@ -1457,7 +1457,9 @@ $env:UV_SYSTEM_CERTS = "true"
 ```
 
 The proxy variables (`HTTPS_PROXY` and the others) are covered in the
-installation guide's "Behind a proxy" section.
+installation guide's
+[Behind a proxy](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/install/installation.md#behind-a-proxy)
+section.
 
 #### Driver installation
 
