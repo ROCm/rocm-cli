@@ -16,10 +16,8 @@
 //! is clamped against *its* next tensor's offset (`sizing` in
 //! [`crate::gguf_fit`]); both differ per file, so a borrowed header would
 //! state one quantization's breakdown with another's confidence. A
-//! quantization that could not be reached inside the budget, or that lies past the
-//! per-command cap ([`crate::gguf_source::MAX_PROBED_QUANTIZATIONS`]), is reported
-//! as not estimated, with the reason, and never guessed. [`repository_fit_lines`]
-//! renders the rows smallest first.
+//! quantization that could not be reached inside the budget is reported as not
+//! estimated, with the reason, and never guessed.
 
 use crate::diagnose::Fix;
 use crate::gguf_fit::{

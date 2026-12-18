@@ -14,27 +14,19 @@
 //! It also owns the related compatibility shims and checks for the other system
 //! libraries the ROCm torch wheel needs on minimal hosts: a compiled
 //! `libmpi_cxx.so.40` stub that supplies the legacy OpenMPI C++ binding symbols
-//! OpenMPI 5.x dropped (see [`ensure_mpi_cxx_compat`]; [`remove_stale_mpi_cxx_stub`] removes a
-//! leftover stub where the host has a real library) and the runtime checks
+//! OpenMPI 5.x dropped (see [`ensure_mpi_cxx_compat`]) and the runtime checks
 //! plus install plans for the `libatomic.so.1` (see [`libatomic_present`] /
 //! [`build_libatomic_install_plan`]) and `libnuma.so.1` (see [`libnuma_present`]
-//! / [`build_libnuma_install_plan`]) runtimes. The ROCm SDK bundles numa only
-//! under a renamed soname with rewritten symbol versions, which cannot satisfy
-//! torch's `libnuma_1.2` binding, so the real numactl runtime is installed
-//! rather than shimmed.
+//! / [`build_libnuma_install_plan`]) runtimes.
 //!
 //! The plan is never executed here; callers present it for explicit approval and
 //! run it through their normal privileged-command flow (mirroring the native
 //! driver-install plan). Detection is Linux/WSL only — native Windows vLLM is
-//! unsupported, so the caller skips this path there.
+//! unsupported.
 //!
-//! The distro-generic half of that planning — the package-manager model, the
-//! plan and command types, reading os-release to plan with a builder, install
-//! hints, the root/`sudo` checks and the `apt-get -s` helpers — lives in
-//! `package_plan.rs` and is re-exported from here. This module keeps the
-//! per-library detection, the builders (`build_openmpi_install_plan`,
-//! `build_libatomic_install_plan`, `build_libnuma_install_plan`) and the hints
-//! that name each runtime.
+//! The distro-generic half of that planning lives in `package_plan.rs` and is
+//! re-exported from here. This module keeps the per-library detection, builders
+//! and hints.
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]

@@ -7,9 +7,8 @@
 //! `runtimes`, `storage`, `comfyui`, `services`, `automations`, `config` and
 //! `setup`.
 //!
-//! The parent module, [`super`], keeps `Cli` and the root `Command` these verbs hang
-//! off, and re-exports these verb enums. Declaration order is load-bearing, because it
-//! sets the order of each command's help list.
+//! Declaration order is load-bearing, because it sets the order of each command's
+//! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
 use crate::cli_args::{

@@ -14,14 +14,9 @@
 //! ComfyUI reports include an AMD GPU rather than only a CPU, and how a
 //! workflow's progress and output images are read from ComfyUI's JSON.
 //!
-//! Every verdict returns the reason as text for the step to panic with. None
-//! reads the environment, so a failure shows what was judged.
-//!
-//! Also here: the text-to-image workflow the scenario submits, the bounds of the
-//! checkpoint download (`CHECKPOINT_DOWNLOAD`, handed to the shared downloader by the
-//! steps because `rocm-core` is a dev-dependency of this crate), `run_logs_in`
-//! (the `start-*.log` files a `start` saved) and `check_examine_result`, which requires
-//! one of the product's two `rocm examine` result lines.
+//! The `check_*` functions and `device_verdict` return the reason as text for the
+//! step to panic with. None reads the environment, so a failure shows what was
+//! judged.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

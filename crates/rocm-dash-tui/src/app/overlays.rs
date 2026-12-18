@@ -3,12 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Overlay bookkeeping and input gating: which manager, console, approval or
-//! modal currently owns the keyboard, closing them, and the predicates the key
-//! handlers and the renderer consult to decide whether a key reaches the
-//! dashboard's global hotkeys or backs out of an overlay.
-//!
-//! The overlays are mutually exclusive: opening one first calls `close_overlays`,
-//! which clears the rest, so at most one is open at a time.
+//! modal currently owns the keyboard.
 //!
 //! A further `impl AppState` block of the reducer in `app/mod.rs`.
 

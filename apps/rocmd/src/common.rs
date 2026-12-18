@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Small helpers for running the `rocm` binary and reading payload strings.
-//!
-//! `run_rocm_capture_for_paths` runs the `rocm` binary that `DaemonHost` names, with the
-//! `ROCM_CLI_*_DIR` variables of the given `AppPaths` set on the child, through
-//! `rocm_core::run_program_capture_with_env`. The module also holds the read-only `rocm update`
-//! message text and `payload_string`, which reads a trimmed, non-empty string from a JSON payload.
 
 use crate::daemon_host::DaemonHost;
 use anyhow::Result;

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The tab modules, `TAB_LABELS`, the folder-tab panel and the tab-chip geometry.
+//! Tabbed view modes and the folder-tab chrome.
 //!
 //! `outlined_chip_spans` computes the tab-chip geometry; the painter (`draw_tab_panel`) and
 //! the click hit-test (`compute_chip_layout`) are both built on it, so a click resolves to

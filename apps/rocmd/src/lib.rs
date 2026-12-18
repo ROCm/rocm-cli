@@ -3,12 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Crate root of `rocmd`, the background daemon, and the library `rocm daemon` embeds.
-//!
-//! The entry points are `run_bin_cli`, `run_from_args` and `parse_args`, re-exported from `cli`,
-//! and `rocm_command_is_read_only`. `parse_args` parses a `rocmd` command line with the real
-//! tree and runs nothing; `rocm_command_is_read_only` reports whether the daemon treats a `rocm`
-//! command as read-only. `rocmd` must not depend on `rocm`, so a `rocm` command is passed to
-//! it as an argument rather than looked up in `rocm`'s tree.
 
 #![allow(clippy::items_after_test_module)]
 

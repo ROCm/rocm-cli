@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Which `torch_alignment:` outcomes the runtime scenarios accept as settled.
-//!
-//! [`is_settled`] accepts `not_applicable` only for an engine that declares no
-//! torch pin, and [`engine_import_verdict`] judges whether the engine's stack
-//! imports in the runtime's own interpreter.
 
 use crate::capability::ProbeError;
 

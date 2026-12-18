@@ -8,13 +8,8 @@
 //! prompt state (`reset_setup_prompt_state`).
 //!
 //! `SetupCommand`, the clap enum `setup` matches on, lives in `cli/subcommands.rs`
-//! with the other subcommand enums. `setup` and `render_setup_status_text` are
-//! `pub(crate)`, re-imported in `main.rs` as `use crate::setup_cmd::{...};`.
-//! `reset_setup_prompt_state` is private.
+//! with the other subcommand enums.
 //!
-//! The regression tests live in this module's own `mod tests`, reaching the
-//! shared `test_paths` fixture through `crate::tests::` and
-//! `write_test_pip_runtime` through `crate::test_support::`.
 //! `setup_reset_cli_output_is_plain_and_persists_first_time_prompt` pins the
 //! wording of the reset message; the behavior it describes is proven by the
 //! dashboard test its comment names.

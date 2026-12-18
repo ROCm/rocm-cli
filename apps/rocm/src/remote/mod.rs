@@ -5,9 +5,9 @@
 //! Driving a remote GPU host from this machine.
 //!
 //! The split this module is built around: **SSH is the control channel, not the
-//! data path.** Everything that inspects or changes the remote — probing it,
-//! starting a managed `rocm serve`, reading the service registry, tearing a
-//! session down — goes over SSH via [`transport`]. The inference traffic does
+//! data path.** Inspecting or changing the remote — probing it, starting a
+//! managed `rocm serve`, reading the service registry, tearing a session down —
+//! goes over SSH via [`transport`]. The inference traffic does
 //! not: the remote publishes its own loopback-bound service onto the tailnet
 //! (see [`publish`]), so there is no local tunnel process and no local port to
 //! keep alive. An endpoint therefore outlives the command that created it and
@@ -22,9 +22,6 @@
 //! trait with a scripted stand-in, and [`tailnet`]/[`publish`] parsing is pure,
 //! so the flows below are unit tests with no network, no SSH server, and no
 //! tailnet.
-//!
-//! This module owns the `rocm remote` command enum, [`RemoteCommand`], and its dispatch,
-//! [`run`].
 
 use std::fmt::Write as _;
 

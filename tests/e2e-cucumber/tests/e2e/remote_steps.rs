@@ -2,14 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `remote.feature`: `rocm remote`, run directly and as the assistant's
-//! `rocm_command` tool.
+//! Steps for `remote.feature`.
 //!
-//! Every scenario here plants a stand-in `tailscale` (the `fake-tailscale` fixture) on
-//! the CLI's `PATH` and points it at a status document the step wrote. Without that
-//! these would pass or fail depending on whether the machine running them happens to have
-//! Tailscale installed and peered — and "no targets" would look the same as
-//! "the feature is broken".
+//! A scenario that needs a tailnet plants a stand-in `tailscale` (the `fake-tailscale`
+//! fixture) on the CLI's `PATH` and points it at a status document the step wrote.
+//! Without that these would pass or fail depending on whether the machine running them
+//! happens to have Tailscale installed and peered — and "no targets" would look the
+//! same as "the feature is broken".
 
 use std::path::{Path, PathBuf};
 

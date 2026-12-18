@@ -3,19 +3,12 @@
 // SPDX-License-Identifier: MIT
 
 //! Managed Python for TheRock installs: finding an interpreter that can serve
-//! the install (an explicit `ROCM_CLI_PYTHON`, one on `PATH`, or the managed one
-//! `uv` provisions), the interpreter the layout requires (`python_requirement`),
-//! the wheel tags that interpreter reports, and creating the runtime's virtual
-//! environment.
-//!
-//! The requirement narrows to an explicit `--python-version`
-//! (`python_requirement_for_version`) or to the wheel tag a runtime recorded
-//! (`python_requirement_for_tag`).
+//! the install, the interpreter the layout requires (`python_requirement`), and
+//! creating the runtime's virtual environment.
 //!
 //! Builds on `io`, `process` and `source` (`python_requirement` takes a
-//! `SourceLayout`); nothing in those depends on this module. The one item it
-//! reads from `therock.rs` is `venv_python_path`, which lives there with the
-//! other keys and roots helpers.
+//! `SourceLayout`). It reads `venv_python_path` from `therock.rs`, which keeps it
+//! with the other keys and roots helpers.
 
 use super::io::{linux_temp_dir, windows_temp_dir};
 use super::process::{

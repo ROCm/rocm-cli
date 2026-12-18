@@ -2,12 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The resolve-model, launch, serve and stop handlers: recipe validation, device-policy and
-//! GPU-index resolution, the vLLM server spawn with its launch environment, and readiness polling.
-//!
-//! The adapter is GPU-only: a CPU-only policy is refused, never served on the CPU. A server that
-//! never becomes ready is torn down by `fail_unready_server` and recorded as `failed`.
-
 use anyhow::{Context, Result, anyhow, bail};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_PORT, require_nonempty};
 use rocm_engine_protocol::{

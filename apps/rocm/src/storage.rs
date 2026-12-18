@@ -4,24 +4,18 @@
 
 //! `rocm storage` command handlers.
 //!
-//! Every SDK install that resolves a new version gets its own multi-gigabyte
+//! An SDK install that resolves a new version gets its own multi-gigabyte
 //! runtime folder (`runtime_key()` folds the version into the key), so old ones
 //! accumulate. This module provides a read-only report of what is on disk and a
-//! bounded, heavily guarded way to reclaim the space. `report_output` returns the
-//! report, as text or JSON.
+//! bounded, heavily guarded way to reclaim the space.
 //!
 //! Runtime removal deliberately owns no deletion logic of its own: it delegates
 //! to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
 //! config/marker cleanup stays in one place, and the guard that decides whether
 //! a folder may be touched at all is the existing
 //! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives
-//! here for runtimes is only the *selection* policy — which is exactly the part
-//! that needs to be conservative, because prune acts on a set the user never
-//! enumerated.
-//!
-//! Both removal verbs end a declined confirmation through `confirm_removal`, so
-//! neither can end a decline differently from the other: a line saying nothing
-//! was removed, then the declined status.
+//! here for runtimes is the *selection* policy, the part that needs to be
+//! conservative because prune acts on a set the user never enumerated.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

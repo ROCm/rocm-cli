@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Root of the built-in watchers: the registry (`reconcile_watcher_snapshots`) and the
-//! event collector and dispatcher (`evaluate_watchers`) that route each event to its
-//! watcher's handler.
-//!
-//! This root re-exports `stop_requested` and `find_recoverable_service` from
-//! `server_recover`.
+//! Root of the built-in watchers.
 
 use anyhow::Result;
 use rocm_core::{

@@ -5,15 +5,9 @@
 //! SDK-install finalization: settling an engine onto a runtime after an SDK
 //! install, torch alignment, engine-dependency checks, and device checks.
 //!
-//! It calls into the sibling `runtimes_cmd.rs` for runtime activation.
-//!
 //! The host system-package installation (`ensure_openmpi_for_vllm`,
 //! `ensure_libatomic_for_torch`, `ensure_libnuma_for_torch`) lives in
 //! `system_packages.rs`; this module re-exports those three names.
-//!
-//! `SdkInstallConsents` and `settle_engine_install` are `pub(crate)`.
-//! The SDK install success report (`render_sdk_install_success`) ends with the
-//! `runtime_advisory.rs` warning for the installed SDK version, when there is one.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

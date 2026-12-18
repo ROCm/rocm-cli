@@ -13,11 +13,6 @@
 //! [`widen`] adds the reader crates of every changed file in
 //! [`CROSS_CRATE_READS`], and their dependents, to a selection.
 //! [`affected::select_with_readers`] applies it to a set of changed files.
-//!
-//! Besides a read the table does not cover, the guard test
-//! `every_cross_crate_read_selects_its_reader` fails when the files a read reaches
-//! are not in CI's `rust` path category or are in its `inert` one, and when a
-//! directory a read names cannot be listed.
 
 use std::collections::BTreeSet;
 

@@ -18,36 +18,26 @@
 //!   complete build), or `rocm` not starting;
 //! * a channel or source layout generation other than the current nightly ones, or
 //!   a `canonical_source` or `index_url` that is not under the current nightly
-//!   base ([`check_plan`] tests the base as a whole path prefix: the base itself
-//!   or anything below it, not a sibling that shares its characters), which covers the earlier
-//!   multi-arch endpoint or the stable stream taking part in nightly resolution,
-//!   or a plan with no `canonical_source` or `index_url` line;
+//!   base (which covers the earlier multi-arch endpoint or the stable stream
+//!   taking part in nightly resolution), or a plan with no `canonical_source` or
+//!   `index_url` line;
 //! * a selected version that is not a dated nightly (`X.Y.ZaYYYYMMDD`), or whose
 //!   date is not a date;
 //! * a selected build older than `--max-age-days`, which is how a resolver that
 //!   quietly keeps choosing a stale train shows up;
 //! * a `package_specs` entry that pins `rocm` or a `+rocm<build>` framework
 //!   package to a build other than the selected one, which would mix builds in
-//!   one install. This rule is judged only when the dry run resolves the package
-//!   specs. A next-layout dry run does that only with a `uv` already present:
+//!   one install. The dry run resolves the package specs only where
 //!   `plan_version_resolution` in `apps/rocm/src/therock/resolve/uv_access.rs`
-//!   answers `Skip` for a preview that finds none, and `find_uv_binary` in
-//!   `crates/rocm-core/src/uv.rs` looks only at `ROCM_CLI_UV_BINARY` and at the
-//!   managed copy an earlier install left in the CLI's data folder. The hosted
-//!   runners of `.github/workflows/nightly-canary.yml`, scheduled or dispatched,
-//!   have neither, so there the dry run prints `package_specs:` followed by
-//!   `NOT_RESOLVED` (`apps/rocm/src/therock/wheel_plan.rs`, the text
-//!   `not resolved by this preview`) and the rule is not judged.
-//!   `a_dry_run_without_resolved_package_specs_is_not_judged` holds that.
+//!   does not skip; when it prints `package_specs:` followed by `NOT_RESOLVED`
+//!   (`apps/rocm/src/therock/wheel_plan.rs`) this rule is not judged, which
+//!   `a_dry_run_without_resolved_package_specs_is_not_judged` holds.
 //!
 //! It also lists the `rocm` wheel versions the index publishes and reports, as a
 //! warning rather than a failure, when a newer one exists than the one selected:
 //! the resolver skips a build that is not yet complete, so a newer listing alone
 //! is not a fault. What it does not cover: whether a newer listed build is
 //! complete.
-//!
-//! The dry run, the index listing fetch, the clock and the output are parameters of
-//! `run_with`, so its tests drive the code a run executes.
 //!
 //! Exit status: 0 when every family resolves to the current stream, 1 when any
 //! does not, 2 when the check could not run to a verdict (the resolver's constants

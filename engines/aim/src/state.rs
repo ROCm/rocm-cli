@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Service state file I/O and the healthcheck, endpoint and logs protocol answers.
-//!
-//! Also holds the model name the container actually serves (`served_model_id`) and `endpoint_url`,
-//! the `/v1` base URL for a host and port. This module imports nothing from `process`.
 
 use anyhow::{Context, Result};
 use rocm_core::{AppPaths, openai_models_endpoint_has_model, require_nonempty};
@@ -27,12 +24,10 @@ pub(crate) fn healthcheck_service(request: HealthcheckRequest) -> Result<Healthc
 
 /// [`healthcheck_service`] against an explicit state path.
 ///
-/// Split out for the same reason `engines/lemonade`'s `healthcheck_service_at`
-/// is: [`state_path`] resolves through the caller's real `AppPaths`, so the
-/// RPC handler itself could not be driven from a test, and the `device` field
-/// it answers with was only ever covered by calling [`reported_device`]
-/// directly — a test that stays green if this handler stops consulting it at
-/// all (see `healthcheck_rpc_answers_with_the_device_the_state_file_describes`).
+/// Split out because [`state_path`] resolves through the caller's real
+/// `AppPaths`, so a test could not drive the RPC handler itself. The `device`
+/// it answers with comes from [`reported_device`]; see
+/// `healthcheck_rpc_answers_with_the_device_the_state_file_describes`.
 pub(crate) fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckResponse> {
     let state = read_service_state(state_path).ok();
 
@@ -235,13 +230,10 @@ pub(crate) fn write_running_state(
 ///
 /// `probe` is a parameter rather than a direct call to
 /// [`rocm_core::pinned_gpu_name`] so that both branches are reachable from a
-/// test on any host. That probe declines on a machine where more than one AMD
-/// GPU could be the one that answered, and on a machine with none — which is
-/// every CI runner — so a test that let it through would see `None` whether or
-/// not the `uses_gpu` gate was honoured, and would stay green if a `cpu_only`
-/// launch started probing the host again. The same reason
-/// `model_fit::unsupported_here_for` takes its `ruled_out` instead of
-/// re-deriving it.
+/// test on any host. That probe answers only for a host with exactly one AMD
+/// GPU, so on any other host a test that let it through would see `None`
+/// whether or not the `uses_gpu` gate was honoured, and would stay green if a
+/// `cpu_only` launch started probing the host again.
 fn recorded_gpu_name(
     uses_gpu: bool,
     gpu_indices: &[u32],
@@ -253,8 +245,7 @@ fn recorded_gpu_name(
 /// The `gpu_indices` and `gpu_name` already on disk for this service, for a
 /// launch that reattached and so cannot supply its own.
 ///
-/// Returns JSON `null` for either key that is absent or unreadable, which is
-/// what every other writer of this file already means by "not known" — a
+/// Returns JSON `null` for either key that is absent or unreadable: a
 /// first-ever write has no prior document, and a truncated one is no more
 /// authoritative than none.
 fn recorded_gpu_identity(state_path: &Path) -> (Value, Value) {
@@ -311,12 +302,12 @@ pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
 /// Replace the service's state file whole, under the state directory's lock
 /// and published atomically ([`rocm_core::write_json_state_file`]).
 ///
-/// [`write_running_state`] is the only caller; the status writers patch
-/// ([`merge_state_field`]) instead. The document it writes includes a host GPU
+/// The status writers patch ([`merge_state_field`]) instead. The document this
+/// writes includes a host GPU
 /// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
 /// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
 /// its endpoint into the same file in that window. Going through
-/// `write_json_state_file` both orders this against every merge and carries
+/// `write_json_state_file` both orders this against a merge and carries
 /// that publication through the rewrite, the way `engines/lemonade`'s
 /// `write_state` does.
 fn write_state(path: &Path, value: &Value) -> Result<()> {
@@ -498,8 +489,8 @@ mod tests {
     /// `rocm serve` against a container that is already up reattaches instead
     /// of launching, so it never chooses GPU ordinals — but it still rewrites
     /// this state file, and [`write_state`] replaces the document whole. The
-    /// launch that *did* start the container is the only one that knows what it
-    /// pinned, so a reattach must carry those forward rather than write an
+    /// reattach does not know what the launch that started the container
+    /// pinned, so it must carry those forward rather than write an
     /// empty list over them: otherwise `rocm serve` on a running service
     /// silently drops the `device:` row's GPU for a server that still has one.
     ///
@@ -632,8 +623,8 @@ mod tests {
     ///
     /// The gate is asserted through [`recorded_gpu_name`] with a stub probe
     /// that always answers, because the real one
-    /// ([`rocm_core::pinned_gpu_name`]) declines on a host with no AMD GPU or
-    /// with more than one — so on every CI runner the recorded name is `None`
+    /// ([`rocm_core::pinned_gpu_name`]) answers only for a host with exactly
+    /// one AMD GPU — so on any other host the recorded name is `None`
     /// either way, and reading it off the written state file alone would pass
     /// whether or not the policy was consulted. That assertion is kept too,
     /// since it is what the file actually ends up holding; it is just not the
@@ -699,10 +690,9 @@ mod tests {
     /// The `device` the Healthcheck RPC *itself* answers with, not the private
     /// formatter it is supposed to call.
     ///
-    /// Every other device test in the three engines calls `reported_device`
-    /// directly, so reverting the handler's `Some(state) => reported_device`
-    /// wiring to a hardcoded literal kept the whole suite green. This drives
-    /// the handler.
+    /// This drives the handler rather than `reported_device`, so reverting the
+    /// handler's `Some(state) => reported_device` wiring to a hardcoded literal
+    /// turns it red.
     ///
     /// The planted state carries no endpoint, so no HTTP probe is made and
     /// `listed`/`ready` are false — which is the point: this engine reports

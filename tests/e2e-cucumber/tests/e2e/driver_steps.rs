@@ -2,13 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `driver_install.feature`: `rocm install driver` on WSL, bare-metal Linux and
-//! Windows hosts, as a `--dry-run` preview, a review without approval, or an approval.
+//! Steps for `driver_install.feature`.
 //!
-//! These steps never install a driver: each previews, reviews unapproved, or approves a plan
-//! that is refused or only reports. The two Windows steps that run `rocm` (ask and
-//! approve) call `require_native_windows` first, so an explicit cucumber filter cannot
-//! send them at a Linux or WSL host, where `--yes` would approve a real plan;
+//! `ask_windows_driver_install` and `approve_windows_driver_install` call
+//! `require_native_windows` first: an explicit cucumber filter bypasses the platform
+//! tags, and `--yes` on a Linux or WSL host would approve a real plan.
 //! `tests/driver_host_guard.rs` pins that order.
 
 use cucumber::{then, when};

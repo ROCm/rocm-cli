@@ -6,12 +6,10 @@
 //!
 //! Runs a tool that may not be installed under a short timeout and keeps its
 //! stdout only on success, trying each spelling of the program that
-//! [`crate::probe_exec::tool_path_candidates`] gives (`PATHEXT` and the fixed
-//! Windows system locations included). A missing, slow or failing tool reads as
-//! `None`, never as an error. A spelling that could not be started or that failed
-//! moves on to the next; one that timed out, or whose wait failed, ends the
-//! capture, because it names a program that is there and hung.
-//! Each run is [`crate::process::run_bounded`].
+//! [`crate::probe_exec::tool_path_candidates`] gives. A missing, slow or failing
+//! tool reads as `None`, never as an error. A spelling that could not be started
+//! or that failed moves on to the next; one that timed out, or whose wait
+//! failed, ends the capture, because it names a program that is there and hung.
 
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::probe_exec::tool_path_candidates;

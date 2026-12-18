@@ -5,45 +5,12 @@
 //! `rocm runtimes` command: its dispatch, activate/rollback, and the runtime
 //! list, which `runtimes_listing` computes once into a `RuntimesListing` that
 //! prints either as the text table or, with `--json`, as that value serialized
-//! (`docs/json-output.md`). Import and adopt (and recovering the runtime
-//! `rocm setup` created) live in `runtime_adopt.rs`, and uninstall in
-//! `runtime_uninstall.rs`. Registry selection and manifest validation live in
-//! `runtime_registry.rs`; the names other modules import from here
-//! (`current_runtime_manifest`, `select_runtime_manifest`,
-//! `validate_runtime_manifest_for_activation`, `runtime_usability_status`,
-//! and the registry path helpers) are re-exported from this module.
+//! (`docs/json-output.md`).
 //!
-//! `runtimes(command)` is the entry point `main.rs`'s `dispatch()` calls for
-//! `rocm runtimes`, imported there via
-//! `use crate::runtimes_cmd::{runtimes, ...};`.
-//! `RuntimesCommand` is defined in `cli/subcommands.rs` and re-exported by `cli.rs`
-//! with the rest of the `Command`/`Cli` clap definition; this module reaches it as
-//! `crate::RuntimesCommand`, the same way `engines_cmd.rs` reaches `EnginesCommand`.
-//! `RuntimeActivationResult` is
-//! `pub(crate)`: it is read by `append_update_activate_summary` in
-//! `update_cmd.rs`'s `apply_runtime_update` flow. The uninstall plan and apply
-//! code lives in `runtime_uninstall.rs`, and the active-runtime marker model and
-//! `write_active_runtime_marker` in `runtime_registry.rs`; activation and
-//! rollback here write the marker through it, as uninstall does when it drops a
-//! rollback target. A failed activation's restore and three removals touch the
-//! marker without it. The restore puts the earlier bytes back with
-//! `rocm_core::atomic_write::write_file_atomically`, or removes the marker when
-//! there was none before. Uninstalling the runtime in use removes it, and
-//! `rocm config set-default-runtime` and `rocm config clear-default-runtime`
-//! remove it and ignore a failed removal.
-//! `uninstall_runtime`, `should_remove_runtime_install_root`,
-//! `InstallRootDecision`, `ActiveRuntimeMarker` and `active_runtime_marker_path`
-//! are re-exported from here for `storage.rs` and `main.rs`.
-//! `recover_setup_runtime_registration`, `newest_installed_runtime_manifest`
-//! and `setup_runtime_paths` (from `runtime_adopt.rs`) and
-//! `normalize_path_for_compare` (from `runtime_registry.rs`) are re-exported
-//! from here for the modules that import them from this one. The
-//! SDK-install-finalization/torch-alignment/dependency bundle
-//! (`finish_sdk_install` and friends) lives in the sibling
-//! `runtime_install_finalize.rs`, which calls into this module (for
-//! `activate_runtime`, `newest_installed_runtime_manifest` and
-//! `recover_setup_runtime_registration`); this module reaches back into it
-//! only from its own test module.
+//! Import and adopt live in `runtime_adopt.rs`, uninstall in
+//! `runtime_uninstall.rs`, and registry selection and manifest validation in
+//! `runtime_registry.rs`; some names other modules import from here are
+//! re-exports of theirs.
 
 use std::fmt::Write as _;
 use std::fs;

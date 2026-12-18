@@ -10,13 +10,7 @@
 //! expected-pass, expected-fail (xfail), or not-applicable (skip).
 //!
 //! Skip is for "this behaviour can't exist here" (a required engine can't start
-//! on this host, or the pre-warm recorded that vLLM has no install route for the
-//! SDK); xfail is for a declared known bug that reproduces here.
-//!
-//! [`Expectations::applicable_entries`] decides which matrix rows apply to a scenario;
-//! `resolve`, `is_xfail` and `serve_timeout_for` read the matrix through it. For a
-//! scenario that starts a server without `@requires-gpu` and is backed by the mock, it
-//! drops the rows keyed on the engine.
+//! on this host); xfail is for a declared known bug that reproduces here.
 
 use std::collections::BTreeMap;
 

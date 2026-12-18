@@ -4,14 +4,6 @@
 
 //! The attached serve path (`--verbose`/`--foreground`): spawn the managed child
 //! and stream its log in this terminal until the user detaches or stops it.
-//!
-//! When the child exits instead, the session tells a crash from a stop.
-//! `AttachOutcome::Stop` fires only from this session's own keystroke reader, so
-//! an external `rocm services stop` lands in the same `ServerExited` arm as a
-//! crash, and only the stop markers separate them. A crash exits non-zero with
-//! the service log's tail and stamps `failed` on both the manifest and the
-//! engine state file, guarded on the manifest still naming the supervisor this
-//! session spawned.
 
 use super::endpoint_auth::drop_orphaned_endpoint_key_on_already_running;
 use super::helper_autostart::ensure_background_helper_running_quiet;

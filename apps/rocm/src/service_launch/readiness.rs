@@ -7,16 +7,6 @@
 //! fault-injection seam that fabricates a launch on a host with no GPU — see
 //! `e2e_simulate_oom_launch` for the modes it offers and what each one leaves
 //! for the surface under test to compute.
-//!
-//! Whether a server that died was asked to is decided from the stop markers
-//! (`stop_requested_unix_ms`, `settled_stop_unix_ms`) and never from the `status`
-//! string, which a liveness reconciliation writes too (`settle_exited_service`,
-//! `managed_service_stop_was_requested`): a death nobody asked for is recorded
-//! `failed` instead of reading as a clean stop. `UnexplainedDeath` names per call
-//! site which exit points record a crash. `died_during_wait` and `managed_engine_exit_failure_detail`
-//! turn the verdict into what the user is told. `record_wait_outcome` fails the
-//! serve for a record a stop was requested for, or that settled without a stop
-//! marker, or that was removed during the wait, and does not re-create it.
 
 // There is deliberately no `use std::fs`, `use std::thread` or
 // `use rocm_core::process_is_running` here: this file names them by full path.

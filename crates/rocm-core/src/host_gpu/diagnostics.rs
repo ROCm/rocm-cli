@@ -4,9 +4,6 @@
 
 //! The text `rocm install sdk` prints when it cannot resolve a GPU: what the
 //! detection saw, and on Windows the raw output of each inventory query.
-//!
-//! The Windows capture of that raw output runs each query on
-//! [`crate::process::run_bounded`].
 
 use super::detect_host_gpu_summary;
 use super::linux::{detect_linux_primary_gpu_name, detect_linux_sysfs_gfx_target};

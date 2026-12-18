@@ -21,9 +21,6 @@
 //!   `rocm-core`) is not compared, so raising the floor also means checking
 //!   those by hand.
 //!
-//! The script's default os-release and `ldconfig` directory lists are pinned too
-//! (`the_script_declares_its_default_search_lists`).
-//!
 //! Where the script sits in the preflight, and that a failing baseline stops
 //! it before any GPU query, is `workflow_contract.rs`'s to drive.
 

@@ -4,14 +4,9 @@
 
 //! `rocm engines` command handlers.
 //!
-//! `engines` is the entry point for `EnginesCommand`, which is defined in
-//! `cli/subcommands.rs`.
-//!
-//! Which runtime an engine installs into and where its environment lives is
-//! answered in `engine_install_env.rs`, which this module imports from.
-//! `ensure_self_managed_engine_ready` checks that a self-managed engine is ready
-//! to serve, and `env_root_for_service` resolves the environment root for a
-//! service's runtime; both are `pub(crate)`.
+//! `EnginesCommand` is defined in `cli/subcommands.rs`. Which runtime an engine
+//! installs into and where its environment lives is answered in
+//! `engine_install_env.rs`, which this module imports from.
 
 use std::fs;
 use std::path::{Path, PathBuf};

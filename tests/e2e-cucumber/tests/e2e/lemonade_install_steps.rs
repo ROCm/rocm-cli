@@ -6,14 +6,10 @@
 //! Lemonade copies ROCm CLI puts on disk.
 //!
 //! Black-box throughout. The two Lemonade trees and the install record are
-//! planted as plain files in the layout the engine writes, so no scenario
-//! downloads anything; the refusal scenario reaches the engine's free-space
+//! planted as plain files in the layout the engine writes rather than
+//! downloaded; the refusal scenario reaches the engine's free-space
 //! check through the `rocm/e2e-test-hooks` override instead of a full drive,
 //! and the host-library refusal through the same build's library override.
-//!
-//! Also the steps of lemonade-installs-10 to -12: whether the install notice says the
-//! active ROCm SDK is offered to Lemonade, and whether a root is staged for it. The SDK is
-//! planted in a Linux or a Windows wheel layout; on Windows nothing is staged.
 //!
 //! Also the steps of `runtime_setup.feature`'s runtime-33: a Lemonade backend
 //! that could not be aligned to the active ROCm version is not tried again by

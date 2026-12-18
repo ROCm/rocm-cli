@@ -33,9 +33,8 @@
 //!   the runtime key an apply from that line would produce.
 //! * `rocm update --apply --runtime <key> --activate` installs the newer or
 //!   composition-corrected runtime SIDE BY SIDE and makes it the default.
-//!   Side-by-side matters: `install sdk` bakes ABSOLUTE paths into the runtime
-//!   manifest, so a runtime must be created in its final location and never
-//!   moved afterwards.
+//!   Side-by-side matters: `install sdk` bakes ABSOLUTE paths into the runtime, so a
+//!   runtime must be created in its final location and never moved afterwards.
 //! * `rocm runtimes activate <key>` points the tree at the runtime a reuse
 //!   actually meant, which after a repair is not the manifest the report line
 //!   belongs to.
@@ -45,13 +44,6 @@
 //! Living in xtask rather than in workflow shell is deliberate: the decision logic
 //! is then one cross-platform, testable implementation instead of a copy per shell
 //! (bash, PowerShell) that could drift. Same reasoning as `e2e.rs`.
-//!
-//! The SDK install and `rocm update --apply` retry when the index answers with an
-//! HTTP 5xx (`retry_transient_http`). When the default engine's install refuses
-//! because vLLM has no install route for an unpinned nightly SDK
-//! (`engine_is_not_applicable`), the pre-warm writes `ENGINE_NOT_APPLICABLE_MARKER`
-//! under the runtimes directory and succeeds; the e2e suite reads that file and
-//! reports the engine's scenarios as not applicable.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};

@@ -7,15 +7,13 @@
 //!
 //! The end-to-end suite records per-scenario expected failures ("xfail") in
 //! `tests/e2e-cucumber/expectations.toml`, each keyed to a ticket by its `bug`
-//! field. When that bug is fixed the row goes stale, but the reconciler only
-//! notices if the fix's CI lane happens to exercise the very platform and engine
-//! the row is keyed to; otherwise the stale row lurks until an unrelated later PR
-//! turns red with a mis-attributed XPASS.
+//! field. When that bug is fixed the row goes stale, and can turn an unrelated
+//! later pull request red with a mis-attributed XPASS.
 //!
-//! This check closes that gap at authoring time: it collects every ticket id the
+//! This check warns at authoring time: it collects every ticket id the
 //! pull request references (title, body, commit messages) and, when one of them
 //! still has a live xfail row, prints a markdown note asking the author to remove
-//! or narrow it. CI appends the output to the job's step summary.
+//! or narrow it.
 //!
 //! Ticket ids are matched in two shapes so the check keeps working as the project
 //! opens to public GitHub issues: a project tracker id (`ABC-123`) and a GitHub
@@ -27,10 +25,8 @@
 //!
 //! Advisory means a pull request's content never fails the command: every
 //! outcome the content can produce, including a missing matrix, exits 0. A matrix
-//! that cannot be read or parsed is an error, as it is for the e2e harness that
-//! reads the same file. Only each row's `bug` field is read, with `toml`, not the e2e
-//! crate's matrix parser, so this module takes no dependency on that crate. The
-//! matrix path is fixed, never an argument, so a pull request's text cannot steer which file is read. A matrix that moved would
+//! that cannot be read or parsed is an error. The matrix path is fixed, never an argument, so a pull
+//! request's text cannot steer which file is read. A matrix that moved would
 //! silence the hint without a sign; `the_hint_reads_every_bug_row_of_the_real_matrix`
 //! fails when the committed file is missing or no longer parses to its rows.
 

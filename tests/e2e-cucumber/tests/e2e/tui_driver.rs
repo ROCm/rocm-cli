@@ -5,26 +5,20 @@
 //! Black-box driver for the interactive dash/chat TUI.
 //!
 //! The rest of the suite spawns `rocm` with piped stdin/stdout via
-//! `std::process::Command`. That can never exercise the interactive dashboard:
-//! the CLI only enters the crossterm raw-mode event loop when both stdin and
-//! stdout are a real terminal (`rocm_core::interactive_terminal`), and a pipe is
-//! not. A piped run therefore cannot reach the dash (e.g. the chat privacy
-//! notice).
+//! `std::process::Command`. That cannot exercise the interactive dashboard (e.g.
+//! the chat privacy notice): the CLI enters the crossterm raw-mode event loop
+//! when both stdin and stdout are a real terminal
+//! (`rocm_core::interactive_terminal`), and a pipe is not.
 //!
 //! This driver closes that gap the way a user's terminal does: it spawns the
 //! real binary under a pseudo-terminal (`portable-pty`), feeds keystrokes to the
 //! master side, and parses the emitted byte stream into an emulated screen grid
 //! (`vt100`). Assertions read the *current visible screen* — the same thing a
-//! user sees — never the raw output transcript, so stale/erased frames or partial
+//! user sees — not the raw output bytes, so stale/erased frames or partial
 //! escape sequences can't cause false matches.
 //!
 //! It stays black-box: it drives the compiled binary and reads its terminal
 //! output, importing nothing from the product crates.
-//!
-//! `TuiSession::transcript_text` reads the scrollback above the screen too
-//! (`VT_SCROLLBACK` rows), for an assertion about a line a long run has pushed off
-//! the top. `TuiSession::answer` waits for a spawned command's `[y/N]` question,
-//! answers it and returns the exit code, leaving the final screen readable.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

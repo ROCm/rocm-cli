@@ -4,11 +4,6 @@
 
 //! Running the `rocm` CLI as a child process and capturing what it printed.
 //!
-//! The spawn wrappers here are [`run_rocm_capture_with_env`], which runs the
-//! current executable, and [`run_program_capture_with_env`], which runs a program
-//! the caller located. Each returns the shared [`CommandCapture`], which
-//! [`crate::command_capture_text`] formats.
-//!
 //! The bounded-execution half — draining both pipes, the deadline, quoting a
 //! timed-out child's output — is [`crate::process::run_with_timeout`]'s, not this
 //! module's. This module sits above [`crate::process`] and

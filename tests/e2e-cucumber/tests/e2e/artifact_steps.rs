@@ -4,13 +4,6 @@
 
 //! Steps for `artifact_prefetch.feature`: an approved `rocmd` prefetch of a signed
 //! direct-download artifact whose cache marker cannot be published.
-//!
-//! The fixture serves the artifact from a loopback server and signs a one-recipe
-//! index with `xtask keygen` and `xtask sign` (`ROCM_XTASK_BINARY` names a prebuilt
-//! one). The scenario occupies the marker path with a directory, then checks that
-//! the download completed, no temporary marker is left and the directory is intact.
-//! `rocmd` runs with an empty `PATH` and `--allow-native-fallback`, so every host uses
-//! the restricted native fallback, even one that has bubblewrap.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

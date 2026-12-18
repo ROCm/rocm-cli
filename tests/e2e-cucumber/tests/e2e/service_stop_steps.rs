@@ -2,15 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `service_stop.feature`, stopping a managed service:
-//! `rocm services stop <id> --yes` (confirmed, and unconfirmed through the
-//! `ROCM_E2E_STOP_OUTCOME` seam), the `[y/N]` question a stop or restart asks at a
-//! terminal and the refusal it gives without a terminal or `--yes`, and
-//! `rocmd sandbox-tool stop_server`; `rocm services restart --yes` of a server
-//! whose endpoint key is gone, with the refusal it prints, the commands that
-//! refusal names, and the server it leaves as it was; and for
-//! `engine_ipc.feature`, the steps that run `rocm __engine-stdio vllm` with a
-//! request and read its answer.
+//! Steps for `service_stop.feature`, stopping a managed service; the
+//! `ROCM_E2E_STOP_OUTCOME` seam stages a stop that is not confirmed. Also the steps for
+//! `engine_ipc.feature`, which run `rocm __engine-stdio vllm` with a request and read
+//! its answer.
 //!
 //! Black-box: plants a managed-service record as plain JSON in its own isolated
 //! data dir — the same on-disk shape `rocm serve --managed` writes — then runs

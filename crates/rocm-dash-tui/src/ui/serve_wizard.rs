@@ -6,26 +6,15 @@
 //!
 //! The headline operational screen: a compact **model-first** form that builds
 //! a `rocm serve …` invocation and runs it **through the approval gate and the
-//! job-bridge** — never inline, never with a legacy `std::thread::spawn` +
-//! `try_recv`. A served model launched here surfaces in the services manager
-//! and the dashboard's live `gen_tps`.
+//! job-bridge** — never inline.
 //!
-//! Progressive disclosure: the default form is Model → `Advanced settings` →
-//! Launch. Everything else (engine, device policy, host, port, mode) is
-//! automatic and lives behind the inline `Advanced settings` row — expanded in
-//! place, never as a second modal. Because the defaults are genuinely
-//! automatic, the default invocation is exactly `rocm serve MODEL`: the CLI
-//! stays the single resolution authority for engine choice, the GPU-required
-//! policy, the loopback host, the port, and managed mode. The default host and port are
+//! The defaults are automatic, so the default invocation is exactly
+//! `rocm serve MODEL` and the CLI decides the rest. The default host and port are
 //! literal copies of the CLI's, because this crate cannot depend on `rocm-core`; the
 //! `rocm` binary's test `dash_serve_wizard_defaults_are_the_cli_defaults` (in `serve_port.rs`)
 //! holds them equal.
 //!
-//! The model field can be typed directly (a recipe name, alias, or path) or
-//! filled from the reusable [`FolderBrowser`] for a local model path
-//! (`Tab` on the Model field). The approval *decision* is the user's, captured
-//! by the render+event seam; the CLI owns the actual launch — the read-only
-//! chat invariant is untouched.
+//! The approval *decision* is the user's; the CLI owns the actual launch.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;

@@ -2,17 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Probing an installed runtime through its own interpreter: what `rocm_sdk`
-//! reports (`probe_rocm_sdk_runtime`), what its torch can open
-//! (`probe_runtime_devices`), and which torch is installed against which an
-//! engine pins (`probe_torch_alignment`), with the Python scripts each one runs
-//! and the torch-pin helpers (`split_local_version`, `requirement_pinned_version`,
-//! `install_pinned_package`) the engine install uses to put the SDK's torch back.
-//!
-//! Each probe runs under a deadline from `process`; one that does not finish is an
-//! error naming the probe and the deadline, never an empty answer.
-//!
-//! Builds on `process` and `python`; nothing in those depends on this module.
+//! Probing an installed runtime through its own interpreter, plus the torch-pin
+//! helpers the engine install uses to put the SDK's torch back. Builds on
+//! `process` and `python`.
 
 use super::process::{
     PYTHON_METADATA_PROBE_TIMEOUT, RUNTIME_DEVICE_PROBE_TIMEOUT, capture_python_stdout_with_env,

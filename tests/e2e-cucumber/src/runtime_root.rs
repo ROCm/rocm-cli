@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Judging the active runtime folder the full `rocm examine` report prints.
-//!
-//! [`check_runtime_root_not_nested`] rejects a folder that holds `runtimes/wheel`
-//! more than once, the shape re-provisioning inside an existing runtime produced.
 
 /// The field `rocm examine` prints for the managed runtime's install folder.
 const ACTIVE_RUNTIME_ROOT_FIELD: &str = "active_runtime_root";

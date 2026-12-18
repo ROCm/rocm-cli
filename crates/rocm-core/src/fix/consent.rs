@@ -4,19 +4,9 @@
 
 //! Consent and the shared execution helpers of `rocm fix`.
 //!
-//! The consent decision (`consent_without_prompt`, `confirm`), the timeouts
-//! the runners run host commands under, the running-OS family a recipe is
-//! selected by (`current_os`), and the stderr/stdout helpers (`fail!`,
-//! `relay_output`) that cannot themselves panic when a pipe is closed. Used
-//! by `fix.rs` and its runners.
-//!
-//! Also the one way a runner runs a host command ([`run_step`]) and reports
-//! how it ended ([`Step`], [`StepFailure`]): the line printed and the exit
-//! code returned come from the same value, so a timeout cannot be reported as
-//! an exit code, nor an unfinished change as "NOT changed". [`CheckIn`] says whether
-//! a stopped step's check command runs in any shell or in PowerShell, and
-//! [`read_failure`] is the line and exit code for a read a runner plans from that did
-//! not complete.
+//! A step's failure ([`Step`], [`StepFailure`]) carries the line printed and the exit
+//! code returned as one value, so a timeout cannot be reported as an exit code, nor an
+//! unfinished change as "NOT changed".
 
 use super::options::exit;
 use crate::command_capture::{CommandCapture, CommandOutcome};

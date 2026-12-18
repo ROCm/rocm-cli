@@ -7,9 +7,6 @@
 //! Lives in its own lean crate (only `maud` + `serde`/`serde_json`) so both the
 //! `e2e-cucumber` test harness and `xtask` can depend on it without pulling the
 //! harness's heavy tree (cucumber/axum/reqwest/tokio) into `xtask`.
-//!
-//! The modules are private; the crate's public surface is the re-exports and
-//! constants in this file.
 
 mod command_coverage;
 mod components;

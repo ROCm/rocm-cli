@@ -2,44 +2,22 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm serve` command handler. The AIM pre-flight it runs lives in `serve_aim.rs`.
+//! `rocm serve` command handler.
 //!
-//! The engine-recipe overrides `serve()` applies to the launch hint
-//! (`--tool-call-parser`, `--gpu-memory-utilization`, generation defaults and
-//! `--engine-env`) live in `serve_recipe.rs`; this file imports them by name. The
-//! one default `rocm serve` adds itself, vLLM's smaller memory reservation on a GPU
-//! that shares system memory, is *wanted* here (a fact about the host) but
-//! *decided* in `service_launch/launch_recipe.rs`, under the launch lock, from the
-//! services the launch transaction finds there.
+//! The engine-recipe overrides `serve()` applies to the launch hint live in
+//! `serve_recipe.rs`. The default `rocm serve` adds itself, vLLM's smaller
+//! memory reservation on a GPU that shares system memory, is *wanted* here (a
+//! fact about the host) but *decided* in `service_launch/launch_recipe.rs`, under
+//! the launch lock, from the services the launch transaction finds there.
 //!
-//! `main.rs`'s `dispatch()` calls `serve(ServeArgs { .. })`, re-imported via
-//! `use crate::serve_cmd::{ServeArgs, serve};`. `Cli` is not referenced from this
-//! file; `DevicePolicyArg` (part of the clap arg tree) is, via `use crate::DevicePolicyArg`.
+//! Ahead of the no-usable-GPU bail `serve()` runs a model-keyed reuse pre-gate
+//! (`reuse_pregate_opens`); the comment on that function says when it may probe.
 //!
-//! Before launching, `serve()` prints the `runtime_advisory.rs` warning to stderr
-//! (`advise_serve`). Ahead of the
-//! no-usable-GPU bail it runs a model-keyed reuse pre-gate (`reuse_pregate_opens`);
-//! the comment on that function says when it may probe, and the comment at its call
-//! site says what the serve path does today.
-//!
-//! `collect_serve_notes` folds the GPU and device warnings into the interactive
-//! summary. The interactive startup wait is
-//! split across modules: `serve_progress.rs` decides when the wait stops, and
-//! this file picks the policy (`ServeStartupPolicy::for_background_serve`), draws the
-//! view on the spinner, and starts supervision (`supervise_after_launch_error`) only
-//! after a stop that left the server running.
-//!
-//! The GPU selection helpers (`detect_gpu_count`, `gpu_vram_usage`,
-//! `parse_device_policy`, `parse_gpu_selection`, `select_gpu_indices_under_launch_lock`,
-//! `serve_gpu_low_memory_warning`, `validate_pinned_gpu_index`) live in `gpu_policy.rs`;
-//! `resolve_engine_selection` and `validate_engine_selection_runtime` live in
-//! `engine_runtime_select.rs`; engine selection (`select_serve_engine`) lives in
-//! `serve_engine_select.rs`. The managed-service-spawning tail this file calls into
-//! (`start_managed_service`, `run_attached_service`, `resolve_endpoint_auth`,
-//! `ensure_public_bind_engine_supported`, `drop_orphaned_endpoint_key_on_already_running`,
-//! `print_managed_launch_plain`, `validate_bind_host`,
-//! `ensure_background_helper_running_quiet`) lives under `service_launch/` and is
-//! reached through `service_launch.rs`'s re-exports.
+//! The interactive startup wait is split across modules: `serve_progress.rs`
+//! decides when the wait stops, and this file picks the policy
+//! (`ServeStartupPolicy::for_background_serve`), draws the view on the spinner,
+//! and starts supervision (`supervise_after_launch_error`) only after a stop
+//! that left the server running.
 
 use anyhow::{Result, bail};
 use rocm_core::{

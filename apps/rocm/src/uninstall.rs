@@ -6,16 +6,15 @@
 //!
 //! The plan itself is built by `build_uninstall_plan` in `uninstall_plan.rs`,
 //! which `rocm storage` shares the plan and removal shape with. This module
-//! owns what only uninstall does on top of removing files:
+//! owns what uninstall does on top of removing files:
 //!
 //! - undoing the PATH change the installer recorded making;
 //! - removing the fish completion script the Linux installer recorded writing,
 //!   when it is still the installer's own file;
 //! - deleting the running `rocm.exe` on Windows, which cannot unlink itself.
 //!
-//! [`apply_uninstall_plan`] lives here too: it is the one step that deletes,
-//! and it refuses a plan with a protected root on its own. It also checks each
-//! entry again before removing it, from the plan's `PlannedAs` and `entry_path`.
+//! [`apply_uninstall_plan`] lives here too, and refuses a plan with a protected
+//! root on its own.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;

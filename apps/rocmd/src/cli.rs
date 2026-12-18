@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! The `rocmd` command tree (`Cli`, `Command`) and its dispatch (`run_cli`).
-//!
-//! `run_bin_cli` is the `rocmd` binary's entry point and builds its own Tokio runtime.
-//! `run_from_args` is the entry point of `rocm daemon`: it first marks the process as the daemon
-//! embedded in `rocm` (see `daemon_host`), then runs on a current-thread runtime.
-//! `parse_args` parses a command line with the real tree and runs nothing.
 
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result, bail};

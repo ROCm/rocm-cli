@@ -8,11 +8,8 @@
 //!
 //! Not a Lemonade runtime: it serves one route, with the event names and fields
 //! of the Lemonade release the engine pins (`progress`, `complete` and `error`
-//! server-sent events). Each request takes the next scripted attempt in order
-//! and the last attempt answers every later one, so a script can fail once and
-//! then succeed, or hold a connection open for good. It records the body and the
-//! `Authorization` header of every request but enforces no key. The engine reaches
-//! it through `ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT`.
+//! server-sent events). It enforces no key. The engine reaches it through
+//! `ROCM_E2E_LEMONADE_BACKEND_INSTALL_ENDPOINT`.
 //!
 //! It runs on its own thread, so a blocking `rocm` subprocess cannot stall it.
 

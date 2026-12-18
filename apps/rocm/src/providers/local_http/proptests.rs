@@ -2,18 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Property tests for the local provider's transport readers — the SSE ones
-//! for a 200 and the refusal one for anything else — declared from
-//! `local_http.rs` so they sit with the readers they test.
+//! Property tests for the local provider's transport readers (the SSE ones for
+//! a 200, the refusal one for anything else), declared from `local_http.rs` so
+//! they sit with the readers they test.
 //!
-//! Each property re-frames one of the bodies the unit tests in `providers.rs`
-//! and `local_http.rs` already use (plus the same shape with CRLF line endings
-//! and multi-byte UTF-8 content): it re-chunks it, truncates it, stalls it, or
-//! interrupts its reads. None of them generates body text from scratch.
-//!
-//! For the refusal reader (`read_refusal_body`) they check that de-framing is
-//! layout-invariant, and that what it returns is always a capped, character-aligned
-//! prefix of what the engine sent.
+//! Each property re-frames a body the unit tests already use (or the same shape
+//! with CRLF line endings and multi-byte UTF-8 content); none generates body
+//! text from scratch.
 
 use super::*;
 use crate::test_support::{proptest_cases, split_at_offsets};

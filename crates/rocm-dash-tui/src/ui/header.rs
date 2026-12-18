@@ -2,11 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The dashboard header: the title line, the connection state and the warning
-//! badge, plus the badge's click region.
-//!
-//! `draw_header` returns the badge's rect so the caller can record it for mouse
-//! hit-testing.
+//! The dashboard header.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;

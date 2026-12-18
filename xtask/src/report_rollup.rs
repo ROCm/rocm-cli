@@ -32,9 +32,6 @@
 //! and the day never reach a count or an output. A report with no usable date is
 //! counted and is in no week; the output says how many.
 //!
-//! A raw JSON report body (a `.json` file) is read too; it has no mail around it, so it
-//! has no date and is counted in no week.
-//!
 //! Running it. Export each message as an `.eml` file into one directory:
 //! Outlook on the web and the new Outlook save `.eml`, and Graph's
 //! `GET /me/messages/{id}/$value` returns the same bytes. One message per file
@@ -46,11 +43,8 @@
 //! reports. The `Date` is what the sender's client claims, so one sender can
 //! move a report to another week inside the plausible range (2026-10-05, when
 //! reports first landed, to a day ahead); that is why a rise is printed for a
-//! person and never acted on automatically. `unrecognised` is never flagged, a
-//! problem with no baseline reports is new rather than risen, and the export's
-//! first weeks and an export shorter than `--baseline-weeks` plus two weeks
-//! cannot hold a rise. Never commit the export, and delete it once the rollup
-//! is taken.
+//! person and not acted on automatically. Never commit the export, and delete it
+//! once the rollup is taken.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;

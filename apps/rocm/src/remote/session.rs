@@ -17,15 +17,8 @@
 //! local file.
 //!
 //! A record names commands this tool runs on another machine, so the directory is
-//! private to its owner on unix (`ensure_sessions_dir`) and every read vets the
-//! record (`read_one`): a regular file owned by this user, filed under its own
-//! session id (lowercase letters, digits and `-` only), with a `remote_cli` that
-//! `bootstrap` writes. `load_all` returns the paths of the refused records beside
-//! the usable ones (`LoadedSessions`) rather than dropping them, since a refused
-//! record may still describe a running session; `resolve` never picks one, and
-//! refuses a fragment that also matches a refused record's file name as ambiguous.
-//! A refused record's file name is shown escaped (`shown_path`) and its session id
-//! debug-formatted, so control characters in either do not reach the terminal raw.
+//! private to its owner on unix (`ensure_sessions_dir`) and `read_one` vets each
+//! record it reads.
 
 use std::fs;
 use std::path::{Path, PathBuf};

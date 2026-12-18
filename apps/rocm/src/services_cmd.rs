@@ -2,33 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm services`: the command handler (`services`), which dispatches the
-//! `list`, `logs`, `stop`, `restart`, `remove` and `prune` subcommands, and
-//! `run_approved_service_action`, the approval-gated stop/restart path (`--yes`,
-//! or a `[y/N]` answer at a terminal), with `finish_service_action`, which
-//! renders its result and fails a stop that could not confirm the server gone.
-//!
-//! `service_action_approved` decides the approval: `--yes` approves, a terminal
-//! is asked `[y/N]` (default no) naming the server, engine and model, and
-//! otherwise it refuses with the command that carries `--yes`. At a terminal it
-//! reads the record as it is on disk, so an unknown id fails before the question
-//! and answering no changes nothing.
+//! `rocm services`: the command handler and the approval-gated stop/restart path.
 //!
 //! `ServicesCommand`, the clap enum `services` matches on, lives in
-//! `cli/subcommands.rs` with the other subcommand enums. `services` and
-//! `service_action_approved` are `pub(crate)`; `main.rs` re-imports them as
-//! `use crate::services_cmd::services;` and a test-only re-import.
-//!
-//! This module reads from `services_text.rs` (the status, logs and action-result
-//! text), `service_control.rs` (the sandbox tool call), `service_records.rs`
-//! (remove and prune) and `service_hints.rs` (the advice text), and records its
-//! audit events through `cli_audit.rs`; none of those modules calls back into
-//! this one outside tests (`service_control.rs`'s tests drive
-//! `finish_service_action` directly).
-//!
-//! Its tests live in this module's own `mod tests`: the approval step with an
-//! injected terminal probe and answer, and the stop and restart renderers. They
-//! reach the shared `test_paths` fixture through `crate::tests::`.
+//! `cli/subcommands.rs` with the other subcommand enums.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::AppPaths;

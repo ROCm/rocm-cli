@@ -5,39 +5,12 @@
 //! Spawn, attach to, and stream logs from a managed background service
 //! process, plus the endpoint-key/auth checks that gate it.
 //!
-//! This file has no code of its own: it declares the submodules and re-exports
-//! their items, so they are reached as `crate::service_launch::name`.
-//!
 //! The attached path reaches the stop action only through `AttachOutcome::Stop`,
 //! and the stop is passed into `run_attached_service` by `serve_cmd.rs`
 //! (`service_control.rs`'s `run_internal_sandbox_tool`), so this module does not
-//! import `service_control.rs`, which imports it. Restart, removal and pruning
-//! are not called from here. The port allocation transaction reads live
-//! services through `managed_service_status.rs`'s
+//! import `service_control.rs`, which imports it. The port allocation
+//! transaction reads live services through `managed_service_status.rs`'s
 //! `existing_live_managed_service_in`.
-//!
-//! # Layout
-//!
-//! Items a submodule shares with its siblings are `pub(super)` and reached through
-//! `super::<submodule>`; nothing is wider than that unless a module outside this
-//! one calls it.
-//!
-//! - `endpoint_auth`: bind-host validation and the endpoint API key checks.
-//! - `launch_recipe`: the recipe a launch asks for, with the shared-memory
-//!   default settled from the live services the transaction reads under the lock.
-//! - `launch_transaction`: the locked port allocation decision, the cleanup of a
-//!   failed launch, the reuse refusals, and the guarded read-modify-write
-//!   (`update_managed_record_on_disk`) every launch write after the claim goes
-//!   through, so a stop or removal made meanwhile is not overwritten or undone.
-//! - `spawn`: the detached engine child, its process and stdio plumbing, the
-//!   startup check that fails a launch whose engine exits inside the settle
-//!   window (on Windows through the spawn's process handle), and
-//!   `ManagedLaunchReport`.
-//! - `readiness`: waiting on a service, its liveness, and the fault-injection
-//!   seam (an OOM launch, or a ready launch).
-//! - `start`: the background launch path and its plain output.
-//! - `helper_autostart`: starting the background automation helper.
-//! - `attach`: the attached run and its log streaming.
 
 mod attach;
 mod endpoint_auth;

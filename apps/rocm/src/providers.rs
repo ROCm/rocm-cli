@@ -5,11 +5,9 @@
 //! Chat model providers: the request and response types, the `ProviderAdapter`
 //! dispatch to `LocalProvider` and `RemoteProvider`, and the remote HTTP transport.
 //!
-//! `provider_chat` and `provider_stream_chat_with_callback` are the entry points
-//! for a chat call, and both pass their error through `explain_chat_error`, where
-//! `rocm_dash_core::chat_error`'s plain-language rewrite of a context-overflow
-//! refusal is applied. The local HTTP transport (`local_http`), the
-//! wire formats (`wire`) and the tool catalog (`tool_schema`) are child modules.
+//! Both chat entry points pass their error through `explain_chat_error`, which
+//! applies `rocm_dash_core::chat_error`'s plain-language rewrite of a
+//! context-overflow refusal.
 
 mod local_http;
 mod tool_schema;

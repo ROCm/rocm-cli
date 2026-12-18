@@ -4,8 +4,7 @@
 
 //! The `gpu-thermal-protect` watcher: choosing the one running managed
 //! service to relieve when the GPU is under thermal or memory pressure, and
-//! queueing a reviewed stop request for it unless one is already pending. Even in
-//! contained mode it asks before stopping anything.
+//! queueing a reviewed stop request for it.
 
 use super::gpu_metrics::{
     GPU_MEMORY_VRAM_PRESSURE_PERCENT, GPU_METRICS_INTERVAL_MS, GPU_THERMAL_HOTSPOT_PRESSURE_C,

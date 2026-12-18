@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! A test-owned loopback HTTP fixture shared by the engine's tests.
-//!
-//! On Linux the `fake_runtime` module adds fake `lemond` and `lemonade` executables, the
-//! `lemonade` one logging its arguments.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

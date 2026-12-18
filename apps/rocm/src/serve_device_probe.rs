@@ -6,8 +6,7 @@
 //!
 //! The device row is one decision, kept apart from `serve_cmd.rs`. It is a pure
 //! predicate over what the launch report says happened, which is also what makes
-//! the cost, not just the rendered row, assertable without a running engine. The
-//! `backend ROCm` row beside it reads the service's record and spends no probe.
+//! the cost, not just the rendered row, assertable without a running engine.
 
 /// Whether the deployment summary may spend a device probe, given what the
 /// launch report says happened.

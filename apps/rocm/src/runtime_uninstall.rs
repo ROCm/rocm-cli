@@ -3,24 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm runtimes uninstall`: planning the removal of a registered runtime,
-//! re-validating that plan after the confirmation prompt, and applying it
-//! (unregistering the runtime, clearing the active, rollback and default state
-//! that named it in both the config and the active-runtime marker, and removing
-//! its install root when ROCm CLI owns it). When that root
-//! holds the Lemonade install its record points at (a self-managed engine
-//! installs inside the active runtime's folder), the plan says so and applying
-//! it clears the record, so Lemonade does not keep naming deleted files.
+//! re-validating that plan after the confirmation prompt, and applying it.
+//! When the runtime's install root holds the Lemonade install its record points
+//! at (a self-managed engine installs inside the active runtime's folder), the
+//! plan says so and applying it clears the record, so Lemonade does not keep
+//! naming deleted files.
 //!
-//! A protected install folder is refused, with the reason `ProtectedLocation::describe`
-//! gives (`ensure_runtime_install_root_is_safe_to_remove`).
-//! `runtimes_cmd.rs` calls into this module from `runtimes()` and re-exports
-//! `uninstall_runtime`, `should_remove_runtime_install_root`,
-//! `InstallRootDecision` and `lemonade_record_report_line` for `storage.rs`.
-//! The active-runtime marker check and update this module makes
-//! (`active_runtime_marker_matches` and `forget_active_runtime_rollback_target`,
-//! which writes through the same `write_active_runtime_marker` activation uses)
-//! and the path comparison it needs live in `runtime_registry.rs`, so this
-//! module does not depend on `runtimes_cmd.rs` in production code.
+//! The active-runtime marker check and update (`active_runtime_marker_matches`,
+//! `forget_active_runtime_rollback_target`) and the path comparison it needs
+//! live in `runtime_registry.rs`, so this module does not depend on
+//! `runtimes_cmd.rs` in production code.
 
 use std::fs;
 use std::path::{Path, PathBuf};

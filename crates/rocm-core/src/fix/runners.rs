@@ -4,17 +4,9 @@
 
 //! The runners of `rocm fix`: one per auto-applicable fix.
 //!
-//! A runner takes the caller's [`FixOptions`] (the Linux override runner takes
-//! none: it only reports), prints the exact change, honors `--dry-run`, asks
-//! for consent through [`confirm`] and returns an [`exit`] code. The `_linux`
-//! and `_windows` variants are plain functions that every platform compiles;
-//! the catalog in `fix/catalog.rs` names the entry point of each recipe's
+//! The `_linux` and `_windows` variants are plain functions that every platform
+//! compiles; the catalog in `fix/catalog.rs` names the entry point of each recipe's
 //! runner and the running OS decides which variant runs.
-//!
-//! The Linux override runner and the pin runner without `--device-index` only report.
-//! A Windows runner that plans from an env-scope value reads it first (`ps_env_scope`)
-//! and stops with `exit::FAILED` if the read did not complete, before its preview or
-//! any prompt, under `--dry-run` too: a failed read is never treated as unset.
 
 use super::catalog::{
     IGPU_DGPU_ID, IGPU_PIN_LINUX, IGPU_PIN_WINDOWS, IGPU_QUERY_LINUX, IGPU_QUERY_WINDOWS, PATH_ID,

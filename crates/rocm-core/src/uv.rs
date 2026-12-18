@@ -6,8 +6,7 @@
 //! package manager.
 //!
 //! `uv` provisions the managed Python runtimes (virtual environments and their
-//! packages). This module owns downloading a standalone `uv` binary into the managed
-//! cache and the small set of argument/environment helpers for invoking it.
+//! packages).
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

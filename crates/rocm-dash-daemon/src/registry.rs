@@ -4,7 +4,7 @@
 
 //! Managed-service registry → scrape-target seam.
 //!
-//! The rocm-cli `serve` lifecycle records every managed engine as a
+//! The rocm-cli `serve` lifecycle records managed engines as a
 //! `ManagedServiceRecord` JSON file under `AppPaths::services_dir()`. This
 //! module reads that registry and converts live records into the collector
 //! pipeline's existing [`DiscoveredService`] shape, so a model served via
@@ -12,39 +12,25 @@
 //! without going through Docker discovery.
 //!
 //! The on-disk record is read through [`ServiceRecord`], a minimal mirror of the
-//! stable fields of `rocm_core::ManagedServiceRecord` (every field
-//! `#[serde(default)]`, unknown fields ignored). This keeps the async daemon
-//! decoupled from `rocm-core`'s sync/ureq surface and its churn; the shape is
-//! drift-tolerant because rocm-cli serializes the record as a JSON object and we
-//! read only the fields the scrape seam needs.
+//! stable fields of `rocm_core::ManagedServiceRecord`. This keeps the async
+//! daemon decoupled from `rocm-core`'s sync/ureq surface and its churn; the shape
+//! is drift-tolerant because rocm-cli serializes the record as a JSON object and
+//! we read only the fields the scrape seam needs.
 //!
 //! **Port authority:** within this module the bound port comes from the registry
 //! record (`ServiceRecord.port`), never a hardcoded default.
 //!
-//! **Lifecycle ownership:** only this registry seam marks discovered services
-//! as managed. External protocol and container discovery remain read-only;
-//! instance ids and engine markers are not evidence of lifecycle ownership.
-//!
-//! **Host scope:** managed Lemonade telemetry honors `record.host` and port.
-//! The vLLM collector still scrapes `opts.vllm_metrics_host` (default
-//! `127.0.0.1`) at the record's port, so a non-loopback vLLM service is surfaced
-//! but its metrics use the configured collector host. External Lemonade
-//! discovery uses its own configured host and port.
+//! **Host scope:** managed Lemonade telemetry honors `record.host` and port; the
+//! vLLM metrics host is `RunnerOptions::vllm_metrics_host` in `runner.rs`, not the
+//! record's.
 //!
 //! **A registry that cannot be read in full (trade-off):** a record file that
 //! exists but cannot be opened (a root-owned file left by `sudo rocm serve`, a
 //! symlink loop) makes [`read_service_records`] fail the pass, because the
-//! service that file held cannot be told apart from one that is gone, and the
-//! daemon's rule is that a failed read never retires anything. The failure
-//! carries what the pass did read ([`RegistryReadError::partial`]), so the daemon
-//! still adds and refreshes those services: a new `rocm serve` appears on the
-//! next discovery tick even beside a stale unreadable record. What stays frozen,
-//! for as long as the file is unreadable (there is no timeout), is retirement:
-//! a service that has stopped or whose record was removed keeps its row (with its
-//! last live fields) until the registry reads in full, and the header warning
-//! names the unreadable path throughout. Retiring on a deadline would reintroduce
-//! the wrongly vanishing row this rule exists to prevent, so the freeze is
-//! visible rather than bounded.
+//! service that file held cannot be told apart from one that is gone. The failure
+//! carries what the pass did read ([`RegistryReadError::partial`]). How the daemon
+//! acts on such a pass is owned by `Reconcile` and `RegistryHealth` in
+//! `runner/discovery.rs`.
 
 use std::collections::HashSet;
 use std::fs;

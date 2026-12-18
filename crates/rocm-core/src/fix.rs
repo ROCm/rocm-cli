@@ -4,30 +4,8 @@
 
 //! Apply remediations for diagnosed ROCm failure modes.
 //!
-//! Rust port of the `rocm-doctor` skill's `apply_fix.py`. Only small, safe,
-//! well-bounded fixes are auto-applicable (the runners in `fix/runners.rs`);
-//! everything else is advisory and only prints its plan. The consent model
-//! mirrors the Python: print the exact change, honor `--dry-run`, refuse on a
-//! non-interactive shell without `--yes`, and otherwise confirm before mutating
-//! anything.
-//!
-//! Exit codes are named in [`exit`] and published in the catalog manifest, so
-//! the number, its meaning, and what a reader is told it means all come from one
-//! place.
-//!
-//! This file is the module root. The exit codes, [`FixOptions`] and [`FixClass`]
-//! live in `fix/options.rs` and are re-exported from here, so
-//! `crate::fix::exit` and `rocm_core::fix::FixClass` resolve.
-//! `fix/consent.rs` holds the consent decision, the timeouts, the `fail!`
-//! helper, and the one way a runner runs a host command and reports how it
-//! ended (`run_step`, `Step`, `CheckIn`, `StepFailure`, `read_failure`). The
-//! runners, one per auto-applicable fix, are in `fix/runners.rs`, and the
-//! groups fix-4 names, decided for `rocm diagnose` and `rocm fix` alike, in
-//! `fix/render_group.rs`. The closed
-//! catalog (`RECIPES`, `FixRecipe`, the lookups by fix-id and the test-only
-//! oracles) is in `fix/catalog.rs`, its rendering in `fix/render.rs` and its
-//! published JSON contract in `fix/manifest.rs`. What stays here is the
-//! dispatch: [`apply`], and the plan it makes and acts on.
+//! Rust port of the `rocm-doctor` skill's `apply_fix.py`. Exit codes are named in
+//! [`exit`].
 
 mod catalog;
 mod consent;

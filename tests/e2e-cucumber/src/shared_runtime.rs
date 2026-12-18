@@ -7,10 +7,11 @@
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
 //! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). The CLI
-//! auto-selects a runtime only when exactly one is installed, but the pre-warm can
+//! auto-selects a runtime only when exactly one is ready (`single_ready_runtime_key`
+//! in `apps/rocm/src/engine_runtime_select.rs`), but the pre-warm can
 //! adopt a newer runtime side by side with the old one, so the tree may hold more
-//! than one. The CLI's auto-selection is deliberately all-or-nothing — with two
-//! installed it refuses to guess and serve fails with "no active ROCm runtime is
+//! than one. The CLI's auto-selection is deliberately all-or-nothing — with several
+//! ready it refuses to guess and serve fails with "no active ROCm runtime is
 //! configured" — so relying on the count would make `rocm serve` fail.
 //! The count is not something the suite controls: it follows whatever the upstream
 //! channel index has published.

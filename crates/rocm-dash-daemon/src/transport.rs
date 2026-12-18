@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! NDJSON framing for the daemon's socket: `write_line` and `read_line`.
+//! NDJSON framing for the daemon's socket.
 //!
 //! `rocm-dash-tui`'s `transport.rs` carries its own copy of these two functions, because that
 //! crate does not depend on this one; keep a framing change here in step with it.

@@ -4,40 +4,14 @@
 
 //! Engine/runtime selection and HTTP readiness polling: deciding which
 //! runtime (or TheRock env) a `serve`/`engines install` invocation resolves
-//! to (`EngineSelection`, `resolve_engine_selection`,
-//! `validate_engine_selection_runtime`, `single_ready_runtime_key`,
-//! `resolve_runtime_selector_to_exact_key`), small argv-building helpers used
-//! when relaunching a managed engine (`engine_recipe_json_arg`,
-//! `parse_engine_recipe_json_arg`,
-//! `daemon_run_argv`, `managed_service_launcher_path`), the `ROCM_CLI_*`
-//! environment variables every managed child inherits
-//! (`app_path_env_var_values`/`app_path_env_var_refs`, over
-//! [`AppPaths::env_vars`]; `rocm_child_app_path_env` adds the folders' sources
-//! for a `rocm` child), and polling a freshly launched service until it can
-//! actually answer inference requests
-//! (`wait_for_service_http_ready_with_progress`,
-//! `service_http_readiness_paths`, `http_get_local_service`,
-//! `http_post_local_service_json`, `service_http_readiness_response_ready`,
-//! `lemonade_health_ready_for_model`, `model_list_ready_for_model`,
-//! `service_model_gpu_ready`, `service_model_reports_gpu_backend`,
-//! `service_model_names_match`).
+//! to, the `ROCM_CLI_*` environment variables a managed child inherits, and
+//! polling a freshly launched service until it can actually answer inference
+//! requests.
 //!
-//! `wait_for_service_http_ready_with_progress` also takes a per-caller liveness
-//! check (`still_alive`), sampled every poll rather than only once the whole
-//! timeout elapses, so an engine that exits mid-poll ends the wait promptly
-//! instead of being polled over HTTP for the rest of the readiness budget; the
-//! per-tick hook lets the caller sample a stop request.
-//! `service_http_lists_model` and `service_http_inference_answers` are the two
-//! halves of the readiness probe.
-//!
-//! `single_ready_runtime_key` does not decide which runtime counts as "the one
-//! ready runtime" itself: it asks `runtime_adopt::select_single_ready_runtime`,
-//! which owns that rule. `service_model_gpu_ready` counts a
-//! Lemonade router entry as ready only when it reports a ROCm or Vulkan backend,
-//! so one served on Vulkan is ready and one on the CPU is not.
-//!
-//! `status_for_readiness`, which turns the wait's result into a status word,
-//! is not here: it lives at the crate root in `main.rs`.
+//! `single_ready_runtime_key` asks `runtime_adopt.rs`'s
+//! `select_single_ready_runtime`, which owns the rule for which runtime counts as
+//! "the one ready runtime". `status_for_readiness`, which turns the wait's result
+//! into a status word, lives in `main.rs`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

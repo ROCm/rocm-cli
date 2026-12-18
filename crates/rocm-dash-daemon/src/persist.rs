@@ -4,10 +4,9 @@
 
 //! Append-only NDJSON session writer.
 //!
-//! Each daemon session opens exactly one file under `RunnerOptions::persist_dir`, named
-//! `session-YYYYMMDD-HHMMSS.ndjson`. Every broadcast [`Event`] is written as
-//! a [`PersistedEntry`] line with a wallclock timestamp. The TUI's
-//! `--replay <path>` mode reads these back.
+//! A [`SessionWriter`] opens one file in its directory, named
+//! `session-YYYYMMDD-HHMMSS.ndjson`, and writes each [`Event`] it is given as
+//! a [`PersistedEntry`] line with a wallclock timestamp.
 //!
 //! Buffered + line-flushed: under power loss we lose at most the in-flight
 //! tick. The writer is intentionally simple — no rotation, no compression.

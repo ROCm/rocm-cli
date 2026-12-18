@@ -6,8 +6,7 @@
 //! component versions, per-scenario expectations), the `commands.jsonl` record
 //! of `rocm` invocations and the `queue-hardware.json` record of the worker that
 //! took a pull request's queue lane, all read from beside a platform's
-//! `report.json`. `platform.json` also carries the per-lane `gfx_target` and package
-//! `source` that [`PlatformVersions::provenance`] formats.
+//! `report.json`.
 
 use std::path::Path;
 

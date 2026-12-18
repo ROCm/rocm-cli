@@ -7,24 +7,9 @@
 //! default form and the full `--verbose` one) and the `rocm engines`/`examine`
 //! engine-inventory listing.
 //!
-//! The launch-summary and examine text surfaces are `render_launch_summary`,
-//! `render_examine_text`, `render_examine_text_with_paths`,
-//! `examine_human_report`, `examine_concise_report` and `next_step_line`. The
-//! engine-inventory listing shared by `rocm engines` and `rocm examine` is
-//! `render_engine_inventory_text_with_paths`, `append_examine_runtime_state` and
-//! `append_examine_engine_inventory`. `DEFAULT_ENGINE_MARKER` is shared by both
-//! engine-inventory renderers and their legend line so the rendered marker and
-//! the legend cannot drift apart. `engine_inventory_note` chooses the lemonade
-//! note for a host.
-//!
-//! `examine_concise_report` is the short default report and
-//! `examine_human_report` the full `--verbose` one. `render_examine_text*` return
-//! the full report with its keys (`driver_detail`, `detected_gfx_target` and
-//! others), not the short form.
-//!
-//! This module reaches `engine_inventory()` (the built-in engine list, at the
-//! crate root), and `PlatformRuleOut` and `engine_ruled_out_by_platform` (defined
-//! in `model_fit.rs`).
+//! `render_examine_text*` return the full report, not the short form: the
+//! assistant's tool path reads keys from it (`chat/summaries.rs` scrapes
+//! `driver_detail`).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

@@ -8,8 +8,8 @@
 //! and `remove-old-installs` each ask on a pseudo-terminal, with the files left
 //! or removed after the answer.
 //!
-//! The report is run directly and as the assistant's `rocm_command` tool; the steps
-//! serve `storage.feature` and the report scenario of `local_server_records.feature`.
+//! The steps serve `storage.feature` and the report scenario of
+//! `local_server_records.feature`.
 //!
 //! Black-box throughout: the report scenario plants a local server record the
 //! same way `rocm serve --managed` would, then reads the real binary's rendered
@@ -19,8 +19,7 @@
 //! run sets `ROCM_CLI_CACHE_DIR` to the scenario's own `cache` folder, which
 //! holds the planted download: `isolate_env` would otherwise point it at the
 //! shared cache that `cache_dir_for` returns on CI (both in `tests/e2e.rs`), and
-//! a removal must not reach that. No GPU and no network, so these run on the
-//! mock lane every PR.
+//! a removal must not reach that. No GPU and no network.
 
 use std::path::PathBuf;
 

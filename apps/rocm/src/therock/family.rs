@@ -2,16 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Which TheRock package family a request targets: resolving it from an
-//! explicit `--family`, the environment, a managed runtime or the host GPU, the
-//! refusals for a GPU that has no ROCm build, recovering the exact arch behind a
-//! grouped family, and the recovery hint appended when no runtime is found.
-//!
-//! When no AMD GPU is visible at all, the refusal also quotes the finding
-//! `rocm diagnose` ranks first (`no_gpu_cause::top_cause`), after the pointer to
-//! the command and before the list of families.
-//!
-//! Builds on the `source` types; nothing in `source` depends on this module.
+//! Which TheRock package family a request targets, and the refusals when none
+//! resolves. Builds on the `source` types.
 
 use super::source::{FamilyResolution, TheRockChannel};
 use anyhow::{Result, bail};

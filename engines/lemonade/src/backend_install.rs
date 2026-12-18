@@ -6,11 +6,10 @@
 //! event stream, so rocm-cli renders the progress itself.
 //!
 //! It does not run `lemonade backends install` and inherit its output: that command is
-//! only a client of this same endpoint, and it draws a bar only for a file whose first
-//! event carries a size, so a 3.3 GB backend printed `Total:` and then nothing for half
-//! an hour. Calling the endpoint here puts the stream's per-file bytes in front of
-//! [`StepProgress`], which writes them with a heartbeat for the quiet stretches
-//! (see `rocm_core::step_progress`).
+//! a client of this same endpoint, and a 3.3 GB backend installed through it printed
+//! `Total:` and then nothing for half an hour. Calling the endpoint here puts the
+//! stream's per-file bytes in front of [`StepProgress`], which writes them with a
+//! heartbeat for the quiet stretches (see `rocm_core::step_progress`).
 //!
 //! The request and the events are those of Lemonade 2026.44.1 and 2026.47.1, the
 //! version `rocm_deps::LEMONADE_VERSION` pins: `{"recipe", "backend", "stream": true,
@@ -30,7 +29,7 @@
 //! (`file`, `file_index`, `total_files`, `bytes_downloaded`, `bytes_total`,
 //! `error`) are unchanged between the two tags. A newer pin still means reading
 //! that contract again: `the_install_request_body_is_pinned` holds the request
-//! side only against the literal written here, so it cannot notice a change in
+//! side against a literal in the test, so it cannot notice a change in
 //! Lemonade.
 
 use std::io::{self, BufRead, BufReader};

@@ -8,8 +8,7 @@
 //! `RocmCliConfig::load` fails loudly on a file it cannot parse.
 //! `AppPaths::discover` reads the same file a second way, through
 //! `configured_managed_root_from_config`, for the one field that decides where
-//! the runtime registry, the active-runtime marker and the service records
-//! live. Turning a read or parse error into "no managed root" would let a config one
+//! the data dir lives. Turning a read or parse error into "no managed root" would let a config one
 //! reader calls corrupt be "absent" to the other, moving the data dir to the default
 //! with no message. Discovery must either fail or still find the recorded root.
 //!

@@ -10,9 +10,6 @@
 //! says when it is handed a model question it will not answer, and the mask
 //! caveat: whether a device-visibility variable is set (read here), over the
 //! `amd-smi` rows the host's memory was classified from (passed in).
-//! [`attach_gguf_estimate`] also runs the repository-wide answer: a bare
-//! `owner/repo` gets a [`rocm_core::gguf_repo_fit`] answer for every
-//! quantization instead of one file's estimate.
 //!
 //! The `Diagnose` command variant is in `cli.rs` and its dispatch arm in
 //! `main.rs`; `diagnose()` is in `diagnose_cmd.rs`, and the host assessment that

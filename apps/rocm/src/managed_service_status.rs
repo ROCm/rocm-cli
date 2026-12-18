@@ -4,32 +4,6 @@
 
 //! Managed-service liveness classification and the dashboard-sidebar
 //! status/counts helpers derived from it.
-//!
-//! It loads the on-disk managed-service registry, refreshing each record's
-//! liveness (`load_managed_services`), or reads the records as they are on disk
-//! (`read_managed_service_records`, for a caller that holds the launch lock). It
-//! also answers "is this record live" (`managed_service_is_live`) and finds an
-//! already-live service for an engine and model: the duplicate-launch guard
-//! `existing_live_managed_service_in`, the records-in-hand rule
-//! `find_live_managed_service` that serve's reuse check uses, and the pre-gate
-//! `live_managed_services_for_model` that decides whether asking the engine about
-//! reuse is worth a round-trip. The dashboard sidebar's ready/starting/past-attempts
-//! counts and one-line status text (`managed_service_sidebar_counts`,
-//! `local_server_sidebar_status`) and the engine display-name helper
-//! `friendly_engine_label` are here too.
-//!
-//! A recorded process counts as gone only when `probe_process` confirms its exit
-//! (`recorded_pids_may_be_running`): one that cannot be queried counts as possibly
-//! running. That reading drives the deferred stop cleanup
-//! (`settle_pending_stop_key_cleanup`) and the reconciliation to `stopped`. An
-//! unconfirmed stop of a container-backed engine is decided by the engine `Stop`,
-//! never completed or read as stopped from the supervisor's PID, and
-//! `container_stop_unresolved` reports it as unresolved.
-//!
-//! The reconciliation demotes any record whose recorded PIDs are gone, whatever
-//! the reason, so the crash-versus-stop verdict cannot read the `status` string:
-//! `settle_pending_stop_key_cleanup` moves a consumed stop marker to
-//! `settled_stop_unix_ms`, the durable evidence that a stop was asked for.
 
 use std::fs;
 use std::time::Duration;

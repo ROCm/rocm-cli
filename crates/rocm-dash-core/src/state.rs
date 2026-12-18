@@ -3,9 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Pure reducer. `State::apply(StateEvent) -> Vec<SideEffect>`.
-//!
-//! `apply` only mutates the state and returns the `SideEffect`s (`SpawnJob`, `Persist` and the
-//! `Broadcast*` effects) for the caller to carry out; performing them is not done here.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

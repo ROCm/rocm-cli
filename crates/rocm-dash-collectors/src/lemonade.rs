@@ -15,9 +15,7 @@
 //! The parsers (`parse_stats`, `parse_health`) are **pure** (serde only)
 //! and the deterministic, fixture-tested anchor. The async scrape
 //! ([`LemonadeCollector`]) fetches those bodies over HTTP and returns transport
-//! errors to the runner, which supplies endpoint context in snapshot warnings.
-//! Discovery of a never-seen absent external endpoint remains a quiet no-op. A healthy health
-//! payload maps to one `DiscoveredService` per loaded model (`services_from_health`).
+//! errors to its caller.
 
 use std::time::Duration;
 

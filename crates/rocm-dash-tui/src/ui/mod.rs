@@ -2,27 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The dashboard renderer's front: `draw`, `draw_focused` and the module groups below.
-//!
-//! `draw` lays out the header, body and footer, including the wide layout (GPU wall, tab
-//! panel, dock), and `draw_active_manager` draws the open operational overlay or, while that
-//! overlay has a job running, the shared job console.
-//!
-//! Groups of submodules:
-//! - Shared components a new screen reuses instead of hand-rolling its own: `approval` (the
-//!   approval prompt), `job_console` (`draw_job_console`, `on_console_key`), `spinner`
-//!   (`spinner_frame`, `parse_progress_pct`), `panel` (`bento`, `popup`, popup geometry),
-//!   `theme` (`StatusTone`, `Theme::tone_color`) and `widgets` (`apply_char_key`).
-//! - Further shared widgets and helpers: `core_bars`, `exec`, `folder_browser`, `format`,
-//!   `gradient` and `sparkline`.
-//! - Operational overlays: `automations_manager`, `bench_run`, `command_screen`,
-//!   `config_manager`, `engine_manager`, `examine_manager`, `install_manager`, `logs_view`,
-//!   `onboarding`, `runtime_manager`, `serve_wizard`, `services_manager` and
-//!   `update_manager`, with `model_picker` as the serve form's sub-step.
-//! - Frame regions and modals: `header`, `footer`, `dock`, `launcher` (the pre-dashboard
-//!   screen), `menu`, `help_modal`, `warnings_modal`, `theme_picker`, `instance_detail` and
-//!   `quit_confirm`; `modal` re-exports the modal renderers.
-//! - `tabs`: one module per tab, plus the folder-tab panel and tab geometry.
+//! The dashboard renderer's entry points: `draw` and `draw_focused`.
 
 pub mod approval;
 pub mod automations_manager;

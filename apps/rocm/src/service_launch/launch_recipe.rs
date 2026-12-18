@@ -14,7 +14,7 @@
 //!
 //! Which of the two a request gets depends on whether such a service is live, and
 //! that can change between any early look and the launch. So the early caller
-//! (`serve()`) passes only what is stable (the request as the user made it, and
+//! (`serve()`) passes what is stable (the request as the user made it, and
 //! whether the host's GPU shares system memory), and [`LaunchRecipes::for_reuse`]
 //! and [`LaunchRecipes::for_new_launch`] settle it from the live services the
 //! transaction itself reads, under the launch lock

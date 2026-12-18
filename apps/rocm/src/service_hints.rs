@@ -5,26 +5,9 @@
 //! The `rocm services <action> <id> --yes` hints for a named service, and the
 //! `rocm logs --service <id>` hints beside them.
 //!
-//! Each function builds its hint from the service id and the action, so a hint
-//! that names a command that refuses without `--yes` outside a terminal carries
-//! `--yes`. The
-//! hints are `service_action_hint` (and `service_stop_hint`,
-//! `remote_service_stop_hint`), the forced-removal hint
-//! (`service_forced_remove_hint`, `rocm services remove <id> --force --yes`) and
-//! the `rocm logs --service <id>` hints with and without `--follow`
-//! (`service_logs_hint`, `service_logs_follow_hint`).
-//!
-//! The module also holds the small helpers that turn a service tool name
-//! (`stop_server`, `restart_server`) into the words those hints and messages
-//! are built from — the command (`service_action_command`), the progressive
-//! verb (`service_action_verb`) and the past tense (`service_action_past_tense`)
-//! — plus `sandbox_tool_arg_from_service_tool`, which maps the tool name to its
-//! `SandboxToolArg`.
-//!
-//! The service id goes through [`shell_quote`] here, once, so every hint is a
-//! line whose words are exactly the argv it names: an id that is not a single
-//! inert word still pastes back as one argument. An ordinary id is inert and is
-//! printed unchanged.
+//! The service id goes through [`shell_quote`] here, once: an id that is not a
+//! single inert word still pastes back as one argument. An ordinary id is inert
+//! and is printed unchanged.
 
 use anyhow::{Result, bail};
 

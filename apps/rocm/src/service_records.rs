@@ -2,31 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Removing and pruning managed-service records: the files one record owns
-//! (`ServiceRecordArtifacts`, `service_record_artifacts`, which rebuilds every
-//! path from the validated id and engine rather than trusting the record),
-//! removing one record (`remove_managed_service_record_with`) and the `rocm services
-//! prune` plan, render and apply steps (`build_service_prune_plan`,
-//! `render_service_prune_plan`, `apply_service_prune_plan`,
-//! `prune_managed_service_records`) together with the age gate behind them
-//! (`DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, `service_prune_min_age_hours`).
+//! Removing and pruning managed-service records. `service_record_artifacts`
+//! rebuilds the paths a record owns from the validated id and engine rather than
+//! trusting the record.
 //!
-//! Both commands also delete the copy of a record's endpoint key an interrupted
-//! save left beside it (`staged_endpoint_keys_by_service`, one listing of the
-//! services folder per command), and prune sweeps such a copy whose record is
-//! gone. This module reads record state through `managed_service_status.rs` and
-//! `services_text.rs` (`load_managed_service`, `validate_service_id`) and builds
-//! its advice text with `service_hints.rs`.
-//!
-//! `remove_managed_service_record_with`, `service_prune_min_age_hours`,
-//! `prune_managed_service_records` and `DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS`, and
-//! the `RemovedRecord` and `ServicePruneOutcome` results they return, are
-//! `pub(crate)`. `remove_managed_service_record`, the form without `--force`, is
-//! test-only. The rest of this module's items are private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_paths`, `plant_service_record` and
-//! `plant_service_record_without_its_key` fixtures through `crate::tests::`.
 //! `services_prune_waits_for_the_managed_launch_lock_before_sweeping` is the
 //! test that pins the launch-lock behavior of `prune_managed_service_records`.
 

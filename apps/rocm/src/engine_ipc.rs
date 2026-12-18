@@ -16,26 +16,9 @@
 //! engine binary with `stdio`) and what `rocm` asks of the client for it
 //! ([`engine_stdio_child_request`]).
 //!
-//! `run_builtin_engine_stdio` is the hidden `__engine-stdio <engine>` command,
-//! which reads its request through the shared `answer_engine_request` so the
-//! version is judged before the method; `run_builtin_engine_serve_http` is the
-//! hidden `__engine-serve-http` command a managed engine runs under.
-//!
 //! A built-in engine answers in-process, so `with_scoped_builtin_engine_env`
-//! sets the `ROCM_CLI_*` variables process-wide for the duration of one call,
-//! serialized on `BUILTIN_ENGINE_ENV_LOCK`; such calls therefore run one at
-//! a time.
-//!
-//! The serve-http path stamps the engine state file `failed`, and appends a
-//! `failed:` line to the service log, when the engine exits with an error. It
-//! tells a deliberate stop apart first (`engine_stop_was_deliberate`: the engine
-//! state says `stopping`/`stopped`, or the service manifest records a stop
-//! request), so an operator's own stop writes a `stopped:` line and stamps
-//! nothing. It also starts the Anthropic endpoint beside the engine, on a thread
-//! of the `__engine-serve-http` process, so that endpoint ends with the service.
-//! With the `e2e-test-hooks` feature, `ROCM_E2E_SCRIPTED_ENGINE` makes the path
-//! run a scripted stand-in for a real engine (`run_scripted_e2e_engine_serve_http`);
-//! production builds do not compile it.
+//! sets environment variables process-wide for the duration of one call,
+//! serialized on `BUILTIN_ENGINE_ENV_LOCK`.
 
 use std::ffi::OsString;
 use std::fs;

@@ -11,40 +11,14 @@
 //! environment's `bin`/`Scripts` directory, keeping `std::env::current_exe()`
 //! pointed at the real executable (the CLI re-execs itself and locates `rocmd`
 //! as a sibling file). Only prebuilt binaries are packaged; this command never
-//! invokes cargo. A real wheel is built, installed and run through `auditwheel`
-//! only by the release workflow. To try one locally, build the binaries, then run
+//! invokes cargo. To try one locally, build the binaries, then run
 //! `cargo xtask wheel --bin-dir target/release --platform <linux-amd64|windows-amd64> --tag <tag>`,
 //! install the wheel with `pip install --no-index` into a scratch virtual
 //! environment, and run `rocm uninstall --dry-run --keep-config --keep-data --keep-cache`
 //! from it: it must leave the pip-owned binaries alone.
 //!
-//! A release tag is mapped onto its PEP 440 version (`pep440_version_from_tag`), and a tag
-//! with no PEP 440 spelling builds no wheel (`--skip-unmappable-tag` turns that into a
-//! notice and exit 0). The wheel's `.sha256` sidecar is written by `package.rs`'s
-//! `write_checksum`.
-//!
-//! Replaces the former `scripts/build_wheel.py`, preserving each of its checks.
-//! Its `--self-test` is this module's unit tests. Where it differs from that
-//! script, the difference is deliberate:
-//!
-//! * The platform is a `clap` value enum, so one type holds the closed set; the
-//!   script checked a string against its platform table twice, in its argument
-//!   parser (`choices=`) and again in `wheel_platform_tag`.
-//! * `--check-manylinux` cannot be combined with the build arguments; the script
-//!   ignored them.
-//! * Digits in a tag, a version and the `manylinux` tag `auditwheel` reports are
-//!   ASCII only. The script's `\d` also took other Unicode digits, which no
-//!   release tag spells and `auditwheel` never emits.
-//! * The `auditwheel` run goes through `rocm_core::process::run_with_timeout`
-//!   with the script's ten-minute deadline.
-//! * The wheel's zip entries are deflated by the `zip` crate, not Python's zlib,
-//!   so a wheel's bytes differ from one the script wrote for the same inputs; its
-//!   members, their contents and their attributes do not. Two builds of the same
-//!   inputs by this command are byte-identical, which
-//!   `consecutive_builds_are_byte_identical` pins.
-//! * The `WHEEL` file's `Generator` line names this command.
-//! * Errors print as `error: ...` and exit 1, like every xtask command, where the
-//!   script printed `wheel build failed: ...`.
+//! Two builds of the same inputs by this command are byte-identical, which
+//! `consecutive_builds_are_byte_identical` pins.
 
 use std::borrow::Cow;
 use std::fs;

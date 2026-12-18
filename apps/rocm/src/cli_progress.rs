@@ -7,11 +7,8 @@
 //! so piped/redirected output — and stdout, which callers may still be
 //! printing a final summary to — never sees control characters.
 //!
-//! [`Spinner`] advances only when the caller's own loop ticks it; [`AnimatedSpinner`]
-//! repaints from a background thread between caller updates. Neither is the dash-TUI's
-//! spinner, which is in `rocm-dash-tui`'s `ui/spinner.rs`; the two are not
-//! interchangeable. The byte-progress suffix both paint comes from `rocm_core`'s
-//! `step_progress::format_progress_suffix`.
+//! [`Spinner`] and [`AnimatedSpinner`] are not the dash-TUI's spinner, which is
+//! in `rocm-dash-tui`'s `ui/spinner.rs`; the two are not interchangeable.
 //!
 //! This module is deliberately exempt from the "user-facing output must be
 //! ASCII" rule, and the exemption is structural rather than an oversight. The

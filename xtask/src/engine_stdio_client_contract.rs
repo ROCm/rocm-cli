@@ -8,18 +8,16 @@
 //! The shared client in `crates/rocm-engine-protocol/src/stdio_client.rs` sends the
 //! JSON-over-stdio request to an engine process. Two copies of that request
 //! would drift (different environment, different treatment of a failing
-//! exit, a SIGPIPE guard in only one). The behavioural tests of that client and of
-//! each caller catch a copy that *behaves* differently; none of them can see that
-//! a second copy exists, because the regression is a new function nobody calls
-//! from a test.
+//! exit, a SIGPIPE guard in only one). A behavioural test of the client catches a
+//! copy that *behaves* differently but cannot see that a second copy exists,
+//! because the regression is a new function nobody calls from a test.
 //!
 //! So this guard is on the ingredient. A client has to put a request on a
 //! child's stdin, which takes a piped stdin, and the request is an engine
-//! envelope, so a file that does both is a client. [`CLIENT`] is the only file
-//! allowed to; a caller of `run_engine_stdio` needs neither a piped stdin nor to
-//! name an envelope for a child. A second
-//! client has to either use the shared one or add itself to [`ALLOWED`] in a
-//! reviewed diff that says why, as for [`crate::crate_edges::ALLOWLIST`].
+//! envelope, so a file that does both is a client. [`CLIENT`] is the file
+//! allowed to. A second client has to either use the shared one or add itself to
+//! [`ALLOWED`] in a reviewed diff that says why, as for
+//! [`crate::crate_edges::ALLOWLIST`].
 //!
 //! The two ingredients are looked for anywhere in a file, not on one line, so a
 //! copy that builds its `Stdio` in one place and passes it to `.stdin(..)` in
@@ -31,8 +29,7 @@
 //! analysis. A copy that builds its stdin another way (a pipe made by hand), or
 //! reaches the envelope types under another name, is outside what it can see,
 //! and it says nothing about whether a caller then uses the shared client
-//! correctly (the callers' own tests pin that). It closes the cheap, likely
-//! regression: somebody pasting a spawn-write-read helper back into a binary.
+//! correctly. It closes the cheap, likely regression: somebody pasting a spawn-write-read helper back into a binary.
 //!
 //! Bidirectional, like the other allowlists: an entry that no longer matches
 //! fails too, so the exemption does not outlive its reason.

@@ -4,19 +4,6 @@
 
 //! The TheRock managed-runtime-environment surface.
 //!
-//! `ManagedRuntimeEnvironment`, `FrameworkInterpreter` (and its `InterpreterOrigin`),
-//! `active_managed_therock_*`, `prepend_runtime_paths`, and the registry-manifest probing behind
-//! them, including the managed-SDK probe candidates (`managed_therock_sdk_probe_candidates`,
-//! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps. It also
-//! holds the library shims a runtime's processes need on their loader path
-//! (`ensure_amd_smi_compat`, `runtime_loader_path_entries`) and `newest_install_first_key`, the
-//! newest-install-first sort key for registry records.
-//!
-//! The shim directory (`RUNTIME_COMPAT_DIR_NAME`) is written by `ensure_amd_smi_compat` and
-//! `runtime_loader_path_entries`; `runtime_loader_path_entries_read_only` reads it without
-//! writing. When `ensure_amd_smi_compat` writes the link it also clears a leftover `libmpi_cxx`
-//! stub, where the host has a real library, and a `libnuma.so.1` link an older release wrote.
-//!
 //! amd-smi binary resolution (`resolve_amd_smi_binary*`) lives in [`crate::amd_smi`].
 
 use crate::gfx_target::normalize_therock_family;

@@ -3,25 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! The chat assistant's prompt-intent heuristics: what a user's latest message
-//! asks for, decided from its words alone. `fallback_rocm_tool_call_for_prompt`
-//! maps a prompt to the read-only or approval-gated tool call the assistant
-//! proposes when it does not need the local model to choose one (with
-//! `fallback_config_tool_call_for_prompt`, `fallback_engine_list_tool_call` and
-//! `fallback_services_list_tool_call` behind it),
-//! `prompt_can_use_read_only_without_local_assistant` says whether a status
-//! question can be answered before any model server is up, and
-//! `install_sdk_chat_approval_for_prompt` (with
-//! `install_sdk_without_prefix_chat_approval`) turns an install or setup
-//! request into the `rocm install sdk` approval card. The `prompt_asks_*`,
-//! `prompt_mentions_*` and `prompt_requests_*` predicates hold the phrase
-//! lists, and `latest_user_chat_message` cuts the newest message out of the
-//! conversation text the chat builds around it, so older words in the
-//! conversation never steer these heuristics.
+//! asks for, decided from its words alone.
 //!
-//! A child of the `chat` module that does not call back into `chat.rs`. It builds
-//! on `prompt_text.rs` (the phrase and install-detail extraction), `rocm_argv.rs`,
-//! `tool_policy.rs` (`ChatToolApprovalRequest`), `freeform_planner.rs`
-//! (`format_structured_tool_call`) and `providers` (the tool-call type).
+//! A child of the `chat` module that does not call back into `chat.rs`.
 
 use crate::freeform_planner::format_structured_tool_call;
 use crate::prompt_text::{

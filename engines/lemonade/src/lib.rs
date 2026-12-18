@@ -4,16 +4,6 @@
 
 //! The `rocm-engine-lemonade` crate root: command-line and engine-protocol dispatch, and
 //! the service-lifecycle orchestration that calls across the modules.
-//!
-//! `stdio` reads its request to the end of stdin and answers it through the shared
-//! `rocm_engine_protocol::answer_engine_request`; a request for an engine protocol this
-//! engine cannot serve is refused before its payload is read (`handle_envelope`).
-//! `builtin_handle_envelope` and `builtin_serve_http` run the engine in process, and the
-//! install-tree view of `footprint` is re-exported here.
-//!
-//! With the `e2e-test-hooks` feature, `install_response` also compiles in the seams the
-//! scenarios use to script a failing backend install, run the backend test run against a
-//! planted `llama-server`, and send a backend install to a stand-in `lemond`.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};

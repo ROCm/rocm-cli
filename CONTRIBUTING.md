@@ -82,7 +82,7 @@ The workspace contains these top-level components:
 
 ### Module organization
 
-New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See [`docs/architecture.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md) for an overview of how the code is laid out. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") says what a new production source file opens with.
+New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See [`docs/architecture.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md) for an overview of how the code is laid out. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") says what a module doc (`//!`) is for.
 
 Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). File size is checked by `cargo xtask check-module-size` (`xtask/src/module_size.rs`, which owns the limit and what counts toward it, test code excluded). A change that would cross the limit splits the file in the same change instead. The `clippy` CI job fails on a file over the limit. The `cargo-module-size` pre-commit hook is the local mirror of that CI step: it runs the same check and refuses the commit (it only runs if you installed the hooks).
 

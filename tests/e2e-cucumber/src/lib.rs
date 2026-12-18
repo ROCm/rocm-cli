@@ -2,12 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Library root for the e2e-cucumber test targets and the binaries under `src/bin`.
-//!
-//! Declares the helper modules, re-exports `e2e-report` as `report`, and holds small shared
-//! helpers such as `cli_failure_report` and `skill_anchors`. Logic lives here, not in the
-//! `harness = false` `e2e` test target, so its unit tests run under
-//! `cargo test -p e2e-cucumber --lib`.
+//! Library root of the e2e-cucumber crate. Logic lives here, not in the `harness = false`
+//! `e2e` test target, so its unit tests run under `cargo test -p e2e-cucumber --lib`.
 
 #![allow(
     clippy::unwrap_used,

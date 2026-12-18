@@ -2,9 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The host-platform layer (executable, Python-environment and directory names) and the
-//! deletion guards that decide whether a folder may be removed.
-
 use anyhow::{Context, Result, bail};
 use directories::{BaseDirs, ProjectDirs};
 use std::ffi::{OsStr, OsString};

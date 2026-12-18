@@ -10,11 +10,8 @@
 //! it the way a user does and checks, in order, what `start`, `status` and
 //! `logs` print, what ComfyUI's own `/system_stats` says about its devices,
 //! and that `/prompt` turns a text-to-image workflow into a PNG or JPEG file.
-//! Every verdict is a function of [`e2e_cucumber::comfyui_gpu`], where its own
-//! tests run without a GPU. This file only runs commands and waits.
-//! It also places the workflow's checkpoint in ComfyUI's models folder (downloaded
-//! through the shared downloader on a blocking thread when missing), and every long
-//! wait prints a heartbeat line after eight seconds of silence.
+//! The checks on what ComfyUI printed or returned are functions of
+//! [`e2e_cucumber::comfyui_gpu`], where their own tests run without a GPU.
 //!
 //! The ComfyUI it starts is a real detached process. Its identity is recorded
 //! on the World as soon as `start` returns, so teardown ends it when a step

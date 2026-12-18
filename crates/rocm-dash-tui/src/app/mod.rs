@@ -6,25 +6,8 @@
 //! selection and the `apply_event` entry point that folds daemon events into
 //! state.
 //!
-//! The rest of `AppState`'s behaviour lives in child modules, each a further
-//! `impl AppState` block: `app/overlays.rs` (which overlay owns the keyboard,
-//! and the gating predicates), `app/scroll.rs` (scroll offsets),
-//! `app/chat_state.rs` (chat consent, detection and turns),
-//! `app/quit_confirm.rs` and `app/tool_approval.rs` (the two confirmation
-//! prompts), `app/slash.rs` (slash-command routing) and `app/chat.rs`
-//! (`set_chat_config`, plus the chat-agent and endpoint helpers). Further child
-//! modules: `app/types.rs` (shared type/enum
-//! defs and the menu data), `app/actions.rs` (`KeyAction` dispatch:
-//! `handle_key`, `apply_action`), `app/scrollbar.rs` (mouse hit-testing),
-//! `app/event_loop.rs` (the tick loop), `app/chat_runtime.rs` (the live chat
-//! backend the loop owns), `app/terminal.rs` (terminal restore, shutdown latch,
-//! signal watcher), `app/focus.rs` (focused-host policy), `app/update_check.rs`
-//! (the Updates-tile check) and `app/summary.rs`. The public surface the child
-//! modules define is re-exported below, so `crate::app::*` paths resolve.
-//!
-//! `enter_tab` runs the work a tab arrival needs (the Chat tab's liveness question
-//! in particular). `on_connected` runs on every (re)connection
-//! and clears the benchmark rows so the daemon's replay is not added twice.
+//! The rest of `AppState`'s behaviour lives in the child modules declared below,
+//! mostly as further `impl AppState` blocks.
 
 use std::collections::{HashMap, VecDeque};
 

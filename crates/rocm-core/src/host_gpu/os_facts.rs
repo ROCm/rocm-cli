@@ -8,9 +8,6 @@
 //! "Usable" is `MemTotal` on Linux, which is what the page allocator was given
 //! and so is already net of firmware reservations such as an integrated GPU's
 //! BIOS carve-out. It is not the RAM installed on the board.
-//!
-//! The kernel release is read by [`detect_kernel_version`] and the CPU model and vendor by
-//! [`CpuFacts`].
 
 use super::capture::{
     OPTIONAL_COMMAND_TIMEOUT, capture_optional_command, capture_optional_command_with_timeout,

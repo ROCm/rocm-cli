@@ -33,8 +33,6 @@
 //! 10.2 nightly with a dangling link first on `LD_LIBRARY_PATH` showed the link
 //! tried and skipped, then exit 139 as with no link). So detection lists a
 //! dangling name like an absent one, and the install replaces it atomically.
-//! For a runtime installed earlier, [`link_command`] builds the `ln -sfn` command
-//! that makes the same link by hand.
 //!
 //! Limits. The versioned name is the hard-coded `librocdxg.so.1`: a wheel whose
 //! soname is no longer that is neither detected nor linked, and no globbing is
@@ -53,10 +51,8 @@
 //! window is short in a single-process, one-shot install (not measured). A name
 //! that vanishes between the first check and the re-check is simply linked.
 //!
-//! Only wheel runtime installs and updates (`install_wheel_runtime`) link.
-//! Tarballs ship both names, and an adopted or imported runtime is never linked
-//! by the CLI. The link is not tracked by the installer, so an uninstall that
-//! removes the runtime's files by package leaves it behind.
+//! Nothing here records the link, so removing the runtime's files by package
+//! leaves it behind.
 
 use std::io;
 use std::path::{Path, PathBuf};

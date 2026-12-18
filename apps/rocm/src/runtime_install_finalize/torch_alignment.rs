@@ -2,11 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Torch alignment and retention for an engine install on a managed runtime:
-//! deciding whether the SDK's torch must be realigned to the engine's pin or
-//! kept as an intended divergence, running and reporting the realignment, and
-//! reading the runtime's interpreter, library paths, index URL and torch build
-//! from its manifest.
+//! Torch alignment and retention for an engine install on a managed runtime.
 //!
 //! A child of `runtime_install_finalize.rs`: it uses the parent's device check
 //! (`RuntimeDeviceCheck`, `device_check_verdict`), defined there.

@@ -10,10 +10,9 @@
 //! verify and activate it, and the installed binaries for the smoke and
 //! uninstall phases.
 //!
-//! Everything a scenario creates lives under its `E2eWorld` temp root, so
-//! teardown removes it. The one machine-global side effect — the Windows user
-//! PATH, which `install.ps1`'s default install mutates — is captured and restored
-//! by [`LifecycleState`]'s `Drop`, even when a step fails.
+//! A scenario's files live under its `E2eWorld` temp root, so teardown removes
+//! them. The Windows user PATH, which `install.ps1`'s default install mutates, is
+//! captured and restored by [`LifecycleState`]'s `Drop`, even when a step fails.
 
 use std::fmt::Write as _;
 use std::num::NonZeroU16;

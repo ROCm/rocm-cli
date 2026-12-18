@@ -2,13 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Running `lemond` for the Lemonade engine: spawn, the environment it and Lemonade's CLI run
-//! with, readiness and health polling, and the background relaunch of `serve-http`.
-//!
-//! `LemonadeProcessEnvironment` and `lemonade_process_environment_vars` define that
-//! environment. `hide_child_console_window` keeps a child's console window from opening on
-//! Windows.
-
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, ManagedRuntimeEnvironment, RocmCliConfig, active_managed_therock_environment,

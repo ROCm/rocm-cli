@@ -17,21 +17,14 @@
 //!   ([`configured_planner_provider`]), [`resolve_freeform_plan_with_provider`]
 //!   sends a structured prompt ([`build_provider_planner_prompt`]) and parses
 //!   the provider's tool-call response
-//!   ([`provider_planner_response_to_plan`]), validating it the same way a
-//!   deterministic plan is validated — it can never bypass the GPU-required or
-//!   local-bind-only rules the deterministic path enforces.
+//!   ([`provider_planner_response_to_plan`]), whose `serve` calls are held to
+//!   the GPU-required and local-bind rules by
+//!   `tool_policy::validate_serve_command_safety`.
 //!
 //! [`render_structured_request_plan`] renders a plan for the no-`--yes` review
 //! path; [`plan_next_action`] reduces a plan to the single next
-//! [`FreeformPlanAction`] the dispatch flow executes.
-//! [`plan_freeform_request_with_context`] builds a plan exactly once and
-//! derives both from that same value, so a provider-assisted plan (not
-//! guaranteed deterministic across calls) can never describe one command to
-//! the caller that renders it and a different one to the caller that executes
-//! it. A provider-assisted plan's argvs go through `tool_policy.rs`'s
-//! `validate_model_chosen_argv`, and `plan_freeform_request_with_context` also
-//! returns the argv of every action the text lists beside it, so a
-//! `natural_language_plan` result can be checked as printed.
+//! [`FreeformPlanAction`] the dispatch flow executes. A provider-assisted
+//! plan's argvs go through `tool_policy.rs`'s `validate_model_chosen_argv`.
 //!
 //! Everything downstream of "is this request freeform at all"
 //! (`parse_freeform_invocation`/`should_treat_as_freeform`, which stay in

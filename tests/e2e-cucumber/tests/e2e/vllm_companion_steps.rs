@@ -2,10 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Offline CLI coverage of strict companion recovery (a cross-line companion with
-//! no plain wheel is refused before anything is installed), SDK torch retention,
-//! the flash-attn smoke check (an import failure fails the install, no visible
-//! GPU only warns), and vLLM discovery stepping past a build for another ROCm line.
+//! Offline CLI coverage of strict companion recovery, SDK torch retention, the
+//! flash-attn smoke check, and vLLM discovery stepping past a build for another ROCm line.
 //! The stand-in uv records installed versions separately from its argv log.
 
 use std::path::PathBuf;

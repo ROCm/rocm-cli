@@ -2,49 +2,22 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! One POSIX shell quoter for every command line this binary prints or runs.
+//! One POSIX shell quoter for the command lines this binary prints or runs.
 //!
-//! They look unrelated and are not:
-//!
-//! * [`crate::remote`] builds a command line that a shell on *another* machine
-//!   will parse, so an unquoted value there is a remote command injection.
-//! * [`crate::freeform_planner::format_structured_tool_call`] builds the command line a human is
-//!   shown — in the chat approval card, in `rocm <request>`'s request plan, and
-//!   in the `run:` lines the CLI offers to be copied. An unquoted value there
-//!   means the line the operator reads is not the argv that runs, and the
-//!   copyable ones mean it is not what runs when they paste it either.
-//! * [`crate::therock`]'s install dry-run builds the `command: uv … && uv …`
-//!   line the install dry-run prints. Its install root comes from a `--prefix`
-//!   the local assistant can choose, and the line is offered to be run.
-//! * [`crate::service_hints`], the `rocm services` list in
-//!   [`crate::services_text`] and the runtime-activation report in
-//!   [`crate::runtime_services`] build the `rocm services … <id> --yes`,
-//!   `rocm services logs <id>` and `rocm runtimes activate <key> …` lines a
-//!   user is told to run next. A service id is not limited to inert
-//!   characters, so a bare one could split into several words on paste.
-//! * [`crate::comfyui`] builds the `rocm comfyui install --runtime-id <key>`
-//!   line a user is told to run to finish an interrupted or failed reinstall.
-//!
-//! All of them want the same guarantee — *this value is one word and nothing
+//! Callers want the same guarantee — *this value is one word and nothing
 //! else* — so they share one implementation rather than each keeping a quoter
 //! that can drift from the others.
 //!
 //! That implementation is [`rocm_core::posix_shell_quote`], the quoter
 //! `rocm-core` keeps for command lines with execution stakes, with its own
-//! real-`sh` read-back test. This module is the CLI's name for it, plus the
-//! two predicates the chat guards share: the control-character one, and the
-//! characters a model-chosen value may not carry onto a line meant to be
-//! pasted.
+//! real-`sh` read-back test. This module is the CLI's name for it.
 //!
 //! `rocm-dash-tui` renders its approval previews with a copy,
 //! `ui::exec::quote_display_arg`, because it may not depend on `rocm-core`
 //! (see `xtask/src/crate_edges.rs`); the round-trip properties and the
 //! real-`sh` read-back for that copy live beside it. `apps/rocm` can reach
-//! both, so the property test below holds the two to the same output for every
-//! value — a fix to one that is not made to the other turns it red.
-//!
-//! Scope: the surfaces above. Older `rocm …` hints elsewhere in the CLI that
-//! interpolate a value without it are not covered by this module's guarantee.
+//! both, so the property test below holds the two to the same output — a fix to
+//! one that is not made to the other turns it red.
 //!
 //! Single quotes, not double: inside `'...'` POSIX gives no expansion at all,
 //! so the only character needing care is `'` itself. A double-quoted form has
@@ -52,15 +25,9 @@
 //!
 //! Platform note: this is POSIX quoting on every platform. A double-quoted form
 //! would paste cleanly into `cmd.exe`; `'…'` does not.
-//! It is correct in any POSIX shell (bash, sh, WSL). PowerShell also reads
-//! `'…'` literally, but escapes an embedded `'` as `''` rather than `'\''`, so a
-//! value containing a single quote does not paste cleanly there — and not
-//! merely untidily: PowerShell reads `'\''` as the end of the string followed
-//! by live syntax. `cmd.exe` gives single quotes no meaning, so its own
-//! metacharacters stay live inside them. For a value the *model* chose, both
-//! are closed by refusal rather than quoting ([`paste_unsafe_character`]); a
-//! value the user typed is rendered as typed and reads correctly in a POSIX
-//! shell.
+//! For a value the *model* chose, the Windows shells are closed by refusal
+//! rather than quoting ([`paste_unsafe_character`], which says why); a value the
+//! user typed is rendered as typed.
 
 /// Quote `value` so a POSIX shell reads it back as exactly one word equal to
 /// `value`.

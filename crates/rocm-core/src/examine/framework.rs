@@ -4,9 +4,6 @@
 
 //! The framework probes: PyTorch (through the active runtime, a project
 //! environment the user named, or `PATH`) and llama.cpp.
-//!
-//! The PyTorch probe also records the HIP runtime library torch loaded
-//! (`framework_hip_library`) and whether `torch_directml` sits beside it.
 
 use super::{Examination, FrameworkProbe};
 use crate::command_capture::{CommandCapture, CommandOutcome};

@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine registry seam: maps a discovered serving engine to its label, fallback port
-//! and per-engine sample parser.
-//!
-//! `EngineKind::from_label` maps an engine name to a kind. The vLLM Prometheus parser
-//! (`vllm_prom::parse`) is reachable through `EngineKind::parse_sample` **unchanged**;
-//! Lemonade adds a second parser.
+//! Engine registry seam: maps a discovered serving engine to its per-engine sample parser.
 
 use rocm_dash_core::traits::InstanceSample;
 

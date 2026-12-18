@@ -7,10 +7,6 @@
 //! Identity, endpoint, process-identity (PID + start-ticks for safe stop /
 //! PID-reuse protection), and inference-readiness bookkeeping.
 //!
-//! The engine state-file keys that tie a record to readiness probing
-//! (`INFERENCE_VERIFIED_STATE_KEY`, `BACKEND_ROCM_VERSION_STATE_KEY` and
-//! `INFERENCE_PROBE_ATTEMPTED_STATE_KEY`) are defined here too.
-//!
 //! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
 //! format in `registry.rs`; its test
 //! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes

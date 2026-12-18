@@ -7,8 +7,7 @@
 //! Check the actual step wiring without ever invoking a driver installer.
 //!
 //! Plain `#[test]`s inside the `e2e` target never run (it has `harness = false`), so
-//! this separate target reads `e2e/driver_steps.rs` as text and includes
-//! `e2e/host_guard.rs` through `#[path]`.
+//! these checks live in this separate target.
 
 #[path = "e2e/host_guard.rs"]
 mod host_guard;

@@ -2,15 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! What a failed vLLM startup tells the user (`startup_log_context`): the startup log tail, then
-//! the out-of-memory, import-failure and compiled-extension-load hints.
-//!
-//! Each hint points at `rocm diagnose` for conditional remediation.
-//!
-//! `FatalLogWatch` follows the log between readiness polls for a fatal engine line, and
-//! `fatal_startup_message` is what the wait then fails with. The log tail is re-rendered line by
-//! line (`rocm_core::terminal::rendered_lines`), not stripped, so a repaint stays its own line.
-
 use anyhow::Result;
 use rocm_engine_protocol::DEFAULT_LOG_TAIL_LINES;
 use std::path::Path;

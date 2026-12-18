@@ -9,9 +9,6 @@
 //!
 //! Sync `InstanceMetrics::fetch` returns `Unsupported` (the underlying client
 //! is async); call `fetch_async` from the runner.
-//!
-//! `gen_tps` is left `None`: the sample carries the cumulative generation-token counter,
-//! from which a caller can derive a rate.
 
 use std::time::Duration;
 

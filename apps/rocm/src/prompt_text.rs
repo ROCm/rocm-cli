@@ -13,9 +13,8 @@
 //! `requested_therock_version_from_prompt` and their private helpers), and
 //! which serving engine it asks for (`infer_engine_from_request`).
 //!
-//! A leaf module: it depends only on `therock::RuntimeVersionSelector`, and does
-//! not import `chat`, so a caller does not have to import `chat` or
-//! `freeform_planner.rs` for these helpers.
+//! A leaf module that does not import `chat`, so a caller does not have to import
+//! `chat` or `freeform_planner.rs` for these helpers.
 
 use crate::therock;
 

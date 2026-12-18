@@ -6,8 +6,7 @@
 //! managed wheel runtimes for one GPU family — a ROCm 7 runtime installed before
 //! the ROCm 10 layout existed, a ROCm 10 release runtime from that layout, and a
 //! ROCm 10 nightly prerelease — listed, activated, uninstalled and selected by
-//! the name two of them share. Where a scenario says a runtime was left alone, its two
-//! install records are compared byte for byte with what was planted.
+//! the name two of them share.
 //!
 //! The runtimes are planted, not installed: a real install downloads several
 //! GiB of wheels. Each record holds what the wheel install in `therock.rs`
@@ -15,17 +14,14 @@
 //! the folder's own `.rocm-cli-runtime.json`, with every field the writing
 //! version serialized. The readiness check (`runtime_usability_status` in
 //! `apps/rocm/src/runtime_registry.rs`) reads none of the files it checks and
-//! runs nothing: it asks for the install folder and the probe's SDK root and bin
-//! to be folders, and for the folder's local manifest, the Python executable and
-//! a listed `amdhip64` and `hipblas` library to be files, so stub files stand in
-//! for all of them.
+//! runs nothing, so stub files stand in for them.
 //!
 //! The local manifest is a full copy rather than the `{}` some other fixtures
 //! write, because uninstall parses it before deciding the folder's fate
 //! (`local_runtime_manifest_matches` in `apps/rocm/src/runtime_uninstall.rs`):
 //! one that does not parse as a manifest fails the uninstall with a parse
-//! error, and only one naming the same key, id and folder as the registry entry
-//! lets the folder be removed.
+//! error, and one that does not name the same key, id and folder as the registry
+//! entry does not let the folder be removed.
 //!
 //! Every command runs with the startup update check disabled. With a runtime
 //! installed, a command otherwise first asks the package index whether that

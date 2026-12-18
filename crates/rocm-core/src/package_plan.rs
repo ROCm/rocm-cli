@@ -5,20 +5,12 @@
 //! Generic distro package-manager planning.
 //!
 //! The parts of a system-package install plan that do not depend on which
-//! library is being installed: the package-manager model (`PackageManager`
-//! and its resolution from an os-release `ID`/`ID_LIKE`), the plan and command
-//! types (`SystemPackageInstallPlan`, `InstallCommand`), reading the host's
-//! distribution to plan with a caller-supplied builder
-//! (`plan_for_os_release_at`/`plan_for_os_release_read`), the install hints
-//! built on those plans (`InstallHint`), the root/`sudo` checks that decide
-//! whether an install can run unprompted, and the `apt-get -s` simulation
-//! helpers that keep an automatic install from removing the ROCm stack.
+//! library is being installed.
 //!
-//! `openmpi.rs` owns the per-library builders and detection — OpenMPI,
-//! libatomic and libnuma — and re-exports the public items here, so
-//! `rocm_core::openmpi::...` paths are unchanged. A plan is never executed
-//! here; callers present it for explicit approval and run it themselves. `can_autoinstall`
-//! runs `sudo -n true` (Linux only) to check for passwordless sudo.
+//! `openmpi.rs` owns the per-library builders and detection and re-exports the
+//! public items here, so `rocm_core::openmpi::...` paths are unchanged. A plan
+//! is never executed here; callers present it for explicit approval and run it
+//! themselves.
 
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};

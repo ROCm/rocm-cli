@@ -3,11 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! The cache of the downloaded embeddable Lemonade archive: verify, download, publish.
-//!
-//! `ensure_cached_archive` returns an `ArchiveCacheGuard` holding the archive's in-process and
-//! per-archive file lock. The caller keeps it while it relies on the verified bytes, so no other
-//! writer can swap the archive between verification and extraction. A cached file that fails
-//! its SHA-256 is removed and fetched again, and a fresh download is verified before publication.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::crypto::{hash_reader, hex_lower};

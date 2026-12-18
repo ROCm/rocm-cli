@@ -12,10 +12,6 @@
 //! truthfully: a stop is only "graceful" once the recorded process is observed to
 //! have actually exited within a bounded grace period, escalating to `SIGKILL`
 //! only when the caller opts into a forced stop.
-//!
-//! [`terminate_recorded_service_pids`] walks the processes a service record names and
-//! returns one [`RecordedPidStop`] per PID, so a caller can clear the record's recorded
-//! processes only once every one is confirmed gone.
 
 use std::time::{Duration, Instant};
 

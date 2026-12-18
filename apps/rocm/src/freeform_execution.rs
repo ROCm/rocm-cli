@@ -5,20 +5,14 @@
 //! Whether a freeform plan's next action may run, and the consent it is given: the
 //! execution half of the freeform planner, whose plan-building half is `freeform_planner.rs`.
 //!
-//! `prepare_freeform_execution` reduces an already-built plan to its next action,
-//! refuses one that still has placeholders or came from a planner provider, and
-//! grants it the consent the outer `--yes` already carries.
-//! `render_freeform_execution_header` prints the `execution` section shown before
-//! the action runs. Running the action is not done here: `execute_freeform_next_action`
-//! and `run_freeform` live in `main.rs`.
+//! Running the action is not done here: `execute_freeform_next_action` and
+//! `run_freeform` live in `main.rs`.
 //!
 //! `prepare_freeform_execution` takes the already-built `plan` by value rather than
 //! the request, paths and config: the caller already built and rendered it, and a
-//! second build could call a configured cloud `planner_provider` again, which is not
-//! guaranteed deterministic. `FreeformExecution`, `prepare_freeform_execution` and
-//! `render_freeform_execution_header` are `pub(crate)`;
-//! `validate_freeform_execution_action` and `apply_freeform_execution_consent` are
-//! private.
+//! second build could call a configured cloud `planner_provider` again
+//! (`freeform_planner.rs`'s `resolve_freeform_plan_with_provider`), which is not
+//! guaranteed deterministic.
 
 use std::fmt::Write as _;
 

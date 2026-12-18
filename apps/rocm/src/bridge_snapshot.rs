@@ -2,16 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The host snapshot behind the internal bridge surface:
-//! `build_codex_bridge_snapshot` assembles a `rocm_core::CodexBridgeSnapshot`
-//! from the examination, config, automation state and managed services,
-//! `build_codex_bridge_gpu_snapshot` builds its GPU part, and
-//! `builtin_codex_bridge_engine_inventory` its engine list, which it derives
-//! from `main.rs`'s `engine_inventory`, the table of built-in engine ids and
-//! summaries.
-//!
-//! The three builders are `pub(crate)`; `main.rs` re-imports them as
-//! `crate::<name>`.
+//! The host snapshot behind the internal bridge surface. Its engine list is derived
+//! from `main.rs`'s `engine_inventory`.
 
 use anyhow::Result;
 use rocm_core::{

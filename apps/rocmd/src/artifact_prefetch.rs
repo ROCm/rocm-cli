@@ -7,8 +7,7 @@
 //! host-scoped Hugging Face URL checks that gate a token, and the streamed,
 //! sha256-verified download that records the cache marker. [`crate::sandbox`]
 //! resolves the artifact reference and calls in; this module does not call back into it,
-//! and takes the tool vocabulary from `sandbox_tool.rs`. A `source_policy_required`,
-//! `cached` or `blocked` answer is returned without touching the network.
+//! and takes the tool vocabulary from `sandbox_tool.rs`.
 
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result};

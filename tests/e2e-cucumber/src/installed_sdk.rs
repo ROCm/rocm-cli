@@ -8,10 +8,9 @@
 //! A step reads the runtime manifest the install wrote, and asks the runtime's
 //! own interpreter two questions (where `rocm_sdk` finds the HIP libraries, and
 //! which distributions are installed). The decisions over those answers live here
-//! because the test target's own `#[test]`s never run, so only code in this
-//! library can have unit tests that run on a host with no GPU. The two Python snippets the
-//! steps run are tested on the host's own Python, and those tests skip on a host with no
-//! Python.
+//! because the test target's own `#[test]`s do not run (it sets `harness = false`),
+//! so code in this library is what can have unit tests that run on a host with no
+//! GPU.
 
 use std::path::Path;
 use std::process::Command;

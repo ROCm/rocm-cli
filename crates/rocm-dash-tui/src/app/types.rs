@@ -2,12 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Shared type and enum definitions for the dashboard reducer: `Focus`,
-//! `ResolvedArgs`, connection/tab/chat/replay state, `Modal`, `UpdateStatus`,
-//! `PaneFocus`, `ScrollTarget`, the slash/plan/approval payload types, and the Esc-menu,
-//! palette and options navigation data (`MENU_ITEMS`, `PALETTE_DESTS`, `OPTIONS_TABS`).
-//! No `AppState` access — split out of `app/mod.rs` to keep the core reducer
-//! focused.
+//! Shared type and enum definitions for the dashboard reducer, with no `AppState`
+//! access.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {

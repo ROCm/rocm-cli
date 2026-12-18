@@ -15,51 +15,23 @@
 //! This is not `cargo xtask release-readiness`, the nightly GO/NO-GO summary in
 //! [`crate::release_readiness`]; the two share only a word.
 //!
-//! This replaces a Python script (`scripts/release_readiness.py`). The checks,
-//! their order and the messages for what passed are the script's, so the release
-//! and nightly logs read as they always have: every line `run_with` writes starts
-//! with `release readiness:`. The differences are deliberate:
+//! Every line `run_with` writes starts with `release readiness:`.
 //!
-//! - The signature check runs in this process, through the code `cargo xtask
-//!   verify` uses, so a run needs no `cargo` on the path to verify.
-//! - `--self-test` and `--self-test-root` are gone; the cases are this module's
-//!   tests, and run under `cargo test`.
-//! - A failure is returned, and `main` prints it as `error: release readiness
-//!   failed: ...` and exits 1; the script printed `release readiness failed: ...`
-//!   without the `error: ` prefix and exited 1.
-//! - A corrupt tar archive is rejected. The script stopped reading at an
-//!   unreadable header that was not the archive's first and accepted the members
-//!   before it, and ended a truncated gzip stream with a Python traceback.
-//! - A checksum sidecar that is not UTF-8 text is a reported failure, with its
-//!   path, where the script raised a decode error.
-//! - A `.zip` whose central directory names one path in two records is rejected,
-//!   as it was by the script's `infolist()` walk, but the message does not name
-//!   the path: the `zip` crate keeps one record per name and reports only that a
-//!   repeat exists (see [`crate::verify_dist_archive`]).
+//! Deliberately strict in these places:
+//!
 //! - A tar archive is accepted only if every header is one `cargo xtask package`
-//!   writes: a GNU header for a regular file or a directory, plain octal numbers,
-//!   a correct checksum, and nothing else (see [`crate::verify_dist_archive`]).
-//!   This rejects what the script accepted: a name longer than 100 bytes, any pax
-//!   or GNU extension header, any entry that is not a file or a directory, a number
-//!   in a form other than plain octal, and a header that is not a GNU one. A
-//!   bundle built by `package` uses none of them.
-//! - A member name must be one string to the script's Python, or the archive is
-//!   rejected (the invariant in [`crate::verify_dist_archive`]): a tar or zip name
-//!   that is not valid UTF-8 or holds a NUL, and a zip name that is neither ASCII
-//!   nor flagged UTF-8, ends in a backslash, or belongs to an entry with a Unicode
-//!   Path extra field. Judging a lossy or differently decoded copy would accept a
-//!   bundle split across two roots that differ in a non-UTF-8 byte and a zip name
-//!   repeated after a NUL, which the script rejected. The gate also rejects some
-//!   archives the script accepted: a bundle whose single root is not UTF-8, an
-//!   unflagged non-ASCII zip name, and a name ending in a backslash.
+//!   writes (see [`crate::verify_dist_archive`]).
+//! - A member name must be one string however it is decoded, or the archive is
+//!   rejected (the invariant in [`crate::verify_dist_archive`]). Judging a lossy
+//!   or differently decoded copy would accept a bundle split across two roots
+//!   that differ in a non-UTF-8 byte, and a zip name repeated after a NUL.
 //! - A file name the gate compares must be valid UTF-8 too: an archive, or a
 //!   publishable file in `dist`, whose name is not is rejected. Comparing a lossy
 //!   copy of it would let a sidecar record the copy and be taken to name an
-//!   archive it does not describe, which the script rejected. A checksum sidecar
-//!   is also split into lines and words as Python splits them (a form feed ends a
-//!   line, and U+001F separates words), so a name that holds one of those
-//!   characters is one name to both. A file in `dist` that the gate does not look
-//!   at may have any name.
+//!   archive it does not describe. A checksum sidecar is split into lines and
+//!   words as Python splits them (`parse_sha256_sidecar`), so a name holding a
+//!   character that Python and `str::lines` treat differently is one name to
+//!   both. A file in `dist` that the gate does not look at may have any name.
 
 use std::collections::BTreeSet;
 use std::fs;

@@ -2,19 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm config`: the command handler (`config`), which applies each
-//! `ConfigCommand` subcommand to the saved configuration, the prompt it uses to
-//! read a provider API key (`read_provider_key_from_user`), and the text
-//! `rocm config show` prints (`render_config_text`, with
-//! `telemetry_policy_summary` for its telemetry line).
-//!
-//! `ConfigCommand`, the clap enum the handler matches on, is defined in
-//! `cli/subcommands.rs`. `config` and `render_config_text` are `pub(crate)`;
-//! `read_provider_key_from_user` and `telemetry_policy_summary` are private.
-//!
-//! The two `render_config_text` regression tests live in this module's own
-//! `mod tests`, reaching the shared `test_paths` fixture through
-//! `crate::tests::`.
+//! `rocm config`: the command handler (`config`) and the text `rocm config show`
+//! prints (`render_config_text`). `ConfigCommand`, the clap enum the handler matches
+//! on, is defined in `cli/subcommands.rs`.
 
 use std::fmt::Write as _;
 use std::fs;

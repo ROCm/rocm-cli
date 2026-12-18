@@ -7,28 +7,7 @@
 //! `ExamineSummary`'s `HostGpuSummary`/`DriverSummary`/`WslSummary` aggregation
 //! and the driver-summary and gfx-target fallback chains that feed it. The
 //! gfx-target and TheRock-family tables those chains consult live in
-//! [`crate::gfx_target`], and this module re-exports the public ones so their
-//! `crate::host_gpu::` paths keep resolving. `interactive_terminal` lives in
-//! [`crate::confirm`] and is re-exported here too, so the
-//! `crate::host_gpu::interactive_terminal` path keeps resolving.
-//!
-//! The probes live in child modules: `capture` (optional-command capture),
-//! `os_facts` (kernel, distro, CPU and RAM), `linux` (sysfs, KFD and DRM),
-//! `gpu_visibility` (which GPUs this process may use), `unified_memory` (the
-//! pool an APU's engine allocates a model from, which is neither its VRAM
-//! carve-out nor installed RAM), `vulkan` (whether a model can run through
-//! Vulkan on this host: ICD manifests, the Windows Khronos registry and
-//! `vulkaninfo`, classified into `VulkanStatus`), `windows_inventory` (the
-//! Windows display-adapter inventory), `wsl` (WSL detection and the Windows host
-//! driver as seen from the guest), `render` (the `rocm examine` text of an
-//! `ExamineSummary`), `readiness` (whether the host can serve a model, decided
-//! once for the report's closing command, `--json` and `--check`), `diagnostics`
-//! (the GPU detection diagnostics text) and `engine_default` (the default serve
-//! engine).
-//!
-//! `lib.rs` re-exports several of these items as flat `crate::` names
-//! (`crate::is_wsl_host`, `crate::detect_wsl_summary`) as well as through
-//! `crate::host_gpu::`; both paths name the same items.
+//! [`crate::gfx_target`].
 
 pub use crate::confirm::interactive_terminal;
 pub use crate::gfx_target::{

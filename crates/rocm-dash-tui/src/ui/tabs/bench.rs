@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The Observe tab's benchmark panel: Pass^N / Pass@N rollups, a table of benchmark rows
-//! with verdicts that follows the selected row, and a sparkline.
+//! The Observe tab's benchmark panel.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

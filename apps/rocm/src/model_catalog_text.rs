@@ -12,14 +12,8 @@
 //! `format_bytes`, the human-readable size formatter the verbose listing uses,
 //! lives here too.
 //!
-//! The curated list of the built-in catalog is narrowed to what this host can
-//! run: by memory, by the first-choice engine's platform, and by GPU family
-//! (`recipe_engine_allowed`). Both renderers take the host's memory as
-//! `model_fit.rs`'s `ListingGpuMemory`, so every place the figure is printed says
-//! which kind of memory it is: the per-row verdict (`model_recipe_gpu_fit_label`),
-//! the `--verbose` `reason`/`action`/`note` lines, and the closing
-//! `SHARED_POOL_NOTE` that qualifies a narrowing made against a pool the operating
-//! system also draws on.
+//! Both renderers take the host's memory as `model_fit.rs`'s `ListingGpuMemory`,
+//! so the figure is printed with which kind of memory it is.
 //!
 //! Two items here exist so that nothing has to read a listing back as prose:
 //! `text_is_model_catalog_listing` recognises either listing from the header
@@ -27,10 +21,7 @@
 //! host run this recipe's preferred engines" as values.
 //!
 //! The `rocm examine` report and the engine-inventory listing are in
-//! `examine_report_text.rs`. This module reaches the engine-availability helpers
-//! in `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions in
-//! `model_fit.rs`, and `serve_engine_select.rs`'s `select_serve_engine`. The two
-//! renderers and `format_bytes` are `pub(crate)`.
+//! `examine_report_text.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

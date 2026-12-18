@@ -10,7 +10,7 @@
 //! resolve can still die the instant it starts — the packaged Vulkan
 //! `llama-server` of Lemonade 11.5.1 did exactly that on Windows, with
 //! `0xC0000005`, against a Visual C++ runtime older than the build needed. That
-//! showed up only as a readiness wait running out two minutes later, with no
+//! showed up as a readiness wait running out two minutes later, with no
 //! exit code anywhere.
 //!
 //! So the backend is actually run, twice and briefly, before it is trusted:

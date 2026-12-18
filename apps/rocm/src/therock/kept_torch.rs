@@ -8,22 +8,14 @@
 //! and `torchaudio`, all from the SDK index. Run over an environment that already
 //! holds a different torch (the one an engine installed, or one the user built)
 //! that transaction replaces the stack, and `triton` with it. The alignment
-//! opt-out, `ROCM_CLI_DISABLE_TORCH_ALIGNMENT`, only governs the step that runs
-//! after the install, so without this module the command that rewrites torch
-//! first would ignore the opt-out.
+//! opt-out, `ROCM_CLI_DISABLE_TORCH_ALIGNMENT`, is honoured here too, so the
+//! command that rewrites torch does not ignore it.
 //!
 //! Set, the opt-out leaves the torch stack out of the transaction when the
 //! environment already has torch, and installs only the ROCm packages. An
 //! environment with no torch gets the full stack, since there is nothing to keep.
 //!
-//! A preview prints its `torch_kept:` line from `wheel_plan`; a real install
-//! decides again once the environment is prepared (`install_line`), since a
-//! recreated environment holds no torch. Reading the installed stack runs under
-//! `PYTHON_METADATA_PROBE_TIMEOUT`, and an interpreter that does not answer in
-//! time is an error.
-//!
-//! Builds on `process` for running the interpreter; nothing in `process` depends
-//! on this module.
+//! Builds on `process` for running the interpreter.
 
 use super::process::{PYTHON_METADATA_PROBE_TIMEOUT, capture_python_stdout_with_env};
 use anyhow::{Context, Result};

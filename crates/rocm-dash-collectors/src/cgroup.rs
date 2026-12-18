@@ -11,10 +11,7 @@
 //! 64-hex container id → match `Instance.container_id`.
 //!
 //! The parser is pure (string in, `Option` out) and fully testable on a
-//! no-container box; only [`container_id_for_pid`] touches `/proc` and it is
-//! `cfg`-gated for linux with a non-linux stub. std::fs only — no bollard,
-//! no async. [`is_container_id`] tests the docker/containerd id shape; a managed
-//! service is attributed by [`crate::ancestry`] instead.
+//! no-container box; only [`container_id_for_pid`] touches `/proc`.
 
 /// Whether `c` is a lowercase hex digit (`0-9a-f`). Docker/containerd ids are
 /// lowercase hex; uppercase and other characters act as token delimiters.

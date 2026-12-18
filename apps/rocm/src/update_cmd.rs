@@ -3,20 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm update`'s own handler (`update`) and its rendering and activation
-//! logic: the status report (`render_update_text`,
-//! `append_update_surfaces`), the predicate deciding whether `update` should
-//! route into the mutating path instead of that report
-//! (`update_should_preview_or_apply`), applying a runtime update
-//! (`apply_runtime_update`, `append_update_activate_summary`), and the
-//! update-source/installed-runtime pickers behind it
-//! (`select_runtime_update_source`, `select_installed_update_runtime`).
+//! logic.
 //!
-//! `update` calls `update_should_preview_or_apply`, `apply_runtime_update` and
-//! `render_update_text`; `render_update_text` and `select_runtime_update_source`
-//! are `pub(crate)` for callers outside this module.
-//!
-//! `ROLLBACK_RECOVERY_HINT` is a constant at the crate root, not an item of this
-//! module; this module imports it.
+//! `ROLLBACK_RECOVERY_HINT` is owned by the crate root (`main.rs`); this module
+//! imports it.
 
 use std::fmt::Write as _;
 

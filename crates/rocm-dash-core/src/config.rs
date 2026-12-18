@@ -4,8 +4,7 @@
 
 //! TOML config loaded from `~/.config/rocm-dash/config.toml`. Missing = defaults.
 //!
-//! This is the standalone dashboard config (daemon, TUI and per-engine sections), distinct
-//! from `rocm-core`'s `RocmCliConfig`.
+//! Distinct from `rocm-core`'s `RocmCliConfig`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

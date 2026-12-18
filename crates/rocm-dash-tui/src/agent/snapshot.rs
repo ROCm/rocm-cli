@@ -4,8 +4,7 @@
 
 //! Pure JSON summarization helpers over the cached telemetry [`super::StateSnapshot`].
 //!
-//! No `rig` dependency at all — testable without Rig / async. The shared seam
-//! types (`StateSnapshot`, `AgentError`, `AgentClient`) live in `agent/mod.rs`.
+//! No `rig` dependency at all — testable without Rig / async.
 
 use serde_json::{Value, json};
 

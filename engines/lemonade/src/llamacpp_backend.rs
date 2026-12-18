@@ -2,12 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! llama.cpp backend discovery and selection for the Lemonade engine: ask `lemonade backends`
-//! what the host supports, pick the best GPU backend, install it and find its `llama-server`.
-//!
-//! Installing goes through `backend_install`. Only GPU backends are candidates
-//! (`LLAMACPP_BACKEND_PRIORITY`): selection never picks `cpu`.
-
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};

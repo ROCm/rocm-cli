@@ -15,24 +15,9 @@
 //! out for the platform (native Windows for vLLM and AIM, an unreachable Docker
 //! daemon for AIM) and word the reason.
 //!
-//! The memory classification answers "no GPU is visible" when a device mask hides
-//! every card, and the assessment attaches the GGUF estimate.
-//!
-//! The host facts the curated `rocm model` listing is narrowed against come from
-//! `host_model_listing_facts`, returning `ModelListingHostFacts`. This module owns
-//! the two types that carry those facts:
-//! `ModelListingHostFacts` (the GPU figure plus installed RAM) and
-//! `ListingGpuMemory`, which keeps a measured figure together with whether it is a
-//! pool shared with the operating system rather than a card's own VRAM. In
-//! production `ListingGpuMemory` is built by `from_accelerator`, so the kind is
-//! decided by what was measured; its `dedicated` and `shared_pool` constructors are
-//! `#[cfg(test)]`.
-//!
 //! This is a module of its own, rather than part of the `rocm diagnose` handler, so
-//! the platform rule (`PlatformRuleOut`, `engine_ruled_out_by_platform`,
-//! `engine_ruled_out_by_platform_on`, `engine_ruled_out_by_platform_with`,
-//! `unsupported_here_for`) and `ListingGpuMemory` can be read without depending on
-//! a command module.
+//! the platform rule and `ListingGpuMemory` can be read without depending on a
+//! command module.
 //!
 //! `engine_ruled_out_by_platform_gates_aim_on_docker_reachability` re-runs the test
 //! binary on `docker_unreachable_subprocess_helper` by its full path,

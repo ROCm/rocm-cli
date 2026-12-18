@@ -4,9 +4,10 @@
 
 //! Read Doctor reports out of mail exported from the report mailbox.
 //!
-//! The transport adapter for the rollup: it knows reports arrive by mail. It turns an exported `.eml` file into the report
-//! body and nothing else; [`rocm_core::read_report`] decides what the body
-//! says. When reports move to a tracker, this file is what gets replaced.
+//! The transport adapter for the rollup: it knows reports arrive by mail. It
+//! turns an exported `.eml` file into the report body and nothing else;
+//! [`rocm_core::read_report`] decides what the body says. When reports move to a
+//! tracker, this file is what gets replaced.
 //!
 //! The mail envelope identifies the sender: the `From` address and display
 //! name, the `Received` chain, the client in `X-Mailer`, the time zone in
@@ -21,12 +22,10 @@
 //! the subject of a reply or of unrelated mail is free text.
 //!
 //! `Date` is the one kept header that is itself sender-identifying: its zone is.
-//! It is kept, despite that, because it is
-//! where a report's time is recorded, and the weekly trend needs a time
-//! axis. It is reduced to the week it falls in inside [`week_of`], which
-//! converts it to UTC, takes the day and then the week, and returns nothing
-//! else. The time of day, the zone and the day itself never leave that function,
-//! so none of them can reach a count or an output.
+//! It is kept, despite that, because it is where a report's time is recorded,
+//! and the weekly trend needs a time axis. It is reduced to the week it falls in
+//! inside [`week_of`], which returns nothing else, so the time of day, the zone
+//! and the day itself cannot reach a count or an output.
 //!
 //! Only `.eml` is read: one message per file, which is what Outlook on the web
 //! and the Graph `$value` endpoint produce, and a damaged file is exactly one

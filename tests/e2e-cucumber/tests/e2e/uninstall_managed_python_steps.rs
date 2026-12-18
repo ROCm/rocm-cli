@@ -9,8 +9,7 @@
 //! with no Python, against a `fake-uv` that lays an interpreter folder down where
 //! the CLI tells it to, and the scenario then reads where that folder is. The
 //! install stops at the next step, since the stand-in cannot supply a usable
-//! interpreter. The interpreter must land inside the data folder, which `--keep-data`
-//! keeps and a full uninstall removes. The uninstalls reuse the isolated environment of
+//! interpreter. The uninstalls reuse the isolated environment of
 //! [`uninstall_steps`](super::uninstall_steps), so the scenario's data folder is
 //! inside its own home and nothing outside the scenario root is touched.
 

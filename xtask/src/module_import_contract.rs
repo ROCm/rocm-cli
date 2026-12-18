@@ -10,35 +10,23 @@
 //! it compares crates, not modules inside one crate:
 //!
 //! * `chat.rs` calls the freeform planner (`plan_freeform_request_with_context`),
-//!   so a planner that also imported `chat` would be a cycle. What the planner
-//!   shares with `chat.rs` lives in leaf modules (`prompt_text.rs`, `rocm_argv.rs`,
-//!   `tool_policy.rs`) that import nothing from either side.
+//!   so a planner that also imported `chat` would be a cycle.
 //! * In `rocm-core` the subprocess runners import in one direction: the
 //!   carrier `command_capture.rs` imports neither `process` nor `probe_exec`, and
-//!   `process` imports `command_capture` but not `probe_exec`. `rocm_capture.rs`
-//!   (home of `run_rocm_capture_with_env`) sits above both and imports `process`
-//!   and `command_capture`, so neither of those imports it back; `truncate_to_chars`
-//!   lives in `process/bounded.rs` so `process` needs nothing from `probe_exec`.
+//!   `process` imports `command_capture` but not `probe_exec`; `rocm_capture.rs`
+//!   sits above both, so neither of those imports it back.
 //!
 //! The scan is on `use` paths, not on the word `chat`: modules in this crate are
 //! full of identifiers such as `chat_cli_arg_value` and of prose about the chat
-//! assistant, and neither is an import. What it flags in production code is a
-//! forbidden module (`chat` below) reached as a module: `crate::chat`,
-//! `super::chat` or `self::chat` as a path (a `use`, or an inline call such as
-//! `crate::chat::f()`), `chat` as a member of a `use crate::{..}` group, and
-//! `mod chat`. A raw identifier (`r#chat`) is the same name and is flagged the
-//! same way.
+//! assistant, and neither is an import.
 //!
-//! Test code is exempt, one way only: a `#[cfg(test)] mod name { .. }` block
-//! (or `mod name;`, with any attributes and a visibility between the gate and
-//! `mod`) is removed before the scan, by matching brackets over text from which
-//! comments and literals have already been blanked by [`crate::rust_source`]'s
-//! `strip_literals_and_comments`, so a brace inside a string cannot move where
-//! the block appears to end. A `#[cfg(test)]` on anything else (a `use`, a
-//! function, a field, a variant, an expression) exempts nothing: what it covers
-//! is scanned like production code, which fails toward a false alarm rather
-//! than a missed import. A test that needs a forbidden module goes in the test
-//! module.
+//! Test code is exempt only as a `#[cfg(test)] mod name { .. }` block (or
+//! `mod name;`), which is removed before the scan from text that
+//! [`crate::rust_source`]'s `strip_literals_and_comments` has already blanked,
+//! so a brace inside a string cannot move where the block appears to end. A
+//! `#[cfg(test)]` on anything else exempts nothing: what it covers is scanned
+//! like production code, which fails toward a false alarm rather than a missed
+//! import. A test that needs a forbidden module goes in the test module.
 //!
 //! Known limits, stated rather than hidden:
 //!
@@ -47,16 +35,16 @@
 //! * The scan covers the files a rule lists, not the modules they import. A
 //!   module a listed file depends on that imports the forbidden module would
 //!   re-form the cycle one step away; add it to the rule if that ever needs
-//!   pinning. A rule that lists a directory covers every `.rs` file under it.
+//!   pinning.
 //! * A module is found only as a path segment after `crate::`, `super::` or
 //!   `self::`, as a member of a group opened by one of those, or as `mod name`.
 //!   A route that never writes that path is not seen: an alias (`use crate as
 //!   root; root::chat::f()`), a glob (`use crate::*;` then `chat::f()`) or a
-//!   `#[path = ".."] mod` that points at the file. None is used in the listed
-//!   files. `super::` is treated like `crate::` whatever the file's depth, so a
-//!   file under a directory that writes `super::probe_exec` is flagged even
-//!   though that path names a child of its parent module and not the crate-level
-//!   `probe_exec`: a false alarm, not a miss.
+//!   `#[path = ".."] mod` that points at the file. `super::` is treated like
+//!   `crate::` whatever the file's depth, so a file under a directory that
+//!   writes `super::probe_exec` is flagged even though that path names a child
+//!   of its parent module and not the crate-level `probe_exec`: a false alarm,
+//!   not a miss.
 //!
 //! When a listed file needs something that lives in a module it must not import,
 //! move it to the lower module or a leaf module and import it from there.

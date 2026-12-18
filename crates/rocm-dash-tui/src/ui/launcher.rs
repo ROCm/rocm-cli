@@ -4,12 +4,9 @@
 
 //! Minimal launcher — the bare-`rocm` front door.
 //!
-//! A small synchronous pre-dash screen (`run_launcher` returns the [`LauncherChoice`]
-//! picked, if any): a live status strip (GPU + serving) over an icon
-//! menu of the headline verbs. Escalating ("Open full dashboard" / `d`) falls
+//! A small pre-dash screen. Escalating ("Open full dashboard" / `d`) falls
 //! through to the existing dash run loop (ponytail: the launcher is a thin
-//! pre-screen, not a parallel event loop). Per the latest mocks there is no
-//! image-generation row; "Optimize a model" is display-only with a `soon` badge.
+//! pre-screen, not a parallel event loop).
 
 use crossterm::event::KeyCode;
 use ratatui::Frame;

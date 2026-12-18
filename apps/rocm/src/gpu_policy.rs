@@ -5,17 +5,7 @@
 //! GPU/device-policy parsing, `--gpu`/`--device` selection, and per-GPU VRAM
 //! usage telemetry and warnings.
 //!
-//! It parses the `--device`/`--gpu` CLI and internal arguments into
-//! `DevicePolicy`/`GpuSelection`, validates and auto-selects GPU ordinals (mask-
-//! and busy-service-aware) under the managed-launch lock, reads per-GPU VRAM
-//! occupancy (`amd-smi metric --json`, with an amdgpu DRM sysfs fallback that
-//! returns `None` off Linux), and builds the serve-plan low-VRAM warning from it.
-//! `host_gpu_shares_system_memory` says whether the GPU a serve launches on is an
-//! APU part sharing system memory; its doc comment states when the answer is
-//! withheld. `GpuVramUsage` is `pub(crate)` with its fields.
-//!
-//! `device_policy_name`, the `DevicePolicy` display helper, is not here: it lives
-//! in `main.rs`.
+//! `device_policy_name`, the `DevicePolicy` display helper, is in `main.rs`.
 
 #[cfg(any(target_os = "linux", test))]
 use std::fs;

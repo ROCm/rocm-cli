@@ -2,12 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The clap value enums behind the `--framework`, `diagnose --engine`,
-//! `--format`, `--provider`, `--mode`, `--device`, `--telemetry` and
-//! `--permissions` style arguments, and the conversions from them to the
-//! library types they stand for.
-//!
-//! A new value enum belongs in this file rather than growing `cli.rs`.
+//! The clap value enums behind arguments such as `--framework`, `--provider`,
+//! `--device` and `--permissions`, and the conversions from them to the library
+//! types they stand for. A new value enum belongs here rather than growing `cli.rs`.
 
 use clap::ValueEnum;
 use rocm_core::{

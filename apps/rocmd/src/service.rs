@@ -2,13 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Stopping a managed service for the daemon: `stop_managed_service` sends the engine
-//! `Stop`, writes the service record and the endpoint-key cleanup, and builds the stop
-//! report (`stop_report_confirmed` reads its verdict).
+//! Stopping a managed service for the daemon.
 //!
 //! Terminating the recorded processes is `rocm_core`'s `terminate_recorded_service_pids`
-//! in `proc_lifecycle.rs`; this module passes it
-//! `terminate_recorded_pid` and keeps no copy of it or of its grace constant (the test
+//! in `proc_lifecycle.rs`; this module keeps no copy of it or of its grace constant (the test
 //! `this_module_carries_no_private_copy_of_the_shared_stop_routine` checks this).
 
 use anyhow::{Context, Result};

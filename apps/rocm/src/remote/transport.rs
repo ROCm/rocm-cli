@@ -7,7 +7,7 @@
 //! `rocm remote` needs exactly two things from a remote machine: run a command
 //! and read its output, and copy a file over. [`Transport`] captures those and
 //! nothing else, so the orchestration above it stays agnostic to how the host is
-//! reached. [`SshTransport`] is the one real implementation.
+//! reached. [`SshTransport`] implements it over the system `ssh`/`scp`.
 //!
 //! Why shell out to the system `ssh`/`scp` instead of a Rust SSH crate: the
 //! user's existing keys, agent, `~/.ssh/config`, `ProxyJump` hosts, and host
@@ -16,8 +16,8 @@
 //! also keeps this code synchronous, matching the command handlers around it.
 //!
 //! Note what is deliberately *absent*: there is no port-forwarding method. The
-//! remote publishes its own service onto the tailnet, so the data path never runs
-//! through the control channel and no local process outlives the command.
+//! remote publishes its own service onto the tailnet, so the data path does not run
+//! through the control channel and there is no local tunnel to keep alive.
 
 #[cfg(test)]
 use std::cell::RefCell;

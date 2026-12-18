@@ -5,10 +5,8 @@
 //! The quit-confirm prompt: the live-instance gates that decide whether quitting
 //! needs one, and opening, answering and resolving it.
 //!
-//! A further `impl AppState` block of the reducer in `app/mod.rs`. The gates read
-//! the live managed-registry snapshot (or the first real snapshot once one
-//! lands); the prompt itself is rendered by the `ui` layer
-//! (`quit_confirm_request`).
+//! A further `impl AppState` block of the reducer in `app/mod.rs`; the prompt
+//! itself is rendered by the `ui` layer (`quit_confirm_request`).
 
 use super::{AppState, Modal};
 

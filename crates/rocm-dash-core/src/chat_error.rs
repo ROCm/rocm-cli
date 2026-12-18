@@ -5,9 +5,8 @@
 //! The plain-language rewrite of a chat backend's context-overflow refusal.
 //! Pure: a decision over an error string, no I/O.
 //!
-//! The rule lives here as one copy with one set of tests, so the `rocm` CLI's chat
-//! (`providers.rs`, `explain_chat_error`) and the dashboard's Chat tab (`app/chat_runtime.rs`,
-//! `chat_error_message`) can say the same thing.
+//! The rule lives here as one copy with one set of tests, so each chat front end says the
+//! same thing.
 
 /// The engine's own error type for a request larger than the context window
 /// the model was loaded with, as it appears in the refusal body's `"type"`.

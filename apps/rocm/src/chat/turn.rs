@@ -4,20 +4,11 @@
 
 //! The chat assistant's turn loop and transcript: one prompt in, the rendered
 //! reply (and the approval request, if the assistant asked for a change) out.
-//! `render_chat_prompt_result_with_progress` is the entry point. It builds the
-//! assistant's system prompt (`ROCM_CHAT_TOOL_SYSTEM_PROMPT` with the compiled-in
-//! assistant skill, grounded in the host by `rocm_chat_tool_system_prompt_for_host`),
-//! asks the provider, runs the read-only tool calls the reply requests through
-//! the bridge, summarizes their output, and renders the transcript
-//! (`append_chat_tool_results`, the `local_*` and display-label helpers). It
-//! owns the turn's result types, `ChatPromptResult` and `ChatToolRunResult`.
-//! Every untrusted piece (the reply, the model name, each tool result) is
-//! sanitized where it is composed with the CLI's own lines, and the whole rendered
-//! turn once more by `sanitize_chat_prompt_result`.
+//! `render_chat_prompt_result_with_progress` is the entry point.
 //!
-//! A child of the `chat` module that calls into the prompt-intent heuristics
-//! (`chat/intent.rs`), the MCP bridge (`chat/mcp_bridge.rs`), the summaries
-//! (`chat/summaries.rs`) and `tool_policy.rs`.
+//! Untrusted text (the model's reply, the model name, tool output) is sanitized
+//! where it is composed with the CLI's own lines, and the whole rendered turn once
+//! more by `sanitize_chat_prompt_result`.
 
 use super::intent::{
     fallback_engine_list_tool_call, fallback_rocm_tool_call_for_prompt,

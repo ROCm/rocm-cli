@@ -2,28 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine-agnostic deployment summary for `rocm serve`.
+//! Engine-agnostic deployment summary for `rocm serve`, built at the CLI/HTTP
+//! layer above the per-engine adapters.
 //!
-//! By default `rocm serve <model>` no longer streams raw engine logs. Instead it
-//! shows a status line that follows the engine (a download, a load, or the
-//! latest log line) while the server starts, runs a small
-//! inference smoke test, and then prints a compact summary table: deployment
-//! status, the full inference endpoint (with port), the API-qualified model name,
-//! and the measured time-to-first-token / throughput.
-//!
-//! Everything here operates at the CLI/HTTP layer *above* the per-engine
-//! adapters, so the summary shape is identical for every serving engine
-//! (lemonade, vLLM). Only two things vary by engine, and both are already
-//! normalized elsewhere: the health path used for readiness, and whether the
-//! server reports token usage (which only affects whether throughput is
-//! exact, approximated, or `n/a`).
-//!
-//! The shape does not vary, but the notes can carry an entry only a managed vLLM
-//! launch that failed to become ready gets (out of GPU memory, or another fatal
-//! engine error). It is read once from the engine log as an [`EndedLaunchCause`]
-//! ([`launch_ended_cause`]), and the summary and the `--wait` failure each print
-//! from that value, so a launch known to have ended is not also called still
-//! loading.
+//! The notes can carry an entry only a managed vLLM launch that failed to become
+//! ready gets (out of GPU memory, or another fatal engine error). It is read once
+//! from the engine log as an [`EndedLaunchCause`] ([`launch_ended_cause`]), so a
+//! launch known to have ended is not also called still loading.
 
 use std::fmt::Write as _;
 use std::path::Path;

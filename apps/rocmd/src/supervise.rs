@@ -2,20 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The managed-service supervisor: `supervise_service` (the `rocmd supervise` entry)
-//! launches the engine child, records it, waits for readiness and records the exit, and
-//! `restart_managed_service` is the recovery respawn.
-//!
-//! From the spawn until a successful wait, the private `EngineChild` guard holds the
-//! engine: on any earlier return or a panic it terminates and reaps the engine's process
-//! tree through `terminate_and_reap` (forced, via `rocm_core::terminate_recorded_pid_within`
-//! from `proc_lifecycle.rs`). A termination it cannot confirm yields a line saying what
-//! may still be running: the guard writes it to stderr, the respawn adds it to the error
-//! it returns. An external kill of the supervisor bypasses the guard.
-//!
-//! In `supervise_service`, every write to its service's record after the first goes through
-//! `update_supervised_record`, which applies only the supervisor's own fields and never
-//! the stop marker. The engine's log is truncated for each run and then opened for append.
+//! The managed-service supervisor: the `rocmd supervise` entry and the recovery respawn.
 
 use crate::daemon_host::DaemonHost;
 use crate::persistence::load_service_record;

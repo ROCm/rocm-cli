@@ -4,11 +4,9 @@
 
 //! Reading the last lines of a log file.
 //!
-//! [`tail_lines_decoded`] does the seek-boundary handling, the lossy decoding and the "never
-//! read the whole file" bound (`tail_lines` is its plain-text form, `tail_log_decoded` also
-//! reports what was left unread). A caller picks how the bytes become text with a
-//! [`LogDecode`]; it does not pick how the file is read. The routine lives in `rocm-core`
-//! because `rocmd` cannot depend on `rocm` (`xtask`'s `crate_edges.rs` enforces that edge).
+//! A caller picks how the bytes become text with a [`LogDecode`]; it does not pick how
+//! the file is read. The routine lives in `rocm-core` because `rocmd` cannot depend on
+//! `rocm` (`xtask`'s `crate_edges.rs` enforces that edge).
 
 use anyhow::{Context, Result};
 use std::collections::VecDeque;

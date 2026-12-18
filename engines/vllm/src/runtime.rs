@@ -2,11 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! TheRock managed-runtime resolution for the vLLM engine, and the derivation of the runtime's
-//! library and bin paths.
-//!
-//! Path derivation writes nothing. The compat-shim writes live in `ensure_therock_compat_shims`.
-
 use crate::discover_builds::vllm_rocm_discover_build;
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, split_local_version};

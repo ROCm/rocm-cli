@@ -14,7 +14,7 @@
 //! something that is not installed, and `--keep 0`.
 //!
 //! The generators therefore draw from deliberately tiny alphabets. A uniform
-//! generator over fresh random strings never collides, so it would sample none
+//! generator over fresh random strings rarely collides, so it would sample none
 //! of that and pass against a defect that is plainly there.
 //! `generator_reach_report` measures how often those cases come up and fails
 //! if the generator stops reaching them.

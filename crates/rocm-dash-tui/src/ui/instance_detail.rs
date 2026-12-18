@@ -2,13 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The instance Detail modal: a summary strip, a "recent throughput" panel,
-//! scrollable launch-args and env-vars panes, and a footer, drawn over a dimmed backdrop.
+//! The instance Detail modal.
 //!
 //! It reads `sorted_instances`, `clamp_sel` and `status_meta` from `ui/tabs/instances.rs`.
-//! The runtime line names the backend's ROCm version only when the engine reported one.
-//! `draw_detail` returns the max scroll offset, which the caller stores in
-//! `AppState::instance_detail_max_scroll`.
 
 use chrono::{DateTime, Utc};
 use ratatui::Frame;

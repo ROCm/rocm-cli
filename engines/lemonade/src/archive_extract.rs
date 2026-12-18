@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! The in-process extractor for the embeddable Lemonade archive, and the copy into the runtime.
-//!
-//! `extract_archive` unpacks tar.gz or zip without shelling out and treats entry names as
-//! untrusted (no traversal, no links). `copy_tree` copies the extracted tree into the runtime
-//! directory, checking that every entry stays inside it.
 
 use anyhow::{Context, Result, bail};
 use std::fs;

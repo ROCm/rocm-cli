@@ -2,18 +2,10 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `rocm install driver` plan: the model (`DriverInstallPlan`, its commands
-//! and their phases, how a command reaches root), the text the plan is printed
-//! as, the helpers the plan builders share, and the builders themselves, which
-//! turn the host's examine summary and os-release into a per-distro plan (apt,
-//! dnf, zypper, or the WSL rocDXG plan in the child module `rocdxg`).
-//!
-//! The plan's struct fields are `pub(crate)` because `driver_install.rs`, which
-//! runs the plan and records its state, reads them.
-//!
-//! Production code in this file uses only `std` and `rocm_core` (the child
-//! module also reads `truthy_env` from `therock.rs`), and nothing in this module
-//! or its tests depends on `driver_install.rs`.
+//! The `rocm install driver` plan: its model, the text it is printed as, and the
+//! builders that turn the host's examine summary and os-release into a per-distro
+//! plan (the WSL rocDXG plan is in the child module `rocdxg`). `driver_install.rs`
+//! runs the plan and records its state.
 
 use std::fmt::Write as _;
 

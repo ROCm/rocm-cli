@@ -9,10 +9,6 @@
 //! `Grid`, `CellOutcome`) without those being widened, and it pulls in the
 //! command-coverage table from `command_coverage.rs`. Re-exported from the
 //! crate root by `lib.rs`.
-//!
-//! Its Platform cell carries the GFX target and package source
-//! (`PlatformVersions::provenance()`) and the queue worker line
-//! (`QueueHardware::line()`).
 
 use super::{
     CellOutcome, Grid, LEGEND_ENTRIES, MOCK_GATES_PR, OTHER_LANES_NON_BLOCKING,

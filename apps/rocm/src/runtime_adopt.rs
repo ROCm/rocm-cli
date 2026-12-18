@@ -5,18 +5,13 @@
 //! Registering a runtime that was not installed by `rocm install sdk`:
 //! importing a manifest written elsewhere, adopting an existing Python
 //! environment by probing it, and recovering the registration of the runtime
-//! `rocm setup` created. It also holds the one rule for picking "the one ready
-//! runtime" when nothing else says which to use
-//! ([`select_single_ready_runtime`]), which sits here because it recovers the
-//! setup registration first; `rocm comfyui install` and the engine paths both
-//! ask it and each words the zero and several cases itself.
+//! `rocm setup` created. It also holds the rule for picking "the one ready
+//! runtime" ([`select_single_ready_runtime`]), which sits here because it
+//! recovers the setup registration first.
 //!
-//! `import_runtime_manifest` backs `rocm runtimes import`, and
-//! `adopt_runtime_from_python_options` and `adopt_runtime_from_probe` back
-//! `rocm runtimes adopt`; `newest_installed_runtime_manifest`,
-//! `recover_setup_runtime_registration` and `setup_runtime_paths` are also
-//! `pub(crate)`. The path comparison adopt needs lives in `runtime_registry.rs`,
-//! so this module does not depend on `runtimes_cmd.rs` in production code.
+//! The path comparison it needs lives in `runtime_registry.rs`
+//! (`paths_equivalent`), so this module does not depend on `runtimes_cmd.rs` in
+//! production code.
 
 use std::fs;
 use std::path::{Path, PathBuf};

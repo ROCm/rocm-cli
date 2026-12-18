@@ -4,16 +4,6 @@
 
 //! Chat-backend construction, detection, and persistence.
 //!
-//! The provider→agent factory ([`build_chat_agent`]), the local-engine probe
-//! ([`detect_local_chat`] + [`fetch_first_model`]), the liveness question asked
-//! of an endpoint already in use ([`endpoint_answers`]), and the config
-//! persistence for an accepted endpoint ([`persist_chat_endpoint`] +
-//! [`config_with_chat`]).
-//!
-//! The `/v1/models` request behind both the liveness question and the model
-//! discovery never follows redirects: a 3xx is an answer like any other, so a request aimed
-//! at loopback is not sent on to another host.
-//!
 //! [`AppState::set_chat_config`] is a reducer method kept here, beside the
 //! chat-backend resolution it configures.
 

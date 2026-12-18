@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `Backoff`: the exponential delay `client.rs` sleeps between connection attempts.
+//! Exponential backoff for reconnect loops.
 
 use std::time::Duration;
 

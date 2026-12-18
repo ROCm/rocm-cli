@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The local webhook source: a loopback-only axum server whose `POST /automation-events`
-//! route validates a request into an `AutomationTriggerEvent`.
-//!
-//! A request must name a built-in watcher, and its `kind` must be one that watcher
-//! accepts (`local_webhook_kind_allowed`). This module only queues the event and takes
-//! no action itself; `evaluate_watchers` in `watchers.rs` dispatches it.
+//! The local webhook source of automation events: a loopback-only HTTP server.
 
 use anyhow::{Context, Result, bail};
 use axum::extract::State;

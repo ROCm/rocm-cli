@@ -4,12 +4,6 @@
 
 //! Steps for `therock_next_generation.feature` and `download_progress_pty.feature`.
 //!
-//! The install and preview runs and the `uv` install wait on a blocking thread
-//! (`run_rocm_with_scenario_env_off_executor`, `spawn_blocking`), so they do not
-//! stall the other scenarios the suite polls from one thread. `ampersand_folder`
-//! is the install folder chat-22's assistant asks for, so the user's own preview names
-//! the same folder.
-//!
 //! Scenarios 01-05 serve both the canonical release layout and the ROCm 10
 //! ("next") layout from one loopback server, under `current/` and `next/`
 //! prefixes, and point the gated `ROCM_CLI_THEROCK_*_BASE` overrides at them.

@@ -11,41 +11,30 @@
 //! a block in `<crate>/src/<path>.rs` reads and writes
 //! `<crate>/proptest-regressions/<path>.txt`, where `src/` stands for the
 //! nearest ancestor directory of the source file that holds a `main.rs` or
-//! `lib.rs`. Move the test to another file
-//! and its seed file is no longer read: no warning, no failure, and the
-//! recorded counterexample is silently never replayed again, which a module
-//! split makes easy to do without noticing.
+//! `lib.rs`. Move the test to another file and its seed file is no longer read:
+//! no warning, no failure, and the recorded counterexample is silently never
+//! replayed again, which a module split makes easy to do without noticing.
 //!
-//! This guard walks the whole tree, finds every file under a
-//! `proptest-regressions/` directory, and maps it back to the source file
-//! proptest would have derived it from. A seed file is an orphan when that
-//! source file does not exist, or exists but holds no `proptest!` block. A
-//! block is the name, the `!` and an opening delimiter as separate tokens, so
-//! `proptest ! { .. }` and `proptest /* note */ ! { .. }` count; a mention in a
-//! comment or a string literal, a longer name (`my_proptest!`) and a bang that
-//! opens nothing (`proptest != x`) do not. The failure names the file, says
-//! which source file it expected, and says what to do about it.
+//! A seed file is an orphan when the source file proptest would have derived it
+//! from does not exist, or exists but holds no `proptest!` block.
 //!
 //! What it deliberately does not check: that the seed still reproduces
 //! anything (a fixed bug leaves a harmless, still-replayed seed), or which
 //! `proptest!` block in a file owns which line (proptest does not record
 //! that; all blocks in a file share one seed file). It also assumes the
-//! default persistence and that layout. A crate with a `src/bin/<x>/main.rs`
-//! would be reported as an orphan by mistake: proptest takes `src/bin/<x>/` as
-//! the directory holding `main.rs` and writes `src/bin/proptest-regressions/main.txt`,
-//! which this maps to `src/bin/src/main.rs`. No crate here has such a binary
-//! with a property test; avoiding the false alarm needs a directory listing
-//! to find the `main.rs`, which the pure mapping does not have. Property tests
-//! under a crate's `tests/` directory are not seen either: no ancestor of such a
-//! file holds `main.rs` or `lib.rs`, so proptest warns and writes the seed next
-//! to the test file, not under `proptest-regressions/`. A test configured with `failure_persistence: None`
-//! never writes a seed file, and one with a different `FileFailurePersistence`
-//! would put its seeds outside `proptest-regressions/`, where this does not
-//! look. `cfg(test)` only, like the other source-scan contracts in this
-//! crate: `cargo test -p xtask` runs it, and CI's pull-request selection adds
-//! `xtask` for any changed Rust file or file under `proptest-regressions/`, so a
-//! change confined to another crate meets it there; the merge queue runs the
-//! whole workspace.
+//! default persistence and that layout:
+//!
+//! * A crate with a `src/bin/<x>/main.rs` would be reported as an orphan by
+//!   mistake: proptest takes `src/bin/<x>/` as the directory holding `main.rs`
+//!   and writes `src/bin/proptest-regressions/main.txt`, which this maps to
+//!   `src/bin/src/main.rs`. Avoiding the false alarm needs a directory listing
+//!   to find the `main.rs`, which the pure mapping does not have.
+//! * Property tests under a crate's `tests/` directory are not seen: no
+//!   ancestor of such a file holds `main.rs` or `lib.rs`, so proptest warns and
+//!   writes the seed next to the test file, not under `proptest-regressions/`.
+//! * A test configured with `failure_persistence: None` writes no seed file,
+//!   and one with a different `FileFailurePersistence` would put its seeds
+//!   outside `proptest-regressions/`, where this does not look.
 
 #[cfg(test)]
 mod tests {

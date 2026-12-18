@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! NDJSON framing for the client: `write_line` and `read_line`.
+//! NDJSON framing for the client.
 //!
-//! These two functions are the client-side counterpart of the framing in
-//! `rocm-dash-daemon`'s `transport.rs`; a framing change must be made in both.
+//! `rocm-dash-daemon`'s `transport.rs` has its own copy of `write_line` and
+//! `read_line`, because this crate does not depend on that one, so a framing
+//! change must be made in both.
 
 use std::io;
 

@@ -7,9 +7,7 @@
 //! A contract that reads Rust sources as text has to look at code only: a
 //! brace, a call or a macro name inside a string literal or a comment must not
 //! count. [`strip_literals_and_comments`] blanks those out while keeping line
-//! structure, so a caller that needs that question answered gets one answer.
-//! The module is declared `#[cfg(test)]` in `main.rs`, so it is not part of the
-//! built `xtask` binary.
+//! structure.
 
 /// Replace the CONTENTS of string literals, char literals and comments with
 /// spaces, preserving line structure and everything outside them.

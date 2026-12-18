@@ -8,10 +8,8 @@
 //! recorded in the registry, then falls back to the home-directory venv and
 //! legacy locations, then to the bare `amd-smi` name for a `PATH` lookup.
 //!
-//! Launching goes through [`amd_smi_json`], the one supported way for a
-//! synchronous caller to start the binary: it runs the `/dev/kfd` pre-flight in
-//! `kfd_readable` first, and that pre-flight protects nothing unless every
-//! launch site goes through it. The launch contract is checked by `xtask`'s
+//! Launching goes through [`amd_smi_json`], which runs the `/dev/kfd` pre-flight
+//! in `kfd_readable` first. The launch contract is checked by `xtask`'s
 //! `amd_smi_launch_contract.rs`.
 
 use std::ffi::{OsStr, OsString};

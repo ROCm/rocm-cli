@@ -4,11 +4,9 @@
 
 //! Shared test-only fixtures for `rocmd`'s module test suites.
 //!
-//! Every `#[cfg(test)] mod tests` in this crate that exercises `AppPaths`
-//! needs the same scratch directory, a [`TestRoot`] outside the checkout.
-//! One copy here, rather than one per module, keeps those helpers from
-//! diverging. It also holds `RecipeIndexEnv`, the guard that serialises tests
-//! over the model recipe registry environment variables.
+//! Tests that exercise `AppPaths` need the same scratch directory, a [`TestRoot`]
+//! outside the checkout. One copy here, rather than one per module, keeps those
+//! helpers from diverging.
 
 use anyhow::Result;
 use rocm_core::{

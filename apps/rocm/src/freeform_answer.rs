@@ -2,16 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Answers a freeform request can get without running a command:
-//! `render_freeform_read_only_answer` answers a plan whose single action needs
-//! no approval and is a read-only `examine`, `comfyui status` or `comfyui logs`,
-//! and `render_freeform_examine_answer` renders the plain-language ROCm status
-//! (or install location) that the `examine` case prints.
-//!
-//! `render_freeform_read_only_answer` is `pub(crate)`;
-//! `render_freeform_examine_answer` is private to this module. It uses
-//! `chat::any_substring`, `comfyui.rs`, `runtimes_cmd.rs` and `therock.rs`. The
-//! note the examine answer ends on is `managed_runtime_note`.
+//! Answers a freeform request can get without running a command.
 
 use std::fmt::Write as _;
 

@@ -4,11 +4,10 @@
 
 //! Whether this host can run a model through Vulkan.
 //!
-//! The CLI has always *asserted* this for a GPU with no ROCm build -- `examine`
-//! told a gfx90c user "the Vulkan backend can still be used" without ever
-//! looking. This probe is what makes that sentence evidence rather than a
-//! promise, and it is what lets a host outside the ROCm compatibility matrix be
-//! described by what it can do instead of only by what it cannot.
+//! A GPU with no ROCm build is told that the Vulkan backend can still be used;
+//! this probe is what makes that sentence evidence rather than a promise, and it
+//! is what lets a host outside the ROCm compatibility matrix be described by what
+//! it can do instead of only by what it cannot.
 //!
 //! Two sources, in increasing order of strength:
 //!
@@ -27,11 +26,6 @@
 //! execution while reporting a GPU path -- precisely the silent CPU fallback
 //! `AGENTS.md` §6 forbids -- so it is recognised in order to be excluded, and
 //! named in `detail` so the exclusion is visible rather than mysterious.
-//!
-//! Each source arrives as a [`VulkanEvidence`], which carries whether it *answered* apart
-//! from what it found, so an empty list is never read as an answer by accident. A confirmed
-//! [`VulkanStatus::Absent`] needs `vulkaninfo` to have answered; anything less is
-//! [`VulkanStatus::Inconclusive`], which `gfx_target.rs` maps to `VulkanUnconfirmed`.
 
 use super::capture::capture_optional_command;
 #[cfg(target_os = "linux")]

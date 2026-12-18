@@ -2,14 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The MCP stdio server: the tool schema table, tool dispatch and the shaping of each result.
-//!
-//! `run_mcp_server` speaks JSON-RPC over stdin and stdout, and `handle_mcp_tool_call` dispatches
-//! a tool. `rocm_command` and the mutating tools that run `rocm` take their argv from
-//! `mcp_argv`, except `watcher_disable`, which builds its argv inline; `stop_server` calls
-//! `service::stop_managed_service` in process.
-//! The hidden `rocmd mcp-call` path refuses a mutating tool without `--allow-mutation`
-//! (`ensure_direct_mcp_call_allowed`).
+//! The MCP stdio server of `rocmd`.
 
 use crate::common;
 use crate::host_snapshot;

@@ -2,22 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm dash` — launch the unified telemetry dashboard.
+//! `rocm dash` — launch the unified telemetry dashboard, folded into the `rocm`
+//! binary.
 //!
-//! Folds the rocm-dash launch verb into the `rocm` binary. It builds the
-//! telemetry daemon's [`RunnerOptions`] — wiring `services_dir =
-//! AppPaths::services_dir()` so the managed services that `rocm serve --managed`
-//! writes there surface live in the dashboard (the D7 registry→scrape→`gen_tps`
-//! seam) — keeps the embedded telemetry daemon available through
-//! [`crate::dash_daemon`] (served by whichever open dashboard owns the socket),
-//! and runs the ratatui dashboard TUI. A replay or demo, and a focused host that
-//! draws no telemetry, skip the embedded daemon.
-//!
-//! This module also holds the entry points `run_launcher`, `run_focused`, `run_chat`,
-//! `run_bench` and `run_bootstrap`.
-//!
-//! The async daemon/TUI run on a tokio runtime built here. The TUI itself is in
-//! the `rocm-dash-tui` crate.
+//! The embedded telemetry daemon is kept available through [`crate::dash_daemon`].
+//! The async daemon/TUI run on a tokio runtime built here; the TUI itself is in the
+//! `rocm-dash-tui` crate.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -6,8 +6,6 @@
 //! bind: [`validate_bind_host`], [`resolve_endpoint_auth`] and the guards around
 //! them. The guard that keeps a respawn from reopening a service without its key
 //! is `rocm_core::ensure_public_service_has_endpoint_key`, shared with `rocmd`.
-//! [`ensure_public_bind_engine_supported`] is this file's engine-specific
-//! refusal: a public bind with managed Lemonade on Windows.
 
 use crate::endpoint_keys;
 use anyhow::{Result, bail};

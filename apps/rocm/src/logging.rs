@@ -5,10 +5,9 @@
 //! Client-side (CLI/TUI process) structured logging.
 //!
 //! Wires a file-only, non-blocking `tracing` subscriber so the `info!` /
-//! `warn!` / `debug!` calls made in the process (for example from
-//! `rocm-dash-tui` and `rocm-dash-daemon`) land in a real log file. CRITICAL: the
-//! writer must never touch stdout/stderr — the TUI owns the raw-mode terminal, and
-//! a stray write there would corrupt the display.
+//! `warn!` / `debug!` calls made in the process land in a real log file. CRITICAL:
+//! the writer must never touch stdout/stderr — the TUI owns the raw-mode terminal,
+//! and a stray write there would corrupt the display.
 
 use std::path::{Component, Path, PathBuf};
 

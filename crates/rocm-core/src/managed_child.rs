@@ -4,7 +4,7 @@
 
 //! Whether a managed-service child this process spawned is still running.
 //!
-//! Kept apart from `process.rs`: that module's checks answer for *any* pid, while this one is
+//! Kept apart from `process.rs`: that module's checks take a bare pid, while this one is
 //! only meaningful for a child the caller still holds, and the distinction is the whole point
 //! of the type (see its doc comment for the zombie case it exists to handle). On Windows only
 //! the pid is held, so a pid the system has reused would read as the child still running.

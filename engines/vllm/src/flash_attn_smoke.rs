@@ -11,9 +11,6 @@
 //! a hash or refuse a wheel; it makes a wheel that no longer loads fail the install
 //! with the wheel's name in the message, and it records which wheel was installed
 //! so a later swap shows in the log.
-//!
-//! It never runs on the CPU: with no visible GPU, or a torch that does not import, the result is a
-//! note and the install stands, since the wheel was not exercised either way.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::split_local_version;

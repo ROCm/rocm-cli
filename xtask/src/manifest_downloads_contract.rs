@@ -11,16 +11,12 @@
 //! reading the manifest. The generated Cargo table is checked by `cargo xtask
 //! manifest --check`; this is the same kind of check for the prose section.
 //!
-//! The check reads production source as syntax (the tree
-//! [`crate::module_size::visit_production_files`] walks, so `#[cfg(test)]` items
-//! and doc comments are not read) and collects every string literal that holds
-//! an `http://` or `https://` URL. A `{NAME}` placeholder is replaced by the
-//! `&str` constant of that name in the same file. Each URL is reduced to a
-//! [`source_key`] (its host, and for the code-hosting hosts the repository too,
-//! because `github.com` alone would excuse any repository), and each key must
-//! either appear in the manifest's "Runtime-Downloaded Assets" section or be
-//! listed in [`NOT_A_DOWNLOAD`], for the files that name it, with the reason it
-//! is not a download. `xtask/` is development tooling and is not read.
+//! Each URL literal in production source is reduced to a [`source_key`] (its
+//! host, and for the code-hosting hosts the repository too, because
+//! `github.com` alone would excuse any repository), and each key must either
+//! appear in the manifest's "Runtime-Downloaded Assets" section or be listed in
+//! [`NOT_A_DOWNLOAD`], for the files that name it, with the reason it is not a
+//! download.
 //!
 //! What this does **not** claim: it reads literals, so it cannot see a URL
 //! assembled at runtime, a host held in another file's constant, a host that is

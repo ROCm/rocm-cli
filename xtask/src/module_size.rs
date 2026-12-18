@@ -1112,7 +1112,6 @@ trait T {
         fs::read_to_string(root.join(relative)).unwrap()
     }
 
-    // The failure text names the offending file and the limit it broke.
     #[test]
     fn the_failure_text_names_the_offender_and_the_limit() {
         let text = failed_text(&Outcome {

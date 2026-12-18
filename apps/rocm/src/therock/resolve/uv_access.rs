@@ -4,9 +4,9 @@
 
 //! Who may fetch `uv` while a wheel stack is resolved.
 //!
-//! On the ROCm 10 layout `uv pip compile` is the one step of resolution that can
-//! download the managed `uv` and create the data folder's `tools` folder. A real
-//! install and an update ([`UvAccess::Acquire`]) take it; a preview or the
+//! On the ROCm 10 layout `uv pip compile` can download the managed `uv` and
+//! create the data folder's `tools` folder. A real install and an update
+//! ([`UvAccess::Acquire`]) take it; a preview or the
 //! startup update check ([`UvAccess::PresentOnly`]) runs a `uv` that is already
 //! there and otherwise skips the step. [`plan_version_resolution`] decides which,
 //! as a pure function of the layout, the access and whether a `uv` is present, so

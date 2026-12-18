@@ -4,9 +4,6 @@
 
 //! Linux driver access: the kernel modules, the device nodes and who may open
 //! them, and Secure Boot.
-//!
-//! It also records which of the groups the render-group fix can name the host's group
-//! database has (`getent group`).
 
 use super::{Device, Examination};
 use crate::probe_exec::{SHORT, read_host_text, read_text, run, which};

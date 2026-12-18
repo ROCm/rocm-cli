@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Device policy and GPU selection for Lemonade: GPU required, never a CPU fallback.
-//!
-//! Holds the GPU-required check, `--device`/`--gpu` parsing, the GPU ordinals to pin before a
-//! launch, the device availability `detect` reports, the device string a running service
-//! reports, and the notice that names a non-ROCm GPU backend (Vulkan) as the one serving.
 
 use crate::ROCM_BACKEND_NAME;
 use anyhow::{Result, bail};

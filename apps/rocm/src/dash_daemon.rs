@@ -9,18 +9,12 @@
 //! *keeper*: a task that tries to serve the socket, and while another
 //! dashboard's daemon owns it, keeps trying a few times a second. The daemon's
 //! own socket claim (`rocm_dash_daemon::server`) refuses a second binder with
-//! `SocketInUse`, which is what the keeper retries on. When the owning dashboard closes -- or is killed -- one of the
-//! dashboards still open takes over within a poll, and every client's
-//! reconnect loop finds the socket served again.
-//!
-//! `spawn_keeper` starts the keeper and `stop_keeper` stops it; `failure_report`
-//! describes the failure the keeper's daemon was stuck in, for printing once the TUI
-//! has left the terminal. A signal or a typed Ctrl-C ends the process inside the TUI, so
-//! `stop_keeper` never runs then; `report_on_forced_exit` covers those exits.
+//! `SocketInUse`, which is what the keeper retries on. When the owning dashboard
+//! closes -- or is killed -- one of the dashboards still open takes over within a
+//! poll.
 //!
 //! Unix only: there is no daemon socket on Windows, where the dashboard
-//! collects in process. The module compiles everywhere, but `spawn_keeper` returns
-//! `None` on Windows.
+//! collects in process.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

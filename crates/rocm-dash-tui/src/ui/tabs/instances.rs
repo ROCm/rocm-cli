@@ -2,11 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Instances Observe sub-panel — the per-instance metrics table.
-//!
-//! The detail modal (model / partition / launch_args / env / log) lives in
-//! `ui/instance_detail.rs`. This file's `sorted_instances`, `clamp_sel` and `status_meta`
-//! give the table's row order, selection clamp and status label.
+//! Instances Observe sub-panel — the per-instance metrics table. The detail
+//! modal (model / partition / launch_args / env / log) lives in
+//! `ui/instance_detail.rs`.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

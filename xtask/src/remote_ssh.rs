@@ -22,7 +22,7 @@
 //!
 //! The checks take a [`Machine`], so their pass and fail wiring is unit-tested
 //! against an in-memory stand-in (`tests::StandIn`); [`SshMachine`] is the real
-//! one, which only a run against the container exercises (CI's `remote-ssh` job).
+//! one, exercised by a run against the container.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;

@@ -6,17 +6,12 @@
 //! scenario's model over `/models`, then POST one chat completion to it.
 //!
 //! The round trip runs as its own task on the runtime's worker threads, not on
-//! the thread that polls the scenarios. cucumber polls every in-flight scenario
-//! from a single task, and most steps run the `rocm` binary synchronously, so
-//! that thread is routinely blocked for many seconds while some other scenario's
-//! command runs. A request polled from there has its timeout clock running the
-//! whole time and nobody to read the reply, so a server that answered in
+//! the thread that polls the scenarios. cucumber polls in-flight scenarios
+//! from a single task, and a step that runs the `rocm` binary synchronously
+//! blocks that thread for many seconds while the command runs. A request polled
+//! from there has its timeout clock running the whole time and nobody to read the reply, so a server that answered in
 //! milliseconds would be reported as a client timeout. On its own task the
 //! budget times the server, which is what it is for.
-//!
-//! [`Thinking::Off`] switches a reasoning model's thinking off for a scenario that
-//! only asserts a reply. Once the attempts run out, the error carries every attempt's
-//! diagnostics so the caller can add evidence of its own before failing the step.
 
 use std::time::Duration;
 

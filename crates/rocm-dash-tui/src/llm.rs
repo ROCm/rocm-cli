@@ -7,9 +7,6 @@
 //! No HTTP client here — the Rig-built `AgentClient`
 //! lives in `agent/clients.rs`. Keeping detection in the TUI crate preserves the
 //! core's render/async-free boundary.
-//!
-//! Also owns the pure gates (`is_http_endpoint`, `is_local_http_endpoint`) that decide which
-//! configured endpoint the Chat tab's liveness check may ask.
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;

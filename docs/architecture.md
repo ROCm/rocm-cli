@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 
 This is the high-level map of rocm-cli: what the workspace members are for, how they fit together, where new code goes, and the rules that span more than one file. It is for a contributor who is new to the code base.
 
-It does not describe individual source files: to learn what a file does, read its `//!` module doc ([AGENTS.md](../AGENTS.md) section 6 has the rule for new files). A rule that a check enforces is owned by the check, and this document only names it.
+It does not describe individual source files: where a file's role needs stating, its `//!` module doc does ([AGENTS.md](../AGENTS.md) section 6 says what a module doc is for). A rule that a check enforces is owned by the check, and this document only names it.
 
 ## How the pieces fit
 
@@ -98,7 +98,7 @@ Policy:
 
 ## Shared components
 
-Look here before hand-rolling output or UI. Read each component's `//!` doc for what it does and when not to use it. The CLI and the dashboard have separate sets, and they are not interchangeable: the CLI spinner and the dashboard spinner are different components.
+Look here before hand-rolling output or UI, and read a component's source file for where it does not apply. The CLI and the dashboard have separate sets, and they are not interchangeable: the CLI spinner and the dashboard spinner are different components.
 
 `rocm-core`:
 

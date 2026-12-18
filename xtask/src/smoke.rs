@@ -10,51 +10,28 @@
 //! bridge and sandbox tools, and — the reason this gate exists — that every
 //! GPU-required path fails loudly instead of silently falling back to CPU.
 //!
-//! The checks are a data table built by `checks_for`, and the tests pin the table as
-//! rendered for each host (native Windows and every other).
-//!
-//! Replaces the former `scripts/smoke_local.py`, preserving each of its
-//! assertions, on the same commands, in the same order. Where it differs from
-//! that script, the difference is deliberate:
-//!
 //! * The binaries are looked for with [`crate::paths::target_dir`], so a
-//!   configured `CARGO_TARGET_DIR` is honoured. The script always looked under
-//!   `<root>/target` and so reported every binary missing when that variable
-//!   pointed elsewhere. The throwaway state root stays at
-//!   `<root>/target/smoke-local`, as in the script, because it is wiped on every
-//!   run and a target directory may be shared between checkouts.
+//!   configured `CARGO_TARGET_DIR` is honoured. The throwaway state root stays
+//!   at `<root>/target/smoke-local`, whatever the target directory, because it
+//!   is wiped on every run and a target directory may be shared between
+//!   checkouts.
 //! * `--profile release` builds release binaries, and `--target-dir` is handed
-//!   to the build as well as the lookup. The script always built debug, so both
-//!   flags built one place and then looked in another; see [`build_args`].
+//!   to the build as well as the lookup, so both build and look in one place;
+//!   see [`build_args`].
 //! * A child killed by a signal is reported with the negated signal number
-//!   (`-9`), as the script's `returncode` was; see [`exit_code_text`].
-//! * The build runs in this process's own environment, not the isolated one.
-//!   The script built under the isolated environment too, where the redirected
-//!   `HOME` hid cargo's registry and config from the build; no build script
-//!   reads a variable the isolation sets. The build uses the `cargo` this task
-//!   runs under (`$CARGO`, which `cargo xtask` always sets), where the script
-//!   searched `PATH` and then `~/.cargo/bin`.
+//!   (`-9`); see [`exit_code_text`].
+//! * The build runs in this process's own environment, not the isolated one:
+//!   under the isolation a redirected `HOME` hides cargo's registry and config
+//!   from the build. It uses the `cargo` this task runs under (`$CARGO`).
 //! * Each smoked command has a deadline ([`CHILD_DEADLINE`]): one still running
-//!   is killed and the gate fails naming it. The script waited indefinitely, so
-//!   a refusal that regressed into starting a server held the gate until the CI
-//!   job timed out. The build has no deadline, and its output streams as it
-//!   runs instead of being printed when it ends.
-//! * The script merged each child's stderr into its stdout pipe, truly
-//!   interleaving them. `std::process` has no portable equivalent, so the two
-//!   streams are captured separately and concatenated (stdout first). No check
-//!   depends on the seam: each asserts a substring, reads the first line of the
-//!   captured output, compares whole outputs for equality (the version
-//!   surfaces), or requires the whole of it to be one JSON value. (On
-//!   Linux, each command smoked here was also measured writing to only one of
-//!   the two.)
-//!
-//! Smaller differences that change no result today: output is decoded lossily
-//! and keeps Windows' `\r` until the line comparisons trim it, where the script
-//! decoded strictly and translated newlines; on Windows a crashed child's status
-//! prints as a signed code (`-1073741819`), where Python printed it unsigned
-//! (`3221225477`); the children inherit the variables `cargo xtask` adds to the
-//! environment; and the `managed_runtimes`/`managed_services` failures name the
-//! check, `rocm examine`, where the script said `rocm examine first-run state`.
+//!   is killed and the gate fails naming it, so a refusal that regressed into
+//!   starting a server cannot hold the gate until the CI job times out. The
+//!   build has no deadline, and its output streams as it runs.
+//! * A child's stdout and stderr are captured separately and concatenated
+//!   (stdout first), since `std::process` has no portable way to interleave
+//!   them. A check therefore asserts a substring, reads the first line, compares
+//!   whole outputs for equality, or requires the whole of it to be one JSON
+//!   value, none of which depends on the seam.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

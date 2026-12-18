@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The sandbox-tool vocabulary: `SandboxToolArg` and `SandboxToolPolicy`, the artifact-download
-//! policy built from the `--allow-*` flags.
-//!
-//! This module imports no other module of the crate, so the vocabulary can be used without
-//! importing `cli`.
+//! The sandbox-tool vocabulary types. This module imports no other module of the crate, so the
+//! vocabulary can be used without importing `cli`.
 
 use clap::ValueEnum;
 

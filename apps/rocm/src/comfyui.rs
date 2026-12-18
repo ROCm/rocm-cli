@@ -2,20 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm comfyui`: the dispatch function `run`, which audits each action, and the
-//! types, paths and files that the install, process and runtime code share.
-//!
-//! `install`, `process`, `runtime_env` and `source_swap` hold the install, the process
-//! control, the runtime choice and the reinstall's code swap. This module keeps:
-//!
-//! - the manifest and the saved run state, both written atomically. `read_saved_state`
-//!   reads the state: its `SavedRunState` tells an absent, a saved and an unparseable
-//!   state apart, while a failed read is an error.
-//! - the check of ComfyUI's default address (`DefaultAddressCheck`).
-//! - the `status`, `logs` and models-path text.
-//! - the GPU check (`probe_comfyui`) and `capture_configured_command`, which runs a
-//!   command and captures its output. It stops a command at a deadline chosen per kind
-//!   of command and reports one that did not finish as an error.
+//! `rocm comfyui`: the dispatch function `run`, and the types, paths and files that
+//! its child modules (`install`, `process`, `runtime_env`, `source_swap`) share.
 
 use crate::cli::ComfyuiCommand;
 use crate::cli_audit::record_cli_audit_event;
@@ -1218,11 +1206,9 @@ struct CapturedCommandOutput {
 /// `timeout`. A command still running at it is an error ([`CommandTimedOut`]),
 /// never an output that reads like success.
 ///
-/// The shared executor stops the child it started and nothing else: a process
-/// that child had started in turn is not ended. A `tasklist` listing and the GPU
-/// check start none; on Windows a virtual environment's `python.exe` can be a
-/// launcher that runs the real interpreter as a child, which a timeout would not
-/// reach.
+/// A timeout stops the child this started, not a process that child started in
+/// turn: on Windows a virtual environment's `python.exe` can be a launcher that
+/// runs the real interpreter as a child, which a timeout would not reach.
 ///
 /// A command that exited keeps what it wrote, but the capture's `detail` on that
 /// branch, which says a descendant was still writing when the executor's drain

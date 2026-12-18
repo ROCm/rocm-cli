@@ -2,14 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Service state for the Lemonade engine: the state file I/O, port and endpoint helpers, and
-//! `terminate_pid`, the bounded stop of a still-unreaped child (`lemond` or a direct
-//! `llama-server`).
-//!
-//! `write_state` and `merge_json_state` write the service's state file through rocm-core's
-//! locked, atomic `write_json_state_file` and `merge_json_state_file`, so a merge into an empty,
-//! torn or non-object state file is refused and leaves it as it was.
-
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, format_http_base_url};
 use rocm_engine_protocol::{ENGINE_RECIPE_CONTRACT_VERSION, EngineRecipeHint};

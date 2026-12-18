@@ -2,15 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The cucumber test binary: the `E2eWorld` state and its cleanup on drop, the `run_rocm`
-//! helpers, the runner `main`, and reconciliation of results with expectations.
+//! The cucumber test binary: the `E2eWorld` state, the runner `main`, and the reconciliation
+//! of results with expectations.
 //!
-//! The inline `mod e2e` below declares the step modules under `tests/e2e/`. The target is
-//! `harness = false` and `test = false` (see this crate's `Cargo.toml`), so a plain
-//! `cargo test` does not run it; `cargo xtask e2e` does. The helpers include
-//! `run_rocm_with_scenario_env_off_executor`, which waits for a long CLI run on a blocking
-//! thread so concurrent scenarios are not stalled, and `run_assistant_rocm_command`, which
-//! runs a command as the assistant's `rocm_command` tool through the hidden `rocm mcp-call`.
+//! The target is `harness = false` and `test = false` (see this crate's `Cargo.toml`), so a
+//! plain `cargo test` does not run it; `cargo xtask e2e` does.
 
 // Cucumber step functions share one uniform signature — `async fn(world: &mut
 // E2eWorld, ...)` — so the `#[given/when/then]` macros can register them the

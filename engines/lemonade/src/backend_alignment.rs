@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Aligning Lemonade's llama.cpp backend with the active ROCm SDK, in tiers, else a revert.
-//!
-//! Tier 1 keeps the pinned llama.cpp build at the active ROCm version, Tier 2 takes the newest
-//! build that ships it, and a revert restores the pin. Owns the `backend_versions.json` pin and
-//! `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`; a failure recorded by
-//! [`crate::alignment_record`] makes the next install skip the same alignment.
+//! Aligning Lemonade's llama.cpp backend with the active ROCm SDK.
 
 use anyhow::{Context, Result};
 use rocm_core::{

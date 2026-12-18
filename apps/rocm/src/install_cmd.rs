@@ -10,10 +10,8 @@
 //! `therock::SdkInstallRequest`.
 //!
 //! `InstallTarget` (in `cli/subcommands.rs`) and `InstallFormat` (in `cli_args.rs`)
-//! are the clap types `install` matches on. `therock_install_version_selector`
-//! and `sdk_install_request` are `pub(crate)`; `sdk_install_request` lives here
+//! are the clap types `install` matches on. `sdk_install_request` lives here
 //! rather than in `chat.rs` so this module does not depend on `chat.rs`.
-//! `therock_install_version_selector_display` is private.
 
 use std::path::PathBuf;
 

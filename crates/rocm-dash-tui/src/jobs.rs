@@ -4,16 +4,10 @@
 
 //! Async job-bridge runtime.
 //!
-//! Interprets [`SideEffect::SpawnJob`]: launches the child process, streams its
-//! stdout+stderr back as [`StateEvent::JobLine`], finishes with
-//! [`StateEvent::JobDone`] / [`StateEvent::JobErr`], and kills the child when
-//! the shared `cancel` flag flips.
-//!
 //! The reducer (`rocm-dash-core`) stays pure and `tokio`-free; all process I/O
-//! lives here, on the surviving side of the boundary.
+//! lives here.
 //!
-//! Events are posted on an [`UnboundedSender`] (the same pattern as
-//! `client.rs` / `replay.rs`). Unbounded is deliberate: the reducer is pure and
+//! Events are posted on an [`UnboundedSender`]. Unbounded is deliberate: the reducer is pure and
 //! synchronous, so it cannot exert backpressure on the async child; a bounded
 //! channel would risk deadlock or dropped output on a burst. The output is
 //! bounded instead in the reducer, by `JOB_OUTPUT_RING_CAP`.

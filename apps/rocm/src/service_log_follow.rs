@@ -5,30 +5,9 @@
 //! The `--follow` tail behind `rocm logs --service <id> --follow` and
 //! `rocm services logs <id> --follow`.
 //!
-//! This module owns `follow_service_logs` and the seams its tests drive
-//! (`follow_service_logs_with`, `follow_service_logs_via`, `follow_loop`), the
-//! growing-file cursor and the pieces it yields (`FollowCursor`, `LogSegment`,
-//! `write_log_segments`), the terminal footer that keeps the "how to stop"
-//! hint under the newest output (`FollowFooter`, `follow_hint`,
-//! `terminal_cols`), and the two small helpers the loop uses to say something
-//! of its own (`newly_ready`, `write_note`).
-//!
 //! A `FollowCursor` follows a growing file; it is not `rocm_core::LogTail`,
 //! the result of a bounded tail read, which is what the log *views* in
 //! [`services_text.rs`](../services_text.rs) use.
-//!
-//! Only `follow_service_logs` is `pub(crate)`: `dispatch()` calls it for `rocm
-//! logs --service <id> --follow` and `services_cmd.rs` calls it for `rocm
-//! services logs <id> --follow`. Everything else here has no caller outside
-//! this module and stays private.
-//!
-//! The reads it needs stay in [`services_text.rs`](../services_text.rs) and are
-//! called from here: `load_managed_service` for the liveness re-read and
-//! `render_service_logs_text` for the snapshot printed before the follow
-//! starts. Nothing in `services_text.rs` calls back into this module.
-//!
-//! The regression tests for everything above live in this module's own
-//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`.
 
 use std::fs;
 use std::io::{self, Read as _, Seek as _, SeekFrom};

@@ -4,35 +4,15 @@
 
 //! The shared `[y/N]` confirmation prompt.
 //!
-//! The print-prompt / flush stdout / read a line / normalize / match `"y"`/`"yes"`
-//! sequence, split into the two fallible steps callers compose.
-//!
 //! [`print_prompt`] and [`read_answer`] stay two calls rather than one bundled
-//! "ask and read" function because `fix/consent.rs`'s `confirm()` attempts the read
-//! even when the prompt couldn't be written, while `uninstall_plan.rs` and
-//! `therock/consent.rs` treat a failed write as fatal, each with their own
-//! phase-specific message. A single
+//! "ask and read" function so a caller can choose whether a failed write is fatal. A single
 //! `Result`-returning function can't express "ignore this step's error and
 //! keep going"; only a caller holding a separate `Result` per step can.
 //!
 //! Both take the stream to use (`&mut impl Write` / `&mut impl BufRead`)
 //! rather than reaching for `stdin()`/`stdout()` themselves, so the sequence
 //! — including a write failure and an EOF read — is unit-testable here
-//! without a controlled terminal. Real callers pass `std::io::stdout()` and
-//! `std::io::stdin().lock()`.
-//!
-//! [`read_answer`] also tells the user when their answer was not understood, and
-//! ends the prompt line when the input ended without a newline. Both go to the
-//! `out` stream the caller passes, so every caller gets them and none can forget.
-//! `y`/`yes` approve; `n`/`no`/an empty line decline silently (an empty line is
-//! the documented default); anything else declines with a line saying so, rather
-//! than being mistaken for a deliberate "no".
-//!
-//! [`interactive_terminal`] answers the question callers ask before prompting at
-//! all: whether this process has a terminal on both streams.
-//! [`require_yes_or_interactive`] is the guard built on it for a mutating
-//! command that confirms with a `[y/N]` prompt: `--yes` approves, a terminal
-//! gets asked, and anything else is refused with one shared message.
+//! without a controlled terminal.
 
 use anyhow::{Result, bail};
 use std::io::{BufRead, IsTerminal, Write, stdin, stdout};

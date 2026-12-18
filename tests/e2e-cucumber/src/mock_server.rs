@@ -5,11 +5,8 @@
 //! The mock OpenAI-compatible server the scenarios and `rocm-demo-env` point the CLI at, and the
 //! writer for planted managed-service records.
 //!
-//! [`MockServer`] has one constructor per behaviour: fixed or scripted chat replies, a refusing
-//! or rejecting server, a `/metrics` endpoint, and a server that is reachable but reports no
-//! served model. [`write_service_record_with`] writes a service record as plain JSON, with no
-//! typed import from the rocm-cli crates, so the on-disk schema it plants is checked as a
-//! black box.
+//! [`write_service_record_with`] writes a service record as plain JSON, not through the
+//! rocm-cli types, so a change to the on-disk schema is not hidden by a shared definition.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};

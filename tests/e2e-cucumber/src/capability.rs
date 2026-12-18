@@ -4,7 +4,7 @@
 
 //! Host capability probe for the E2E suite.
 //!
-//! The suite is black-box (it never imports rocm-cli crates), but its
+//! This probe is black-box (it does not import rocm-cli crates), but the suite's
 //! per-scenario expectations must still follow the product's real behaviour —
 //! chiefly *which serve engine the CLI would pick on this host*. We learn that
 //! by spawning the real binary (`rocm examine --verbose` + `rocm engines list`) once at
@@ -15,12 +15,8 @@
 //! `preferred_serve_engine_for_therock_family` logic. It will drift if the product
 //! changes engine support, so the unit tests below guard it.
 //!
-//! The AMD GPU *count* is re-implemented for the same reason (see
-//! `probe_amd_gpu_count`): no `rocm` command reports the count `--gpu`
-//! validation is built on. `rocm examine --json`'s `gpus[]` matches it only
-//! while KFD reports a GPU node; otherwise it holds whatever the PCI scan,
-//! `rocminfo` or the sysfs fallback found, so a scenario whose premise is a
-//! multi-GPU host cannot gate on it.
+//! The AMD GPU *count* is re-implemented for the same reason; `probe_amd_gpu_count`
+//! says why the suite cannot read it from the product.
 //!
 //! `examine`'s `default_engine` reports the host's real engine, so this could in
 //! principle be replaced by reading the product's own answer. Deliberately KEEP the
@@ -28,14 +24,6 @@
 //! product's value against this one, and that check is only meaningful while the two
 //! are derived independently. Reading the product value here would turn it into a
 //! tautology.
-//!
-//! A probe that cannot be read is a [`ProbeError`] saying why (not started, wait
-//! failed, non-zero exit, no output, still running at its deadline, or output left
-//! open after exit). [`serve_target`] names the model,
-//! engine and ready substring a GPU serve precondition uses, and panics for an engine
-//! it has no target for rather than serving another one. [`output_within`] is the
-//! bounded run behind the probes (kill and reap at a deadline, keep stderr and exit
-//! status).
 
 use std::sync::OnceLock;
 

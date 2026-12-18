@@ -2,11 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The AIM checks `rocm serve` runs before it launches an AIM container: the
-//! GPU-family profile pin and refusal, the Hugging Face token check for a gated
-//! image, the multi-GPU refusal, and the board note.
-//!
-//! `serve` in `serve_cmd.rs` calls into it.
+//! The AIM checks `rocm serve` runs before it launches an AIM container.
 
 use anyhow::{Result, bail};
 use rocm_core::{GfxSupport, ModelRecipeRecord, engine_recipe_gfx_support};

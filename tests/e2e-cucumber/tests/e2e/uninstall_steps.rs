@@ -12,10 +12,6 @@
 //! cache) is confined by HOME alone, which lands the default inside the root.
 //! The one setting that names a folder outside the root, a data folder of `/`,
 //! is only ever used with `--dry-run`.
-//!
-//! Also the pseudo-terminal steps that answer the `[y/N]` prompt, the step that
-//! checks a declined confirmation ends with exit 5, and the steps that check what the review
-//! shows: sizes, the line saying removal cannot be undone and a link shown as a link.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

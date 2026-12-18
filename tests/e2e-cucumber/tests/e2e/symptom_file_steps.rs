@@ -5,10 +5,6 @@
 //! Steps for `rocm diagnose --symptom-file` (diagnose-59 to diagnose-61): a
 //! pasted error handed over on standard input or in a file instead of as a
 //! shell argument.
-//!
-//! The paste is piped through each available shell, typed at a pseudo-terminal
-//! through `tui_driver.rs`, and files that cannot be read or are not text are
-//! refused as usage errors.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
