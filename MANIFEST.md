@@ -709,7 +709,8 @@ When a wheel-format SDK install is performed and no `uv` binary is available
 via `ROCM_CLI_UV_BINARY`, the CLI downloads a standalone `uv` binary from the
 official uv GitHub releases at `https://github.com/astral-sh/uv/releases/`.
 The binary is cached in the rocm-cli managed data directory and reused for
-subsequent operations. The version may be pinned via `ROCM_CLI_UV_VERSION`.
+subsequent operations. This build downloads the `uv` release it pins, in its own
+folder, and `ROCM_CLI_UV_VERSION` chooses another release or `latest`.
 
 `uv`'s own content-addressed package cache is also kept in the managed data
 directory (at `<data-dir>/uv-cache`), so that it is reachable from the

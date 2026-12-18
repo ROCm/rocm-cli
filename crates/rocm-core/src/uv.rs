@@ -30,9 +30,23 @@ pub const DEFAULT_UV_TIMEOUT_SECS: u64 = 600;
 /// managed download (used by orchestrators and for offline/air-gapped hosts).
 pub const UV_BINARY_ENV: &str = "ROCM_CLI_UV_BINARY";
 
-/// Environment variable used to pin the downloaded `uv` release (e.g. `0.8.4`). Defaults
-/// to the latest published release.
+/// Environment variable used to choose the downloaded `uv` release (e.g. `0.8.4`, or
+/// `latest` for the newest published one). Defaults to [`DEFAULT_UV_VERSION`].
 pub const UV_VERSION_ENV: &str = "ROCM_CLI_UV_VERSION";
+
+/// The `uv` release downloaded when [`UV_VERSION_ENV`] names none.
+///
+/// Pinned rather than `latest`: a new `uv` release can stop accepting a wheel that the
+/// one before it installed, and the managed `uv` is what installs the ROCm SDK. `uv`
+/// 0.14.0 began rejecting any wheel whose console or GUI script name holds a character
+/// other than a letter, digit, `.`, `-` or `_`. `rocm-sdk-core` declares the console
+/// script `amdclang++`, so installing the 10.2.0 SDK wheels with a freshly downloaded
+/// `uv` failed with `Invalid entry point name in [console_scripts]`. 0.13.17 is the
+/// last release before 0.14.0. Raise this once the SDK wheels `rocm install sdk`
+/// installs pass that check. `ROCM_CLI_UV_VERSION=latest` fetches the newest release
+/// once: the copy is kept in `tools/uv/latest` and reused until it is removed.
+/// `resolve_uv_version` is where the default is applied.
+pub const DEFAULT_UV_VERSION: &str = "0.13.17";
 
 /// Environment variable used to tune the `uv` network timeout, in seconds. Falls back to
 /// the legacy `ROCM_CLI_PIP_TIMEOUT_SECS` for compatibility.
@@ -482,8 +496,11 @@ pub fn ensure_uv_binary(paths: &AppPaths) -> Result<PathBuf> {
     )
 }
 
-/// A `uv` that is already available, without acquiring one: the binary named by
-/// [`UV_BINARY_ENV`], or else the managed copy a previous install left behind.
+/// A `uv` that is already available, without acquiring one.
+///
+/// That is the binary named by [`UV_BINARY_ENV`], or else the managed copy of the
+/// release [`UV_VERSION_ENV`] selects that a previous install left behind: a copy of
+/// another release is not found.
 ///
 /// This is [`ensure_uv_binary`] stopped short of its download. It never downloads,
 /// takes a lock, or creates a folder (not even the managed tools folder), and `None`
@@ -711,11 +728,17 @@ fn uv_binary_override() -> Option<PathBuf> {
 }
 
 fn uv_version() -> String {
-    std::env::var(UV_VERSION_ENV)
-        .ok()
-        .map(|value| value.trim().to_owned())
+    resolve_uv_version(std::env::var(UV_VERSION_ENV).ok().as_deref())
+}
+
+/// The release to download for the value of [`UV_VERSION_ENV`]: that value trimmed, or
+/// [`DEFAULT_UV_VERSION`] when it is unset or blank.
+fn resolve_uv_version(requested: Option<&str>) -> String {
+    requested
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "latest".to_owned())
+        .unwrap_or(DEFAULT_UV_VERSION)
+        .to_owned()
 }
 
 fn uv_asset_name() -> Result<String> {
@@ -854,6 +877,9 @@ fn slug(value: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Serializes the test that sets `ROCM_CLI_UV_VERSION`.
+    static UV_VERSION_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[allow(clippy::case_sensitive_file_extension_comparisons)] // asset names are internally generated and always lowercase
     fn asset_name_has_archive_extension() {
@@ -872,6 +898,50 @@ mod tests {
             uv_download_url("0.8.4", "uv-x86_64-unknown-linux-gnu.tar.gz"),
             "https://github.com/astral-sh/uv/releases/download/0.8.4/uv-x86_64-unknown-linux-gnu.tar.gz"
         );
+    }
+
+    #[test]
+    fn with_no_choice_the_managed_uv_is_the_pinned_release_not_latest() {
+        for unset in [None, Some(""), Some("  \t")] {
+            assert_eq!(
+                resolve_uv_version(unset),
+                DEFAULT_UV_VERSION,
+                "{unset:?} names no release"
+            );
+        }
+        let parts: Vec<&str> = DEFAULT_UV_VERSION.split('.').collect();
+        assert!(
+            parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok()),
+            "the pin must be an exact release number, got {DEFAULT_UV_VERSION:?}"
+        );
+        // What the install fetches by default is that release's own archive.
+        let url = uv_download_url(
+            &resolve_uv_version(None),
+            "uv-x86_64-unknown-linux-gnu.tar.gz",
+        );
+        assert_eq!(
+            url,
+            format!(
+                "https://github.com/astral-sh/uv/releases/download/{DEFAULT_UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+            )
+        );
+    }
+
+    #[test]
+    fn the_uv_version_variable_is_read_and_a_blank_value_counts_as_unset() {
+        let _lock = UV_VERSION_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _chosen = crate::test_env::RestoredEnvVar::set(UV_VERSION_ENV, Path::new(" 0.8.4 "));
+        assert_eq!(uv_version(), "0.8.4");
+        let _blank = crate::test_env::RestoredEnvVar::set(UV_VERSION_ENV, Path::new("  "));
+        assert_eq!(uv_version(), DEFAULT_UV_VERSION);
+    }
+
+    #[test]
+    fn a_chosen_uv_release_overrides_the_pin_and_latest_is_still_available() {
+        assert_eq!(resolve_uv_version(Some(" 0.8.4 ")), "0.8.4");
+        assert_eq!(resolve_uv_version(Some("latest")), "latest");
     }
 
     #[test]
