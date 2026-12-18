@@ -72,6 +72,7 @@ use rocm_core::{AppPaths, daemon_binary_path};
 
 use crate::disk_usage::{Measurement, measure_path};
 use crate::managed_service_status::load_managed_services;
+use crate::remove_with_fallback::first_then_on_failure;
 use crate::{format_bytes, python_install, remote, uninstall};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1396,7 +1397,12 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
     };
     let path = path.as_path();
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+        // A directory symlink or junction on Windows is removed with
+        // `remove_dir`; `first_then_on_failure`'s own doc comment covers why
+        // this is shared with `comfyui::source_swap::remove_path_io` instead
+        // of duplicated.
+        first_then_on_failure(|| fs::remove_file(path), || fs::remove_dir(path))
+            .with_context(|| format!("failed to remove {}", path.display()))?;
     } else if metadata.is_dir() {
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;
     } else {
@@ -2302,6 +2308,87 @@ mod tests {
         assert!(gone, "the long root is still there");
     }
 
+    /// Plants `link` as a directory symlink to `target`, falling back to a
+    /// junction when the host grants no `SeCreateSymbolicLinkPrivilege` (common
+    /// on self-hosted CI runners) — `rocm_core::directory_link`'s fixture
+    /// helper, which `tests/e2e-cucumber/tests/e2e.rs`'s `link_directory` uses
+    /// for the same fallback, so the two never drift apart under separate
+    /// copies.
+    #[cfg(windows)]
+    fn plant_directory_symlink(target: &Path, link: &Path) {
+        rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to plant a directory link at {}: {error}",
+                    link.display()
+                )
+            });
+    }
+
+    /// Plants `link` as a directory junction to `target` unconditionally, so
+    /// junction removal is covered even on a host where
+    /// [`plant_directory_symlink`] already fell back to one itself.
+    #[cfg(windows)]
+    fn plant_junction(target: &Path, link: &Path) {
+        rocm_core::directory_link::plant_directory_junction(target, link).unwrap_or_else(|error| {
+            panic!("failed to plant a junction at {}: {error}", link.display())
+        });
+    }
+
+    /// A function that plants a directory link of one kind or another
+    /// (`plant_directory_symlink`, `plant_junction`) at `link`, pointing at
+    /// `target`. Named so the table below in
+    /// `a_directory_symlink_or_junction_root_is_unlinked_not_followed` reads as
+    /// a plain array type instead of tripping clippy's `type_complexity` lint.
+    #[cfg(windows)]
+    type DirectoryLinkPlanter = fn(&Path, &Path);
+
+    /// `remove_path` unlinks a directory symlink or junction root itself,
+    /// never following it into its target — the Windows side of the bug this
+    /// module's `remove_path` fixed: `fs::remove_file` alone (`DeleteFileW`)
+    /// rejects a directory symlink or junction, which needs `fs::remove_dir`
+    /// (`RemoveDirectoryW`) instead. Covers both kinds of link, each with and
+    /// without a trailing `\` in the path handed to `remove_path` (`entry_path`
+    /// already strips that before the metadata check, so this does not repeat
+    /// the Linux trailing-slash scenarios' own coverage of that part).
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_symlink_or_junction_root_is_unlinked_not_followed() {
+        let root = sandbox("windows-link-removal");
+        let kinds: [(&str, DirectoryLinkPlanter); 2] = [
+            ("symlink", plant_directory_symlink),
+            ("junction", plant_junction),
+        ];
+        for (kind, plant) in kinds {
+            for trailing_slash in [false, true] {
+                let target = root.join(format!("{kind}-{trailing_slash}-target"));
+                let link = root.join(format!("{kind}-{trailing_slash}-link"));
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("keep.txt"), b"user data").unwrap();
+                plant(&target, &link);
+                let spelling = if trailing_slash {
+                    PathBuf::from(format!(r"{}\", link.display()))
+                } else {
+                    link.clone()
+                };
+                super::remove_path(&spelling).unwrap_or_else(|error| {
+                    panic!(
+                        "failed to remove the {kind} link (trailing_slash={trailing_slash}): {error}"
+                    )
+                });
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the {kind} link is still there"
+                );
+                assert!(
+                    target.join("keep.txt").exists(),
+                    "the {kind}'s target was followed and deleted"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The review's dry run planned all of these for deletion. Each is refused
     /// now, judged on the real host folders (plan only: nothing is removed).
     #[test]
@@ -2663,6 +2750,45 @@ mod tests {
         assert!(plan.refused.is_empty(), "{plan:?}");
         assert_eq!(plan.actions.len(), 1, "{plan:?}");
         assert_eq!(plan.actions[0].path, home.join("venv"), "{plan:?}");
+        assert!(
+            matches!(plan.actions[0].planned, super::PlannedAs::Link { .. }),
+            "{plan:?}"
+        );
+    }
+
+    /// A link root outside home needs no marker to be removed: `judge_uninstall_root`'s
+    /// `!metadata.is_dir()` branch acts on `Refused` alone and waves `NeedsMarker` through
+    /// unchecked, unlike its directory branch's `NeedsMarker if !is_root_marker(..)` arm,
+    /// which refuses as `NotMarked` without one. No file here is ever created as
+    /// `rocm_core::ROCM_CLI_ROOT_MARKER`, so a refusal would mean the asymmetry broke.
+    /// This is now the only coverage of that asymmetry: `tests/e2e-cucumber`'s
+    /// `uninstall-01`/`-02`/`-31` planted their cache link outside the scenario home
+    /// the same way until ROCMAI-709 moved it inside home (to clear Windows's
+    /// `OtherUsersHome` refusal there), which took the e2e scenarios off this branch.
+    #[test]
+    // Unix only: it needs a folder outside the sandbox home that is not another
+    // user's, and on Windows the temp folder is itself inside `C:\\Users\\<runner>`,
+    // where everything outside the sandbox home counts as another user's home.
+    #[cfg(unix)]
+    fn a_link_root_outside_home_is_planned_without_a_marker() {
+        let root = sandbox("link-outside-home-no-marker");
+        let home = root.join("users").join("home");
+        let target = root.join("elsewhere-target");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("rocm-cache");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let plan = super::build_uninstall_plan_for_home(
+            &data_only(link.clone(), &root),
+            &rocm_core::AppPathSources::default(),
+            &keep_binaries(),
+            Some(&home),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(plan.refused.is_empty(), "{plan:?}");
+        assert_eq!(plan.actions.len(), 1, "{plan:?}");
+        assert_eq!(plan.actions[0].path, link, "{plan:?}");
         assert!(
             matches!(plan.actions[0].planned, super::PlannedAs::Link { .. }),
             "{plan:?}"
