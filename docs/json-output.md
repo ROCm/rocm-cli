@@ -20,7 +20,9 @@ commands that do not have it yet.
   the two.
 - **Errors are not JSON today.** A command that fails with `--json` prints its
   error to stderr, prints nothing on stdout, and exits 1, unless the command
-  documents its own code, as `rocm fix` does. Command lines the argument parser
+  documents its own code, as `rocm fix` does. `rocm examine --check --json` is
+  a different case: the examination ran, so the whole document is printed to
+  stdout, and the command then exits 3 when the machine is not ready. Command lines the argument parser
   rejects (an unknown flag, such as `--json` on a command without one, or a
   missing argument) exit 2 with a usage message on stderr, before the command
   runs. A script tells success from failure by the exit code, not by parsing an
@@ -53,7 +55,7 @@ commands that do not have it yet.
 
 | Command | Today | Decision | Proven by |
 |---|---|---|---|
-| `rocm examine` | supported; pretty JSON. `summary.readiness` (`ready`, `state`, `next_step`) says whether a model can be served here; `--check` makes the exit code say the same, and the examination's top-level keys do not change | supported, frozen | `examine-07`, `examine-08`, `examine-114` to `examine-116`, `examine-118`; `examination_top_level_keys_match_examine_py_contract`, `the_readiness_object_names_the_stage_and_the_next_step` |
+| `rocm examine` | supported; pretty JSON. `summary.readiness` (`ready`, `state`, `next_step`) says whether a model can be served here; `--check` makes the exit code say the same, and the examination's top-level keys do not change | supported, frozen | `examine-07`, `examine-08`, `examine-114` to `examine-116`, `examine-118`, `examine-119`; `examination_top_level_keys_match_examine_py_contract`, `the_readiness_object_names_the_stage_and_the_next_step` |
 | `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`, `diagnose-138` |
 | `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |

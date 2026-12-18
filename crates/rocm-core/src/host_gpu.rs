@@ -21,8 +21,10 @@
 //! `vulkaninfo`, classified into `VulkanStatus`), `windows_inventory` (the
 //! Windows display-adapter inventory), `wsl` (WSL detection and the Windows host
 //! driver as seen from the guest), `render` (the `rocm examine` text of an
-//! `ExamineSummary`), `diagnostics` (the GPU detection diagnostics text) and
-//! `engine_default` (the default serve engine).
+//! `ExamineSummary`), `readiness` (whether the host can serve a model, decided
+//! once for the report's closing command, `--json` and `--check`), `diagnostics`
+//! (the GPU detection diagnostics text) and `engine_default` (the default serve
+//! engine).
 //!
 //! The `examine` child modules and `fix.rs` still reach several items here
 //! through `lib.rs`'s flat `crate::` re-export paths rather than
