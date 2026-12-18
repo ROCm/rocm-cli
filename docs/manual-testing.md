@@ -260,17 +260,33 @@ Expected result:
   preview again, and it prints the complete plan; so does a preview with
   `ROCM_CLI_UV_BINARY` naming a `uv`.
 - On the same host, with a wheel runtime registered whose manifest records no
-  usable Python, `rocm update` (also `--json`, `--dry-run`, and the check the
-  CLI runs at startup) still reports. The text report gives the runtime's
-  verdict and a `python_note:` line saying an update would use `uv` to install
-  the managed Python, which the check did not do. Afterwards the data folder has
-  no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
-  package versions only with a `uv` that is already there. With none, the startup
-  check never fetches one: it records a "needs uv" error and no `uv` appears in
-  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
-  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
-  the same host does prepare the Python, since the install needs it.
+  usable Python, `rocm update` (also `--json` and `--dry-run`) still reports.
+  The text report gives the runtime's verdict and a `python_note:` line saying
+  an update would use `uv` to install the managed Python, which the check did
+  not do. Afterwards the data folder has no `tools` folder and the config folder
+  has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
+  or newer runtime these still resolve the package versions with `uv` and can
+  fetch the managed `uv` into the data folder, and `uv` itself downloads a
+  Python to run the compile when the machine has none (into the `python` folder
+  of the data folder, or the one `UV_PYTHON_INSTALL_DIR` names).
+  `rocm update --apply` on the same host does prepare the Python, since the
+  install needs it.
+- The check `rocm` runs before other commands (at most every 12 hours) prints
+  nothing and downloads no `uv` or Python. With the same runtime registered, no
+  check on record (no `therock/startup-update-check.json` in the cache folder)
+  and a file named `python3` on `PATH` that is not a working interpreter,
+  `rocm runtimes list` prints only its own listing, and afterwards the data
+  folder has no `tools` folder and no `python` folder (or, where
+  `UV_PYTHON_INSTALL_DIR` names one, that folder holds nothing new), and the
+  config folder has no `config.json`. With a ROCm 10 or newer runtime registered
+  and no `uv` installed, the check does not check it: the record reads
+  `"status": "error"` and says the runtime needs `uv`, and `rocm update` is what
+  checks that runtime (and can fetch `uv` to do it). With a `uv` installed, the
+  check runs it once, for `uv pip compile`, and tells it not to download a
+  Python: where the machine has a Python the record carries a verdict, and
+  where it has none `uv` cannot read an environment and the record reads
+  `"status": "error"`, with a message that starts "failed to resolve TheRock"
+  and does not carry `uv`'s own text, and the folders above still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
