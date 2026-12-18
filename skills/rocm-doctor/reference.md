@@ -1,17 +1,18 @@
 # ROCm Doctor — reference
 
-The closed failure-mode catalog and the CLI fields the skill reads. The catalog is
-authoritative in the `rocm` CLI; where this file and what the CLI prints
-disagree, the CLI is right. What to do with a diagnosis is in
-[SKILL.md](SKILL.md); this file carries the shapes, and the few directives that
-belong to one field.
+The CLI fields the skill reads. This file holds no copy of the failure-mode
+catalog: the `rocm` CLI owns it, so read it from the CLI at run time.
+`rocm fix --json` lists every entry (its `id`, `title`, the `platforms` it
+applies to with the class on each, and whether it needs sudo, a reboot or a new
+login), and `rocm diagnose` says which entries apply to this host. Where this
+file and what the CLI prints disagree, the CLI is right. What to do with a
+diagnosis is in [SKILL.md](SKILL.md); this file carries the shapes, and the few
+directives that belong to one field.
 
 ## Contents
 
 - CLI commands — `rocm examine`, `rocm diagnose` (its fields and the `model`
   object), `rocm fix`
-- Closed catalog — every failure mode, the platforms it applies to, and what
-  `rocm fix` does with it
 - A fix the CLI already named — entries no checker scores, because the engine
   that met the failure prints the id itself
 - Framework routing — what `route_when_no_match` returns
@@ -65,8 +66,9 @@ that were ignored.
 - `matched[]` — ranked `{ id, title, score, evidence[], symptom_matched, fix }`; scores run 0 to 100.
   The `fix` fields SKILL.md acts on are named in its step 1. `class`
   is what `rocm fix <id>` does on the machine the diagnosis describes
-  ([SKILL.md](SKILL.md), step 3; the classes are listed under Marker in the
-  catalog). `needs` is present only when the entry has one: the argument a
+  ([SKILL.md](SKILL.md), step 3, explains each class; a class can differ by
+  platform, which `rocm fix --json` gives per platform, and the listing spells
+  `needs-argument` as `needs-arg`). `needs` is present only when the entry has one: the argument a
   `needs-argument` entry waits for. A `diagnose-only` entry carries an `info-` id
   rather than a `fix-N` / `fix-wsl-N` one because it has no fix to offer;
   `rocm fix` still takes that id and answers for it.
@@ -172,82 +174,11 @@ The skill reads `contract_version` before it diagnoses (Phase 0 in
 [SKILL.md](SKILL.md)). `--json` with an id is refused. What to do with an outcome
 is in SKILL.md, step 3.
 
-Three ids are ever `auto`, and which of the three depends on the **host**, because
-`rocm fix`'s listing marks each entry for the machine you run it on, never for
-every machine the id applies to:
-
-- **linux** — auto-applicable: `fix-4-render-group`, `fix-6-path`.
-- **windows** — auto-applicable: `fix-2-unset-override`, `fix-6-path`.
-- **wsl** — auto-applicable: `fix-6-path`.
-
-"Auto-applicable" is the `auto` class on that host, the same as the
+Which entries are `auto` depends on the **host**, because `rocm fix`'s listing
+marks each entry for the machine you run it on, never for every machine the id
+applies to. "Auto-applicable" is the `auto` class on that host, the same as the
 `fix.auto_applicable` flag in a diagnosis. An entry whose class is `print-only`
 prints its plan for the user to run.
-
-## Closed catalog (34 failure modes)
-
-The OS column is the platform family the CLI scopes an entry to, and WSL2 is a
-family of its own — not a flavour of `linux`. An entry reaches a WSL host only
-by naming `wsl`, so the bare-metal Linux entries (the `amdgpu` module,
-`/dev/kfd`, the render group) stop applying there automatically rather than
-reporting confident nonsense.
-
-**Marker** is the class `rocm fix`'s listing reports **on bare-metal Linux**, in
-the listing's spelling, lower-cased here: `auto`, `needs-arg`, `print-only` or
-`diagnose-only`. `fix.class` in a diagnosis carries the same classes, with
-`needs-arg` spelled `needs-argument` ([SKILL.md](SKILL.md), step 3, explains
-each). A class can differ by platform, which the cell says where it does
-(`fix-2-unset-override`).
-
-**Typical signal** is a short handle for what the check looks for, not a rule for
-when it fires: the CLI's score and the entry's `evidence` decide, so read
-`has_match` and `evidence`.
-
-| id | OS | Failure mode | Typical signal | Marker (bare-metal Linux) |
-| --- | --- | --- | --- | --- |
-| `fix-1-arch` | linux/windows/wsl | GPU gfx target not in the framework's build arch list | `hipErrorNoBinaryForGpu`, `HSA_STATUS_ERROR_INVALID_ISA`, "invalid device function", `hipErrorInvalidKernelFile`, "device kernel image is invalid", a missing `TensileLibrary` file | print-only |
-| `fix-2-unset-override` | linux/windows/wsl | `HSA_OVERRIDE_GFX_VERSION` set on a GPU that now has a native wheel | page faults / `OUT_OF_REGISTERS`, override set in env | print-only (auto on windows) |
-| `fix-3-rocm-kernel` | linux | ROCm + distro/kernel form an unsupported triple | ROCm installed but `amdgpu` not loaded; DKMS build failure | print-only |
-| `fix-4-render-group` | linux | User not in `render`/`video` group (or `/dev/kfd` owned by the other group) | cannot open `/dev/kfd`, permission denied | auto |
-| `fix-5-amdgpu-load` | linux | `amdgpu` module not loaded (or blacklisted) | "ROCk module is NOT loaded", blacklist entry, Secure Boot | print-only |
-| `fix-6-path` | linux/windows/wsl | ROCm/HIP binaries not on PATH after install | `rocminfo: command not found`, `hipInfo` missing from PATH | auto |
-| `fix-7-stale-repos` | linux | Stale/conflicting APT/DNF/zypper repos from prior installer runs | apt 404 `repo.radeon.com`, unmet deps, ≥2 ROCm repo files | print-only |
-| `fix-8-wheel-rocm` | linux/windows/wsl | Framework wheel not built for the system's ROCm X.Y release | `libamdhip64.so.X` / `amdhip64_X.dll` load failure; with `--python`, a CPU-only, DirectML or CUDA torch beside an AMD GPU | print-only |
-| `fix-9-igpu-dgpu` | linux/windows | iGPU enumerated alongside dGPU, destabilising the runtime | APU + discrete AMD present, no `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES` (Linux only) or `CUDA_VISIBLE_DEVICES` set, crash/segfault, an ISA error where torch covers only the discrete GPU | needs-arg |
-| `fix-10-container` | linux | Container can't see `/dev/kfd` or `/dev/dri/renderD*` | running in docker/podman, kfd/render devices missing | print-only |
-| `fix-11-iommu` | linux | Multi-GPU hang with IOMMU enabled | ≥2 AMD GPUs, `iommu=` not `pt`, hang/deadlock/timeout | print-only |
-| `fix-12-installer` | linux | Repo-native package-manager install left a broken DKMS / repo state | dpkg half-configured, DKMS build failure, dpkg/apt error | print-only |
-| `fix-13-hip-sdk-missing` | windows | HIP SDK not installed | no HIP SDK under Program Files (or `hipInfo.exe` missing from its `bin`) while something on the host calls into HIP; `amdhip64` not found, `HIP_PATH` not set. A Vulkan-backed engine (the Lemonade default), a managed-runtime wheel, or a torch from `--python` that loads a HIP library of its own needs no system SDK, so its absence is not evidence there | print-only |
-| `fix-14-adrenalin-too-old` | windows | Adrenalin / kernel-mode driver too old for the HIP SDK | `hipInfo` can't enumerate, "driver too old", HSA "no agents found" | print-only |
-| `fix-15-msvc-redist` | windows | MSVC runtime missing (programs that link it, such as the HIP SDK DLLs and the llama.cpp server, can't load) | `vcruntime140.dll` / `vcruntime140_1.dll` missing | print-only |
-| `fix-16-vllm-oom` | linux/wsl | vLLM ran out of GPU memory at startup. Its own default reserves ~90% of the GPU's TOTAL VRAM for its KV cache, and on a GPU that shares system memory (an APU) `rocm serve` already reserves 0.3 when no value was chosen, so there the reservation to lower is that 0.3 | vLLM engine start fails with an out-of-memory error; the GPU is shared/busy, or the model does not fit | print-only |
-| `fix-17-torch-dlpack` | linux/wsl | `torch-c-dlpack-ext` loads its CUDA prebuilt on a ROCm torch, aborting vLLM's engine start at import time | vLLM engine start fails on import (`libtorch_cuda.so`) | print-only |
-| `fix-18-comgr-conflict` | linux/wsl | The code object manager library (`libamd_comgr`) that would load belongs to a different installation than the HIP runtime that would load, so device code compilation fails with an error naming neither | a compilation error naming neither library; `comgr_selected` and `hip_selected` in `rocm examine --json` come from different installations | print-only |
-| `fix-19-shm-too-small` | linux/wsl | `/dev/shm` too small for a serving workload, which needs gigabytes; fires wherever `/dev/shm` is under 1 GiB, and a container defaults to 64 MB | `/dev/shm` reported small; a data-loader worker killed by a bus error | print-only |
-| `info-20-gpu-no-rocm-support` | linux/windows | Every AMD GPU on the host is a part ROCm has never shipped a runtime build for (gfx90c, the Vega iGPU in Renoir / Lucienne / Cezanne / Barcelo, is one). Vulkan-based engines still work | every detected AMD GPU identifies as an unsupported target | diagnose-only |
-| `fix-21-msvc-redist-outdated` | windows | MSVC runtime present but older than 14.40, so programs built with a recent toolset (such as the llama.cpp server that Lemonade installs) crash | `msvc_redist_version` below 14.40 in `rocm examine --json`; an access violation (`0xC0000005`, `-1073741819`) in `msvcp140.dll` | print-only |
-| `fix-22-display-driver-old` | windows | The AMD display driver is dated before the first HIP SDK for Windows (27 July 2023). Advice only: AMD publishes no minimum driver version for the HIP SDK or the Lemonade Vulkan backend, so the minimum is not established and the entry never claims the driver is broken. The date is only a floor and cannot judge newer GPUs such as gfx120X, gfx1150 and gfx1151, which may need newer drivers | `rocm examine --verbose` shows `driver_age: older than the first HIP SDK for Windows` | print-only |
-| `fix-23-vllm-extension-load` | linux/wsl | One of vLLM's compiled extensions (`vllm/_*.abi3.so`) failed to load, for example because it was built against a newer glibc than the host has, so an op it registers is missing and the engine fails at startup | `AttributeError: '_OpNamespace' '_C' object has no attribute '...'` — enough on its own, but only when the pasted text also identifies vLLM (the word `vllm`, the `EngineCore` process prefix, or a vLLM extension name such as `_rocm_C`/`_moe_C`/`_C_cache_ops`/`_C_stable_libtorch`), since every PyTorch-ecosystem library with a `_C` extension raises the identical line; `Failed to import from vllm._...`; `GLIBC_2.NN' not found` naming a vllm `.abi3.so` | print-only |
-| `fix-24-vllm-gpu-memory-fault` | linux/wsl | vLLM faulted on the GPU while filling its KV cache, as reported for the large default reservation on a unified-memory APU under WSL2. A smaller `--gpu-memory-utilization` is offered as a workaround, which on that APU means below the 0.3 `rocm serve` already applies when no value was chosen; the fault itself lies below vLLM, in the GPU runtime, driver stack or torch build | `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` — enough on its own, but only when the pasted text also identifies vLLM (the word `vllm`, the `EngineCore` process prefix, or `create_kv_cache_views`), since any ROCm program prints it when it faults, or when `rocm diagnose --engine vllm` names the engine, which stands in for that text on this entry as it does on `fix-16-vllm-oom`; `possible device memory fault` and `illegal memory access` are weaker and count together | print-only |
-| `fix-25-apu-unified-memory` | linux | An integrated GPU's share of system memory is capped below what the host meant to give it, by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) or by the BIOS carve-out. The two kernel parameters are in different units, so a `pages_limit` below `gttsize x 256` caps the aperture however large `gttsize` reads | the two parameters on `/proc/cmdline` disagree, or only one is set, or neither is on a machine with an integrated GPU; `amdgpu: SVM mapping failed, exceeds resident system memory limit` in the recent kernel log — the driver's other SVM line, `already allocated by SVM`, is read too but weighted lower, because an address collision with an existing SVM range is a different fault from a refused reservation, so it corroborates and cannot reach a verdict alone. Two qualifications the evidence states rather than hides: a kernel log that could not be read at all (both `journalctl -k` and `dmesg` refused, as under `kernel.dmesg_restrict=1`) is reported as unread, not as clean, so absence there is not evidence; and on a host carrying a discrete AMD GPU as well as the integrated one the evidence says the complaint may have come from the discrete card, because the two parameters are host-wide and the log is matched by text | print-only |
-| `fix-26-mixed-vendor-gpus` | linux/windows | On a machine with an AMD GPU and an NVIDIA GPU, a `CUDA_VISIBLE_DEVICES` list reaches ROCm programs. HIP reads it as its own list of AMD GPUs whenever `HIP_VISIBLE_DEVICES` is unset, so a list written for the NVIDIA GPU picks AMD GPUs by index and an empty one hides them all; vLLM refuses to start when the two variables are both non-empty and differ, which `rocm serve` meets by setting `HIP_VISIBLE_DEVICES` for its vLLM engine. Advice only, unless the pasted error is the failure the setting produces on any machine: vLLM's `Inconsistent GPU visibility env vars` on Linux, or a no-device error under an empty CUDA list. The plan keeps `CUDA_VISIBLE_DEVICES` out of the shell ROCm programs start from | `rocm examine --json` lists an AMD and an NVIDIA GPU (`has_nvidia_gpu`) and `env` holds `CUDA_VISIBLE_DEVICES` (even empty) with no `HIP_VISIBLE_DEVICES`, or, on Linux, both non-empty and different | print-only |
-| `fix-27-llamacpp-backend-crash` | linux/windows/wsl | Lemonade's installed llama.cpp server exits as soon as it is run, so nothing can be served with it. rocm-cli runs the backend with `--version` and `--list-devices` after an install and before a serve, and refuses here rather than letting the failure surface as a readiness timeout minutes later. On Windows an access violation points at `fix-21-msvc-redist-outdated` | a non-zero exit (reported in hex as well as decimal, e.g. `0xC0000005`, or, when a signal killed the backend and left no exit code, as that signal — `signal: 11 (SIGSEGV)`), a hang, or a binary that cannot be started at all, from the backend test run `rocm serve` and `rocm engines install lemonade` print | print-only |
-| `fix-wsl-1-gpu-not-exposed` | wsl | `/dev/dxg` absent, so the distro cannot reach the GPU at all | no `/dev/dxg`; in a container, the device was never passed through | print-only |
-| `fix-wsl-2-dxcore-missing` | wsl | `/usr/lib/wsl/lib` DXCore shims missing, so the runtime cannot reach the host driver | `/usr/lib/wsl/lib/libdxcore.so` missing (or the directory absent entirely) | print-only |
-| `fix-wsl-3-rocdxg-missing` | wsl | ROCDXG, the ROCm-to-DXCore shim the WSL path runs on, is not installed | `librocdxg.so` not found under any ROCm install | print-only |
-| `fix-wsl-4-rocdxg-not-linked` | wsl | `librocdxg` installed but not in the linker cache, so it is unloadable | `librocdxg` installed but not found by the loader | print-only |
-| `fix-wsl-5-distro-too-old` | wsl | Distro release below the floor the WSL path requires | an Ubuntu release under the supported floor (e.g. 22.04) | print-only |
-| `fix-wsl-6-host-driver-too-old` | wsl | Windows host driver too old or absent | the Windows host reports no AMD display adapter; `rocminfo` enumerates no GPU although the distro side is in place | print-only |
-| `fix-wsl-7-wsl1` | wsl | Distro running under WSL 1, which exposes no GPU device at all | the running kernel is a WSL 1 kernel | print-only |
-
-One thing the numbering does not tell you: the `fix-wsl-N` entries are a parallel
-series, not a continuation of the numeric one, because they answer for a
-different platform family. The numeric series itself runs `fix-1` through
-`fix-19`, then `fix-21` through `fix-27`. The ids are stable handles rather than positions, so
-the number `fix-20` is simply not used here: slot 20 belongs to
-`info-20-gpu-no-rocm-support`, which is in the table above but under an `info-`
-prefix because it has no fix to offer. A gap is not an error, and a retired
-entry would leave a hole rather than renumber the ones after it.
 
 ## A fix the CLI already named
 
@@ -284,7 +215,7 @@ When a paste carries an `apply with: rocm fix <fix-id>` line the CLI printed:
   the user away from a remedy they already have.
 - **Take the `fix_id` from that line** and relay the entry as step 3 relays any
   other: `rocm fix <fix-id> --dry-run` prints the plan and changes nothing.
-  Consent still gates applying, and the catalog table above still says which
+  Consent still gates applying, and `rocm fix --json` still says which
   platforms the id applies to and what its class is.
 - **Still run `rocm diagnose`** with the pasted text, and relay anything it did
   establish about the host as step 2's last case does — worth doing anyway, never

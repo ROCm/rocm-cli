@@ -42,7 +42,7 @@ commands that do not have it yet.
   - `rocm fix --json` — the fix catalog, carrying `contract_version`
     (`CATALOG_CONTRACT_VERSION` in
     [manifest.rs](../crates/rocm-core/src/fix/manifest.rs), 1 today). The
-    rocm-doctor skill states the version it needs, and scenario `skill-07`
+    rocm-doctor skill states the version it needs, and scenario `skill-04`
     holds the two equal.
 - **New commands print through the shared helper.** A command whose output is
   one value implements `JsonOrText` and calls `print_json_or_text` in
@@ -55,7 +55,7 @@ commands that do not have it yet.
 |---|---|---|---|
 | `rocm examine` | supported; pretty JSON | supported, frozen | `examine-07`, `examine-08`; `examination_top_level_keys_match_examine_py_contract` |
 | `rocm diagnose` | supported; pretty JSON (`DiagnoseOutput` through `JsonOrText`); with `--report`, the prepared report or its refusal | supported | `diagnose-02`, `diagnose-03`, `diagnose-138` |
-| `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-07` |
+| `rocm fix` | the catalog only: `--json` is refused with a fix id; `contract_version` 1 | catalog supported, frozen; a JSON result for applying one fix waits for the envelope | `skill-04` |
 | `rocm update` | supported for the check; one compact JSON line, not pretty, and refused with `--apply` and `--dry-run` | supported; the compact form is a known difference from the others | `update-02`, `update-03` |
 | `rocm storage report` | supported; pretty JSON through `JsonOrText` | supported | `json_or_text_impl_renders_the_report_and_serializes_it` |
 | `rocm services list` | supported; pretty JSON. `rocm remote` reads it back over its control channel | supported | `services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table`; exercised indirectly by `remote-15` (`@requires-docker`), whose `rocm remote` reads it back |

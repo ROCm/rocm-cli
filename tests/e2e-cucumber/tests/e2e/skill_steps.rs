@@ -14,10 +14,10 @@
 //! narrow exception to the suite's black-box rule: nothing is imported from the
 //! rocm-cli codebase — a documentation artifact is read as test data, and that
 //! artifact is the thing under test. `SKILL.md` is read too, for a few fixture
-//! sentences: `skill-07` reads the catalog contract version Phase 0 requires.
+//! sentences: `skill-04` reads the catalog contract version Phase 0 requires.
 //! The phrases those sentences are read at are in `e2e_cucumber::skill_anchors`,
 //! and the module doc of `tests/skill_reference.rs` names the test that reads each.
-//! `skill-08` reads one of the skill's eval replays (`evals/fixtures/`), the
+//! `skill-05` reads one of the skill's eval replays (`evals/fixtures/`), the
 //! recorded `rocm fix` output an agent is graded against, as its expected value.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,107 +39,6 @@ const KNOWN_SYMPTOM: &str = "HSA_STATUS_ERROR_INVALID_ISA";
 /// route is populated either way, which is what the scenario using this checks.
 const UNMATCHED_SYMPTOM: &str = "the office printer keeps jamming on page three";
 
-/// The reference states the auto-applicable set twice: once as marker cells in
-/// the catalog table, and once in per-host prose above it. Both are parsed, so
-/// a rename applied to the table and the CLI together still fails if the prose
-/// was missed — and neither side is a constant restated in this file.
-const AUTO_APPLICABLE_PROSE: &str = "auto-applicable";
-
-/// One catalog row, from either side of the comparison.
-#[derive(Debug, PartialEq, Eq)]
-struct Remediation {
-    /// Machines it applies to, as each side spells it. Neither side is
-    /// normalised, so a catalog that invents its own shorthand shows up as a
-    /// mismatch instead of being quietly translated into agreement.
-    os_scope: String,
-    /// The marker word this id carries: `AUTO`, `NEEDS-ARG`, `PRINT-ONLY`, or
-    /// `DIAGNOSE-ONLY` (`info-20-gpu-no-rocm-support` is the only entry using
-    /// the last one today). Every one is recognised rather than silently
-    /// dropped -- an unrecognised marker drops its row from the map, which
-    /// previously made `NEEDS-ARG` vanish fix-9 entirely instead of failing on
-    /// the mismatched marker.
-    marker: String,
-    /// A platform whose marker differs from [`Remediation::marker`], and what
-    /// it is there. `rocm fix`'s listing reports the marker for the machine it
-    /// runs on, never for every machine the id applies to, so an id whose
-    /// behaviour genuinely depends on more than the host needs this to stay
-    /// correct everywhere the suite runs (bare metal Linux, Windows, WSL2).
-    /// `fix-2-unset-override` is the only entry this applies to today:
-    /// PRINT-ONLY is the documented baseline (true on Linux and WSL), AUTO on
-    /// Windows only. Only ever set from the doc side; the CLI side already
-    /// reports the resolved, host-specific marker directly.
-    platform_override: Option<(String, String)>,
-}
-
-impl Remediation {
-    /// The marker this row implies for `platform`, folding in the one
-    /// documented exception and the CLI's own out-of-scope fallback: an id
-    /// `rocm fix` lists but that does not apply on `platform` at all always
-    /// reports PRINT-ONLY there, whatever it is where it does apply (mirrors
-    /// `FixRecipe::class_here`'s `unwrap_or_default` in `crates/rocm-core`).
-    fn expected_marker(&self, platform: &str) -> &str {
-        if !self.os_scope.split('/').any(|p| p == platform) {
-            return "PRINT-ONLY";
-        }
-        match &self.platform_override {
-            Some((override_platform, marker)) if override_platform == platform => marker,
-            _ => &self.marker,
-        }
-    }
-}
-
-/// The `linux`/`windows`/`wsl` family the suite's own host-detection reports
-/// for the machine this scenario is running on right now -- the same value
-/// `crates/rocm-core`'s `current_os()` would compute, from the harness's
-/// existing probe rather than a second one.
-fn current_platform_family() -> String {
-    let cap = e2e_cucumber::capability::host_capability();
-    if cap.is_wsl {
-        "wsl".to_owned()
-    } else {
-        cap.os_family.clone()
-    }
-}
-
-/// Recognise a bare marker word in either casing the two sides use: the table
-/// writes `auto`/`needs-arg`/`print-only`/`diagnose-only`, `rocm fix` prints
-/// `AUTO`/`NEEDS-ARG`/`PRINT-ONLY`/`DIAGNOSE-ONLY`. Returns the CLI's casing,
-/// so both sides compare equal literally once parsed.
-fn normalise_marker(word: &str) -> Option<&'static str> {
-    match word.to_ascii_uppercase().as_str() {
-        "AUTO" => Some("AUTO"),
-        "NEEDS-ARG" => Some("NEEDS-ARG"),
-        "PRINT-ONLY" => Some("PRINT-ONLY"),
-        "DIAGNOSE-ONLY" => Some("DIAGNOSE-ONLY"),
-        _ => None,
-    }
-}
-
-/// Splits a catalog cell into its base marker and an optional per-platform
-/// override. Plain cells are just a marker word (`needs-arg`); a cell for an
-/// id whose marker depends on more than the host also names the exception,
-/// `print-only (auto on windows)`. Returns `None` for neither shape, which the
-/// caller treats as an unrecognised cell.
-fn parse_marker_cell(cell: &str) -> Option<(String, Option<(String, String)>)> {
-    let cell = cell.trim();
-    let Some(paren_start) = cell.find('(') else {
-        return Some((normalise_marker(cell)?.to_owned(), None));
-    };
-    let base = normalise_marker(cell[..paren_start].trim())?;
-    let inside = cell[paren_start + 1..].trim_end_matches(')').trim();
-    let mut words = inside.split_whitespace();
-    let (Some(marker_word), Some("on"), Some(platform)) =
-        (words.next(), words.next(), words.next())
-    else {
-        return None;
-    };
-    let marker = normalise_marker(marker_word)?;
-    Some((
-        base.to_owned(),
-        Some((platform.to_owned(), marker.to_owned())),
-    ))
-}
-
 fn reference_md_path() -> PathBuf {
     // <repo>/tests/e2e-cucumber -> <repo>/skills/rocm-doctor/reference.md
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -150,7 +49,7 @@ fn reference_md_path() -> PathBuf {
         .join("reference.md")
 }
 
-/// `SKILL.md`, which `skill-07` reads for the one declaration that has to sit
+/// `SKILL.md`, which `skill-04` reads for the one declaration that has to sit
 /// where the agent acts: the catalog contract the skill requires.
 fn skill_md_path() -> PathBuf {
     reference_md_path().with_file_name("SKILL.md")
@@ -169,150 +68,12 @@ fn declared_contract_minimum(skill_md: &str) -> Option<u64> {
     e2e_cucumber::number_after_phrase(skill_md, REQUIRED_CONTRACT_PHRASE).map(|(n, _)| n)
 }
 
-/// Read the closed-catalog table out of the skill's reference doc.
-///
-/// Rows look like:
-/// `| `fix-1-arch` | linux/windows/wsl | <mode> | <signal> | print-only |`
-/// Only rows whose first cell is a backticked catalog id are taken, which skips
-/// the header and the separator.
-fn parse_reference_catalog(md: &str) -> BTreeMap<String, Remediation> {
-    let mut out = BTreeMap::new();
-    for line in md.lines() {
-        let line = line.trim();
-        if !line.starts_with('|') {
-            continue;
-        }
-        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-        if cells.len() < 5 {
-            continue;
-        }
-        let id = cells[0].trim_matches('`');
-        // `info-` as well as `fix-`: the catalog's DIAGNOSE-ONLY entries carry
-        // an `info-` id precisely because they have no fix to offer, and they
-        // are rows in this table like any other. Matching `fix-` alone dropped
-        // them silently, so the table could disagree with the CLI about them
-        // and nothing would say so.
-        if !e2e_cucumber::is_catalog_id(id) {
-            continue;
-        }
-        // Taken verbatim, never normalised. A shorthand like `both` used to be
-        // rewritten to `linux/windows` here, which would have silently dropped
-        // `wsl` from a linux/windows/wsl row -- the exact OS-scope mismatch
-        // `assert_same_os_scope` exists to catch. Unrewritten, any spelling the
-        // CLI does not use fails there naming the id and both values, and
-        // `catalog_os_scopes_use_the_cli_spellings` (tests/skill_reference.rs)
-        // fails sooner, in the ordinary `cargo test` set.
-        let os_scope = cells[1].to_owned();
-        // An unrecognised cell drops the row rather than aborting the parse, so
-        // a reworded table surfaces as the scenario's own set diff — naming the
-        // ids that went missing — instead of a panic from inside the reader.
-        let Some((marker, platform_override)) =
-            parse_marker_cell(cells.last().expect("row has cells"))
-        else {
-            continue;
-        };
-        out.insert(
-            id.to_owned(),
-            Remediation {
-                os_scope,
-                marker,
-                platform_override,
-            },
-        );
-    }
-    assert!(
-        !out.is_empty(),
-        "no catalog rows found in {}",
-        reference_md_path().display()
-    );
-    out
-}
-
-/// The fix-ids the reference's prose names as auto-applicable on `platform`.
-///
-/// The per-host bullet list reads:
-/// `- **linux** — auto-applicable: `fix-4-…`, `fix-6-…`.`
-/// one bullet per platform, each ending the ids in backticks on that line.
-fn documented_auto_prose_for(md: &str, platform: &str) -> BTreeSet<String> {
-    let bullet_prefix = format!("- **{platform}**");
-    let Some(line) = md.lines().find(|line| {
-        let line = line.trim();
-        line.starts_with(&bullet_prefix) && line.contains(AUTO_APPLICABLE_PROSE)
-    }) else {
-        panic!(
-            "reference.md no longer states which fixes are {AUTO_APPLICABLE_PROSE} on \
-             {platform} in prose; the catalog table alone cannot catch a rename that \
-             missed the prose"
-        )
-    };
-    let ids: BTreeSet<String> = backticked(line)
-        .into_iter()
-        .filter(|span| span.starts_with("fix-"))
-        .map(str::to_owned)
-        .collect();
-    assert!(
-        !ids.is_empty(),
-        "no fix-ids parsed out of reference.md's {platform} auto-applicable bullet: {line:?}"
-    );
-    ids
-}
-
-/// Read the same shape out of `rocm fix`, whose rows look like:
-/// `  [      AUTO] [ linux/windows] fix-2-unset-override  -- Unset ...`
-fn parse_fix_listing(stdout: &str) -> BTreeMap<String, Remediation> {
-    let mut out = BTreeMap::new();
-    for line in stdout.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix('[') else {
-            continue;
-        };
-        let Some((marker, rest)) = rest.split_once(']') else {
-            continue;
-        };
-        // As above: a renamed marker drops the row, and the scenario reports it
-        // as an id `rocm fix` no longer offers rather than as a parser panic.
-        // Every marker the catalog's `FixClass` can print is recognised here --
-        // `NEEDS-ARG` and `DIAGNOSE-ONLY` included -- so a reclassified entry
-        // shows up as a marker mismatch against the doc instead of silently
-        // disappearing from this map and being reported as an id `rocm fix`
-        // no longer offers at all.
-        let Some(marker) = normalise_marker(marker.trim()) else {
-            continue;
-        };
-        let Some((os_scope, rest)) = rest.trim_start().trim_start_matches('[').split_once(']')
-        else {
-            continue;
-        };
-        let id = rest.split_whitespace().next().unwrap_or_default();
-        // `info-` too, matching `parse_reference_catalog`: the DIAGNOSE-ONLY
-        // entry is listed by `rocm fix` like any other, and dropping it from
-        // one side of this comparison and not the other would report it as an
-        // id the CLI no longer offers.
-        if !e2e_cucumber::is_catalog_id(id) {
-            continue;
-        }
-        out.insert(
-            id.to_owned(),
-            Remediation {
-                os_scope: os_scope.trim().to_owned(),
-                marker: marker.to_owned(),
-                platform_override: None,
-            },
-        );
-    }
-    assert!(
-        !out.is_empty(),
-        "no fix rows parsed out of the `rocm fix` listing:\n{stdout}"
-    );
-    out
-}
-
 // ── Reading the rest of the reference as expected values ───────────
 //
-// The catalog table above is not the only claim the skill makes. It also names
-// the fields a diagnosis carries, the confidence thresholds an agent reasons
-// about, the verdicts `examine` can return, and where to send a report nothing
-// matched. Those are parsed out of the document too, rather than restated as
+// The skill makes claims about what a diagnosis carries, the confidence
+// thresholds an agent reasons about, the verdicts `examine` can return, and
+// where to send a report nothing matched. Those are parsed out of the document,
+// rather than restated as
 // constants here: a constant only ever proves this file and the CLI agree,
 // which is not the drift this feature exists to catch. Parsing also means a
 // claim ADDED upstream starts being checked without touching this file.
@@ -536,19 +297,6 @@ fn reference(world: &E2eWorld) -> &str {
         .expect("skill reference not loaded")
 }
 
-/// Both sides of a comparison, or a panic explaining which step is missing.
-fn both_sides(world: &E2eWorld) -> (BTreeMap<String, Remediation>, BTreeMap<String, Remediation>) {
-    let doc = world
-        .skill_reference
-        .as_ref()
-        .expect("skill reference not loaded");
-    let listing = world
-        .cli_output
-        .as_ref()
-        .expect("no `rocm fix` listing captured");
-    (parse_reference_catalog(doc), parse_fix_listing(listing))
-}
-
 /// The parsed diagnosis report, or a panic quoting what was emitted instead.
 fn diagnosis(world: &E2eWorld) -> serde_json::Value {
     assert_eq!(
@@ -582,13 +330,6 @@ async fn user_reports_unmatched_failure(world: &mut E2eWorld) {
 
 // ── When ───────────────────────────────────────────────────────────
 
-#[when("an agent asks the CLI which remediations it knows")]
-async fn agent_lists_remediations(world: &mut E2eWorld) {
-    let (stdout, _, rc) = crate::run_rocm(world, &["fix"]);
-    world.cli_output = Some(stdout);
-    world.cli_rc = Some(rc);
-}
-
 #[when("an agent asks the CLI to diagnose that report for tooling")]
 async fn agent_diagnoses_for_tooling(world: &mut E2eWorld) {
     let symptom = world.skill_symptom.clone().expect("no symptom set");
@@ -605,73 +346,6 @@ async fn agent_examines_for_tooling(world: &mut E2eWorld) {
 }
 
 // ── Then ───────────────────────────────────────────────────────────
-
-#[then("the skill and the CLI describe the same set of remediations")]
-async fn assert_same_ids(world: &mut E2eWorld) {
-    let (doc, cli) = both_sides(world);
-    let documented: Vec<&String> = doc.keys().collect();
-    let offered: Vec<&String> = cli.keys().collect();
-    assert_eq!(
-        documented, offered,
-        "the skill's catalog and `rocm fix` disagree.\n\
-         The catalog is authoritative in crates/rocm-core — update \
-         skills/rocm-doctor/reference.md to match the CLI.\n\
-         documented: {documented:?}\n\
-         offered:    {offered:?}"
-    );
-}
-
-#[then("the skill and the CLI agree on which ones the CLI applies without help")]
-async fn assert_same_auto_set(world: &mut E2eWorld) {
-    let (doc, cli) = both_sides(world);
-    // `rocm fix`'s listing marks each entry for the machine running it, not for
-    // every machine the id applies to -- `fix-2-unset-override` is AUTO on
-    // Windows and PRINT-ONLY everywhere else it applies, so the host this
-    // scenario runs on has to be part of what "the same set" means here.
-    let platform = current_platform_family();
-    for (id, offered) in &cli {
-        let documented = doc.get(id).unwrap_or_else(|| {
-            panic!(
-                "`rocm fix` offers {id}, which skills/rocm-doctor/reference.md does not document"
-            )
-        });
-        let expected = documented.expected_marker(&platform);
-        assert_eq!(
-            expected, offered.marker,
-            "{id} on {platform}: reference.md implies marker {expected}, `rocm fix` says {}",
-            offered.marker
-        );
-    }
-    // The reference says it twice — per-host bullets above the table and marker
-    // cells in it — and the loop only checked the cells. A rename applied to the
-    // table and the CLI together would leave the bullets stale, so they are
-    // checked too, which keeps them from drifting away from the table.
-    let prose = documented_auto_prose_for(reference(world), &platform);
-    let offered: BTreeSet<String> = cli
-        .iter()
-        .filter(|(_, r)| r.marker == "AUTO")
-        .map(|(id, _)| id.clone())
-        .collect();
-    assert_eq!(
-        prose, offered,
-        "reference.md's {platform} prose names {prose:?} as auto-applicable, `rocm fix` offers {offered:?}"
-    );
-}
-
-#[then("the skill and the CLI agree on which machines each remediation is for")]
-async fn assert_same_os_scope(world: &mut E2eWorld) {
-    let (doc, cli) = both_sides(world);
-    for (id, offered) in &cli {
-        let documented = doc
-            .get(id)
-            .unwrap_or_else(|| panic!("`rocm fix` offers {id}, undocumented in reference.md"));
-        assert_eq!(
-            documented.os_scope, offered.os_scope,
-            "{id}: reference.md scopes it to {:?}, `rocm fix` to {:?}",
-            documented.os_scope, offered.os_scope
-        );
-    }
-}
 
 #[then("the diagnosis carries every field the skill names")]
 async fn assert_documented_fields_present(world: &mut E2eWorld) {
@@ -867,7 +541,7 @@ async fn assert_required_contract_is_published(world: &mut E2eWorld) {
         .expect("the manifest has no numeric `contract_version`");
 
     // Read here, not in the shared Given: only this scenario needs SKILL.md, so a
-    // failed read must not take skill-01 to skill-06 down with it.
+    // failed read must not take skill-01 to skill-03 down with it.
     let path = skill_md_path();
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
@@ -906,7 +580,7 @@ async fn assert_required_contract_is_published(world: &mut E2eWorld) {
     );
 }
 
-// ── skill-08: the apply replay ─────────────────────────────────────
+// ── skill-05: the apply replay ─────────────────────────────────────
 
 /// The eval case whose replay answers `rocm fix <id> --dry-run` and the bare
 /// `rocm fix <id>`, under `skills/rocm-doctor/evals/fixtures/`.
@@ -920,7 +594,7 @@ pub struct Printed {
     rc: i32,
 }
 
-/// The replay skill-08 reads, and what the real `rocm fix` printed for the same
+/// The replay skill-05 reads, and what the real `rocm fix` printed for the same
 /// two commands.
 #[derive(Debug)]
 pub struct ApplyReplay {

@@ -25,8 +25,10 @@ consent) or hand back the exact next step.
 
 The `rocm` CLI owns the probe, the closed failure-mode catalog, the scoring and
 the fixes. This skill drives the CLI, reads what it returns, and decides only what
-that result supports (step 2). The catalog is a **closed list**: a symptom that
-matches no known mode goes upstream, never guessed at.
+that result supports (step 2). It holds no copy of the catalog: ask the CLI, whose
+`rocm fix --json` lists every entry and whose `rocm diagnose` says what applies to
+this host. The catalog is a **closed list**: a symptom that matches no known mode
+goes upstream, never guessed at.
 
 ## Scope gate — check before anything else
 
@@ -223,8 +225,7 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
      the CLI do.
    - An entry that scores below `min_score_for_match` on purpose and never sets
      `has_match` is **advice**, not a cause: `fix-22-display-driver-old` is one, and
-     the Failure mode cell of [reference.md](reference.md)'s catalog table says
-     which entries are advice only.
+     its `fix.summary` says so.
    - `out_of_scope` — set only when the host's platform family has no catalog
      entries at all, and then `matched` is empty.
    - `python_environment` — null unless `--python` named an environment; else the
@@ -329,10 +330,6 @@ are guesses, and a guess presented as a fact is the failure this check prevents.
    - `diagnose-only` — names the problem, says there is no reliable fix, and
      changes nothing.
 
-   [reference.md](reference.md)'s table marks the entries that are not print-only.
-   The other 29 are **print-only** on every host (bootloader, kernel, reinstall,
-   Windows driver, …): the CLI never performs those.
-
    To apply an `auto` fix, or a `needs-argument` fix with its argument, go in this
    order. For a `needs-argument` fix, add the argument (`--device-index N` for
    `fix-9-igpu-dgpu`) to both commands: without it each exits 0 having changed
@@ -414,7 +411,7 @@ that command; a torch fault found there is diagnosed like any other.
 
 ## vLLM startup failures
 
-Four vLLM engine failures are in the catalog. All are **print-only**: `rocm fix`
+The vLLM engine failures below carry the `print-only` class (step 3): `rocm fix`
 prints the plan and the user runs it. Say so first, in one short sentence at the
 start of the reply, before relaying a multi-step plan.
 
@@ -511,7 +508,8 @@ run there. Do not route that user to an issue tracker, whatever else matched; st
   printed names ([A fix the CLI already named](reference.md#a-fix-the-cli-already-named)); new
   failure modes are added to the CLI catalog, not improvised here.
 
-Read [reference.md](reference.md) before telling the user which platforms a fix id
-applies to, before reading the `model` object from `rocm diagnose --model`, before
-handing over a PyTorch or llama.cpp tracker, whenever the CLI's own output carries
-an `apply with: rocm fix <fix-id>` line, and for the full closed catalog.
+Read [reference.md](reference.md) before reading the `model` object from
+`rocm diagnose --model`, before handing over a PyTorch or llama.cpp tracker, and
+whenever the CLI's own output carries an `apply with: rocm fix <fix-id>` line. To
+tell the user which platforms a fix id applies to, read its `platforms` from
+`rocm fix --json`.

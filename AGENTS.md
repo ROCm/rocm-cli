@@ -264,9 +264,6 @@ test above applies to them as to any copy.
 
 The examples are not the full list:
 
-- the [reference.md](skills/rocm-doctor/reference.md) table and the
-  [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
-  fixture bullet describes: they stay until ROCMAI-1822 decides on them
 - the tests in [cli.rs](apps/rocm/src/cli.rs),
   [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
   [service_control.rs](apps/rocm/src/service_control.rs) and
@@ -393,20 +390,19 @@ on two counts, and both change how you edit it:
   tracks `main` here. So edit it here, and never edit the `amd/skills` copy directly — the next
   update from here overwrites it. [docs/skill-quality.md](docs/skill-quality.md)
   says how the copy is updated and graded.
-- **`reference.md` is an e2e fixture.** `tests/e2e-cucumber/features/rocm_doctor_skill.feature`
-  parses its closed-catalog table and compares it to what `rocm fix` reports.
-  The failure catalog itself is authoritative in [fix/catalog.rs](crates/rocm-core/src/fix/catalog.rs)
-  (the `RECIPES` list) and [diagnose.rs](crates/rocm-core/src/diagnose.rs) with
-  the modules it declares, such as [catalog.rs](crates/rocm-core/src/diagnose/catalog.rs)
-  (each mode's checker and OS scoping) — adding, renaming, or re-scoping a
-  failure mode means changing the CLI **first**, then the two docs. That feature is what
-  catches you if you forget. Some sentences in
-  [SKILL.md](skills/rocm-doctor/SKILL.md) are fixtures too: tests find them by a
-  fixed phrase and read the number or list after it. The module doc of
+- **Some sentences are test fixtures.** The failure catalog is authoritative in
+  [fix/catalog.rs](crates/rocm-core/src/fix/catalog.rs) (the `RECIPES` list) and
+  [diagnose.rs](crates/rocm-core/src/diagnose.rs) with the modules it declares,
+  such as [catalog.rs](crates/rocm-core/src/diagnose/catalog.rs) (each mode's
+  checker and OS scoping). The skill holds no copy of it and tells the agent to
+  ask the CLI, so adding, renaming, or re-scoping a failure mode changes the CLI
+  alone. Some sentences in [SKILL.md](skills/rocm-doctor/SKILL.md) are
+  fixtures: tests find them by a fixed phrase and read the number or list after
+  it. The module doc of
   [skill_reference.rs](tests/e2e-cucumber/tests/skill_reference.rs) names those
   phrases and the test that reads each, so read it before rewording one. Scenario
-  skill-07 holds the `contract_version` N that Phase 0 requires equal to the one
-  `rocm fix --json` publishes, and skill-08 holds the apply replay in the skill's
+  skill-04 holds the `contract_version` N that Phase 0 requires equal to the one
+  `rocm fix --json` publishes, and skill-05 holds the apply replay in the skill's
   `evals/` equal to what `rocm fix` prints. Raise N only after a release
   publishes that contract. The vendored copy tracks `main`, and the installer
   that Phase 0 offers installs the release channel, so an earlier raise would
@@ -420,8 +416,7 @@ on two counts, and both change how you edit it:
   addition is in a release when its pull request is in that tag's history, so
   look for its number there (`git log <tag> --grep='(#<n>)'`) and not with
   `git tag --contains`: releases are cut from `release/vX.Y.Z` by cherry-picking,
-  so the commit that merged to `main` is in no tag. §5's transitional copies
-  include the table and these sentences.
+  so the commit that merged to `main` is in no tag.
 
 Files in the folder carry no license header; [licenserc.toml](licenserc.toml)
 says why, and where the licence is stated instead.

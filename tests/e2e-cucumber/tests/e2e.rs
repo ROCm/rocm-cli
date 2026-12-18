@@ -292,7 +292,7 @@ pub struct E2eWorld {
     /// field rather than borrowing `model_name`, which means a served model and
     /// has nothing to do with a user's error report.
     pub skill_symptom: Option<String>,
-    /// The eval replay of `rocm fix` that skill-08 holds the real command to, and
+    /// The eval replay of `rocm fix` that skill-05 holds the real command to, and
     /// what the command printed. See `e2e::skill_steps`.
     pub skill_apply: Option<e2e::skill_steps::ApplyReplay>,
     /// The `therock.version` Lemonade's `backend_versions.json` held after

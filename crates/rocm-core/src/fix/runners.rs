@@ -1719,7 +1719,7 @@ mod tests {
     /// change to the runner's lines, or to the replay's, fails here, on every
     /// platform. That `act_on` prints `plan_preamble` before the runner is not
     /// tested here: both build on that one function by construction, and the
-    /// e2e scenario skill-08 (`rocm_doctor_skill.feature`) compares the real
+    /// e2e scenario skill-05 (`rocm_doctor_skill.feature`) compares the real
     /// command with the committed replay.
     #[test]
     fn the_dry_run_replay_is_the_runner_output_without_its_will_run_line() {

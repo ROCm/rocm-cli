@@ -419,74 +419,12 @@ The `.feature` file is both the spec and the test input — cucumber reads it at
 
 ## The rocm-doctor skill contract
 
-`rocm_doctor_skill.feature` is the one feature that treats a file in this repo as
-an expected value. `skills/rocm-doctor/` is a published skill: this repo is its
-source of truth, and the [`amd/skills`](https://github.com/amd/skills) catalog
-vendors it from here. The skill owns no probe, no catalog and no fixes — all of
-that ships inside the binary — so what it does own is a **contract**: which
-fix-ids exist, which ones the CLI applies
-itself, which machines each is for, which fields a diagnosis carries, which
-confidence thresholds an agent reasons about, which verdicts `examine` can
-return, where a report goes when nothing matched, and what `rocm fix` prints
-for the fix its evals replay an agent applying.
-
-`diagnose.feature` covers the same commands, so the division matters:
-
-|  | expected value lives in | catches |
-|---|---|---|
-| `diagnose.feature` | the test suite (e.g. `CATALOG_FIX_IDS`) | the **CLI** drifting |
-| `rocm_doctor_skill.feature` | [reference.md](../../skills/rocm-doctor/reference.md) (and, for `skill-07`, [SKILL.md](../../skills/rocm-doctor/SKILL.md); for `skill-08`, the skill's [eval replay](../../skills/rocm-doctor/evals/fixtures/rocm-apply-auto-fix-needs-consent/replies.json)) | the **document** drifting |
-
-Only the second can notice that a published document has gone stale, and that is
-the whole reason the feature exists. So anything already proven by
-`diagnose.feature` — that a fix for another OS is declined without writing
-anything, that the listing is complete, that a report says plainly whether a
-cause was established — stays there and is **not** restated here. If a scenario
-in this feature does not read `reference.md`, it is in the wrong file. The two
-exceptions are `skill-07`, which reads
-[SKILL.md](../../skills/rocm-doctor/SKILL.md) for the catalog contract number
-that Phase 0 requires, and `skill-08`, which reads the replay of `rocm fix` the
-skill's evals grade an agent against and compares it with the real command.
-
-Reading that document as test data is a deliberate, narrow exception to
-**Black-box only** above: the scenario steps import nothing from the rocm-cli
-codebase — a *documentation artifact* is read as test data, and that artifact is
-the thing under test. (The ordinary-`cargo test` guard
-[skill_reference.rs](tests/skill_reference.rs) does import `rocm_core`, to compare
-the names SKILL.md lists with what the CLI publishes.) `skill_steps.rs` parses the specific claims each scenario names —
-the catalog table's cells, the auto-applicable prose line, the framework-routing
-bullets, the diagnose fields and thresholds — rather than restating them as
-constants, so editing one of those in `reference.md` starts being checked with
-no code change, and every one of those parsers asserts it found something — a
-heading it depends on being reworded upstream must fail loudly rather than
-quietly reduce an assertion to a no-op. Free-standing prose outside those
-spots — such as the paragraph on the unused `fix-20` number under the table —
-is not parsed, so it can drift without failing anything here.
-[skill_reference.rs](tests/skill_reference.rs) checks outside this feature the
-catalog table's vocabulary, the failure-mode count in the catalog heading,
-SKILL.md's "The other N ... print-only" count, and the exit-code, `fix` field
-and `fix.class` names SKILL.md lists. Some sentences in SKILL.md are therefore
-fixtures, found by the phrases in `e2e_cucumber::skill_anchors`
-([src/lib.rs](src/lib.rs)); skill_reference.rs's module doc says which test reads
-each, and a self-test there fails when a phrase listed in `skill_anchors::ALL` is
-missing from that doc or from SKILL.md.
-
-Two rules follow:
-
-- The catalog is authoritative in [fix/catalog.rs](../../crates/rocm-core/src/fix/catalog.rs). When one of
-  these scenarios fails, the CLI is right and the docs are what change.
-- A skill-only edit must still run this job, so `skills/**` is in the `heavy`
-  paths filter that gates the `e2e` job.
-
-No scenario asserts whether a symptom matched, in either direction — that is not
-a property this suite can hold still. The catalog scores several checkers from
-**host state alone**, with no symptom keyword involved, so a runner with `amdgpu`
-blacklisted is explained by `fix-5-amdgpu-load` whatever it is asked about; and
-on a host the catalog rules out of scope (WSL2) nothing is scored at all. An
-assertion either way would encode one runner's state.
-
-Claims about *whether* a cause was established therefore live in
-[diagnose.rs](../../crates/rocm-core/src/diagnose.rs) and the modules it
-declares, such as [catalog.rs](../../crates/rocm-core/src/diagnose/catalog.rs),
-where the `Examination` is constructed rather than probed. What this feature asserts holds on any host, so it is clean on WSL2,
-the no-GPU lane, and the GPU lanes alike.
+`rocm_doctor_skill.feature` is the one feature that treats a published document
+as the expected value: `skills/rocm-doctor/` is a skill the
+[`amd/skills`](https://github.com/amd/skills) catalog vendors from here, and the
+scenarios hold what its prose claims (what a diagnosis carries, where a report
+goes, the contract number, the replay its evals grade against) to the real
+`rocm`. The skill holds no copy of the failure catalog, so nothing here compares
+one. The header of the feature file says why it is shaped this way and how to read a
+failure, and the module doc of [skill_reference.rs](tests/skill_reference.rs)
+names the SKILL.md phrases its tests read.

@@ -254,7 +254,7 @@ pub struct DiagnoseReport {
     /// Attached by the caller, like `model`: only it knows which interpreter it
     /// handed the probe. `null` otherwise, and serialized either way, as
     /// `model` is: the rocm-doctor skill documents every top-level field it
-    /// tells an agent to read, and `rocm_doctor_skill.feature` (skill-04)
+    /// tells an agent to read, and `rocm_doctor_skill.feature` (skill-01)
     /// checks each documented field is present in `diagnose --json`.
     #[serde(default)]
     pub python_environment: Option<PythonEnvironment>,
