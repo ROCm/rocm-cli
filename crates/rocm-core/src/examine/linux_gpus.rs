@@ -7,6 +7,7 @@
 //! and APU classification they share.
 
 use super::{Examination, Gpu};
+use crate::command_capture::CommandOutcome;
 use crate::probe_exec::{MEDIUM, reported_rc, run, which};
 use std::path::Path;
 use std::time::Duration;
@@ -157,10 +158,35 @@ fn probe_gpus_lspci_with(e: &mut Examination, program: &str, timeout: Duration) 
     let capture = run(program, &["-nn", "-D"], timeout);
     if !capture.succeeded() {
         e.probe_failures
-            .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
+            .push(lspci_failure_entry(capture.outcome, timeout));
         return;
     }
+    // A run that exited 0 can still hand back a short listing. The GPUs it did
+    // list are used, and the shortfall is a note, not a failure: an entry would
+    // grade the whole examination `degraded` on a host where the list was in
+    // fact complete, as when a descendant of `lspci` merely holds its pipe.
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "lspci output may be incomplete ({why}); a GPU may be missing from the PCI list"
+        ));
+    }
     apply_lspci_gpus(e, &capture.stdout);
+}
+
+/// The `probe_failures` entry for an `lspci` run that did not exit `0`, in words
+/// that say which way it ended: a timeout is a different fact from a non-zero
+/// exit, and the entry used to call both "returned non-zero".
+fn lspci_failure_entry(outcome: CommandOutcome, timeout: Duration) -> String {
+    let how = match outcome {
+        CommandOutcome::TimedOut => format!("lspci timed out after {} s", timeout.as_secs()),
+        CommandOutcome::WaitFailed => "lspci could not be waited for".to_owned(),
+        CommandOutcome::Signaled(_) => "lspci was killed by a signal".to_owned(),
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
+            "lspci could not be started".to_owned()
+        }
+        CommandOutcome::Exited(_) => "lspci returned non-zero".to_owned(),
+    };
+    format!("{how}; PCI enumeration incomplete")
 }
 
 /// Fold an `lspci -nn -D` listing into the GPU list, against caller-supplied
@@ -3584,6 +3610,7 @@ mod fact_probe_outcome_tests {
         PrintsThenExits(i32),
         PrintsThenHangs,
         PrintsThenExitsLeavingAWriter,
+        Killed,
     }
 
     /// Plant the stand-in for `ending` that prints `text` first, and return its
@@ -3599,6 +3626,7 @@ mod fact_probe_outcome_tests {
             Ending::PrintsThenHangs => {
                 format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexec sleep 30\n")
             }
+            Ending::Killed => format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nkill -9 $$\n"),
             // A descendant that keeps writing after the program exited 0: the
             // executor stops waiting for it once its grace ends.
             Ending::PrintsThenExitsLeavingAWriter => {
@@ -3647,22 +3675,74 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
-    fn lspci_that_times_out_reads_as_one_that_returned_non_zero() {
-        // The gap this pins: nothing in the entry says the run was cut off.
+    fn lspci_that_times_out_says_so_and_does_not_say_it_returned_non_zero() {
         let e = lspci(&Ending::PrintsThenHangs);
         assert_eq!(
             e.probe_failures,
-            ["lspci returned non-zero; PCI enumeration incomplete"]
+            ["lspci timed out after 1 s; PCI enumeration incomplete"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_killed_by_a_signal_says_so() {
+        let e = lspci(&Ending::Killed);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci was killed by a signal; PCI enumeration incomplete"]
         );
     }
 
     #[test]
-    fn lspci_that_exits_zero_with_a_writer_left_behind_lists_the_gpu_and_says_nothing() {
-        // The gap this pins: the listing may be short and nothing says so.
+    fn every_way_lspci_can_fail_to_exit_zero_has_its_own_entry() {
+        let io = std::io::ErrorKind::PermissionDenied;
+        let entries: Vec<String> = [
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::SpawnFailed(io),
+            CommandOutcome::Exited(2),
+        ]
+        .into_iter()
+        .map(|outcome| lspci_failure_entry(outcome, LIMIT))
+        .collect();
+        for (i, entry) in entries.iter().enumerate() {
+            assert!(entry.ends_with("; PCI enumeration incomplete"), "{entry}");
+            assert!(
+                entries.iter().skip(i + 1).all(|other| other != entry),
+                "two endings share the entry {entry:?}"
+            );
+        }
+        assert_eq!(
+            lspci_failure_entry(CommandOutcome::NotFound, LIMIT),
+            lspci_failure_entry(CommandOutcome::SpawnFailed(io), LIMIT)
+        );
+    }
+
+    #[test]
+    fn lspci_that_exits_zero_with_a_writer_left_behind_lists_the_gpu_and_notes_the_shortfall() {
         let e = lspci(&Ending::PrintsThenExitsLeavingAWriter);
         assert_eq!(e.gpus.len(), 1, "{:#?}", e.gpus);
-        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(
+            e.probe_failures.is_empty(),
+            "a listing that holds the GPU is not a failure: {:?}",
+            e.probe_failures
+        );
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("lspci output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn lspci_that_exits_zero_with_a_whole_listing_has_no_note() {
+        let e = lspci(&Ending::PrintsThenExits(0));
+        assert_eq!(e.gpus.len(), 1, "{:#?}", e.gpus);
         assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
 
     #[test]
