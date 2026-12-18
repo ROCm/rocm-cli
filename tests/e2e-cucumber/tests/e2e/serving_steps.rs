@@ -3506,12 +3506,46 @@ async fn when_cli_reports_ready(world: &mut E2eWorld) {
     // Read readiness from the CLI's own view (`services list`), not a direct
     // endpoint poll — this is the signal a user/automation waits on before
     // sending traffic (EAI-7333 concerns exactly this signal being trustworthy).
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    //
+    // Listed until a row says `status: ready`, not once. `rocm serve` returns
+    // when the endpoint answers, but the listing reads the status the engine
+    // wrapper writes to its state file, and Lemonade writes `ready` there only
+    // after its own chat smoke test (`serve_router` in `router_serve.rs`,
+    // `record_ready` in `direct_llama.rs`). A listing taken before that showed
+    // `status: starting` on the Windows Strix Halo lane, with the Anthropic
+    // endpoint already published. The row text, not the bare word: the header
+    // line counts a `running` record as ready (`Status: 1 ready`) and reads
+    // `Status: none ready` with nothing live, and neither means a ready row.
+    let ready = list_services_until(world, |listing| listing.contains("status: ready")).await;
     assert!(
-        stdout.contains("ready"),
-        "CLI does not report any service ready:\n{stdout}"
+        ready,
+        "CLI does not report any service ready after {}s:\n{}",
+        SERVICES_LISTING_WAIT.as_secs(),
+        world.cli_output.as_deref().unwrap_or_default()
     );
-    world.cli_output = Some(stdout);
+}
+
+/// How long a step waits for `rocm services list` to show what the serving
+/// process publishes after `rocm serve` has returned.
+const SERVICES_LISTING_WAIT: Duration = Duration::from_secs(30);
+
+/// List services until `done` accepts the listing or [`SERVICES_LISTING_WAIT`]
+/// passes, keeping the last listing in `world.cli_output`. Returns whether
+/// `done` accepted it.
+async fn list_services_until(world: &mut E2eWorld, done: impl Fn(&str) -> bool) -> bool {
+    let deadline = Instant::now() + SERVICES_LISTING_WAIT;
+    loop {
+        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        let accepted = done(&stdout);
+        world.cli_output = Some(stdout);
+        if accepted {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 // ── Then ───────────────────────────────────────────────────────────
@@ -3563,20 +3597,17 @@ async fn assert_lemonade_recovery_guidance(world: &mut E2eWorld) {
 /// model, so a service the CLI already calls ready may not show it on the first
 /// listing.
 async fn listed_anthropic_endpoint(world: &mut E2eWorld) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
-        let found = stdout.lines().find_map(|line| {
-            line.trim_start()
-                .strip_prefix("anthropic endpoint: ")
-                .map(str::to_owned)
-        });
-        world.cli_output = Some(stdout);
-        if found.is_some() || Instant::now() >= deadline {
-            return found;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    list_services_until(world, |listing| anthropic_endpoint_row(listing).is_some()).await;
+    anthropic_endpoint_row(world.cli_output.as_deref().unwrap_or_default())
+}
+
+/// The URL on the first `anthropic endpoint:` row of a `services list` listing.
+fn anthropic_endpoint_row(listing: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("anthropic endpoint: ")
+            .map(str::to_owned)
+    })
 }
 
 /// What a missing `anthropic endpoint:` row has to be explained by: the
