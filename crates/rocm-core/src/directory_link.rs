@@ -162,24 +162,24 @@ mod tests {
     /// already at `link` makes `mklink /J` refuse unconditionally, on any
     /// Windows host and whichever privileges it grants, so this does not
     /// need the one trigger (`SeCreateSymbolicLinkPrivilege` denied) a unit
-    /// test cannot force. Asserted against mklink's own "already exists"
-    /// refusal wording rather than against `:` or the message's length: both
-    /// of the error's format arms interpolate `{status}`, whose `Display` on
-    /// Windows always renders as `exit code: N` — itself containing a colon
-    /// — so a check that only looks for a colon or for extra length passes
-    /// even with the whole stdout/stderr capture reverted to a bare
-    /// `{status}`-only message, and would not have caught that regression.
+    /// test cannot force. Asserted against the stable `mklink /J exited
+    /// with` prefix and the presence of captured output, not against
+    /// mklink's own refusal wording, which is localized and would not hold
+    /// on a non-English Windows host. The captured-output check cannot be a
+    /// plain "something follows the prefix": `{status}`'s own `Display` on
+    /// Windows already renders as `exit code: N`, which is non-empty with or
+    /// without any captured output. Instead this counts colons -- one from
+    /// `{status}` itself, a second only from the `: {said}` separator the
+    /// non-empty-`said` branch adds -- so two colons, with non-blank text
+    /// after the last one, can only happen if `said` actually reached the
+    /// message.
     #[cfg(windows)]
     #[test]
     fn plant_directory_junction_reports_what_mklink_said() {
-        let dir = std::env::temp_dir().join(format!(
-            "rocm-core-directory-link-test-{}-{}",
-            std::process::id(),
-            crate::unix_time_millis()
-        ));
-        let target = dir.join("target");
+        let root = crate::test_scratch::TestRoot::new("directory-link-mklink-said");
+        let target = root.path().join("target");
         std::fs::create_dir_all(&target).unwrap();
-        let link = dir.join("link");
+        let link = root.path().join("link");
         // Already a plain file, not absent and not a directory: `mklink /J`
         // refuses rather than creating the junction, regardless of host
         // privilege, with Windows' own "Cannot create a file when that file
@@ -188,11 +188,15 @@ mod tests {
 
         let error = plant_directory_junction(&target, &link).unwrap_err();
         let message = error.to_string();
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert!(message.starts_with("mklink /J exited with"), "{message}");
         assert!(
-            message.to_lowercase().contains("already exists"),
+            message.matches(':').count() >= 2,
+            "expected both the exit status's own colon and the captured-output \
+             separator's: {message}"
+        );
+        assert!(
+            !message.rsplit(':').next().unwrap_or("").trim().is_empty(),
             "mklink's own diagnostic text was not captured and folded into the error: {message}"
         );
     }

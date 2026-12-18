@@ -17,36 +17,25 @@ use std::io;
 /// symlink on Unix, but on Windows it is `DeleteFileW`, which rejects a
 /// directory symlink or junction — those need `remove_dir`
 /// (`RemoveDirectoryW`) instead, and it removes only the link itself rather
-/// than recursing into the target. Trying the common case first rather than
-/// branching on OS means a double failure is possible, and on Unix the kept
-/// error is almost always the real one: `remove_file` only reaches the
-/// fallback on a genuine failure (permission, a missing parent), and
-/// `remove_dir`'s second failure is usually just "not a directory" once the
-/// first has already failed. On Windows, where the fallback exists at all
-/// because `DeleteFileW` structurally rejects a directory symlink or
-/// junction, a double failure instead surfaces that structural rejection
-/// rather than whatever really stopped `remove_dir` (a sharing violation,
-/// say) — a real, narrower tradeoff than the Unix case, accepted here for one
-/// error from one call rather than combining both the way
-/// `rocm_core::directory_link::combine_symlink_and_junction_errors` does for
-/// its own double failure (that one is test-support for a fixture still being
-/// planted, not a real removal already underway).
+/// than recursing into the target.
 ///
-/// Kept generic over two closures rather than inlined at either call site so
-/// a unit test can drive it with synthetic, distinguishable errors
+/// Keeping `first`'s error on a double failure is almost always right on
+/// Unix (`remove_dir`'s second failure is usually just "not a directory"
+/// once the first has already failed), and a real, narrower tradeoff on
+/// Windows: a double failure there surfaces `DeleteFileW`'s structural
+/// rejection of the link rather than whatever really stopped `remove_dir`
+/// (a sharing violation, say). Accepted here for one error from one call,
+/// unlike `rocm_core::directory_link::combine_symlink_and_junction_errors`,
+/// which combines both sides of its own double failure (that one is
+/// test-support for a fixture still being planted, not a real removal
+/// already underway).
+///
+/// Kept generic over two closures, rather than inlined at either call site,
+/// so a unit test can drive it with synthetic, distinguishable errors
 /// (`double_failure_keeps_the_first_error`) instead of forcing a double
-/// failure on a real filesystem: one common way to force one — a parent
-/// directory with no write permission — denies `first`'s syscall (`unlink`)
-/// and `fallback`'s (`rmdir`) alike, with the identical
-/// `EACCES`/`PermissionDenied` (both need write and execute permission on the
-/// parent directory, per POSIX), so a test that forced the double failure
-/// that way could not tell a correct result from the bug it exists to catch
-/// (swapping which side's error survives). `directory_link`'s own module doc
-/// describes an analogous testability gap for a different reason — revoking
-/// `SeCreateSymbolicLinkPrivilege` from a test process "is not something
-/// `std` exposes" — and solves it the same way:
-/// `combine_symlink_and_junction_errors` is a pure helper its own test drives
-/// with synthetic errors rather than a real privilege-denied host.
+/// failure on a real filesystem, where the common way to force one yields
+/// the same `PermissionDenied` from both closures and could not tell a
+/// correct result from the bug it exists to catch.
 pub(crate) fn first_then_on_failure(
     first: impl FnOnce() -> io::Result<()>,
     fallback: impl FnOnce() -> io::Result<()>,

@@ -2770,7 +2770,7 @@ mod tests {
     // user's, and on Windows the temp folder is itself inside `C:\\Users\\<runner>`,
     // where everything outside the sandbox home counts as another user's home.
     #[cfg(unix)]
-    fn a_link_root_outside_home_is_removed_without_a_marker() {
+    fn a_link_root_outside_home_is_planned_without_a_marker() {
         let root = sandbox("link-outside-home-no-marker");
         let home = root.join("users").join("home");
         let target = root.join("elsewhere-target");
