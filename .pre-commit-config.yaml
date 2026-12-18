@@ -344,7 +344,16 @@ repos:
         # rather than merely reported.
         entry: cargo xtask catalog
         language: system
-        files: '^(crates/rocm-core/src/fix\.rs|crates/rocm-core/src/fix/.*|xtask/.*|doctor-catalog\.json)$'
+        # What decides the manifest is the catalog in rocm-core (`fix.rs` and
+        # `fix/`, where `catalog_manifest_json` lives, plus the few constants
+        # `fix/catalog.rs` takes from `windows_driver.rs` and `diagnose/linux.rs`)
+        # and `xtask/src/catalog.rs`, which only renders that and writes
+        # `doctor-catalog.json`. Nothing else under `xtask/` decides what is
+        # rendered, and listing all of `xtask/` made every xtask edit rebuild the
+        # full `cargo xtask` here. CI checks the catalog on every Rust change (see
+        # the catalog step in `.github/workflows/ci.yml`), so a trigger missed
+        # here is still caught there.
+        files: '^(crates/rocm-core/src/fix\.rs|crates/rocm-core/src/fix/.*|crates/rocm-core/src/windows_driver\.rs|crates/rocm-core/src/diagnose/linux\.rs|xtask/src/catalog\.rs|doctor-catalog\.json)$'
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
