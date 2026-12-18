@@ -1732,7 +1732,8 @@ jobs:
           args: --config lychee.toml './**/*.md'
           fail: true
           # Explicit, so an action bump can't silently drift from the version
-          # CONTRIBUTING.md pins for the local `lychee` prek hook — bump both.
+          # `LYCHEE_VERSION` in xtask/src/lychee.rs pins for the local `lychee`
+          # prek hook; `pinned_version_matches_ci` there fails if they differ.
           lycheeVersion: v0.24.2
 
   docs-build:

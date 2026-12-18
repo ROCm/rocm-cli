@@ -113,7 +113,8 @@ repos:
 
   # Markdown links: mirrors the `docs-links` CI job, the only check that a
   # relative link (e.g. a docs/architecture.md path citation) still resolves.
-  # Optional: lychee, pinned version documented in CONTRIBUTING.md. When it is
+  # Optional: lychee, at the version `LYCHEE_VERSION` in xtask/src/lychee.rs
+  # pins (its output names the install command). When it is
   # not installed the hook warns and passes, so a missing tool never blocks a
   # commit; `docs-links` stays the hard gate. See xtask/src/lychee.rs for why
   # it walks `.` rather than using CI's glob.
@@ -257,8 +258,8 @@ repos:
       - id: powershell-script-analyzer
         name: PSScriptAnalyzer
         # Lints every .ps1 with PSScriptAnalyzer, which also covers syntax (a file
-        # that fails to parse is reported as a ParseError). CONTRIBUTING.md says
-        # when it skips instead.
+        # that fails to parse is reported as a ParseError). `run` in
+        # xtask/src/powershell.rs says when it skips instead.
         # On CI the dedicated `powershell-lint` job runs this under both editions.
         entry: cargo xtask powershell-lint
         language: system
