@@ -1464,10 +1464,7 @@ mod empty_probe_note_tests {
 /// interpreter through the real executor.
 #[cfg(test)]
 mod cut_short_probe_tests {
-    use super::{
-        CommandCapture, CommandOutcome, FrameworkInterpreter, FrameworkProbe, InterpreterOrigin,
-        probe_framework, record_llama_cpp_probe, record_pytorch_probe,
-    };
+    use super::{CommandCapture, CommandOutcome, record_llama_cpp_probe, record_pytorch_probe};
     use crate::examine::Examination;
 
     const WHOLE_JSON: &str =
@@ -1621,6 +1618,7 @@ mod cut_short_probe_tests {
     #[test]
     #[cfg(unix)]
     fn an_interpreter_that_exits_zero_and_leaves_a_writer_is_described_and_the_note_says_so() {
+        use super::{FrameworkInterpreter, FrameworkProbe, InterpreterOrigin, probe_framework};
         use crate::fake_executable::write_fake_executable;
 
         let dir = tempfile::tempdir().expect("temp dir");
