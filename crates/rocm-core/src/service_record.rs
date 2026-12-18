@@ -260,6 +260,39 @@ impl std::fmt::Display for ManagedServiceNotFound {
 
 impl std::error::Error for ManagedServiceNotFound {}
 
+/// Starts a service's log over and opens it, in append mode, for the engine
+/// child to write its output through.
+///
+/// Append mode is what lets [`append_to_service_log`] share the file with a live
+/// child: a handle without `O_APPEND` keeps its own offset, so the child's next
+/// write lands on top of whatever was appended meanwhile. Every engine that
+/// hands its child the service log opens it this way.
+pub fn start_service_log(log_path: &std::path::Path) -> std::io::Result<fs::File> {
+    fs::File::create(log_path)?;
+    fs::OpenOptions::new().append(true).open(log_path)
+}
+
+/// Appends `line` to a service's log, so a note about the service sits in the
+/// file its engine writes to, in order with the engine's own output.
+///
+/// In order only with an engine that writes through an append-mode handle, as
+/// [`start_service_log`] opens one: the engine's offset would otherwise move
+/// independently of the note.
+///
+/// Best-effort: a log that cannot be written to is skipped, because the stop or
+/// the exit being noted must not change on its own bookkeeping. A log that does
+/// not exist is not created: every service that ever ran has one, so its absence
+/// means the service never started, and a note must not make a log for it. The
+/// line and its newline go out in one write, so an engine writing at the same
+/// moment cannot land between them.
+pub fn append_to_service_log(log_path: &std::path::Path, line: &str) {
+    use std::io::Write as _;
+
+    if let Ok(mut log) = fs::OpenOptions::new().append(true).open(log_path) {
+        let _ = log.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
 impl ManagedServiceRecord {
     /// Read and parse the record for `service_id` exactly as it is on disk.
     ///
@@ -716,6 +749,39 @@ impl ManagedServiceRecord {
     #[must_use]
     pub fn blocks_port(&self, port: u16) -> bool {
         self.is_live() && self.port == port
+    }
+
+    /// Appends one line to the service's own log saying that a stop of it was
+    /// asked for, and by which program.
+    ///
+    /// The request is otherwise written only to the manifest
+    /// (`stop_requested_unix_ms`), which a service log alone never shows. An
+    /// engine that is gone shortly after it reported ready is then ambiguous:
+    /// it may have crashed, been killed, or been stopped on purpose, and a
+    /// reader holding only the log tail cannot tell the last from the others.
+    /// With this line the stop is in the same file as the engine's own output,
+    /// in order with it where the engine writes through an append-mode handle
+    /// (see [`start_service_log`]).
+    ///
+    /// `requester` names the program asking (`rocm`, `rocmd`). Nothing else
+    /// about the caller is written: its command line can carry values that do
+    /// not belong in a log.
+    ///
+    /// Does nothing when no stop request is recorded on `self`, so the line
+    /// cannot claim a request the manifest does not carry. Written through
+    /// [`append_to_service_log`], so a log that is not there is not created.
+    pub fn note_stop_requested_in_log(&self, requester: &str) {
+        let Some(requested_at) = self.stop_requested_unix_ms else {
+            return;
+        };
+        append_to_service_log(
+            &self.log_path,
+            &format!(
+                "rocm: stop of service {} requested by {requester} (pid {}) at unix_ms={requested_at}",
+                self.service_id,
+                std::process::id()
+            ),
+        );
     }
 
     fn with_storage_paths(&self) -> Self {
@@ -1670,5 +1736,127 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// A record whose service log folder exists, so a note can land in it.
+    fn record_with_log_folder(name: &str) -> (crate::test_scratch::TestRoot, ManagedServiceRecord) {
+        let (root, paths) = temp_app_paths(name);
+        let record = ManagedServiceRecord::new(
+            &paths,
+            "svc-note",
+            "vllm",
+            "model",
+            "Org/model",
+            "127.0.0.1",
+            11435,
+            "managed",
+            1,
+            None,
+            None,
+            None,
+        );
+        fs::create_dir_all(record.log_path.parent().expect("log path has a parent"))
+            .expect("create the log folder");
+        (root, record)
+    }
+
+    #[test]
+    fn a_requested_stop_is_noted_in_the_service_log_after_the_engines_own_output() {
+        let (_root, mut record) = record_with_log_folder("stop-note-appends");
+        fs::write(&record.log_path, "engine output\n").expect("write the engine's output");
+        record.stop_requested_unix_ms = Some(1_700_000_000_123);
+
+        record.note_stop_requested_in_log("rocm");
+
+        let log = fs::read_to_string(&record.log_path).expect("read the log");
+        let mut lines = log.lines();
+        assert_eq!(lines.next(), Some("engine output"), "{log}");
+        let note = lines.next().expect("the note is a line of its own");
+        assert_eq!(lines.next(), None, "one note, one line: {log}");
+        assert!(note.contains("service svc-note"), "{note}");
+        assert!(note.contains("requested by rocm"), "{note}");
+        assert!(
+            note.contains(&format!("pid {}", std::process::id())),
+            "{note}"
+        );
+        assert!(note.ends_with("unix_ms=1700000000123"), "{note}");
+    }
+
+    #[test]
+    fn a_stop_note_does_not_create_a_log_for_a_service_that_never_wrote_one() {
+        let (_root, mut record) = record_with_log_folder("stop-note-creates-nothing");
+        assert!(!record.log_path.exists(), "premise: no log yet");
+        record.stop_requested_unix_ms = Some(1);
+
+        record.note_stop_requested_in_log("rocmd");
+
+        assert!(
+            !record.log_path.exists(),
+            "a service with no log never started, and a note must not make one"
+        );
+    }
+
+    #[test]
+    fn no_stop_note_is_written_for_a_record_that_carries_no_stop_request() {
+        let (_root, record) = record_with_log_folder("stop-note-needs-a-request");
+        assert_eq!(record.stop_requested_unix_ms, None, "premise");
+        // A log that exists, so only the missing request can keep the note out:
+        // a note for a log that is not there is skipped whatever the record says.
+        fs::write(&record.log_path, "").expect("plant an empty log");
+
+        record.note_stop_requested_in_log("rocm");
+
+        assert_eq!(
+            fs::read_to_string(&record.log_path).expect("read the log"),
+            "",
+            "a note would claim a request the manifest does not carry"
+        );
+    }
+
+    /// The engine's child writes through its own handle while the note is appended
+    /// through another, as in a stop of a live server. Opened by
+    /// [`start_service_log`], the child's next write lands after the note; opened
+    /// without `O_APPEND` it lands on top of it.
+    #[test]
+    fn a_note_appended_beside_a_live_engine_handle_survives_its_next_write() {
+        use std::io::Write as _;
+
+        let (_root, mut record) = record_with_log_folder("stop-note-beside-live-writer");
+        record.stop_requested_unix_ms = Some(1);
+        let mut engine = start_service_log(&record.log_path).expect("start the log");
+        writeln!(engine, "engine: serving").expect("engine writes");
+
+        record.note_stop_requested_in_log("rocm");
+        writeln!(engine, "engine: shutting down").expect("engine writes again");
+
+        let log = fs::read_to_string(&record.log_path).expect("read the log");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert_eq!(lines[0], "engine: serving", "{log}");
+        assert!(
+            lines[1].contains("stop of service svc-note requested by rocm"),
+            "{log}"
+        );
+        assert_eq!(lines[2], "engine: shutting down", "{log}");
+    }
+
+    #[test]
+    fn starting_a_service_log_empties_what_an_earlier_run_left() {
+        let (_root, record) = record_with_log_folder("start-log-empties");
+        fs::write(&record.log_path, "an earlier run\n").expect("plant an old log");
+
+        let _engine = start_service_log(&record.log_path).expect("start the log");
+
+        assert_eq!(fs::read_to_string(&record.log_path).expect("read"), "");
+    }
+
+    #[test]
+    fn a_stop_note_that_cannot_be_written_is_skipped() {
+        let (_root, mut record) = record_with_log_folder("stop-note-unwritable");
+        record.stop_requested_unix_ms = Some(1);
+        // A directory where the log should be: opening it for append fails.
+        fs::create_dir(&record.log_path).expect("plant a directory at the log path");
+        record.note_stop_requested_in_log("rocm");
+        assert!(record.log_path.is_dir(), "left as it was");
     }
 }

@@ -70,6 +70,9 @@ pub(crate) fn stop_managed_service_via(
     let requested_at = rocm_core::unix_time_millis();
     stopping.stop_requested_unix_ms = Some(requested_at);
     stopping.write()?;
+    // Also in the service log, where the engine's own output is: the manifest
+    // alone never reaches a reader of that log tail.
+    stopping.note_stop_requested_in_log("rocmd");
     // Ask the engine to stop before signalling recorded PIDs. Lemonade is
     // skipped: `rocm services stop` unloads its model over HTTP rather than
     // sending it an engine `Stop`, and this path has never touched it. For a
