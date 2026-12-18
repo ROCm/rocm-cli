@@ -375,6 +375,12 @@ fn parse_sha256_sidecar(path: &Path) -> Result<(String, Option<String>)> {
     }
     let text = String::from_utf8(read_file(path)?)
         .map_err(|_| anyhow!("checksum sidecar is not UTF-8 text: {}", path.display()))?;
+    parse_sha256_sidecar_text(&text, path)
+}
+
+/// What [`parse_sha256_sidecar`] does with the text it read. `path` only names the
+/// sidecar in a message, so a test can run the whole split on a string.
+fn parse_sha256_sidecar_text(text: &str, path: &Path) -> Result<(String, Option<String>)> {
     let Some(first) = text
         .split(is_python_line_break)
         .map(|line| line.trim_matches(is_python_space))
@@ -1471,16 +1477,18 @@ mod tests {
     fn the_environment_and_the_sidecar_strip_the_same_whitespace() {
         // One function decides what space is for both: a character that separates the
         // words of a sidecar line also strips off a flag, and no other does.
-        let dir = tempfile::tempdir().expect("scratch");
-        let sidecar = dir.path().join("a.tar.gz.sha256");
+        // The text goes straight to the split rather than through a file: a write and
+        // a read for each of 65,536 code points made this the slowest test in xtask.
+        // `a_sidecar_is_split_into_lines_and_words_as_python_splits_it` below still
+        // reads real files.
+        let sidecar = Path::new("a.tar.gz.sha256");
         let digest = "a".repeat(64);
         for code in 0..=0xffff_u32 {
             let Some(ch) = char::from_u32(code) else {
                 continue;
             };
-            fs::write(&sidecar, format!("{digest}{ch}name.zip\n")).expect("sidecar");
             let separates = matches!(
-                parse_sha256_sidecar(&sidecar),
+                parse_sha256_sidecar_text(&format!("{digest}{ch}name.zip\n"), sidecar),
                 Ok((_, Some(name))) if name == "name.zip"
             );
             let env = env_of(&[("X", &format!("{ch}1{ch}"))]);
