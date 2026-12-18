@@ -196,10 +196,9 @@ given two minutes to finish.
 
 ### Tools
 
-Ten of the tools below run a `rocm` command, and they currently fail when the
-server is started as the standalone `rocmd`. See
-[the known issue](#known-issue-tools-that-run-a-rocm-command) before relying on
-them.
+Ten of the tools below run a `rocm` command. When the server is started as the
+standalone `rocmd`, it runs them through the `rocm` installed in the same
+folder; see [tools that run a `rocm` command](#tools-that-run-a-rocm-command).
 
 Eleven tools only read:
 
@@ -266,17 +265,17 @@ confirmation is the client's job. Configure your client to ask you before every
 call to a tool whose `readOnlyHint` is false, and connect only clients you trust
 to do so.
 
-### Known issue: tools that run a `rocm` command
+### Tools that run a `rocm` command
 
 Ten of the tools run a `rocm` command: `examine`, `natural_language_plan`,
 `rocm_command`, `update_check`, `install_sdk_dry_run`, `install_sdk`,
 `install_engine`, `launch_server`, `watcher_enable`, and `watcher_disable`. When
-the server is started as the standalone `rocmd`, each of these fails with
-`error: unrecognized subcommand`, because `rocmd` runs the command through
-itself instead of through `rocm`. This happens with `rocmd` installed next to
-`rocm`.
+the server is started as the standalone `rocmd`, it runs the command through
+the `rocm` installed in the same folder as `rocmd`. Keep the two binaries
+together: with no `rocm` there, the tool answers with an error that names the
+file it looked for.
 
-The other seven tools do not run `rocm` and work: `bridge_snapshot`,
+The other seven tools do not run `rocm`: `bridge_snapshot`,
 `gpu_snapshot`, `engines`, `services`, `service_logs`, `automations`, and
 `stop_server`.
 

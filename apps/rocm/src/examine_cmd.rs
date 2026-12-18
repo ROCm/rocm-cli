@@ -18,7 +18,7 @@
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
 
-use crate::examine_report_text::{examine_concise_report, examine_human_report};
+use crate::examine_report_text::{examine_concise_report, examine_human_report, next_step_line};
 use crate::runtimes_cmd::{current_runtime_manifest, setup_runtime_paths};
 use crate::therock;
 
@@ -136,6 +136,10 @@ pub(crate) fn examine(
         // Informational platform guidance for humans (the verdict is also in
         // the `status` field for `--json` consumers).
         println!("\n{}", rocm_core::WSL_PLATFORM_NOTE);
+    }
+    // Last, after the note, so the report ends on the command to run next.
+    if let Some(line) = next_step_line(&summary) {
+        println!("\n{line}");
     }
     Ok(())
 }

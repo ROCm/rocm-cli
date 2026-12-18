@@ -135,7 +135,7 @@ Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforc
 
 The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`. `docs/architecture.md` has the details.
 
-Copies of a helper function are checked by `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. AGENTS.md section 6 says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
+Copies of a helper function are checked by `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. The module doc of `xtask/src/duplicate_helpers.rs` says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
 
 Every production source file, meaning a `.rs` file under `apps/*/src`, `crates/*/src` or `engines/*/src`, must have an entry in `docs/architecture.md`. So must every `.rs` file under `xtask/src`, `tests/e2e-cucumber/src` and `tests/e2e-cucumber/tests`. Out of scope are `build.rs` files and the `tests/` and `examples/` trees of the product crates. Test-only helpers (`test_support.rs`, `test_env.rs`, `*_proptests.rs`, `*_props.rs`, `*_properties.rs`) of those product crates need no entry; the `xtask` and `tests/e2e-cucumber` trees have no such exemption.
 
@@ -190,7 +190,7 @@ See [Commit signatures](https://github.com/ROCm/rocm-cli/blob/main/docs/commit-s
 
 ### Commit messages are public history
 
-Pull requests are normally squash-merged, and by default the squash commit's message is built from the messages of the branch's commits; rebase-merge is also enabled, and lands each commit with its own message. Either way, once merged the messages are public history that is not rewritten, so commit messages are reviewed for accuracy on the same footing as the diff: each describes what its own commit does in words still true at the branch head, and one whose words a later commit on the branch made misleading is corrected before the pull request merges. AGENTS.md section 5 states the rule for contributors and section 11 for reviewers.
+Once a pull request merges, its commit messages are public history that is not rewritten, so they are reviewed for accuracy on the same footing as the diff. AGENTS.md section 5 states the rule for contributors and section 11 for reviewers.
 
 ### What reviewers look for
 
@@ -200,13 +200,8 @@ Reviewers look for the following:
 - No secrets, credentials, or internal hostnames in committed files
 - Third-party dependencies recorded in `Cargo.lock`
 - License headers on new source files (see `licenserc.toml`)
-- Comments and documentation a pull request adds or changes that state how the code behaves are checked against that code, and one that is the reason for a decision names the file and the function, constant or test that makes it true, as AGENTS.md section 3 states
-- A fix, guard or hardening applied at one place is checked against the other sites that share its defect, as AGENTS.md section 3 states
-- A helper a pull request adds was checked against existing ones: none already does the same job, and it is not a copy of one, as AGENTS.md section 6 states
-- What a pull request adds to `README.md` or a page under `docs/rocm-docs/` keeps to the audience AGENTS.md section 5 states: words a user would use, with no source symbol names and no changelog wording
-- A blocking objection resting on a timing, ordering, concurrency or "this cannot happen" argument names the mechanism it assumes and where that mechanism is defined, and one whose mechanism cannot be located is raised as a question instead, as AGENTS.md section 11 states
-- A revision answering review feedback is re-reviewed as a whole change, and a commit in it that answers the feedback widens no documented user-facing option's meaning or authority, as AGENTS.md section 11 states
-- An existing end-to-end scenario moved out of an e2e run that gates a merge (for example by a tag) is reviewed like deleting the scenario, as AGENTS.md section 8 states
+
+Reviewers also apply the rules in AGENTS.md section 11, and section 8 for a scenario moved out of an e2e run that gates a merge. The pre-flight checklist in section 13 points at the section that owns each of its items.
 
 ## Reporting security issues
 

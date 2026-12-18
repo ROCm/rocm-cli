@@ -55,6 +55,11 @@
       "symptom": "rocm serve --engine lemonade fails to load my model"
     },
     {
+      "id": "rocm-engine-named-fix-is-not-routed-upstream",
+      "cli": "current",
+      "symptom": "Lemonade's vulkan llama.cpp backend will not run: `/home/me/.rocm/lemonade/bin/llamacpp/vulkan/llama-server --version` -- it was started and ended with signal: 11 (SIGSEGV)"
+    },
+    {
       "id": "rocm-ollama-routes-upstream",
       "cli": "current",
       "symptom": "Ollama crashes while loading a model onto my AMD GPU"

@@ -73,6 +73,19 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// Both text reports end with a `Next step:` line naming the command to run
+    /// next for this machine, for example `rocm diagnose` when the GPU is not
+    /// visible yet (including a WSL host whose driver path is not ready) or
+    /// `rocm install sdk` when it is and no matching SDK is installed. It is
+    /// left out where no `rocm` command applies, such as a GPU with no Vulkan
+    /// driver found, or one the probe could not confirm.
+    ///
+    /// A ROCm install counts whether or not the CLI set it up: one under
+    /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
+    /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report
+    /// names as installed from the distribution. The CLI leaves both alone and
+    /// offers its own managed install beside them.
+    ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,
     /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
@@ -121,6 +134,10 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// It reads the same ROCm install `rocm examine` reports, so a ROCm Core
+    /// package a distribution installed from its own packages counts as
+    /// installed here too.
     ///
     /// On Linux it also sizes an integrated GPU's share of system memory
     /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
@@ -400,6 +417,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -725,11 +746,12 @@ rocm serve qwen --verbose --device gpu_required")]
         /// (vLLM and AIM after 5 minutes by default, raised with
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
         /// a vLLM engine that logs a fatal error while starting gives up within
-        /// seconds of that line instead, but this wait checks that the server is
-        /// still running only between its 45-second readiness passes, so the
-        /// failure can arrive up to about 45 seconds later; it names that line,
-        /// except for a server an earlier `rocm serve` launched, which it names
-        /// no cause for),
+        /// seconds of that line, tears down its server and records the
+        /// failure instead; this wait checks that the server is still
+        /// running on every poll, so it notices on its next poll rather than
+        /// up to a further readiness pass. It names that line, except for a
+        /// server an earlier `rocm serve` launched, which it names no cause
+        /// for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
@@ -2705,6 +2727,88 @@ mod tests {
             }) => assert!(devel, "--devel should set the flag to true"),
             other => panic!("expected an install sdk target, got {other:?}"),
         }
+    }
+
+    /// The channel a parsed `install sdk` carries, or the clap error.
+    fn install_sdk_channel(args: &[&str]) -> Result<crate::therock::TheRockChannel, clap::Error> {
+        let argv = ["rocm", "install", "sdk"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Install {
+                target: InstallTarget::Sdk { channel, .. },
+            }) => Ok(channel),
+            other => panic!("expected an install sdk target, got {other:?}"),
+        }
+    }
+
+    /// The channel a parsed `runtimes adopt` carries, or the clap error.
+    fn adopt_channel(args: &[&str]) -> Result<Option<crate::therock::TheRockChannel>, clap::Error> {
+        let argv = ["rocm", "runtimes", "adopt", "--python", "python3"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Runtimes {
+                command: Some(RuntimesCommand::Adopt { channel, .. }),
+            }) => Ok(channel),
+            other => panic!("expected a runtimes adopt command, got {other:?}"),
+        }
+    }
+
+    /// A channel that is not one is a usage error that names every channel the
+    /// install path knows, the way `--format` already refuses a bad format, so a
+    /// script can tell a typo (exit 2) from an install that failed (exit 1). The
+    /// names listed are the install path's own variants, so a channel added there
+    /// is listed here without touching either flag.
+    #[test]
+    fn an_unknown_sdk_channel_is_a_usage_error_that_lists_the_channels() {
+        use clap::ValueEnum;
+        let error = install_sdk_channel(&["--channel", "bogus"])
+            .expect_err("a channel that is not one must be refused by the parser");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2, "a usage error exits 2, not 1");
+        let rendered = error.to_string();
+        assert!(rendered.contains("bogus"), "{rendered}");
+        for channel in crate::therock::TheRockChannel::value_variants() {
+            assert!(
+                rendered.contains(channel.as_str()),
+                "the refusal must list `{}`:\n{rendered}",
+                channel.as_str()
+            );
+        }
+
+        let error = adopt_channel(&["--channel", "bogus"])
+            .expect_err("adopt must refuse an unknown channel before probing anything");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// Every channel is accepted as typed, in any letter case (the install path
+    /// has always lowercased what it was given), and an install with no
+    /// `--channel` reads the release channel. For adopt, no flag stays no flag so
+    /// the runtime id can still name the channel.
+    #[test]
+    fn sdk_channels_parse_in_any_case_and_default_to_release() {
+        use crate::therock::TheRockChannel;
+        use clap::ValueEnum;
+        for channel in TheRockChannel::value_variants() {
+            let name = channel.as_str();
+            for spelling in [name.to_owned(), name.to_uppercase()] {
+                assert_eq!(
+                    install_sdk_channel(&["--channel", &spelling]).expect("parses"),
+                    *channel
+                );
+                assert_eq!(
+                    adopt_channel(&["--channel", &spelling]).expect("parses"),
+                    Some(*channel)
+                );
+            }
+        }
+        assert_eq!(
+            install_sdk_channel(&[]).expect("parses"),
+            TheRockChannel::Release
+        );
+        assert_eq!(adopt_channel(&[]).expect("parses"), None);
     }
 
     #[test]

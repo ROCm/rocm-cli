@@ -7,6 +7,9 @@
 //! so piped/redirected output — and stdout, which callers may still be
 //! printing a final summary to — never sees control characters.
 //!
+//! [`Spinner`] and [`AnimatedSpinner`] are not the dash-TUI's spinner, which is
+//! in `rocm-dash-tui`'s `ui/spinner.rs`; the two are not interchangeable.
+//!
 //! This module is deliberately exempt from ROCMAI-543's "user-facing output
 //! must be ASCII" rule, and the exemption is structural rather than an
 //! oversight. The mojibake that ticket reports ("ΓÇö") is the UTF-8 bytes

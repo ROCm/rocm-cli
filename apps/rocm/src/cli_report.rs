@@ -81,7 +81,9 @@ pub(crate) fn write_marked_row(
 /// limit, a note about how the value was gathered), put it in a small borrowing
 /// view struct that serializes as the value and implements this trait. Output
 /// that streams, has a different shape in each mode, or interleaves other work
-/// (side effects, audit events) with the printing stays hand-written.
+/// (side effects, audit events) with the printing stays hand-written. An
+/// existing `--json` call site that fits it (one value, one text rendering) and
+/// branches by hand moves over when a change touches it.
 pub(crate) trait JsonOrText: Serialize {
     fn render_text(&self) -> String;
 

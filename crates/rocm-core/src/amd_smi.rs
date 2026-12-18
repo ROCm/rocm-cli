@@ -567,7 +567,7 @@ fn amd_smi_json_with(
         bail!(
             "amd-smi {} failed: {}",
             args.join(" "),
-            crate::probe_exec::truncate_to_chars(
+            crate::process::truncate_to_chars(
                 crate::command_failure_detail_or_else(&output, || output.status.to_string()),
                 crate::process::MAX_QUOTED_OUTPUT_CHARS,
             )

@@ -2406,6 +2406,139 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// What `rocm services list --json` leaves out while a value is unknown is what
+    /// its `--help` and the README say it leaves out. The keys come from one list in
+    /// `rocm-core`, which a test there holds equal to the record's own skip rules;
+    /// this one holds the real output, the help text and the README paragraph to it.
+    #[test]
+    fn services_json_leaves_out_the_keys_the_help_and_the_readme_name() -> Result<()> {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let (root, paths) = test_paths("services-json-omitted");
+        paths.ensure()?;
+        ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11442,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        )
+        .write()?;
+        let output = render_services_json(&paths, true)?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let record = listed
+            .get(0)
+            .and_then(serde_json::Value::as_object)
+            .expect("one record is listed");
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(
+                !record.contains_key(key),
+                "`{key}` is left out of a record that has no value for it:\n{output}"
+            );
+        }
+
+        // The help and the README both say "six keys": a list of another length
+        // has to change that sentence with it.
+        assert_eq!(rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN.len(), 6);
+
+        let mut cli = crate::cli_command();
+        let help = cli
+            .find_subcommand_mut("services")
+            .and_then(|services| services.find_subcommand_mut("list"))
+            .expect("services list subcommand")
+            .render_long_help()
+            .to_string();
+        let help = flat(&help);
+
+        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
+        let paragraph = readme
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("`rocm services list --json` prints"))
+            .map(flat)
+            .expect("the README paragraph on `rocm services list --json`");
+
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
+            assert!(
+                paragraph.contains(&format!("`{key}`")),
+                "the README paragraph names `{key}`"
+            );
+        }
+        for text in [&help, &paragraph] {
+            assert!(text.contains("six keys"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// The help and the README say a listing can be what writes
+    /// `settled_stop_unix_ms` (a requested stop is confirmed by whichever of the
+    /// stop, a listing, `rocm dash` or the daemon sees the processes gone first)
+    /// and that `relaunch_started_unix_ms` belongs to `rocm services restart`
+    /// alone. This drives the listing: a record carrying a stop request and naming
+    /// no process gets the stamp in the output and on disk, and no relaunch stamp.
+    /// The text naming the keys is `services_json_leaves_out_the_keys_the_help_and_the_readme_name`'s.
+    #[test]
+    fn a_listing_confirms_a_requested_stop_and_never_stamps_a_relaunch() -> Result<()> {
+        let (root, paths) = test_paths("services-json-settles-stop");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-stop-requested",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11443,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        "stopped".clone_into(&mut record.status);
+        record.clear_recorded_processes();
+        record.stop_requested_unix_ms = Some(1234);
+        record.write()?;
+        assert!(record.settled_stop_unix_ms.is_none(), "premise");
+
+        let output = render_services_json(&paths, true)?;
+        let on_disk = ManagedServiceRecord::read_manifest(&paths, "svc-stop-requested")?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let listed = listed.get(0).expect("the record is listed");
+        assert_eq!(
+            listed.get("settled_stop_unix_ms"),
+            Some(&serde_json::json!(1234)),
+            "the listing carries the stamp of the stop it confirmed:\n{output}"
+        );
+        assert!(
+            listed
+                .get("stop_requested_unix_ms")
+                .is_some_and(serde_json::Value::is_null),
+            "the request itself is consumed:\n{output}"
+        );
+        assert!(
+            listed.get("relaunch_started_unix_ms").is_none(),
+            "only a restart stamps a relaunch:\n{output}"
+        );
+        assert_eq!(
+            on_disk.settled_stop_unix_ms,
+            Some(1234),
+            "the listing persisted what it confirmed"
+        );
+        Ok(())
+    }
+
     #[test]
     fn services_json_round_trips_and_applies_the_same_liveness_filter_as_the_table() -> Result<()> {
         // This JSON is a contract, not a convenience: `rocm remote` parses it
