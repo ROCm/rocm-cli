@@ -884,17 +884,22 @@ async fn serve_warns_about_slow_sdk(world: &mut E2eWorld) {
         world.cli_rc,
         Some(0),
         "the scripted engine death must fail the serve:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert!(
         stdout.contains(&format!("runtime_id: {SLOW_SDK_KEY}")),
         "the serve must have resolved the 10.2.0 runtime, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     let warning = stderr
         .lines()
         .find(|line| line.starts_with(SLOW_SDK_ADVISORY))
-        .unwrap_or_else(|| panic!("no slow-SDK warning on stderr:\n{}", combined(world)));
+        .unwrap_or_else(|| {
+            panic!(
+                "no slow-SDK warning on stderr:\n{}",
+                world.stdout_and_stderr()
+            )
+        });
     assert!(
         warning.contains("rocm install sdk --version 10.1.0")
             && warning.contains("rocm runtimes activate <runtime_key>"),
@@ -911,9 +916,9 @@ async fn activation_has_no_slow_sdk_warning(world: &mut E2eWorld) {
     let out = ok_output(world);
     assert!(out.contains("runtime activated"), "{out}");
     assert!(
-        !combined(world).contains(SLOW_SDK_ADVISORY),
+        !world.stdout_and_stderr().contains(SLOW_SDK_ADVISORY),
         "unexpected slow-SDK warning:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -1339,11 +1344,16 @@ async fn import_writes_registry_entry_only(world: &mut E2eWorld) {
 #[then("the CLI refuses because it already exists")]
 async fn import_duplicate_refused(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world).contains("already exists") && combined(world).contains("--replace"),
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world.stdout_and_stderr().contains("already exists")
+            && world.stdout_and_stderr().contains("--replace"),
         "expected a duplicate-registry error mentioning --replace, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -1367,7 +1377,7 @@ async fn listing_explains_markers(world: &mut E2eWorld) {
 
 #[then("the CLI refuses and names both runtimes")]
 async fn refuses_naming_both_twins(world: &mut E2eWorld) {
-    let out = combined(world);
+    let out = world.stdout_and_stderr();
     assert_ne!(
         world.cli_rc,
         Some(0),
@@ -1445,7 +1455,7 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
     serde_json::from_str(&out).unwrap_or_else(|error| {
         panic!(
             "stdout is not one JSON document ({error}):\n{}",
-            combined(world)
+            world.stdout_and_stderr()
         )
     })
 }
@@ -1838,12 +1848,12 @@ async fn uninstall_refused_without_yes(world: &mut E2eWorld) {
         rc,
         1,
         "expected a refusal with exit 1:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert!(
-        combined(world).contains("requires --yes"),
+        world.stdout_and_stderr().contains("requires --yes"),
         "expected a --yes-required error, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     let entry = registry_dir(world).join(format!("{FIRST_KEY}.json"));
     assert!(
@@ -2015,7 +2025,7 @@ async fn activation_refused_leaves_runtime_alone(world: &mut E2eWorld) {
         rc != 0,
         "reading the services is what fails, and it happens before either \
          write, so the activation must be refused outright:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The refusal has to tell the user what did not happen. Without the context
     // the bare read error ("failed to read ...unreadable.json") says nothing about
@@ -2025,9 +2035,9 @@ async fn activation_refused_leaves_runtime_alone(world: &mut E2eWorld) {
          not made and the previously active runtime is unchanged"
     );
     assert!(
-        combined(world).contains(&expected),
+        world.stdout_and_stderr().contains(&expected),
         "expected the refusal to say the switch was not made, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // Both files, not the printed output. The marker is what the next serve
     // resolves through, but asserting it alone would not notice the failure this
@@ -2041,7 +2051,7 @@ async fn activation_refused_leaves_runtime_alone(world: &mut E2eWorld) {
         "a refused activation must leave the previous runtime fully in place — \
          a marker naming the new runtime while the switch failed is exactly the \
          half-applied state this path exists to prevent:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert_eq!(
         config_active_runtime_key(world).as_deref(),
@@ -2049,22 +2059,28 @@ async fn activation_refused_leaves_runtime_alone(world: &mut E2eWorld) {
         "the services are read before either write, so a refusal must leave the \
          config untouched too — a config naming the new runtime while the marker \
          names the old one is the pair disagreeing:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
 #[then("the CLI refuses the restart naming rollback and the second runtime stays active")]
 async fn rollback_restart_refused_without_yes(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
+    assert!(
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
     // The `rollback` form, not the `activate` one. The hint is built from a
     // per-command string, so naming the wrong command is the one error it can
     // make — and re-running the `activate` form here would switch the runtime
     // rather than restore it.
     assert!(
-        combined(world).contains("Try: rocm runtimes rollback --restart-services --yes"),
+        world
+            .stdout_and_stderr()
+            .contains("Try: rocm runtimes rollback --restart-services --yes"),
         "expected the refusal to name the command the user actually ran, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // Refused before the switch: the guard runs above `rollback_runtime`, and
     // moving it below would roll back and then decline the restarts.
@@ -2074,28 +2090,32 @@ async fn rollback_restart_refused_without_yes(world: &mut E2eWorld) {
         SECOND_KEY,
         "a refused --restart-services rollback must leave the active runtime \
          where it was:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
 #[then("the CLI refuses the restart and the second runtime stays active")]
 async fn restart_services_refused_without_yes(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world).contains("requires --yes"),
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world.stdout_and_stderr().contains("requires --yes"),
         "expected a --yes-required error, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The runtime the user typed, not a literal `<runtime_key>`: the hint is
     // only useful if it can be pasted straight back.
     assert!(
-        combined(world).contains(&format!(
+        world.stdout_and_stderr().contains(&format!(
             "Try: rocm runtimes activate {FIRST_KEY} --restart-services --yes"
         )),
         "expected the refusal to spell out the approved command with the \
          runtime the user asked for, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The refusal is checked before anything is written, so the switch itself
     // must not have happened: a user who is told "no" must not find the runtime
@@ -2106,7 +2126,7 @@ async fn restart_services_refused_without_yes(world: &mut E2eWorld) {
         SECOND_KEY,
         "a refused --restart-services activation must leave the previously \
          active runtime in place:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -2206,21 +2226,13 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
     assert_eq!(
         rc,
         0,
         "expected success, got rc={rc}:\n{}{}",
-        combined(world),
+        world.stdout_and_stderr(),
         world
             .serve_host_state
             .as_deref()
@@ -2236,7 +2248,7 @@ async fn failed_marker_write_rolls_the_config_back(world: &mut E2eWorld) {
         rc != 0,
         "the marker write failed, so the activation did not complete and must \
          not report success:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The config is written before the marker. If the restore did not run it
     // would still name the second runtime while the marker names neither —
@@ -2246,7 +2258,7 @@ async fn failed_marker_write_rolls_the_config_back(world: &mut E2eWorld) {
         Some(FIRST_KEY),
         "a failed marker write must roll the config back to the runtime that \
          was active before it:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -2277,20 +2289,20 @@ async fn bare_yes_refused(world: &mut E2eWorld) {
     assert!(
         rc != 0,
         "`--yes` with nothing to approve must be refused, got rc=0:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert!(
-        combined(world).contains("--restart-services"),
+        world.stdout_and_stderr().contains("--restart-services"),
         "the refusal must name the flag `--yes` depends on, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The state the callers' next steps check is what proves nothing ran: a
     // refusal printed after a switch would read the same.
     assert!(
-        !combined(world).contains("runtime activated")
-            && !combined(world).contains("runtime rolled back"),
+        !world.stdout_and_stderr().contains("runtime activated")
+            && !world.stdout_and_stderr().contains("runtime rolled back"),
         "a refused command must not report a switch:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -2301,7 +2313,7 @@ async fn activation_fails_naming_unrestarted_server(world: &mut E2eWorld) {
     assert!(
         rc != 0,
         "a requested restart that did not happen must fail the command:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert!(
         out.contains("  services_restart_failed: 1"),
@@ -2321,13 +2333,13 @@ async fn activation_fails_naming_unrestarted_server(world: &mut E2eWorld) {
     // The closing error is where the exit code gets its explanation, and it must
     // not tell the user a live server is down.
     assert!(
-        combined(world).contains(&format!(
+        world.stdout_and_stderr().contains(&format!(
             "These are still serving from the runtime they recorded, and stay counted under \
              services_on_previous_runtime: {SERVICE_ID}."
         )),
         "expected the error to say the server is still serving from its recorded \
          runtime, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert!(
         !out.contains("  services_restarted:"),
@@ -2364,13 +2376,13 @@ async fn switch_kept_despite_failed_restart(world: &mut E2eWorld) {
         active_runtime_key(world),
         SECOND_KEY,
         "the runtime was switched before the restart was attempted:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     assert_eq!(
         config_active_runtime_key(world).as_deref(),
         Some(SECOND_KEY),
         "the config and the marker must agree on the switch:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 

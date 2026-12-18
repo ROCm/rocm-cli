@@ -82,6 +82,7 @@ mod sigpipe;
 pub mod step_progress;
 pub mod terminal;
 pub mod user_path;
+pub mod utf8_carry;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod directory_link;
@@ -94,6 +95,7 @@ mod test_env;
 pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
+pub mod untrusted_certificate;
 pub mod uv;
 pub mod vllm_fatal;
 pub mod vllm_oom;
@@ -310,6 +312,11 @@ pub use tensorizer_override::{
     TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
+pub use untrusted_certificate::{
+    CertificateClient, carries_untrusted_certificate_guidance, reports_untrusted_certificate,
+    untrusted_certificate_guidance, with_untrusted_certificate_guidance,
+};
+pub use utf8_carry::Utf8Carry;
 pub use uv::{
     DEFAULT_UV_TIMEOUT_SECS, DEFAULT_UV_VERSION, DependencyViolation, UV_CACHE_DIR_ENV,
     UV_CACHE_DIR_OVERRIDE_ENV, UvCacheSource, ViolationSubject, check_dependencies,

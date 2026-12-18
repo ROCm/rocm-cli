@@ -156,12 +156,16 @@ See [Remote machines](commands.md#remote-machines-preview) and
 The commands that download files follow the standard proxy variables, each also
 in lower case, and the lower-case name wins. Some requests still connect directly.
 For what is covered and what `NO_PROXY` accepts, see
-[Behind a proxy](install/installation.md#behind-a-proxy).
+[Behind a proxy](install/installation.md#behind-a-proxy). The last two rows,
+`SSL_CERT_FILE` and `UV_SYSTEM_CERTS`, are not proxy routing: they say which
+certificates to trust on a network that re-signs HTTPS traffic.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | not set | The proxy for `https://` URLs, for `http://` URLs, and for either when the specific one is not set. Only an `http://` proxy address works: an `https://` address is reported once on stderr and the request goes direct, and a `socks5://` address makes the request fail. A blank value counts as unset. |
 | `NO_PROXY` | not set | Comma-separated hosts that skip the proxy. |
+| `SSL_CERT_FILE` | not set | A PEM file of trusted root certificates, for networks that re-sign HTTPS traffic. Read by ROCm CLI's downloads and by `uv`. It replaces the certificates they trust, so it must hold the system bundle plus your organization's root. See "Behind a corporate proxy" in [ROCm installation](commands.md#rocm-installation). |
+| `UV_SYSTEM_CERTS` | not set | Set to `true` to make `uv` trust the operating system's certificate store. Read by `uv` only (`uv` 0.11 or newer; older versions read `UV_NATIVE_TLS=true`). |
 
 ## Installer variables
 

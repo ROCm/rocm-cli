@@ -29,6 +29,18 @@
 //! default on Linux) when it is not, so a scenario can tell where the CLI had it go.
 //! Unset: no folder is made.
 //!
+//! `FAKE_UV_UNTRUSTED_CERTIFICATE` — when set, `uv python install`, `uv pip
+//! install` and `uv pip compile`, the commands that reach the network, print the
+//! chain a real `uv` prints behind a proxy that re-signs HTTPS
+//! (`invalid peer certificate: UnknownIssuer`) and exit 1, unless the environment
+//! gives `uv` a way to trust that proxy: a non-empty `SSL_CERT_FILE`, or a true
+//! `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS`, as real `uv` accepts. The files and
+//! stores those name are not read. Every other command behaves as without it.
+//!
+//! `FAKE_UV_EXIT_DELAY_MS` — milliseconds to wait after writing its output and before
+//! exiting, so a scenario can look at a terminal while `uv` is still running (unset:
+//! exit at once).
+//!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
@@ -51,6 +63,15 @@ fn main() {
         writeln!(file, "{}", args.join(" "))
             .unwrap_or_else(|e| panic!("failed to write FAKE_UV_LOG {}: {e}", log.display()));
     }
+    if reaches_untrusted_certificate() {
+        eprintln!(
+            "error: Failed to fetch: `https://pypi.org/simple/rocm/`\n  \
+             Caused by: error sending request for url (https://pypi.org/simple/rocm/)\n  \
+             Caused by: client error (Connect)\n  \
+             Caused by: invalid peer certificate: UnknownIssuer"
+        );
+        exit_after_delay(1);
+    }
     if std::env::var_os("FAKE_UV_INSTALLS_PYTHON").is_some() {
         install_python();
     }
@@ -63,7 +84,44 @@ fn main() {
         }),
         Err(_) => 0,
     };
+    exit_after_delay(code);
+}
+
+/// Exit with `code` once `FAKE_UV_EXIT_DELAY_MS` has passed.
+fn exit_after_delay(code: i32) -> ! {
+    if let Ok(value) = std::env::var("FAKE_UV_EXIT_DELAY_MS") {
+        let millis: u64 = value.parse().unwrap_or_else(|e| {
+            panic!("FAKE_UV_EXIT_DELAY_MS={value:?} is not a number of milliseconds: {e}")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
     std::process::exit(code);
+}
+
+/// Whether this run is one a real `uv` would fail on an untrusted certificate: the
+/// scenario asked for it, the command makes a network request, and nothing in the
+/// environment tells `uv` which certificates to trust.
+fn reaches_untrusted_certificate() -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    let truthy = |name: &str| {
+        std::env::var(name)
+            .is_ok_and(|value| ["true", "1", "yes"].contains(&value.to_lowercase().as_str()))
+    };
+    if !set("FAKE_UV_UNTRUSTED_CERTIFICATE")
+        || set("SSL_CERT_FILE")
+        || truthy("UV_SYSTEM_CERTS")
+        || truthy("UV_NATIVE_TLS")
+    {
+        return false;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    matches!(
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["python", "install", ..] | ["pip", "install" | "compile", ..]
+    )
 }
 
 /// Do what `uv python install <version>` does on disk: put the interpreter folder
