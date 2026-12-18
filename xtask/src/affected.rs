@@ -136,26 +136,24 @@ pub fn reverse_closure(
 /// dropped by `is_ignorable` as ordinary Markdown (which would resolve to
 /// `Selection::Empty`). Each also belongs in the `rust` path filter of
 /// `.github/actions/classify-changes/action.yml`, or the rust-gated jobs do not
-/// run at all for that edit, and in the "doc an xtask test reads" sentence in
-/// `docs/testing/ci-test-selection.md`. `every_cross_crate_read_is_in_the_rust_filter`
-/// (workflow_contract.rs) checks this list against the filter, and
-/// `each_doc_an_xtask_test_reads_selects_the_whole_workspace` against that
-/// sentence and the selection. Without them the test that reads the file
-/// silently never runs:
-/// - `MANIFEST.md`: clippy runs `xtask manifest --check` against it, and it
-///   carries the cargo-about pin that
-///   `pinned_tool_versions_match_across_docs_and_workflows` (xtask) reads.
-/// - `CONTRIBUTING.md`: carries the hawkeye and cargo-about pins that same
-///   test reads.
+/// run at all for that edit. For every entry in this list,
+/// `every_cross_crate_read_is_in_the_rust_filter` (workflow_contract.rs) checks
+/// the filter and `each_doc_an_xtask_test_reads_selects_the_whole_workspace`
+/// checks the selection; both iterate the list, so neither notices an entry
+/// that was dropped. A dropped entry is caught by
+/// `every_cross_crate_read_selects_its_reader` (cross_crate_reads.rs), and only
+/// for a read it can see as a path written out at the call (`include_str!`, a
+/// manifest-relative or `repo_root().join("...")` literal), as the
+/// `MANIFEST.md` read in `manifest_downloads_contract.rs` is; a read through a
+/// const or a computed path is held in place by this list alone. With an entry
+/// missing, the test that reads the file silently never runs for an edit to it:
+/// - `MANIFEST.md`: clippy runs `xtask manifest --check` against it, and
+///   `manifest_downloads_contract` (xtask) reads it.
 /// - `tests/e2e-cucumber/README.md`: read by
 ///   `e2e_readme_lane_lists_match_the_workflows` and
 ///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
 ///   (both xtask).
-pub(crate) const XTASK_READ_DOCS: &[&str] = &[
-    "MANIFEST.md",
-    "CONTRIBUTING.md",
-    "tests/e2e-cucumber/README.md",
-];
+pub(crate) const XTASK_READ_DOCS: &[&str] = &["MANIFEST.md", "tests/e2e-cucumber/README.md"];
 
 /// True for changed files that force a full-workspace run: anything that can
 /// affect resolution, the build for every crate, CI itself, or a doc an xtask
@@ -603,19 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn select_contributing_md_forces_workspace() {
-        // CONTRIBUTING.md carries the hawkeye/cargo-about pins that
-        // pinned_tool_versions_match_across_docs_and_workflows asserts against;
-        // unlike ordinary Markdown (see select_docs_only_is_empty) it must
-        // force a full run, not resolve to `Selection::Empty`.
-        let g = graph();
-        assert_eq!(
-            select(&["CONTRIBUTING.md".to_string()], &g),
-            Selection::Workspace
-        );
-    }
-
-    #[test]
     fn select_e2e_cucumber_readme_forces_workspace() {
         // tests/e2e-cucumber/README.md is read by
         // e2e_readme_lane_lists_match_the_workflows for its lane lists and by
@@ -900,32 +885,18 @@ mod tests {
         );
     }
 
-    /// Every doc in [`XTASK_READ_DOCS`] is the one `docs/testing/ci-test-selection.md` names as "a
-    /// doc an xtask test reads", and an edit to it alone runs the whole
-    /// workspace through [`select_with_readers`], so a doc dropped from the
-    /// list (and left to `is_ignorable`) fails here.
+    /// An edit to any doc in [`XTASK_READ_DOCS`] alone runs the whole
+    /// workspace through [`select_with_readers`]. The loop visits each entry
+    /// of the list itself, so this keeps the list wired into
+    /// `forces_full_workspace`; it does not notice an entry that was dropped
+    /// from the list. That is caught by
+    /// `every_cross_crate_read_selects_its_reader` in `cross_crate_reads.rs`,
+    /// for reads written as paths at the call (see [`XTASK_READ_DOCS`]).
     #[test]
     fn each_doc_an_xtask_test_reads_selects_the_whole_workspace() {
-        let testing = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("docs/testing/ci-test-selection.md"),
-        )
-        .expect("read docs/testing/ci-test-selection.md");
-        let marker = "a doc an xtask test reads \u{2014}";
-        let start = testing.find(marker).expect("the sentence naming the docs") + marker.len();
-        let sentence = &testing[start..start + testing[start..].find(')').expect("its end")];
-        let mut named: Vec<&str> = sentence.split('`').skip(1).step_by(2).collect();
-        named.sort_unstable();
-        let mut listed = XTASK_READ_DOCS.to_vec();
-        listed.sort_unstable();
-        assert_eq!(
-            listed, named,
-            "XTASK_READ_DOCS against docs/testing/ci-test-selection.md"
-        );
-        for doc in named {
+        for doc in XTASK_READ_DOCS {
             assert_eq!(
-                select_with_readers(&[doc.to_string()], &graph()),
+                select_with_readers(&[(*doc).to_string()], &graph()),
                 Selection::Workspace,
                 "an edit to {doc} alone"
             );
