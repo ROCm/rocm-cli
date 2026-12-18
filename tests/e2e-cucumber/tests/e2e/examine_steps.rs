@@ -4273,6 +4273,32 @@ async fn assert_the_gpu_lspci_printed_is_listed(world: &mut E2eWorld) {
     );
 }
 
+#[then("the inspection notes that the PCI list may be incomplete without reporting a failure")]
+async fn assert_the_pci_list_shortfall_is_a_note_and_not_a_failure(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let strings = |key: &str| -> Vec<String> {
+        json.get(key)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let notes: Vec<String> = strings("notes")
+        .into_iter()
+        .filter(|note| note.starts_with("lspci output may be incomplete"))
+        .collect();
+    assert_eq!(notes.len(), 1, "the lspci notes: {notes:?}\n{json:#}");
+    let failures: Vec<String> = strings("probe_failures")
+        .into_iter()
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "a complete list was graded a failure: {failures:?}"
+    );
+}
+
 // ── Each GPU keeps the runtime's reading of itself, not another GPU's ──
 
 /// The two GPUs `examine-55` plants: `(PCI address, KFD location_id, KFD

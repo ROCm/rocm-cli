@@ -735,6 +735,7 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection finishes long before the background process does
     And the inspection lists the GPU that lspci printed
+    And the inspection notes that the PCI list may be incomplete without reporting a failure
 
   # A ROCm wheel ships `librocdxg.so.1` beside `libhsa-runtime64`, but the HSA
   # runtime opens `librocdxg.so`, a name the wheel does not ship, so on WSL2 it
