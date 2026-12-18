@@ -300,8 +300,8 @@ pub use service_identity::{ServiceId, generate_service_id};
 pub use service_record::{
     BACKEND_ROCM_VERSION_STATE_KEY, INFERENCE_PROBE_ATTEMPTED_STATE_KEY,
     INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound,
-    ManagedServiceRecord, SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN,
-    engine_stop_decides_confirmation,
+    ManagedServiceRecord, SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN, append_to_service_log,
+    engine_stop_decides_confirmation, start_service_log,
 };
 pub use sigpipe::with_sigpipe_ignored;
 pub use tensorizer_override::{
