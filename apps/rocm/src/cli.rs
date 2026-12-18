@@ -1293,7 +1293,13 @@ mod tests {
             FrameworkArg::Pytorch
         );
 
-        for args in [&["--framework", "skip"][..], &["--framework=llama-cpp"][..]] {
+        // `--framework auto` names the default value, and still counts as naming a
+        // framework: the refusal is keyed on the flag being given, not on its value.
+        for args in [
+            &["--framework", "skip"][..],
+            &["--framework=llama-cpp"][..],
+            &["--framework", "auto"][..],
+        ] {
             let error = parse(args).expect_err("a framework without --json is refused");
             assert_eq!(
                 error.kind(),
