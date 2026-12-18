@@ -532,7 +532,8 @@ fn serve_with_transport(
             Some((request.tailnet_port, request.remote_port)),
         );
         return Err(describe_leftovers(
-            error.context("could not record the session on this machine"),
+            RemoteSessionRecord::discard_failed_write(error)
+                .context("could not record the session on this machine"),
             &request.target,
             &leftovers,
         ));
