@@ -690,6 +690,23 @@ fn launch_managed_engine_child_locked(
     // and this is a no-op — the engine owns that bind.
     debug_assert_eq!(lease.port(), port);
     lease.release();
+    // Evidence for a vLLM engine that then fails to bind this port (#1419): what
+    // holds the port at the moment the CLI lets go of it. It travels to the vLLM
+    // adapter in the environment because that adapter starts the service log afresh
+    // and writes it as the log's first lines (`start_service_log` in
+    // `engines/vllm/src/process.rs`), and it takes a second snapshot just before it
+    // starts the server. No other engine reads the variable, so no other engine is
+    // handed it. Reading the socket tables sits between the release and the spawn
+    // and takes tens of milliseconds. This is the first-launch path; a restart and `rocmd`'s recovery
+    // respawn release their leases in `service_control.rs` and `supervise.rs` and
+    // hand over nothing.
+    #[cfg(target_os = "linux")]
+    let handover_snapshot = (engine == "vllm").then(|| {
+        rocm_core::port_sockets::port_snapshot_log_block(
+            port,
+            "after the port lease was released, before the engine spawns",
+        )
+    });
     #[cfg(windows)]
     let (child_pid, liveness) = {
         let env_values = app_path_env_var_values(paths, engine_envs_root.as_deref());
@@ -743,6 +760,10 @@ fn launch_managed_engine_child_locked(
         }
         if let Some(key_file) = endpoint_key_file.as_deref() {
             command.env(rocm_engine_protocol::ENDPOINT_API_KEY_FILE_ENV, key_file);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(snapshot) = &handover_snapshot {
+            command.env(rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV, snapshot);
         }
         #[cfg(all(test, not(windows)))]
         let hook = test_spawn_hook();
@@ -1907,15 +1928,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    /// Launches `engine` through the injected spawn, and returns the port, whether
+    /// a bind on it succeeded at the instant of the spawn, and the port snapshot
+    /// the command carried for the engine, if any.
     #[cfg(not(windows))]
-    fn launch_releases_the_leased_port_before_spawning_the_child() -> Result<()> {
+    fn launch_observing_the_spawn(engine: &str) -> Result<(u16, bool, Option<String>)> {
+        let service_id = format!("{engine}-release-before-spawn");
         // `lease.release()` must run before the child is spawned, not after,
         // or the engine is handed a port the CLI is still holding open.
         // Proven via the injected `spawn_override` seam: it asserts a fresh
         // bind on the leased port succeeds at the exact instant production
         // would spawn, which only holds if the lease was already released.
-        let (root, paths) = test_paths("launch-releases-port-before-spawn");
+        let (root, paths) = test_paths(&format!("launch-releases-port-before-spawn-{engine}"));
         paths.ensure()?;
         fs::create_dir_all(paths.services_dir())?;
 
@@ -1927,8 +1951,8 @@ mod tests {
         let lease = rocm_core::lease_loopback_port(port)?;
         let mut record = ManagedServiceRecord::new(
             &paths,
-            "lemonade-release-before-spawn",
-            "lemonade",
+            &service_id,
+            engine,
             "qwen",
             "qwen-canonical",
             "127.0.0.1",
@@ -1959,8 +1983,14 @@ mod tests {
         };
 
         let bind_succeeded = std::cell::Cell::new(false);
+        let handed_snapshot = std::cell::RefCell::new(None);
         let spawn_override: &dyn Fn(&mut ProcessCommand) -> io::Result<std::process::Child> =
-            &|_command| {
+            &|command| {
+                // The engine adapter writes this into the service log (#1419).
+                *handed_snapshot.borrow_mut() = command
+                    .get_envs()
+                    .find(|(name, _)| *name == rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV)
+                    .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
                 // Retry briefly: a sibling test's concurrent fork can hold a copy
                 // of the just-released socket until its exec closes it.
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1985,8 +2015,8 @@ mod tests {
             &paths,
             &mut record,
             lease,
-            "lemonade",
-            "lemonade-release-before-spawn",
+            engine,
+            &service_id,
             &resolve,
             "127.0.0.1",
             &resolve.device_policy,
@@ -2001,11 +2031,53 @@ mod tests {
         }
         let _ = fs::remove_dir_all(root);
 
+        result?;
+        Ok((port, bind_succeeded.get(), handed_snapshot.into_inner()))
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn launch_releases_the_leased_port_before_spawning_the_child() -> Result<()> {
+        let (_, bind_succeeded, _) = launch_observing_the_spawn("lemonade")?;
         assert!(
-            bind_succeeded.get(),
+            bind_succeeded,
             "the port must already be bindable (released) by the time the child is spawned"
         );
-        result?;
+        Ok(())
+    }
+
+    /// The vLLM adapter writes this into the service log (#1419). Taken after the
+    /// release, so this process holds nothing on the port; judged by whether *this*
+    /// process holds it, because a sibling test's concurrent fork can briefly hold
+    /// a copy of the just-released socket, which the bind check above retries for.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_vllm_launch_hands_the_adapter_the_port_snapshot_taken_after_the_release() -> Result<()> {
+        let (port, _, snapshot) = launch_observing_the_spawn("vllm")?;
+        let snapshot = snapshot.expect("a vLLM launch carries the snapshot");
+        assert!(
+            snapshot.starts_with(
+                "rocm: socket snapshot, after the port lease was released, before the engine spawns:\n"
+            ),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains(&format!("rocm: port {port}: ")),
+            "{snapshot}"
+        );
+        assert!(
+            !snapshot.contains(&format!("pid={} ", std::process::id())),
+            "the lease was still held when the snapshot was taken: {snapshot}"
+        );
+        Ok(())
+    }
+
+    /// Only the vLLM adapter reads the variable, so no other engine is handed it.
+    #[test]
+    #[cfg(not(windows))]
+    fn an_engine_other_than_vllm_is_handed_no_port_snapshot() -> Result<()> {
+        let (_, _, snapshot) = launch_observing_the_spawn("lemonade")?;
+        assert_eq!(snapshot, None);
         Ok(())
     }
 

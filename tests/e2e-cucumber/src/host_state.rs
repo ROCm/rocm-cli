@@ -207,6 +207,10 @@ fn claimed_block_note_for(block: PortBlock) -> String {
 const TIME_WAIT: &str = "TIME-WAIT";
 
 /// The state a `/proc/net/tcp` row's `st` column (hex) stands for.
+///
+/// This and `socket_address` below are a copy of the parser in
+/// `rocm_core::port_sockets`, which cannot be a dependency of this library; the test
+/// `the_rocm_core_parser_reads_the_same_rows_as_this_one` holds the two equal.
 fn tcp_state_name(code: &str) -> &'static str {
     match code {
         "01" => "ESTAB",
@@ -698,6 +702,41 @@ mod tests {
   sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000000000000000000001000000:2CEC 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 66666 1 0000000000000000 100 0 0 10 0
 ";
+
+    /// `rocm_core::port_sockets` reads the same two files for the service log and
+    /// keeps its own parser, because outside its tests this crate may not depend on
+    /// `rocm-core` (`xtask/src/crate_edges.rs`) and states are spelled the way `ss`
+    /// spells them here. This holds the two equal on the rows both read: the same
+    /// rows for each port, with the same addresses, state and inode.
+    #[test]
+    fn the_rocm_core_parser_reads_the_same_rows_as_this_one() {
+        let ports = [11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753];
+        // A row whose address is neither an IPv4 nor an IPv6 length is skipped by both.
+        let bad = format!(
+            "{}   0: 0100007F0:2CAB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n",
+            TCP.lines().next().unwrap_or_default().to_owned() + "\n"
+        );
+        for table in [TCP, TCP6, bad.as_str()] {
+            for port in ports {
+                let ours = sockets_where(table, &|p| p == port);
+                let theirs = rocm_core::port_sockets::parse_proc_net_tcp(table, port);
+                assert_eq!(
+                    ours.len(),
+                    theirs.len(),
+                    "port {port}: {ours:?} / {theirs:?}"
+                );
+                for (line, row) in ours.iter().zip(&theirs) {
+                    // This parser says `ESTAB` and `TIME-WAIT`, as `ss` does.
+                    let state = row.state.replace('_', "-").replace("ESTABLISHED", "ESTAB");
+                    assert!(
+                        line.starts_with(&format!("{state} {} peer {} ", row.local, row.remote))
+                            && line.ends_with(&format!(" inode={}", row.inode)),
+                        "{line} / {row:?}"
+                    );
+                }
+            }
+        }
+    }
 
     /// A real `ps -eo pid,ppid,stat,etimes,args` shape. Two rows are zombies of an
     /// engine that exited and was not reaped, which `ps` still prints under the
