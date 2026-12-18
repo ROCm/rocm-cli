@@ -72,6 +72,7 @@ use rocm_core::{AppPaths, daemon_binary_path};
 
 use crate::disk_usage::{Measurement, measure_path};
 use crate::managed_service_status::load_managed_services;
+use crate::remove_with_fallback::first_then_on_failure;
 use crate::{format_bytes, python_install, remote, uninstall};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1396,14 +1397,11 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
     };
     let path = path.as_path();
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        // `remove_file` unlinks a file or any symlink on Unix, but on Windows
-        // it is `DeleteFileW`, which rejects a directory symlink or junction —
-        // those need `remove_dir` (`RemoveDirectoryW`) instead, and it removes
-        // only the link itself rather than recursing into the target. Try the
-        // common case first rather than branching on OS, and keep the
-        // original error if both fail.
-        fs::remove_file(path)
-            .or_else(|error| fs::remove_dir(path).map_err(|_| error))
+        // A directory symlink or junction on Windows is removed with
+        // `remove_dir`; `first_then_on_failure`'s own doc comment covers why
+        // this is shared with `comfyui::source_swap::remove_path_io` instead
+        // of duplicated.
+        first_then_on_failure(|| fs::remove_file(path), || fs::remove_dir(path))
             .with_context(|| format!("failed to remove {}", path.display()))?;
     } else if metadata.is_dir() {
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;

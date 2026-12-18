@@ -15,12 +15,14 @@ Feature: Uninstall
   # The link scenarios that only plant and remove a link run on both
   # platforms: `remove_path` now falls back to `remove_dir` when `remove_file`
   # rejects a directory symlink or junction, the case Windows needs that Unix's
-  # `unlink` never distinguishes (ROCMAI-709). `link_directory` plants a real
-  # symlink where the runner allows it, a junction otherwise, so either lane
-  # covers both kinds of link over time; `uninstall_plan.rs`'s own
-  # `a_directory_symlink_or_junction_root_is_unlinked_not_followed` pins both
-  # kinds and both spellings together on every Windows run. uninstall-03 below
-  # is the one link scenario that stays Linux-only, for a reason of its own.
+  # `unlink` never distinguishes (ROCMAI-709). Their Windows coverage rests on
+  # a non-blocking lane (`tests/e2e-cucumber/README.md`'s job table), and
+  # `link_directory`'s own doc comment says why that lane commonly takes the
+  # junction branch rather than a real symlink. `uninstall_plan.rs`'s own
+  # `a_directory_symlink_or_junction_root_is_unlinked_not_followed` is what
+  # pins both kinds and both spellings together on every Windows run.
+  # Every link scenario here runs on both platforms unless its own comment
+  # says otherwise.
 
   @id:uninstall-trailing-slash-link-unlinks-only
   Scenario: uninstall-01 - A linked cache folder written with a trailing slash is unlinked, not emptied
@@ -417,8 +419,8 @@ Feature: Uninstall
   # its lifecycle is unit-tested in `uninstall_plan.rs`
   # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
   # spinner itself in `cli_progress.rs`.
-  # Linux only like the rest of this file: the size is platform-neutral code,
-  # but nothing here has been run on Windows, so the claim is not made there.
+  # Linux only: the size is platform-neutral code, but nothing here has been
+  # run on Windows, so the claim is not made there.
   @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
   Scenario: uninstall-29 - The review shows how much space an entry holds
     Given the config folder holds a file of two mebibytes
