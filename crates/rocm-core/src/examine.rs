@@ -33,6 +33,30 @@ mod windows;
 mod wsl;
 
 use framework::probe_framework;
+// The SVM surface is re-exported in two halves, because there are two kinds of
+// reader outside `host_env` asking two different questions of it.
+//
+// `diagnose/linux.rs`'s `svm_evidence` has a kernel-log line in hand and wants
+// to know *which* of the two faults it is. It asks `svm_log_kind`, so that the
+// lines given a reserved place in the kept window are exactly the lines the
+// check recognises -- and that the check tells the two apart by the same rule
+// the probe used to recognise them, rather than by a second copy of the
+// phrases.
+//
+// `diagnose/scoring.rs`'s `KEYWORDS_APU_UNIFIED_MEMORY` has no line at all: it
+// scores a block of text a user pasted, so it needs the phrases themselves, as
+// raw keyword text, and there is no classifier call it could make instead.
+// That is why `SVM_MAPPING_FAILED` and `SVM_ALREADY_ALLOCATED` are re-exported
+// rather than kept private -- so that table reads the probe's own wording
+// instead of carrying a third copy of it that nothing would hold equal.
+//
+// `is_svm_log_line` stays private to `host_env`: it is the bucket predicate,
+// and a reader outside wanting to know *which* line it has must ask
+// `svm_log_kind`, which is the question that has two different answers.
+pub(crate) use host_env::{
+    DMESG_HITS_KEPT, DMESG_LINES_SCANNED, KERNEL_LOG_UNREADABLE, SVM_ALREADY_ALLOCATED,
+    SVM_MAPPING_FAILED, SVM_RESIDENT_LIMIT_EXCEEDED, SvmLogKind, svm_log_kind,
+};
 use host_env::{
     probe_container, probe_cpu_linux, probe_cpu_windows, probe_dmesg_amdgpu, probe_env, probe_os,
     probe_shared_memory,
@@ -97,8 +121,8 @@ pub struct Device {
 /// The oldest distro release the WSL path supports.
 ///
 /// Ubuntu 22.04 ships glibc 2.35, below the glibc 2.38 / `GLIBCXX_3.4.32` floor
-/// the pinned Lemonade embeddable is linked against (newer Lemonade releases
-/// need more), so the engine cannot start there. See `docs/wsl.md`.
+/// the pinned Lemonade embeddable is linked against, so the engine cannot start
+/// there. See `docs/wsl.md`.
 pub const WSL_MIN_UBUNTU: (u32, u32) = (24, 4);
 
 /// WSL2-specific machine state. `None` on every other platform.
@@ -263,6 +287,33 @@ pub struct Examination {
     // hardware
     pub cpu_vendor: String,
     pub cpu_model: String,
+    /// System memory in GiB the kernel reports as usable, from `MemTotal` in
+    /// `/proc/meminfo`.
+    ///
+    /// **Not installed RAM.** `MemTotal` counts what the page allocator was
+    /// given, which is already net of the firmware reservations in the e820
+    /// map -- the integrated GPU's BIOS carve-out among them. So on an APU this
+    /// figure reads lower than the RAM on the board, by roughly the carve-out,
+    /// and calling it installed RAM would overstate it by exactly the amount
+    /// the carve-out took.
+    ///
+    /// Usable RAM is nonetheless the right figure for the unified-memory
+    /// advice, not a second-best one: the kernel's own ceiling on host memory
+    /// the KFD will hand out is derived from the same number.
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits` takes `si_meminfo`'s `totalram`,
+    /// which is what `MemTotal` prints.
+    ///
+    /// Linux only, and `None` where it could not be read. Collected because an
+    /// integrated GPU allocates out of this memory rather than out of VRAM of
+    /// its own, so it is what the unified-memory advice is sized against; it is
+    /// deliberately **not** read on Windows, where the equivalent query starts
+    /// a PowerShell process that nothing in the catalog would read the answer
+    /// of.
+    ///
+    /// `#[serde(default)]` so an examination from an older CLI still
+    /// deserializes.
+    #[serde(default)]
+    pub system_ram_gib: Option<f64>,
     pub gpus: Vec<Gpu>,
     /// Whether an AMD GPU was found. On bare metal the hardware probes own this
     /// field. WSL skips those probes, so [`Examination::probe_with_interpreter`]
@@ -301,6 +352,45 @@ pub struct Examination {
     pub amdkfd_loaded: Option<bool>,
     pub secure_boot: String,
     pub iommu_kernel_param: String,
+    /// `amdgpu.gttsize=<MiB>` from `/proc/cmdline`, in **MiB**, or `None` when
+    /// the parameter is not set.
+    ///
+    /// Lifted out of `kernel_cmdline` into its own field for the same reason
+    /// `iommu_kernel_param` is: the catalog reasons over the value, and a check
+    /// re-parsing the whole command line would be a second parser to keep
+    /// correct. On an APU this is the ceiling on the system memory the GPU may
+    /// be given as GTT, which is the only memory it has.
+    ///
+    /// `#[serde(default)]` so `rocm remote doctor` still accepts an examination
+    /// produced by a CLI that predates the field.
+    #[serde(default)]
+    pub amdgpu_gttsize_mib: Option<u64>,
+    /// `ttm.pages_limit=<pages>` (or `amdttm.pages_limit=`, the spelling the
+    /// out-of-tree `amdgpu-dkms` driver uses) from `/proc/cmdline`, in **4 KiB
+    /// pages**, or `None` when the parameter is not set.
+    ///
+    /// The units differ from [`Examination::amdgpu_gttsize_mib`] and that is
+    /// the whole point of carrying both: TTM hands out the pages the GTT
+    /// aperture is made of, so a limit below `gttsize * 256` caps the aperture
+    /// no matter what `gttsize` says.
+    ///
+    /// This is the **boot-time** figure, as `gttsize` is, and like `gttsize` it
+    /// is also the value in force: KFD snapshots the page limit once, in
+    /// `amdgpu_amdkfd_gpuvm_init_mem_limits`, and the GTT aperture is sized
+    /// once in `amdgpu_ttm_init`. `/sys/module/ttm/parameters/pages_limit` (or
+    /// `/sys/module/amdttm/...` with the out-of-tree driver -- the same two
+    /// spellings the command line has) is writable, but its only live reader is
+    /// `ttm_tt_populate`, where it is a soft swap-out threshold rather than the
+    /// ceiling; writing it moves neither the aperture nor KFD's cap.
+    ///
+    /// What this reading does miss is a value set as a module option
+    /// (`options ttm pages_limit=...` in `/etc/modprobe.d/`), which is in force
+    /// from module load and never reaches `/proc/cmdline` -- so `None` here
+    /// means "not on the command line", not "not set". The reader is
+    /// `diagnose::linux::check_25_apu_unified_memory`, which says so in its
+    /// evidence rather than presenting the pair as the whole configuration.
+    #[serde(default)]
+    pub ttm_pages_limit: Option<u64>,
     pub kfd: Option<Device>,
     pub render_devices: Vec<Device>,
 
@@ -329,6 +419,12 @@ pub struct Examination {
     pub rocminfo_status: String,
     pub hip_libs_on_ld_path: Option<bool>,
     pub rocm_repos_seen: Vec<String>,
+    /// A ROCm Core SDK package a distribution installed is present, whatever
+    /// `rocm_install_method` says: an AMD repository marker decides that label
+    /// first, so it cannot carry this. `#[serde(default)]` keeps an examination
+    /// from a CLI that predates the field readable for `rocm remote doctor`.
+    #[serde(default)]
+    pub distro_sdk_installed: bool,
 
     // Code object manager (Linux). HIP compiles device code at run time through
     // `libamd_comgr`, and a machine can hold more than one copy -- a system ROCm
@@ -468,11 +564,35 @@ pub struct Examination {
 
     // evidence
     pub dmesg_amdgpu_tail: Vec<String>,
+    /// Whether neither `journalctl -k` nor `dmesg` would answer, so
+    /// `dmesg_amdgpu_tail` is empty because nothing was scanned rather than
+    /// because the window was clean.
+    ///
+    /// Its own field rather than a `probe_failures` entry, deliberately.
+    /// `compute_status` turns any `probe_failures` entry into `degraded`, and
+    /// `probe_dmesg_amdgpu` runs on every Linux host while only
+    /// `check_25_apu_unified_memory` reads the result -- so recording it there
+    /// would re-grade a discrete-GPU host, and every default container with a
+    /// GPU, on a fact that says nothing about either. `kernel.dmesg_restrict=1`
+    /// is the Debian/Ubuntu/Fedora default and Docker drops `CAP_SYSLOG`, so
+    /// that is the ordinary container rather than an unlucky one.
+    ///
+    /// [host-probing.md](../../../docs/host-probing.md) declined a
+    /// `probe_failures` entry for `uname` for the same reason: an entry "would
+    /// change `status` to degraded on ... a minimal container, which is a
+    /// bigger change than the pair warrants".
+    ///
+    /// `#[serde(default)]` so `rocm remote doctor` can still read an older
+    /// host's `examine --json`, where the absence of the field is the old
+    /// behaviour: a log nobody said was unreadable.
+    #[serde(default)]
+    pub kernel_log_unreadable: bool,
     pub notes: Vec<String>,
     pub probe_failures: Vec<String>,
 
     // CLI addition (not in examine.py): a coarse machine-readable verdict so
-    // callers branch on this field instead of the process exit code.
+    // callers branch on this field instead of the process exit code. Whether a
+    // model can be served here is `summary.readiness` in `rocm examine --json`.
     // One of: "ok" | "no-amd-gpu" | "wsl" | "unsupported-os" | "degraded".
     pub status: String,
 }
@@ -491,6 +611,7 @@ impl Default for Examination {
             wsl: None,
             cpu_vendor: "unknown".to_owned(),
             cpu_model: String::new(),
+            system_ram_gib: None,
             gpus: Vec::new(),
             has_amd_gpu: false,
             has_nvidia_gpu: false,
@@ -501,6 +622,8 @@ impl Default for Examination {
             amdkfd_loaded: None,
             secure_boot: "unknown".to_owned(),
             iommu_kernel_param: String::new(),
+            amdgpu_gttsize_mib: None,
+            ttm_pages_limit: None,
             kfd: None,
             render_devices: Vec::new(),
             user_name: String::new(),
@@ -515,6 +638,7 @@ impl Default for Examination {
             rocminfo_status: String::new(),
             hip_libs_on_ld_path: None,
             rocm_repos_seen: Vec::new(),
+            distro_sdk_installed: false,
             comgr_paths: Vec::new(),
             comgr_selected: None,
             comgr_version: String::new(),
@@ -543,6 +667,7 @@ impl Default for Examination {
             shm_total_bytes: None,
             shm_available_bytes: None,
             dmesg_amdgpu_tail: Vec::new(),
+            kernel_log_unreadable: false,
             notes: Vec::new(),
             probe_failures: Vec::new(),
             status: "ok".to_owned(),
@@ -597,7 +722,11 @@ impl Examination {
     /// release (a failed read included) instead of running `uname -r` again, so
     /// one inspection reads it once: `summary.kernel` and `kernel_release`
     /// cannot disagree on a transient failure, and a hung `uname` costs one
-    /// timeout rather than two. Probing is as [`Self::probe_with_interpreter`].
+    /// timeout rather than two. On Windows the examination's GPU list and the
+    /// summary's adapter inventory likewise share one read of the video
+    /// controller, a failed one included, so those two cannot disagree about it
+    /// (the Adrenalin probe's driver inventory still asks for itself). Probing is
+    /// as [`Self::probe_with_interpreter`].
     ///
     /// # Errors
     ///
@@ -607,8 +736,9 @@ impl Examination {
         framework: FrameworkProbe,
         interpreter: Option<&FrameworkInterpreter>,
     ) -> anyhow::Result<(Self, crate::ExamineSummary)> {
-        let examination = Self::probe_with_interpreter(framework, interpreter);
-        let summary = crate::ExamineSummary::gather_after(&examination)?;
+        let video = crate::host_gpu::WindowsVideoRead::new();
+        let examination = Self::probe_with_reads(framework, interpreter, interpreter, &video);
+        let summary = crate::ExamineSummary::gather_after(&examination, &video)?;
         Ok((examination, summary))
     }
 
@@ -640,6 +770,23 @@ impl Examination {
         runtime: Option<&FrameworkInterpreter>,
         framework_interpreter: Option<&FrameworkInterpreter>,
     ) -> Self {
+        Self::probe_with_reads(
+            framework,
+            runtime,
+            framework_interpreter,
+            &crate::host_gpu::WindowsVideoRead::new(),
+        )
+    }
+
+    /// [`Self::probe_with_interpreters`], reading the Windows video controller
+    /// through `video`, which the caller may share with the host summary it
+    /// gathers next ([`Self::probe_with_summary`]).
+    fn probe_with_reads(
+        framework: FrameworkProbe,
+        runtime: Option<&FrameworkInterpreter>,
+        framework_interpreter: Option<&FrameworkInterpreter>,
+        video: &crate::host_gpu::WindowsVideoRead,
+    ) -> Self {
         let interpreter = framework_interpreter;
         let mut e = Self::default();
         probe_os(&mut e);
@@ -656,6 +803,10 @@ impl Examination {
             // component, like "is HSA_OVERRIDE_GFX_VERSION set", went unanswered
             // on the one platform most likely to need them.
             probe_wsl(&mut e);
+            // The distro's own `/proc/cpuinfo`, read by the reader the summary
+            // uses, so `cpu_model` and `cpu_vendor` match `summary.cpu` here as
+            // they do on bare metal.
+            probe_cpu_linux(&mut e);
             probe_rocm_install(&mut e);
             probe_env(&mut e);
             probe_container(&mut e);
@@ -693,7 +844,7 @@ impl Examination {
             probe_framework(&mut e, framework, interpreter);
         } else if e.os_family == "windows" {
             probe_cpu_windows(&mut e);
-            probe_gpus_windows(&mut e);
+            probe_gpus_windows(&mut e, video);
             probe_hip_sdk_windows(&mut e);
             probe_adrenalin_windows(&mut e);
             probe_msvc_redist_windows(&mut e);
@@ -731,8 +882,11 @@ impl Examination {
     }
 
     /// Coarse machine-readable verdict reported via the `status` field. The
-    /// process exit code does NOT encode this — `rocm examine` always exits 0
-    /// when it ran; callers branch on `status` instead.
+    /// process exit code does NOT encode this — `rocm examine` exits 0 when it ran.
+    /// `rocm examine --check` exits non-zero on `summary.readiness` instead, a
+    /// different question (can a model be served here) that also reads the managed
+    /// ROCm runtime and, on WSL, the driver path, which this verdict never does:
+    /// it answers `wsl` before it asks about a GPU.
     ///
     /// Public so that a tool which edits a recorded examination (the skill-eval
     /// recordings do) can recompute the verdict from the same rule the probe uses,
@@ -821,6 +975,11 @@ mod tests {
             "wsl",
             "cpu_vendor",
             "cpu_model",
+            // CLI addition beyond examine.py, added deliberately: usable RAM,
+            // which is the pool an integrated GPU allocates from and so what
+            // `fix-25-apu-unified-memory`'s advice is sized against. Usable,
+            // not installed -- see the field's own doc comment.
+            "system_ram_gib",
             "gpus",
             "has_amd_gpu",
             "has_nvidia_gpu",
@@ -831,6 +990,12 @@ mod tests {
             "amdkfd_loaded",
             "secure_boot",
             "iommu_kernel_param",
+            // CLI additions beyond examine.py, added deliberately: the two
+            // amdgpu/TTM kernel parameters that between them cap the memory an
+            // integrated GPU may be given, lifted out of `kernel_cmdline` the
+            // way `iommu_kernel_param` is.
+            "amdgpu_gttsize_mib",
+            "ttm_pages_limit",
             "kfd",
             "render_devices",
             "user_name",
@@ -848,6 +1013,10 @@ mod tests {
             "rocminfo_status",
             "hip_libs_on_ld_path",
             "rocm_repos_seen",
+            // CLI addition beyond examine.py, added deliberately: a distribution's
+            // SDK package is there, which `rocm_install_method` cannot say beside
+            // an AMD repository marker.
+            "distro_sdk_installed",
             // CLI additions beyond examine.py, added deliberately: which copies
             // of the code object manager library the machine holds, and which
             // one would load. examine.py never looked, which is why a second
@@ -893,6 +1062,13 @@ mod tests {
             "shm_total_bytes",
             "shm_available_bytes",
             "dmesg_amdgpu_tail",
+            // CLI addition beyond examine.py, and an intentional contract
+            // change: an empty `dmesg_amdgpu_tail` alone cannot say whether
+            // the window was scanned, and `fix-25-apu-unified-memory` has to
+            // tell "read and clean" from "never read". Kept out of
+            // `probe_failures` so it does not re-grade `status` -- see the
+            // field's own doc comment.
+            "kernel_log_unreadable",
             "notes",
             "probe_failures",
             "status",
@@ -949,6 +1125,20 @@ mod tests {
         let back: Examination = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.os_family, e.os_family);
         assert_eq!(back.framework, e.framework);
+    }
+
+    /// A plain `bool` has no absent state, so without `#[serde(default)]` an
+    /// examination from a CLI that predates `distro_sdk_installed` would not load.
+    #[test]
+    fn an_examination_without_distro_sdk_installed_still_loads_as_false() {
+        let mut value = serde_json::to_value(Examination::default()).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("distro_sdk_installed")
+            .expect("the field is serialized");
+        let back: Examination = serde_json::from_value(value).expect("an older examination loads");
+        assert!(!back.distro_sdk_installed);
     }
 
     #[test]

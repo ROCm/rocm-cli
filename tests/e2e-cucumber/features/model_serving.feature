@@ -905,11 +905,14 @@ Feature: Model serving
     Then both the OpenAI-compatible and Anthropic-compatible endpoints are reported healthy
 
   # ROCMAI-920: tool use is translated in both directions. A request offering
-  # one tool and requiring it gets a `tool_use` block back.
+  # one tool and requiring it gets a `tool_use` block back. The model is served
+  # with tool calling enabled because vLLM answers HTTP 400 to a request that
+  # names a tool unless it was launched with a tool-call parser, and the host's
+  # model has no catalog recipe to supply one (docs/vllm.md, "Tool calling").
   @id:serve-anthropic-messages-tool-use @requires-gpu
   Scenario: serve-53 - A served model handles tool use via the Anthropic Messages API
     Given a managed runtime is active
-    And a model is being served on GPU
+    And a model with tool calling enabled is being served on GPU
     When the user sends a tool-use request to the Anthropic messages endpoint
     Then the response contains a tool_use content block
     And the tool_use block names a tool and arguments from the request
@@ -954,7 +957,11 @@ Feature: Model serving
   # repo that ships no GGUF at all. @requires-gpu because a host with no usable
   # GPU is turned away earlier, for that reason instead, and never reaches this
   # one. No @requires-os deliberately — Windows is the lane the failure was silent
-  # on, so it is the one most worth watching.
+  # on, so it is the one most worth watching. The step also turns the llama.cpp
+  # backend test run off (ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN) for that
+  # same reason: on the Strix Halo Windows runner the ROCm backend `lemond`
+  # picks lists no GPU device, and that refusal pre-empts this one. See the
+  # step's comment in `serving_steps.rs`.
   @id:serve-missing-gguf-variant-refused @requires-gpu @requires-engine:lemonade
   Scenario: serve-56 - Serving a Hugging Face repo with no quantization variant is refused
     When the user serves a Hugging Face repo with no quantization variant on Lemonade
@@ -1041,6 +1048,12 @@ Feature: Model serving
   # fix reverted (they show no retry, and back the README's "ROCm CLI does not
   # stop the server"); "the engine's own reason" also pins rocm's wording around
   # the HTTP status.
+  #
+  # Since ROCMAI-1407 the note carries the engine's refusal body after the
+  # status line, so this screen is longer than it was. It is still read on the
+  # default PTY, unlike serve-65/serve-74: the mock's 500 body is one short
+  # JSON object (`mock chat script exhausted: ...`), about two wrapped rows at
+  # 80 columns, where those two must hold a failure plus an `anyhow` backtrace.
   @id:serve-smoke-failure-summary @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-60 - A launch whose first chat request fails is not presented as ready
     Given a managed vLLM launch that becomes ready but whose engine fails its first chat request
@@ -1065,11 +1078,11 @@ Feature: Model serving
   # runs on Instinct GPUs, which serve with vLLM: the shared GPU queue's Instinct
   # lanes (MI300X and MI350P among them).
   # Not `@merge-queue`: the merge queue runs no lane where vLLM is the engine
-  # (the gfx942 queue lane does not run on `merge_group`), so under that tag it
+  # (the Instinct queue lane does not run on `merge_group`), so under that tag it
   # skipped everywhere. To run it on a branch before merge, run
   # `cargo xtask e2e -- --name '^serve-61 '` on a gfx942 host: a name filter
   # bypasses the tag gates, `@nightly` included. `e2e-selfhosted.yml` cannot do
-  # it, since its `gfx942-queue` platform runs the queue's release-channel suite
+  # it, since its `instinct-queue` platform runs the queue's release-channel suite
   # and its `name_filter` input does not reach the queue.
   # Only vLLM (here) and AIM (serve-63) have a scenario showing the running
   # server refuse a keyless request; no test does that for Lemonade or a direct
@@ -1151,6 +1164,12 @@ Feature: Model serving
   # The stall, deadline and engine-failed branches of the wait need an engine
   # the test controls, so the `decide_serve_startup` and
   # `wait_for_serve_startup` tests in serve_progress.rs are their state matrix.
+  #
+  # This and serve-74 share one step (`serve_with_startup_exit_stand_in` in
+  # `serving_steps.rs`), so this scenario gets that step's 60-row PTY too.
+  # serve-74's block says why the margin is there; the reason is the step's,
+  # not that scenario's, and a reader of this one would otherwise not know the
+  # default 24 rows are too few for the failure plus a backtrace.
   @id:serve-startup-exit-names-log @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-65 - An engine that exits during interactive startup fails the serve and names its log
     Given a managed engine will exit while it starts
@@ -1343,6 +1362,14 @@ Feature: Model serving
   # settling and the sentence are the shipped code; @requires-oom-fault-injection
   # keeps it off the self-hosted lanes. The record is checked too, so the note
   # cannot name a fault for a launch that was not settled.
+  #
+  # Its PTY is grown to 60 rows right after spawn, because the assertion reads
+  # the *last screen* and `vt100::Parser` keeps no scrollback: the failure plus
+  # `anyhow`'s `Stack backtrace:` lands within one row of the default 24, so a
+  # backtrace one frame longer -- whether `rocm::run` is inlined into
+  # `rocm::main` is a codegen decision, and it flipped on an unrelated
+  # chat-provider change -- scrolled `failed: the server process exited` off the
+  # top and failed the scenario on a message the CLI had printed correctly.
   @id:serve-startup-exit-names-fatal-error @requires-no-gpu @requires-os:linux @requires-oom-fault-injection
   Scenario: serve-74 - An interactive serve whose engine died of a GPU fault during startup names the fault
     Given a machine whose only GPU is a discrete card that also reports a system-memory aperture
@@ -1369,9 +1396,10 @@ Feature: Model serving
   # spawned, so what is planted is the record of the earlier launch (live process,
   # still `starting`) and the log that launch left. The planted process is a real
   # `sleep` that ends while the wait is still probing, so the death, the settling
-  # and the failure text are the shipped code. A `--wait` notices the end only
-  # when the pass it is in finishes (one 45 s readiness budget,
-  # `READINESS_WAIT` in the same file), so this takes about that long.
+  # and the failure text are the shipped code. A `--wait` notices the end within
+  # about one poll interval of it happening (ROCMAI-482's liveness check, sampled
+  # every 250 ms against the 45 s readiness budget, `READINESS_WAIT` in
+  # `service_launch/readiness.rs`) rather than only once that budget runs out.
   @id:serve-wait-on-reused-server-names-no-cause @requires-no-gpu @requires-os:linux
   Scenario: serve-75 - A --wait on an already-running server that dies of a GPU fault names no cause and keeps the timeout advice
     Given a live managed vLLM serve is already running and its engine will die of a GPU fault
@@ -1547,3 +1575,132 @@ Feature: Model serving
     When the user opens the interactive serve summary against that engine
     Then the launched vLLM server was left on vLLM's own memory reservation
     And the deployment summary does not mention a default memory reservation
+
+  # A GPU backend that dies the instant it is started used to reach the user
+  # only as a readiness wait running out two minutes later, with the exit code
+  # nowhere in the failure (ROCMAI-545: on Windows 11 the packaged Vulkan server
+  # crashed with 0xC0000005 against a Visual C++ runtime older than the build
+  # needed). Serving now runs the backend briefly first, so the refusal arrives
+  # at once and carries the code and a fix.
+  #
+  # The stand-in backend is a small script that exits with a chosen code, so no
+  # GPU, no download and no Lemonade server are involved and this runs on the
+  # mock lane every PR -- which is also the only lane where a crash can be
+  # staged on demand. The hook that points the test run at the planted binary
+  # (`ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY`) needs the `rocm/e2e-test-hooks`
+  # build `cargo xtask e2e` makes; everything the user sees -- the two runs, the
+  # wording, the exit code and the fix id -- is the shipped code.
+  #
+  # Which of the two test runs this reaches: the INSTALL-time one. `rocm serve
+  # --managed` on this scenario's fresh root installs the Lemonade engine first,
+  # and the install's own run of the backend is where the planted binary is
+  # read. The serve-time run needs a real `llama-server` under the runtime tree,
+  # which only a real Lemonade download puts there, so no mock lane can reach
+  # it; it is covered by the unit tests in engines/lemonade/src/lib.rs
+  # (`a_serve_stops_at_once_when_the_backend_will_not_run` and its siblings).
+  # What this scenario holds is the user-visible half that is the same either
+  # way: a `rocm serve` that is refused in seconds, naming the exit code and a
+  # fix, instead of a readiness wait running out.
+  #
+  # Linux only, because the stand-in is a shell script. The failure being
+  # reported is a Windows one, and the machinery that reports it is the same on
+  # both: the hex exit code, the fast refusal and the fix id are unit-tested
+  # against a Windows access-violation status in engines/lemonade/src/backend_probe.rs.
+  @id:serve-lemonade-backend-crash-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-88 - Serving with a GPU backend that crashes when it is run fails at once and names the exit code
+    Given the GPU backend Lemonade would serve with crashes as soon as it is run
+    When the user serves a model with Lemonade
+    Then serving is refused in seconds rather than after a readiness timeout
+    And the refusal reports the exit code the backend crashed with, in hexadecimal
+    And the refusal names a fix, and the CLI explains that fix when it is asked for
+
+  # The other half of the same test run. A llama.cpp server that starts
+  # perfectly well and sees no GPU serves the model on the CPU without
+  # complaint, however many layers it was told to put on the GPU: that is the
+  # silent downgrade this CLI does not do (AGENTS.md section 6). Same stand-in
+  # backend and same lane as serve-88, with the script answering as a build whose
+  # device list is empty.
+  @id:serve-lemonade-backend-without-gpu-refused @requires-no-gpu @requires-os:linux
+  Scenario: serve-89 - Serving with a GPU backend that reports no GPU device is refused rather than run on the CPU
+    Given the GPU backend Lemonade would serve with starts but reports no GPU device
+    When the user serves a model with Lemonade
+    Then serving is refused rather than run on the CPU
+    And the user is told to look at the GPU rather than at the backend
+
+  # The manual vLLM GPU acceptance check also looked at the server process
+  # itself: that the environment the CLI starts it with is the managed runtime's,
+  # and that the ROCm libraries it mapped came from that runtime's own SDK wheel
+  # folders, not from a system ROCm that happens to be installed. serve-05 shows
+  # the server answers; this shows what it answers from. The server comes from
+  # `rocm services list --json` and its engine state file, and the process is read
+  # through /proc, so it is Linux and WSL only. It starts a server of its own, so
+  # it runs at night rather than on every pull request.
+  @id:serve-vllm-server-runs-in-the-managed-runtime @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-90 - A vLLM server runs inside the managed runtime it was started for
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM server process runs in the managed runtime's SDK environment
+    And the ROCm libraries the vLLM server loaded come from the managed SDK
+
+  # ROCMAI-790: Lemonade can fall back to a backend built for another ROCm version
+  # than the active runtime's (ROCMAI-789 made that fallback a stated outcome), and
+  # nothing on screen said which version inference then ran on. The engine publishes
+  # the version of the backend it started when it reports the server ready, the
+  # service's record adopts it, and the services list shows it. The record is
+  # planted, as in serve-22, so this runs on every lane; what is not covered here is
+  # the engine writing it, which `the_ready_state_publishes_the_rocm_version_of_a_rocm_backend_and_null_for_another`
+  # (engines/lemonade/src/router_serve.rs) and `the_backend_rocm_version_follows_what_the_engine_publishes`
+  # (crates/rocm-core/src/service_record.rs) cover, and `rocm serve`'s own summary
+  # row, which is printed on an interactive terminal only.
+  @id:serve-services-list-names-the-backend-rocm-version
+  Scenario: serve-91 - The services list names the ROCm version a server's backend was built for
+    Given a served model whose backend was built for ROCm 7.13.0
+    When the user lists running services
+    Then the list names ROCm 7.13.0 as the version of that server's backend
+
+  # The other half of serve-91: an engine with no ROCm-version-pinned backend, or a
+  # server that is not ready yet, has nothing to name, and the list says nothing
+  # rather than printing a placeholder a user could mistake for a version.
+  @id:serve-services-list-omits-an-unknown-backend-rocm-version
+  Scenario: serve-92 - The services list names no ROCm version for a server that has not reported one
+    Given a served model that has not reported a backend ROCm version
+    When the user lists running services
+    Then the list names no ROCm version for that server's backend
+
+  # After a backend fallback the version a server's backend was built for can differ
+  # from the active runtime's, and the user is told where to compare the two: the help
+  # of `rocm serve` and of `rocm services list` both say so and name `rocm runtimes
+  # list`. A help line that points at a command is only advice if that command exists
+  # and answers, so the scenario runs it and reads the active runtime off its output.
+  # That the listing marks the active runtime itself is runtime-lifecycle-27's.
+  @id:serve-backend-rocm-help-points-at-the-runtime-list
+  Scenario: serve-93 - The help for a server's backend ROCm version says where to compare it with the active runtime
+    When the user reads the help of the serve and services list commands
+    Then both helps say the backend ROCm version can differ from the active runtime's
+    And both helps name the runtime list as where the active runtime is shown
+    And the runtime list the helps name runs and says which runtime is active
+
+  # `ROCM_CLI_SERVE_PORT_RANGE=FIRST-LAST` moves the window an automatic serve
+  # scans. A value that is not a window is refused in `validate_port_request`,
+  # before any model is resolved or engine prepared, so it needs no GPU and runs
+  # on the mock lane every PR.
+  @id:serve-malformed-port-window-refused
+  Scenario: serve-94 - A malformed automatic port window is refused before any engine starts
+    When the user serves a model with automatic port selection and a malformed port window
+    Then serving is refused before any engine starts
+    And the user is told the port window must be a first and a last port
+    And no local server was recorded
+
+  # The window is the whole scan: with it narrowed to the one port a listener
+  # holds, an automatic serve has nowhere else to go and must say so instead of
+  # taking a port outside it (serve-47 shows the scan advancing inside a wider
+  # window). Reaching the scan needs a completed model/GPU resolution, like
+  # serve-46, so it needs a real GPU and runs in the merge queue.
+  @id:serve-auto-port-stays-inside-window @requires-gpu @merge-queue
+  Scenario: serve-95 - Automatic serving does not leave a window whose only port is occupied
+    Given a managed runtime is active
+    And the default serve port is occupied
+    When the user serves a model with automatic port selection in a window of only that port
+    Then serving is refused before any engine starts
+    And the user is told no port in that window is free
+    And no local server was recorded

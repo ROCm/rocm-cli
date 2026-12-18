@@ -17,13 +17,9 @@ The guide is this page and the pages under [testing/](testing/):
   reproducers.
 - [Property tests](testing/property-tests.md): case counts, carrying saved
   failure cases when a test moves, and reach counts.
-- [CI test selection and the pre-push hooks](testing/ci-test-selection.md):
-  which crates a pull request and a push test, pass stamps, coverage floors.
 
-Each page is held to 250 lines and 16,000 bytes (about 4k tokens) by
-`every_page_of_the_testing_guide_is_within_its_size_limit` in
-[testing_guide_size.rs](../xtask/src/testing_guide_size.rs), which fails the
-`test` job of a pull request that takes a page over.
+Each page is held to 250 lines and 16,000 bytes by
+[testing_guide_size.rs](../xtask/src/testing_guide_size.rs).
 
 ## Where a test goes
 
@@ -40,7 +36,7 @@ Each page is held to 250 lines and 16,000 bytes (about 4k tokens) by
   (see [Checks that fail the build](#checks-that-fail-the-build)).
 - **Live check** that needs a GPU, a real runtime or a second machine: a
   script whose header says what it checks (the `scripts/*_test.py` files and
-  [tests/remote-ssh/](../tests/remote-ssh/)), or a step in
+  `cargo xtask remote-ssh`), or a step in
   [manual-testing.md](manual-testing.md). Run the ones for the area you
   touched, and say in the PR text which could not run. An installed version
   or a startup message is not proof that inference works.
@@ -96,8 +92,28 @@ there; without it a configured `CARGO_TARGET_DIR` is honoured, and otherwise
 checks is in the module comment of [smoke.rs](../xtask/src/smoke.rs).
 
 Before pushing, `cargo xtask pre-push-check test --dry-run --base origin/main`
-shows which crates the pre-push hook would test; see
-[CI test selection and the pre-push hooks](testing/ci-test-selection.md).
+shows which crates the pre-push hook would test, without compiling anything.
+
+## How CI chooses what to run
+
+On a pull request CI narrows what it runs to what the change can reach, and
+the code and config that do it state the details. Two mechanisms choose:
+
+- **Which jobs run.** The `changes` job sorts the changed files into categories,
+  defined once in
+  [classify-changes/action.yml](../.github/actions/classify-changes/action.yml)
+  and used by [ci.yml](../.github/workflows/ci.yml). A changed file that no
+  category and no `inert` list there names turns every category on.
+- **Which crates the Rust tests cover.** `cargo xtask affected` selects the
+  changed crates, their dependents, and the crates whose tests read a changed
+  file from outside their own crate. [affected.rs](../xtask/src/affected.rs) says
+  when it falls back to the whole workspace, and
+  [cross_crate_reads.rs](../xtask/src/cross_crate_reads.rs) lists the files whose
+  readers it adds.
+
+The pre-push hooks use the same crate selection and skip a step that already
+passed on the same tree; [prepush.rs](../xtask/src/prepush.rs) says how. A green
+hook is an early warning, not the gate.
 
 ## Checks that fail the build
 
@@ -116,62 +132,28 @@ end-to-end harness, needs an entry in [architecture.md](architecture.md):
 `cargo xtask check-architecture-doc`. The `lychee` link check is the other
 direction: it confirms that the links already in a doc resolve.
 
+A free function whose body spans five or more lines, copied into another file
+or named like a `pub` function in `rocm-core` or `rocm-engine-protocol`, fails
+`cargo xtask check-duplicate-helpers` unless
+[duplicate-helpers.toml](../duplicate-helpers.toml) lists it with a reason.
+
 These are the source-scan tests a change most often meets (`xtask/src/*_contract.rs`
 holds more). Each file's module comment says what it sees and what it cannot:
 
 | Rule | Test file | Run it alone |
 | --- | --- | --- |
 | A test that changes the environment takes a `*_TEST_LOCK` first ([details](testing/rust-tests.md#tests-that-touch-the-environment)) | [env_mutation_contract.rs](../xtask/src/env_mutation_contract.rs) | `cargo test -p xtask a_test_mutating_the_environment_serializes_itself` |
-| The freeform planner and its leaf modules never import `chat` | [chat_import_contract.rs](../xtask/src/chat_import_contract.rs) | `cargo test -p xtask chat_import_contract` |
+| No import cycles in the planner and subprocess modules | [module_import_contract.rs](../xtask/src/module_import_contract.rs) | `cargo test -p xtask module_import_contract` |
 | A dash-TUI text field edits through `apply_char_key`; a new exception is a reviewed `ALLOWED` entry | [dash_text_edit_contract.rs](../xtask/src/dash_text_edit_contract.rs) | `cargo test -p xtask dash_text_edit_contract` |
 | `rocm` and `rocmd` reach an engine only through `run_engine_stdio`; no second stdio client | [engine_stdio_client_contract.rs](../xtask/src/engine_stdio_client_contract.rs), tests in [stdio_client.rs](../crates/rocm-engine-protocol/src/stdio_client.rs) | `cargo test -p xtask engine_stdio_client_contract` |
 | Every saved proptest case file belongs to a property test that reads it | [proptest_regressions_contract.rs](../xtask/src/proptest_regressions_contract.rs) | `cargo test -p xtask every_proptest_regression_file` |
 | Every `rocm`/`rocmd` command the CLI and its docs advise parses | [advised_commands.rs](../apps/rocm/src/advised_commands.rs) | `cargo test -p rocm --bin rocm advised_commands` |
 | Each page of this guide stays within its size | [testing_guide_size.rs](../xtask/src/testing_guide_size.rs) | `cargo test -p xtask testing_guide_size` |
 
-When one of them fails, its failure message or module comment says what to change; the
+When one of them fails, its failure message says what to change; the
 advised-commands one, for example, wants the advice or the CLI fixed rather
 than an exemption.
 
-Line coverage has a committed floor per crate; see
-[Coverage floors](testing/ci-test-selection.md#coverage-floors).
-
-## Sections that moved
-
-This page used to describe each feature's tests. Each old section is below,
-with where its text went; most of it restated the scenarios, which now carry it.
-
-- <a id="local-verification"></a><a id="source-file-size"></a><a id="module-map-check"></a>Local Verification, Source file size, Module map check: [Checks that fail the build](#checks-that-fail-the-build)
-- <a id="tests-that-touch-the-environment"></a><a id="test-scratch-directories"></a><a id="tests-that-run-a-fake-executable"></a><a id="known-gap-reproducers"></a>Environment, scratch directories, fake executables, known gaps: [testing/rust-tests.md](testing/rust-tests.md)
-- <a id="property-tests"></a>Property tests: [testing/property-tests.md](testing/property-tests.md)
-- <a id="property-tests-for-persisted-settings"></a>Persisted settings: the module comments of [config_proptests.rs](../crates/rocm-core/src/config_proptests.rs), [persisted_paths_props.rs](../crates/rocm-core/src/persisted_paths_props.rs) and [python_config_props.rs](../apps/rocm/src/therock/python_config_props.rs)
-- <a id="the-freeform-planner-never-imports-chat"></a><a id="dash-tui-text-fields-go-through-apply_char_key"></a><a id="the-engine-stdio-client"></a><a id="advised-commands-must-parse"></a>The contract tests: the table above, and each test file's module comment
-- <a id="concurrent-settings-changes"></a>Concurrent settings changes: the lock tests in [config.rs](../crates/rocm-core/src/config.rs) and `config-12` in [config.feature](../tests/e2e-cucumber/features/config.feature)
-- <a id="coverage-floors"></a><a id="ci-test-selection"></a><a id="pre-push-hook-scope"></a><a id="pass-stamps"></a>Coverage floors, CI test selection, pre-push hooks: [testing/ci-test-selection.md](testing/ci-test-selection.md)
-- <a id="e2e-runs-that-test-nothing-fail"></a>E2E runs that test nothing fail: "Lane verdict" in the [e2e README](../tests/e2e-cucumber/README.md#lane-verdict)
-- <a id="remote-control-channel-checks"></a>Remote control-channel checks: the headers of [tests/remote-ssh/](../tests/remote-ssh/) and [remote.feature](../tests/e2e-cucumber/features/remote.feature)
-- <a id="lemonade-serving-and-dashboard-regressions"></a><a id="serve-oom-guidance"></a><a id="the-oom-fault-injection-capability"></a><a id="the-serve-reuse-exemption-from-the-no-gpu-refusal"></a><a id="managed-engine-crash-vs-stop-rocmai-541"></a>Serving, OOM, reuse exemption, crash vs. stop: [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature) and the [e2e README](../tests/e2e-cucumber/README.md#tags-and-per-scenario-expectations)'s tags
-- <a id="serve-smoke-test-failure"></a>Serve Smoke Test Failure: the docs of `run_smoke_test` and `SmokeOutcome` in [serve_summary.rs](../apps/rocm/src/serve_summary.rs), and `serve-60`
-- <a id="therock-sdk-install-test"></a><a id="windows-tool-notes"></a>TheRock SDK Install Test, Windows Tool Notes: [therock_sdk_install_test.py](../scripts/therock_sdk_install_test.py)
-- <a id="gpu-targets-with-no-rocm-build"></a><a id="which-mutants-each-test-actually-kills"></a>GPU targets with no ROCm build: the tests in [gfx_target.rs](../crates/rocm-core/src/gfx_target.rs)
-- <a id="comfyui-therock-gpu-acceptance"></a>ComfyUI TheRock GPU Acceptance: [comfyui_therock_gpu_test.py](../scripts/comfyui_therock_gpu_test.py)
-- <a id="comfyui-reinstall"></a>ComfyUI Reinstall: [comfyui.feature](../tests/e2e-cucumber/features/comfyui.feature)
-- <a id="lemonade-managed-serve-failure-evidence"></a>Lemonade managed-serve failure evidence: [lemonade_diagnostics.rs](../tests/e2e-cucumber/src/lemonade_diagnostics.rs)
-- <a id="runtime-selection-and-activation"></a>Runtime Selection And Activation: [runtime_lifecycle.feature](../tests/e2e-cucumber/features/runtime_lifecycle.feature)
-- <a id="vllm-tensorizer-check"></a>vLLM Tensorizer Check: [vllm_tensorizer.feature](../tests/e2e-cucumber/features/vllm_tensorizer.feature)
-- <a id="lemonade-installs-on-disk"></a>Lemonade Installs On Disk: [lemonade_installs.feature](../tests/e2e-cucumber/features/lemonade_installs.feature)
-- <a id="uninstall-and-download-removal"></a><a id="removing-old-installs"></a>Uninstall, old installs: [uninstall.feature](../tests/e2e-cucumber/features/uninstall.feature), [deletion_properties.rs](../apps/rocm/src/deletion_properties.rs), [storage_properties.rs](../apps/rocm/src/storage_properties.rs)
-- <a id="provider-assisted-planning"></a>Provider-Assisted Planning: its scenarios' feature files, mostly [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature), [service_stop.feature](../tests/e2e-cucumber/features/service_stop.feature), [diagnose.feature](../tests/e2e-cucumber/features/diagnose.feature) and [chat.feature](../tests/e2e-cucumber/features/chat.feature), and section 10 of [manual-testing.md](manual-testing.md)
-- <a id="packaging"></a><a id="install-lifecycle-opt-in-lifecycle-e2e"></a>Packaging, Install lifecycle: [install_lifecycle.feature](../tests/e2e-cucumber/features/install_lifecycle.feature) and the e2e README's "Running tests"
-- <a id="the-reported-backend-device-and-support-level"></a>Reported backend device: [examine.feature](../tests/e2e-cucumber/features/examine.feature), [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
-- <a id="two-dashboards-share-one-telemetry-daemon"></a>Two Dashboards Share One Telemetry Daemon: the tests in [server.rs](../crates/rocm-dash-daemon/src/server.rs)
-- <a id="dashboard-letter-shortcuts-with-caps-lock"></a><a id="the-serve-wizard-offers-only-what-this-host-can-serve"></a>Dashboard shortcuts, serve wizard: [dash.feature](../tests/e2e-cucumber/features/dash.feature)
-- <a id="dashboard-chat-request-timeout"></a>Dashboard chat request timeout: section 4d of [manual-testing.md](manual-testing.md) and the tests in [agent/mod.rs](../crates/rocm-dash-tui/src/agent/mod.rs) and [agent/clients.rs](../crates/rocm-dash-tui/src/agent/clients.rs)
-- <a id="diagnose-vllm-gpu-memory-fault"></a><a id="diagnose-engine-provenance"></a><a id="windows-runtime-preflight"></a><a id="a-gpu-with-no-rocm-build"></a><a id="shared-memory-on-wsl2"></a><a id="diagnosing-before-anything-has-failed"></a><a id="symptom-from-a-file-or-standard-input"></a><a id="which-causes-the-pasted-error-contributed-to"></a><a id="which-cause-ranks-first"></a><a id="model-fit-preflight"></a><a id="gguf-estimate-models-outside-the-catalog"></a><a id="fix-catalog-exit-codes"></a>Diagnose, preflights, symptom input, model fit, fix exit codes: [diagnose.feature](../tests/e2e-cucumber/features/diagnose.feature)
-- <a id="wsl-preflight"></a><a id="bare-metal-driver-install"></a>WSL preflight, driver install: [wsl.md](wsl.md) and [driver_install.feature](../tests/e2e-cucumber/features/driver_install.feature)
-- <a id="etcos-release"></a><a id="amd-smi-kfd-pre-flight"></a><a id="keeping-new-launch-sites-inside-the-gate"></a><a id="what-the-gate-is-and-is-not"></a>/etc/os-release, amd-smi KFD pre-flight: [examine.feature](../tests/e2e-cucumber/features/examine.feature), [os_release.rs](../crates/rocm-core/src/os_release.rs), [amd_smi.rs](../crates/rocm-core/src/amd_smi.rs) and [amd_smi_launch_contract.rs](../xtask/src/amd_smi_launch_contract.rs)
-- <a id="doctor-report-preflight"></a><a id="the-same-report-from-the-dashboard"></a>Doctor report: [diagnose.feature](../tests/e2e-cucumber/features/diagnose.feature) and section 4a of [manual-testing.md](manual-testing.md)
-- <a id="counting-received-reports"></a>Counting received reports: [report_rollup.rs](../xtask/src/report_rollup.rs)
-- <a id="doctor-skill-eval-replays"></a>Doctor Skill Eval Replays: [skill-quality.md](skill-quality.md#eval-replays)
-- <a id="offline-vllm-companion-recovery"></a>Offline vLLM Companion Recovery: [vllm_companion.feature](../tests/e2e-cucumber/features/vllm_companion.feature)
-- <a id="values-the-dashboard-copies-from-the-cli"></a><a id="the-interactive-chat-notes-a-dropped---provider"></a>Dashboard copies of CLI values, a dropped `--provider`: [architecture.md](architecture.md) "Shared sources and contracts", `chat-32` in [chat.feature](../tests/e2e-cucumber/features/chat.feature)
+Line coverage has a committed floor per crate, checked by `cargo xtask coverage`;
+the module comment of [coverage.rs](../xtask/src/coverage.rs) says what it
+measures and how to run it.

@@ -543,6 +543,17 @@ mod tests {
         );
     }
 
+    /// What `rocm-engine-vllm capabilities` prints. The engine never serves on a
+    /// CPU, so there is no CPU fallback to report; ROCm GPU serving is reported
+    /// everywhere but native Windows.
+    #[test]
+    fn the_engine_reports_rocm_gpu_serving_and_never_a_cpu_path() {
+        let capabilities = capabilities();
+        assert!(!capabilities.cpu, "vLLM must not report CPU support");
+        assert_eq!(capabilities.rocm_gpu, !cfg!(windows));
+        assert!(capabilities.openai_compatible);
+    }
+
     #[test]
     fn stdio_protocol_routes_all_methods_without_side_effects() {
         let service_id = format!(

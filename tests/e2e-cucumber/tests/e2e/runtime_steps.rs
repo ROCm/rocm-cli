@@ -392,6 +392,24 @@ fn engine_requirement_for(lines: &[&str], output: &str) -> EngineTorchRequiremen
     }
 }
 
+/// What the runtime's interpreter printed for `args`, where `output` is an install's
+/// output naming its `python_executable`.
+///
+/// Runs under the probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2 minutes by default)
+/// through `interpreter_output`, so a hung interpreter fails the step with a named
+/// reason instead of stalling every later scenario on the GPU lane, which runs one
+/// at a time. A probe that prints nothing is an error, so one that only imports
+/// prints a marker. The steps that find the interpreter in a runtime's manifest
+/// instead of an install's output use `runtime_python_output`.
+fn install_python_output(
+    output: &str,
+    args: &[&str],
+) -> Result<String, e2e_cucumber::capability::ProbeError> {
+    let python = super::examine_steps::field_value(output, "python_executable")
+        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
+    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+}
+
 /// Whether the vLLM installed in the runtime that `output` describes requires
 /// torch in its own package metadata.
 ///
@@ -401,23 +419,17 @@ fn engine_requirement_for(lines: &[&str], output: &str) -> EngineTorchRequiremen
 /// itself, which is the case where this is `Absent` and `not_applicable` is the
 /// right verdict.
 fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let requirement = install_python_output(
+        output,
+        &[
             "-c",
             "import importlib.metadata as m, re\n\
              names = [re.match(r'[A-Za-z0-9._-]+', r.split(';')[0].strip()) for r in (m.requires('vllm') or [])]\n\
              print(any(n and n.group(0).lower().replace('_', '-') == 'torch' for n in names))",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to ask {python} for vllm's requirements: {error}"));
-    assert!(
-        probe.status.success(),
-        "asking {python} for vllm's requirements failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    if String::from_utf8_lossy(&probe.stdout).trim() == "True" {
+        ],
+    )
+    .unwrap_or_else(|error| panic!("asking the runtime for vllm's requirements failed: {error}"));
+    if requirement.trim() == "True" {
         EngineTorchRequirement::Declared
     } else {
         EngineTorchRequirement::Absent
@@ -435,19 +447,14 @@ fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
 /// torch symbol. The CLI installs only ROCm builds, so both are always present.
 /// The verdict itself is `engine_import_verdict`.
 fn assert_engine_stack_imports(output: &str) {
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let imported = install_python_output(
+        output,
+        &[
             "-c",
-            "import torch, torchvision, vllm, vllm._C, vllm._rocm_C",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to run {python}: {error}"));
-    if let Err(cause) = engine_import_verdict(
-        probe.status.success(),
-        &String::from_utf8_lossy(&probe.stderr),
-    ) {
+            "import torch, torchvision, vllm, vllm._C, vllm._rocm_C; print('imported')",
+        ],
+    );
+    if let Err(cause) = engine_import_verdict(&imported) {
         panic!("the reinstalled runtime cannot import the stack vLLM needs ({cause}):\n{output}");
     }
 }
@@ -568,21 +575,16 @@ async fn assert_sdk_install_kept_torch(world: &mut E2eWorld) {
         !kept_version.is_empty(),
         "`torch_kept:` names no torch version: {kept_line}"
     );
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    let probe = std::process::Command::new(python)
-        .args([
+    let installed_version = install_python_output(
+        output,
+        &[
             "-c",
             "import importlib.metadata as m; print(m.version('torch'))",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("failed to ask {python} for its torch: {error}"));
-    assert!(
-        probe.status.success(),
-        "asking {python} for its torch failed: {}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let installed_version = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        ],
+    )
+    .unwrap_or_else(|error| panic!("asking the runtime for its torch failed: {error}"))
+    .trim()
+    .to_owned();
     assert_eq!(
         installed_version, kept_version,
         "the SDK install replaced the torch it said it kept:\n{output}"
@@ -680,7 +682,7 @@ async fn user_reinstalls_lemonade_engine(world: &mut E2eWorld) {
 /// - the active SDK differs from Lemonade's packaged `therock.version`, and the
 ///   install aligns the pin to it and says so ("Aligned Lemonade's ROCm llama.cpp
 ///   backend ..."), as on an SDK older than the pin (ROCm 7.14 against
-///   Lemonade 2026.44.1's 10.1.0, whose pinned llama.cpp build also ships a 7.14
+///   Lemonade 2026.47.1's 10.1.0, whose pinned llama.cpp build also ships a 7.14
 ///   archive);
 /// - the active SDK already is the packaged pin (a ROCm 10.1 SDK), so there is
 ///   nothing to align: no alignment line, no alignment attempt, and the ROCm
@@ -728,7 +730,7 @@ async fn assert_lemonade_backend_paired_with_active_sdk(world: &mut E2eWorld) {
         .contains("Aligned Lemonade's ROCm llama.cpp backend to match the installed ROCm SDK");
     if pinned_version == packaged_version {
         // The active SDK is the packaged pin (ROCm 10.1 against Lemonade
-        // 2026.44.1), so the comparison above holds whatever the CLI did. The
+        // 2026.47.1), so the comparison above holds whatever the CLI did. The
         // llama.cpp tag paired with that pin is a second signal: an alignment
         // that rewrote the pin would also have moved it.
         assert_eq!(
@@ -995,7 +997,7 @@ async fn assert_packaged_pin_survives(world: &mut E2eWorld) {
     let pinned_version = installed_therock_pin(output);
     let packaged_version = packaged_therock_pin(output);
     // Where the active SDK already is the packaged pin (a ROCm 10.1 SDK against
-    // Lemonade 2026.44.1) the ROCm version alone cannot tell an untouched pin
+    // Lemonade 2026.47.1) the ROCm version alone cannot tell an untouched pin
     // from one rewritten to the same value, so the llama.cpp tag paired with it
     // is checked too.
     assert_eq!(
@@ -1328,7 +1330,7 @@ async fn assert_release_device_payload(world: &mut E2eWorld) {
     // Read the chip from the CLI's own detection surface rather than from this
     // harness's host probe. That makes this a claim about two commands agreeing
     // on which GPU is present, instead of a restatement of the plan.
-    let examine = crate::run_rocm_ok(world, &["examine"]);
+    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
     // `examine` always prints the line, using `<unknown>` when it found nothing,
     // so the placeholder has to be rejected explicitly — otherwise a host that
     // reached here without a detectable GPU fails on the comparison below and
@@ -1438,15 +1440,16 @@ async fn assert_install_reported_yes_approval(world: &mut E2eWorld) {
 
 #[then("the runtime includes an inference engine")]
 async fn assert_runtime_has_stack(world: &mut E2eWorld) {
-    let (stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     assert!(
         stdout.contains("torch") || stdout.contains("vllm"),
         "no inference stack found in runtime:\n{stdout}"
     );
 }
 
-#[then("the runtime excludes the compiler toolchain")]
-async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
+/// The one runtime manifest a scenario's fresh install left in its isolated
+/// state root, with its path.
+fn installed_runtime_manifest(world: &E2eWorld) -> (std::path::PathBuf, serde_json::Value) {
     let root = world
         .isolated_root
         .as_ref()
@@ -1471,12 +1474,78 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
         registry.display()
     );
 
-    let manifest_path = &manifests[0];
+    let manifest_path = manifests[0].clone();
     let manifest: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(manifest_path)
+        &std::fs::read(&manifest_path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", manifest_path.display())),
     )
     .unwrap_or_else(|error| panic!("failed to parse {}: {error}", manifest_path.display()));
+    (manifest_path, manifest)
+}
+
+/// What the runtime's own interpreter printed for `args`. It runs under the
+/// probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2 minutes by default), and a hang,
+/// a non-zero exit, no output or a stdout a child still holds open fails the
+/// step with what the interpreter said: the GPU lane runs one scenario at a
+/// time, so an unbounded wait here would stall every scenario after it.
+fn runtime_python_output(manifest: &serde_json::Value, args: &[&str]) -> String {
+    let python = manifest
+        .get("python_executable")
+        .and_then(serde_json::Value::as_str)
+        .expect("wheel runtime manifest has no python_executable");
+    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+#[then("the runtime's SDK reports a version and its GPU targets")]
+async fn assert_runtime_sdk_reports_version_and_targets(world: &mut E2eWorld) {
+    let (_, manifest) = installed_runtime_manifest(world);
+    for subcommand in ["version", "targets"] {
+        runtime_python_output(&manifest, &["-m", "rocm_sdk", subcommand]);
+    }
+}
+
+#[then("the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk")]
+async fn assert_runtime_sdk_resolves_libraries(world: &mut E2eWorld) {
+    use e2e_cucumber::installed_sdk::{
+        SDK_LIBRARIES, library_discovery_code, library_discovery_problems,
+    };
+
+    let (_, manifest) = installed_runtime_manifest(world);
+    let output = runtime_python_output(&manifest, &["-c", &library_discovery_code(&SDK_LIBRARIES)]);
+    let problems = library_discovery_problems(&output, &SDK_LIBRARIES);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[then("the runtime's manifest records a working SDK probe and the SDK distributions it installed")]
+async fn assert_runtime_manifest_records_sdk_probe(world: &mut E2eWorld) {
+    let (manifest_path, manifest) = installed_runtime_manifest(world);
+    let problems = e2e_cucumber::installed_sdk::manifest_problems(&manifest);
+    assert!(
+        problems.is_empty(),
+        "{}:\n{}",
+        manifest_path.display(),
+        problems.join("\n")
+    );
+}
+
+#[then("the runtime holds torch, torchvision, torchaudio and the SDK distributions")]
+async fn assert_runtime_holds_torch_and_sdk_distributions(world: &mut E2eWorld) {
+    use e2e_cucumber::installed_sdk::{
+        distribution_probe_code, distribution_problems, runtime_distributions,
+    };
+
+    let names = runtime_distributions();
+    let (_, manifest) = installed_runtime_manifest(world);
+    let output = runtime_python_output(&manifest, &["-c", &distribution_probe_code(&names)]);
+    let problems = distribution_problems(&output, &names);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[then("the runtime excludes the compiler toolchain")]
+async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
+    let (manifest_path, manifest) = installed_runtime_manifest(world);
+    let manifest_path = &manifest_path;
     assert_eq!(
         manifest.get("devel").and_then(serde_json::Value::as_bool),
         Some(false),
@@ -1529,27 +1598,15 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
         "default SDK install requested the toolchain: {rocm_spec}"
     );
 
-    let python = manifest
-        .get("python_executable")
-        .and_then(serde_json::Value::as_str)
-        .expect("wheel runtime manifest has no python_executable");
-    let output = std::process::Command::new(python)
-        .args([
+    let output = runtime_python_output(
+        &manifest,
+        &[
             "-c",
             "import importlib.metadata as m; print('present' if any(d.metadata['Name'].lower() == 'rocm-sdk-devel' for d in m.distributions()) else 'absent')",
-        ])
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("failed to inspect the installed runtime with {python}: {error}")
-        });
-    assert!(
-        output.status.success(),
-        "failed to enumerate installed runtime packages:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        ],
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        output.trim(),
         "absent",
         "default SDK install pulled rocm-sdk-devel back transitively"
     );
@@ -1562,7 +1619,7 @@ async fn assert_runtime_excludes_devel(world: &mut E2eWorld) {
 /// about it is indistinguishable, from the outside, from one that does not.
 #[then("the inspection reports the active runtime has no compiler toolchain")]
 async fn assert_examine_reports_no_toolchain(world: &mut E2eWorld) {
-    let examine = crate::run_rocm_ok(world, &["examine"]);
+    let examine = crate::run_rocm_ok(world, &["examine", "--verbose"]);
     let reported = super::examine_steps::field_value(&examine, "active_runtime_toolchain")
         .unwrap_or_else(|| {
             panic!("`rocm examine` reported no toolchain state for the active runtime:\n{examine}")
@@ -2121,5 +2178,187 @@ async fn assert_unsupported_family_points_at_examine(world: &mut E2eWorld) {
         !output.contains("rocm serve"),
         "this refusal never looked at the host's GPU, so it must not predict \
          which backend serving would use here:\n{output}"
+    );
+}
+
+/// Install the SDK with no `--family`, so the refusal has to come from host
+/// detection, and keep all three streams: the message goes to stderr.
+///
+/// `--dry-run` keeps the run to the resolution step. The refusal comes before
+/// the preview is built, so it is the same refusal a real install prints.
+#[when("the user installs the SDK without naming a package family")]
+async fn user_installs_sdk_without_family(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) = crate::run_rocm(world, &["install", "sdk", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the install is refused because no AMD GPU was detected")]
+async fn assert_install_refused_for_missing_gpu(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        world.cli_rc != Some(0),
+        "the install should have been refused:\n{output}"
+    );
+    assert!(
+        output.contains("no AMD GPU was detected on this host"),
+        "the refusal should say that no GPU was detected:\n{output}"
+    );
+}
+
+/// The order is the claim: cause, then the command that finds it, then the
+/// family list. A message that listed families first would still contain all
+/// three strings.
+#[then("the refusal names the likely cause and `rocm diagnose` before any package family")]
+async fn assert_refusal_orders_cause_before_families(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    let position = |needle: &str| {
+        output
+            .find(needle)
+            .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
+    };
+    let cause = position("Likely cause:");
+    let diagnose = position("`rocm diagnose`");
+    let families = position("Recognized families:");
+    assert!(
+        cause < diagnose && diagnose < families,
+        "the cause and `rocm diagnose` must come before the family list:\n{output}"
+    );
+}
+
+#[then("the refusal says no GPU target was detected and points at `rocm diagnose`")]
+async fn assert_target_refusal_points_at_diagnose(world: &mut E2eWorld) {
+    let err = world.cli_stderr.clone().unwrap_or_default();
+    assert!(
+        err.contains("no AMD GPU target was detected on this host"),
+        "the refusal should give the missing target as its reason:\n{err}"
+    );
+    assert!(
+        err.contains("Run `rocm diagnose` to see which check fails."),
+        "the refusal should point at `rocm diagnose`:\n{err}"
+    );
+}
+
+/// `rocm diagnose` is the command the refusal sends the user to, so it has to
+/// find what the refusal could only guess at.
+#[then("running `rocm diagnose` reports a ranked cause")]
+async fn assert_diagnose_reports_a_cause(world: &mut E2eWorld) {
+    let (stdout, stderr, _rc) = crate::run_rocm(world, &["diagnose"]);
+    assert!(
+        stdout.contains("#1 (fix-"),
+        "`rocm diagnose` named no cause on a host the install refused for having no GPU:\n\
+         {stdout}\n{stderr}"
+    );
+}
+
+// ── The finding `rocm diagnose` ranks first, quoted in a no-GPU refusal ────
+//
+// ROCMAI-1850. The host is simulated, an empty `ROCM_CLI_TEST_HOST_ROOT`, rather
+// than required, so the scenarios run on a runner with a GPU too: the empty root
+// has no KFD node and no `/dev/dxg`, which reads as a Linux host with no AMD GPU
+// that is not WSL2 whatever machine the suite is on.
+
+/// The simulated host's root, kept under the scenario's isolated root.
+fn no_gpu_host_root(world: &E2eWorld) -> std::path::PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("no-gpu-host-root")
+}
+
+/// Hand the simulated host to the next `rocm` run: `run_rocm_with_scenario_env`
+/// consumes the scenario's environment, so every run asks for it again.
+fn push_no_gpu_host_root(world: &mut E2eWorld) {
+    let root = no_gpu_host_root(world).into_os_string();
+    world.command_env.push(("ROCM_CLI_TEST_HOST_ROOT", root));
+}
+
+#[given("a simulated Linux host that has no AMD GPU and is not WSL2")]
+async fn simulated_host_without_a_gpu(world: &mut E2eWorld) {
+    std::fs::create_dir_all(no_gpu_host_root(world)).expect("failed to create the host root");
+    push_no_gpu_host_root(world);
+}
+
+#[when("the user installs the SDK without naming a package family on that host")]
+async fn user_installs_sdk_without_family_on_the_simulated_host(world: &mut E2eWorld) {
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["install", "sdk", "--dry-run"]);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+/// The claim is that the quoted finding is the one `rocm diagnose` ranks first,
+/// so the expected line is built from `rocm diagnose --json` on the same host,
+/// never from a fixed id: the ranking is the catalog's to change. Its place is
+/// the other half of the claim, after the pointer to the command and before the
+/// family list. The prefix is `RANKED_FIRST_PREFIX` in
+/// `apps/rocm/src/therock/no_gpu_cause.rs`.
+#[then("the refusal quotes what `rocm diagnose` ranks first on that host")]
+async fn assert_refusal_quotes_the_top_finding(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    push_no_gpu_host_root(world);
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "1"]);
+    assert_eq!(rc, 0, "`rocm diagnose --json` failed:\n{stdout}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("`rocm diagnose --json` is not JSON ({e}):\n{stdout}"));
+    // The probe reads the machine the runner is on, and the empty host root does
+    // not hide all of it: a lane's own host can leave `rocm diagnose` with only a
+    // weak finding. With no established finding the refusal must quote nothing
+    // (`render_top_cause` in `apps/rocm/src/therock/no_gpu_cause.rs`), so that
+    // host is held to the other half of the claim instead of failing the step.
+    if report["has_match"] != true {
+        assert!(
+            !output.contains("Ranked first by `rocm diagnose`"),
+            "`rocm diagnose` established no finding, so the refusal must quote none:\n{output}\n{stdout}"
+        );
+        return;
+    }
+    let top = &report["matched"][0];
+    let (id, title) = (
+        top["id"].as_str().expect("the top finding has an id"),
+        top["title"].as_str().expect("the top finding has a title"),
+    );
+    let mut expected = format!("Ranked first by `rocm diagnose`: {title} ({id})");
+    if let Some(evidence) = top["evidence"][0].as_str() {
+        use std::fmt::Write as _;
+        let _ = write!(expected, "\n  - {evidence}");
+    }
+    let position = |needle: &str| {
+        output
+            .find(needle)
+            .unwrap_or_else(|| panic!("the refusal lacks `{needle}`:\n{output}"))
+    };
+    let pointer = position("Run `rocm diagnose` to see which check fails");
+    let quoted = position(&expected);
+    assert!(
+        pointer < quoted,
+        "the quoted finding must follow the pointer to `rocm diagnose`:\n{output}"
+    );
+    if let Some(families) = output.find("Recognized families") {
+        assert!(
+            quoted < families,
+            "the quoted finding must come before the family list:\n{output}"
+        );
+    }
+}
+
+/// A promise that something does not happen, which no happy-path test exercises:
+/// the refusal is the whole answer. A piped run is how a script or CI sees it, so
+/// this also shows the non-interactive path prints no prompt.
+#[then("the refusal asked no question and still failed")]
+async fn assert_refusal_asked_no_question(world: &mut E2eWorld) {
+    let output = unsupported_family_attempt(world);
+    assert!(
+        world.cli_rc.is_some_and(|rc| rc != 0),
+        "the install should have been refused:\n{output}"
+    );
+    assert!(
+        !output.contains("[y/N]") && !output.contains("[Y/n]"),
+        "the refusal should ask nothing:\n{output}"
     );
 }

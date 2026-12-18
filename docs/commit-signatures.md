@@ -13,9 +13,18 @@ Every commit that lands in this repository must be:
 2. **Signed-off** — a DCO `Signed-off-by:` trailer, certifying you have the
    right to submit the change under the project license.
 
-Both requirements are **enforced**, not advisory: local git hooks reject
-non-conforming commits before they leave your machine, and a blocking CI gate
-rejects them on every pull request.
+Both requirements are **enforced**, not advisory: local git hooks and a CI job
+check them. This page is the walk-through for setting up signing and for
+registering your key on GitHub; the sections below hold the steps. What each
+check does, which flags it takes and where it runs are stated by the code and
+config that run it:
+
+- `cargo xtask verify-commits --help` and the module doc of
+  [verify_commits.rs](../xtask/src/verify_commits.rs)
+- the `commit-signatures` job in [ci.yml](../.github/workflows/ci.yml)
+- the `commit-signing-configured` and `verify-commits` hooks in
+  [.pre-commit-config.yaml](../.pre-commit-config.yaml), which
+  [CONTRIBUTING.md](../CONTRIBUTING.md) says how to install
 
 ## Setting Up Signing
 
@@ -63,61 +72,13 @@ is `verified`. For GitHub to report a commit as **Verified** you must:
 If either is missing, the signature exists but GitHub will not mark it
 "Verified", and the CI gate will fail.
 
-## How Enforcement Works
+## Native GitHub Ruleset (Maintainers)
 
-### Local hooks (prek)
-
-The hooks are defined in `.pre-commit-config.yaml`. Install them once:
-
-```bash
-prek install                # pre-commit
-prek install -t pre-push    # pre-push
-```
-
-- **pre-commit**: `cargo xtask verify-commits --check-config` — a fast check
-  that commit signing is enabled (`commit.gpgsign`, in any of git's truthy
-  spellings) and `user.signingkey` is set, with remediation if not.
-- **pre-push**: `cargo xtask verify-commits` — verifies every outgoing commit
-  in `<base>..HEAD` is signed (signature present and not bad) and
-  signed-off. The base is whichever of `origin/main` and
-  `origin/release/*` is closest to `HEAD` (fewest commits ahead), so a branch cut
-  from a release branch is not checked against that branch's own history. Keep
-  them fetched (`git fetch origin`); for any other base, run the check manually
-  with `--base <ref>`.
-
-### CI gate
-
-The `commit-signatures` job in `.github/workflows/ci.yml` runs on pull requests
-and in the merge queue:
-
-```bash
-cargo xtask verify-commits --base origin/<base-branch> --require-verified
-```
-
-`--require-verified` switches on strict mode (GitHub "Verified" via the `gh`
-CLI). The job checks out with `fetch-depth: 0` so the base ref and all PR
-commits are available. On a `merge_group` event it verifies the queued commits
-against the queue's base (`merge_group.base_sha..head_sha`) instead of a PR
-base — so the check still runs in the queue and can safely be made *required*
-without stalling it. Mark it as a required check in branch protection / your
-repository ruleset so it blocks merges.
-
-### The xtask check
-
-`cargo xtask verify-commits` is the single source of truth for the logic:
-
-| Flag                | Meaning                                                           |
-| ------------------- | ---------------------------------------------------------------- |
-| `--base <ref>`      | Base ref; checks `<base>..HEAD`. Defaults to `GITHUB_BASE_REF` (as `origin/<branch>`) in CI, else the closest of `origin/main` and `origin/release/*`. |
-| `--require-verified`| Strict mode: require GitHub's `verification.verified` (needs `gh`). |
-| `--check-config`    | Instead of checking commits, assert local signing is configured. |
-
-An empty commit range is treated as success.
-
-## Native GitHub Ruleset (Complementary)
-
-GitHub can natively **require signed commits** via a repository ruleset. Enable
-it as defense-in-depth alongside the in-repo check:
+A maintainer can also require signed commits natively through a repository
+ruleset, alongside the in-repo check. The "Why a check here beside GitHub's
+signed-commits ruleset" section of the
+[verify_commits.rs](../xtask/src/verify_commits.rs) module doc says what the
+ruleset leaves open. To create one:
 
 ```bash
 gh api -X POST /repos/<owner>/<repo>/rulesets \
@@ -135,15 +96,3 @@ gh api -X POST /repos/<owner>/<repo>/rulesets \
 }
 JSON
 ```
-
-The native ruleset is useful but has **two gaps** that the `verify-commits`
-xtask check exists to close:
-
-1. **It does not apply to pull requests from forks.** Fork PRs can carry
-   unsigned commits that the native rule will not block; the CI gate runs on
-   every PR regardless of source.
-2. **It cannot enforce DCO sign-off.** The native rule only checks signatures,
-   not the `Signed-off-by` trailer.
-
-Run both: the native ruleset for the merge-to-protected-branch path, and the
-xtask check (local hooks + CI) for signatures *and* sign-off on every PR.

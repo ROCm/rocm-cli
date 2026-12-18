@@ -21,8 +21,10 @@
 //! `vulkaninfo`, classified into `VulkanStatus`), `windows_inventory` (the
 //! Windows display-adapter inventory), `wsl` (WSL detection and the Windows host
 //! driver as seen from the guest), `render` (the `rocm examine` text of an
-//! `ExamineSummary`), `diagnostics` (the GPU detection diagnostics text) and
-//! `engine_default` (the default serve engine).
+//! `ExamineSummary`), `readiness` (whether the host can serve a model, decided
+//! once for the report's closing command, `--json` and `--check`), `diagnostics`
+//! (the GPU detection diagnostics text) and `engine_default` (the default serve
+//! engine).
 //!
 //! The `examine` child modules and `fix.rs` still reach several items here
 //! through `lib.rs`'s flat `crate::` re-export paths rather than
@@ -57,6 +59,7 @@ mod engine_default;
 mod gpu_visibility;
 pub(crate) mod linux;
 mod os_facts;
+mod readiness;
 mod render;
 mod unified_memory;
 mod vulkan;
@@ -81,26 +84,33 @@ pub use linux::is_amdgpu_device;
 pub(crate) use linux::pci_bus_device_function;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use linux::{KfdGpuNode, kfd_gpu_nodes_in};
+pub use readiness::{NOT_READY_EXIT_CODE, Readiness, SetupStage};
 pub use unified_memory::detect_host_unified_memory_gib;
 pub use vulkan::{
     VulkanDevice, VulkanEvidence, VulkanStatus, VulkanSupport, amd_icd_driver_label,
     classify_vulkan_support, detect_vulkan_support, icd_driver_label, icd_is_gpu_driver,
     parse_vulkaninfo_summary, parse_windows_vulkan_icd_listing, windows_icds_from_capture,
 };
-pub(crate) use windows_inventory::detect_windows_amd_driver_info;
-#[cfg(test)]
-use windows_inventory::parse_windows_examine_inventory;
+pub(crate) use windows_inventory::{
+    AdapterVendor, VideoControllerAdapter, WindowsVideoRead, detect_windows_amd_driver_info,
+};
 use windows_inventory::{
     WindowsExamineInventory, detect_windows_amd_display_driver,
     detect_windows_display_gfx_target_with_inventory, detect_windows_examine_inventory,
     detect_windows_examine_inventory_with_driver_facts,
+};
+#[cfg(test)]
+use windows_inventory::{
+    parse_windows_examine_inventory, parse_windows_video_controller_inventory,
 };
 #[cfg(target_os = "linux")]
 use wsl::detect_wsl_windows_display_probe_text;
 pub use wsl::ldconfig_cache;
 #[cfg(test)]
 use wsl::local_windows_host_driver_probe;
-pub use wsl::{WSL_ROCDXG_READY, WslHostDriverProbe, is_wsl_host};
+pub use wsl::{
+    WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY, WslHostDriverProbe, is_wsl_host,
+};
 pub(crate) use wsl::{
     detect_local_windows_host_driver, detect_wsl_host_driver, detect_wsl_summary, is_wsl1_kernel,
     ldconfig_lists_librocdxg,
@@ -188,6 +198,61 @@ pub struct DriverSummary {
     pub windows: Option<crate::windows_driver::WindowsDriverInfo>,
 }
 
+/// The [`DriverSummary::status`] word for a Linux host whose `amdgpu` kernel
+/// module is present.
+const AMDGPU_AVAILABLE: &str = "amdgpu_available";
+
+impl DriverSummary {
+    /// Whether this status says the GPU driver is usable as it stands: the
+    /// `amdgpu` module on Linux, the ROCDXG path on WSL, the AMD display driver
+    /// on Windows.
+    ///
+    /// Any other word reads as not ready, including a status a later change
+    /// adds: the failure that costs least is showing a detail line that was not
+    /// needed, not hiding the one that was. The concise `rocm examine` report
+    /// uses this to decide whether to print [`Self::detail`].
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            AMDGPU_AVAILABLE | WSL_ROCDXG_READY | AMD_DISPLAY_DRIVER_DETECTED
+        )
+    }
+
+    /// The status in words a reader needs no WSL knowledge for, for the
+    /// `Driver:` line of the text reports. The three WSL statuses get their own
+    /// wording; any other status, including one a later change adds, prints as
+    /// itself with its underscores read as spaces, so it still shows.
+    ///
+    /// The status word itself, which `--json` and the full report's
+    /// `driver_status` key carry, is not changed: those are the stable form.
+    ///
+    /// The WSL wordings state how far the distro's GPU setup goes and nothing
+    /// about whether a GPU was found. The status is derived from the distro's
+    /// files (`wsl_driver_summary`) and the target can come from the Windows host,
+    /// so the `Driver:` line can sit under either `AMD GPU detected` or `AMD GPU
+    /// not detected yet`, and a wording about the GPU itself could contradict the
+    /// line above it. The `wsl_gpu_plumbing_missing` wording says "device or
+    /// library" and does not name `/dev/dxg`, because that status is reported
+    /// when either `/dev/dxg` or the dxcore library is missing (see
+    /// `wsl_driver_summary`); the detail line under the `Driver:` line lists
+    /// which.
+    #[must_use]
+    pub fn plain_label(&self) -> String {
+        match self.status.as_str() {
+            WSL_GPU_PLUMBING_MISSING => {
+                "WSL GPU setup incomplete: GPU device or library missing".to_owned()
+            }
+            WSL_ROCDXG_MISSING => {
+                "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
+                    .to_owned()
+            }
+            WSL_ROCDXG_READY => "WSL GPU setup complete".to_owned(),
+            other => other.replace('_', " "),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WslSummary {
     pub is_wsl: bool,
@@ -250,7 +315,12 @@ impl ExamineSummary {
     /// date. Everything that prints the summary, or serializes it for a client
     /// (`rocm examine`, the MCP and bridge snapshots), wants this one.
     pub fn gather() -> Result<Self> {
-        Self::gather_scoped(true, None)
+        Self::gather_scoped(
+            true,
+            None,
+            &WindowsVideoRead::new(),
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// [`gather`](Self::gather) for the examination of this same host, which
@@ -266,8 +336,21 @@ impl ExamineSummary {
     /// transient failure, and a hung `uname` costs one timeout rather than two.
     /// Everywhere else (the examination does not read the kernel on Windows) the
     /// summary reads it itself, as [`gather`](Self::gather) does.
-    pub(crate) fn gather_after(examination: &crate::Examination) -> Result<Self> {
-        Self::gather_scoped(true, Some(&examination.kernel_release))
+    ///
+    /// On Windows the examination's GPU list and this summary's adapter
+    /// inventory both need the video controller's answer. `video` is the read
+    /// the examination was probed with, so that query runs once and the summary
+    /// takes the examination's answer, a failed one included.
+    pub(crate) fn gather_after(
+        examination: &crate::Examination,
+        video: &WindowsVideoRead,
+    ) -> Result<Self> {
+        Self::gather_scoped(
+            true,
+            Some(&examination.kernel_release),
+            video,
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// The host summary without the probes that spawn a process purely to
@@ -282,7 +365,12 @@ impl ExamineSummary {
     /// and never to "no Vulkan". The GPU target, CPU, RAM and every other field
     /// are the same.
     pub fn gather_without_driver_facts() -> Result<Self> {
-        Self::gather_scoped(false, None)
+        Self::gather_scoped(
+            false,
+            None,
+            &WindowsVideoRead::new(),
+            detect_windows_examine_inventory_with_driver_facts,
+        )
     }
 
     /// `host_probes` buys the fields that cost a spawned process to describe
@@ -290,10 +378,19 @@ impl ExamineSummary {
     /// detail of either one: a caller that wants neither must pay for neither,
     /// which is what [`gather_without_driver_facts`](Self::gather_without_driver_facts)
     /// is for.
-    fn gather_scoped(host_probes: bool, examined_kernel: Option<&str>) -> Result<Self> {
+    ///
+    /// `with_driver_facts` builds the Windows inventory a `host_probes` summary
+    /// reads, and is handed `video`; it is an argument so that a test on any host
+    /// can see which read the summary gave it.
+    fn gather_scoped(
+        host_probes: bool,
+        examined_kernel: Option<&str>,
+        video: &WindowsVideoRead,
+        with_driver_facts: impl FnOnce(&WindowsVideoRead) -> Option<WindowsExamineInventory>,
+    ) -> Result<Self> {
         let paths = AppPaths::discover()?;
         let windows_inventory = if host_probes {
-            detect_windows_examine_inventory_with_driver_facts()
+            with_driver_facts(video)
         } else {
             detect_windows_examine_inventory()
         };
@@ -436,7 +533,7 @@ fn detect_driver_summary() -> DriverSummary {
         return DriverSummary {
             policy: "linux_official_amd_dkms_wrapper".to_owned(),
             status: if module_detected {
-                "amdgpu_available".to_owned()
+                AMDGPU_AVAILABLE.to_owned()
             } else {
                 "not_detected".to_owned()
             },
@@ -734,6 +831,128 @@ mod tests {
     use std::path::PathBuf;
     use windows_inventory::WindowsInventorySources;
 
+    /// Which driver statuses the concise `rocm examine` report treats as ready,
+    /// so it hides the detail line only for a driver that needs no attention.
+    /// The three ready words are the ones the three platform producers emit;
+    /// everything else, including a word no producer emits yet, is not ready.
+    #[test]
+    fn only_the_statuses_that_mean_a_usable_driver_read_as_ready() {
+        let driver = |status: &str| DriverSummary {
+            policy: "test".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        for ready in [
+            AMDGPU_AVAILABLE,
+            WSL_ROCDXG_READY,
+            AMD_DISPLAY_DRIVER_DETECTED,
+        ] {
+            assert!(driver(ready).is_ready(), "{ready} is a usable driver");
+        }
+        for not_ready in [
+            "not_detected",
+            "unsupported_platform",
+            WSL_ROCDXG_MISSING,
+            WSL_GPU_PLUMBING_MISSING,
+            "a_status_added_later",
+        ] {
+            assert!(!driver(not_ready).is_ready(), "{not_ready} needs attention");
+        }
+    }
+
+    /// The `Driver:` line says what the status means for each of the three WSL
+    /// statuses, never the status word. The label matches on the constants the
+    /// producer emits, so a rename of one keeps the two together; a fourth
+    /// status the producer gains would print through the fallback until it gets
+    /// a wording of its own, which is the behaviour the next test pins.
+    #[test]
+    fn the_wsl_driver_statuses_read_in_plain_words() {
+        let driver = |status: &str| DriverSummary {
+            policy: "wsl_rocdxg".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        assert_eq!(
+            driver(WSL_GPU_PLUMBING_MISSING).plain_label(),
+            "WSL GPU setup incomplete: GPU device or library missing"
+        );
+        assert_eq!(
+            driver(WSL_ROCDXG_MISSING).plain_label(),
+            "WSL GPU setup incomplete: ROCm GPU library (librocdxg) missing or not usable"
+        );
+        assert_eq!(
+            driver(WSL_ROCDXG_READY).plain_label(),
+            "WSL GPU setup complete"
+        );
+        for status in [
+            WSL_GPU_PLUMBING_MISSING,
+            WSL_ROCDXG_MISSING,
+            WSL_ROCDXG_READY,
+        ] {
+            assert!(
+                !driver(status).plain_label().contains("plumbing")
+                    && !driver(status).plain_label().contains('_'),
+                "{status} still reads as jargon"
+            );
+        }
+    }
+
+    /// Every status that is not a WSL one keeps its old reading, and a status no
+    /// producer emits yet still prints rather than disappearing.
+    #[test]
+    fn other_driver_statuses_keep_their_underscore_reading() {
+        let driver = |status: &str| DriverSummary {
+            policy: "test".to_owned(),
+            status: status.to_owned(),
+            detail: None,
+            windows: None,
+        };
+        for (status, label) in [
+            (AMDGPU_AVAILABLE, "amdgpu available"),
+            (AMD_DISPLAY_DRIVER_DETECTED, "amd display driver detected"),
+            ("not_detected", "not detected"),
+            ("a_status_added_later", "a status added later"),
+        ] {
+            assert_eq!(driver(status).plain_label(), label);
+        }
+    }
+
+    /// The producer emits the constants the label matches on for the two states
+    /// of the WSL driver path that are not ready (no device or dxcore, and both
+    /// present with the library missing); the ready one is derived by the
+    /// `on_wsl` fixture in `host_gpu/render.rs`, which asserts the status the
+    /// producer gives for a complete chain.
+    #[test]
+    fn the_wsl_driver_producer_emits_the_statuses_the_label_names() {
+        let wsl = |dxg_device: bool, dxcore: bool| WslSummary {
+            is_wsl: true,
+            dxg_device,
+            dxcore,
+            librocdxg: false,
+            rocdxg_dids: false,
+            ldconfig_librocdxg: false,
+            librocdxg_on_ld_library_path: false,
+            librocdxg_beside_runtime: false,
+            rocminfo: false,
+            cargo: false,
+            detail: None,
+        };
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(false, false)).status,
+            WSL_GPU_PLUMBING_MISSING
+        );
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(true, false)).status,
+            WSL_GPU_PLUMBING_MISSING
+        );
+        assert_eq!(
+            wsl::wsl_driver_summary(&wsl(true, true)).status,
+            WSL_ROCDXG_MISSING
+        );
+    }
+
     /// The summary's CPU on Windows is the inventory's CPU row and nothing else:
     /// with an inventory that has no such row, or with no inventory at all, it
     /// is no CPU, and the Linux reader is never asked. Before, an absent
@@ -830,6 +1049,7 @@ mod tests {
                 paths: Vec::new(),
                 detail: None,
                 version: None,
+                distro_sdk: None,
             },
             wsl: None,
             managed_runtime_count: 0,
@@ -873,7 +1093,7 @@ mod tests {
         }
         fn video_controller(&mut self) -> Option<WindowsExamineInventory> {
             self.calls.push("video");
-            Self::answer(self.video)
+            self.video.map(parse_windows_video_controller_inventory)
         }
         fn pnp_entity(&mut self) -> Option<WindowsExamineInventory> {
             self.calls.push("pnp_entity");
@@ -918,6 +1138,33 @@ mod tests {
             lean.driver.windows,
             full.driver.windows
         );
+    }
+
+    /// The summary builds its Windows inventory through the read it is given, not
+    /// one of its own: the examination's read, handed over by
+    /// `Examination::probe_with_summary`, is the one the inventory has to ask
+    /// through for the two stacks to share a query. Off Windows the inventory
+    /// itself is empty, so what is held here is the argument `gather_scoped`
+    /// hands on. The lean scope asks for no driver facts and builds no
+    /// inventory through it.
+    #[test]
+    fn the_summary_asks_for_its_inventory_through_the_read_it_is_given() {
+        let read = WindowsVideoRead::new();
+        let mut seen = None;
+        ExamineSummary::gather_scoped(true, None, &read, |given| {
+            seen = Some(std::ptr::eq(given, &raw const read));
+            None
+        })
+        .expect("summary");
+        assert_eq!(seen, Some(true));
+
+        let mut lean_asked = false;
+        ExamineSummary::gather_scoped(false, None, &read, |_| {
+            lean_asked = true;
+            None
+        })
+        .expect("lean summary");
+        assert!(!lean_asked);
     }
 
     /// The lean scope must not run the Vulkan probe. This is the assertion, not

@@ -94,6 +94,15 @@
 //! is what catches it there. It reuses `comfyui-03`'s argument-less `comfyui
 //! install` When step.
 //!
+//! `comfyui-23` runs the same planted install with a `fake-python` that reports a
+//! runtime holding a `triton` other than the one its torch requires (the
+//! `FAKE_PYTHON_STACK_VERSIONS` map it is given) and a `fake-uv` that logs its
+//! arguments (`FAKE_UV_LOG`), and adds a `triton` requirement to the checkout's. It
+//! asserts the constraint file and the override file the CLI wrote, that `uv` was
+//! pointed at both and that the install log records the `triton` requirement the
+//! override replaced; whether `uv` then resolves is `comfyui-14`'s question, on a
+//! real runtime.
+//!
 //! `comfyui-20` and `comfyui-21` cover a saved record of the ComfyUI
 //! rocm-cli started that cannot be parsed: they plant a `running.json` cut
 //! off mid-write. `comfyui-20` also plants the layout an install leaves: a
@@ -108,6 +117,19 @@
 //! record. `comfyui-21` and `comfyui-22` also run a chat turn with tools on
 //! and no assistant model running, which the CLI answers from its own
 //! read-only `comfyui status` call, and read its "ROCm CLI summary".
+//!
+//! `comfyui-25` plants the same kind of install with a `fake-python` that, set
+//! by `FAKE_PYTHON_HANG_GPU_CHECK`, writes its process id and never returns from
+//! the GPU check, and gives the check three seconds through
+//! `ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE` (read only by
+//! `e2e-test-hooks` builds), so the five-minute deadline is not waited for. The
+//! `start` step runs under its own bound (`GPU_CHECK_HANG_START_WAIT`), so a
+//! `rocm` that ignores the deadline fails the scenario instead of holding the
+//! lane, and records the stand-in's identity so teardown ends it if `rocm` did
+//! not. It asserts the error and its advice, that the stand-in's process was
+//! ended, that no record or run log was left and nothing answers on the port,
+//! then runs the command the error named. The real GPU run of the same commands
+//! is `comfyui-24`, in `comfyui_gpu_steps.rs`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -238,6 +260,18 @@ fn plant_ready_runtime(data: &Path, key: &str) {
         serde_json::to_vec_pretty(&manifest).expect("manifest serialises"),
     )
     .unwrap_or_else(|e| panic!("failed to write the planted runtime manifest: {e}"));
+}
+
+/// A ready runtime that is also the active one, for scenarios outside this
+/// module that need the CLI to report a managed runtime in use. It replaces the
+/// scenario's `config.json`, so it is for scenarios that wrote none.
+pub(crate) fn plant_active_ready_runtime(world: &E2eWorld) {
+    plant_ready_runtime(&data_dir(world), RUNTIME_KEY);
+    write_fixture(
+        &root(world).join("config").join("config.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({ "active_runtime_key": RUNTIME_KEY }))
+            .expect("config serialises"),
+    );
 }
 
 /// The on-disk half of [`plant_ready_runtime`]: the install root and what the
@@ -389,6 +423,72 @@ async fn uv_install_prints_progress_and_succeeds(world: &mut E2eWorld) {
     // second call, unlike `comfyui-01`, which fails before reaching it.
 }
 
+/// The installed versions `comfyui-23`'s runtime reports for its torch stack. The
+/// `triton` is the one vLLM's wheel requires; the torch beside it requires
+/// [`TORCH_REQUIRED_TRITON`], which is the mismatch that made the ComfyUI
+/// dependency install fail on a runtime with vLLM in it.
+const RUNTIME_TORCH: &str = "2.14.0+rocm10.2.0";
+const RUNTIME_TORCHVISION: &str = "0.29.2+rocm10.2.0";
+const RUNTIME_TORCHAUDIO: &str = "2.11.1+rocm10.2.0";
+const RUNTIME_TRITON: &str = "3.8.0+git669b31ac";
+const TORCH_REQUIRED_TRITON: &str = "3.9.0+git0a6e13e6.rocm10.2.0";
+
+/// Where the fake `uv` of `comfyui-23` appends the arguments of each call.
+fn uv_call_log(world: &E2eWorld) -> PathBuf {
+    root(world).join("comfyui-fixture").join("uv-calls.log")
+}
+
+#[given("the runtime holds torch 2.14.0 and a triton other than the one torch requires")]
+async fn runtime_holds_foreign_triton(world: &mut E2eWorld) {
+    assert_ne!(
+        RUNTIME_TRITON, TORCH_REQUIRED_TRITON,
+        "the scenario needs a triton torch does not require"
+    );
+    let versions = serde_json::json!({
+        "torch": RUNTIME_TORCH,
+        "torchvision": RUNTIME_TORCHVISION,
+        "torchaudio": RUNTIME_TORCHAUDIO,
+        "triton": RUNTIME_TRITON,
+    });
+    world
+        .command_env
+        .push(("FAKE_PYTHON_STACK_VERSIONS", versions.to_string().into()));
+}
+
+/// The requirement `comfyui-23`'s checkout adds to the one the pending-dependencies
+/// Given plants, and the line the install log must then carry.
+const TRITON_REQUIREMENT: &str = "triton>=3.0";
+
+#[given("ComfyUI's requirements ask for a triton version")]
+async fn comfyui_requirements_ask_for_triton(world: &mut E2eWorld) {
+    let requirements = install_root(world)
+        .join("apps")
+        .join("comfyui")
+        .join("source")
+        .join("requirements.txt");
+    let planted = std::fs::read_to_string(&requirements)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", requirements.display()));
+    write_fixture(
+        &requirements,
+        &format!("{}\n{TRITON_REQUIREMENT}\n", planted.trim_end()),
+    );
+}
+
+#[given("the ComfyUI dependency install with uv records its arguments and succeeds")]
+async fn uv_install_records_arguments_and_succeeds(world: &mut E2eWorld) {
+    let uv = root(world)
+        .join("comfyui-fixture")
+        .join("uv-bin")
+        .join(fixture_target_name("uv"));
+    world.command_env.extend(install_fake_uv(&uv, 0, None));
+    world
+        .command_env
+        .push(("ROCM_CLI_UV_BINARY", uv.into_os_string()));
+    world
+        .command_env
+        .push(("FAKE_UV_LOG", uv_call_log(world).into_os_string()));
+}
+
 #[when("the user installs ComfyUI")]
 async fn install_comfyui(world: &mut E2eWorld) {
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
@@ -461,6 +561,95 @@ async fn cli_succeeds_and_shows_progress(world: &mut E2eWorld) {
     );
 }
 
+#[then("the CLI succeeds")]
+async fn cli_succeeds(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let rc = world.cli_rc.unwrap_or(-1);
+    assert!(
+        rc == 0,
+        "expected the ComfyUI install to succeed, got rc={rc}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+/// The value following `flag` in the arguments of the one `uv pip install` call.
+/// `fake-uv` logs its arguments joined with spaces, so this assumes no argument
+/// holds one, which the scenario's own folders do not.
+fn uv_flag_value(call: &str, flag: &str) -> Option<String> {
+    let mut words = call.split(' ');
+    words.find(|word| *word == flag)?;
+    words.next().map(str::to_owned)
+}
+
+#[then(
+    "uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement"
+)]
+async fn uv_told_to_take_installed_triton(world: &mut E2eWorld) {
+    let log = uv_call_log(world);
+    let calls = std::fs::read_to_string(&log)
+        .unwrap_or_else(|e| panic!("the fake uv logged no call to {}: {e}", log.display()));
+    let installs: Vec<&str> = calls
+        .lines()
+        .filter(|line| line.starts_with("pip install "))
+        .collect();
+    assert_eq!(
+        installs.len(),
+        1,
+        "expected one `uv pip install` call, got:\n{calls}"
+    );
+
+    // What the CLI left on disk for `uv` to read, and that `uv` was pointed at it.
+    let read_pin_file = |flag: &str| -> String {
+        let path = uv_flag_value(installs[0], flag)
+            .unwrap_or_else(|| panic!("`uv pip install` was given no {flag}: {}", installs[0]));
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read the {flag} file {path}: {e}"))
+    };
+    assert_eq!(
+        read_pin_file("--constraint"),
+        format!(
+            "torch=={RUNTIME_TORCH}\ntorchvision=={RUNTIME_TORCHVISION}\ntorchaudio=={RUNTIME_TORCHAUDIO}\n"
+        ),
+        "the torch stack must stay pinned to what the runtime holds"
+    );
+    assert_eq!(
+        read_pin_file("--override"),
+        format!("triton=={RUNTIME_TRITON}\n"),
+        "torch's requirement for triton must be replaced by the installed one, never the \
+         {TORCH_REQUIRED_TRITON} torch asks for"
+    );
+}
+
+#[then("the install log records the requirement the override replaced")]
+async fn install_log_records_overridden_requirement(world: &mut E2eWorld) {
+    let logs_dir = install_root(world)
+        .join("apps")
+        .join("comfyui")
+        .join("logs");
+    let logs: Vec<PathBuf> = std::fs::read_dir(&logs_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", logs_dir.display()))
+        .map(|entry| entry.expect("failed to read log dir entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("install-"))
+        })
+        .collect();
+    assert_eq!(
+        logs.len(),
+        1,
+        "expected exactly one install log under {}, found {logs:?}",
+        logs_dir.display()
+    );
+    let log = std::fs::read_to_string(&logs[0])
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", logs[0].display()));
+    let expected = format!("ComfyUI's requirements name {TRITON_REQUIREMENT};");
+    assert!(
+        log.contains(&expected),
+        "expected the install log to say {expected:?}, got:\n{log}"
+    );
+}
+
 /// The `folder:` line `install` and `status` both print names this
 /// directory, not the runtime root or the bare app root; the fixture
 /// plants only `requirements.txt` here (production also has `main.py`).
@@ -518,6 +707,10 @@ async fn plant_two_ready_runtimes(world: &mut E2eWorld) {
 
 #[when("the user installs ComfyUI without choosing a runtime")]
 async fn install_comfyui_without_runtime(world: &mut E2eWorld) {
+    // On a real runtime this installs ComfyUI's dependencies and takes minutes;
+    // the heartbeat speaks only after eight seconds of silence, so the quick
+    // installs against a planted runtime print nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm comfyui install");
     let (stdout, stderr, rc) = crate::run_rocm(world, &["comfyui", "install"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -917,9 +1110,10 @@ async fn paced_comfyui_source_archive_fixture(world: &mut E2eWorld) {
         format!("{base}/archive/comfyui-source.tar.gz").into(),
     ));
     // This planted runtime would otherwise make the install's startup update
-    // check run first, ahead of the download this scenario observes: on the
-    // Strix Halo WSL2 lane the check's `uv` and Python downloads sometimes
-    // outlast `PTY_SCREEN_TIMEOUT`, so the spinner is never reached.
+    // check run first, ahead of the download this scenario observes: on a slow
+    // network the check's package-index requests can each take their full wait,
+    // and on the ROCm 10 layout it can fetch `uv`, before the install starts,
+    // which eats into `PTY_SCREEN_TIMEOUT`.
     disable_startup_update_check(world);
 }
 
@@ -929,7 +1123,9 @@ async fn install_comfyui_under_pty(world: &mut E2eWorld) {
         TuiSession::spawn(world, &["comfyui", "install", "--runtime-id", RUNTIME_KEY])
             .unwrap_or_else(|e| panic!("failed to spawn `rocm comfyui install` under a pty: {e}"));
     // The completion report is only ~10 lines today, safely inside the default
-    // 24-row screen (0 lines of scrollback) — but nothing guards against that
+    // 24-row screen — which is all `screen_text` reads, the retained scrollback
+    // behind it being visible only through `transcript_text` — but nothing
+    // guards against that
     // growing and silently turning `assert_comfyui_spinner_line_cleared`'s
     // negative check into a tautology, the same trap `therock_steps.rs`'s
     // identical check hit once its own (much longer) summary was added. Grow
@@ -1071,14 +1267,13 @@ async fn used_comfyui_install(world: &mut E2eWorld) {
 /// Keeps the CLI's startup update check from running in this scenario.
 ///
 /// With a runtime installed, a scenario's first `rocm` call otherwise runs the
-/// check for the planted runtime: a real `uv` download, a managed-Python setup
-/// and a package-index query. That takes 10-15s on a hosted runner and
-/// unbounded time on a slow network, it prints its progress on the terminal of
-/// the command that triggered it, and while it runs it blocks the thread
-/// cucumber polls every other scenario from (#661). A scenario that waits for
-/// the install's own output under a deadline (`comfyui-04`'s download spinner)
-/// would spend that deadline inside the check instead. Nothing here is about
-/// updates.
+/// check for the planted runtime: a search for a Python on `PATH` and
+/// package-index requests, each of which waits up to 2s on a slow network (on
+/// the ROCm 10 layout it can also fetch `uv`). While it runs
+/// it blocks the thread cucumber polls every other scenario from (#661). A
+/// scenario that waits for the install's own output under a deadline
+/// (`comfyui-04`'s download spinner) would spend part of that deadline inside
+/// the check instead. Nothing here is about updates.
 ///
 /// This is `command_env`, so it reaches the two ways these scenarios run `rocm`
 /// that apply it: `run_keeping_scenario_env` (through
@@ -1512,7 +1707,7 @@ fn spawn_stand_in() -> u32 {
 }
 
 /// Where `rocm comfyui start` records the ComfyUI it started.
-fn running_state_path(world: &E2eWorld) -> PathBuf {
+pub fn running_state_path(world: &E2eWorld) -> PathBuf {
     data_dir(world)
         .join("apps")
         .join("comfyui")
@@ -2433,6 +2628,11 @@ async fn setup_isolated_runtime(world: &mut E2eWorld) {
     // throwaway runtime prefix. The runtime lands under the World's per-scenario
     // data dir (only the download caches are shared), so a plain `install sdk` here
     // lands in this scenario's own tree.
+    //
+    // A multi-gigabyte install the step waits for with nothing to print: the
+    // heartbeat tells the nightly log it is still running, after eight seconds
+    // of silence and not before, so a quick install prints nothing.
+    let _heartbeat = rocm_core::step_progress::StepProgress::start("rocm install sdk --yes");
     crate::run_rocm_ok(world, &["install", "sdk", "--yes"]);
 }
 
@@ -2577,4 +2777,193 @@ fn nvidia_added(baseline: &[String], after: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|name| !baseline.contains(name))
         .collect()
+}
+
+// ---- comfyui-25: a GPU check that never finishes ----------------------------
+
+/// How long the harness lets `rocm comfyui start` run in `comfyui-25`: far above
+/// the few seconds the product is given for the check and far below the five
+/// minutes it has without the test hook, so a `rocm` that ignores the deadline
+/// fails the scenario with a message instead of holding the lane.
+const GPU_CHECK_HANG_START_WAIT: Duration = Duration::from_secs(90);
+
+/// Where the stand-in Python writes its process id when it is run for the GPU
+/// check and never returns.
+fn hung_gpu_check_pid_file(world: &E2eWorld) -> PathBuf {
+    root(world).join("hung-gpu-check.pid")
+}
+
+#[given("the Python ComfyUI runs on never finishes the GPU check")]
+async fn python_never_finishes_the_gpu_check(world: &mut E2eWorld) {
+    let python = data_dir(world)
+        .join("runtimes")
+        .join("roots")
+        .join(RUNTIME_KEY)
+        .join("bin")
+        .join(fixture_target_name("python3"));
+    install_fake_python(&python);
+    write_fixture(
+        &comfyui_source_dir(world).join("main.py"),
+        "# stand-in for ComfyUI's main.py\n",
+    );
+    let pid_file = hung_gpu_check_pid_file(world);
+    world
+        .command_env
+        .push(("FAKE_PYTHON_HANG_GPU_CHECK", pid_file.into_os_string()));
+}
+
+#[given(expr = "the GPU check is given {int} seconds to finish")]
+async fn gpu_check_is_given_seconds(world: &mut E2eWorld, seconds: u32) {
+    world.command_env.push((
+        "ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE",
+        seconds.to_string().into(),
+    ));
+}
+
+#[when("the user starts ComfyUI on a free local port and waits for the command to end")]
+async fn start_comfyui_waiting_for_it_to_end(world: &mut E2eWorld) {
+    let port = rocm_core::net::free_loopback_port().expect("a free loopback port");
+    world.comfyui_gpu_port = Some(port);
+    let port_text = port.to_string();
+    let args = [
+        "comfyui",
+        "start",
+        "--no-open-browser",
+        "--port",
+        port_text.as_str(),
+    ];
+    let env: Vec<(String, String)> = world
+        .command_env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let (stdout, stderr, rc) =
+        crate::run_rocm_bounded_with_env(world, &args, &env, GPU_CHECK_HANG_START_WAIT);
+    // Recorded before anything is asserted, so a failing step still has teardown
+    // end the stand-in if `rocm` left it running.
+    if let Some(pid) = std::fs::read_to_string(hung_gpu_check_pid_file(world))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+    {
+        world.recorded_descendant = Some(rocm_core::ProcessIdentity::capture(pid));
+    }
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then(expr = "start ends with an error saying the GPU check did not finish within {int} seconds")]
+async fn start_ends_saying_the_gpu_check_did_not_finish(world: &mut E2eWorld, seconds: u32) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let rc = world.cli_rc.expect("no `rocm comfyui start` was run");
+    assert_ne!(
+        rc, -1,
+        "`rocm comfyui start` did not end by itself:\n{stderr}"
+    );
+    assert_ne!(
+        rc, 0,
+        "start must fail:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let expected =
+        format!("ComfyUI's AMD GPU check did not finish within {seconds} seconds and was stopped.");
+    assert!(
+        stderr.contains(&expected),
+        "wanted `{expected}` in:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("No CPU mode was used"),
+        "the error must say no CPU mode was used:\n{stderr}"
+    );
+    for fallback in ["falling back", "CPU fallback", "Running on CPU"] {
+        assert!(!stderr.contains(fallback), "{stderr}");
+    }
+    assert!(
+        !stdout.contains("status:") && !stdout.contains("URL:"),
+        "start must print no result:\n{stdout}"
+    );
+}
+
+#[then("the Python that was checking the GPU was ended")]
+async fn the_hung_python_was_ended(world: &mut E2eWorld) {
+    let text = std::fs::read_to_string(hung_gpu_check_pid_file(world)).unwrap_or_default();
+    let pid: u32 = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("the stand-in Python never wrote its process id: {text:?}"));
+    assert_eq!(
+        rocm_core::identity_state(&rocm_core::ProcessIdentity::capture(pid)),
+        rocm_core::IdentityState::Gone,
+        "the Python the GPU check started (pid {pid}) was left running"
+    );
+}
+
+#[then("rocm-cli saved no record of a started ComfyUI and nothing answers on that port")]
+async fn nothing_was_started(world: &mut E2eWorld) {
+    assert!(
+        !running_state_path(world).exists(),
+        "start saved a record of a ComfyUI it did not start at {}",
+        running_state_path(world).display()
+    );
+    // The folder `start` writes its run log to, the one the logs scenario above
+    // plants `start-e2e.log` in and `rocm comfyui logs` then shows.
+    let logs = comfyui_run_log_path(world)
+        .parent()
+        .expect("the run log has a folder")
+        .to_path_buf();
+    let run_logs = e2e_cucumber::comfyui_gpu::run_logs_in(&logs)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", logs.display()));
+    assert!(
+        run_logs.is_empty(),
+        "start began a run log in {}: {run_logs:?}",
+        logs.display()
+    );
+    let port = world
+        .comfyui_gpu_port
+        .expect("no step started ComfyUI, so there is no port to ask");
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(1),
+        )
+        .is_err(),
+        "something answers on port {port}"
+    );
+}
+
+#[when("the user runs the command the error named")]
+async fn run_the_command_the_error_named(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // Taken from the error itself, so the advice is what gets run.
+    let command = stderr
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .find(|text| text.starts_with("rocm "))
+        .unwrap_or_else(|| panic!("the error names no `rocm ...` command:\n{stderr}"));
+    let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    let (stdout, stderr, rc) = crate::run_rocm(world, &args);
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("that command succeeds and says whether the AMD GPU is detected")]
+async fn named_command_says_whether_the_gpu_is_detected(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        world.cli_rc,
+        Some(0),
+        "the command the error named failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // A result line of `rocm examine`, not any text about a GPU: the error's
+    // advice has to be a command that answers the question it raised.
+    if let Err(why) = e2e_cucumber::comfyui_gpu::check_examine_result(&stdout) {
+        panic!("the command the error named does not say whether an AMD GPU is detected: {why}");
+    }
 }

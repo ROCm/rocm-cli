@@ -18,6 +18,7 @@ use crate::cli_args::{
     InstallFormat, PermissionsModeArg, Provider, TelemetryModeArg, WatcherModeArg,
 };
 use crate::service_records::DEFAULT_SERVICE_PRUNE_MIN_AGE_HOURS;
+use crate::therock::TheRockChannel;
 use crate::{comfyui, storage};
 use clap::Subcommand;
 use std::path::PathBuf;
@@ -75,13 +76,13 @@ rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
 rocm install sdk --devel\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
-        /// TheRock ROCm SDK channel to install from: `release` or `nightly`.
+        /// TheRock ROCm SDK channel to install from.
         ///
         /// This picks the ROCm SDK stream only. It is separate from the channel
         /// the `rocm` binary itself was installed from (`install.sh`,
         /// `install.ps1`); `rocm update` updates SDK runtimes, not the binary.
-        #[arg(long, default_value = "release")]
-        channel: String,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = TheRockChannel::Release)]
+        channel: TheRockChannel,
         /// Package format to install [possible values: wheel, tarball].
         #[arg(long, default_value = "wheel")]
         format: InstallFormat,
@@ -133,14 +134,16 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// `rocm runtimes list` shows which is which.
         #[arg(long)]
         devel: bool,
-        /// Resolve the install plan without changing files. If no exact GPU
-        /// target can be determined, which a real install refuses, the plan
+        /// Resolve the install plan without installing anything. If no exact
+        /// GPU target can be determined, which a real install refuses, the plan
         /// prints with a `dry_run_refusal:` line and the command exits 1.
         ///
-        /// Downloads no uv and prepares no Python. For ROCm 10 and newer on a
-        /// host with no uv installed, the plan marks the package versions it
-        /// would need uv to choose, and everything made from them, as not
-        /// resolved.
+        /// Downloads no uv, prepares no Python, installs no packages and adds
+        /// no runtime. It does fetch the package index to resolve the plan and
+        /// keeps a copy in the cache folder, and writes ROCm CLI's log and audit
+        /// entry. For ROCm 10 and newer on a host with no uv installed, the plan
+        /// marks the package versions it would need uv to choose, and everything
+        /// made from them, as not resolved.
         #[arg(long)]
         dry_run: bool,
         /// Approve replacing the current active default ROCm runtime (and
@@ -315,9 +318,10 @@ undo more than one activation."
         /// Runtime key to assign.
         #[arg(long)]
         runtime_key: Option<String>,
-        /// Channel label to assign.
-        #[arg(long)]
-        channel: Option<String>,
+        /// ROCm SDK channel to record for the runtime; with none, the channel
+        /// of --runtime-id, or release when that is not given either.
+        #[arg(long, value_enum, ignore_case = true)]
+        channel: Option<TheRockChannel>,
         /// Replace an existing record with the same key.
         #[arg(long)]
         replace: bool,
@@ -458,6 +462,27 @@ pub(crate) enum ServicesCommand {
     /// however many servers are listed), and a server that does not answer in
     /// time simply has no device line. `--json` asks nothing and carries no
     /// device field: it is the stored records, returned as fast as before.
+    ///
+    /// A server whose engine has reported the ROCm version it pinned for its backend
+    /// (Lemonade's ROCm backend does) also has a `backend ROCm:` line. It is
+    /// read from the stored record, not asked of the server, so it costs nothing
+    /// and `--json` carries it as `backend_rocm_version`; a server that has
+    /// reported none has neither. The version is the one the backend was built
+    /// for: the active runtime's after a successful alignment, and Lemonade's own
+    /// pin when the alignment failed and `rocm serve` fell back to it, so after a
+    /// fallback it can differ from the active runtime's. `rocm runtimes list`
+    /// shows each runtime's version and which one is active.
+    ///
+    /// `--json` prints the stored records. A field with no value is `null`,
+    /// except six keys that a record leaves out until it has a value for them:
+    /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+    /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+    /// `relaunch_started_unix_ms`. Read a missing one as unknown.
+    /// `relaunch_started_unix_ms` is written by `rocm services restart`, between
+    /// stopping a server and recording its replacement. `settled_stop_unix_ms`
+    /// is written once a requested stop is confirmed, and whichever of
+    /// `rocm services stop`, a later `rocm services list`, `rocm dash` or the
+    /// daemon sees the stopped processes first is the one that writes it.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]
@@ -504,7 +529,11 @@ pub(crate) enum ServicesCommand {
     /// recorded is confirmed gone. If the stop cannot confirm that, nothing is
     /// started and the stop request stays recorded. A server that dies during
     /// the restart fails loudly: its exit status and a log pointer are printed,
-    /// and the record is marked `failed`.
+    /// and the record is marked `failed`. On the default `127.0.0.1` host, a
+    /// port nothing listens on but that cannot be bound yet is waited for, up to
+    /// 75 seconds, before the restart refuses it, and a port something listens on
+    /// is refused at once; a server on another host is not checked, so its engine
+    /// reports a port it cannot bind.
     Restart {
         /// Service id from `rocm services list --all`.
         service_id: String,

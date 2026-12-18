@@ -476,7 +476,8 @@ fn render_services_text_with_devices(
     // Queried live from each engine's `Healthcheck` RPC, not persisted on the
     // record: a persisted value would go stale across a restart or backend
     // realignment, and the whole point is that this matches what the server
-    // actually reports right now. Only asked of engines ready to answer, the
+    // actually reports right now. (The `backend ROCm:` line below is the other
+    // kind: a value the engine publishes once when it is ready, kept on the record.) Only asked of engines ready to answer, the
     // same gate `rocm serve`'s summary uses, and capped in aggregate by
     // `fetch_service_devices` so a long list (or one unresponsive server)
     // cannot turn what used to be a local-only render into a long wait.
@@ -496,6 +497,15 @@ fn render_services_text_with_devices(
         let _ = writeln!(output, "  engine: {}", record.engine);
         if let Some(device) = devices.get(&record.service_id) {
             let _ = writeln!(output, "  device: {device}");
+        }
+        // Read from the record, unlike the device above: the engine publishes the
+        // ROCm version of its backend once, when it reports the server ready, and the
+        // record adopts it, so the line names what this server started on (a later
+        // install does not change a server already running, and a restart publishes
+        // its own). It is the same value `rocm serve` prints in its summary and the
+        // dashboard shows.
+        if let Some(version) = &record.backend_rocm_version {
+            let _ = writeln!(output, "  backend ROCm: {version}");
         }
         let _ = writeln!(output, "  model: {}", record.model_ref);
         let _ = writeln!(output, "  endpoint: {}", record.endpoint_url);
@@ -1846,6 +1856,131 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The version reaches the dashboard through the manifest file alone, so loading
+    /// a ready service whose engine has published one writes it back to disk, and the
+    /// copy a reader of the manifest sees names it. Without this the summary and the
+    /// list would show the version (they refresh in memory) and the dashboard never.
+    #[test]
+    fn loading_a_service_persists_the_backend_rocm_version_its_engine_published() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let (root, paths) = test_paths("services-load-persists-backend-rocm");
+        paths.ensure()?;
+        // A serving endpoint and an already-verified record, so the liveness half of
+        // the load has nothing to change and a write can only come from the adoption.
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request)?;
+            let body = r#"{"data":[{"id":"Qwen/Qwen3.5"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+            Ok(())
+        });
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-persist",
+            "lemonade",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            port,
+            "managed",
+            std::process::id(),
+            Some("therock-release".to_owned()),
+            None,
+            Some("gpu_required".to_owned()),
+        );
+        record.status = "ready".to_owned();
+        record.inference_verified_at_unix_ms = Some(1);
+        record.write()?;
+        if let Some(parent) = record.engine_state_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(
+            &record.engine_state_path,
+            serde_json::to_vec(&serde_json::json!({
+                "status": "ready",
+                rocm_core::BACKEND_ROCM_VERSION_STATE_KEY: "7.13.0",
+            }))?,
+        )?;
+        assert_eq!(
+            read_managed_service_manifest(&paths, "svc-persist")?
+                .0
+                .backend_rocm_version,
+            None,
+            "premise: the manifest names no version before the service is loaded"
+        );
+
+        let loaded = load_managed_service(&paths, "svc-persist")?;
+        server
+            .join()
+            .expect("fake models server should not panic")?;
+        let on_disk = read_managed_service_manifest(&paths, "svc-persist")?.0;
+        let _ = fs::remove_dir_all(root);
+
+        assert_eq!(loaded.status, "ready", "premise: the service stayed ready");
+        assert_eq!(loaded.backend_rocm_version.as_deref(), Some("7.13.0"));
+        assert_eq!(on_disk.backend_rocm_version.as_deref(), Some("7.13.0"));
+        Ok(())
+    }
+
+    /// A backend that fell back to another ROCm version is named in the list, with the
+    /// service that runs on it and no other.
+    #[test]
+    fn render_services_text_shows_the_backend_rocm_version_a_launch_recorded() -> Result<()> {
+        let (root, paths) = test_paths("services-list-backend-rocm");
+        paths.ensure()?;
+        let current_pid = std::process::id();
+        for (service_id, port, version) in [
+            ("svc-fell-back", 11441_u16, Some("7.13.0")),
+            ("svc-plain", 11442_u16, None),
+        ] {
+            let mut record = ManagedServiceRecord::new(
+                &paths,
+                service_id,
+                "lemonade",
+                "qwen",
+                "Qwen/Qwen3.5",
+                "127.0.0.1",
+                port,
+                "managed",
+                current_pid,
+                Some("therock-release".to_owned()),
+                None,
+                Some("gpu_required".to_owned()),
+            );
+            record.backend_rocm_version = version.map(str::to_owned);
+            record.write()?;
+        }
+
+        let rendered = render_services_text_with_devices(&paths, false, |_| HashMap::new())?;
+        let _ = fs::remove_dir_all(root);
+
+        let fell_back = rendered
+            .split("\n- ")
+            .find(|block| block.starts_with("svc-fell-back"))
+            .expect("the service that fell back is listed");
+        assert!(
+            fell_back.contains("  engine: lemonade\n  backend ROCm: 7.13.0\n  model: "),
+            "the backend version belongs with the engine, above the model:\n{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("  backend ROCm: ").count(),
+            1,
+            "only the service that recorded a version gets a row:\n{rendered}"
+        );
+        Ok(())
+    }
+
     /// The *positive* half of the `device:` row, which nothing in default CI
     /// could assert before: it needs a running engine to answer a `Healthcheck`,
     /// and this suite has none, so the row rendered nowhere and deleting the
@@ -2267,6 +2402,139 @@ pub(crate) mod tests {
         assert!(
             rendered.contains("  Read the newest: rocm services logs svc-failed-newest"),
             "{rendered}"
+        );
+        Ok(())
+    }
+
+    /// What `rocm services list --json` leaves out while a value is unknown is what
+    /// its `--help` and the README say it leaves out. The keys come from one list in
+    /// `rocm-core`, which a test there holds equal to the record's own skip rules;
+    /// this one holds the real output, the help text and the README paragraph to it.
+    #[test]
+    fn services_json_leaves_out_the_keys_the_help_and_the_readme_name() -> Result<()> {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let (root, paths) = test_paths("services-json-omitted");
+        paths.ensure()?;
+        ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11442,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        )
+        .write()?;
+        let output = render_services_json(&paths, true)?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let record = listed
+            .get(0)
+            .and_then(serde_json::Value::as_object)
+            .expect("one record is listed");
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(
+                !record.contains_key(key),
+                "`{key}` is left out of a record that has no value for it:\n{output}"
+            );
+        }
+
+        // The help and the README both say "six keys": a list of another length
+        // has to change that sentence with it.
+        assert_eq!(rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN.len(), 6);
+
+        let mut cli = crate::cli_command();
+        let help = cli
+            .find_subcommand_mut("services")
+            .and_then(|services| services.find_subcommand_mut("list"))
+            .expect("services list subcommand")
+            .render_long_help()
+            .to_string();
+        let help = flat(&help);
+
+        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
+        let paragraph = readme
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("`rocm services list --json` prints"))
+            .map(flat)
+            .expect("the README paragraph on `rocm services list --json`");
+
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
+            assert!(
+                paragraph.contains(&format!("`{key}`")),
+                "the README paragraph names `{key}`"
+            );
+        }
+        for text in [&help, &paragraph] {
+            assert!(text.contains("six keys"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// The help and the README say a listing can be what writes
+    /// `settled_stop_unix_ms` (a requested stop is confirmed by whichever of the
+    /// stop, a listing, `rocm dash` or the daemon sees the processes gone first)
+    /// and that `relaunch_started_unix_ms` belongs to `rocm services restart`
+    /// alone. This drives the listing: a record carrying a stop request and naming
+    /// no process gets the stamp in the output and on disk, and no relaunch stamp.
+    /// The text naming the keys is `services_json_leaves_out_the_keys_the_help_and_the_readme_name`'s.
+    #[test]
+    fn a_listing_confirms_a_requested_stop_and_never_stamps_a_relaunch() -> Result<()> {
+        let (root, paths) = test_paths("services-json-settles-stop");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-stop-requested",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11443,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        "stopped".clone_into(&mut record.status);
+        record.clear_recorded_processes();
+        record.stop_requested_unix_ms = Some(1234);
+        record.write()?;
+        assert!(record.settled_stop_unix_ms.is_none(), "premise");
+
+        let output = render_services_json(&paths, true)?;
+        let on_disk = ManagedServiceRecord::read_manifest(&paths, "svc-stop-requested")?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let listed = listed.get(0).expect("the record is listed");
+        assert_eq!(
+            listed.get("settled_stop_unix_ms"),
+            Some(&serde_json::json!(1234)),
+            "the listing carries the stamp of the stop it confirmed:\n{output}"
+        );
+        assert!(
+            listed
+                .get("stop_requested_unix_ms")
+                .is_some_and(serde_json::Value::is_null),
+            "the request itself is consumed:\n{output}"
+        );
+        assert!(
+            listed.get("relaunch_started_unix_ms").is_none(),
+            "only a restart stamps a relaunch:\n{output}"
+        );
+        assert_eq!(
+            on_disk.settled_stop_unix_ms,
+            Some(1234),
+            "the listing persisted what it confirmed"
         );
         Ok(())
     }

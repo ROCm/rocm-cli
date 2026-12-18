@@ -142,6 +142,12 @@ jobs:
           # Need the PR range to read its commit messages.
           fetch-depth: 0
           persist-credentials: false
+      # The hint is `cargo xtask xfail-hint`, so this job builds xtask.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # rust-cache keys on "Linux-x64" only; name the image so a target dir
+          # built against one Ubuntu release's glibc is never restored on another.
+          cache-key: ubuntu-24.04
       - name: Warn on referenced bugs that still have xfail rows
         # Title/body are passed via env (never interpolated into the shell) so a
         # crafted PR description can't inject commands.
@@ -152,7 +158,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git log --format=%B "$BASE_SHA..$HEAD_SHA" > /tmp/pr-commits.txt || true
-          python3 scripts/xfail_expectations_hint.py \
+          cargo xtask xfail-hint \
             --title "$PR_TITLE" \
             --body "$PR_BODY" \
             --commits-file /tmp/pr-commits.txt >> "$GITHUB_STEP_SUMMARY"
@@ -340,12 +346,10 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: cargo xtask smoke --skip-build
 
-      - name: Acceptance harness self-tests
+      - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         run: |
-          python scripts/comfyui_therock_gpu_test.py --self-test
           python scripts/local_assistant_therock_gpu_test.py --self-test
-          python scripts/vllm_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -366,18 +370,6 @@ jobs:
           bash scripts/reclaim-gpu.sh --self-test
           mkdir -p "${RUNNER_TEMP}/redirected-tmp"
           TMPDIR="${RUNNER_TEMP}/redirected-tmp" bash scripts/reclaim-gpu.sh --self-test
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/build_wheel.py --self-test
-
-      - name: Nightly canary self-test
-        if: needs.changes.outputs.heavy == 'true'
-        run: python scripts/nightly_canary.py --self-test
 
       - name: Issue triage self-test
         if: needs.changes.outputs.heavy == 'true'
@@ -414,7 +406,8 @@ jobs:
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
   # for only the crates a change can reach — the changed crates, the crates
   # whose tests read a changed file from outside their own directory (any Rust
-  # file adds xtask; README.md, docs/ and skills/ add rocm and xtask; see
+  # file adds xtask; docs/ and skills/ add rocm and xtask; README.md adds
+  # rocm, rocm-core and xtask; see
   # CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs), plus their transitive
   # dependents, computed by `cargo xtask affected` from the workspace
   # dependency graph — instead of the whole workspace.
@@ -479,7 +472,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: nextest
 
@@ -749,28 +742,18 @@ jobs:
       # block would let an early self-test fail unseen. Enforced for every pwsh
       # step by `no_pwsh_step_lets_a_failing_native_command_pass_unseen` in
       # xtask/src/workflow_contract.rs.
-      - name: Acceptance harness self-test (ComfyUI)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\comfyui_therock_gpu_test.py --self-test
-
       - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
         run: python .\scripts\local_assistant_therock_gpu_test.py --self-test
 
-      - name: Acceptance harness self-test (vLLM)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\vllm_therock_gpu_test.py --self-test
-
   # Release side of the Windows lane. It builds the optimised binaries, and the
-  # install lifecycle and the PR bundle consume them. The release-readiness
-  # self-test and the installer syntax check need no binaries and sit here to even
-  # out the two jobs' length (cold, this side is still the longer one). The
-  # pinned-key check runs through the `cargo xtask` alias, which runs the
-  # release-profile xtask that `Build (release)` also builds; it sits here next to
-  # that build, though on a cold cache it took minutes, so it may still compile. See
+  # install lifecycle and the PR bundle consume them. The installer syntax check
+  # needs no binaries and sits here to even out the two jobs' length (cold, this
+  # side is still the longer one). The pinned-key check runs through the `cargo
+  # xtask` alias, which runs the release-profile xtask that `Build (release)` also
+  # builds; it sits here next to that build, though on a cold cache it took
+  # minutes, so it may still compile. See
   # `windows-debug` for why the lane is split. The sccache key prefix below is
   # deliberately the same as that job's (and the pre-split job's), which keeps the
   # entries written before the split valid for both. Debug and release builds pass
@@ -888,16 +871,6 @@ jobs:
         if: needs.changes.outputs.heavy == 'true' && steps.sccache_probe.outputs.active == 'true'
         shell: pwsh
         run: sccache --show-stats
-
-      - name: Release readiness self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\release_readiness.py --self-test
-
-      - name: Wheel builder self-test
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\build_wheel.py --self-test
 
       - name: Pinned key consistency check
         if: needs.changes.outputs.heavy == 'true'
@@ -1254,7 +1227,10 @@ jobs:
     # nothing leaves a GPU endpoint exposed with nothing tracking it.
     #
     # No GPU, no ROCm, no tailnet: the remote's `rocm` and `tailscale` are
-    # stand-ins that answer in the shapes the real tools do.
+    # stand-ins that answer in the shapes the real tools do. That the CLI itself
+    # drives the same container correctly (discover, serve, publish, re-publish,
+    # tear down, refuse a Funnel-exposed port) is checked by the
+    # `@requires-docker` scenarios of the required `E2E tests` job.
     # Runs on both Ubuntu LTS images. The 24.04 leg keeps the bare name, the
     # one this check has always reported under; the 26.04 leg reports as
     # "remote control channel (containerised) (ubuntu-26.04)". Neither leg is
@@ -1278,35 +1254,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # Docker and the OpenSSH client are both present on the hosted Ubuntu
-      # images; jq is the only extra, and only for asserting on JSON contracts.
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-
-      - name: Check the control-channel contracts
-        run: tests/remote-ssh/run.sh
-
       # The pinned toolchain, and the rust-cache that comes with it, as every
-      # other cargo job in this workflow uses. Without it this lane builds the
-      # whole workspace cold against a different compiler from the rest of CI,
-      # inside a 30-minute timeout.
+      # other cargo job in this workflow uses. Without it this lane builds xtask
+      # cold against a different compiler from the rest of CI.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           # rust-cache keys on "Linux-x64" only; name the image so a target dir
           # built against one Ubuntu release's glibc is never restored on another.
           cache-key: ${{ matrix.os }}
 
-      # The same container, driven by the real binary this time: discover a
-      # target, probe it, serve, publish, reconcile status, re-publish after an
-      # out-of-band withdrawal, tear down, and refuse to publish over a
-      # Funnel-exposed port. Catches the orchestration mistakes a scripted
-      # stand-in cannot — an argument the CLI builds wrongly, a session record
-      # it fails to clean up.
-      - name: Build the CLI for the end-to-end run
-        run: cargo build -p rocm
-
-      - name: Drive rocm remote end to end
-        run: tests/remote-ssh/run-e2e.sh
+      # Docker and the OpenSSH client are both present on the hosted Ubuntu
+      # images; the command asserts on the JSON contracts itself.
+      - name: Check the control-channel contracts
+        run: cargo xtask remote-ssh
 
   clippy:
     runs-on: ubuntu-24.04 # one LTS: compile-only lint with the pinned toolchain; the image does not change its result
@@ -1444,6 +1404,13 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-module-size
 
+      # Blocking, like the module-size step above: a helper copied into a second
+      # file, or a listed copy that is gone, fails this job (a required check),
+      # and `merge_group` runs it too.
+      - name: Helper functions are not duplicated beyond duplicate-helpers.toml
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo xtask check-duplicate-helpers
+
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this
       # is gated on sccache being present rather than on the remote backend being
@@ -1532,7 +1499,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov
 
@@ -1705,6 +1672,12 @@ jobs:
       # check — pinning the hash here makes that fail instead. To upgrade, bump
       # the version and replace the hash with the new release's published
       # .sha256 (confirm the bytes first).
+      #
+      # The local `license-headers` prek hook needs the same version: it runs
+      # whatever `hawkeye` is on PATH and does not check which one, and a
+      # different version can apply other header rules than this job does. A
+      # contributor installs it with `cargo install hawkeye@<this version
+      # without the leading v> --locked`.
       HAWKEYE_VERSION: v7.0.0
       HAWKEYE_SHA256: 2617b43ec6f871511f7b381e3d34544d6aa47c2468541ca67102d69ff7d0f541
       HAWKEYE_INSTALL_DIR: ${{ github.workspace }}/.hawkeye-bin
@@ -1759,7 +1732,8 @@ jobs:
           args: --config lychee.toml './**/*.md'
           fail: true
           # Explicit, so an action bump can't silently drift from the version
-          # CONTRIBUTING.md pins for the local `lychee` prek hook — bump both.
+          # `LYCHEE_VERSION` in xtask/src/lychee.rs pins for the local `lychee`
+          # prek hook; `pinned_version_matches_ci` there fails if they differ.
           lycheeVersion: v0.24.2
 
   docs-build:

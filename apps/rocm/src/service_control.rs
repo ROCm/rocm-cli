@@ -17,7 +17,10 @@
 //! (`apply_restart_runtime_pin`, `load_service_for_restart`, `restart_child_argv`,
 //! `restart_internal_managed_service`, `restart_internal_managed_service_with`,
 //! `update_restarting_record`, `record_restarted_child`,
-//! `record_restart_readiness`).
+//! `record_restart_readiness`), including the wait for a socket the stopped server
+//! left on its port (`announce_lingering_socket_wait`, and
+//! `bind_probe_under_launch_lock`, the one bind attempt of that wait, made under
+//! the launch lock).
 //!
 //! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
 //! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
@@ -63,7 +66,7 @@ use crate::engine_runtime_select::{
 };
 use crate::engines_cmd::env_root_for_service;
 use crate::gpu_policy::parse_device_policy;
-use crate::managed_service_status::load_managed_services;
+use crate::managed_service_status::{load_managed_services, read_managed_service_records};
 use crate::service_hints;
 // Both restart branches render it now; see `settle_restart_startup_death`.
 use crate::service_launch::managed_engine_startup_failure_detail;
@@ -478,6 +481,16 @@ fn restart_readiness_timeout() -> Duration {
     Duration::from_secs(45)
 }
 
+/// How long a restart waits for a socket the stopped server left on its port.
+#[allow(clippy::missing_const_for_fn)] // not const under `cfg(test)`, where a test shortens it
+fn restart_lingering_socket_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = tests::LINGERING_WAIT_OVERRIDE.with(std::cell::Cell::get) {
+        return wait;
+    }
+    rocm_core::LINGERING_SOCKET_WAIT
+}
+
 /// How long a restart waits for the launch lock once its stop has completed.
 #[allow(clippy::missing_const_for_fn)] // not const under `cfg(test)`, where a test shortens it
 fn restart_launch_lock_timeout() -> Duration {
@@ -486,6 +499,57 @@ fn restart_launch_lock_timeout() -> Duration {
         return timeout;
     }
     rocm_core::MANAGED_LAUNCH_LOCK_TIMEOUT
+}
+
+/// The line a restart prints when it starts waiting for a lingering socket.
+/// Under test the line is also recorded, so a test asserts it against the wait
+/// it announces.
+fn announce_lingering_socket_wait(port: u16, wait: Duration) {
+    let line = format!(
+        "waiting up to {}s for 127.0.0.1:{port}: nothing is listening on it, but it cannot be \
+         bound yet",
+        wait.as_secs()
+    );
+    #[cfg(test)]
+    tests::ANNOUNCED_LINES.with(|lines| lines.borrow_mut().push(line.clone()));
+    eprintln!("{line}");
+}
+
+/// One bind attempt of a restart's wait for a lingering socket, made the way the
+/// restart's own lease is: under the launch lock, and only on a port no other
+/// managed service is recorded on. A bind here takes the port for a moment, which
+/// is long enough to make the child of a launch that holds the lock and has just
+/// released its own lease fail to bind. The lock is taken for this attempt alone
+/// and dropped on return, so the wait's sleeps never hold it. Another service's
+/// claim is read from its record as it is on disk (`read_managed_service_records`),
+/// not through `load_managed_services`: that probes every ready service's
+/// endpoint, which on every attempt of a wait that retries each second would keep
+/// the lock far longer than the bind needs. A record that is stale in the direction `is_live`
+/// describes only makes the probe leave the port alone and end the wait early,
+/// and the locked re-check after the wait does refresh. A lock that stays
+/// busy, for `restart_launch_lock_timeout` at most, or a port another service has
+/// claimed is an error that is not
+/// `AddrInUse`, which ends the wait: the locked re-check after it reports both
+/// with its own message.
+fn bind_probe_under_launch_lock(
+    paths: &AppPaths,
+    record: &ManagedServiceRecord,
+) -> std::io::Result<()> {
+    let _launch_lock = rocm_core::FileLock::acquire_bounded(
+        paths.managed_launch_lock_path(),
+        restart_launch_lock_timeout(),
+    )
+    .map_err(std::io::Error::other)?;
+    let claimed = read_managed_service_records(paths)
+        .map_err(std::io::Error::other)?
+        .into_iter()
+        .any(|other| other.service_id != record.service_id && other.blocks_port(record.port));
+    if claimed {
+        return Err(std::io::Error::other(
+            "another managed service is recorded on the port",
+        ));
+    }
+    rocm_core::lease_loopback_port(record.port).map(drop)
 }
 
 /// Replaces the child `spawn()` of a restart (non-Windows only; Windows spawns
@@ -574,6 +638,25 @@ fn restart_internal_managed_service_inner(
     // record, it does not touch the network — so it stays ahead of the launch
     // lock below and a refused device policy still fails before anything binds.
     let serve_args = restart_child_argv(&record)?;
+    // A server that closed a connection first can leave a socket on the port the
+    // stop just freed that no process holds: the lease below would refuse the
+    // port though nothing uses it. Give it time to clear, here and not under the
+    // launch lock: `rocm serve` waits for that lock without a bound
+    // (`select_gpu_indices_under_launch_lock` in `gpu_policy.rs`), so a restart
+    // holding it for the wait would stall every launch behind it, and `rocmd`'s
+    // recovery, which waits `MANAGED_LAUNCH_LOCK_TIMEOUT`, would give up. Each
+    // bind attempt of the wait takes the lock for that attempt alone
+    // (`bind_probe_under_launch_lock`), so it cannot take the port from a launch
+    // in flight. The re-check under the lock below is unchanged and is what
+    // refuses a port that is still unusable.
+    if rocm_core::is_canonical_loopback_host(&stopped_record.host) {
+        rocm_core::wait_for_lingering_socket(
+            stopped_record.port,
+            restart_lingering_socket_wait(),
+            announce_lingering_socket_wait,
+            || bind_probe_under_launch_lock(paths, &stopped_record),
+        );
+    }
     // The confirmed stop just released this (host, port): nothing holds it again
     // until the new child binds and `record_restarted_child` publishes below.
     // Close that gap the same way a fresh launch and `rocmd` recovery do —
@@ -754,6 +837,28 @@ fn restart_internal_managed_service_inner(
         endpoint_api_key.as_deref(),
         restart_readiness_timeout(),
         &mut |_elapsed| stop_watch.sample(paths, &started.service_id),
+        // ROCMAI-482: the same `liveness` `record_restart_readiness` checks
+        // below, sampled on every poll instead of only once the whole
+        // timeout has elapsed, so an engine that dies mid-wait ends the poll
+        // as soon as the next tick notices rather than being polled over
+        // HTTP for the rest of `restart_readiness_timeout()`. Checking it
+        // again here does not consume anything: `ManagedChildLiveness` (and
+        // `apps/rocmd/src/supervise.rs`'s `EngineChild::is_running`, the
+        // sibling that same ticket adds) are both non-blocking and safe to
+        // call repeatedly; a second call after the child is reaped keeps
+        // reading dead.
+        //
+        // `ManagedChildLiveness::is_running` reads a `try_wait` error as
+        // *dead*, the opposite of `rocmd`'s `EngineChild::is_running` (which
+        // this same ticket adds, reading the same kind of error as *alive*).
+        // Sampled repeatedly like this, a dead reading on a healthy engine
+        // ends the restart's wait early, which is the failure mode
+        // `EngineChild::is_running` was written to avoid — but `is_running`'s
+        // own doc says that error is in practice only reachable if something
+        // else already reaped this pid out from under the process that still
+        // holds it, which does not happen here, so the divergence costs
+        // nothing in practice.
+        &mut || liveness.is_running(),
     );
     // A readiness wait that never reaches `Serving` is ambiguous (still
     // loading vs. already dead) without checking whether the restarted child
@@ -2758,6 +2863,78 @@ mod tests {
         Ok(())
     }
 
+    /// ROCMAI-482: a restarted engine that survives the restart's own 200ms
+    /// early-exit window (the two tests above drive that window itself) but
+    /// then exits later, while `wait_for_service_http_ready_with_progress` is
+    /// polling its HTTP endpoint, used to be polled for the rest of
+    /// `restart_readiness_timeout()` — 45s in production — before
+    /// `record_restart_readiness`'s own liveness check ever ran.
+    /// `READINESS_TIMEOUT_OVERRIDE` shortens that budget so a regression (the
+    /// poll loop going back to ignoring the child's death) would make this
+    /// test visibly run out its timeout instead of returning promptly.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_restart_death_during_the_readiness_wait_is_noticed_before_the_timeout() -> Result<()> {
+        let (root, paths) = test_paths("restart-death-during-wait");
+        paths.ensure()?;
+        let service_id = "svc-restart-death-during-wait";
+        let record = stop_test_record(&paths, service_id);
+        record.write()?;
+
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(40))));
+        let spawn: &RestartSpawnOverride<'_> = &|_command| {
+            // Outlives the restart's own early-exit window and the startup
+            // check that follows it (both well under a second) with margin
+            // to spare on a loaded runner, then exits on its own well inside
+            // the (shortened) readiness timeout above.
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 2; exit 9"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let started_at = std::time::Instant::now();
+        let result = restart_internal_managed_service_inner(
+            &paths,
+            service_id,
+            None,
+            |_| bare_termination(Vec::new(), true),
+            Some(spawn),
+        );
+        let elapsed = started_at.elapsed();
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(None));
+
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        let rendered = format!(
+            "{:#}",
+            result.expect_err("an engine that exits mid-wait must fail the restart")
+        );
+        assert!(
+            !rendered.contains("was stopped while it was restarting"),
+            "an unasked-for exit must not be reported as a deliberate stop: {rendered}"
+        );
+        assert!(
+            rendered.contains("exited unexpectedly"),
+            "this must take the readiness-wait path (`managed_engine_exit_failure_detail`), \
+             not the startup-window one (`managed_engine_startup_failure_detail`, which says \
+             \"exited immediately\") — a sleeper that happened to die before the startup \
+             check's own try_wait would pass every other assertion here without ever reaching \
+             the code this test exists to pin: {rendered}"
+        );
+        assert_eq!(on_disk.status, "failed", "an unasked-for exit is a crash");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the restart must notice the dead engine well before the 40s readiness timeout, \
+             not poll it out (took {elapsed:?}); a refused-connection readiness probe can run \
+             close to its own timeout on some runners, so this is a generous backstop against \
+             polling out the whole budget rather than a tight bound on the happy path"
+        );
+        Ok(())
+    }
+
     /// The *control flow* around the verdict above, which the verdict's own
     /// test does not reach: noticing that the restarted child is already gone,
     /// and rendering the Windows-specific empty-status failure from the service
@@ -3172,6 +3349,211 @@ mod tests {
         Ok(())
     }
 
+    /// Each bind attempt of the wait for a lingering socket takes the port for a
+    /// moment, so it is made under the launch lock: while another launch holds the
+    /// lock a free port is not bound, and the error ends the wait instead of being
+    /// the collision it retries on.
+    #[test]
+    fn the_lingering_socket_probe_waits_for_the_launch_lock_before_binding() -> Result<()> {
+        let (root, paths) = test_paths("probe-needs-launch-lock");
+        paths.ensure()?;
+        let record = stop_test_record(&paths, "svc-probe-needs-launch-lock");
+        let holder = rocm_core::FileLock::acquire(paths.managed_launch_lock_path())?;
+
+        LAUNCH_LOCK_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_millis(50))));
+        let while_held = bind_probe_under_launch_lock(&paths, &record);
+        drop(holder);
+        let once_free = bind_probe_under_launch_lock(&paths, &record);
+        LAUNCH_LOCK_TIMEOUT_OVERRIDE.with(|cell| cell.set(None));
+
+        let _ = fs::remove_dir_all(root);
+        let refused = while_held.expect_err("a held launch lock keeps the probe from binding");
+        assert_ne!(refused.kind(), std::io::ErrorKind::AddrInUse, "{refused}");
+        once_free.expect("the probe binds a free port once the lock is released");
+        Ok(())
+    }
+
+    /// A port another managed service is recorded on is not bound by the probe,
+    /// even when nothing holds it yet: the service launching there may be between
+    /// releasing its own lease and spawning its child.
+    #[test]
+    fn the_lingering_socket_probe_leaves_a_port_another_service_is_recorded_on() -> Result<()> {
+        let (root, paths) = test_paths("probe-skips-claimed-port");
+        paths.ensure()?;
+        let record = stop_test_record(&paths, "svc-probe-skips-claimed-port");
+        let mut competitor = ManagedServiceRecord::new(
+            &paths,
+            "svc-fresh-launch",
+            "lemonade",
+            "other-model",
+            "other-model-canonical",
+            &record.host,
+            record.port,
+            "managed",
+            0,
+            None,
+            None,
+            None,
+        );
+        competitor.status = "starting".to_owned();
+        competitor.write()?;
+
+        let result = bind_probe_under_launch_lock(&paths, &record);
+
+        let _ = fs::remove_dir_all(root);
+        let refused = result.expect_err("a port another service claimed is not probed");
+        assert_ne!(refused.kind(), std::io::ErrorKind::AddrInUse, "{refused}");
+        Ok(())
+    }
+
+    /// The claim check reads records as they are on disk: the refreshing loader
+    /// would probe a ready service's endpoint under the launch lock on every
+    /// attempt, and here would find none answering and write the record back as
+    /// stopped. The probe leaves the record as it found it and still treats the
+    /// port as claimed.
+    #[test]
+    fn the_lingering_socket_probe_does_not_refresh_other_records_under_the_lock() -> Result<()> {
+        let (root, paths) = test_paths("probe-no-refresh");
+        paths.ensure()?;
+        let record = stop_test_record(&paths, "svc-probe-no-refresh");
+        let mut other = stop_test_record(&paths, "svc-other-ready");
+        other.port = record.port;
+        other.status = "ready".to_owned();
+        other.write()?;
+
+        let result = bind_probe_under_launch_lock(&paths, &record);
+        let on_disk = raw_manifest(&paths, "svc-other-ready");
+
+        let _ = fs::remove_dir_all(root);
+        result.expect_err("a recorded claim keeps the probe off the port");
+        assert_eq!(on_disk.status, "ready", "the probe rewrote another record");
+        Ok(())
+    }
+
+    /// The restart's `--help` and the README give the wait in seconds as prose, so
+    /// a change to `LINGERING_SOCKET_WAIT` has to reach them too.
+    #[test]
+    fn the_restart_help_and_readme_state_the_wait_the_restart_makes() {
+        let phrase = format!(
+            "up to {} seconds",
+            rocm_core::LINGERING_SOCKET_WAIT.as_secs()
+        );
+        let flatten = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let mut root = crate::cli_command();
+        root.build();
+        let help = root
+            .find_subcommand("services")
+            .and_then(|services| services.find_subcommand("restart"))
+            .expect("`rocm services restart` exists")
+            .clone()
+            .term_width(200)
+            .render_long_help()
+            .to_string();
+        assert!(flatten(&help).contains(&phrase), "{help}");
+
+        let readme = fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
+        )
+        .expect("read README.md");
+        assert!(
+            flatten(&readme).contains(&phrase),
+            "README.md lacks `{phrase}`"
+        );
+    }
+
+    /// A port something actually holds reads as a collision, which is what the
+    /// wait retries on until it sees something accepting connections there.
+    #[test]
+    fn the_lingering_socket_probe_reports_a_held_port_as_a_collision() -> Result<()> {
+        let (root, paths) = test_paths("probe-held-port");
+        paths.ensure()?;
+        let record = stop_test_record(&paths, "svc-probe-held-port");
+        let _blocker = std::net::TcpListener::bind(("127.0.0.1", record.port))?;
+
+        let result = bind_probe_under_launch_lock(&paths, &record);
+
+        let _ = fs::remove_dir_all(root);
+        let refused = result.expect_err("a held port cannot be bound");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AddrInUse, "{refused}");
+        Ok(())
+    }
+
+    /// The restart waits for a port a stopped server's socket still holds before
+    /// its lease refuses it: with a wait of two seconds the refusal comes after
+    /// them, not at once. Linux only, and only where python3 can make the
+    /// lingering socket (`std`'s listener always sets `SO_REUSEADDR`, so it cannot).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_waits_for_a_lingering_socket_before_refusing_the_port() -> Result<()> {
+        const SCRIPT: &str = "import socket,time\n\
+            s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
+            p=s.getsockname()[1]\n\
+            c=socket.create_connection(('127.0.0.1',p)); a,_=s.accept()\n\
+            a.close(); time.sleep(0.2); c.close(); s.close()\n\
+            print(p)\n";
+        let Some(port) = std::process::Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.trim().parse::<u16>().ok())
+        else {
+            eprintln!("skipped: python3 could not make a lingering socket here");
+            return Ok(());
+        };
+        let (root, paths) = test_paths("restart-lingering-socket");
+        paths.ensure()?;
+        let service_id = "svc-restart-lingering-socket";
+        let mut record = stop_test_record(&paths, service_id);
+        record.port = port;
+        record.write()?;
+
+        // What the announced line says about the port holds: nothing accepts a
+        // connection on it, and it cannot be bound.
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(500)
+            )
+            .is_err(),
+            "nothing listens on the lingering port"
+        );
+        assert_eq!(
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect_err("the lingering socket blocks the bind")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+
+        ANNOUNCED_LINES.with(|lines| lines.borrow_mut().clear());
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(2))));
+        let started = std::time::Instant::now();
+        let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
+            bare_termination(Vec::new(), true)
+        });
+        let elapsed = started.elapsed();
+        LINGERING_WAIT_OVERRIDE.with(|cell| cell.set(None));
+        let announced = ANNOUNCED_LINES.with(|lines| lines.borrow().clone());
+
+        let _ = fs::remove_dir_all(root);
+        let rendered = format!("{:#}", result.expect_err("the socket outlasts this wait"));
+        assert!(rendered.contains("its port is in use"), "{rendered}");
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "the refusal came after {elapsed:?}: the restart did not wait"
+        );
+        assert_eq!(
+            announced,
+            [format!(
+                "waiting up to 2s for 127.0.0.1:{port}: nothing is listening on it, but it \
+                 cannot be bound yet"
+            )],
+            "the wait is announced once, with the port and the wait it then takes"
+        );
+        Ok(())
+    }
+
     /// Mirrors `launch_releases_the_leased_port_before_spawning_the_child` and
     /// its rocmd twin: the restart's probe lease must be closed by the time the
     /// child is spawned, or the child's own bind of the port fails. Without
@@ -3365,6 +3747,14 @@ mod tests {
         /// Lets a test that lets a restart reach its readiness wait shorten it.
         pub(super) static READINESS_TIMEOUT_OVERRIDE: std::cell::Cell<Option<Duration>> =
             const { std::cell::Cell::new(None) };
+
+        /// Lets a test shorten the restart's wait for a lingering socket.
+        pub(super) static LINGERING_WAIT_OVERRIDE: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+
+        /// The wait lines a restart announced on this thread.
+        pub(super) static ANNOUNCED_LINES: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// The restart holds the launch lock until its record names the new child.

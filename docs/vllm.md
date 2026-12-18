@@ -362,32 +362,32 @@ Useful checks:
 rocm-engine-vllm detect
 rocm-engine-vllm capabilities
 rocm-engine-vllm resolve-model Qwen/Qwen3.5-4B --device-policy gpu_required
-python scripts/vllm_therock_gpu_test.py --self-test
 ```
 
 ## GPU acceptance check
 
-Run the acceptance script against a built adapter:
+On a Linux or WSL host with a GPU and a ROCm CLI-managed TheRock runtime that
+has vLLM installed, run the nightly scenario that serves a model and inspects
+the running server:
 
 ```bash
-python3 scripts/vllm_therock_gpu_test.py \
-  --engine target/debug/rocm-engine-vllm \
-  --model facebook/opt-125m
+E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n serve-90
 ```
 
-The acceptance script is Linux or WSL only. It does the following:
+The scenario is `serve-90` in `tests/e2e-cucumber/features/model_serving.feature`.
+It does the following:
 
-- Requires vLLM to be discoverable through a ROCm CLI-managed TheRock runtime
-  manifest.
-- Launches with `gpu_required`.
-- Checks `/health` and `/v1/completions`.
-- Verifies that loaded ROCm libraries come from the managed TheRock SDK wheel
-  directories.
-- Rejects external vLLM command overrides.
-- Does not allow CPU fallback.
+- Serves a model on the GPU through `rocm serve` with the active runtime.
+- Reads the running vLLM server's process from `rocm services list --json` and
+  the engine state file it points at.
+- Checks that the server process environment points at the managed TheRock SDK
+  and carries the runtime id the service was started for.
+- Checks that the ROCm libraries the server process loaded (the HIP runtime and
+  the BLAS libraries) come from the managed SDK directories.
 
-The script defaults to the active exact runtime key. If you pass `--runtime-id`,
-use an exact runtime key or an unambiguous runtime id.
+Whether the server answers `/health` and a completion request is covered by the
+other serving scenarios, and the GPU-required policy (no CPU fallback) by the
+engine's own tests; this scenario adds the process-level checks.
 
 ### Source build notes
 
@@ -763,9 +763,9 @@ carries one of those strings from a launch that would have recovered also ends
 the wait. The wrapper marker covers any engine core death, not only a GPU fault.
 
 The engine's wait stops within its 500 ms poll of the line (a wrapper alone one
-poll later). `rocm serve --wait` does not see it that fast: it checks that the
-server is still running only between its 45-second readiness passes, so its
-failure can arrive up to about 45 seconds after the line.
+poll later), then tears down the server and records the failure. `rocm serve
+--wait` checks that the server is still running on every poll too, so its own
+failure follows on its next poll rather than up to a further readiness pass.
 
 When the launch failed to become ready, `rocm serve` adds a note quoting that
 line, saying the server cannot recover so a longer wait or readiness timeout will

@@ -164,6 +164,12 @@ struct ResolvedAggregateWheelSource {
 /// yet reads as incomplete rather than as installable.
 const UNDETERMINED_DEVICE_TARGET: &str = "<undetermined>";
 
+/// The `Undetermined` reason for a host whose probe found no GPU target at all.
+/// `undetermined_target_refusal` (`therock.rs`) compares against it to point at
+/// `rocm diagnose` only for this cause, so both sites share the one constant.
+pub(in crate::therock) const NO_DETECTED_TARGET_REASON: &str =
+    "no AMD GPU target was detected on this host";
+
 impl AggregateDeviceTarget {
     pub(in crate::therock) fn resolve(
         detected: Option<&str>,
@@ -171,7 +177,7 @@ impl AggregateDeviceTarget {
         published: &[String],
     ) -> Self {
         let Some(detected) = detected else {
-            return Self::Undetermined("no AMD GPU target was detected on this host".to_owned());
+            return Self::Undetermined(NO_DETECTED_TARGET_REASON.to_owned());
         };
         // KFD reports feature suffixes (`gfx90a:sramecc+:xnack-`); published
         // targets never carry them.
@@ -722,10 +728,11 @@ pub(in crate::therock) fn resolve_pip_runtime_with_timeout(
     }
 }
 
-/// [`resolve_pip_runtime`] for a preview: never downloads `uv` or creates the
-/// folders that hold it. A `uv` that is already there is used; with none, a ROCm 10
-/// request comes back as [`PipRuntimePlan::NeedsUv`].
-pub(in crate::therock) fn preview_pip_runtime(
+/// [`resolve_pip_runtime_with_timeout`] for a preview or the startup update
+/// check: it never downloads `uv`. A `uv` that is already there is used; with
+/// none, a ROCm 10 request comes back as [`PipRuntimePlan::NeedsUv`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::therock) fn resolve_pip_runtime_present_uv_with_timeout(
     paths: &AppPaths,
     channel: TheRockChannel,
     family_override: Option<&str>,
@@ -733,6 +740,7 @@ pub(in crate::therock) fn preview_pip_runtime(
     version_selector: Option<&RuntimeVersionSelector>,
     layout_override: Option<SourceLayout>,
     include_devel: bool,
+    download_timeout_secs: Option<u64>,
 ) -> Result<PipRuntimePlan> {
     resolve_pip_runtime_plan(
         paths,
@@ -742,8 +750,32 @@ pub(in crate::therock) fn preview_pip_runtime(
         version_selector,
         layout_override,
         include_devel,
-        None,
+        download_timeout_secs,
         UvAccess::PresentOnly,
+    )
+}
+
+/// [`resolve_pip_runtime`] for a preview: never downloads `uv` or creates the
+/// folders that hold it. A `uv` that is already there is used; with none, a ROCm 10
+/// request comes back as [`PipRuntimePlan::NeedsUv`]. It sets no download timeout.
+pub(in crate::therock) fn preview_pip_runtime(
+    paths: &AppPaths,
+    channel: TheRockChannel,
+    family_override: Option<&str>,
+    wheel_compatibility: &WheelCompatibility,
+    version_selector: Option<&RuntimeVersionSelector>,
+    layout_override: Option<SourceLayout>,
+    include_devel: bool,
+) -> Result<PipRuntimePlan> {
+    resolve_pip_runtime_present_uv_with_timeout(
+        paths,
+        channel,
+        family_override,
+        wheel_compatibility,
+        version_selector,
+        layout_override,
+        include_devel,
+        None,
     )
 }
 

@@ -78,6 +78,17 @@ pub enum ClientMsg {
     ChatDetectResult {
         offer: Option<crate::llm::LlmConfig>,
     },
+    /// Whether the chat endpoint answered when asked for its served models.
+    ///
+    /// `base_url` names which endpoint was asked and `epoch` which question it
+    /// answers: the chat can be pointed somewhere else, or switched to another
+    /// provider, while the request is in flight, and an answer about what it
+    /// moved on from must not be applied to what replaced it.
+    ChatEndpointProbe {
+        base_url: String,
+        epoch: u64,
+        alive: bool,
+    },
     /// A mutating tool surfaced an approval request (Phase 4). Posted by the
     /// mutating rig tool (or the slash-tool path) when `execute()` returns
     /// `ApprovalRequired`; the app event loop opens the approval modal. The tool
@@ -176,7 +187,7 @@ async fn connect_and_run(connect: &str, tx: UnboundedSender<ClientMsg>) -> anyho
 
     let hello = Command::Hello {
         protocol_version: PROTOCOL_VERSION,
-        client: format!("rocmdash/{}", env!("CARGO_PKG_VERSION")),
+        client: format!("rocmdash/{}", env!("ROCM_CLI_VERSION_NUMBER")),
         token: None,
     };
     write_line(&mut wr, &hello).await?;
@@ -250,7 +261,7 @@ async fn connect_and_run(connect: &str, tx: UnboundedSender<ClientMsg>) -> anyho
     );
     let _ = tx.send(ClientMsg::Connected {
         host: "localhost".into(),
-        daemon_version: crate::app::ConnState::in_process_version(env!("CARGO_PKG_VERSION")),
+        daemon_version: crate::app::ConnState::in_process_version(env!("ROCM_CLI_VERSION_NUMBER")),
     });
 
     let mut host = HostCollector::new();

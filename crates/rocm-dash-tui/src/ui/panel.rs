@@ -19,6 +19,9 @@
 //! The 4-tab folder panel ([`crate::ui::tabs::draw_tab_panel`]) is intentionally
 //! NOT drawn through here — it keeps its centered-label folder chrome.
 //!
+//! A bordered, titled box is drawn with [`bento`], or [`popup`] for an overlay,
+//! rather than an inline `Block::default()`.
+//!
 //! Popup geometry and framing live here too, beside [`popup`]: [`centered_rect`]
 //! (with [`centered_width`]), [`draw_popup_frame`] and [`grey_overlay`], shared by
 //! `ui/approval.rs`, `ui/job_console.rs` and the other overlays, and by the

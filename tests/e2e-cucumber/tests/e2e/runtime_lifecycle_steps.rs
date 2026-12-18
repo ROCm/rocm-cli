@@ -70,7 +70,7 @@ const SERVICE_PORT: u16 = 58_921;
 /// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
 /// scenario is about one version). Returns the install_root so a scenario can
 /// assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
+pub(crate) fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
@@ -673,11 +673,11 @@ async fn registered_adopted_runtime(world: &mut E2eWorld) {
 }
 
 /// A registered wheel runtime makes `rocm` start with the startup update check,
-/// which looks for a usable Python and the network, and prints a progress line
-/// on stdout ahead of a `--json` document when the Python on `PATH` does not fit
-/// (the examine steps turn it off for the same reason). The scenarios that set
-/// this are about the listing, not updates. Like every scenario env it is
-/// consumed by one run, so a step that runs `rocm` again sets it again.
+/// which looks for a usable Python on `PATH` and asks the package index (the
+/// examine steps turn it off for the same reason). The scenarios that set this
+/// are about the listing, not updates, and the lookups would make their outcome
+/// depend on the runner. Like every scenario env it is consumed by one run, so a
+/// step that runs `rocm` again sets it again.
 fn disable_startup_update_check(world: &mut E2eWorld) {
     world
         .command_env
@@ -972,6 +972,18 @@ async fn activate_current_restart_services(world: &mut E2eWorld) {
         world,
         &["runtimes", "activate", &key, "--restart-services", "--yes"],
     );
+    // A restart that fails on the port its server just released leaves the
+    // reason in the CLI's output but not what held the port: read that now, for
+    // `ok_output` to quote.
+    if rc != 0 {
+        world.serve_host_state = Some(
+            e2e_cucumber::host_state::capture_async()
+                .await
+                .render("after the failed restart"),
+        );
+    } else {
+        world.serve_host_state = None;
+    }
     record(world, stdout, stderr, rc);
 }
 
@@ -1432,7 +1444,7 @@ fn listing_json(world: &E2eWorld) -> serde_json::Value {
     let out = ok_output(world);
     serde_json::from_str(&out).unwrap_or_else(|error| {
         panic!(
-            "stdout of `runtimes list --json` is not one JSON document ({error}):\n{}",
+            "stdout is not one JSON document ({error}):\n{}",
             combined(world)
         )
     })
@@ -2204,7 +2216,16 @@ fn combined(world: &E2eWorld) -> String {
 
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}{}",
+        combined(world),
+        world
+            .serve_host_state
+            .as_deref()
+            .map_or_else(String::new, |state| format!("\n{state}"))
+    );
     world.cli_output.clone().unwrap_or_default()
 }
 
@@ -2531,4 +2552,78 @@ async fn text_provenance_matches_json(world: &mut E2eWorld) {
             assert_eq!(value, expected, "{key}: {name}:\n{text}\n{listing:#}");
         }
     }
+}
+
+/// A channel no install path knows, for the two commands that take one.
+const UNKNOWN_CHANNEL: &str = "bogus";
+
+#[when("the user previews an SDK install from a channel that does not exist")]
+async fn user_previews_sdk_install_from_an_unknown_channel(world: &mut E2eWorld) {
+    // `--family` and `--dry-run` keep a regression that lets the value through
+    // to a plan: the old failure came from the install path, not the parser, and
+    // nothing here may download or write.
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            UNKNOWN_CHANNEL,
+            "--family",
+            "gfx1100",
+            "--dry-run",
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[when("the user adopts an interpreter into a channel that does not exist")]
+async fn user_adopts_an_interpreter_into_an_unknown_channel(world: &mut E2eWorld) {
+    // The interpreter is a path that is not there, so a command that looked at it
+    // before the channel would fail on that instead of on the channel.
+    let python = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("no-such-python")
+        .to_string_lossy()
+        .into_owned();
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            "runtimes",
+            "adopt",
+            "--python",
+            &python,
+            "--channel",
+            UNKNOWN_CHANNEL,
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[then("the CLI refuses the channel as a usage error that lists release and nightly")]
+async fn assert_unknown_channel_is_a_usage_error(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // clap's usage-error exit code, the one a bad `--format` already ends with.
+    assert_eq!(
+        world.cli_rc,
+        Some(2),
+        "an unknown channel is a usage error:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("invalid value '{UNKNOWN_CHANNEL}' for '--channel"))
+            && stderr.contains("For more information, try '--help'"),
+        "the refusal must name the flag and the value:\n{stderr}"
+    );
+    let accepted = stderr
+        .lines()
+        .find(|line| line.contains("possible values"))
+        .unwrap_or_else(|| panic!("the refusal lists no possible values:\n{stderr}"));
+    assert!(
+        accepted.contains("release") && accepted.contains("nightly"),
+        "the refusal must list both channels:\n{stderr}"
+    );
 }

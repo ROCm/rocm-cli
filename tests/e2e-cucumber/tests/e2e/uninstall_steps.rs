@@ -8,8 +8,10 @@
 //! isolated root: `--keep-binaries` so the binary under test survives, and
 //! HOME, the cache folder, `UV_CACHE_DIR` and `HF_HOME` pointed inside the root
 //! so no uninstall can reach a shared cache the runner keeps between
-//! scenarios. The one setting that names a folder outside the root, a data
-//! folder of `/`, is only ever used with `--dry-run`.
+//! scenarios. The one run that leaves `HF_HOME` unset (the default Hugging Face
+//! cache) is confined by HOME alone, which lands the default inside the root.
+//! The one setting that names a folder outside the root, a data folder of `/`,
+//! is only ever used with `--dry-run`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -402,7 +404,7 @@ async fn uninstall_linked_config_and_cache_with_dotdot(world: &mut E2eWorld) {
 
 #[then("the review lists the cache for removal")]
 async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
-    // The plan does not match this spelling to the link, so unlike uninstall-34
+    // The plan does not match this spelling to the link, so unlike uninstall-35
     // the cache is not set aside: it is listed, and only the run finds it cut off.
     let spelled = cache_with_step_back(world);
     let line = format!("  - cache: {}", spelled.display());
@@ -734,6 +736,19 @@ fn data_cache(world: &E2eWorld) -> PathBuf {
 /// own, so a cache resolved to the default lands in [`default_cache`], not the
 /// runner's.
 fn run_without_cache_setting(world: &mut E2eWorld, args: &[&str]) {
+    run_isolated_without_cache_setting(world, args, false);
+}
+
+/// [`run_without_cache_setting`], optionally with no Hugging Face setting either:
+/// `HF_HOME` and `HUGGINGFACE_HUB_CACHE` are cleared instead of `HF_HOME` being
+/// pointed into the root, so the lookup falls back to the default under HOME. The
+/// harness may inherit `HUGGINGFACE_HUB_CACHE` from the runner, and it would
+/// redirect a lookup this means to leave default.
+fn run_isolated_without_cache_setting(
+    world: &mut E2eWorld,
+    args: &[&str],
+    default_hugging_face_cache: bool,
+) {
     let root = root(world).to_path_buf();
     let home = home(world);
     std::fs::create_dir_all(&home).expect("failed to create isolated HOME");
@@ -742,16 +757,20 @@ fn run_without_cache_setting(world: &mut E2eWorld, args: &[&str]) {
     let data = isolated_data(world).display().to_string();
     let uv = root.join("uv-cache").display().to_string();
     let hf = root.join("hf-home").display().to_string();
-    let envs = [
+    let mut envs = vec![
         ("HOME", home.as_str()),
         ("USERPROFILE", home.as_str()),
         ("ROCM_CLI_CONFIG_DIR", config.as_str()),
         ("ROCM_CLI_DATA_DIR", data.as_str()),
         ("UV_CACHE_DIR", uv.as_str()),
-        ("HF_HOME", hf.as_str()),
     ];
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_env_and_unset(world, args, &envs, &["ROCM_CLI_CACHE_DIR"]);
+    let mut unset = vec!["ROCM_CLI_CACHE_DIR"];
+    if default_hugging_face_cache {
+        unset.extend(["HF_HOME", "HUGGINGFACE_HUB_CACHE"]);
+    } else {
+        envs.push(("HF_HOME", hf.as_str()));
+    }
+    let (stdout, stderr, rc) = crate::run_rocm_with_env_and_unset(world, args, &envs, &unset);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -1960,5 +1979,57 @@ async fn warns_about_refused_remote_record(world: &mut E2eWorld) {
         record.exists(),
         "a dry run must not remove {}",
         record.display()
+    );
+}
+
+/// Where Hugging Face downloads models when `HF_HOME` is not set.
+fn default_hugging_face_hub(world: &E2eWorld) -> PathBuf {
+    home(world).join(".cache").join("huggingface").join("hub")
+}
+
+#[given("a Hugging Face model cache in the user's home holds a downloaded model")]
+async fn default_hub_holds_model(world: &mut E2eWorld) {
+    let model = default_hugging_face_hub(world).join("models--example--model");
+    std::fs::create_dir_all(&model).expect("failed to create the model cache");
+    std::fs::write(model.join("weights.bin"), "weights").expect("failed to write a model file");
+}
+
+#[when("the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting")]
+async fn storage_without_hugging_face_setting(world: &mut E2eWorld) {
+    run_isolated_without_cache_setting(world, &["storage", "report"], true);
+}
+
+#[then(
+    "the storage report names the Hugging Face model cache as the hub folder in the user's home"
+)]
+async fn storage_names_default_hub(world: &mut E2eWorld) {
+    let rc = world.cli_rc.expect("no exit code captured");
+    let stdout = output(world);
+    assert_eq!(rc, 0, "storage report must exit 0:\n{stdout}");
+    let row = stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with("- Hugging Face model cache:"))
+        .unwrap_or_else(|| panic!("the report must name the model cache:\n{stdout}"));
+    let expected = format!("({})", default_hugging_face_hub(world).display());
+    assert!(
+        row.ends_with(&expected),
+        "the model cache must be the hub folder {expected}, got `{row}`:\n{stdout}"
+    );
+    // The planted model makes the folder present, so a size is printed rather
+    // than `not present`: the path is the folder the model is in, not just a name.
+    assert!(
+        !row.contains("not present"),
+        "the folder holding the planted model must be present:\n{stdout}"
+    );
+    // The note under the row says which folder is measured and what picks it, so
+    // a reader of the size knows it is `hub` and not the whole Hugging Face home.
+    let note = stdout
+        .lines()
+        .skip_while(|line| *line != row)
+        .nth(1)
+        .unwrap_or_else(|| panic!("the model cache row must have a note:\n{stdout}"));
+    assert!(
+        note.contains("hub folder") && note.contains("HF_HOME"),
+        "the note must say the row is the hub folder and that HF_HOME picks it, got `{note}`:\n{stdout}"
     );
 }

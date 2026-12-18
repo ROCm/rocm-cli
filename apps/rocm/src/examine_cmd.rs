@@ -2,11 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm examine`: the command handler (`examine`), which prints the human
-//! report through `examine_report_text.rs`'s `examine_human_report`, or with
+//! `rocm examine`: the command handler (`examine`), which prints the short
+//! report through `examine_report_text.rs`'s `examine_concise_report`, with
+//! `--verbose` the full one through its `examine_human_report`, or with
 //! `--json` the `ExamineJson` document built here — the `Examination`
 //! verbatim plus an `ExamineJsonSummary` of what the CLI knows but the probe
-//! cannot (`ExamineJson`, `ExamineJsonSummary`).
+//! cannot (`ExamineJson`, `ExamineJsonSummary`). With `--check`, a host that is
+//! not ready also ends the command with `rocm_core::NOT_READY_EXIT_CODE` once
+//! the report is printed (`exit_unless_ready`).
 //!
 //! Mechanically relocated from `main.rs` with no behavior change; see
 //! `docs/architecture.md`. `examine` is `pub(crate)`: `dispatch()` calls it
@@ -17,7 +20,7 @@
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};
 
-use crate::examine_report_text::examine_human_report;
+use crate::examine_report_text::{examine_concise_report, examine_human_report, next_step_line};
 use crate::runtimes_cmd::{current_runtime_manifest, setup_runtime_paths};
 use crate::therock;
 
@@ -45,6 +48,10 @@ struct ExamineJson<'a> {
 struct ExamineJsonSummary<'a> {
     #[serde(flatten)]
     host: &'a ExamineSummary,
+    /// Whether a model can be served on this host now: what `rocm examine
+    /// --check` tests, and the command the text reports' `Next step:` line
+    /// names, both from `ExamineSummary::setup_stage`.
+    readiness: rocm_core::Readiness,
     /// What the user configured — `None` means unset, exactly as the text form's
     /// `<platform default>` does. Distinct from `effective_default_engine`.
     configured_default_engine: Option<&'a str>,
@@ -70,11 +77,18 @@ struct ExamineJsonSummary<'a> {
     setup_runtime_pip_cache_dir: Option<String>,
 }
 
-pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Result<()> {
-    // `rocm examine` is the general system inspector: the exit code reports
-    // whether it RAN, not what it found. Any finding (no GPU, WSL, degraded) is
-    // surfaced in the output and the `--json` `status` field, and the command
-    // exits 0; a genuine inability to examine propagates as an error via `?`.
+pub(crate) fn examine(
+    json: bool,
+    check: bool,
+    verbose: bool,
+    framework: rocm_core::FrameworkProbe,
+) -> Result<()> {
+    // `rocm examine` is the general system inspector: unless `--check` is given,
+    // the exit code reports whether it RAN, not what it found. Any finding (no
+    // GPU, WSL, degraded) is surfaced in the output and the `--json` `status`
+    // field, and the command exits 0; a genuine inability to examine propagates
+    // as an error via `?`. With `--check` a host that is not ready also exits
+    // with `NOT_READY_EXIT_CODE`, after the report has been printed.
     let paths = AppPaths::discover()?;
     let config = RocmCliConfig::load(&paths).unwrap_or_default();
     if json {
@@ -115,18 +129,40 @@ pub(crate) fn examine(json: bool, framework: rocm_core::FrameworkProbe) -> Resul
                 active_runtime_root,
                 setup_runtime_root,
                 setup_runtime_pip_cache_dir,
+                readiness: host.readiness(),
                 host: &host,
             },
         };
         println!("{}", serde_json::to_string_pretty(&document)?);
-        return Ok(());
+        return exit_unless_ready(check, &host);
     }
-    let (text, summary) = examine_human_report(&paths, &config)?;
+    let (text, summary) = if verbose {
+        examine_human_report(&paths, &config)?
+    } else {
+        examine_concise_report(&paths, &config)?
+    };
     print!("{text}");
     if summary.wsl.as_ref().is_some_and(|w| w.is_wsl) {
         // Informational platform guidance for humans (the verdict is also in
         // the `status` field for `--json` consumers).
         println!("\n{}", rocm_core::WSL_PLATFORM_NOTE);
+    }
+    // Last, after the note, so the report ends on the command to run next.
+    if let Some(line) = next_step_line(&summary) {
+        println!("\n{line}");
+    }
+    exit_unless_ready(check, &summary)
+}
+
+/// With `--check`, the error `main()` turns into [`rocm_core::NOT_READY_EXIT_CODE`]
+/// when the host is not ready. It is `Ok` otherwise, and always without `--check`.
+///
+/// The error is a `FixExitCode`, which `exit_code_for` unwraps without printing
+/// anything: the report already says what is missing and what to run next, and a
+/// second line would repeat it.
+fn exit_unless_ready(check: bool, summary: &ExamineSummary) -> Result<()> {
+    if check && !summary.readiness().ready {
+        return Err(crate::FixExitCode(rocm_core::NOT_READY_EXIT_CODE).into());
     }
     Ok(())
 }

@@ -7,6 +7,7 @@
 //! `LegacyRocmSummary`, the `discover_rocm_installs*` resolver family, the
 //! Linux-siblings/Windows-children layout search, and version ranking.
 
+use crate::distro_sdk::{DistroSdk, detect_distro_sdk};
 use crate::runtime_is_windows;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -30,6 +31,50 @@ pub struct LegacyRocmSummary {
     /// (`apps/rocmd/src/host_snapshot.rs`) written before this field existed still loads.
     #[serde(default)]
     pub version: Option<String>,
+    /// The ROCm Core SDK the distribution installed from its own packages, which
+    /// lives under `/usr` and so is in none of [`Self::paths`].
+    ///
+    /// Read from the package record, not the filesystem search, and independent of
+    /// it, so a machine reports one of three states: a path install only (`paths`
+    /// set, this `None`), the distribution's package only (`paths` empty, this
+    /// set), or both, each with its own version. An rpm package whose vendor is AMD
+    /// is AMD's install and not this one. No `#[serde(default)]`: serde reads an
+    /// absent `Option` as `None`, so a snapshot saved before this field existed
+    /// loads without one (the `version` field above carries it from habit).
+    pub distro_sdk: Option<DistroSdk>,
+}
+
+impl LegacyRocmSummary {
+    /// Whether an install was found at a path, as opposed to the distribution's
+    /// package alone. Read from the paths themselves, so no consumer matches on
+    /// how [`Self::status`] is spelled.
+    #[must_use]
+    pub const fn found_by_path(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
+    /// What this host has, as a `"; "`-joined line: the install found by path,
+    /// the distribution's package, or both, in that order, and `None` for neither.
+    ///
+    /// Callers word each part themselves (the opening summary and `rocm version`
+    /// say it differently); this owns which parts exist and how they join. The
+    /// path part is given the best-ranked install's path and the summary's version.
+    #[must_use]
+    pub fn describe_existing(
+        &self,
+        by_path: impl FnOnce(&Path, Option<&str>) -> String,
+        from_distro: impl FnOnce(&DistroSdk) -> String,
+    ) -> Option<String> {
+        let by_path = self
+            .paths
+            .first()
+            .map(|path| by_path(path, self.version.as_deref()));
+        let from_distro = self.distro_sdk.as_ref().map(from_distro);
+        match (by_path, from_distro) {
+            (Some(by_path), Some(from_distro)) => Some(format!("{by_path}; {from_distro}")),
+            (found, None) | (None, found) => found,
+        }
+    }
 }
 
 /// Directories that hold conventional unmanaged ROCm install roots on Linux.
@@ -228,8 +273,14 @@ pub(crate) fn rocm_install_version(root: &Path) -> Option<String> {
 /// Pull `X.Y[.Z]` out of a `rocm-X.Y.Z` path component.
 fn extract_rocm_version(path: &str) -> Option<String> {
     let idx = path.find("rocm-")?;
-    let tail = &path[idx + "rocm-".len()..];
-    let version: String = tail
+    leading_release(&path[idx + "rocm-".len()..])
+}
+
+/// The leading dotted numeric release of `text` (`7.1.0` of `7.1.0-0ubuntu1`),
+/// or `None` when it has no dot. Shared by the directory-name and the package
+/// version readers so they cannot disagree on a suffix.
+pub(crate) fn leading_release(text: &str) -> Option<String> {
+    let version: String = text
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
@@ -275,27 +326,72 @@ fn rocm_version_sort_key(version: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The leading `(major, minor, patch)` of a ROCm SDK version, or `None`.
+///
+/// Whatever follows the patch digits is ignored (`7.13.0a20260423` and
+/// `7.2.3.dev0+abc` are `(7, 13, 0)` and `(7, 2, 3)`); fewer than three numeric
+/// leading components give `None`.
+///
+/// This is the rule that decides which row of the vLLM engine's static build
+/// table a runtime's live `rocm_sdk.__version__` belongs to, and the one
+/// `cargo xtask vllm-route-check` judges the SDKs an unpinned install selects
+/// by, so both read it from here and cannot disagree on a suffix.
+pub fn rocm_release_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor, patch.parse().ok()?))
+}
+
 pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
     // One resolver on both platforms, so the human report, the JSON probe and
     // the fix-6 runner cannot disagree about which installs exist or which one
     // is active. `discover_rocm_installs` picks the search roots and layout for
     // the host.
-    let installs = discover_rocm_installs();
+    // The distribution's own packages leave no `/opt/rocm` for that search to
+    // find. The same reading backs the examination, so both reports agree. It is
+    // read whether or not a root was found: the two can be on one machine.
+    summarize_legacy_rocm(discover_rocm_installs(), detect_distro_sdk())
+}
+
+/// [`detect_legacy_rocm_summary`] given what was found, so the decision can be
+/// tested without a machine that has it.
+fn summarize_legacy_rocm(
+    installs: Vec<RocmInstall>,
+    distro_sdk: Option<DistroSdk>,
+) -> LegacyRocmSummary {
     // The resolver ranks best-first, so the leading install's version is the one
     // that describes this machine. Keeping it costs nothing here and is the
     // difference between naming a path and naming the ROCm the user has.
     let version = installs.first().and_then(|install| install.version.clone());
     let paths: Vec<PathBuf> = installs.into_iter().map(|install| install.path).collect();
 
-    let status = if paths.is_empty() {
-        "not_detected"
-    } else {
+    let status = if !paths.is_empty() {
         "detected_unmanaged"
-    };
-    let detail = if paths.is_empty() {
-        None
+    } else if distro_sdk.is_some() {
+        "detected_distro"
     } else {
+        "not_detected"
+    };
+    let detail = if !paths.is_empty() {
         Some("legacy ROCm installs are reported for compatibility only; rocm-cli manages TheRock runtimes separately".to_owned())
+    } else if distro_sdk.is_some() {
+        Some("ROCm installed from the distribution's packages is reported for compatibility only; rocm-cli manages TheRock runtimes separately".to_owned())
+    } else {
+        None
+    };
+    // An install found by path describes the machine, and so does its version,
+    // read or not: a package's version stands in only where there is no such
+    // install, never for one whose own version could not be read.
+    let version = if paths.is_empty() {
+        distro_sdk.as_ref().and_then(|sdk| sdk.version.clone())
+    } else {
+        version
     };
 
     LegacyRocmSummary {
@@ -303,19 +399,8 @@ pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
         paths,
         detail,
         version,
+        distro_sdk,
     }
-}
-
-/// The best unmanaged ("legacy") ROCm install on this host, if any.
-///
-/// [`detect_legacy_rocm_summary`] resolves the same thing but as part of the
-/// full [`ExamineSummary`] probe; this is the standalone version+path for a
-/// caller like `rocm version` that wants just the SDK identity as a fallback
-/// once it's already established no managed TheRock runtime is active.
-pub fn detect_legacy_rocm_sdk() -> Option<(String, PathBuf)> {
-    let install = discover_rocm_installs().into_iter().next()?;
-    let version = install.version?;
-    Some((version, install.path))
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)] // ROCm installs the runtime DLL as lowercase `amdhip64.dll`
@@ -602,6 +687,193 @@ mod tests {
         assert_eq!(bare_version("6."), None);
         assert_eq!(bare_version(".4"), None);
         assert_eq!(bare_version(""), None);
+    }
+
+    #[test]
+    fn the_release_triple_ignores_whatever_follows_the_patch() {
+        assert_eq!(rocm_release_triple("10.0.0"), Some((10, 0, 0)));
+        assert_eq!(rocm_release_triple("7.13.0a20260423"), Some((7, 13, 0)));
+        assert_eq!(rocm_release_triple("7.2.3.dev0+abc"), Some((7, 2, 3)));
+        assert_eq!(rocm_release_triple(" 7.2.3\n"), Some((7, 2, 3)));
+        assert_eq!(rocm_release_triple("10.10.0"), Some((10, 10, 0)));
+    }
+
+    #[test]
+    fn a_version_without_three_numeric_components_has_no_release_triple() {
+        for version in ["", "garbage", "7", "7.2", "7.2.", "7.2.x", "7.x.3", "x.2.3"] {
+            assert_eq!(rocm_release_triple(version), None, "{version:?}");
+        }
+    }
+
+    fn distro_sdk(version: Option<&str>) -> DistroSdk {
+        DistroSdk {
+            package_manager: "dpkg".to_owned(),
+            package: "librocm-core1".to_owned(),
+            version: version.map(str::to_owned),
+        }
+    }
+
+    fn install_at(path: &str, version: &str) -> RocmInstall {
+        RocmInstall {
+            path: PathBuf::from(path),
+            version: Some(version.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_distribution_sdk_alone_is_reported_as_detected_from_the_distribution() {
+        let summary = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(Some("7.1.0"))));
+
+        assert_eq!(summary.status, "detected_distro");
+        assert!(summary.paths.is_empty(), "it has no root to name");
+        assert_eq!(summary.version.as_deref(), Some("7.1.0"));
+        assert_eq!(summary.distro_sdk, Some(distro_sdk(Some("7.1.0"))));
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some(
+                "ROCm installed from the distribution's packages is reported for compatibility only; rocm-cli manages TheRock runtimes separately"
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_found_is_not_detected() {
+        let summary = summarize_legacy_rocm(Vec::new(), None);
+
+        assert_eq!(summary.status, "not_detected");
+        assert!(summary.paths.is_empty());
+        assert_eq!(summary.version, None);
+        assert_eq!(summary.distro_sdk, None);
+        assert_eq!(summary.detail, None);
+    }
+
+    #[test]
+    fn an_install_by_path_keeps_its_own_status_and_version_beside_a_distribution_sdk() {
+        // The install a person put at a path describes the machine; given a
+        // package as well, the summary keeps the install's own version.
+        let summary = summarize_legacy_rocm(
+            vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
+            Some(distro_sdk(Some("7.1.0"))),
+        );
+
+        assert_eq!(summary.status, "detected_unmanaged");
+        assert_eq!(summary.paths, vec![PathBuf::from("/opt/rocm-7.2.0")]);
+        assert_eq!(summary.version.as_deref(), Some("7.2.0"));
+        assert_eq!(summary.distro_sdk, Some(distro_sdk(Some("7.1.0"))));
+    }
+
+    #[test]
+    fn a_package_version_is_never_given_to_an_install_by_path_without_one() {
+        let mut unversioned = install_at("/opt/rocm-7.2.0", "7.2.0");
+        unversioned.version = None;
+
+        let summary = summarize_legacy_rocm(vec![unversioned], Some(distro_sdk(Some("7.1.0"))));
+
+        assert_eq!(summary.status, "detected_unmanaged");
+        assert_eq!(summary.version, None);
+    }
+
+    #[test]
+    fn describe_existing_joins_the_path_install_and_the_package_in_that_order() {
+        let word = |summary: &LegacyRocmSummary| {
+            summary.describe_existing(
+                |path, version| format!("path {} {version:?}", path.display()),
+                |sdk| format!("pkg {}", sdk.package),
+            )
+        };
+        let by_path = summarize_legacy_rocm(vec![install_at("/opt/rocm-7.2.0", "7.2.0")], None);
+        let both = summarize_legacy_rocm(
+            vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
+            Some(distro_sdk(Some("7.1.0"))),
+        );
+        let distro_only = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(Some("7.1.0"))));
+        let none = summarize_legacy_rocm(Vec::new(), None);
+
+        assert_eq!(
+            word(&by_path).as_deref(),
+            Some("path /opt/rocm-7.2.0 Some(\"7.2.0\")")
+        );
+        assert_eq!(
+            word(&both).as_deref(),
+            Some("path /opt/rocm-7.2.0 Some(\"7.2.0\"); pkg librocm-core1")
+        );
+        assert_eq!(word(&distro_only).as_deref(), Some("pkg librocm-core1"));
+        assert_eq!(word(&none), None);
+    }
+
+    #[test]
+    fn found_by_path_follows_what_the_summary_produced() {
+        let by_path = summarize_legacy_rocm(vec![install_at("/opt/rocm-7.2.0", "7.2.0")], None);
+        let both = summarize_legacy_rocm(
+            vec![install_at("/opt/rocm-7.2.0", "7.2.0")],
+            Some(distro_sdk(Some("7.1.0"))),
+        );
+        let distro_only = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(Some("7.1.0"))));
+        let none = summarize_legacy_rocm(Vec::new(), None);
+
+        assert!(by_path.found_by_path());
+        assert!(both.found_by_path());
+        assert!(!distro_only.found_by_path());
+        assert!(!none.found_by_path());
+    }
+
+    #[test]
+    fn a_distribution_sdk_with_an_unreadable_version_is_still_detected() {
+        let summary = summarize_legacy_rocm(Vec::new(), Some(distro_sdk(None)));
+
+        assert_eq!(summary.status, "detected_distro");
+        assert_eq!(summary.version, None);
+    }
+
+    #[test]
+    fn a_summary_saved_before_the_distribution_field_existed_still_loads() {
+        // The daemon's snapshot on disk predates `distro_sdk`.
+        let saved = r#"{"status":"detected_unmanaged","paths":["/opt/rocm"],"detail":null}"#;
+
+        let summary: LegacyRocmSummary = serde_json::from_str(saved).expect("loads");
+
+        assert_eq!(summary.distro_sdk, None);
+        assert_eq!(summary.version, None);
+    }
+
+    /// The summary reads the distribution's package record through the simulated
+    /// host root, the same one the examination reads. The ROCm root search reads
+    /// the runner itself, so what the status says follows whether the runner has
+    /// a root of its own; the package is read either way.
+    #[cfg(all(feature = "e2e-test-hooks", target_os = "linux"))]
+    #[test]
+    fn the_summary_reads_the_distribution_sdk_under_the_simulated_host_root() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+        std::fs::write(
+            root.path().join("var/lib/dpkg/status"),
+            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+        )
+        .expect("write dpkg status");
+
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+        let summary = detect_legacy_rocm_summary();
+
+        assert_eq!(
+            summary
+                .distro_sdk
+                .as_ref()
+                .and_then(|sdk| sdk.version.as_deref()),
+            Some("7.1.0"),
+            "the package is read through the host root"
+        );
+        if summary.found_by_path() {
+            assert_eq!(summary.status, "detected_unmanaged");
+        } else {
+            assert_eq!(summary.status, "detected_distro");
+            assert_eq!(summary.version.as_deref(), Some("7.1.0"));
+        }
     }
 
     #[test]

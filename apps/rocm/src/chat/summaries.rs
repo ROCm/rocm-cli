@@ -219,13 +219,18 @@ pub(super) fn deterministic_rocm_tool_summary(tool_text: &str) -> Option<String>
         }
     }
 
-    if chat_tool_value(tool_text, "legacy_rocm_status").as_deref() == Some("not_detected")
-        && active_status.as_deref() == Some("ready")
-    {
-        lines.push(
-            "  Note: no global legacy ROCm install was found; ROCm CLI is using its managed TheRock runtime."
-                .to_owned(),
-        );
+    if active_status.as_deref() == Some("ready") {
+        match chat_tool_value(tool_text, "legacy_rocm_status").as_deref() {
+            Some("not_detected") => lines.push(
+                "  Note: no global legacy ROCm install was found; ROCm CLI is using its managed TheRock runtime."
+                    .to_owned(),
+            ),
+            Some("detected_distro") => lines.push(
+                "  Note: only a distribution-packaged ROCm SDK was found; ROCm CLI is using its managed TheRock runtime."
+                    .to_owned(),
+            ),
+            _ => {}
+        }
     }
 
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -332,7 +337,7 @@ fn deterministic_model_tool_summary(paths: &AppPaths, tool_text: &str) -> Option
         return None;
     }
     lines.push(
-        "  Run `rocm examine` to refresh GPU memory details before starting anything large."
+        "  Run `rocm examine --verbose` to refresh the host's memory and GPU details before starting anything large."
             .to_owned(),
     );
     Some(lines.join("\n"))
@@ -693,6 +698,24 @@ runtime_state:
         assert!(summary.contains("no global legacy ROCm install was found"));
     }
 
+    #[test]
+    fn deterministic_rocm_tool_summary_names_a_distribution_only_sdk() {
+        let summary = deterministic_rocm_tool_summary(
+            "\
+examine:
+  driver_detail: AMD Radeon RX 9070 XT driver 32.0.23033.1002
+  legacy_rocm_status: detected_distro
+runtime_state:
+  active_runtime_status: ready
+  active_runtime_family: gfx120X-all
+",
+        )
+        .expect("examine output should summarize");
+
+        assert!(summary.contains("only a distribution-packaged ROCm SDK was found"));
+        assert!(!summary.contains("no global legacy ROCm install was found"));
+    }
+
     /// Both `rocm model` renderers are run for real and their output fed to the
     /// summary, so the summary cannot keep passing against a listing format
     /// nothing renders any more. Pointing the chat tool at the curated listing
@@ -727,7 +750,7 @@ runtime_state:
             assert!(summary.contains("Fit: asks for 8 GiB;"));
             assert!(summary.contains("Engines: vllm:"));
             assert!(summary.contains(
-                "Run `rocm examine` to refresh GPU memory details before starting anything large."
+                "Run `rocm examine --verbose` to refresh the host's memory and GPU details before starting anything large."
             ));
             // Dropped with the run-on list of every larger recipe: it was the
             // bulk of the block and the worst value per token for a small model.

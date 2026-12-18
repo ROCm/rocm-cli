@@ -933,8 +933,10 @@ async fn install_tarball_sdk_under_pty(world: &mut E2eWorld) {
     .unwrap_or_else(|e| panic!("failed to spawn `rocm install sdk` under a pty: {e}"));
     world.tui = Some(session);
     // A successful install's summary is ~20 lines; on the default 24-row
-    // screen (no scrollback) it would scroll the download/extraction spinner
-    // rows off the top before `assert_spinner_lines_cleared` ever reads them,
+    // screen it would scroll the download/extraction spinner rows off the top
+    // before `assert_spinner_lines_cleared` ever reads them — that assertion
+    // reads `screen_text`, the visible grid only, not the scrollback the
+    // emulator retains behind it —
     // turning that assertion into a tautology regardless of whether
     // `Spinner::clear` actually ran. Grow rows only — not `use_detail_size`,
     // which also widens the terminal and would stop the label from
@@ -1723,6 +1725,52 @@ async fn preview_prepared_no_python(world: &mut E2eWorld) {
     assert_no_python_prepared(world);
 }
 
+/// A command that is not about updates, so the CLI runs its startup update check
+/// ahead of it. The check is due: no record of an earlier one exists.
+#[when("the user lists the runtimes with the startup update check on")]
+async fn list_runtimes_with_startup_update_check_on(world: &mut E2eWorld) {
+    assert!(
+        std::env::var_os("ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK").is_none(),
+        "ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK is set in the environment running the suite, \
+         which would switch off the check this scenario is about; unset it"
+    );
+    preview_ok(world, &["runtimes", "list"]).await;
+}
+
+#[then("the command succeeds and lists the runtime")]
+async fn command_lists_the_planted_runtime(world: &mut E2eWorld) {
+    assert_contains(
+        world,
+        NEXT_GROUPED_FAMILY_RUNTIME_KEY,
+        "the planted runtime",
+    );
+}
+
+/// The record the check saved is the evidence that it ran at all: without it, the
+/// scenario would also pass if the check had stopped before it got to `uv`.
+#[then("the startup update check recorded that it needs uv instead of downloading it")]
+async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
+    let record = root(world)
+        .join(SCRATCH_CACHE_DIR)
+        .join("therock")
+        .join("startup-update-check.json");
+    let text = std::fs::read_to_string(&record).unwrap_or_else(|error| {
+        panic!(
+            "the startup check left no record at {}: {error}",
+            record.display()
+        )
+    });
+    assert!(
+        text.contains("\"status\": \"error\"") && text.contains("needs uv"),
+        "the startup check's record does not say it stopped for want of uv:\n{text}"
+    );
+}
+
+#[then("nothing was downloaded or prepared")]
+async fn nothing_was_downloaded_or_prepared(world: &mut E2eWorld) {
+    assert_no_python_prepared(world);
+}
+
 /// The state half of the claim: the recording `uv` was never run (the evidence
 /// that nothing was prepared), no managed tools folder, no saved configuration,
 /// and, as a backstop only, no tool archive in the scenario's cache. It holds for
@@ -1763,6 +1811,23 @@ fn assert_no_python_prepared(world: &E2eWorld) {
         "the preview saved a configuration at {}, which would record a managed Python: {}",
         config.display(),
         std::fs::read_to_string(&config).unwrap_or_default()
+    );
+}
+
+/// What the `--dry-run` help and README promise beyond Python and `uv`: no
+/// runtime is added. A real install leaves a manifest in the runtimes folder's
+/// registry and, unless `--prefix` points it elsewhere (none of the scenarios
+/// using this step passes it), its install root under that folder (the plan's
+/// `manifest:` and `target:` lines); the preview creates the folder empty but
+/// no file inside it.
+#[then("the preview installed no runtime")]
+async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    let runtimes = world.app_paths().data_dir.join("runtimes");
+    let files = e2e_cucumber::tree_files::files_under(&runtimes);
+    assert!(
+        files.is_empty(),
+        "the preview added files to {}, which a runtime install would: {files:?}",
+        runtimes.display()
     );
 }
 
@@ -2427,7 +2492,7 @@ async fn assert_install_used_next_source(world: &mut E2eWorld) {
 
 #[then("the install requested the device extras for this host's detected GPU")]
 async fn assert_install_used_detected_device_target(world: &mut E2eWorld) {
-    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine"]);
+    let (examine_stdout, _, _) = crate::run_rocm(world, &["examine", "--verbose"]);
     let detected = examine_stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("detected_gfx_target: "))

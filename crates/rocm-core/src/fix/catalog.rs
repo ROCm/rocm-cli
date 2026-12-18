@@ -40,6 +40,50 @@ pub(crate) const COMGR_CONFLICT_NEITHER_OPTION_RECOMMENDED: &str = "Neither opti
 /// for the user to read. The `\$` keeps the anchor literal in sh, bash and fish.
 pub(crate) const RENDER_GROUP_VERIFY: &str = r#"groups | tr ' ' '\n' | grep -E "^($(stat -c %G /dev/kfd 2>/dev/null)|render|video)\$" && ls -l /dev/kfd && rocminfo | head -n 5"#;
 
+/// fix-25's verify line, shared verbatim by this recipe and the `Fix` that
+/// `diagnose/linux.rs`'s `check_25_apu_unified_memory` builds, for the reason
+/// [`RENDER_GROUP_VERIFY`] is: the two copies must not tell the user to check
+/// two different things. `fix-25` is print-only, so the automated same-plan
+/// gate never looks at it, and its `commands` legitimately differ by host RAM
+/// -- sharing this constant is what keeps the one host-independent part of the
+/// plan equal, and nothing else would.
+///
+/// What its exit status checks: that **both** parameters are on the booted
+/// kernel's command line. Two greps joined by `&&`, deliberately not one
+/// `grep -o` with a `\|` alternation -- that form exits 0 when either one is
+/// present, so a GRUB edit that landed only `amdgpu.gttsize` passed a check
+/// whose whole purpose is to prove the pair took. The plan sets both together,
+/// and `check_25_apu_unified_memory` reports "only one of them set" as a fault
+/// of its own, so this has to mean both. `-o` is kept on each so the figures
+/// are printed for the user to read back against what they set.
+/// `\(amd\)\?` covers the `amdttm.pages_limit` spelling the out-of-tree
+/// amdgpu-dkms packages use.
+pub(crate) const APU_UNIFIED_MEMORY_VERIFY: &str = r"grep -o 'amdgpu\.gttsize=[0-9]*' /proc/cmdline && grep -o '\(amd\)\?ttm\.pages_limit=[0-9]*' /proc/cmdline";
+
+/// fix-25's three explanatory notes, shared verbatim by this recipe and the
+/// GRUB-editing plan `check_25_apu_unified_memory` builds, for the same reason
+/// [`APU_UNIFIED_MEMORY_VERIFY`] is shared.
+///
+/// Why these three and not the rest of the plan: `summary` and `commands` are
+/// sized against the examined host's usable RAM, so the two copies are
+/// *supposed* to differ there and byte-equality would be the wrong gate for
+/// them. These three carry no host-specific figure -- they explain the BIOS
+/// carve-out, what the kernel's host-memory ceiling is derived from, and the
+/// `amdttm` spelling -- so there is no reason for them to differ and every
+/// reason for a correction to one to reach both. Left as two literals they were
+/// already byte-identical, with nothing in the suite that would have noticed an
+/// edit to one that did not reach the other.
+///
+/// The no-recommendation plan deliberately does **not** read these: a host too
+/// small to be given a figure gets two notes written for a machine with nothing
+/// to set, and those genuinely say something different. They stay literals
+/// there because they have one call site.
+pub(crate) const APU_UNIFIED_MEMORY_NOTES: &[&str] = &[
+    "The BIOS carve-out is a firmware setting, not a command: in the UEFI setup look for UMA Frame Buffer Size, Dedicated Graphics Memory or GART size. Do not simply give it the largest value on offer. The carve-out is taken from the operating system's RAM for as long as the machine is on, and the host-memory ceiling an SVM reservation is checked against is worked out from the RAM that is left -- so raising it can cause the very failure this entry reports. The GTT aperture the commands above set is memory on top of the carve-out, handed out only as it is used, and it is the figure to raise for a larger model. Leave the carve-out at the smallest value the board will boot and drive the display with, commonly 512 MiB to 4 GiB. The carve-out is what the GPU reports as its own VRAM.",
+    "An SVM mapping failure in the kernel log is a reservation refused against the host-memory ceiling, which the kernel works out from MemTotal -- the RAM it reports as usable, already net of the BIOS carve-out -- and not from the RAM installed on the board. Raising the aperture does not move that ceiling, so if the failure persists after this change look at what else draws on host memory: a model loaded by mmap, another process still holding KFD memory, or a BIOS carve-out large enough to shrink the RAM the ceiling is derived from.",
+    "ttm.pages_limit is called amdttm.pages_limit when the out-of-tree amdgpu-dkms packages are installed, because they ship their own copy of TTM. Set the name your own driver uses; setting the other one has no effect.",
+];
+
 /// fix-1's verify line where the torch to check is the one `python` runs.
 pub(crate) const ARCH_TORCH_VERIFY: &str =
     "python -c \"import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())\"";
@@ -240,6 +284,17 @@ pub(super) const UNSET_OVERRIDE_ID: &str = "fix-2-unset-override";
 pub(super) const RENDER_GROUP_ID: &str = "fix-4-render-group";
 pub(super) const PATH_ID: &str = "fix-6-path";
 pub(super) const IGPU_DGPU_ID: &str = "fix-9-igpu-dgpu";
+
+/// The id the Lemonade engine's backend test run points a user at when the
+/// llama.cpp server it installed will not run.
+///
+/// Published from here, like [`crate::windows_driver::DISPLAY_DRIVER_OLD_FIX_ID`],
+/// because the engine that prints `apply with: rocm fix <id>` lives in another
+/// crate: a literal there could name an id this catalog does not have, and
+/// `rocm fix` would then answer the line the user was told to run with "unknown
+/// id". `the_backend_crash_id_is_in_the_catalog_and_answers_where_the_engine_runs`
+/// holds the pairing.
+pub const LLAMACPP_BACKEND_CRASH_FIX_ID: &str = "fix-27-llamacpp-backend-crash";
 
 /// The recipe registry. Mirrors the diagnosis catalog; only the small, safe
 /// fixes carry a `runner`, and what each one does can differ by platform.
@@ -823,7 +878,7 @@ pub(super) const RECIPES: &[FixRecipe] = &[
     FixRecipe {
         fix_id: "fix-wsl-5-distro-too-old",
         title: "Move to a distro release the WSL path supports",
-        rationale: "Ubuntu 22.04 ships glibc 2.35, below the glibc 2.38 / GLIBCXX_3.4.32 floor the pinned Lemonade embeddable is linked against (newer Lemonade releases need more), so the engine cannot start there at all. This is a hard floor, not a recommendation.",
+        rationale: "Ubuntu 22.04 ships glibc 2.35, below the glibc 2.38 / GLIBCXX_3.4.32 floor the pinned Lemonade embeddable is linked against, so the engine cannot start there at all. This is a hard floor, not a recommendation.",
         commands: &[
             "# From Windows, install a supported distro alongside the current one:",
             "#   wsl --install -d Ubuntu-24.04",
@@ -1108,6 +1163,47 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         applies_on: PRINT_ON_LINUX_AND_WSL,
         runner: None,
     },
+    // Print-only: the change is a kernel command line and a firmware setting,
+    // and neither is something the CLI edits for the user.
+    //
+    // The generic plan below is what `rocm fix` prints when asked for this id
+    // directly, with no host to size it against. `check_25_apu_unified_memory`
+    // in diagnose/linux.rs builds its own copy with the figures filled in from
+    // the examined machine's usable RAM, the way fix-7 and fix-12 build
+    // theirs per package-manager family, so the two are deliberately not
+    // byte-identical and this id is not in
+    // `diagnosis_remediation_matches_the_fix_catalog_for_shared_fix_ids`.
+    FixRecipe {
+        fix_id: crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
+        title: "Size the GTT aperture and the TTM page limit to usable RAM",
+        rationale: "An integrated GPU has no VRAM of its own: it allocates from system memory through a GTT aperture whose ceiling is set by amdgpu.gttsize, by ttm.pages_limit and by the BIOS carve-out. The two kernel parameters are in different units -- gttsize counts MiB, pages_limit counts 4 KiB pages -- so a pages_limit below gttsize x 256 silently caps the aperture however large gttsize is, and a model that should fit fails to load.",
+        commands: &[
+            "cat /proc/cmdline",
+            "free -g                                # usable RAM, to size the pair against",
+            "# Edit /etc/default/grub and put BOTH parameters on GRUB_CMDLINE_LINUX_DEFAULT,",
+            "# sized to about three quarters of usable RAM and consistent with each other:",
+            "# (usable RAM, not the RAM on the board: MemTotal is already net of the carve-out.)",
+            "#   amdgpu.gttsize=<MiB> ttm.pages_limit=<MiB x 256>",
+            "sudo $EDITOR /etc/default/grub",
+            "sudo update-grub                       # Debian/Ubuntu",
+            "sudo grub2-mkconfig -o /boot/grub2/grub.cfg   # Fedora/RHEL",
+            "# Reboot, then retry the model load.",
+        ],
+        needs_sudo: true,
+        needs_reboot: true,
+        needs_relogin: false,
+        // Reads the parameters back off the live command line: only a kernel
+        // booted with BOTH of them proves the edit took. Shared with the
+        // diagnose-side copy; see `APU_UNIFIED_MEMORY_VERIFY`.
+        verify: APU_UNIFIED_MEMORY_VERIFY,
+        verify_linux: None,
+        // One list, not a second copy; see `APU_UNIFIED_MEMORY_NOTES`.
+        notes: APU_UNIFIED_MEMORY_NOTES,
+        doc_url: None,
+        // Matches `check_25_apu_unified_memory`'s `["linux"]`.
+        applies_on: PRINT_ON_LINUX,
+        runner: None,
+    },
     // Print-only: the variable is the user's, set where they chose to set it,
     // and the NVIDIA programs that read it are theirs to start with it.
     FixRecipe {
@@ -1133,6 +1229,45 @@ pub(super) const RECIPES: &[FixRecipe] = &[
         doc_url: None,
         // Matches `check_26_mixed_vendor_gpus`'s `["linux", "windows"]`.
         applies_on: PRINT_ON_LINUX_AND_WINDOWS,
+        runner: None,
+    },
+    // No checker produces this id: it is raised by the Lemonade engine's own
+    // backend test run, which has the binary in its hand and knows the exit
+    // code, where `rocm diagnose` sees neither. The catalog still answers for
+    // it, because the engine prints `apply with: rocm fix <id>` and `rocm fix`
+    // has to resolve every id the CLI prints. Print-only on all three families:
+    // the remedy is a reinstall the user may not want run for them mid-serve,
+    // or a Visual C++ runtime that needs the Windows administrator prompt.
+    FixRecipe {
+        fix_id: LLAMACPP_BACKEND_CRASH_FIX_ID,
+        title: "The installed llama.cpp backend will not run",
+        rationale: "Lemonade's llama.cpp server is installed, but running it ends immediately instead of starting a server: rocm-cli ran it with --version and --list-devices after the install and it exited with a failure status, or never answered at all. Every library it names resolves, so a presence check passes; what fails is loading or starting the program itself. On Windows an access violation (0xC0000005) is almost always a Visual C++ runtime older than the build needs, which is fix-21-msvc-redist-outdated; a missing DLL reports 0xC0000135 instead. On Linux it is usually a system library of a different version than the build was made against. An interrupted download leaves a truncated binary that fails the same way on either.",
+        commands: &[
+            "# Run the server yourself to see what it prints. The message that sent",
+            "# you here names the binary it ran:",
+            "<llama-server path> --version",
+            "# Fetch the backend again, which replaces a truncated or mismatched build:",
+            "rocm engines install lemonade --reinstall",
+            "# Windows only, and only for exit code 0xC0000005: update the Visual C++",
+            "# runtime, which is a plan of its own:",
+            "#   rocm fix fix-21-msvc-redist-outdated",
+        ],
+        needs_sudo: false,
+        needs_reboot: false,
+        needs_relogin: false,
+        verify: "rocm serve <model> --engine lemonade",
+        verify_linux: None,
+        notes: &[
+            "The exit code is reported in hexadecimal as well as in decimal because the Windows status codes that name a crash are published in hex: 0xC0000005 is an access violation and 0xC0000135 a DLL that could not be found, while the same numbers in decimal (-1073741819 and -1073741515) say nothing. A backend that a signal killed, which is how a native crash usually ends on Linux, has no exit code at all; the signal is named in its place (signal: 11 (SIGSEGV)).",
+            "A backend that starts but lists no GPU device is a different failure, and this entry is not it: serving is refused there rather than run on the CPU, and what to look at is the GPU driver, through `rocm examine` and `rocm diagnose`.",
+            // This crate cannot name `engines/lemonade/src/backend_probe.rs`'s
+            // `BACKEND_TEST_RUN_DISABLED_ENV` directly -- the lower-layer
+            // crate cannot depend on the engine -- so if that constant's
+            // string ever changes, this literal has to change with it by hand.
+            "ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN, set to any value including the empty string, turns the test run off for a host where it is wrong about a backend that does work; being set is the whole signal, exactly as it is for its siblings ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT and ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK. It repairs nothing: the server that would not run is then started anyway, and the failure moves back to where it was, minutes later and without an exit code.",
+        ],
+        doc_url: None,
+        applies_on: PRINT_ON_LINUX_WINDOWS_AND_WSL,
         runner: None,
     },
 ];
@@ -1815,13 +1950,64 @@ mod tests {
         let count = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), count, "duplicate fix-id in RECIPES");
-        // 25 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
+        // 27 bare-metal/Windows entries (fix-16-vllm-oom, fix-17-torch-dlpack,
         // fix-18-comgr-conflict, fix-19-shm-too-small,
         // fix-21-msvc-redist-outdated, fix-22-display-driver-old,
         // fix-23-vllm-extension-load, fix-24-vllm-gpu-memory-fault,
-        // fix-26-mixed-vendor-gpus and the informational
+        // fix-25-apu-unified-memory, fix-26-mixed-vendor-gpus,
+        // fix-27-llamacpp-backend-crash and the informational
         // info-20-gpu-no-rocm-support among them) plus the 7 WSL ones.
-        assert_eq!(count, 32, "expected 32 catalog entries");
+        assert_eq!(count, 34, "expected 34 catalog entries");
+    }
+
+    /// The id the Lemonade engine prints is in this catalog, and it applies on
+    /// every family that engine runs on, so the `apply with: rocm fix <id>`
+    /// line the engine prints is one `rocm fix` answers rather than refuses.
+    ///
+    /// This is the half of the pairing that lives here. The other half -- that
+    /// the engine's message names *this* constant rather than a literal of its
+    /// own -- is held in the engine, which reads the constant.
+    #[test]
+    fn the_backend_crash_id_is_in_the_catalog_and_answers_where_the_engine_runs() {
+        let recipe =
+            find_recipe(LLAMACPP_BACKEND_CRASH_FIX_ID).expect("the engine's id is in the catalog");
+        assert_eq!(
+            recipe.os_scope(),
+            vec!["linux", "windows", "wsl"],
+            "the Lemonade engine runs on all three, so `rocm fix` has to answer on all three"
+        );
+        for os in recipe.os_scope() {
+            assert_eq!(
+                recipe.class_on_os(os),
+                FixClass::PrintOnly,
+                "{os}: the remedy is a reinstall or an administrator-prompt install, \
+                 neither of which the CLI carries out for the user"
+            );
+        }
+        assert!(
+            !recipe.commands.is_empty() && !recipe.verify.is_empty(),
+            "a print-only entry with nothing to copy and nothing to verify tells the user nothing"
+        );
+    }
+
+    /// The crash entry points at the outdated-runtime entry by name, so the
+    /// Windows case that produced it has somewhere to go. A rename of either id
+    /// that left the reference behind would send a user to an unknown id.
+    #[test]
+    fn the_backend_crash_entry_points_at_an_id_that_exists() {
+        let recipe =
+            find_recipe(LLAMACPP_BACKEND_CRASH_FIX_ID).expect("the engine's id is in the catalog");
+        let text = std::iter::once(recipe.rationale)
+            .chain(recipe.commands.iter().copied())
+            .chain(recipe.notes.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let named = "fix-21-msvc-redist-outdated";
+        assert!(text.contains(named), "{named} is not named by the entry");
+        assert!(
+            is_catalog_id(named),
+            "{named} is named by the entry but is not in the catalog"
+        );
     }
 
     #[test]
@@ -2744,6 +2930,7 @@ mod tests {
             "fix-12-installer",
             "fix-14-adrenalin-too-old",
             "fix-22-display-driver-old",
+            crate::diagnose::APU_UNIFIED_MEMORY_FIX_ID,
         ]
         .into_iter()
         .collect();

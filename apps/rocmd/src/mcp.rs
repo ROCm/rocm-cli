@@ -84,19 +84,7 @@ pub(crate) fn run_mcp_server(paths: &AppPaths) -> Result<()> {
                         &json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "protocolVersion": protocol_version,
-                                "capabilities": {
-                                    "tools": {
-                                        "listChanged": true,
-                                    }
-                                },
-                                "serverInfo": {
-                                    "name": "rocmd-mcp-server",
-                                    "title": "ROCm AI Command Center",
-                                    "version": env!("CARGO_PKG_VERSION"),
-                                }
-                            }
+                            "result": initialize_result(protocol_version),
                         }),
                     )?;
                 }
@@ -170,6 +158,24 @@ pub(crate) fn run_mcp_server(paths: &AppPaths) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `result` of an MCP `initialize` reply. `serverInfo.version` is the
+/// CLI's version number, the one `rocm --version` leads with.
+fn initialize_result(protocol_version: &str) -> Value {
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {
+            "tools": {
+                "listChanged": true,
+            }
+        },
+        "serverInfo": {
+            "name": "rocmd-mcp-server",
+            "title": "ROCm AI Command Center",
+            "version": env!("ROCM_CLI_VERSION_NUMBER"),
+        }
+    })
 }
 
 fn write_json_line(writer: &mut impl Write, value: &Value) -> Result<()> {
@@ -561,7 +567,7 @@ pub(crate) fn handle_mcp_tool_call(paths: &AppPaths, params: &Value) -> Result<V
     match name {
         "examine" => {
             let examine = ExamineSummary::gather()?;
-            let output = run_rocm_capture(&["examine"])?;
+            let output = run_rocm_capture(&EXAMINE_TOOL_ARGV)?;
             let text = command_capture_text(&output);
             if output.exit_status == 0 {
                 Ok(tool_success(text, json!(examine)))
@@ -772,6 +778,11 @@ pub(crate) fn handle_mcp_tool_call(paths: &AppPaths, params: &Value) -> Result<V
     }
 }
 
+/// What the `examine` tool runs. `--verbose` because the tool hands the text to a
+/// client that reads its keys (`driver_status`, `detected_gfx_target`), and the
+/// plain report no longer prints them.
+const EXAMINE_TOOL_ARGV: [&str; 2] = ["examine", "--verbose"];
+
 fn run_rocm_capture(args: &[&str]) -> Result<CommandCapture> {
     let paths = AppPaths::discover()?;
     common::run_rocm_capture_for_paths(&paths, args, Duration::from_mins(2))
@@ -878,6 +889,16 @@ mod tests {
     }
 
     #[test]
+    fn initialize_reply_reports_the_cli_version_number() {
+        let result = initialize_result("2025-03-26");
+        assert_eq!(
+            result["serverInfo"]["version"],
+            env!("ROCM_CLI_VERSION_NUMBER")
+        );
+        assert_eq!(result["protocolVersion"], "2025-03-26");
+    }
+
+    #[test]
     fn rocm_mcp_tools_include_bridge_gaps() {
         let tools = rocm_mcp_tools();
         let names = tools
@@ -924,6 +945,11 @@ mod tests {
                 "hidden direct MCP helper approval classification drifted for `{name}`"
             );
         }
+    }
+
+    #[test]
+    fn the_examine_tool_asks_for_the_full_report() {
+        assert_eq!(EXAMINE_TOOL_ARGV, ["examine", "--verbose"]);
     }
 
     #[test]

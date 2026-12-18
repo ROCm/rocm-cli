@@ -44,12 +44,45 @@ pub(crate) fn install_best_llamacpp_backend(
             Duration::from_secs(30),
             log_path,
             &process_env,
+            &mut || child.state(),
         )?;
         ensure_best_llamacpp_backend(manifest, DEFAULT_HOST, port, &process_env, force_reinstall)
     })();
     let _ = terminate_pid(child.id(), true);
     let _ = child.wait();
     manifest.backend_name = result?;
+    // Only once `lemond` is stopped, so the backend's own run is not competing
+    // with the server that installed it for the GPU it is about to enumerate.
+    // The install is the first place this can be caught, and catching it here
+    // is what stops a backend that cannot start from being recorded as the
+    // installed one (ROCMAI-545).
+    verify_installed_backend_runs(manifest, &process_env, &ParentRuntimeEnvironment::current())?;
+    Ok(())
+}
+
+/// Test-run the backend the install just put in place, before the manifest it
+/// is recorded in is believed.
+///
+/// A backend with no `llama-server` to run is not failed here: the router path
+/// serves through `lemond` and never touches one, and `serving_route` already
+/// refuses the direct path with the reinstall advice when the binary is
+/// missing. Failing here would turn that into a failed *install*, for a tree
+/// that can still serve.
+///
+/// `process_env` and `parent` are the caller's, both so the probe resolves the
+/// same libraries the install's own `lemond` just did, and so this is reachable
+/// from a test without an `AppPaths::discover()` against the real user dirs.
+fn verify_installed_backend_runs(
+    manifest: &LemonadeInstallManifest,
+    process_env: &LemonadeProcessEnvironment,
+    parent: &ParentRuntimeEnvironment,
+) -> Result<()> {
+    let backend_name = manifest.backend_name.clone();
+    let Some(binary) = find_llama_server_binary_for_backend(manifest, &backend_name) else {
+        return Ok(());
+    };
+    let env_vars = crate::process::lemonade_process_environment_vars(process_env, parent)?;
+    crate::backend_probe::verify_backend_runs(&backend_name, &binary, &env_vars)?;
     Ok(())
 }
 
@@ -74,9 +107,12 @@ pub(crate) fn best_llamacpp_backend_for_host(
             Duration::from_secs(30),
             log_path,
             &process_env,
+            &mut || child.state(),
         )?;
         let listing = run_lemonade_backends_list(
             manifest,
+            DEFAULT_HOST,
+            port,
             &process_env,
             &ParentRuntimeEnvironment::current(),
         )?;
@@ -186,7 +222,7 @@ pub(crate) fn ensure_best_llamacpp_backend_with_parent(
     force_reinstall: bool,
     parent: &ParentRuntimeEnvironment,
 ) -> Result<String> {
-    let listing = run_lemonade_backends_list(manifest, process_env, parent)?;
+    let listing = run_lemonade_backends_list(manifest, host, port, process_env, parent)?;
     let backends = parse_llamacpp_backend_statuses(&listing);
     let Some((backend, already_installed)) = select_best_llamacpp_backend(&backends) else {
         bail!(
@@ -218,13 +254,19 @@ pub(crate) fn ensure_best_llamacpp_backend_with_parent(
 /// release out) as `installed`, and `update_required` (an installed build
 /// Lemonade will not run until it is reinstalled, e.g. after the pin in
 /// `backend_versions.json` moved) as `installable`, so it is reinstalled rather
-/// than reused or dropped. Lemonade 2026.44.1's own `Action` for such a row is
-/// `lemonade backends install <recipe>:<backend>`, the request rocm-cli sends itself
-/// (see `backend_install.rs`), and its `BackendManager::install_backend` has no
-/// early return for an installed backend while online; for `llamacpp:rocm` it also removes and
-/// fetches TheRock again (`src/cpp/server/system_info.cpp` and
-/// `src/cpp/server/backend_manager.cpp` at that tag). The other state Lemonade defines, `action_required`
-/// (used by other recipes), leaves the row out.
+/// than reused or dropped. Lemonade's own `Action` for such a row is
+/// `lemonade backends install <recipe>:<backend>`, the command rocm-cli runs,
+/// and its `BackendManager::install_backend` has no early return for an
+/// installed native backend while online (`src/cpp/server/system_info.cpp` and
+/// `src/cpp/server/backend_manager.cpp` at 2026.44.1 and at 2026.47.1, where
+/// the early returns it gained are for container backends and for handing the
+/// install to its download manager, which runs it again). At both tags, for
+/// such a `llamacpp:rocm` row it also removes and fetches TheRock again where
+/// Lemonade supplies TheRock itself (`will_install_therock`). The other state
+/// Lemonade defines, `action_required`, leaves the row out, whichever recipe it
+/// is on. At 2026.47.1 `llamacpp` rows can carry it, for example a container
+/// backend whose host setup check fails (`mark_container_setup` in
+/// `src/cpp/server/system_info.cpp`), and such a row is never chosen.
 ///
 /// A row that starts in the first column and has a state in its Status column
 /// names its recipe; an indented row continues the recipe above it with another
@@ -366,13 +408,28 @@ fn describe_llamacpp_backends(backends: &[(String, String)]) -> String {
         .join(", ")
 }
 
+/// `lemonade backends` asked of the server at `host:port`, the one this engine
+/// started. Without `--host` and `--port` the client asks `127.0.0.1:13305`
+/// first, and any other `lemond` it hears from when nothing answers there
+/// (`discover_local_server_port` and its caller in `src/cpp/cli/main.cpp`, at
+/// the Lemonade version `runtime-deps.toml` pins; discovery is skipped when
+/// `--host` or `--port` is given), so a `lemond` already running on the host
+/// would answer with its own install state instead of the state of the
+/// backends in this runtime, and the install would reinstall a backend that is
+/// there, or skip one that is not.
 fn run_lemonade_backends_list(
     manifest: &LemonadeInstallManifest,
+    host: &str,
+    port: u16,
     process_env: &LemonadeProcessEnvironment,
     parent: &ParentRuntimeEnvironment,
 ) -> Result<String> {
     let mut command = ProcessCommand::new(&manifest.lemonade);
     command
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
         .arg("backends")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -517,6 +574,170 @@ mod tests {
         assert!(rendered.contains("retry `rocm serve`"), "{rendered}");
     }
 
+    /// A fake `lemonade` that answers `status` with success, `backends` with a
+    /// table that selects `vulkan` as already installed (so the install never
+    /// has to run `lemonade backends install`), and anything else with success.
+    /// The script is `/bin/sh`, and it is planted through
+    /// [`crate::test_http::fake_runtime`], which is itself Linux-only — so this
+    /// carries the same gate as its one caller below.
+    #[cfg(target_os = "linux")]
+    fn fake_lemonade_selecting_installed_vulkan(dir: &std::path::Path) -> PathBuf {
+        let path = dir.join("lemonade");
+        crate::test_http::fake_runtime::write_executable(
+            &path,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             if [ \"$arg\" = backends ]; then\n\
+             printf 'Recipe              Backend     Status          Message/Version\\n'\n\
+             printf 'llamacpp            vulkan      installed       b0 (test)\\n'\n\
+             exit 0\n\
+             fi\n\
+             done\n\
+             exit 0\n",
+        );
+        path
+    }
+
+    /// `install_best_llamacpp_backend` end to end: a fake `lemond` that idles
+    /// until killed, a fake `lemonade` that reports `vulkan` already installed,
+    /// and a planted `llama-server` whose own run decides whether the install
+    /// succeeds. The real function this calls (`verify_installed_backend_runs`)
+    /// is what every mocked-`RouterSteps`/`DirectServerSteps` test in this crate
+    /// bypasses, so this is the only place a mutation that removed its call from
+    /// [`install_best_llamacpp_backend`] would be caught (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    fn install_best_llamacpp_backend_with_server_script(script: &str) -> anyhow::Result<()> {
+        let dir = scratch_dir("install-best-backend-probe");
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemond"),
+            "#!/bin/sh\nexec sleep 30\n",
+        );
+        let lemonade = fake_lemonade_selecting_installed_vulkan(&dir);
+        let server = dir
+            .join("runtime/bin/llamacpp/vulkan")
+            .join(platform_binary_name("llama-server"));
+        crate::test_http::fake_runtime::write_executable(&server, script);
+        let mut manifest = LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: rocm_deps::LEMONADE_VERSION.to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade,
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 0,
+        };
+        let result = install_best_llamacpp_backend(&mut manifest, false);
+        fs::remove_dir_all(&dir).ok();
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_best_llamacpp_backend_succeeds_when_the_chosen_backend_runs() {
+        install_best_llamacpp_backend_with_server_script(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'version: 0 (test)'; exit 0 ;;\n\
+             --list-devices) echo 'Available devices:'; \
+             echo '  Vulkan0: Test GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+        )
+        .expect("a backend that runs and lists a GPU device installs cleanly");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_best_llamacpp_backend_fails_when_the_chosen_backend_will_not_run() {
+        let error = install_best_llamacpp_backend_with_server_script("#!/bin/sh\nexit 134\n")
+            .expect_err("a backend that crashes must not be accepted as installed");
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("will not run"), "{rendered}");
+        assert!(
+            rendered.contains("exit code 134 (0x00000086)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{rendered}"
+        );
+    }
+
+    /// A manifest whose `lemond` exits at once with code 7, and whose
+    /// `lemonade` never answers `status` successfully -- so the only thing that
+    /// can end a readiness wait against it is the spawned child's own exit.
+    #[cfg(target_os = "linux")]
+    fn manifest_whose_lemond_exits_immediately(dir: &Path) -> LemonadeInstallManifest {
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemond"),
+            "#!/bin/sh\nexit 7\n",
+        );
+        crate::test_http::fake_runtime::write_executable(
+            &dir.join("lemonade"),
+            "#!/bin/sh\nexit 1\n",
+        );
+        LemonadeInstallManifest {
+            env_id: "test".to_owned(),
+            version: rocm_deps::LEMONADE_VERSION.to_owned(),
+            runtime_dir: dir.join("runtime"),
+            lemond: dir.join("lemond"),
+            lemonade: dir.join("lemonade"),
+            backend_recipe: LLAMACPP_RECIPE.to_owned(),
+            backend_name: ROCM_BACKEND_NAME.to_owned(),
+            installed_at_unix_ms: 0,
+        }
+    }
+
+    /// The install spawns its own `lemond` and waits for it, and the wiring that
+    /// ends that wait early is this call site's own `&mut || child.state()`.
+    /// A test of the shared wait function with a hand-fed closure cannot catch a
+    /// mistake here (a closure that always says `Running`, or one capturing the
+    /// wrong child), so this drives the real call site with a real `lemond` that
+    /// dies at its first instruction: the install fails at once, with that exit
+    /// code, rather than idling out the 30-second timeout (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_readiness_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("install-lemond-exits");
+        let mut manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = install_best_llamacpp_backend(&mut manifest, false)
+            .expect_err("a `lemond` that exited cannot install a backend");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the install sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
+    /// The same wiring at the alignment probe's own call site, which spawns a
+    /// second `lemond` of its own: a mistake here would be invisible to the
+    /// install's test above, since neither site shares the other's closure
+    /// (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_host_backend_probe_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        let dir = scratch_dir("host-backend-lemond-exits");
+        let manifest = manifest_whose_lemond_exits_immediately(dir.path());
+
+        let started = std::time::Instant::now();
+        let error = best_llamacpp_backend_for_host(&manifest)
+            .expect_err("a `lemond` that exited cannot say which backends the host supports");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the probe sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
     #[test]
     fn without_retry_advice_drops_only_the_outermost_advice_layer() {
         let from_the_retry =
@@ -636,6 +857,94 @@ thinksound          rocm        experimental  native     installable     Backend
             select_best_llamacpp_backend(&backends),
             Some(("rocm".to_owned(), false))
         );
+    }
+
+    /// `lemonade backends` as Lemonade 2026.47.1 printed it on a Linux host with
+    /// a Strix Halo GPU and its `llamacpp:rocm` backend installed. Unlike
+    /// 2026.44.1's, it lists container backends, two of them (`halobox`,
+    /// `nathanw`) as indented `llamacpp` rows, and ends with a line after the
+    /// closing rule.
+    const LEMONADE_2026_47_BACKENDS_TABLE: &str = "\
+Recipe              Backend     Tier          Format     Status          Message/Version                               Action
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+acestep             rocm        experimental  native     installable     Backend is supported but not installed.        lemonade backends install acestep:rocm
+                    vulkan      experimental  native     installable     Backend is supported but not installed.        lemonade backends install acestep:vulkan
+ds4                 rocm        guest         container  installable     Backend is supported but not installed.        lemonade backends install ds4:rocm
+flm                 npu         core          native     installable     Backend is supported but not installed.        lemonade backends install flm:npu
+gufo                rocm        guest         container  installable     Backend is supported but not installed.        lemonade backends install gufo:rocm
+halogen             rocm        guest         container  installable     Backend is supported but not installed.        lemonade backends install halogen:rocm
+kokoro              cpu         core          native     installable     Backend is supported but not installed.        lemonade backends install kokoro:cpu
+llamacpp            cpu         core          native     installable     Backend is supported but not installed.        lemonade backends install llamacpp:cpu
+                    halobox     guest         container  installable     Backend is supported but not installed.        lemonade backends install llamacpp:halobox
+                    nathanw     guest         container  installable     Backend is supported but not installed.        lemonade backends install llamacpp:nathanw
+                    rocm        core          native     installed       b12109                                         -
+                    vulkan      core          native     installable     Backend is supported but not installed.        lemonade backends install llamacpp:vulkan
+llamacpp-hrx        hrx         experimental  native     installable     Backend is supported but not installed.        lemonade backends install llamacpp-hrx:hrx
+moonshine           cpu         core          python     installable     Backend is supported but not installed.        lemonade backends install moonshine:cpu
+onnxruntime         cpu         experimental  native     installable     Backend is supported but not installed.        lemonade backends install onnxruntime:cpu
+openmoss            vulkan      experimental  native     installable     Backend is supported but not installed.        lemonade backends install openmoss:vulkan
+rocmfpx             rocm        guest         container  installable     Backend is supported but not installed.        lemonade backends install rocmfpx:rocm
+sd-cpp              cpu         core          native     installable     Backend is supported but not installed.        lemonade backends install sd-cpp:cpu
+                    rocm        core          native     installable     Backend is supported but not installed.        lemonade backends install sd-cpp:rocm
+                    vulkan      core          native     installable     Backend is supported but not installed.        lemonade backends install sd-cpp:vulkan
+thenoise            rocm        core          python     installable     Backend is supported but not installed.        lemonade backends install thenoise:rocm
+thinksound          rocm        experimental  native     installable     Backend is supported but not installed.        lemonade backends install thinksound:rocm
+                    vulkan      experimental  native     installable     Backend is supported but not installed.        lemonade backends install thinksound:vulkan
+trellis             rocm        experimental  native     installable     Backend is supported but not installed.        lemonade backends install trellis:rocm
+                    vulkan      experimental  native     installable     Backend is supported but not installed.        lemonade backends install trellis:vulkan
+vllm                rocm        experimental  python     installable     Backend is supported but not installed.        lemonade backends install vllm:rocm
+whispercpp          cpu         core          native     installable     Backend is supported but not installed.        lemonade backends install whispercpp:cpu
+                    rocm        core          native     installable     Backend is supported but not installed.        lemonade backends install whispercpp:rocm
+                    vulkan      core          native     installable     Backend is supported but not installed.        lemonade backends install whispercpp:vulkan
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+Use `lemonade backends info RECIPE:BACKEND` to see a backend's description, author and license.
+";
+
+    /// The container backends 2026.47.1 lists under `llamacpp` are read as
+    /// `llamacpp` backends, and the installed ROCm build is reused as installed.
+    #[test]
+    fn parses_the_2026_47_table_and_picks_the_installed_rocm_backend() {
+        let backends = parse_llamacpp_backend_statuses(LEMONADE_2026_47_BACKENDS_TABLE);
+        assert_eq!(
+            backends,
+            vec![
+                ("cpu".to_owned(), "installable".to_owned()),
+                ("halobox".to_owned(), "installable".to_owned()),
+                ("nathanw".to_owned(), "installable".to_owned()),
+                ("rocm".to_owned(), "installed".to_owned()),
+                ("vulkan".to_owned(), "installable".to_owned()),
+            ]
+        );
+        assert_eq!(
+            select_best_llamacpp_backend(&backends),
+            Some(("rocm".to_owned(), true))
+        );
+    }
+
+    /// A container backend is never chosen, since the GPU priority names only
+    /// `rocm` and `vulkan`: with only the `cpu` and container rows of the
+    /// 2026.47.1 table, as it printed them, selection finds nothing rather than
+    /// picking one.
+    #[test]
+    fn a_container_backend_listed_under_llamacpp_is_never_chosen() {
+        let table = "\
+Recipe              Backend     Tier          Format     Status          Message/Version                               Action
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+llamacpp            cpu         core          native     installable     Backend is supported but not installed.        lemonade backends install llamacpp:cpu
+                    halobox     guest         container  installable     Backend is supported but not installed.        lemonade backends install llamacpp:halobox
+                    nathanw     guest         container  installable     Backend is supported but not installed.        lemonade backends install llamacpp:nathanw
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+";
+        let backends = parse_llamacpp_backend_statuses(table);
+        assert_eq!(
+            backends,
+            vec![
+                ("cpu".to_owned(), "installable".to_owned()),
+                ("halobox".to_owned(), "installable".to_owned()),
+                ("nathanw".to_owned(), "installable".to_owned()),
+            ]
+        );
+        assert_eq!(select_best_llamacpp_backend(&backends), None);
     }
 
     /// Lines that are not rows between a `llamacpp` row and its indented rows
@@ -877,5 +1186,257 @@ llamacpp            rocm        core          native     update_required Backend
             );
         }
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Plant a `llama-server` for the manifest's recorded backend that behaves
+    /// as `script` says, and hand back the manifest that names it.
+    #[cfg(target_os = "linux")]
+    fn manifest_with_backend_server(dir: &Path, script: &str) -> LemonadeInstallManifest {
+        let runtime_dir = dir.join("runtime");
+        crate::test_http::fake_runtime::write_executable(
+            &runtime_dir
+                .join("bin/llamacpp")
+                .join(ROCM_BACKEND_NAME)
+                .join(platform_binary_name("llama-server")),
+            script,
+        );
+        test_manifest(runtime_dir)
+    }
+
+    /// The install's own test run, which is the first place a backend that
+    /// cannot start can be caught: the install has just chosen this backend and
+    /// is about to record it in the manifest as the installed one, and a
+    /// backend that will not run must not get that far (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_that_will_not_run_fails_the_install_naming_the_fix() {
+        let dir = scratch_dir("install-backend-crashes");
+        let manifest = manifest_with_backend_server(dir.path(), "#!/bin/sh\nexit 134\n");
+
+        let error = verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect_err("an install must not record a backend that will not run");
+        let rendered = format!("{error:#}");
+
+        assert!(rendered.contains("will not run"), "{rendered}");
+        // In both bases, because the Windows crash this came from is published
+        // in hex and says nothing in decimal.
+        assert!(
+            rendered.contains("exit code 134 (0x00000086)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "{rendered}"
+        );
+    }
+
+    /// The other side of it, so the refusal above is failing on the backend
+    /// rather than on anything the fixture does: a backend that answers both
+    /// runs and lists a GPU leaves the install alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_that_runs_and_sees_a_gpu_leaves_the_install_alone() {
+        let dir = scratch_dir("install-backend-works");
+        let manifest = manifest_with_backend_server(
+            dir.path(),
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             --version) echo 'version: 0 (test)'; exit 0 ;;\n\
+             --list-devices) echo 'Available devices:'; \
+             echo '  ROCm0: Test GPU (16384 MiB, 16384 MiB free)'; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+        );
+
+        verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect("a backend that runs and sees a GPU is what a good install leaves behind");
+    }
+
+    /// A tree with no `llama-server` for the recorded backend is not a failed
+    /// install. The router route serves through `lemond` and never runs one, so
+    /// failing here would break a tree that can still serve -- and the direct
+    /// route already refuses with its own reinstall advice when it looks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_install_with_no_backend_server_to_run_is_not_failed() {
+        let dir = scratch_dir("install-backend-absent");
+        let manifest = test_manifest(dir.join("runtime"));
+        assert_eq!(
+            find_llama_server_binary_for_backend(&manifest, &manifest.backend_name),
+            None,
+            "the fixture has to be a tree with no server, or this proves nothing"
+        );
+
+        verify_installed_backend_runs(
+            &manifest,
+            &LemonadeProcessEnvironment::default(),
+            &ParentRuntimeEnvironment::rooted_at(dir.path()),
+        )
+        .expect("an install with nothing to test-run is not a failed install");
+    }
+
+    /// The `lemonade` stand-in for a host where another `lemond` already runs
+    /// on the client's default port. The server this engine started, at
+    /// `engine_port`, lists the `llamacpp:rocm` backend as installed; a client
+    /// given any other port, or none, is answered by a server that lists it as
+    /// not installed. Every call's arguments are recorded in `argv.txt` beside
+    /// the script.
+    #[cfg(target_os = "linux")]
+    fn lemonade_beside_a_resident_server(dir: &Path, engine_port: u16) -> PathBuf {
+        let installed_here = LEMONADE_2026_44_BACKENDS_TABLE
+            .lines()
+            .map(|line| {
+                if line.contains("backends install llamacpp:rocm") {
+                    // Same width as `installable`, so the Status column holds.
+                    line.replacen("installable     ", "installed       ", 1)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.join("table-engine.txt"), installed_here).unwrap();
+        fs::write(
+            dir.join("table-resident.txt"),
+            LEMONADE_2026_44_BACKENDS_TABLE,
+        )
+        .unwrap();
+        let script = dir.join("lemonade");
+        rocm_core::fake_executable::write_fake_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/argv.txt"
+port=13305
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --host) shift ;;
+    --port) port=$2; shift ;;
+    backends) break ;;
+  esac
+  shift
+done
+if [ "$port" = {engine_port} ]; then
+  cat "$dir/table-engine.txt"
+else
+  cat "$dir/table-resident.txt"
+fi
+"#
+            ),
+        )
+        .unwrap();
+        script
+    }
+
+    #[cfg(target_os = "linux")]
+    fn manifest_with_lemonade(dir: &Path, lemonade: PathBuf) -> LemonadeInstallManifest {
+        LemonadeInstallManifest {
+            lemonade,
+            ..test_manifest(dir.join("runtime"))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_backend_listing_asks_the_server_the_engine_started() {
+        let dir = scratch_dir("backends-list-target");
+        let engine_port = free_local_port().unwrap();
+        let manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+
+        let engine_listing = run_lemonade_backends_list(
+            &manifest,
+            "127.0.0.1",
+            engine_port,
+            &LemonadeProcessEnvironment::default(),
+            &parent,
+        )
+        .unwrap();
+
+        // The stand-in answers a client given the engine's port from the engine's
+        // table and one given no port from the resident server's, which is what
+        // tells the two apart here; it also records what it was run with.
+        assert_eq!(
+            fs::read_to_string(dir.join("argv.txt")).unwrap().trim(),
+            format!("--host 127.0.0.1 --port {engine_port} backends")
+        );
+        assert_eq!(
+            parse_llamacpp_backend_statuses(&engine_listing)
+                .into_iter()
+                .find(|(backend, _)| backend == "rocm"),
+            Some(("rocm".to_owned(), "installed".to_owned())),
+            "{engine_listing}"
+        );
+    }
+
+    /// A host where another `lemond` answers a client that names no server, and
+    /// lists `llamacpp:rocm` as not installed, while the server the engine
+    /// started lists it as installed. The install must go by the engine's own
+    /// server and reuse the backend: nothing listens on the engine's port here,
+    /// so an install request would fail the call.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_backend_is_reused_whatever_a_resident_server_lists() {
+        let dir = scratch_dir("backend-reuse-resident");
+        let engine_port = free_local_port().unwrap();
+        let mut manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+
+        let backend = ensure_best_llamacpp_backend_with_parent(
+            &mut manifest,
+            "127.0.0.1",
+            engine_port,
+            &LemonadeProcessEnvironment::default(),
+            false,
+            &parent,
+        )
+        .unwrap();
+
+        assert_eq!(backend, "rocm");
+        assert_eq!(manifest.backend_name, "rocm");
+    }
+
+    /// A control for the test above, not a test of the change: it shows that
+    /// where the server asked does not list the backend as installed, the call
+    /// goes on to install it, which fails here for want of a server on that
+    /// port, so the reuse test's success cannot come from a call that never
+    /// installs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_install_runs_when_the_server_asked_lists_no_backend() {
+        let dir = scratch_dir("backend-install-not-listed");
+        let engine_port = free_local_port().unwrap();
+        let mut manifest =
+            manifest_with_lemonade(&dir, lemonade_beside_a_resident_server(&dir, engine_port));
+        let parent = ParentRuntimeEnvironment::rooted_at(&dir);
+        let other_port = free_local_port().unwrap();
+        assert_ne!(other_port, engine_port);
+
+        let error = ensure_best_llamacpp_backend_with_parent(
+            &mut manifest,
+            "127.0.0.1",
+            other_port,
+            &LemonadeProcessEnvironment::default(),
+            false,
+            &parent,
+        )
+        .unwrap_err();
+
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains(BACKEND_INSTALL_RETRY_FAILED),
+            "{rendered}"
+        );
     }
 }

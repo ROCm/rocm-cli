@@ -56,12 +56,12 @@ fn mode_case() -> impl Strategy<Value = (String, Vec<char>, bool, bool)> {
         })
 }
 
-/// A modprobe.d line built around the `blacklist` directive. The separator is
-/// never empty here: `blacklistamdgpu` is #506, pinned separately below.
+/// A modprobe.d line built around the `blacklist` directive. The separator may
+/// be empty: `blacklistamdgpu` is one unknown word, not a blacklist (#506).
 fn blacklist_line() -> impl Strategy<Value = (String, bool)> {
     (
         prop::sample::select(&["", " ", "\t", "   ", "#", "# "][..]),
-        prop::sample::select(&[" ", "\t", "  "][..]),
+        prop::sample::select(&["", " ", "\t", "  "][..]),
         prop::sample::select(
             &[
                 "amdgpu",
@@ -76,8 +76,9 @@ fn blacklist_line() -> impl Strategy<Value = (String, bool)> {
     )
         .prop_map(|(lead, sep, module, trail)| {
             // A real amdgpu blacklist: no comment marker before the directive,
-            // and the module is exactly `amdgpu`.
-            let expected = !lead.contains('#') && module == "amdgpu";
+            // whitespace between directive and module, and the module is
+            // exactly `amdgpu`.
+            let expected = !lead.contains('#') && !sep.is_empty() && module == "amdgpu";
             (format!("{lead}blacklist{sep}{module}{trail}"), expected)
         })
 }
@@ -227,10 +228,9 @@ proptest! {
 }
 
 /// #506: `blacklistamdgpu`, with no whitespace after the directive, is not a
-/// modprobe directive, yet it is read as one. The fix for #506 should
-/// un-ignore this, and can then let `blacklist_line` draw an empty separator.
+/// modprobe directive and must not be read as one. The property above draws an
+/// empty separator too; this names the two shapes from the report.
 #[test]
-#[ignore = "known gap: a directive with no whitespace before the module is read as a blacklist (#506)"]
 fn a_blacklist_directive_needs_whitespace_before_the_module() {
     for line in ["blacklistamdgpu", "  blacklistamdgpu # why"] {
         assert!(!line_blacklists_amdgpu(line), "{line:?}");

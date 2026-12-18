@@ -61,7 +61,9 @@ pub(crate) fn detect_local_windows_host_driver() -> WslHostDriverProbe {
     // with no AMD adapter that is what makes the inventory non-empty, and an
     // empty inventory reads as "could not ask" rather than "no adapter". It is
     // not a startup path.
-    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts())
+    local_windows_host_driver_probe(detect_windows_examine_inventory_with_driver_facts(
+        &super::WindowsVideoRead::new(),
+    ))
 }
 
 /// Map an inventory result to the host-driver answer. `None` means no source
@@ -429,21 +431,29 @@ impl WslSummary {
     }
 }
 
-/// The `driver_status` `rocm examine` reports when the WSL GPU path is usable.
+/// The `driver_status` `rocm examine --verbose` reports when the WSL GPU path is usable.
 ///
 /// One constant for the producer ([`wsl_driver_summary`]) and for the advice that
 /// tells a refused `rocm serve` user which status to look for, so the two cannot
 /// drift apart.
 pub const WSL_ROCDXG_READY: &str = "wsl_rocdxg_ready";
 
+/// The `driver_status` when `/dev/dxg` and dxcore are both present but the ROCDXG
+/// library is missing or cannot be loaded.
+pub const WSL_ROCDXG_MISSING: &str = "wsl_rocdxg_missing";
+
+/// The `driver_status` when `/dev/dxg` or dxcore is absent, so the distro has no
+/// path to the Windows GPU at all.
+pub const WSL_GPU_PLUMBING_MISSING: &str = "wsl_gpu_plumbing_missing";
+
 pub(super) fn wsl_driver_summary(wsl: &WslSummary) -> DriverSummary {
     let ready = wsl.rocdxg_ready();
     let status = if ready {
         WSL_ROCDXG_READY
     } else if wsl.dxg_device && wsl.dxcore {
-        "wsl_rocdxg_missing"
+        WSL_ROCDXG_MISSING
     } else {
-        "wsl_gpu_plumbing_missing"
+        WSL_GPU_PLUMBING_MISSING
     };
     DriverSummary {
         policy: "wsl_rocdxg".to_owned(),
@@ -538,7 +548,7 @@ mod tests {
         let driver = wsl_driver_summary(&summary);
 
         assert_eq!(driver.policy, "wsl_rocdxg");
-        assert_eq!(driver.status, "wsl_rocdxg_missing");
+        assert_eq!(driver.status, WSL_ROCDXG_MISSING);
         assert!(
             driver
                 .detail
@@ -757,11 +767,11 @@ mod tests {
             detail: None,
         };
         assert!(summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_ready");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_READY);
         // Without the sibling runtime nothing reaches the library.
         summary.librocdxg_beside_runtime = false;
         assert!(!summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_missing");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_MISSING);
     }
 
     #[test]
@@ -785,7 +795,7 @@ mod tests {
         assert!(summary.librocdxg_present());
         assert!(summary.rocdxg_ready());
         let driver = wsl_driver_summary(&summary);
-        assert_eq!(driver.status, "wsl_rocdxg_ready");
+        assert_eq!(driver.status, WSL_ROCDXG_READY);
         // Not ready without the variable: the library is then nowhere.
         summary.librocdxg_on_ld_library_path = false;
         assert!(!summary.librocdxg_present());
@@ -830,12 +840,12 @@ mod tests {
             detail: None,
         };
         assert!(summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_ready");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_READY);
         // The same machine without the variable is still not ready: the loader
         // has no way to find the library.
         summary.librocdxg_on_ld_library_path = false;
         assert!(!summary.rocdxg_ready());
-        assert_eq!(wsl_driver_summary(&summary).status, "wsl_rocdxg_missing");
+        assert_eq!(wsl_driver_summary(&summary).status, WSL_ROCDXG_MISSING);
     }
 
     #[test]

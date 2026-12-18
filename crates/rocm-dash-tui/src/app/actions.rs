@@ -107,7 +107,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
     match action {
         KeyAction::Quit => return request_quit(state),
         KeyAction::SwitchTab(t) => {
-            state.active_tab = t;
+            state.enter_tab(t);
             state.modal = Modal::None;
             // A fresh tab always starts with focus on its Actions list, never
             // stranded in the Details pane from a previous visit.
@@ -277,6 +277,16 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenThemePicker => state.open_theme_picker(),
         KeyAction::ApplyThemePick => state.apply_theme_pick(),
+        KeyAction::ToggleMouseCapture => {
+            state.mouse_capture_enabled = !state.mouse_capture_enabled;
+            state.mouse_capture_dispatch = true;
+            // Releasing capture mid-drag means the terminal, not this app,
+            // owns the mouse from here on — the `MouseEventKind::Up` that
+            // would normally clear `scroll_drag` (`ScrollRelease`) can now
+            // never arrive. Left stale, the next unrelated left-drag on this
+            // tab would resolve against the old grab target.
+            state.scroll_drag = None;
+        }
         KeyAction::OpenMenu => {
             state.modal = Modal::Menu;
             state.menu_sel = 0;
@@ -322,7 +332,7 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
             },
             Modal::Palette => {
                 if let Some((_, tab)) = PALETTE_DESTS.get(state.palette_sel) {
-                    state.active_tab = *tab;
+                    state.enter_tab(*tab);
                 }
                 state.modal = Modal::None;
             }
@@ -496,6 +506,11 @@ pub enum KeyAction {
     OpenLogs,
     /// Open the bench-run form overlay.
     OpenBenchRun,
+    /// Release or restore terminal mouse capture (ROCMAI-405): released, the
+    /// terminal's own native text selection works again for copying logs/
+    /// output out of the window; restored, mouse-driven interaction (scrollbar
+    /// drag, tab/footer chip clicks) resumes.
+    ToggleMouseCapture,
 }
 
 /// Whether a crossterm key event should be acted on. Terminals emit
@@ -697,6 +712,7 @@ pub(crate) fn handle_key(
         KeyCode::Char('?') => KeyAction::ToggleHelp,
         KeyCode::Char('!') => KeyAction::OpenWarnings,
         KeyCode::Char('t') => KeyAction::OpenThemePicker,
+        KeyCode::Char('m') => KeyAction::ToggleMouseCapture,
         KeyCode::BackTab => KeyAction::SwitchTab(current.prev()),
         KeyCode::Tab => {
             if k.modifiers.contains(KeyModifiers::SHIFT) {
@@ -879,6 +895,53 @@ mod tests {
         assert_eq!(with_modal(&Modal::Menu), KeyAction::Quit);
         assert_eq!(with_modal(&Modal::Palette), KeyAction::Quit);
         assert_eq!(with_modal(&Modal::Options), KeyAction::Quit);
+    }
+
+    #[test]
+    fn m_toggles_mouse_capture_globally() {
+        assert_eq!(
+            hk(KeyCode::Char('m'), ActiveTab::Home),
+            KeyAction::ToggleMouseCapture
+        );
+    }
+
+    #[test]
+    fn toggle_mouse_capture_flips_state_and_raises_the_dispatch_edge() {
+        // ROCMAI-405: `apply_action` must stay I/O-free (per the
+        // `chat_dispatch`/`chat_persist_dispatch` convention) — it only flips
+        // the flag and raises the edge; the escape sequence is written by
+        // `event_loop` once it drains `mouse_capture_dispatch`.
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        assert!(s.mouse_capture_enabled, "mouse capture starts on");
+        assert!(!s.mouse_capture_dispatch);
+
+        assert!(!apply_action(&mut s, KeyAction::ToggleMouseCapture));
+        assert!(!s.mouse_capture_enabled, "first press releases it");
+        assert!(s.mouse_capture_dispatch);
+
+        // event_loop would have cleared the edge after draining it; simulate
+        // that before the second press.
+        s.mouse_capture_dispatch = false;
+        assert!(!apply_action(&mut s, KeyAction::ToggleMouseCapture));
+        assert!(s.mouse_capture_enabled, "second press restores it");
+        assert!(s.mouse_capture_dispatch);
+    }
+
+    #[test]
+    fn toggle_mouse_capture_clears_a_scrollbar_drag_in_progress() {
+        // Releasing capture mid-drag hands the mouse to the terminal, so the
+        // `MouseEventKind::Up` that normally clears `scroll_drag` via
+        // `ScrollRelease` can never arrive — a stale grab would otherwise
+        // resolve the next unrelated left-drag on this tab against it.
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        apply_action(&mut s, KeyAction::ScrollGrab(ScrollTarget::Console, 0, 0));
+        assert!(s.scroll_drag.is_some(), "test setup: a drag must be active");
+
+        apply_action(&mut s, KeyAction::ToggleMouseCapture);
+        assert!(
+            s.scroll_drag.is_none(),
+            "toggling mouse capture must clear an in-progress scroll drag"
+        );
     }
 
     #[test]
@@ -1800,6 +1863,11 @@ mod tests {
         assert_eq!(with_help(KeyCode::Char('j')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Char('k')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Tab), KeyAction::Nothing);
+        // ROCMAI-405: pins that `m` is absorbed here the same way every other
+        // global hotkey already is (the pre-existing catch-all above, not a
+        // new exclusion this change added) — a future per-key carve-out for
+        // `m` would have to break this rather than pass unnoticed.
+        assert_eq!(with_help(KeyCode::Char('m')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Esc), KeyAction::CloseModal);
         assert_eq!(with_help(KeyCode::Enter), KeyAction::CloseModal);
         assert_eq!(with_help(KeyCode::Char('q')), KeyAction::Quit);
@@ -1820,6 +1888,7 @@ mod tests {
         assert_eq!(with_global_help(KeyCode::PageDown), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Char('g')), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Char('G')), KeyAction::Nothing);
+        assert_eq!(with_global_help(KeyCode::Char('m')), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Esc), KeyAction::CloseModal);
         assert_eq!(with_global_help(KeyCode::Char('q')), KeyAction::Quit);
     }
@@ -1853,6 +1922,12 @@ mod tests {
         let none = &Modal::None;
         assert_eq!(on('Q', ActiveTab::Home, none), KeyAction::Quit);
         assert_eq!(on('T', ActiveTab::Home, none), KeyAction::OpenThemePicker);
+        // ROCMAI-405: the mouse-capture toggle must be just as Caps-Lock-safe
+        // as every other global letter hotkey here.
+        assert_eq!(
+            on('M', ActiveTab::Home, none),
+            KeyAction::ToggleMouseCapture
+        );
         assert_eq!(on('J', ActiveTab::Home, none), KeyAction::Move(1));
         assert_eq!(on('K', ActiveTab::Home, none), KeyAction::Move(-1));
         for (letter, expected) in [
@@ -2046,9 +2121,18 @@ mod tests {
         assert_eq!(s.chat_llm.as_ref(), Some(&local));
         assert!(s.chat_detect_offer.is_none());
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "accept raises the rebuild edge carrying the previous provider"
+        );
+        assert_eq!(
+            s.chat_endpoint_rebuild
+                .as_ref()
+                .and_then(|r| r.llm.as_ref())
+                .map(|c| c.base_url.as_str()),
+            Some("https://gw/OpenAI"),
+            "and the endpoint it replaced, so a failed rebuild can put back \
+             the one the live agent is still built from"
         );
         assert_eq!(s.active_provider, ChatProvider::Local);
     }
@@ -2089,7 +2173,7 @@ mod tests {
         assert_eq!(s.chat_consent, ChatConsent::Accepted);
         assert!(s.chat_persist_dispatch, "save raises the persist edge");
         assert_eq!(
-            s.chat_endpoint_rebuild,
+            s.chat_endpoint_rebuild.as_ref().map(|r| r.provider),
             Some(ChatProvider::Openai),
             "save also raises the rebuild edge carrying the previous provider"
         );
@@ -2323,5 +2407,74 @@ mod tests {
         s.on_chat_error(err.to_string());
         assert_eq!(s.chat.last().unwrap().role, ChatRole::Error);
         assert!(!s.chat_sending);
+    }
+
+    /// A chat accepted against a local HTTP endpoint and currently *not* on the
+    /// Chat tab, so arriving there is an arrival.
+    fn ready_to_arrive_at_chat() -> AppState {
+        let mut s = st();
+        s.active_tab = ActiveTab::Home;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        assert!(
+            !s.chat_probe_dispatch,
+            "precondition: nothing has asked the endpoint yet"
+        );
+        s
+    }
+
+    /// Every production route to the Chat tab goes through `enter_tab`, which
+    /// is what asks the endpoint whether it is still serving. There are four:
+    /// the two covered here (a tab key press and the command palette), bare
+    /// `/chat`, and the startup arrival at `initial_tab` in `event_loop`. The
+    /// first two are this file's, and these are the only tests of them — most
+    /// other tests of the liveness question call `enter_tab` themselves, so
+    /// reverting either call site below to a bare `active_tab` assignment left
+    /// the suite green while no real key press or palette selection ever probed
+    /// again. The other two routes are covered where they live: `slash.rs`
+    /// drives `handle_slash_command` for its own, and `event_loop.rs` the
+    /// startup one.
+    #[test]
+    fn a_key_press_switching_to_chat_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+
+        apply_action(&mut s, KeyAction::SwitchTab(ActiveTab::Chat));
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by key press must ask the endpoint"
+        );
+    }
+
+    #[test]
+    fn choosing_chat_in_the_command_palette_asks_the_endpoint() {
+        let mut s = ready_to_arrive_at_chat();
+        s.modal = Modal::Palette;
+        // Written as a literal rather than searched for in `PALETTE_DESTS`: an
+        // index derived from that table would follow it wherever it moved and
+        // so could never disagree with it.
+        s.palette_sel = 4;
+        assert_eq!(
+            PALETTE_DESTS[s.palette_sel].1,
+            ActiveTab::Chat,
+            "palette entry 4 is Chat"
+        );
+
+        apply_action(&mut s, KeyAction::MenuActivate);
+
+        assert_eq!(s.active_tab, ActiveTab::Chat);
+        assert!(
+            s.chat_probe_dispatch,
+            "arriving by palette selection must ask the endpoint"
+        );
     }
 }

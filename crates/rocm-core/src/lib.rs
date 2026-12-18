@@ -35,6 +35,7 @@ pub mod confirm;
 pub mod crypto;
 pub mod diagnose;
 pub mod disk_space;
+mod distro_sdk;
 mod download;
 pub mod endpoint_key;
 mod endpoint_readiness;
@@ -44,6 +45,7 @@ pub mod fix;
 mod gfx_target;
 pub mod gguf;
 pub mod gguf_fit;
+pub mod gguf_repo_fit;
 pub mod gguf_source;
 pub mod hardware_root;
 pub mod host_gpu;
@@ -70,6 +72,7 @@ pub mod report;
 pub mod report_delivery;
 pub mod report_rollup;
 pub mod report_trend;
+mod rocm_capture;
 pub mod rocm_install;
 pub mod runtime;
 pub mod runtime_rocdxg;
@@ -111,9 +114,7 @@ pub use binary_paths::{
     daemon_binary_path, engine_binary_path, sibling_binary_path, sibling_binary_path_from,
 };
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
-pub use command_capture::{
-    CommandCapture, CommandOutcome, command_capture_text, run_rocm_capture_with_env,
-};
+pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
     AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
     DashboardDaemonConfig, DashboardTuiConfig, EngineUserConfig, ManagedToolConfig,
@@ -142,6 +143,7 @@ pub use disk_space::{
     estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
     mount_for_path, on_same_mount, warn_if_low_space, with_margin,
 };
+pub use distro_sdk::DistroSdk;
 pub use download::{
     Backoff, DOWNLOAD_CHUNK_BYTES, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome, DownloadRequest,
     download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
@@ -164,9 +166,9 @@ pub use examine::{
 };
 pub use fix::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
-    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
-    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
-    list_recipes as list_fix_recipes,
+    LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit, fix_plan_text,
+    fix_preview_text, list_recipes as list_fix_recipes,
 };
 pub use gfx_target::{
     GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
@@ -180,14 +182,15 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
-    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing,
-    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
-    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
-    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
-    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
-    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
-    usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary,
+    NOT_READY_EXIT_CODE, Readiness, SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY,
+    WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
+    default_engine_for_platform, detect_gpu_driver_version, detect_host_gfx_target,
+    detect_host_gpu_diagnostics, detect_host_gpu_summary, detect_host_unified_memory_gib,
+    detect_system_ram_gib, detect_vulkan_support, gpu_visibility_mask_in_effect,
+    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
+    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
@@ -206,8 +209,9 @@ pub use managed_runtime::{
     FrameworkInterpreter, InterpreterOrigin, ManagedRuntimeEnvironment, RUNTIME_COMPAT_DIR_NAME,
     active_managed_framework_interpreter, active_managed_therock_channel,
     active_managed_therock_environment, active_managed_therock_version, amd_smi_link_missing,
-    detect_managed_therock_family, ensure_amd_smi_compat, prepend_runtime_paths,
-    remove_stale_numa_shim, runtime_loader_path_entries, runtime_loader_path_entries_read_only,
+    detect_managed_therock_family, ensure_amd_smi_compat, newest_install_first_key,
+    prepend_runtime_paths, remove_stale_numa_shim, runtime_loader_path_entries,
+    runtime_loader_path_entries_read_only,
 };
 use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
@@ -224,16 +228,18 @@ pub use model_catalog::{
     resolve_model_recipe_artifact, verify_model_recipe_index_signature,
 };
 pub use net::{
-    DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts, connect_tcp_stream,
-    format_host_for_url, format_host_port, format_http_base_url, http_get_text,
-    http_get_text_with_auth, http_get_with_auth, http_post_json_with_auth, parse_http_endpoint,
-    read_http_response_bounded, write_all_tcp_stream,
+    AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
+    SERVE_PORT_RANGE_ENV, connect_tcp_stream, format_host_for_url, format_host_port,
+    format_http_base_url, http_get_text, http_get_text_with_auth, http_get_with_auth,
+    http_post_json_with_auth, parse_http_endpoint, read_http_response_bounded,
+    read_http_response_bounded_bytes, write_all_tcp_stream,
 };
 pub use paths::{
     APP_PATH_SOURCES_ENV, AppPathSource, AppPathSources, AppPaths, CACHE_DIR_ENV, CONFIG_DIR_ENV,
     DATA_DIR_ENV, ENGINE_ENVS_ROOT_ENV, ForwardedAppPathSources, PinnedAppPathSource,
     engine_plugin_dirs,
 };
+pub use probe_exec::which_in;
 pub use proc_lifecycle::{
     IdentityState, KillScope, MANAGED_STOP_GRACE, ProcessIdentity, RecordedPidOutcome,
     RecordedPidStop, TerminationOutcome, identity_state, process_start_ticks,
@@ -247,10 +253,10 @@ pub use process::{
     spawn_hidden_console_with_log, wait_for_process_exit,
 };
 pub use process::{
-    FileLock, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe, detach_command_session,
-    is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
+    FileLock, LINGERING_SOCKET_WAIT, LoopbackPortLease, MANAGED_LAUNCH_LOCK_TIMEOUT, ProcessProbe,
+    detach_command_session, is_canonical_loopback_host, launch_port_argument, lease_loopback_port,
     lease_loopback_port_or_bind_error, probe_process, process_is_running, terminate_process,
-    terminate_process_tree, windows_system_tool,
+    terminate_process_tree, wait_for_lingering_socket, windows_system_tool,
 };
 pub use quoting::{posix_shell_quote, powershell_quote};
 pub use report::{
@@ -263,7 +269,8 @@ pub use report_trend::{
     RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
     Week as ReportWeek,
 };
-pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
+pub use rocm_capture::{run_program_capture_with_env, run_rocm_capture_with_env};
+pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{
@@ -291,8 +298,9 @@ pub use runtime::{
 };
 pub use service_identity::{ServiceId, generate_service_id};
 pub use service_record::{
-    INFERENCE_PROBE_ATTEMPTED_STATE_KEY, INFERENCE_PROBE_RETRY_INTERVAL,
-    INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound, ManagedServiceRecord,
+    BACKEND_ROCM_VERSION_STATE_KEY, INFERENCE_PROBE_ATTEMPTED_STATE_KEY,
+    INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound,
+    ManagedServiceRecord, SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN,
     engine_stop_decides_confirmation,
 };
 pub use sigpipe::with_sigpipe_ignored;

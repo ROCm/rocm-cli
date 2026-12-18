@@ -85,7 +85,18 @@ repos:
         groups: [local-tools] # local-only; CI uses the `commit-signatures` job
 
   # License headers: mirrors the fast/hawkeye CI check.
-  # Requires: hawkeye, pinned version documented in CONTRIBUTING.md
+  # Requires: the `hawkeye` binary on PATH, at the version the `license-headers`
+  # job in .github/workflows/ci.yml pins (`HAWKEYE_VERSION`; its comment says how
+  # to install it). prek does not provision it and this hook does not check the
+  # installed version. Unlike the lychee hook below, it does not skip when the
+  # tool is missing: the entry has no skip wrapper, so without the binary the
+  # hook fails. hawkeye scans the whole working tree, including untracked
+  # files that are not gitignored, so a file you have not committed yet and that
+  # has no header fails the hook locally, where CI's clean checkout never sees
+  # it. The hook runs at both commit and push, so to bypass it name it at each:
+  #   SKIP=license-headers git commit ...
+  #   SKIP=license-headers git push ...
+  # The CI job still enforces the check.
   - repo: local
     hooks:
       - id: license-headers
@@ -102,7 +113,8 @@ repos:
 
   # Markdown links: mirrors the `docs-links` CI job, the only check that a
   # relative link (e.g. a docs/architecture.md path citation) still resolves.
-  # Optional: lychee, pinned version documented in CONTRIBUTING.md. When it is
+  # Optional: lychee, at the version `LYCHEE_VERSION` in xtask/src/lychee.rs
+  # pins (its output names the install command). When it is
   # not installed the hook warns and passes, so a missing tool never blocks a
   # commit; `docs-links` stays the hard gate. See xtask/src/lychee.rs for why
   # it walks `.` rather than using CI's glob.
@@ -176,13 +188,23 @@ repos:
   - repo: local
     hooks:
       - id: cargo-fmt
-        name: cargo fmt
+        name: rustfmt
         # Only needs rustfmt (no compile), so it runs in the prek job. clippy and
         # the test build below need a full compile and stay `local-tools`.
-        entry: cargo fmt --all --check
+        #
+        # It checks the Rust files prek passes, not the whole workspace: the
+        # staged files at pre-commit, the pushed range at pre-push, every tracked
+        # file under `prek run --all-files`. `cargo fmt --all --check` formats every
+        # crate even for a one-line change and ran at both stages. rustfmt
+        # follows a file's `mod` declarations, so a staged `main.rs` or `lib.rs`
+        # checks its whole crate. rustfmt does not read Cargo.toml, so the
+        # edition is passed here; the
+        # `rustfmt_hook_checks_the_files_prek_passes_under_the_workspace_edition`
+        # test in xtask/src/workflow_contract.rs ties it to the workspace
+        # edition and requires every crate to inherit that edition.
+        entry: rustfmt --check --edition 2024
         language: system
         types: [rust]
-        pass_filenames: false
       # The three pre-push cargo steps run through `cargo xtask pre-push-check`,
       # which narrows each to the crates the push affects (the changed crates and
       # everything that depends on them, selected as CI's `cargo xtask affected`
@@ -236,8 +258,8 @@ repos:
       - id: powershell-script-analyzer
         name: PSScriptAnalyzer
         # Lints every .ps1 with PSScriptAnalyzer, which also covers syntax (a file
-        # that fails to parse is reported as a ParseError). CONTRIBUTING.md says
-        # when it skips instead.
+        # that fails to parse is reported as a ParseError). `run` in
+        # xtask/src/powershell.rs says when it skips instead.
         # On CI the dedicated `powershell-lint` job runs this under both editions.
         entry: cargo xtask powershell-lint
         language: system
@@ -300,6 +322,29 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+      - id: cargo-duplicate-helpers
+        name: Helper functions are not duplicated beyond duplicate-helpers.toml
+        # Check-only: it never rewrites or restages anything. Blocking, the local
+        # mirror of the duplicate-helpers step in the `clippy` CI job: a helper
+        # copied into a second file, or a listed copy that is gone, fails the hook
+        # and stops the commit, and the output names every location and how to
+        # resolve it. It reads the working tree, like the module-size hook. `files:`
+        # is the Rust sources plus the baseline, so a commit that edits only
+        # duplicate-helpers.toml runs it too. Only for someone who installed the
+        # hooks; CI stays the authority. A commit that only deletes a source file
+        # does not run it (prek never matches a deleted path); CI catches the
+        # stale entry that leaves behind. It also refuses the first commit of a
+        # consolidation split over several commits (the helper added to the
+        # shared crate in one, the copies removed in the next); commit those
+        # steps with `SKIP=cargo-duplicate-helpers git commit ...`. Its file walk is
+        # the module-size check's, so a `.rs` file under a crate's `src/` that no
+        # `mod` declares fails it too, with that check's wording.
+        entry: cargo xtask check-duplicate-helpers
+        language: system
+        files: '^(.*\.rs|duplicate-helpers\.toml)$'
+        pass_filenames: false
+        stages: [pre-commit]
+        groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
       - id: cargo-tpn
         name: THIRD_PARTY_NOTICES.txt is current
         # `--if-available` skips cleanly when cargo-about is absent or not the
@@ -309,7 +354,14 @@ repos:
         # remains the hard gate; clap forbids `--if-available` with `--check`.
         entry: cargo xtask tpn --if-available
         language: system
-        files: '^((.*/)?Cargo\.(toml|lock)|xtask/.*|about\.(toml|hbs)|THIRD_PARTY_NOTICES\.txt)$'
+        # Generating takes minutes of CPU, so this lists only what changes the
+        # notices: the dependency tree (any Cargo.toml, Cargo.lock), the
+        # cargo-about config and template, the generated file, and the wrapper
+        # that runs cargo-about (xtask/src/tpn.rs). The rest of xtask cannot
+        # change the output. The `third-party-notices` CI job is the full gate;
+        # the `tpn` filter in .github/actions/classify-changes/action.yml says
+        # when it runs.
+        files: '^((.*/)?Cargo\.(toml|lock)|xtask/src/tpn\.rs|about\.(toml|hbs)|THIRD_PARTY_NOTICES\.txt)$'
         pass_filenames: false
         verbose: true # shows why it skipped
         stages: [pre-commit]

@@ -454,6 +454,19 @@ Feature: Uninstall
     Then the uninstall succeeds
     And the folder inside the config folder that the link pointed to is gone
 
+  # With no `HF_HOME`, the report measured `~/.cache/huggingface`, the folder
+  # above the one Hugging Face downloads models into, while with `HF_HOME` set it
+  # measured `$HF_HOME/hub`. So the size it printed for the default install was
+  # not the size of the model cache, and the path beside it named the wrong
+  # folder. The unit test `model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set`
+  # in `apps/rocm/src/storage.rs` covers the choice of folder; this is the
+  # command's own output. The report runs in the scenario's own HOME.
+  @id:uninstall-storage-report-names-the-default-hugging-face-hub-folder
+  Scenario: uninstall-34 - Without a Hugging Face setting, the storage report names the hub folder inside the user's home
+    Given a Hugging Face model cache in the user's home holds a downloaded model
+    When the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting
+    Then the storage report names the Hugging Face model cache as the hub folder in the user's home
+
   # A config folder moved to a bigger disk and left behind as a link
   # (`~/.rocm`) is the README's own example, and the default cache sits inside it.
   # Removal unlinks the link and never follows it (uninstall-01 proves that), so
@@ -464,7 +477,7 @@ Feature: Uninstall
   # together because the review's claim is the thing to hold to the behaviour.
   # Linux only, like the other link scenarios (see above).
   @id:uninstall-leaves-an-entry-behind-a-planned-link @requires-os:linux
-  Scenario: uninstall-34 - A cache reached through a linked config folder is left in place and not reported as removed
+  Scenario: uninstall-35 - A cache reached through a linked config folder is left in place and not reported as removed
     Given the config folder is a link to another folder that also holds the cache
     When the user uninstalls the linked config and the cache behind it
     Then the uninstall succeeds
@@ -475,12 +488,12 @@ Feature: Uninstall
 
   # The same linked config folder, but a data folder set to where the link
   # points: it removes that folder whole, the cache behind the link inside it. The
-  # review must not promise the cache stays (uninstall-34) when it does not, and
+  # review must not promise the cache stays (uninstall-35) when it does not, and
   # says under `Please review:` that it goes with the data folder, since it is a
   # removal. One real run holds the review line, its section and the resulting
-  # state together, as uninstall-34 does.
+  # state together, as uninstall-35 does.
   @id:uninstall-entry-behind-a-link-goes-with-the-folder-that-holds-it @requires-os:linux
-  Scenario: uninstall-35 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
+  Scenario: uninstall-36 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
     Given the config folder is a link to another folder that also holds the cache
     When the user uninstalls the linked config with the data folder set to where it points
     Then the uninstall succeeds
@@ -494,7 +507,7 @@ Feature: Uninstall
   # path; the run then says it left the cache in place where it still is, and its
   # files survive. The scenario holds the run's line and the state together.
   @id:uninstall-run-leaves-a-cut-off-entry-in-place @requires-os:linux
-  Scenario: uninstall-36 - A cache the plan did not match to the linked config is reported as left in place by the run
+  Scenario: uninstall-37 - A cache the plan did not match to the linked config is reported as left in place by the run
     Given the config folder is a link to another folder that also holds the cache
     And a plain folder in the home folder
     When the user uninstalls the linked config and the cache written with a step back out of that folder

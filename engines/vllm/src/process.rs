@@ -468,8 +468,8 @@ fn resolve_gpu_indices_against(requested: &[u32], usable: Option<Vec<u32>>) -> R
     if usable.is_empty() {
         bail!(
             "no usable AMD GPU detected; vLLM requires ROCm GPU execution and does not fall back \
-             to CPU. Check the driver with `rocm examine` and ensure HIP_VISIBLE_DEVICES / \
-             ROCR_VISIBLE_DEVICES are not masking every device."
+             to CPU. Check the driver with `rocm examine --verbose` and ensure \
+             HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES are not masking every device."
         );
     }
     if requested.is_empty() {
@@ -1061,7 +1061,9 @@ mod tests {
     fn gpu_required_launch_rejects_no_usable_device() {
         let error = resolve_gpu_indices_against(&[], Some(Vec::new()))
             .expect_err("zero usable devices must be rejected");
-        assert!(error.to_string().contains("no usable AMD GPU"));
+        let text = error.to_string();
+        assert!(text.contains("no usable AMD GPU"), "{text}");
+        assert!(text.contains("rocm examine --verbose"), "{text}");
     }
     #[test]
     fn gpu_required_launch_selects_and_validates_visible_devices() {
@@ -1999,6 +2001,37 @@ mod tests {
     #[test]
     fn stop_scope_includes_vllm_workers() {
         assert_eq!(STOP_SCOPE, rocm_core::KillScope::Tree);
+    }
+    #[test]
+    fn the_server_environment_points_at_the_managed_sdk_and_names_its_runtime() -> Result<()> {
+        // These variables are what the nightly `serve-90` scenario reads back from
+        // the running server process (`vllm_server_env::check_managed_env`).
+        let root = PathBuf::from("/managed/sdk/_rocm_sdk_core");
+        let bin = root.join("bin");
+        let runtime = VllmRuntime {
+            sdk_root: Some(root.clone()),
+            sdk_bin: Some(bin.clone()),
+            ..VllmRuntime::for_test()
+        };
+        let mut command = ProcessCommand::new("vllm");
+
+        apply_therock_env_read_only(&mut command, &runtime)?;
+
+        let env_of = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.map(PathBuf::from))
+        };
+        for name in ["ROCM_SDK_ROOT", "ROCM_PATH", "ROCM_HOME", "HIP_PATH"] {
+            assert_eq!(env_of(name), Some(root.clone()), "{name}");
+        }
+        assert_eq!(env_of("ROCM_CLI_THEROCK_SDK_BIN"), Some(bin));
+        assert_eq!(
+            env_of("ROCM_CLI_THEROCK_RUNTIME_ID"),
+            Some(PathBuf::from(&runtime.runtime_id))
+        );
+        Ok(())
     }
     #[test]
     #[cfg(target_os = "linux")]

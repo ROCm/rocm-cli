@@ -78,17 +78,13 @@ check on its own with:
 cargo test -p xtask every_proptest_regression_file_belongs_to_a_property_test_that_reads_it
 ```
 
-The pull-request affected-crates selection (see [CI test selection](ci-test-selection.md#ci-test-selection))
-adds `xtask` when a changed file is under a `proptest-regressions` directory, and
-for any changed Rust file (the `*.rs` entry of `CROSS_CRATE_READS`, see
-[Pre-push hook scope](ci-test-selection.md#pre-push-hook-scope)), so a property test moved inside
-`apps/rocm` alone still runs this check on the pull request, whether or not its
-seed moved with it. The same `*.rs` entry runs the other source-scan contracts
-in `xtask` for any Rust change; a change confined to non-Rust files of a crate
-that `xtask` does not depend on meets them in the Linux `coverage` job, which
-runs every crate's tests but `e2e-cucumber`'s whenever the `changes` job's
-`rust` category matches (as any file inside a crate does), and in the merge
-queue, which runs the whole workspace. To prove a moved seed is read,
+The pull-request crate selection adds `xtask`, which holds this check, for a changed
+Rust file and for a changed file under a `proptest-regressions` directory, so a
+property test moved inside `apps/rocm` alone still runs it. The `*.rs` entry of
+`CROSS_CRATE_READS` in [cross_crate_reads.rs](../../xtask/src/cross_crate_reads.rs)
+makes the first, and [affected.rs](../../xtask/src/affected.rs) the second.
+
+To prove a moved seed is read,
 append a deliberately unparsable line to it, run the test with `--nocapture`
 (`cargo test -p <crate> <test name> -- --nocapture`), look for proptest's
 `unparsable line, ignoring` warning naming that path, and remove the line.

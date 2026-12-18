@@ -1275,7 +1275,7 @@ async fn when_examine_isolated(world: &mut E2eWorld) {
     let st = state(world);
     let rocm = installed_binary(&st.install_dir, "rocm");
     let mut cmd = Command::new(&rocm);
-    cmd.arg("examine");
+    cmd.args(["examine", "--verbose"]);
     if let Some(dir) = &st.smoke_config {
         cmd.env("ROCM_CLI_CONFIG_DIR", dir);
     }
@@ -2964,6 +2964,7 @@ async fn when_install_pr_channel_with_download_base(world: &mut E2eWorld) {
         "pr-1048",
         PrSignature::NotAsked,
         "http://127.0.0.1:9/dist",
+        None,
     );
 }
 
@@ -2972,9 +2973,23 @@ async fn when_install_pr_channel_malformed(world: &mut E2eWorld) {
     install_pr_channel(world, "pr-abc", PrSignature::NotAsked);
 }
 
+/// Install `pr-1048` with one environment switch set to `value` exactly as
+/// written, whichever spelling the scenario names. It is applied after the
+/// harness's own settings, so it replaces the one the harness would have set.
+#[when(expr = "the pull request channel pr-1048 is installed with {word} set to {string}")]
+async fn when_install_pr_channel_with_switch(world: &mut E2eWorld, name: String, value: String) {
+    install_pr_channel_with(
+        world,
+        "pr-1048",
+        PrSignature::NotAsked,
+        "",
+        Some((name.as_str(), value.as_str())),
+    );
+}
+
 fn install_pr_channel(world: &mut E2eWorld, channel: &str, signature: PrSignature) {
     // No download base: the channel takes its build from CI and refuses one.
-    install_pr_channel_with(world, channel, signature, "");
+    install_pr_channel_with(world, channel, signature, "", None);
 }
 
 fn install_pr_channel_with(
@@ -2982,6 +2997,7 @@ fn install_pr_channel_with(
     channel: &str,
     signature: PrSignature,
     download_base: &str,
+    switch: Option<(&str, &str)>,
 ) {
     let st = state(world);
     let stub = st
@@ -3008,7 +3024,7 @@ fn install_pr_channel_with(
             .to_string_lossy()
             .into_owned()
     };
-    let extra = [
+    let mut extra = vec![
         ("PATH", path_value),
         ("FAKE_GH_DIR", stub.to_string_lossy().into_owned()),
         ("ROCM_CLI_UPDATE_SHELL_PATH", "0".to_string()),
@@ -3029,6 +3045,21 @@ fn install_pr_channel_with(
             .to_string(),
         ),
     ];
+    if let Some((name, value)) = switch {
+        // install.ps1 skips the user PATH when either PATH switch is off, and the
+        // harness turns both off above. A scenario about one of them has to leave
+        // the other on, or what it sets could never change the outcome.
+        match name {
+            "ROCM_CLI_UPDATE_USER_PATH" => {
+                extra.push(("ROCM_CLI_UPDATE_SHELL_PATH", "1".to_string()));
+            }
+            "ROCM_CLI_UPDATE_SHELL_PATH" => {
+                extra.push(("ROCM_CLI_UPDATE_USER_PATH", "1".to_string()));
+            }
+            _ => {}
+        }
+        extra.push((name, value.to_string()));
+    }
     let key_env: &[(&str, String)] = match signature {
         PrSignature::PublicKey => &[("ROCM_CLI_SIGNING_PUBLIC_KEY_PATH", public_key)],
         PrSignature::NotAsked | PrSignature::Required => &[],
@@ -3252,6 +3283,43 @@ async fn then_pr_channel_malformed(world: &mut E2eWorld) {
     );
 }
 
+#[then(
+    expr = "the install fails naming {word} and the value {string} as not a recognised switch value"
+)]
+async fn then_install_refuses_switch_value(world: &mut E2eWorld, name: String, value: String) {
+    let st = state(world);
+    assert_ne!(st.last_rc, 0, "the install succeeded:\n{}", st.last_output);
+    let expected = format!("invalid value for {name}: '{value}'");
+    assert!(
+        st.last_output.contains(&expected),
+        "installer output lacks `{expected}`:\n{}",
+        st.last_output
+    );
+    // The refusal has to tell the user what would have been accepted.
+    assert!(
+        st.last_output.contains("1, true, yes or on")
+            && st.last_output.contains("0, false, no or off"),
+        "the refusal does not list the accepted values:\n{}",
+        st.last_output
+    );
+}
+
+#[then("the installer does not touch the user PATH")]
+async fn then_user_path_untouched(world: &mut E2eWorld) {
+    let st = state(world);
+    assert_eq!(st.last_rc, 0, "the install failed:\n{}", st.last_output);
+    // The installer prints the first line when it changes the user PATH and the
+    // second when the directory was already on it: neither happens when the
+    // switch is off.
+    for line in ["user PATH updated", "user PATH already configured"] {
+        assert!(
+            !st.last_output.contains(line),
+            "the installer reported `{line}` although the switch was off:\n{}",
+            st.last_output
+        );
+    }
+}
+
 #[then("gh was never called")]
 async fn then_gh_never_called(world: &mut E2eWorld) {
     let calls = gh_calls(world);
@@ -3279,5 +3347,57 @@ async fn then_pr_nothing_downloaded(world: &mut E2eWorld) {
     assert!(
         !calls.contains("downloaded"),
         "a build was downloaded:\n{calls}"
+    );
+}
+
+/// The file the `..` record entry of `lifecycle-64` points at: the install
+/// directory's sibling, one level above it.
+fn file_outside_install_dir(install_dir: &Path) -> PathBuf {
+    install_dir
+        .parent()
+        .expect("install dir has a parent")
+        .join("outside-install-dir.txt")
+}
+
+/// The record entry spelled with `..`, as a corrupted or hand-edited record
+/// would carry it: it names the sibling file by climbing out of the install
+/// directory.
+fn dotdot_record_entry(install_dir: &Path) -> String {
+    format!("{}/../outside-install-dir.txt", install_dir.display())
+}
+
+#[when("a recorded entry climbs out of the install directory with .. to a file beside it")]
+async fn when_record_dotdot_entry(world: &mut E2eWorld) {
+    let install_dir = state(world).install_dir.clone();
+    let victim = file_outside_install_dir(&install_dir);
+    std::fs::write(&victim, b"keep").expect("failed to write the file outside the install dir");
+    let manifest = install_dir.join(".rocm-cli-manifest");
+    let mut contents = std::fs::read_to_string(&manifest).unwrap_or_default();
+    let _ = writeln!(contents, "{}", dotdot_record_entry(&install_dir));
+    std::fs::write(&manifest, contents).expect("failed to append to manifest");
+}
+
+#[then("the installer reports skipping the recorded entry outside the install directory")]
+async fn then_skipped_outside_entry(world: &mut E2eWorld) {
+    let st = state(world);
+    let expected = format!(
+        "skipping manifest entry that is not a file inside install dir: {}",
+        dotdot_record_entry(&st.install_dir)
+    );
+    assert!(
+        st.last_output.contains(&expected),
+        "installer did not report skipping the entry:\n{}",
+        st.last_output
+    );
+}
+
+#[then("the file outside the install directory is still there")]
+async fn then_outside_file_kept(world: &mut E2eWorld) {
+    let victim = file_outside_install_dir(&state(world).install_dir);
+    assert_eq!(
+        std::fs::read(&victim).unwrap_or_default(),
+        b"keep",
+        "the reinstall deleted or changed a file outside the install dir: {}",
+        victim.display()
     );
 }

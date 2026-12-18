@@ -822,7 +822,7 @@ async fn assert_examine_exits_zero(world: &mut E2eWorld) {
     assert_eq!(
         world.cli_rc,
         Some(0),
-        "the skill reads `status`, not the exit code: examine must always exit 0"
+        "the skill reads `status`, not the exit code: examine run without `--check` must always exit 0"
     );
 }
 

@@ -541,8 +541,9 @@ fn pci_scanned(device: &str, device_id: &str, addr: &str) -> Gpu {
     e.gpus.remove(0)
 }
 
-/// A `Win32_VideoController` row as `WIN_GPU_SCRIPT` prints it: name, driver
-/// version, PNP device id.
+/// A `Win32_VideoController` row as the examination's GPU read takes it: name,
+/// driver version, PNP device id (`parse_gpus_windows_output` adds the vendor
+/// the query's script prints with it).
 fn windows_row(name: &str, device_id: &str) -> String {
     format!("{name}\t32.0.1\tPCI\\VEN_1002&DEV_{device_id}&SUBSYS_00001002&REV_C1")
 }

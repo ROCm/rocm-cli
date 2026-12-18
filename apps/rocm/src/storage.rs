@@ -271,10 +271,8 @@ pub(crate) fn select_runtimes_to_remove(
     for candidates in groups.values_mut() {
         // Newest first; ties broken by key so the order is deterministic.
         candidates.sort_by(|left, right| {
-            right
-                .installed_at_unix_ms
-                .cmp(&left.installed_at_unix_ms)
-                .then_with(|| left.runtime_key.cmp(&right.runtime_key))
+            crate::runtime_registry::manifest_sort_key(left)
+                .cmp(&crate::runtime_registry::manifest_sort_key(right))
         });
         for (index, manifest) in candidates.iter().enumerate() {
             if index < keep {
@@ -439,11 +437,21 @@ fn shared_uv_cache_dir() -> Option<PathBuf> {
 /// Best guess at the shared Hugging Face cache. Model weights are large, slow
 /// to refetch, sometimes gated, and often the user's own — reported only.
 fn shared_model_cache_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("HF_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(value).join("hub"));
-    }
-    let home = rocm_core::runtime_home_dir()?;
-    Some(home.join(".cache").join("huggingface"))
+    model_cache_dir_from(std::env::var_os("HF_HOME"), rocm_core::runtime_home_dir)
+}
+
+/// Hugging Face keeps downloaded models in the `hub` folder of its home, whether
+/// that home is `HF_HOME` or the default `~/.cache/huggingface`. The same layout
+/// as `rocm uninstall`'s cache lookup in `uninstall_plan.rs`.
+fn model_cache_dir_from(
+    hf_home: Option<std::ffi::OsString>,
+    home_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hf_home = match hf_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir()?.join(".cache").join("huggingface"),
+    };
+    Some(hf_home.join("hub"))
 }
 
 /// Every Lemonade tree ROCm CLI could have installed: the data folder's, and
@@ -630,7 +638,10 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         shared_with_other_tools.push(PathUsage::measure(
             "Hugging Face model cache",
             path,
-            Some("shared with other tools; ROCm CLI never removes it".to_owned()),
+            Some(
+                "the hub folder of Hugging Face's home (HF_HOME if set, otherwise ~/.cache/huggingface); shared with other tools; ROCm CLI never removes it"
+                    .to_owned(),
+            ),
         ));
     }
 
@@ -1882,6 +1893,29 @@ mod tests {
             crate::exit_code_reporting_to(Err(error), &mut stderr),
             std::process::ExitCode::from(5)
         );
+    }
+
+    /// The report once measured `~/.cache/huggingface`, the folder above the one
+    /// Hugging Face downloads into, when `HF_HOME` was unset, while it measured
+    /// `$HF_HOME/hub` when it was set.
+    #[test]
+    fn model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set() {
+        let home = || Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            model_cache_dir_from(None, home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        assert_eq!(
+            model_cache_dir_from(Some("/data/hf".into()), home),
+            Some(PathBuf::from("/data/hf/hub"))
+        );
+        // An empty `HF_HOME` is the unset case, not a folder named by nothing.
+        assert_eq!(
+            model_cache_dir_from(Some(std::ffi::OsString::new()), home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        // No home folder and no `HF_HOME`: there is no cache to name.
+        assert_eq!(model_cache_dir_from(None, || None), None);
     }
 
     #[test]

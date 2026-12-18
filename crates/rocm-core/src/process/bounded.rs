@@ -17,8 +17,10 @@
 //! `run_bounded` is the same executor for a caller that wants the run as a
 //! [`CommandCapture`] with a typed [`CommandOutcome`] and the raw bytes, a
 //! timeout included, instead of an `Err`. The host probes' `run` and
-//! `capture_optional_command*` are thin adapters over it. It is not yet the only
-//! such helper in the tree; converging the others onto it is tracked in
+//! `capture_optional_command*` are thin adapters over it, and it is public so
+//! that the repository tooling (`xtask`'s SDK probes) runs its children through
+//! the same executor rather than a copy of it. It is not yet the only such
+//! helper in the tree; converging the others onto it is tracked in
 //! [#623](https://github.com/ROCm/rocm-cli/issues/623).
 //!
 //! It lives in its own file, split out of `process.rs` to keep that file under
@@ -26,7 +28,6 @@
 //! re-exports them.
 
 use crate::command_capture::{self, CommandCapture, CommandOutcome};
-use crate::probe_exec::truncate_to_chars;
 use anyhow::{Context, Result, bail};
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -107,6 +108,30 @@ const DRAIN_GRACE: Duration = Duration::from_millis(200);
 /// Sized to still hold a real stderr backtrace: the point is to stop a
 /// payload-sized quote, not to shorten diagnostics.
 pub(crate) const MAX_QUOTED_OUTPUT_CHARS: usize = 2000;
+
+/// Truncate `value` to at most `max_chars` characters, appending a marker when
+/// truncated. Slices on char boundaries (matching Python's `value[:n]`); a byte
+/// slice would panic when the cut lands inside a multibyte character.
+///
+/// `pub(crate)` (re-exported by [`crate::process`]) because two other places
+/// bound text with the same marker and a second copy would be free to drift:
+/// [`crate::amd_smi`] for the `amd-smi` failure quote, which bounds raw child
+/// output to the same [`MAX_QUOTED_OUTPUT_CHARS`] as the timeout quote below,
+/// and `examine/host_env.rs`'s `probe_env` for the `PATH` and `LD_LIBRARY_PATH`
+/// values it records. It lives here, in the module the others import, so that
+/// `process` imports nothing from `probe_exec`: `probe_exec.rs` imports
+/// `process`, and `xtask`'s `module_import_contract.rs` fails the build if the
+/// reverse edge returns.
+/// (`host_gpu/diagnostics.rs`'s `truncate_diagnostic_line` is a different function with a
+/// different marker — plain `...` — not a third copy of this one.)
+pub(crate) fn truncate_to_chars(value: String, max_chars: usize) -> String {
+    if value.chars().count() > max_chars {
+        let truncated: String = value.chars().take(max_chars).collect();
+        format!("{truncated}...[truncated]")
+    } else {
+        value
+    }
+}
 
 /// One captured stream: the bytes so far, whether its reader saw EOF, and the
 /// read error that stopped it, if one did.
@@ -304,7 +329,7 @@ pub fn run_with_timeout(mut command: Command, timeout: Duration, label: &str) ->
 /// one gets the partial output [`run_with_timeout`] only quotes. The bounds are
 /// [`run_with_timeout`]'s: the readers are abandoned after [`DRAIN_GRACE`], so
 /// a descendant that keeps a pipe open does not extend the call.
-pub(crate) fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> CommandCapture {
+pub fn run_bounded(mut command: Command, timeout: Duration, label: &str) -> CommandCapture {
     let argv = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|part| part.to_string_lossy().into_owned())
@@ -619,6 +644,21 @@ fn assemble_output(
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn env_truncation_is_char_safe_across_multibyte_boundary() {
+        // 5000 'é' chars = 10000 bytes; byte 4000 lands inside a char, which a
+        // byte slice would panic on. Must truncate cleanly to 4000 chars.
+        let value = "é".repeat(5000);
+        let out = truncate_to_chars(value, 4000);
+        assert!(out.ends_with("...[truncated]"));
+        assert_eq!(out.chars().filter(|&c| c == 'é').count(), 4000);
+    }
+
+    #[test]
+    fn env_truncation_leaves_short_values_untouched() {
+        assert_eq!(truncate_to_chars("short".to_owned(), 4000), "short");
+    }
 
     /// The shells every grandchild case below is run against.
     ///
