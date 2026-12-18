@@ -867,18 +867,19 @@ from the dependency lockfile by [`cargo-about`] using the committed `about.toml`
 dependency tree changes — and as part of every release — with:
 
 ```bash
-cargo install cargo-about@0.9.1 --locked --features cli   # one-time
 cargo xtask tpn
 ```
 
-With the prek hooks installed this runs automatically whenever you commit a
-dependency-graph change, so the notices rarely go stale by hand; the hook skips
-if cargo-about is absent or not the pinned version.
+`cargo xtask tpn` needs `cargo-about` at one version; it names that version and
+prints the install command when yours is missing or different. With the prek hooks
+installed this runs automatically whenever you commit a dependency-graph change, so
+the notices rarely go stale by hand; the hook skips if cargo-about is absent or
+not that version.
 
 CI verifies the committed file is current with `cargo xtask tpn --check`; a new
 dependency under a license not listed in `about.toml` fails the check until the
-license is reviewed and added (or the dependency dropped). CI pins the
-cargo-about version shown above — install that same version so your regenerated
-file matches the check.
+license is reviewed and added (or the dependency dropped). CI runs the same
+cargo-about version `cargo xtask tpn` names, so your regenerated file matches the
+check.
 
 [`cargo-about`]: https://github.com/EmbarkStudios/cargo-about
