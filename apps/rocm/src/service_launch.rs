@@ -78,7 +78,7 @@ pub(crate) use launch_transaction::no_usable_gpu_refusal;
 pub(crate) use readiness::{
     StopWatch, e2e_simulate_oom_launch, e2e_simulate_startup_exit,
     managed_engine_exit_failure_detail, managed_service_stop_marker_present,
-    managed_service_stop_was_requested,
+    managed_service_stop_was_requested, record_shows_stop_was_requested,
 };
 pub(crate) use spawn::scripted_managed_engine_startup_failure;
 // Platform-independent, and named on every target by `serve_device_probe.rs`'s

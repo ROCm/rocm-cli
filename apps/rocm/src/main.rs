@@ -787,6 +787,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             state_path,
             log_path,
             engine_recipe_json,
+            supervisor,
         }) => run_builtin_engine_serve_http(
             &engine,
             service_id,
@@ -800,6 +801,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             state_path,
             log_path,
             parse_engine_recipe_json_arg(engine_recipe_json)?,
+            supervisor.as_deref(),
         ),
         Some(Command::EngineStdio { engine }) => run_builtin_engine_stdio(&engine),
         Some(Command::InternalStatus) => {

@@ -476,6 +476,13 @@ pub(crate) enum Command {
         log_path: Option<PathBuf>,
         #[arg(long)]
         engine_recipe_json: Option<String>,
+        /// The identity of the `rocmd supervise` that started this host, as
+        /// `rocm_core::supervisor_watch::encode_supervisor` writes it. Only that
+        /// supervisor passes it; a launch with none has no supervisor and is not
+        /// watched. A flag and not an environment variable, so no process the host
+        /// starts can inherit a supervisor it was not started by.
+        #[arg(long)]
+        supervisor: Option<String>,
     },
     #[command(name = "__engine-stdio", hide = true)]
     EngineStdio { engine: String },
@@ -2284,6 +2291,45 @@ mod tests {
             }
             other => panic!("expected EngineServeHttp, got {other:?}"),
         }
+    }
+
+    /// The flag `rocmd supervise` writes (`SUPERVISOR_FLAG`) is the one the hidden
+    /// command reads, and the identity after it comes out as it went in, so a
+    /// rename on one side cannot leave a supervised host unwatched. A launch with
+    /// no flag has no supervisor.
+    #[test]
+    fn the_hidden_engine_command_reads_the_flag_the_supervisor_writes() {
+        let identity = rocm_core::ProcessIdentity::new(4242, Some(987_654));
+        let encoded = rocm_core::supervisor_watch::encode_supervisor(&identity);
+        let parse = |extra: &[&str]| {
+            let argv = [
+                "rocm",
+                "__engine-serve-http",
+                "vllm",
+                "svc-1",
+                "qwen",
+                "--state-path",
+                "state.json",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied());
+            match Cli::try_parse_from(argv)
+                .expect("hidden engine command parses")
+                .command
+            {
+                Some(Command::EngineServeHttp { supervisor, .. }) => supervisor,
+                other => panic!("expected EngineServeHttp, got {other:?}"),
+            }
+        };
+
+        let handed = parse(&[rocm_core::supervisor_watch::SUPERVISOR_FLAG, &encoded]);
+        assert_eq!(
+            handed
+                .as_deref()
+                .and_then(rocm_core::supervisor_watch::parse_supervisor),
+            Some(identity)
+        );
+        assert_eq!(parse(&[]), None, "a launch with no supervisor names none");
     }
 
     #[test]

@@ -211,7 +211,11 @@ fn spawn_lemond_unchecked(
     #[cfg(windows)]
     if let Some(log_path) = log_path {
         let (args, vars) = windows_logged_start(manifest, host, port, process_env, parent)?;
-        return spawn_lemond_logged(&manifest.lemond, &args, &vars, log_path);
+        // Through the host's start gate too (the ordinary Windows serve logs its
+        // output, so this is the start that matters there).
+        return rocm_core::supervisor_watch::start_child(|| {
+            spawn_lemond_logged(&manifest.lemond, &args, &vars, log_path)
+        });
     }
 
     let mut command = ProcessCommand::new(&manifest.lemond);
@@ -235,8 +239,9 @@ fn spawn_lemond_unchecked(
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     }
     hide_child_console_window(&mut command);
-    command
-        .spawn()
+    // Through the host's start gate: a host being ended because its supervisor is
+    // gone starts no `lemond`, so none is left behind by the end of its tree.
+    rocm_core::supervisor_watch::start_child(|| command.spawn())
         .with_context(|| format!("failed to start {}", manifest.lemond.display()))
         .map(LemondChild::Child)
 }
