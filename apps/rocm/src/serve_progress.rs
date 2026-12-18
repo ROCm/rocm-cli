@@ -310,7 +310,9 @@ pub(crate) fn waiting_label(model: &str) -> String {
     format!("Waiting for {model} to serve…")
 }
 
-/// Latest meaningful engine-log line, sanitized to one ASCII line.
+/// Latest meaningful engine-log line, sanitized to one ASCII line. Lines rocm
+/// wrote itself, which start with `rocm_core::port_sockets::LOG_LINE_PREFIX`, are not
+/// the engine's and are skipped.
 ///
 /// Carriage-return progress bars keep only their last segment. ANSI and
 /// other control bytes are stripped. Blank lines and lines with no words
@@ -323,6 +325,15 @@ pub(crate) fn latest_meaningful_log_line(
 ) -> Option<String> {
     let lines = rocm_core::tail_lines(path, LOG_TAIL_LINES, LOG_TAIL_BYTES).ok()?;
     lines.into_iter().rev().find_map(|line| {
+        // Not the engine's: the port snapshots and the probe line a vLLM launch
+        // writes at the head of its log, which would otherwise be the label while
+        // the engine is silent.
+        if line
+            .trim_start()
+            .starts_with(rocm_core::port_sockets::LOG_LINE_PREFIX)
+        {
+            return None;
+        }
         let sanitized = sanitize_log_line(&line, endpoint_api_key);
         is_meaningful(&sanitized).then_some(sanitized)
     })
@@ -1424,6 +1435,30 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("Loading safetensors checkpoint shards: 40%")
+        );
+    }
+
+    /// A vLLM launch's log starts with the port snapshots and the probe line, and
+    /// the engine says nothing until `torch` is imported: those lines are not the
+    /// label, and with only them in the log there is no label at all.
+    #[test]
+    fn latest_meaningful_log_line_leaves_out_the_lines_rocm_wrote_itself() {
+        let head = "rocm: socket snapshot, after the port lease was released, before the engine spawns:\n\
+            rocm: port 11435: no TCP socket with this local port\n\
+            rocm: vllm 0.9 (/venv/vllm): create_server_socket in entrypoints/x.py: SO_REUSEADDR set, SO_REUSEPORT not set\n";
+        let path = std::env::temp_dir().join(format!("serve-progress-{}.log", unique_suffix()));
+        std::fs::write(&path, head).unwrap();
+        assert_eq!(latest_meaningful_log_line(&path, None), None);
+        std::fs::write(
+            &path,
+            format!("{head}INFO 12-17 Loading model weights took 1.2 GB\n"),
+        )
+        .unwrap();
+        let line = latest_meaningful_log_line(&path, None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            line.as_deref(),
+            Some("INFO 12-17 Loading model weights took 1.2 GB")
         );
     }
 
