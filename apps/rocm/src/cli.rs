@@ -121,7 +121,8 @@ pub(crate) enum Command {
         /// Print the full report instead of the short result.
         ///
         /// Every host detail, the runtime state and the engine inventory. Cannot
-        /// be combined with --json, which is always the full report.
+        /// be combined with --json, which is always the full report, or with
+        /// --framework, which only the machine-readable form takes.
         #[arg(long, conflicts_with = "json")]
         verbose: bool,
         /// Which machine-learning framework to inspect (needs --json).
@@ -1299,6 +1300,7 @@ mod tests {
             &["--framework", "skip"][..],
             &["--framework=llama-cpp"][..],
             &["--framework", "auto"][..],
+            &["--check", "--framework", "skip"][..],
         ] {
             let error = parse(args).expect_err("a framework without --json is refused");
             assert_eq!(
@@ -1334,6 +1336,8 @@ mod tests {
         }
     }
 
+    // Pins the help wording only. The refusal it describes is proven by
+    // `examine_framework_needs_json` and by scenario `examine-120`.
     #[test]
     fn examine_help_says_framework_needs_json() {
         let help = Cli::command()

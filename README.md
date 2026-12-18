@@ -777,8 +777,8 @@ The keys this README names, such as `active_runtime_status` and
 `effective_default_engine`, are in the full report. To check the same machine
 against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
-[Diagnose and fix](#diagnose-and-fix)). `--framework`, which goes with
-`--json`, controls which ML framework the JSON report probes
+[Diagnose and fix](#diagnose-and-fix)). `--framework` requires `--json` and
+controls which ML framework the JSON report probes
 for its ROCm build and compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.

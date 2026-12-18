@@ -1106,6 +1106,12 @@ const VERDICT_FIELD: &str = "status";
 
 fn parsed_json(world: &E2eWorld) -> serde_json::Value {
     let output = world.cli_output.as_ref().expect("no command was run");
+    parse_examine_json(output)
+}
+
+/// The JSON `rocm examine --json` printed, for a step that holds the output as a
+/// string instead of in `cli_output`.
+fn parse_examine_json(output: &str) -> serde_json::Value {
     serde_json::from_str(output)
         .unwrap_or_else(|e| panic!("`examine --json` did not emit valid JSON ({e}):\n{output}"))
 }
@@ -6252,9 +6258,7 @@ async fn assert_framework_without_json_is_refused(world: &mut E2eWorld) {
         rc, 0,
         "adding --json did not clear the refusal:\n{stdout}\n{stderr}"
     );
-    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|error| {
-        panic!("`rocm examine --framework skip --json` did not print JSON ({error}):\n{stdout}")
-    });
+    let json = parse_examine_json(&stdout);
     assert!(json.is_object(), "printed {json}");
 }
 
