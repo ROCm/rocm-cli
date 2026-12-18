@@ -342,25 +342,35 @@ before; the install still offers the SDK as described above.
 
 ## Pinned runtime versions
 
-The versions of the third-party runtimes rocm-cli downloads are pinned in
-`runtime-deps.toml` at the repository root — one `[runtime.<name>]` table per
-runtime. That file is the only place a runtime version is written down:
-archive names, download URLs, and the dashboard's offline fallback are all
-derived from it, so the tree cannot end up holding two different versions of
-the same runtime. A Lemonade bump also records the new release's archive
-digests (`EMBEDDABLE_LINUX_SHA256` and `EMBEDDABLE_WINDOWS_SHA256` in
-[install.rs](../engines/lemonade/src/install.rs)): the downloaded archive is
-checked against them, and a digest cannot be derived from the version. It also
-re-reads what the new Linux `lemond` needs from the host, the newest `GLIBC_*`
-and `OPENSSL_*` versions `objdump -T lemond` lists, into `LINUX_LEMOND_NEEDS`
-beside those digests; a unit test fails until that record names the new Linux
-archive. A bump also means re-reading the `POST /api/v1/install` request and the
-`progress`, `complete` and `error` events that
-[backend_install.rs](../engines/lemonade/src/backend_install.rs) sends and follows
-itself: nothing fails if a newer release changes them. On Linux,
-`rocm engines install lemonade` refuses a host whose glibc
-or OpenSSL is older than that before downloading anything, and the engine
-refuses to start that `lemond` on such a host
+Lemonade, the one third-party binary rocm-cli downloads that is pinned this
+way so far, is pinned in [`runtimes/mise.toml`](../runtimes/mise.toml) and
+locked, with a download URL and SHA-256 per platform, in
+[`runtimes/mise.lock`](../runtimes/mise.lock). Its build-time constants
+(`rocm_deps::LEMONADE_VERSION` and the per-platform URL and digest) are
+generated from `mise.lock`, so the tree cannot end up holding two different
+versions of the same runtime, and a digest cannot be derived from the
+version. The Lemonade adapter checks an install against the locked digest
+and derives archive names and download URLs from the version, and `rocm
+engines` takes the version too, so no non-test source holds a second
+Lemonade version. Other runtimes (vLLM, the ROCm SDK) are still pinned in
+their own adapters until they migrate. Bump the Lemonade pin with
+`runtimes/bin/mise run --cd runtimes update`, or edit the version and run
+`runtimes/bin/mise run --cd runtimes lock`; the weekly runtime-deps-update
+workflow does the former on its own. See [runtime-dependencies.md](runtime-dependencies.md).
+
+A Lemonade bump also re-reads what the new Linux `lemond` needs from the
+host, the newest `GLIBC_*` and `OPENSSL_*` versions `objdump -T lemond`
+lists, into `LINUX_LEMOND_NEEDS` in
+[install.rs](../engines/lemonade/src/install.rs); a unit test holds its
+digest equal to `rocm_deps::LEMONADE_LINUX_X64_SHA256`, so a bump that
+updates `mise.lock` without re-reading the host needs fails there instead of
+refusing hosts by the old needs. A bump also means re-reading the
+`POST /api/v1/install` request and the `progress`, `complete` and `error`
+events that [backend_install.rs](../engines/lemonade/src/backend_install.rs)
+sends and follows itself: nothing fails if a newer release changes them. On
+Linux, `rocm engines install lemonade` refuses a host whose glibc or OpenSSL
+is older than that before downloading anything, and the engine refuses to
+start that `lemond` on such a host
 ([host_libraries.rs](../engines/lemonade/src/host_libraries.rs)). For each
 library that falls short, the message names the version needed and what the
 host has: its version, read from the library the `ldconfig` cache lists, or
@@ -373,11 +383,13 @@ cache is read, a host that provides OpenSSL 3 or glibc outside it
 (`LD_LIBRARY_PATH`, a Nix or Guix profile, a user prefix, a stale cache) is
 refused although `lemond` could load there; setting
 `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK` (any value) turns both refusals
-into a warning, and the refusal message names it. The pinned
-Lemonade release needs glibc 2.38 and OpenSSL 3.0.0, which Ubuntu
-24.04 meets; the `lemond` of 2026.45.3 and 2026.46.2 needs glibc 2.43 and
-OpenSSL 3.2.0, which it does not, so the pin went from 2026.44.1 straight to
-2026.47.1.
+into a warning, and the refusal message names it. The currently locked
+Lemonade release needs glibc 2.38 and OpenSSL 3.0.0, which Ubuntu 24.04
+meets; a release whose `lemond` raises either — 2026.45.3 and 2026.46.2
+raised both to glibc 2.43 and OpenSSL 3.2.0 — is left unlocked until a later
+release meets Ubuntu 24.04's versions again, so the locked version can lag
+behind Lemonade's latest release rather than carry a host requirement
+nothing here runs.
 
 `rocm engines list` shows the exact plugin directories for the current host.
 The same output is available in the TUI with `/engine`.

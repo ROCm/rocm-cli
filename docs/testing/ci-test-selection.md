@@ -23,8 +23,10 @@ which prints the cargo package flags to test (`--workspace`, or `-p <crate> …`
 or nothing when no crate is affected). It falls back to `--workspace` for any
 change that can't be confined to specific crates (the lockfile, the toolchain
 file, the workspace root manifest, `clippy.toml`, CI config, or a doc an xtask test reads —
-`MANIFEST.md`, `CONTRIBUTING.md`,
-`tests/e2e-cucumber/README.md`). A changed file under a `proptest-regressions`
+`MANIFEST.md`, `CONTRIBUTING.md`, `tests/e2e-cucumber/README.md`,
+`docs/runtime-dependencies.md`, `docs/testing/runtime-locks.md`,
+`docs/engine-plugins.md` and `engines/vllm/src/discover_builds.rs`). A
+changed file under a `proptest-regressions`
 directory adds `xtask`, which holds the proptest seed guard and which no other
 crate depends on. The selection is then widened by the files tests read from outside their crate
 (`CROSS_CRATE_READS`, described under [Pre-push hook scope](#pre-push-hook-scope)):

@@ -48,6 +48,9 @@ outputs:
   serve:
     description: The real-GPU serve matrix in e2e-selfhosted.yml must run.
     value: ${{ steps.filter.outputs.serve == 'true' || steps.all.outputs.forced == 'true' }}
+  runtimes:
+    description: The runtime-locks job in ci.yml must run. Never forced; see below.
+    value: ${{ steps.filter.outputs.runtimes == 'true' }}
 
 runs:
   using: composite
@@ -121,9 +124,11 @@ runs:
             # `cargo xtask check-duplicate-helpers` reads. Listed so that
             # editing it re-runs that check.
             - 'duplicate-helpers.toml'
-            # rocm-deps compiles the pins into constants, so a pin change is a
-            # source change even though no *.rs file moved.
-            - 'runtime-deps.toml'
+            # rocm-deps compiles the versions locked in runtimes/mise.lock into
+            # constants, and `cargo test -p xtask` checks every runtime lock,
+            # so a pin or lock change is a source change even though no *.rs
+            # file moved.
+            - 'runtimes/**'
             # The published fix catalog `cargo xtask catalog` checks.
             - 'doctor-catalog.json'
             # `cargo xtask lychee` reads its configuration.
@@ -181,7 +186,7 @@ runs:
             - '.cargo/**'
             # The Windows lane's clippy steps gate on this category.
             - 'clippy.toml'
-            - 'runtime-deps.toml'
+            - 'runtimes/**'
             - 'scripts/**'
             - 'xtask/**'
             - 'engines/**'
@@ -269,6 +274,9 @@ runs:
           # they build into `rocm` but cannot change serve behaviour.)
           serve:
             - 'engines/**'
+            # Lemonade's pinned version and digest, compiled in from
+            # runtimes/mise.lock.
+            - 'runtimes/**'
             - 'crates/rocm-core/**'
             - 'crates/rocm-engine-protocol/**'
             - 'apps/rocm/**'
@@ -291,6 +299,16 @@ runs:
             - '.cargo/**'
             - '.github/workflows/**'
             - '.github/actions/**'
+          # Runtime pins and the tooling that locks them. Deliberately not
+          # `.github/workflows/**` and not in the `Force a full run` fallback
+          # for a push/merge_group/dispatch event either (see the `runtimes`
+          # output above): re-locking downloads every AMD wheel the locks
+          # name, so only a change that can alter a lock pays for it.
+          runtimes:
+            - 'runtimes/**'
+            - 'xtask/src/deps/**'
+            # Compiled into `cargo xtask deps` by path.
+            - 'crates/rocm-deps/src/pins_gen.rs'
           # Files no change-gated job reads: community-health files, GitHub's
           # issue and pull request templates, code ownership, the security
           # scanners' configuration (read only by
@@ -332,6 +350,7 @@ runs:
         CLASSIFIED_DOCS: ${{ steps.filter.outputs.docs_files }}
         CLASSIFIED_SKILLS: ${{ steps.filter.outputs.skills_files }}
         CLASSIFIED_SERVE: ${{ steps.filter.outputs.serve_files }}
+        CLASSIFIED_RUNTIMES: ${{ steps.filter.outputs.runtimes_files }}
         CLASSIFIED_INERT: ${{ steps.filter.outputs.inert_files }}
       run: |
         set -euo pipefail

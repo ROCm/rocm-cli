@@ -34,29 +34,22 @@ const RUNTIME_VERSION_MARKER: &str = "runtime-version.txt";
 /// only bounds the work spent looking; exceeding it is not an error.
 const MAX_EMBEDDABLE_SEARCH_DEPTH: usize = 4;
 
-/// Digests of the pinned embeddable archives. Unlike the archive names and
-/// URLs, these cannot be derived from the version in `runtime-deps.toml`: each
-/// release has its own digest, so bumping the pin means recording the new pair
-/// here as well.
-const EMBEDDABLE_WINDOWS_SHA256: &str =
-    "1bfa0673cc5e3a4c7ae69c0294331318eac2f200c2f525a478949000fc3070c7";
-const EMBEDDABLE_LINUX_SHA256: &str =
-    "ce6e044b8fa81040a9b0a7fdd8b41054629bdba905cb8a864fe04b0c9aa289a1";
-
 /// What the `lemond` in the pinned Linux archive needs from the host, read with
 /// `objdump -T lemond` (the newest `GLIBC_*` and `OPENSSL_*` versions listed).
 /// A host older than either is refused before download and before `lemond`
-/// starts; see [`crate::host_libraries`]. Like the digests, these belong to one
-/// release: re-read them on every bump and record that archive's digest here,
-/// which a unit test holds equal to [`EMBEDDABLE_LINUX_SHA256`]. A release can
-/// raise them: the `lemond` of Lemonade 2026.45.3 and 2026.46.2 needs glibc 2.43
-/// and OpenSSL 3.2.0, which Ubuntu 24.04 does not have
+/// starts; see [`crate::host_libraries`]. These belong to one release: re-read
+/// them on every bump and record that archive's digest here, which a unit test
+/// holds equal to [`rocm_deps::LEMONADE_LINUX_X64_SHA256`] (the digest
+/// `runtimes/mise.lock` locks for Linux). A release can raise them: the
+/// `lemond` of Lemonade 2026.45.3 and 2026.46.2 needs glibc 2.43 and OpenSSL
+/// 3.2.0, which Ubuntu 24.04 does not have
 /// (<https://github.com/lemonade-sdk/lemonade/issues/4123>), so neither was
-/// pinned. 2026.47.1 is built on Ubuntu 24.04 again and needs what 2026.44.1 did.
+/// pinned; a release whose `lemond` needs more than this host has stays
+/// unpinned until one meets Ubuntu 24.04's versions again.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LINUX_LEMOND_NEEDS: crate::host_libraries::LemondHostNeeds =
     crate::host_libraries::LemondHostNeeds {
-        archive_sha256: "ce6e044b8fa81040a9b0a7fdd8b41054629bdba905cb8a864fe04b0c9aa289a1",
+        archive_sha256: "bdfd3c3e5d6eda5101c8a32f36e6dd9236ceb9ab2eb66734c32628e6e86e18ac",
         glibc: "2.38",
         openssl: "3.0.0",
     };
@@ -704,11 +697,13 @@ fn embeddable_url(version: &str) -> String {
     rocm_deps::lemonade_download_url(version, &embeddable_archive_name(version))
 }
 
+/// Digest of the pinned embeddable archive for this host, as locked in
+/// `runtimes/mise.lock` alongside the version, so a bump moves both together.
 const fn embeddable_archive_sha256() -> &'static str {
     if runtime_is_windows() {
-        EMBEDDABLE_WINDOWS_SHA256
+        rocm_deps::LEMONADE_WINDOWS_X64_SHA256
     } else {
-        EMBEDDABLE_LINUX_SHA256
+        rocm_deps::LEMONADE_LINUX_X64_SHA256
     }
 }
 
@@ -914,6 +909,28 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// The digest the install checks must be the one `runtimes/mise.lock`
+    /// records for the archive this host downloads — not the other OS's.
+    #[test]
+    fn the_checked_digest_is_the_one_locked_for_the_downloaded_archive() {
+        let url = embeddable_url(rocm_deps::LEMONADE_VERSION);
+        let locked = [
+            (
+                rocm_deps::LEMONADE_LINUX_X64_URL,
+                rocm_deps::LEMONADE_LINUX_X64_SHA256,
+            ),
+            (
+                rocm_deps::LEMONADE_WINDOWS_X64_URL,
+                rocm_deps::LEMONADE_WINDOWS_X64_SHA256,
+            ),
+        ];
+        let (_, digest) = locked
+            .iter()
+            .find(|(locked_url, _)| *locked_url == url)
+            .unwrap_or_else(|| panic!("runtimes/mise.lock locks no asset at {url}"));
+        assert_eq!(embeddable_archive_sha256(), *digest);
+    }
+
     #[test]
     fn embeddable_package_matches_runtime_os() {
         let version = rocm_deps::LEMONADE_VERSION;
@@ -1072,30 +1089,14 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn pinned_archive_digests_are_two_distinct_sha256_hex_strings() {
-        // A digest is pasted by hand on every bump and only a live download
-        // checks it, so a dropped character or a value pasted twice would
-        // otherwise pass every offline test.
-        for digest in [EMBEDDABLE_LINUX_SHA256, EMBEDDABLE_WINDOWS_SHA256] {
-            assert_eq!(digest.len(), 64, "{digest}");
-            assert!(
-                digest
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-                "{digest}"
-            );
-        }
-        assert_ne!(EMBEDDABLE_LINUX_SHA256, EMBEDDABLE_WINDOWS_SHA256);
-    }
-
     /// The host-library needs were read from the archive that is pinned: a bump
     /// that records a new Linux digest without re-reading `lemond`'s glibc and
     /// OpenSSL needs fails here, instead of refusing hosts by the old needs.
     #[test]
     fn linux_lemond_needs_belong_to_the_pinned_linux_archive() {
         assert_eq!(
-            LINUX_LEMOND_NEEDS.archive_sha256, EMBEDDABLE_LINUX_SHA256,
+            LINUX_LEMOND_NEEDS.archive_sha256,
+            rocm_deps::LEMONADE_LINUX_X64_SHA256,
             "re-read the pinned lemond's needs with `objdump -T lemond` and record \
              them for this archive"
         );
