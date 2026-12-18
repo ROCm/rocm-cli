@@ -117,7 +117,7 @@ pub(crate) enum Command {
         /// go straight there, or `skip` to leave frameworks out entirely.
         ///
         /// Only the machine-readable form reports framework state, so naming a
-        /// framework without --json is refused instead of being ignored.
+        /// framework without --json is refused.
         // `conflicts_with = "verbose"` is not redundant with `requires = "json"`:
         // clap drops a requirement on an argument that conflicts with one that is
         // present, and `--verbose` conflicts with `--json`, so `--verbose

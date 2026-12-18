@@ -787,7 +787,7 @@ for its ROCm build and compiled GPU architectures:
   answer GPU and driver questions.
 
 The human-readable report does not probe a framework, so `--framework` without
-`--json` is refused rather than ignored.
+`--json` is refused.
 
 On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`

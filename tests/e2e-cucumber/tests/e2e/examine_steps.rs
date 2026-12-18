@@ -593,8 +593,7 @@ async fn user_inspects_planted_machine_both_ways(world: &mut E2eWorld) {
     let env = world.command_env.clone();
     let env_remove = world.command_env_remove.clone();
     let dir = world.command_dir.clone();
-    let (text, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--verbose", "--framework", "skip"]);
+    let (text, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     world.command_env = env;
     world.command_env_remove = env_remove;
     world.command_dir = dir;
