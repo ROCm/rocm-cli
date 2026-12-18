@@ -1007,9 +1007,10 @@ fn resolve_python_launcher_in(
         PythonLookup::Found(launcher) => Ok(launcher),
         PythonLookup::NeedsManagedBootstrap => {
             let version = env.managed_python_version(requirement);
-            // Opens the error with the step that failed, the one the "Preparing Python"
-            // progress line announces, so the command line beneath it (`uv python
-            // install ...`) is read as the cause and not as the whole story.
+            // Opens the error with the step that failed, the one `ensure_managed_python`
+            // announces with its `progress_line("Preparing Python ...")` call, so the
+            // command line beneath it (`uv python install ...`) is read as the cause
+            // and not as the whole story.
             ensure_managed_python(paths, requirement, version.clone()).with_context(|| {
                 format!("Preparing Python {version}, which the SDK runs on, failed")
             })

@@ -2907,8 +2907,11 @@ async fn failure_opens_with_the_python_step(world: &mut E2eWorld) {
     let command = stderr
         .find("uv python install ")
         .unwrap_or_else(|| panic!("the uv command line is gone from the error:\n{stderr}"));
+    let headline_at = stderr
+        .find(&headline)
+        .unwrap_or_else(|| panic!("the headline {headline:?} is not in the error:\n{stderr}"));
     assert!(
-        stderr.find(&headline) < Some(command),
+        headline_at < command,
         "the command line should come after the sentence:\n{stderr}"
     );
     assert!(
