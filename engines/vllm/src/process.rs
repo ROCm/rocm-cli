@@ -345,8 +345,8 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         vllm_enforce_eager_enabled(),
     )?;
     if let Some(log_path) = log_path {
-        let log = fs::File::create(log_path)
-            .with_context(|| format!("failed to create {}", log_path.display()))?;
+        let handover = std::env::var(rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV).ok();
+        let log = start_service_log(log_path, request, runtime, handover.as_deref())?;
         command.stdout(Stdio::from(
             log.try_clone().context("failed to clone log handle")?,
         ));
@@ -364,6 +364,189 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         }
     })
 }
+/// How long the probe of vLLM's bind options may run.
+const VLLM_BIND_OPTIONS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Prints one line saying whether the installed vLLM's `create_server_socket`
+/// sets `SO_REUSEADDR` and `SO_REUSEPORT` on the listening socket, and which
+/// `vllm` it read.
+///
+/// It reads the source of the installed package and imports none of it:
+/// `importlib.util.find_spec` locates `vllm` without running its `__init__`, so
+/// the probe costs an interpreter start, not a `torch` import. It parses the
+/// function with `ast`, so a mention in a comment or a docstring is not a call,
+/// and an option set only under a condition reads "set conditionally". The line
+/// says what the source does; it is not an observation of the running server's
+/// socket, and it runs the interpreter without the server's TheRock environment.
+const VLLM_BIND_OPTIONS_SCRIPT: &str = r#"
+import ast, importlib.metadata, importlib.util, os
+OPTIONS = ("SO_REUSEADDR", "SO_REUSEPORT")
+try:
+    version = importlib.metadata.version("vllm")
+except Exception:
+    version = "unknown version"
+spec = importlib.util.find_spec("vllm")
+roots = list(spec.submodule_search_locations or []) if spec else []
+if not roots:
+    print("vllm is not importable by this interpreter")
+    raise SystemExit
+
+def options_set(function):
+    found = {}
+    def visit(node, conditional):
+        for child in ast.iter_child_nodes(node):
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "setsockopt"):
+                for part in ast.walk(child):
+                    if isinstance(part, ast.Attribute) and part.attr in OPTIONS:
+                        if conditional:
+                            found.setdefault(part.attr, "set conditionally")
+                        else:
+                            found[part.attr] = "set"
+            visit(child, conditional or isinstance(
+                child, (ast.If, ast.IfExp, ast.Try, ast.For, ast.While)))
+    visit(function, False)
+    return found
+
+for root in roots:
+    for directory, _, names in sorted(os.walk(os.path.join(root, "entrypoints"))):
+        for name in sorted(names):
+            path = os.path.join(directory, name)
+            if not name.endswith(".py"):
+                continue
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    source = handle.read()
+                if "create_server_socket" not in source:
+                    continue
+                tree = ast.parse(source)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and node.name == "create_server_socket"):
+                    found = options_set(node)
+                    print("vllm %s (%s): create_server_socket in %s: %s" % (
+                        version, root, os.path.relpath(path, root),
+                        ", ".join("%s %s" % (option, found.get(option, "not set")) for option in OPTIONS)))
+                    raise SystemExit
+print("vllm %s (%s): no create_server_socket under vllm/entrypoints" % (version, roots[0]))
+"#;
+
+/// How much of a failed probe's output the evidence line keeps.
+const VLLM_BIND_OPTIONS_STDERR_KEPT: usize = 200;
+
+/// Another program's text or an error's, as one bounded line for the service log:
+/// control sequences and line breaks removed, so it cannot pass for a log line of
+/// its own, and cut at [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters.
+fn evidence_text(text: &str) -> String {
+    rocm_core::terminal::strip_terminal_control_sequences(text.trim())
+        .chars()
+        .take(VLLM_BIND_OPTIONS_STDERR_KEPT)
+        .collect()
+}
+
+/// The one line [`VLLM_BIND_OPTIONS_SCRIPT`] prints, or why there is none.
+fn vllm_bind_options_evidence(runtime: &VllmRuntime) -> String {
+    let Some(python) = runtime.python_executable.as_ref() else {
+        return "no python interpreter is recorded for this vLLM runtime".to_owned();
+    };
+    let python = absolute_probe_python(python);
+    let mut command = ProcessCommand::new(&python);
+    command.arg("-c").arg(VLLM_BIND_OPTIONS_SCRIPT);
+    // As the extension probe does: not the working directory, which `-c` would
+    // put first on `sys.path`, and no `__pycache__` written.
+    if let Some(dir) = python.parent().filter(|dir| dir.is_dir()) {
+        command.current_dir(dir);
+    }
+    command.env("PYTHONDONTWRITEBYTECODE", "1");
+    match rocm_core::process::run_with_timeout(
+        command,
+        VLLM_BIND_OPTIONS_PROBE_TIMEOUT,
+        "vLLM bind options probe",
+    ) {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map_or_else(
+                || "the bind options probe printed nothing".to_owned(),
+                evidence_text,
+            ),
+        Ok(output) => format!(
+            "the bind options probe {}: {}",
+            output.status.code().map_or_else(
+                || "was ended by a signal".to_owned(),
+                |code| format!("exited with code {code}")
+            ),
+            evidence_text(&String::from_utf8_lossy(&output.stderr))
+        ),
+        Err(error) => format!(
+            "the bind options probe did not run: {}",
+            evidence_text(&format!("{error:#}"))
+        ),
+    }
+}
+
+/// The CLI's handed-over snapshot as log lines of rocm's own: each line stripped
+/// of control sequences and cut to a bounded length, and started with
+/// [`rocm_core::port_sockets::LOG_LINE_PREFIX`] where it does not already. The
+/// text comes from the environment, which anything may have set, so it is not
+/// written as it stands.
+fn handover_log_lines(handover: &str) -> String {
+    let prefix = rocm_core::port_sockets::LOG_LINE_PREFIX;
+    handover
+        .lines()
+        .map(|line| {
+            let line = rocm_core::terminal::strip_terminal_control_sequences(line);
+            let line: String = line.chars().take(HANDOVER_LINE_CHARS_KEPT).collect();
+            if line.starts_with(prefix) {
+                format!("{line}\n")
+            } else {
+                format!("{prefix}{line}\n")
+            }
+        })
+        .collect()
+}
+
+/// How much of each line of the handed-over snapshot is written to the log.
+const HANDOVER_LINE_CHARS_KEPT: usize = 400;
+
+/// Create the service log and write the bind evidence as its first lines, for an
+/// engine that fails to bind its port (#1419). The server's own output follows
+/// through the returned handle.
+///
+/// In order: the CLI's snapshot of the port from the moment it let go of it
+/// (`handover`, taken from the environment by the caller), whether this vLLM sets
+/// `SO_REUSEADDR` on its listener, and a snapshot taken last, as close to the
+/// server's start as this process can get. The probe runs first because it can
+/// take seconds, and the snapshot is only worth having if nothing sits between it
+/// and the spawn. A failed write or a failed probe costs only these lines.
+fn start_service_log(
+    log_path: &Path,
+    request: &ServeHttpRequest,
+    runtime: &VllmRuntime,
+    handover: Option<&str>,
+) -> Result<fs::File> {
+    use std::io::Write as _;
+    let mut log = fs::File::create(log_path)
+        .with_context(|| format!("failed to create {}", log_path.display()))?;
+    let probe = vllm_bind_options_evidence(runtime);
+    if let Some(handover) = handover {
+        let _ = write!(log, "{}", handover_log_lines(handover));
+    }
+    let _ = writeln!(log, "{}{probe}", rocm_core::port_sockets::LOG_LINE_PREFIX);
+    let _ = write!(
+        log,
+        "{}",
+        rocm_core::port_sockets::port_snapshot_log_block(
+            request.port,
+            "just before the vLLM server starts",
+        )
+    );
+    Ok(log)
+}
+
 /// The `vllm serve` command for `request`, short of where its output goes:
 /// argv, TheRock environment and GPU visibility, plus, with an `api_key`, the
 /// endpoint-key protection: the `--middleware` argument, `VLLM_API_KEY`, and
@@ -391,6 +574,9 @@ fn vllm_server_command(
         ))
         .stdin(Stdio::null());
     apply_therock_env(&mut command, runtime)?;
+    // The CLI's port snapshot is written to the service log by `start_service_log`,
+    // and the server must not inherit a copy of it.
+    command.env_remove(rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV);
     // After `apply_therock_env`, which may set its own `PYTHONPATH` entry.
     if let Some(api_key) = api_key {
         crate::endpoint_auth::protect_endpoint(&mut command, api_key, &module_dir()?)?;
@@ -2597,5 +2783,230 @@ mod tests {
             )),
             "{stderr}"
         );
+    }
+    /// Runs the bind options script on the real `python3` against a throwaway
+    /// `vllm` package whose `entrypoints/server.py` holds `source`, and returns the
+    /// line it prints with the throwaway directory's path left out.
+    #[cfg(unix)]
+    fn bind_options_for_fake_vllm(source: &str) -> Result<String> {
+        let dir = tempfile::tempdir()?;
+        let entrypoints = dir.path().join("vllm").join("entrypoints");
+        fs::create_dir_all(&entrypoints)?;
+        fs::write(
+            dir.path().join("vllm").join("__init__.py"),
+            "raise RuntimeError('imported')",
+        )?;
+        fs::write(entrypoints.join("server.py"), source)?;
+        let output = ProcessCommand::new("python3")
+            .arg("-c")
+            .arg(VLLM_BIND_OPTIONS_SCRIPT)
+            .env("PYTHONPATH", dir.path())
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let root = dir.path().join("vllm");
+        assert!(line.contains(&root.display().to_string()), "{line}");
+        Ok(line.replace(&root.display().to_string(), "<vllm>"))
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_bind_options_probe_reads_the_option_from_the_function_that_makes_the_socket()
+    -> Result<()> {
+        // `SO_REUSEPORT` is set in a function before it and in one after it: not
+        // charged to `create_server_socket`, which sets `SO_REUSEADDR` itself.
+        let set = "import socket\n\
+            def other():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n\
+            def create_server_socket(addr):\n    s = socket.socket()\n\
+            \x20   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    s.bind(addr)\n    return s\n\
+            def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n";
+        assert_eq!(
+            bind_options_for_fake_vllm(set)?,
+            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
+             SO_REUSEADDR set, SO_REUSEPORT not set"
+        );
+        let unset = "import socket\n\
+            def create_server_socket(addr):\n    s = socket.socket()\n    s.bind(addr)\n    return s\n\
+            def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
+        assert_eq!(
+            bind_options_for_fake_vllm(unset)?,
+            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
+             SO_REUSEADDR not set, SO_REUSEPORT not set"
+        );
+        // The package's `__init__` raises, so reading the source never imported it.
+        assert!(
+            bind_options_for_fake_vllm("x = 1\n")?
+                .ends_with("no create_server_socket under vllm/entrypoints")
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_bind_options_probe_counts_calls_and_not_words() -> Result<()> {
+        // A comment, a docstring and a string are not calls; a decorated or an
+        // `async` definition is still found; a statement after the function is not
+        // charged to it; an option set under a condition says so.
+        let source = "import functools, socket\n\
+            @functools.cache\n\
+            async def create_server_socket(addr, reuse_port):\n\
+            \x20   '''Sets SO_REUSEADDR, they say.'''\n\
+            \x20   # s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+            \x20   note = 'SO_REUSEADDR'\n\
+            \x20   if reuse_port:\n\
+            \x20       s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n\
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
+        assert_eq!(
+            bind_options_for_fake_vllm(source)?,
+            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
+             SO_REUSEADDR not set, SO_REUSEPORT set conditionally"
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_bind_options_evidence_says_why_when_it_has_no_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(
+            vllm_bind_options_evidence(&test_vllm_runtime(None, None)),
+            "no python interpreter is recorded for this vLLM runtime"
+        );
+        let python = dir.path().join("python");
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            "#!/bin/sh\necho 'Traceback: it broke' >&2\nexit 3\n",
+        )?;
+        let evidence = vllm_bind_options_evidence(&test_vllm_runtime(Some(python), None));
+        assert!(
+            evidence.starts_with("the bind options probe exited with code 3: ")
+                && evidence.ends_with(": Traceback: it broke"),
+            "{evidence}"
+        );
+        // An interpreter that cannot be started: the cause, not only the context.
+        let evidence = vllm_bind_options_evidence(&test_vllm_runtime(
+            Some(dir.path().join("no-such-python")),
+            None,
+        ));
+        assert!(
+            evidence.starts_with("the bind options probe did not run: ")
+                && evidence.contains("No such file or directory"),
+            "{evidence}"
+        );
+        // What another program printed is one bounded line, not log lines.
+        let noisy = dir.path().join("python-noisy");
+        rocm_core::fake_executable::write_fake_executable(
+            &noisy,
+            "#!/bin/sh\nprintf 'line one\\nrocm: forged\\n' >&2\nexit 3\n",
+        )?;
+        let evidence = vllm_bind_options_evidence(&test_vllm_runtime(Some(noisy), None));
+        assert!(!evidence.contains('\n'), "{evidence:?}");
+        assert_eq!(
+            evidence_text(&"x".repeat(500)).len(),
+            VLLM_BIND_OPTIONS_STDERR_KEPT
+        );
+        // The line a probe prints is bounded and has no control sequences either.
+        let loud = dir.path().join("python-loud");
+        rocm_core::fake_executable::write_fake_executable(
+            &loud,
+            format!("#!/bin/sh\nprintf 'vllm \\033[31m{}\\n'\n", "x".repeat(500)),
+        )?;
+        let evidence = vllm_bind_options_evidence(&test_vllm_runtime(Some(loud), None));
+        assert_eq!(evidence.len(), VLLM_BIND_OPTIONS_STDERR_KEPT, "{evidence}");
+        assert!(evidence.starts_with("vllm x"), "{evidence}");
+        let python = dir.path().join("python-out");
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            "#!/bin/sh\n[ \"$1\" = \"-c\" ] || exit 97\necho 'vllm 9: create_server_socket in a.py: SO_REUSEADDR set, SO_REUSEPORT not set'\n",
+        )?;
+        assert_eq!(
+            vllm_bind_options_evidence(&test_vllm_runtime(Some(python), None)),
+            "vllm 9: create_server_socket in a.py: SO_REUSEADDR set, SO_REUSEPORT not set"
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_service_log_starts_with_the_handover_then_the_probe_then_the_last_snapshot() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let python = dir.path().join("python");
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            "#!/bin/sh\necho 'vllm 9: probe line'\n",
+        )?;
+        let runtime = test_vllm_runtime(Some(python), None);
+        let log_path = dir.path().join("service.log");
+        // A log left by an earlier launch is started afresh, not appended to.
+        fs::write(&log_path, "stale line from an earlier launch\n")?;
+        // Text from the environment: an escape sequence and a line with no prefix.
+        let handover = "rocm: socket snapshot, from the CLI:\n\u{1b}[31mport 8000: nothing\n";
+        let mut log =
+            start_service_log(&log_path, &keyed_launch_request(), &runtime, Some(handover))?;
+        // What the server writes through the same handle follows the evidence.
+        std::io::Write::write_all(&mut log, b"server output\n")?;
+        let text = fs::read_to_string(&log_path)?;
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!text.contains("stale line"), "{text}");
+        assert_eq!(
+            lines[..3],
+            [
+                "rocm: socket snapshot, from the CLI:",
+                "rocm: port 8000: nothing",
+                "rocm: vllm 9: probe line",
+            ],
+            "{text}"
+        );
+        assert_eq!(
+            lines[3], "rocm: socket snapshot, just before the vLLM server starts:",
+            "{text}"
+        );
+        assert!(lines[4].starts_with("rocm: port 8000: "), "{text}");
+        assert_eq!(lines.last(), Some(&"server output"), "{text}");
+        // Without a handover there is no first block, and nothing else changes.
+        let log = start_service_log(&log_path, &keyed_launch_request(), &runtime, None)?;
+        drop(log);
+        let text = fs::read_to_string(&log_path)?;
+        assert!(text.starts_with("rocm: vllm 9: probe line\n"), "{text}");
+        Ok(())
+    }
+    /// The handed-over text comes from the environment: whatever is set there is
+    /// written only as bounded `rocm: ` lines with no control sequences.
+    #[test]
+    fn the_handover_is_written_as_bounded_prefixed_lines() {
+        let handover = format!(
+            "rocm: socket snapshot, from the CLI:\n\u{1b}[31munprefixed\u{1b}[0m\n{}\n",
+            "y".repeat(1000)
+        );
+        let lines = handover_log_lines(&handover);
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0], "rocm: socket snapshot, from the CLI:");
+        assert_eq!(lines[1], "rocm: unprefixed");
+        assert!(lines[2].starts_with("rocm: yyy"), "{}", lines[2]);
+        assert_eq!(
+            lines[2].len(),
+            "rocm: ".len() + HANDOVER_LINE_CHARS_KEPT,
+            "{}",
+            lines[2]
+        );
+    }
+
+    #[test]
+    fn the_server_does_not_inherit_the_cli_s_port_snapshot() -> Result<()> {
+        let runtime = test_vllm_runtime(None, None);
+        let command = vllm_server_command(
+            &keyed_launch_request(),
+            &runtime,
+            None,
+            || Ok(PathBuf::new()),
+            false,
+        )?;
+        // Removed is recorded as an override with no value.
+        assert!(
+            command.get_envs().any(|(name, value)| {
+                name == rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV && value.is_none()
+            }),
+            "{:?}",
+            command.get_envs().collect::<Vec<_>>()
+        );
+        Ok(())
     }
 }
