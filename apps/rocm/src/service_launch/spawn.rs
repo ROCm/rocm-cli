@@ -684,10 +684,11 @@ fn launch_managed_engine_child_locked(
         &record.service_id,
         record.port,
     )?;
-    // Hand the port over: close the probe socket immediately before the spawn,
-    // still under the caller's launch lock, so no other ROCm transaction can
-    // take it in the meantime. On a custom host the lease never held a socket
-    // and this is a no-op — the engine owns that bind.
+    // Hand the port over: close the probe socket before the spawn, still under
+    // the caller's launch lock, so no other ROCm transaction can take it in the
+    // meantime (a vLLM launch on Linux reads the socket tables first, below). On
+    // a custom host the lease never held a socket and this is a no-op — the
+    // engine owns that bind.
     debug_assert_eq!(lease.port(), port);
     lease.release();
     // Evidence for a vLLM engine that then fails to bind this port (#1419): what
@@ -696,10 +697,13 @@ fn launch_managed_engine_child_locked(
     // and writes it as the log's first lines (`start_service_log` in
     // `engines/vllm/src/process.rs`), and it takes a second snapshot just before it
     // starts the server. No other engine reads the variable, so no other engine is
-    // handed it. Reading the socket tables sits between the release and the spawn
-    // and takes tens of milliseconds. This is the first-launch path; a restart and `rocmd`'s recovery
-    // respawn release their leases in `service_control.rs` and `supervise.rs` and
-    // hand over nothing.
+    // handed it. Reading the socket tables sits between the release and the spawn,
+    // so it lengthens the time the port is free: the launch lock excludes other
+    // ROCm transactions, not other processes. The walk of `/proc/<pid>/fd` that
+    // names holders runs only when a socket that is not in `TIME_WAIT` is on the
+    // port (`snapshot_with` in `crates/rocm-core/src/port_sockets.rs`). This is the
+    // first-launch path; a restart and `rocmd`'s recovery respawn release their
+    // leases in `service_control.rs` and `supervise.rs` and hand over nothing.
     #[cfg(target_os = "linux")]
     let handover_snapshot = (engine == "vllm").then(|| {
         rocm_core::port_sockets::port_snapshot_log_block(
