@@ -12,24 +12,20 @@ use std::path::PathBuf;
 
 use super::{PlannedAs, UninstallPlan, UninstallPlanEntry};
 
-/// Where `entry` really is, as the review recorded it: the folder's own
-/// resolved location, or for a link or file the resolved folder holding it with
-/// its name. `None` where the review recorded none. The one place both the
-/// review (`leave_entries_behind_planned_links`) and the run
-/// (`recorded_place` in `uninstall.rs`) read it from. Unlike the private
-/// `real_location` the size measurement uses, which gives a link none because a
-/// link is never walked, this one names where a link itself is, since an entry
-/// cut off by an earlier link can be a link too.
+/// Where `entry` really is, as the review recorded it, or `None` where the
+/// review recorded none. The one place both the review
+/// (`leave_entries_behind_planned_links`) and the run (`recorded_place` in
+/// `uninstall.rs`) read it from. It is `real_location` except for a link, which
+/// that gives none because the size measurement never walks one; here a link has
+/// the resolved folder holding it with its name, since an entry cut off by an
+/// earlier link can be a link too. Everything else is `real_location`'s own
+/// answer, so the two cannot drift apart on the other kinds.
 pub(crate) fn recorded_location(entry: &UninstallPlanEntry) -> Option<PathBuf> {
     match &entry.planned {
-        PlannedAs::Dir(real) => Some(real.clone()),
         PlannedAs::Link {
             parent: Some(parent),
-        }
-        | PlannedAs::File {
-            parent: Some(parent),
         } => Some(parent.join(entry.path.file_name()?)),
-        _ => None,
+        _ => super::real_location(entry),
     }
 }
 

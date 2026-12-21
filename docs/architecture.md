@@ -31,7 +31,7 @@ Each crate has a table with a row per source file (`rocm-dash-tui` and `tests/e2
 
 ### `apps/rocm` — main CLI binary
 
-The `rocm` binary: the clap command tree, a handler module for most commands, and the domains behind them (runtimes and TheRock installs, managed services, the chat assistant and freeform planner, ComfyUI, remote hosts). [`main.rs`](../apps/rocm/src/main.rs) is the crate root; the directory modules (`chat/`, `comfyui/`, `driver_plan/`, `providers/`, `remote/`, `runtime_install_finalize/`, `service_launch/`, `therock/`) are rows in the same table, sorted by path.
+The `rocm` binary: the clap command tree, a handler module for most commands, and the domains behind them (runtimes and TheRock installs, managed services, the chat assistant and freeform planner, ComfyUI, remote hosts). [`main.rs`](../apps/rocm/src/main.rs) is the crate root; the directory modules (`chat/`, `comfyui/`, `driver_plan/`, `providers/`, `remote/`, `runtime_install_finalize/`, `service_launch/`, `therock/`, `uninstall_plan/`) are rows in the same table, sorted by path.
 
 | File | Responsibility | Class |
 | --- | --- | --- |

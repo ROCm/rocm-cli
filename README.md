@@ -3256,7 +3256,7 @@ cache moved to a bigger disk), `rocm uninstall` removes the link and does not
 follow it, whether or not the setting ends in a `/`, so the folder it points
 to is left alone unless it is, or lies inside, another folder being removed (a
 cache link into the config folder, say).
-On Linux, when that link is itself being removed, a folder spelled through it, like the
+On Linux or WSL, when that link is itself being removed, a folder spelled through it, like the
 default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
 that path once the link is gone (the link is removed first, because removals run
 in the order of the paths as written), so `rocm uninstall` does not remove it by

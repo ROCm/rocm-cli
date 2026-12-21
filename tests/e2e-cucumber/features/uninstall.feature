@@ -487,7 +487,10 @@ Feature: Uninstall
   # the other disk. The review says it is left in place and where it really is, and
   # the run agrees with it. The review line and the resulting state are asserted
   # together because the review's claim is the thing to hold to the behaviour.
-  # Linux only, like the other link scenarios (see above).
+  # Linux only, unlike the link scenarios above: the matching compares the paths
+  # as written, and nothing here has been run on Windows, where a directory
+  # junction can stand for the link and the case of a path can differ, so the
+  # claim is not made there.
   @id:uninstall-leaves-an-entry-behind-a-planned-link @requires-os:linux
   Scenario: uninstall-35 - A cache reached through a linked config folder is left in place and not reported as removed
     Given the config folder is a link to another folder that also holds the cache
@@ -503,7 +506,7 @@ Feature: Uninstall
   # review must not promise the cache stays (uninstall-35) when it does not, and
   # says under `Please review:` that it goes with the data folder, since it is a
   # removal. One real run holds the review line, its section and the resulting
-  # state together, as uninstall-35 does.
+  # state together, as uninstall-35 does. Linux only, for the reason it gives.
   @id:uninstall-entry-behind-a-link-goes-with-the-folder-that-holds-it @requires-os:linux
   Scenario: uninstall-36 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
     Given the config folder is a link to another folder that also holds the cache
@@ -518,6 +521,7 @@ Feature: Uninstall
   # after the link, so the link goes first and the cache stops resolving by that
   # path; the run then says it left the cache in place where it still is, and its
   # files survive. The scenario holds the run's line and the state together.
+  # Linux only, for the reason uninstall-35 gives.
   @id:uninstall-run-leaves-a-cut-off-entry-in-place @requires-os:linux
   Scenario: uninstall-37 - A cache the plan did not match to the linked config is reported as left in place by the run
     Given the config folder is a link to another folder that also holds the cache
