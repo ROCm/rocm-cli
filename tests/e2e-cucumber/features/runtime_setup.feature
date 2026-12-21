@@ -933,3 +933,86 @@ Feature: Runtime configuration
     And the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up
     And the recording uv was asked to compile the package versions
     And the preview installed no runtime
+
+  # ROCMAI-778. A ROCm 10 preview has `uv pip compile` read the package index. When
+  # that fails on the certificate the preview used to say the published metadata
+  # "is not jointly installable", a version conflict that no change to the
+  # environment clears. It now says the metadata could not be read, and names
+  # `SSL_CERT_FILE`. Run again with `UV_SYSTEM_CERTS=true`, the other variable the
+  # guidance offers, the preview completes with the success runtime-27 asserts. The
+  # recording `uv` does not read the certificates `UV_SYSTEM_CERTS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-is-not-a-conflict @requires-os:linux
+  Scenario: runtime-42 - A ROCm 10 preview that uv fails on an untrusted certificate is not reported as a version conflict
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure says the package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    When the user previews again with UV_SYSTEM_CERTS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. runtime-42 shows `UV_SYSTEM_CERTS` clears the failure; the guidance
+  # also names `UV_NATIVE_TLS=true` for a uv older than 0.11, and this shows that
+  # variable clears it as well: the same preview, run again with it set, completes
+  # with the success runtime-42 asserts. The recording `uv` does not read the
+  # certificates `UV_NATIVE_TLS` selects.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-preview-untrusted-certificate-cleared-by-the-older-uv-variable @requires-os:linux
+  Scenario: runtime-43 - A ROCm 10 preview that uv fails on an untrusted certificate is cleared by the variable older uv versions read
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv answers uv pip compile with the ROCm 10 fixture's versions
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try
+    Then the install fails
+    And the failure names UV_NATIVE_TLS as the variable for an older uv
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    When the user previews again with UV_NATIVE_TLS set to true
+    Then the preview requests the gfx1200 device extras
+    And uv was asked to resolve the versions twice and the second try completed the preview
+
+  # ROCMAI-778. runtime-42 and runtime-43 cover `uv`; this covers the CLI's own
+  # downloads. Behind a proxy that re-signs HTTPS, the CLI's read of the package
+  # index fails with `invalid peer certificate: UnknownIssuer`, and the failure
+  # now ends with what to do: add the root certificate to the operating system's
+  # certificate store, or set `SSL_CERT_FILE` to a PEM file that holds it.
+  #
+  # The index is served over real TLS by a certificate authority the CLI does not
+  # know, so the error text comes from the CLI's HTTP client and not from a
+  # string the test wrote, and the advice is checked against what the CLI does:
+  # the same preview, run again with `SSL_CERT_FILE` naming the authority's file,
+  # gets past the certificate check. The server's own log backs both halves: it
+  # records the first preview refusing its certificate, and no second refusal.
+  # The test server cannot answer a folder URL with the folder's `index.html`, so
+  # the second preview still fails, on the layout of the index it is given; only
+  # how far it got is asserted. The Given clears `SSL_CERT_FILE` and
+  # `SSL_CERT_DIR` from the CLI's environment so a runner that sets one cannot
+  # make the first preview pass. `uv` is not involved: the recording `uv` only
+  # gives the host the empty-`PATH` shape of runtime-23, and a preview never
+  # runs it.
+  #
+  # Linux only: the fixture makes its certificates and serves them by running the
+  # `openssl` command-line tool, and fails the scenario, naming it, where that is
+  # missing. The guidance for the operating system's store, and its Windows
+  # spelling, are unit-tested in `crates/rocm-core/src/untrusted_certificate.rs`.
+  @id:runtime-install-preview-untrusted-index-certificate-names-the-fix @requires-os:linux
+  Scenario: runtime-44 - A preview that cannot verify the package index's certificate names the fix for the CLI's own downloads, and it works
+    Given the canonical release pip index served over HTTPS by a certificate authority the CLI does not trust
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try
+    Then the install fails
+    And the failure ends with the CLI's guidance for a certificate authority it does not trust
+    And the failure does not suggest another channel or format
+    And the preview installed no runtime
+    And the server logged the CLI refusing its certificate
+    When the user previews again with SSL_CERT_FILE naming the certificate authority's file
+    Then the second preview got past the certificate check and read the package index
