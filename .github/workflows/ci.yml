@@ -1534,11 +1534,11 @@ jobs:
         run: cargo xtask coverage
 
   powershell-lint:
-    # Runs the prek `powershell-script-analyzer` hook's logic (the
-    # `powershell-lint` command) under BOTH PowerShell editions. windows-latest
-    # is the only runner with Windows PowerShell 5.1 (`powershell`); it also
-    # ships PowerShell 7 (`pwsh`). Kept separate from the Windows build jobs so
-    # it runs in parallel rather than behind them.
+    # Runs the prek `powershell-script-analyzer` hook's logic (cargo xtask
+    # powershell-lint) under BOTH PowerShell editions. windows-latest is the only
+    # runner with Windows PowerShell 5.1 (`powershell`); it also ships PowerShell
+    # 7 (`pwsh`). Kept separate from the Windows build jobs so it runs in parallel
+    # rather than behind them.
     name: Lint (PowerShell)
     runs-on: windows-latest
     timeout-minutes: 20
