@@ -1682,3 +1682,29 @@ Feature: Model serving
     Then serving is refused before any engine starts
     And the user is told no port in that window is free
     And no local server was recorded
+
+  # A supervisor killed from outside (SIGKILL, the OOM killer) runs none of its own
+  # cleanup, so the engine it supervises used to keep running with nothing
+  # watching it (#1280). The supervisor hands its engine host its identity, and the
+  # host ends its engine tree and itself when it sees the supervisor gone
+  # (`rocm_core::supervisor_watch`, started in `run_builtin_engine_serve_http`). The
+  # scripted engine (`ROCM_E2E_SCRIPTED_ENGINE`) stands in for the real engine and
+  # starts a process of its own, which is what a real engine's workers are, so the
+  # scenario shows the whole tree ending and not just its top. The host reads that
+  # identity only when `rocmd supervise` is what started it, which `rocm serve`
+  # does not: an engine it launches is meant to outlive the command that launched
+  # it, and `supervise_service_on` in `apps/rocmd/src/supervise.rs` is the only
+  # place that passes it, as the `--supervisor` argument of the host. The service
+  # is listed, as a user would, before its record is read: the listing is what
+  # could turn the death into a clean stop if the host had not recorded it as a
+  # failure, and a failed record is what the daemon's recovery restarts. `rocmd`
+  # runs the engine through the `rocm` beside it, so the step places both builds
+  # in one directory. Carries no host tag, like serve-69: it needs a build with
+  # the `e2e-test-hooks` feature and reaches no GPU.
+  @id:serve-supervised-engine-ends-with-its-supervisor @requires-os:linux
+  Scenario: serve-96 - A supervised engine ends when its supervisor is killed
+    Given a supervised service running a scripted engine that has started a process of its own
+    When the supervising process is killed without warning
+    Then the engine and the process it started both end
+    And the service is no longer listed as running
+    And the service is recorded as failed so that it is restarted, not as a clean stop
