@@ -2926,7 +2926,9 @@ async fn preview_resolves_next_nightly_index_for_the_build_date(world: &mut E2eW
 /// A `uv` that exits 1 whatever it is asked. It reads standard input to the end first:
 /// the CLI writes the requirements to `uv pip compile -` before it reads anything
 /// back, so a stand-in that exited early could break that write instead of failing
-/// the way a real `uv` does.
+/// the way a real `uv` does. runtime-40 reuses the step where `uv python install`
+/// runs with null standard input (`ensure_managed_python` spawns it that way), so the
+/// drain meets the end of input at once and changes nothing there.
 #[given("the recording uv fails every command")]
 async fn recording_uv_fails_every_command(world: &mut E2eWorld) {
     world.command_env.push(("FAKE_UV_EXIT_CODE", "1".into()));

@@ -1216,7 +1216,7 @@ fn resolve_published_pip_package_versions(
         .spawn()
         .with_context(|| {
             format!(
-                "failed to launch {} to look up the package metadata for ROCm 10 and newer",
+                "failed to launch {} to look up the package metadata",
                 uv.display()
             )
         })?;
@@ -1230,15 +1230,13 @@ fn resolve_published_pip_package_versions(
         .take()
         .context("uv metadata resolver stdin was unavailable")?
         .write_all(requirements.as_bytes())
-        .context("failed to send the ROCm 10 and newer package requirements to uv")?;
+        .context("failed to send the package requirements to uv")?;
     let timeout = download_timeout_secs.map(Duration::from_secs);
     let output = wait_with_output_bounded(child, timeout)
-        .context("failed to wait for the ROCm 10 and newer package metadata lookup")?;
+        .context("failed to wait for the package metadata lookup")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        bail!(
-            "the published package metadata for ROCm 10 and newer is not jointly installable: {detail}"
-        );
+        bail!("the published package metadata is not jointly installable: {detail}");
     }
     parse_uv_compiled_package_versions(&String::from_utf8_lossy(&output.stdout))
 }
@@ -2449,8 +2447,7 @@ mod tests {
         assert_eq!(
             error,
             "Looking up the package versions for ROCm 10 and newer failed: the published package \
-             metadata for ROCm 10 and newer is not jointly installable: No solution found when \
-             resolving dependencies"
+             metadata is not jointly installable: No solution found when resolving dependencies"
         );
         assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
         assert!(run.uv_runs.starts_with("pip compile "), "{}", run.uv_runs);
@@ -2550,8 +2547,8 @@ mod tests {
             );
             assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
         }
-        // A failed acquisition fails the resolution with the context it always had,
-        // and no plan stands in for it.
+        // A failed acquisition fails the resolution under the lookup sentence, with
+        // the acquire failure as its cause, and no plan stands in for it.
         let run = resolve_through_policy(Next, Acquire, false, false);
         let error = format!(
             "{:#}",

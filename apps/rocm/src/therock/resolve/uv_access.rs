@@ -193,7 +193,7 @@ mod tests {
     }
 
     /// The compile step runs the `uv` it was given, and asks for one only on
-    /// `Acquire`, with the context a failed fetch has always carried.
+    /// `Acquire`; a failed fetch is reported as "failed to acquire uv" with its cause.
     #[test]
     fn the_compile_step_acquires_uv_only_when_told_to() {
         let acquired = std::cell::Cell::new(0);
