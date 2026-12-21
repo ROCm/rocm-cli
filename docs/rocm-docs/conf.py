@@ -41,7 +41,7 @@ project = "ROCm CLI"
 # The latest ROCm CLI release. The `latest` site built from the latest docs branch
 # uses this value too (through `html_title` below), so bump it when a release ships,
 # together with the heading in release-notes.md and the row in release.md.
-version = "0.3.0"
+version = "0.3.1"
 release = version
 author = "Advanced Micro Devices, Inc."
 # pylint: disable=redefined-builtin
