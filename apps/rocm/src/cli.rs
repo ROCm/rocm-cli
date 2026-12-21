@@ -292,9 +292,10 @@ pub(crate) enum Command {
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
         /// `HEAD` request for a file the listing does not size, then a few MB by
-        /// range request; no token is sent, so a gated or private repository
-        /// cannot be read): weights plus KV cache at `--context-size` plus a
-        /// compute buffer and a runtime reserve, against the dedicated VRAM of
+        /// range request, all within that same budget; no token is
+        /// sent, so a gated or private repository cannot be read): weights plus
+        /// KV cache at `--context-size` plus a compute buffer and a runtime
+        /// reserve, against the dedicated VRAM of
         /// the GPU with the most of it - or, on an integrated GPU, against the
         /// shared memory pool its engine allocates from, which is a ceiling the
         /// operating system draws on too and is reported as such - labelled
@@ -2160,18 +2161,17 @@ mod tests {
     }
 
     // The other bound on a repository read, and the other figure the same help
-    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. The cap above has
-    // this test and the budget did not, so two figures in one sentence were
-    // held to the code to different standards. A doc comment cannot interpolate
-    // a constant, so nothing but this ties the words to the budget they
-    // describe. `docs/manual-testing.md` states the same figure as the
-    // observation a tester checks, so it is pinned here too rather than left as
-    // the one uncovered copy. Mutation: change `TOTAL_BUDGET` and this fails on
-    // the stale sentences.
+    // sentence states: `TOTAL_BUDGET` in `gguf_source.rs`. A doc comment cannot
+    // interpolate a constant, so nothing but this ties the words to the budget
+    // they describe. Mutation: change `TOTAL_BUDGET` and this fails on the
+    // stale sentence.
     #[test]
     fn the_model_help_states_the_budget_the_repository_read_shares() {
-        // A literal, for the reason the sibling test in `gguf_source.rs` gives:
-        // a phrase built from the constant would match every value of it.
+        // The help spells the figure as a word, so the number that word stands
+        // for is written out here; taking it from `TOTAL_BUDGET` would make the
+        // `assert_eq!` below compare the constant with itself. `PHRASE` is that
+        // same figure as the word, so when `TOTAL_BUDGET` changes, change both
+        // here and the help sentence: nothing derives one from the other.
         const SPELLED_MINUTES: u64 = 2;
         const PHRASE: &str = "two-minute budget";
         assert_eq!(
@@ -2196,14 +2196,6 @@ mod tests {
             flat.contains(PHRASE),
             "`rocm diagnose --help` must state the budget the command actually \
              applies (`{PHRASE}`):\n{model_help}"
-        );
-        let manual = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/manual-testing.md"),
-        )
-        .expect("docs/manual-testing.md at the repo root");
-        assert!(
-            manual.contains("finishes within two minutes"),
-            "docs/manual-testing.md has to state the same budget a tester waits out"
         );
     }
 
@@ -2725,9 +2717,7 @@ mod tests {
     }
 
     /// Every system folder `rocm uninstall --help` names is one the uninstall
-    /// really refuses as a system location. The list is abbreviated (`...`),
-    /// so README carries the whole of it; `uninstall_plan.rs`'s
-    /// `readme_names_every_uninstall_system_root` holds README to the code.
+    /// really refuses as a system location. The list is abbreviated (`...`).
     /// Each platform's names are checked on that platform's lane.
     #[test]
     fn uninstall_help_names_only_folders_it_refuses() {

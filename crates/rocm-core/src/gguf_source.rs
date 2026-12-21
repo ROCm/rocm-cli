@@ -39,10 +39,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 /// sixteen minutes.
 ///
 /// Public because the figure is prose a user reads before running the command
-/// -- `rocm diagnose --help` under `--model`, the README, `docs/manual-testing.md`
-/// -- and a doc comment cannot interpolate a constant, so those copies are
-/// literals that nothing but a test holds to this value. The two tests that do
-/// are `the_readme_spells_the_read_budget_as_the_constant_sets_it` here and
+/// (`rocm diagnose --help` under `--model`), and a doc comment cannot
+/// interpolate a constant, so that copy is a literal, held to this value by
 /// `the_model_help_states_the_budget_the_repository_read_shares` in
 /// `apps/rocm/src/cli.rs`.
 pub const TOTAL_BUDGET: Duration = Duration::from_mins(2);
@@ -1372,79 +1370,6 @@ mod tests {
         HubFile {
             name: name.to_owned(),
             size: Some(size),
-        }
-    }
-
-    /// The README spells the cap out as a figure, and so does `--model`'s help
-    /// in `apps/rocm/src/cli.rs`: a doc comment cannot interpolate a constant,
-    /// so both are literals and neither is generated. `docs/manual-testing.md`
-    /// points the reader at that help rather than restating the figure. A
-    /// number copied into prose has nothing holding it to
-    /// [`MAX_PROBED_QUANTIZATIONS`], so this does for the README, and
-    /// `the_model_help_states_the_cap_on_quantizations_read_in_one_command` in
-    /// `cli.rs` does for the help: raising the cap without the README, or
-    /// editing the README's figure on its own, fails here.
-    #[test]
-    fn the_readme_spells_the_probe_cap_as_the_constant_sets_it() {
-        const PHRASE: &str = " smallest quantizations at most";
-        let readme = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
-        )
-        .expect("README.md at the repo root");
-        // One place says it, so there is no second copy for a wrong figure to
-        // hide in, and the assertion below cannot be satisfied by the sentence
-        // it was not meant for.
-        assert_eq!(
-            readme.matches(PHRASE).count(),
-            1,
-            "the README has to say `N{PHRASE}` exactly once"
-        );
-        let expected = format!("{MAX_PROBED_QUANTIZATIONS}{PHRASE}");
-        let at = readme.find(&expected).unwrap_or_else(|| {
-            panic!(
-                "the README does not say `{expected}`; the code reads {MAX_PROBED_QUANTIZATIONS}"
-            )
-        });
-        // `12` must be the whole figure, not the tail of `112`.
-        assert!(
-            !readme[..at].ends_with(|c: char| c.is_ascii_digit()),
-            "the README's figure is longer than {MAX_PROBED_QUANTIZATIONS}"
-        );
-    }
-
-    /// The companion to the cap test above, for the other figure the same new
-    /// prose states. [`TOTAL_BUDGET`] bounds the whole repository read, and the
-    /// README spells it out in words twice -- once for a single remote file and
-    /// once for the repository answer. Neither is generated, so without this
-    /// the budget could be changed and both sentences left behind.
-    #[test]
-    fn the_readme_spells_the_read_budget_as_the_constant_sets_it() {
-        // Literals, not a phrase built from `TOTAL_BUDGET`. A derived string
-        // matches whatever the constant happens to say, so it would hold for
-        // every value of it and pin nothing; these have to be rewritten by
-        // hand when the budget moves, which is the point. The assertion below
-        // is what makes the constant and the words meet.
-        const SPELLED_MINUTES: u64 = 2;
-        const PHRASES: [&str; 2] = ["two-minute budget", "two minutes in all"];
-        assert_eq!(
-            TOTAL_BUDGET.as_secs(),
-            SPELLED_MINUTES * 60,
-            "the README says {PHRASES:?} and `--model`'s help says `{}`; TOTAL_BUDGET no \
-             longer agrees with that, so every copy of the figure has to be rewritten",
-            PHRASES[0]
-        );
-        let readme = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
-        )
-        .expect("README.md at the repo root");
-        for phrase in PHRASES {
-            // Exactly once, so there is no second copy for a stale figure to
-            // hide in -- the same rule the cap's test above applies.
-            assert_eq!(
-                readme.matches(phrase).count(),
-                1,
-                "the README has to say `{phrase}` exactly once"
-            );
         }
     }
 

@@ -471,7 +471,7 @@ pub(crate) enum ServicesCommand {
     /// shows each runtime's version and which one is active.
     ///
     /// `--json` prints the stored records. A field with no value is `null`,
-    /// except six keys that a record leaves out until it has a value for them:
+    /// except these keys, which a record leaves out until it has a value for them:
     /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
     /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
     /// `relaunch_started_unix_ms`. Read a missing one as unknown.
