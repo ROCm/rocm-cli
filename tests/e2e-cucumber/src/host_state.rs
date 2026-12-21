@@ -671,6 +671,17 @@ fn owner_note(inode: u64, owners: &Result<SocketOwners, String>) -> String {
 /// The process table is scanned only when some row has a process behind it, and
 /// a reading that could not be taken is returned as it was.
 fn annotate_listeners(listeners: Reading, proc_root: &Path, deadline: Instant) -> Reading {
+    annotate_listeners_with(listeners, &|wanted| {
+        socket_owners(proc_root, wanted, deadline)
+    })
+}
+
+/// [`annotate_listeners`] with the process-table scan given, so a test can count
+/// the scans a listing causes.
+fn annotate_listeners_with(
+    listeners: Reading,
+    scan: &dyn Fn(&BTreeSet<u64>) -> Result<SocketOwners, String>,
+) -> Reading {
     let Reading::Rows(rows) = listeners else {
         return listeners;
     };
@@ -682,7 +693,7 @@ fn annotate_listeners(listeners: Reading, proc_root: &Path, deadline: Instant) -
     let owners = if wanted.is_empty() {
         Ok(SocketOwners::default())
     } else {
-        socket_owners(proc_root, &wanted, deadline)
+        scan(&wanted)
     };
     Reading::Rows(
         rows.into_iter()
@@ -1898,15 +1909,48 @@ mod tests {
         );
     }
 
-    /// A lingering socket has no process behind it, which is stated and needs no
-    /// scan: it is the same with a process table that cannot be read.
+    /// A lingering socket has no process behind it, which is stated, and the
+    /// process table is not scanned for it: the scan is never started while every
+    /// row is lingering. A row with a process behind it does start it, which is
+    /// what keeps the count from being vacuous.
+    #[cfg(unix)]
     #[test]
     fn a_lingering_socket_has_no_owner_and_needs_no_scan() {
-        let row = "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:41532 uid=0 inode=0";
-        let missing = Path::new("/nonexistent-process-table-for-the-owner-scan");
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 4242, "python3", &[11111]);
+        let scans = std::cell::Cell::new(0_u32);
+        let counting = |wanted: &BTreeSet<u64>| {
+            scans.set(scans.get() + 1);
+            socket_owners(root.path(), wanted, in_a_while())
+        };
+        let lingering = "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:41532 uid=0 inode=0";
+
+        let annotated = rows_of(&annotate_listeners_with(
+            Reading::Rows(vec![lingering.to_owned()]),
+            &counting,
+        ));
         assert_eq!(
-            annotated(row, missing, in_a_while()),
-            format!("{row} owner=none (lingering socket, no process behind it)")
+            annotated,
+            [format!(
+                "{lingering} owner=none (lingering socket, no process behind it)"
+            )]
+        );
+        assert_eq!(scans.get(), 0, "a lingering socket does not start a scan");
+
+        let held = "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=11111";
+        let annotated = rows_of(&annotate_listeners_with(
+            Reading::Rows(vec![lingering.to_owned(), held.to_owned()]),
+            &counting,
+        ));
+        assert_eq!(
+            annotated[1],
+            format!("{held} owner=pid 4242 (python3)"),
+            "{annotated:?}"
+        );
+        assert_eq!(
+            scans.get(),
+            1,
+            "a socket with a process behind it is scanned"
         );
     }
 

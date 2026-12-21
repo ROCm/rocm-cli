@@ -16,6 +16,7 @@
 //! exit code and no CLI-side error at all. Nothing about the failure is visible
 //! from the exit status, so the evidence has to come from elsewhere.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -425,12 +426,12 @@ const HOLDER_PROBE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// socket shows too) and `fuser -v`, and reports each tool's output or why it
 /// could not run, then the same sockets read from `/proc` with the process that
 /// holds each ([`crate::host_state::port_listing`]), which needs neither tool.
-/// Best-effort and Linux-only; elsewhere it says so. Each tool
-/// is killed after `HOLDER_PROBE_TIMEOUT` (5 s) and the `/proc` read gives up
-/// after the owner scan's own budget (2 s,
-/// [`crate::host_state::port_listing`]), so this returns within about twelve
-/// seconds at worst, but it still blocks its thread for that long: async callers
-/// use [`port_holders_async`].
+/// Best-effort and Linux-only; elsewhere it says so. Each tool is killed after
+/// `HOLDER_PROBE_TIMEOUT` (5 s) and then gets `HOLDER_PROBE_DRAIN_GRACE` (1 s) to
+/// close its pipes, and the two run one after the other; the `/proc` read gives
+/// up after the owner scan's own budget (2 s, [`crate::host_state::port_listing`]).
+/// So this returns within about fourteen seconds at worst (6 + 6 + 2), but it
+/// still blocks its thread for that long: async callers use [`port_holders_async`].
 pub fn port_holders(port: u16) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -678,9 +679,14 @@ const HEALTH_PROBE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_HEALTH_BYTES: usize = 2048;
 
 /// `body` clipped to [`MAX_HEALTH_BYTES`] characters, so a runaway reply cannot
-/// inflate a failure message.
+/// inflate a failure message, with a note when it was clipped so a reader does
+/// not take the quote for the whole body.
 fn clip_body(body: &str) -> String {
-    body.chars().take(MAX_HEALTH_BYTES).collect()
+    let mut clipped: String = body.chars().take(MAX_HEALTH_BYTES).collect();
+    if body.chars().nth(MAX_HEALTH_BYTES).is_some() {
+        let _ = write!(clipped, " … (clipped at {MAX_HEALTH_BYTES} characters)");
+    }
+    clipped
 }
 
 /// The JSON reply to a non-streaming Anthropic request, or one failure line.
@@ -1773,7 +1779,20 @@ managed service launched
         let long = "x".repeat(10_000);
         let line = http_status_failure("streaming request", 500, &long);
         let prefix = "streaming request answered HTTP 500: ";
-        assert_eq!(line.chars().count(), prefix.len() + super::MAX_HEALTH_BYTES);
+        assert_eq!(
+            line,
+            format!(
+                "{prefix}{} … (clipped at {} characters)",
+                "x".repeat(super::MAX_HEALTH_BYTES),
+                super::MAX_HEALTH_BYTES
+            )
+        );
+        let exact = "y".repeat(super::MAX_HEALTH_BYTES);
+        assert_eq!(
+            http_status_failure("streaming request", 500, &exact),
+            format!("{prefix}{exact}"),
+            "a body that fits is quoted whole, with no note"
+        );
     }
 
     /// A non-success status is a failure whatever the body looks like, so a

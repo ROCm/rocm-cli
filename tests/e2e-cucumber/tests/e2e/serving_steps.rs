@@ -4030,8 +4030,12 @@ async fn assert_both_endpoints_healthy(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     if listed.is_none() {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no `anthropic endpoint:` row in `services list`:\n{evidence}"),
+        )
+        .await;
     }
     let output = world.cli_output.clone().unwrap_or_default();
     assert!(
