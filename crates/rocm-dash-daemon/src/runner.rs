@@ -3,6 +3,22 @@
 // SPDX-License-Identifier: MIT
 
 //! Owner task: drives collectors on tick cadences and broadcasts Snapshots.
+//!
+//! `run_loop` builds a `RunLoop` and runs its tick forever. Each stage of a tick
+//! is a method of `RunLoop`, here or in a child module (`gpu`, `lemonade`,
+//! `vllm`, `snapshot`; `discovery` holds what the discovery passes remember).
+//! The order `RunLoop::cycle` calls the stages in is behaviour: each stage reads
+//! what the ones before it left behind.
+//!
+//! # Function length
+//!
+//! No function in this module or its children is longer than 100 lines, counted
+//! as clippy's `too_many_lines` counts them (code lines, not blanks or
+//! comments). 100 is that lint's default threshold, so code within the bound
+//! passes it without an allow. The bound exists because a limit on file size
+//! does not see one very large function in a file that stays small, which is how
+//! `run_loop` once grew to hundreds of lines. Nothing enforces it yet: a stage
+//! that would outgrow it is split into smaller stages, not added to `cycle`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
