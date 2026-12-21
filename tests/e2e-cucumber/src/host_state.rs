@@ -206,9 +206,10 @@ const TIME_WAIT: &str = "TIME-WAIT";
 
 /// The state a `/proc/net/tcp` row's `st` column (hex) stands for.
 ///
-/// This and `socket_address` below are a copy of the parser in
+/// This, `socket_address` and `sockets_where` below are a copy of the parser in
 /// `rocm_core::port_sockets`, which cannot be a dependency of this library; the test
-/// `the_rocm_core_parser_reads_the_same_rows_as_this_one` holds the two equal.
+/// `the_rocm_core_parser_reads_the_same_rows_as_this_one` holds the two equal for
+/// every state code and for the rows of its fixtures.
 fn tcp_state_name(code: &str) -> &'static str {
     match code {
         "01" => "ESTAB",
@@ -222,6 +223,7 @@ fn tcp_state_name(code: &str) -> &'static str {
         "09" => "LAST-ACK",
         "0A" => "LISTEN",
         "0B" => "CLOSING",
+        "0C" => "NEW-SYN-RECV",
         _ => "UNKNOWN",
     }
 }
@@ -705,16 +707,32 @@ mod tests {
     /// keeps its own parser, because outside its tests this crate may not depend on
     /// `rocm-core` (`xtask/src/crate_edges.rs`) and states are spelled the way `ss`
     /// spells them here. This holds the two equal on the rows both read: the same
-    /// rows for each port, with the same addresses, state and inode.
+    /// rows for each port, with the same addresses, state and inode. The `states`
+    /// table has a row for every two-digit state code, so a code that one parser
+    /// names and the other leaves `UNKNOWN` fails here whichever code it is.
     #[test]
     fn the_rocm_core_parser_reads_the_same_rows_as_this_one() {
-        let ports = [11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753];
+        let ports = [11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753, 9_999];
+        let header = TCP.lines().next().unwrap_or_default();
         // A row whose address is neither an IPv4 nor an IPv6 length is skipped by both.
         let bad = format!(
-            "{}   0: 0100007F0:2CAB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n",
-            TCP.lines().next().unwrap_or_default().to_owned() + "\n"
+            "{header}\n   0: 0100007F0:2CAB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n",
         );
-        for table in [TCP, TCP6, bad.as_str()] {
+        // Every state code the `st` column can hold, on port 9999 (0x270F).
+        let states: String = std::iter::once(format!("{header}\n"))
+            .chain((0..=0xFF_u8).map(|code| {
+                format!(
+                    "{code:4}: 0100007F:270F 00000000:0000 {code:02X} 00000000:00000000 00:00000000 00000000     0        0 {} 1 0\n",
+                    1_000 + u32::from(code)
+                )
+            }))
+            .collect();
+        assert_eq!(
+            rocm_core::port_sockets::parse_proc_net_tcp(&states, 9_999).len(),
+            256,
+            "the states table is read in full, so the comparison below is not vacuous"
+        );
+        for table in [TCP, TCP6, bad.as_str(), states.as_str()] {
             for port in ports {
                 let ours = sockets_where(table, &|p| p == port);
                 let theirs = rocm_core::port_sockets::parse_proc_net_tcp(table, port);

@@ -24,8 +24,8 @@
 //! outside its tests the harness may not depend on this crate (see
 //! `xtask/src/crate_edges.rs`), and it spells states the way `ss` does
 //! (`TIME-WAIT`). The test `the_rocm_core_parser_reads_the_same_rows_as_this_one`
-//! in `host_state.rs` holds the two equal on the fixtures it reads, malformed ones
-//! included.
+//! in `host_state.rs` holds the two equal for every state code and on the rows of
+//! the fixtures it reads, malformed ones included.
 
 #[cfg(any(target_os = "linux", test))]
 use std::collections::{BTreeMap, BTreeSet};
