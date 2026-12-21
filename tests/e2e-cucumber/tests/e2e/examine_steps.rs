@@ -4216,14 +4216,34 @@ async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
-#[then("the inspection finishes long before the background process does")]
-async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+/// The inspection succeeded and took less than [`INSPECTION_BUDGET`]; `why` says
+/// what a longer run would mean.
+fn assert_inspection_succeeded_within_budget(world: &E2eWorld, why: &str) {
     assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
     let elapsed = world.cli_elapsed.expect("the inspection was not timed");
     assert!(
         elapsed < INSPECTION_BUDGET,
-        "the inspection took {elapsed:?}, so it waited for the {LEFTOVER_PROCESS_SECONDS}s \
-         background process that held `lspci`'s output open"
+        "the inspection took {elapsed:?}, so {why}"
+    );
+}
+
+#[then("the inspection finishes long before the background process does")]
+async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        &format!(
+            "it waited for the {LEFTOVER_PROCESS_SECONDS}s background process that held \
+             `lspci`'s output open"
+        ),
+    );
+}
+
+#[then("the inspection succeeds without waiting for lspci to answer")]
+async fn assert_the_inspection_did_not_wait_for_lspci_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        "it did not stop `lspci` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
     );
 }
 
