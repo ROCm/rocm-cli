@@ -85,6 +85,19 @@ impl CommandOutcome {
     pub const fn succeeded(self) -> bool {
         matches!(self, Self::Exited(0))
     }
+
+    /// Whether the run ended at the executor's deadline: a timeout, or a failure
+    /// to wait, which counts because the executor kills the child when it cannot
+    /// wait for it (`Settled::WaitFailed` in `process/bounded.rs`) and the output
+    /// is whatever had arrived. An exit code of `124` is not folded in: a program
+    /// that prints something and exits `124` on its own did not run into this
+    /// deadline, and the one reader that does read it as a timeout
+    /// (`empty_probe_note` in `examine/framework.rs`) keeps that for an answer
+    /// with no output at all, for compatibility.
+    #[must_use]
+    pub const fn ran_out_of_time(self) -> bool {
+        matches!(self, Self::TimedOut | Self::WaitFailed)
+    }
 }
 
 /// The outcome of a child that was waited for to the end of its life.
@@ -310,6 +323,22 @@ mod tests {
             CommandOutcome::from_spawn_error(ErrorKind::PermissionDenied),
             CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn only_a_timeout_or_a_failed_wait_ran_out_of_time() {
+        assert!(CommandOutcome::TimedOut.ran_out_of_time());
+        assert!(CommandOutcome::WaitFailed.ran_out_of_time());
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(124),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::Signaled(None),
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            assert!(!outcome.ran_out_of_time(), "{outcome:?}");
+        }
     }
 
     #[test]

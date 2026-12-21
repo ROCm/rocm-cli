@@ -729,12 +729,15 @@ Feature: GPU detection and system inspection
   # inspection must finish well inside that and still list the GPU, so what the
   # tool printed before it exited is still collected. It does not pin the length
   # of the grace: that is the unit tests' (`subprocess_runners_pair`).
+  # The short listing is also a note and not a failure: the inspection says the
+  # PCI list may be incomplete and records no `lspci` failure.
   @id:examine-lspci-leaving-a-background-process-does-not-hold-up-the-inspection @requires-os:linux
   Scenario: examine-48 - A PCI listing tool that leaves a background process behind does not hold up the inspection
     Given a machine whose lspci prints a GPU and leaves a background process holding its output open
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection finishes long before the background process does
     And the inspection lists the GPU that lspci printed
+    And the inspection notes that the PCI list may be incomplete without reporting a failure
 
   # A ROCm wheel ships `librocdxg.so.1` beside `libhsa-runtime64`, but the HSA
   # runtime opens `librocdxg.so`, a name the wheel does not ship, so on WSL2 it
@@ -1614,3 +1617,17 @@ Feature: GPU detection and system inspection
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too
+
+  # `lspci` is the one probe that lists a machine's GPUs, and a hung one used to
+  # be recorded as "returned non-zero", an exit it never made. The stand-in
+  # never answers, so the run lasts the probe's own limit (a few seconds), the
+  # inspection must finish well inside the stand-in's 120 s sleep, and it must
+  # name the timeout. A slow `lspci` that exits 0 is
+  # `examine-48`'s; the other probes (rocminfo, the framework probes) are covered
+  # by unit tests, because a scenario for each would wait out its limit again.
+  @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-121 - A PCI listing tool that never answers is reported as having timed out
+    Given a machine whose lspci never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for lspci to answer
+    And the inspection reports that lspci timed out and not that it returned non-zero

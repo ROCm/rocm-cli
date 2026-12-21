@@ -4159,36 +4159,50 @@ const INSPECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(15
 const LEFTOVER_LSPCI_ADDRESS: &str = "0000:fe:00.0";
 const LEFTOVER_LSPCI_LINE: &str = "0000:fe:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744c] (rev c8)";
 
-#[given(
-    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
-)]
-async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
-    // A simulated native Linux root: the PCI probe is skipped on WSL, so a runner
-    // that is a WSL host would otherwise never reach the stand-in.
+/// Plant a simulated native Linux root whose `lspci` is `script`, a shell script,
+/// and put its directory first on the `PATH` the CLI runs with.
+///
+/// Native Linux because the PCI probe is skipped on WSL, so a runner that is a
+/// WSL host would otherwise never reach the stand-in.
+fn plant_standin_lspci(world: &mut E2eWorld, script: String) {
     plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
     let bin = world
         .isolated_root
         .as_ref()
         .expect("no isolated root")
         .path()
-        .join("leftover-bin");
+        .join("standin-lspci-bin");
     std::fs::create_dir_all(&bin).expect("failed to create the stand-in lspci's directory");
-    // The `sleep` starts in the background of the script, so it inherits the
-    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
-    // outlives the script, which exits 0 straight after printing.
-    rocm_core::fake_executable::write_fake_executable(
-        &bin.join("lspci"),
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
-        ),
-    )
-    .expect("failed to write the stand-in lspci");
+    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), script)
+        .expect("failed to write the stand-in lspci");
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .expect("PATH entries cannot hold a separator");
     world.command_env.retain(|(key, _)| *key != "PATH");
     world.command_env.push(("PATH", path));
+}
+
+#[given(
+    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
+)]
+async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
+    // The `sleep` starts in the background of the script, so it inherits the
+    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
+    // outlives the script, which exits 0 straight after printing.
+    plant_standin_lspci(
+        world,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
+        ),
+    );
+}
+
+#[given("a machine whose lspci never answers")]
+async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
+    // `exec` makes the sleep the process the CLI started, so the CLI's deadline
+    // kills it and no process is left holding the pipes.
+    plant_standin_lspci(world, "#!/bin/sh\nexec sleep 120\n".to_owned());
 }
 
 #[when("the user inspects that machine in machine-readable form and the time it takes is measured")]
@@ -4202,14 +4216,56 @@ async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
-#[then("the inspection finishes long before the background process does")]
-async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+/// The inspection succeeded and took less than [`INSPECTION_BUDGET`]; `why` says
+/// what a longer run would mean.
+fn assert_inspection_succeeded_within_budget(world: &E2eWorld, why: &str) {
     assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
     let elapsed = world.cli_elapsed.expect("the inspection was not timed");
     assert!(
         elapsed < INSPECTION_BUDGET,
-        "the inspection took {elapsed:?}, so it waited for the {LEFTOVER_PROCESS_SECONDS}s \
-         background process that held `lspci`'s output open"
+        "the inspection took {elapsed:?}, so {why}"
+    );
+}
+
+#[then("the inspection finishes long before the background process does")]
+async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        &format!(
+            "it waited for the {LEFTOVER_PROCESS_SECONDS}s background process that held \
+             `lspci`'s output open"
+        ),
+    );
+}
+
+#[then("the inspection succeeds without waiting for lspci to answer")]
+async fn assert_the_inspection_did_not_wait_for_lspci_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        "it did not stop `lspci` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection reports that lspci timed out and not that it returned non-zero")]
+async fn assert_the_inspection_reports_the_lspci_timeout(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures: Vec<&str> = json
+        .pointer("/probe_failures")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `probe_failures` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the lspci failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("lspci timed out after ") && !failures[0].contains("non-zero"),
+        "{failures:?}"
     );
 }
 
@@ -4234,6 +4290,32 @@ async fn assert_the_gpu_lspci_printed_is_listed(world: &mut E2eWorld) {
             .and_then(serde_json::Value::as_bool),
         Some(true),
         "{listed:#}"
+    );
+}
+
+#[then("the inspection notes that the PCI list may be incomplete without reporting a failure")]
+async fn assert_the_pci_list_shortfall_is_a_note_and_not_a_failure(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let strings = |key: &str| -> Vec<String> {
+        json.get(key)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let notes: Vec<String> = strings("notes")
+        .into_iter()
+        .filter(|note| note.starts_with("lspci output may be incomplete"))
+        .collect();
+    assert_eq!(notes.len(), 1, "the lspci notes: {notes:?}\n{json:#}");
+    let failures: Vec<String> = strings("probe_failures")
+        .into_iter()
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "a complete list was graded a failure: {failures:?}"
     );
 }
 
