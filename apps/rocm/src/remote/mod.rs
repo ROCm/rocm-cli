@@ -271,6 +271,30 @@ fn serve_with_transport(
     peer_host: &str,
     request: &ServeRequest,
 ) -> Result<()> {
+    serve_with_transport_writing(
+        transport,
+        paths,
+        peer_host,
+        request,
+        RemoteSessionRecord::write,
+    )
+}
+
+/// [`serve_with_transport`] with the step that records the session injected, so
+/// a test can make that write fail the way the shared writer does on Windows (a
+/// kept replacement) and watch `serve` roll back. A real write reaches that
+/// only when something else created this session's record after the collision
+/// guard above and before the write, since the writer keeps a staging file only
+/// when it replaces a record that exists (`publish_rename_first` in
+/// `rocm_core::atomic_write`); the rollback below is defensive against that.
+/// Production passes [`RemoteSessionRecord::write`].
+fn serve_with_transport_writing(
+    transport: &dyn Transport,
+    paths: &AppPaths,
+    peer_host: &str,
+    request: &ServeRequest,
+    write_record: impl FnOnce(&RemoteSessionRecord, &AppPaths) -> Result<()>,
+) -> Result<()> {
     let session_id = RemoteSessionRecord::id_for(peer_host, request.remote_port);
     // Refuse a name something already sits under, exactly as `publish` refuses a
     // port that already forwards somewhere else.
@@ -519,7 +543,7 @@ fn serve_with_transport(
         base_url,
         created_at_unix_ms: RemoteSessionRecord::now(),
     };
-    if let Err(error) = record.write(paths) {
+    if let Err(error) = write_record(&record, paths) {
         // The endpoint is live and published at this point. Without a record
         // nothing on this machine knows it exists, so leaving it up would be
         // exactly the untracked exposure the whole design tries to avoid.
@@ -531,6 +555,20 @@ fn serve_with_transport(
             Some(&remote_service_id),
             Some((request.tailnet_port, request.remote_port)),
         );
+        // A write fails with a kept record only when another process created
+        // this session's record after the collision guard above (see
+        // `serve_with_transport_writing`). The kept record is then the only copy
+        // of this session's record, and it is only unwanted once the rollback
+        // has left nothing running. When
+        // `unwind_partial_serve` returns leftovers, the model or its endpoint may
+        // still be up and its API key is kept for that reason, so the record is
+        // kept too, with the writer's advice to rename it into place: `rocm
+        // remote stop` can then reach the session.
+        let error = if leftovers.is_empty() {
+            RemoteSessionRecord::discard_failed_write(error)
+        } else {
+            error
+        };
         return Err(describe_leftovers(
             error.context("could not record the session on this machine"),
             &request.target,
@@ -2324,6 +2362,164 @@ mod tests {
             sent_key.ends_with('\n'),
             "the key must arrive as a complete line or `read` fails and nothing \
              serves; got {sent_key:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A record write that fails the way the shared writer does on Windows when a
+    /// partial replace took the old record away and the retry failed too: the new
+    /// record stays in a staging file and the error says to rename it into place.
+    /// Real `serve` reaches that only through a second writer that created the
+    /// record after its collision guard, so the failure is injected here rather
+    /// than staged. The staging file and the record's own path are left in `kept`.
+    fn write_that_keeps_its_record(
+        kept: &std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>,
+    ) -> impl FnOnce(&RemoteSessionRecord, &AppPaths) -> Result<()> + '_ {
+        move |record, paths| {
+            let bytes = serde_json::to_vec_pretty(record)?;
+            let failed = rocm_core::atomic_write::write_file_atomically_with_publish(
+                &record.path(paths),
+                &bytes,
+                |attempt| std::ffi::OsString::from(format!("serve-{attempt}")),
+                || {},
+                |_, _| {
+                    Err(rocm_core::atomic_write::destination_removed_error(
+                        std::io::Error::other("replace failed"),
+                        std::io::Error::other("retry failed"),
+                    ))
+                },
+            );
+            *kept.borrow_mut() = failed
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<rocm_core::atomic_write::KeptReplacement>())
+                .map(|kept| (kept.kept().to_path_buf(), kept.destination().to_path_buf()));
+            failed
+        }
+    }
+
+    /// The order the remote saw `needle` commands in, for rollback ordering.
+    fn position_of_exec(transport: &ScriptedTransport, needle: &str) -> Option<usize> {
+        transport.calls().iter().position(
+            |call| matches!(call, TransportCall::Exec { command, .. } if command.contains(needle)),
+        )
+    }
+
+    /// `serve` writes the session record last, after the model is up and its
+    /// endpoint published, so a write that fails rolls all of it back. When that
+    /// rollback completes (the endpoint is confirmed withdrawn and the model
+    /// stopped) a record kept by the writer would bring back a session that no
+    /// longer exists, so it is removed and the error does not advise renaming it.
+    /// The remote answers the status check differently once the withdrawal has
+    /// run, which is what makes this a clean rollback and not a partial one.
+    #[test]
+    fn a_session_record_that_cannot_be_written_rolls_serve_back_and_drops_the_kept_record() {
+        let (root, paths) = temp_paths("serve-record-write-fails-clean");
+        let mut steps = full_serve_steps();
+        steps.push(ScriptedStep::ok("tailscale serve --tcp=8000 off", ""));
+        steps.push(
+            ScriptedStep::ok("tailscale serve status --json", "{}").once_ran("--tcp=8000 off"),
+        );
+        steps.push(ScriptedStep::ok("services stop svc-1", ""));
+        let transport = ScriptedTransport::new(steps);
+        let kept = std::cell::RefCell::new(None);
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request().remote_port);
+
+        let error = serve_with_transport_writing(
+            &transport,
+            &paths,
+            peer_host,
+            &request(),
+            write_that_keeps_its_record(&kept),
+        )
+        .expect_err("a record that cannot be written fails serve");
+        let rendered = format!("{error:#}");
+
+        let (kept, _) = kept
+            .take()
+            .expect("the injected failure must keep the new record");
+        assert!(
+            !kept.exists(),
+            "the rollback left the kept record where someone could rename it back"
+        );
+        assert!(
+            !rendered.contains("rename that file"),
+            "the error still advises restoring a session that was rolled back: {rendered}"
+        );
+        assert!(
+            rendered.contains("could not record the session on this machine")
+                && rendered.contains("retry failed"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("could not undo"),
+            "the rollback was meant to complete: {rendered}"
+        );
+        let withdrawn = position_of_exec(&transport, "--tcp=8000 off");
+        let stopped = position_of_exec(&transport, "services stop svc-1 --yes");
+        assert!(
+            withdrawn.is_some() && stopped.is_some() && withdrawn < stopped,
+            "the endpoint is withdrawn before the model is stopped: {:?}",
+            transport.calls()
+        );
+        assert!(
+            !session::key_path(&paths, &session_id).exists(),
+            "a completed rollback clears the API key"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The other half: when the remote still reports the endpoint published after
+    /// the withdrawal, the rollback is incomplete, the model may still be running
+    /// and `unwind_partial_serve` keeps the API key. The kept record is then the
+    /// only copy of the session's record, so it is kept too, with the writer's
+    /// advice, and renaming it as advised gives a record `stop` can reach.
+    #[test]
+    fn an_incomplete_rollback_keeps_the_record_the_writer_kept_and_its_advice() {
+        let (root, paths) = temp_paths("serve-record-write-fails-partial");
+        let mut steps = full_serve_steps();
+        steps.push(ScriptedStep::ok("tailscale serve --tcp=8000 off", ""));
+        steps.push(ScriptedStep::ok("services stop svc-1", ""));
+        let transport = ScriptedTransport::new(steps);
+        let kept = std::cell::RefCell::new(None);
+        let peer_host = "gpu-box.example-tailnet.ts.net";
+        let session_id = RemoteSessionRecord::id_for(peer_host, request().remote_port);
+
+        let error = serve_with_transport_writing(
+            &transport,
+            &paths,
+            peer_host,
+            &request(),
+            write_that_keeps_its_record(&kept),
+        )
+        .expect_err("a record that cannot be written fails serve");
+        let rendered = format!("{error:#}");
+
+        let (kept, record_path) = kept
+            .take()
+            .expect("the injected failure must keep the new record");
+        assert!(
+            kept.is_file(),
+            "an incomplete rollback must keep the only copy of the record: {rendered}"
+        );
+        assert!(
+            rendered.contains("rename that file")
+                && rendered.contains("may still be published")
+                && rendered.contains("it is the only copy"),
+            "{rendered}"
+        );
+        assert!(
+            session::key_path(&paths, &session_id).exists(),
+            "an incomplete rollback keeps the API key"
+        );
+
+        std::fs::rename(&kept, &record_path).expect("the advised rename");
+        assert_eq!(
+            session::read_recorded(&paths, &session_id)
+                .expect("the restored record is one `stop` can reach")
+                .session_id,
+            session_id
         );
         let _ = std::fs::remove_dir_all(root);
     }

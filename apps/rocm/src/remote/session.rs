@@ -205,6 +205,28 @@ impl RemoteSessionRecord {
         publish(&path, &bytes)
     }
 
+    /// Drop the record a failed write left behind, and the advice to use it.
+    ///
+    /// On Windows a publish can fail after taking the old record away, and the
+    /// shared writer then keeps the new record in its staging file and advises
+    /// renaming it into place. For a `serve` whose rollback left nothing running
+    /// (`unwind_partial_serve` returned no leftovers) that file would bring back
+    /// a record of a session that no longer exists, so it is removed with the
+    /// advice. A rollback that left something running keeps the file, which is
+    /// then the only copy of the record `rocm remote stop` needs, and does not
+    /// call this. `serve` reaches a kept record only when another process creates
+    /// the record between its collision guard and its write, because the writer
+    /// keeps a staging file only when it replaces a record that exists.
+    /// `rocm_core::atomic_write::discard_kept_replacement` does the removal; this
+    /// gives it the session record's wording.
+    pub(crate) fn discard_failed_write(error: anyhow::Error) -> anyhow::Error {
+        rocm_core::atomic_write::discard_kept_replacement(
+            error,
+            "failed to write the session record",
+            "the record of the session that was rolled back",
+        )
+    }
+
     /// Forget this session locally. Best-effort and idempotent, so a teardown
     /// that has already removed it can call this without special-casing.
     pub(crate) fn remove(&self, paths: &AppPaths) {
@@ -1069,9 +1091,10 @@ mod tests {
     /// record. That file holds a complete record, so a loader that took it for
     /// one would list a second session, and one that refused it would tell the
     /// user about a session that does not exist. The load happens inside the
-    /// write itself, at the point the shared writer calls `before_publish`, so
-    /// this holds for the staging name `write` really produces and fails if
-    /// `write` stops staging beside the record or the loader stops skipping it.
+    /// shared writer's own publish sequence, at the point it calls
+    /// `before_publish`, with a staging name of the shape the writer produces, so
+    /// this fails if the loader stops skipping such a file. That `write` publishes
+    /// by rename rather than in place is the inode test's to pin, not this one's.
     #[test]
     fn a_record_being_written_is_not_read_as_a_second_session() {
         let (root, paths) = temp_paths("write-in-flight");
@@ -1117,11 +1140,64 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Replacing a record keeps the permission bits the file had, which the
-    /// shared writer does and the plain write-then-rename did not: a user who
-    /// narrowed a record to keep it from other accounts is not undone by the
-    /// next `serve`. `0o640` is not what a new file gets under the usual masks,
-    /// so a writer that forgot the old file's mode would show.
+    /// A write that takes the old record away and cannot put the new one back
+    /// (Windows' partial replace) keeps the new record in its staging file and
+    /// advises renaming it into place. `serve` rolls back when its write fails,
+    /// so that advice would bring back a session it just tore down; the rollback
+    /// removes the file and drops the advice. The publish failure is injected
+    /// with the shared writer's own seam for this case, so it runs everywhere.
+    #[test]
+    fn a_rolled_back_write_drops_the_kept_record_and_the_advice_to_restore_it() {
+        let (root, paths) = temp_paths("kept-record");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+
+        let mut second = first;
+        second.model = "a-different-model".to_owned();
+        let error = second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| std::ffi::OsString::from(format!("kept-{attempt}")),
+                    || {},
+                    |_, _| {
+                        Err(rocm_core::atomic_write::destination_removed_error(
+                            std::io::Error::other("replace failed"),
+                            std::io::Error::other("retry failed"),
+                        ))
+                    },
+                )
+            })
+            .expect_err("the injected failure must fail the write");
+        let kept = error
+            .downcast_ref::<rocm_core::atomic_write::KeptReplacement>()
+            .expect("the write must report the kept replacement")
+            .kept()
+            .to_path_buf();
+        assert!(kept.is_file(), "the staging file was not kept");
+
+        let rendered = format!("{:#}", RemoteSessionRecord::discard_failed_write(error));
+        assert!(!kept.exists(), "the kept record was left behind");
+        assert!(
+            !rendered.contains("rename that file"),
+            "the advice to restore the record survived: {rendered}"
+        );
+        assert!(
+            rendered.contains("retry failed"),
+            "the cause was dropped: {rendered}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `write` replaces a record with the permission bits the file had, which the
+    /// shared writer does and the plain write-then-rename did not. `serve` does not
+    /// replace an existing record, so this pins the writer's behaviour at this call
+    /// site rather than a `serve` scenario; `rocm-core`'s
+    /// `write_file_atomically_keeps_the_existing_permissions` owns the behaviour.
+    /// `0o750` has execute bits, which a new file never gets whatever the umask, so
+    /// a writer that forgot the old file's mode shows under every umask.
     #[cfg(unix)]
     #[test]
     fn replacing_a_record_keeps_the_mode_it_had() {
@@ -1130,7 +1206,7 @@ mod tests {
         let (root, paths) = temp_paths("keep-mode");
         let first = sample("gpu-box.example-tailnet.ts.net", 11434);
         first.write(&paths).unwrap();
-        fs::set_permissions(first.path(&paths), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(first.path(&paths), fs::Permissions::from_mode(0o750)).unwrap();
 
         let mut second = first;
         second.model = "a-different-model".to_owned();
@@ -1141,7 +1217,7 @@ mod tests {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o640);
+        assert_eq!(mode, 0o750);
         assert_eq!(load_all(&paths).unwrap().records, vec![second]);
 
         let _ = fs::remove_dir_all(root);
