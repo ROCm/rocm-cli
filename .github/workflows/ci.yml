@@ -405,11 +405,12 @@ jobs:
   # Fine-grained test selection (the second half of smarter CI; the path-based
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
   # for only the crates a change can reach — the changed crates, the crates
-  # whose tests read a changed file from outside their own directory (the
-  # module docs of xtask/src/affected.rs list the rules and point at the
-  # table behind them), plus their transitive dependents, computed by
-  # `cargo xtask affected` from the workspace dependency graph — instead of the
-  # whole workspace.
+  # whose tests read a changed file from outside their own directory
+  # (CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs names those files and
+  # their crates; XTASK_READ_DOCS in xtask/src/affected.rs lists the docs whose
+  # edit runs the whole workspace), plus their transitive dependents, computed
+  # by `cargo xtask affected` from the workspace dependency graph — instead of
+  # the whole workspace.
   #
   # Merge-queue safety: the narrowing happens ONLY on pull_request. On push and
   # in the merge queue the selection is forced to `--workspace`, so post-merge

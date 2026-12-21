@@ -57,7 +57,10 @@ pub const INFERENCE_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// `rocm services list --json` prints the records as they serialize, so these are
 /// the keys `rocm services list --help` names. The test
 /// `keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips` holds this
-/// list equal to the record's `skip_serializing_if` fields.
+/// list equal to the record's `skip_serializing_if` fields, and
+/// `services_json_leaves_out_the_keys_the_help_names` in
+/// `apps/rocm/src/services_text.rs` holds the help's sentence listing them
+/// equal to this list.
 pub const SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN: [&str; 6] = [
     "served_model_id",
     "backend_rocm_version",

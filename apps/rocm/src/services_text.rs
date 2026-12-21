@@ -2386,13 +2386,13 @@ pub(crate) mod tests {
             .to_string();
         let help = flat(&help);
 
-        // Only the sentence that lists the keys counts. The `List` doc comment in
-        // `apps/rocm/src/cli/subcommands.rs` names some of them outside it:
-        // `backend_rocm_version` above the sentence and the two timestamps below
-        // it. Searching the whole help would find a key dropped from the list
-        // there, so the help is cut after "except these keys" (which leaves out
-        // the earlier mention) and before "Read a missing one as unknown" (which
-        // leaves out the later ones).
+        // Only the sentence that lists the keys counts, because every backticked
+        // span in the text examined enters the set below. The `List` doc comment
+        // in `apps/rocm/src/cli/subcommands.rs` has others outside that sentence:
+        // commands, `null`, and three of the keys themselves
+        // (`backend_rocm_version` above it, the two timestamps below it). So the
+        // help is cut after "except these keys" and before "Read a missing one
+        // as unknown".
         let (_, after_phrase) = help
             .split_once("except these keys")
             .expect("help says which keys are left out");

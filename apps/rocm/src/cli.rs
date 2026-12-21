@@ -2169,7 +2169,9 @@ mod tests {
     fn the_model_help_states_the_budget_the_repository_read_shares() {
         // The help spells the figure as a word, so the number that word stands
         // for is written out here; taking it from `TOTAL_BUDGET` would make the
-        // `assert_eq!` below compare the constant with itself.
+        // `assert_eq!` below compare the constant with itself. `PHRASE` is that
+        // same figure as the word, so when `TOTAL_BUDGET` changes, change both
+        // here and the help sentence: nothing derives one from the other.
         const SPELLED_MINUTES: u64 = 2;
         const PHRASE: &str = "two-minute budget";
         assert_eq!(
