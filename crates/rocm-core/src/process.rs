@@ -581,6 +581,12 @@ pub fn probe_process(pid: u32) -> ProcessProbe {
 /// Look at `pid`. `kill(pid, 0)` already tells a live process the caller may
 /// not signal (`EPERM`, which counts as running) from one that is gone, so there
 /// is no third answer to keep apart here.
+///
+/// A process that has exited but not been reaped yet (a zombie, which still
+/// answers `kill(pid, 0)`) is [`ProcessProbe::Gone`]: it has exited, and
+/// [`ProcessProbe`] is about exits. Only a `/proc` entry that reads as a zombie
+/// counts, so one that cannot be read stays [`ProcessProbe::Running`] rather
+/// than being taken for an exit.
 #[cfg(not(windows))]
 #[must_use]
 pub fn probe_process(pid: u32) -> ProcessProbe {
@@ -588,7 +594,7 @@ pub fn probe_process(pid: u32) -> ProcessProbe {
     if let Some(scripted) = scripted_probe(pid) {
         return scripted;
     }
-    if process_is_running(pid) {
+    if process_is_running(pid) && !crate::proc_lifecycle::process_has_exited(pid) {
         ProcessProbe::Running
     } else {
         ProcessProbe::Gone
@@ -1364,6 +1370,41 @@ mod tree_properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exited child nobody has reaped is a zombie: `kill(pid, 0)` still
+    /// succeeds, so `process_is_running` says yes, but the process has exited and
+    /// `probe_process` says so. A listing that read it as running would keep a
+    /// stopped service live until init reaped it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreaped_zombie_probes_as_gone_and_a_live_process_as_running() {
+        let mut live = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a live process");
+        assert_eq!(probe_process(live.id()), ProcessProbe::Running);
+
+        let mut exited = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn a process that exits at once");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline
+            && !crate::proc_lifecycle::process_has_exited(exited.id())
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            process_is_running(exited.id()),
+            "the exited child has to still be unreaped for this test to mean anything"
+        );
+        assert_eq!(probe_process(exited.id()), ProcessProbe::Gone);
+
+        exited.wait().expect("reap the exited child");
+        assert_eq!(probe_process(exited.id()), ProcessProbe::Gone, "reaped");
+        live.kill().expect("kill the live process");
+        live.wait().expect("reap the live process");
+    }
 
     /// ROCMAI-541, and the only check that runs on the platform the bug was
     /// reported on: a detached child's stdout AND stderr must both reach the
