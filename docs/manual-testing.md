@@ -1946,7 +1946,9 @@ Expected result:
   there is none here.
 
 To see that note, kill the vLLM server itself, the child of that process, after
-it has reported ready. The log then ends with a line like `rocm: vLLM server
+it has reported ready (on Linux `pgrep -P <pid>` lists the children of the pid
+`rocm services list --all` names; on Windows, Task Manager shows the process
+tree). The log then ends with a line like `rocm: vLLM server
 (pid <pid>) ended <n>s after it reported ready: signal: 9 (SIGKILL)`, and the
 record is `failed`. Only vLLM writes it.
 

@@ -265,8 +265,12 @@ impl std::error::Error for ManagedServiceNotFound {}
 ///
 /// Append mode is what lets [`append_to_service_log`] share the file with a live
 /// child: a handle without `O_APPEND` keeps its own offset, so the child's next
-/// write lands on top of whatever was appended meanwhile. Every engine that
-/// hands its child the service log opens it this way.
+/// write lands on top of whatever was appended meanwhile. The vLLM adapter opens
+/// its log through this; `rocmd`'s supervisor (`supervise_service`) and the
+/// lemonade adapter (`open_service_log`) do the same with code of their own.
+///
+/// The log's parent directory must already exist: nothing here creates it, and a
+/// caller that has not made it gets the plain `NotFound` of the failed create.
 pub fn start_service_log(log_path: &std::path::Path) -> std::io::Result<fs::File> {
     fs::File::create(log_path)?;
     fs::OpenOptions::new().append(true).open(log_path)
@@ -283,8 +287,9 @@ pub fn start_service_log(log_path: &std::path::Path) -> std::io::Result<fs::File
 /// the exit being noted must not change on its own bookkeeping. A log that does
 /// not exist is not created: every service that ever ran has one, so its absence
 /// means the service never started, and a note must not make a log for it. The
-/// line and its newline go out in one write, so an engine writing at the same
-/// moment cannot land between them.
+/// line and its newline are handed to `write_all` as one buffer, which for a
+/// line this short on a local file is a single `write` on an append-mode handle;
+/// `write_all` itself does not promise that.
 pub fn append_to_service_log(log_path: &std::path::Path, line: &str) {
     use std::io::Write as _;
 
@@ -1858,5 +1863,16 @@ mod tests {
         fs::create_dir(&record.log_path).expect("plant a directory at the log path");
         record.note_stop_requested_in_log("rocm");
         assert!(record.log_path.is_dir(), "left as it was");
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        fs::remove_dir(&record.log_path).expect("remove the planted directory");
+        fs::write(&record.log_path, "").expect("plant a log");
+        record.note_stop_requested_in_log("rocm");
+        let text = fs::read_to_string(&record.log_path).expect("read log");
+        assert!(
+            text.starts_with("rocm: stop of service ") && text.ends_with('\n'),
+            "{text:?}"
+        );
     }
 }

@@ -2629,6 +2629,17 @@ mod tests {
             fs::read_dir(dir.path()).expect("read dir").next().is_none(),
             "nothing was written"
         );
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "").expect("plant a log");
+        note_ready_server_exit(Some(&log), 1, Duration::ZERO, exit_status_of("exit 0"));
+        let text = fs::read_to_string(&log).expect("read log");
+        assert!(
+            text.starts_with("rocm: vLLM server (pid 1) ended 0s") && text.ends_with('\n'),
+            "{text:?}"
+        );
     }
 
     /// The readiness-failure teardown with a real stop and a short grace: a
