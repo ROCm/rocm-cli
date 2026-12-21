@@ -448,6 +448,12 @@ fn evidence_text(text: &str) -> String {
 
 /// The one line [`VLLM_BIND_OPTIONS_SCRIPT`] prints, or why there is none.
 fn vllm_bind_options_evidence(runtime: &VllmRuntime) -> String {
+    vllm_bind_options_evidence_within(runtime, VLLM_BIND_OPTIONS_PROBE_TIMEOUT)
+}
+
+/// [`vllm_bind_options_evidence`] with the probe's deadline given, so a test can
+/// show that a probe that hangs is stopped at it.
+fn vllm_bind_options_evidence_within(runtime: &VllmRuntime, timeout: Duration) -> String {
     let Some(python) = runtime.python_executable.as_ref() else {
         return "no python interpreter is recorded for this vLLM runtime".to_owned();
     };
@@ -460,11 +466,7 @@ fn vllm_bind_options_evidence(runtime: &VllmRuntime) -> String {
         command.current_dir(dir);
     }
     command.env("PYTHONDONTWRITEBYTECODE", "1");
-    match rocm_core::process::run_with_timeout(
-        command,
-        VLLM_BIND_OPTIONS_PROBE_TIMEOUT,
-        "vLLM bind options probe",
-    ) {
+    match rocm_core::process::run_with_timeout(command, timeout, "vLLM bind options probe") {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()
             .rev()
@@ -2919,6 +2921,30 @@ mod tests {
         assert_eq!(
             vllm_bind_options_evidence(&test_vllm_runtime(Some(python), None)),
             "vllm 9: create_server_socket in a.py: SO_REUSEADDR set, SO_REUSEPORT not set"
+        );
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn the_bind_options_evidence_gives_up_on_a_hung_probe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let python = dir.path().join("python");
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            "#!/bin/sh\n[ \"$1\" = \"-c\" ] || exit 97\nexec sleep 30\n",
+        )?;
+        let started = Instant::now();
+        let evidence = vllm_bind_options_evidence_within(
+            &test_vllm_runtime(Some(python), None),
+            Duration::from_millis(200),
+        );
+        assert!(
+            evidence.starts_with("the bind options probe did not run: "),
+            "{evidence}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the probe was not stopped at its deadline"
         );
         Ok(())
     }
