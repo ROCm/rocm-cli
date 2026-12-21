@@ -133,8 +133,8 @@ pub(crate) struct SdkInstallResult {
     /// not (a torch kept because they set the opt-out, or the note that a
     /// recreated environment discarded it), or something they did not ask for
     /// (links made for WSL, a disk-space warning). Everything else in `output`
-    /// is the install's metadata. Empty for a plan, which prints all of
-    /// `output`.
+    /// is the install's metadata. Empty for a plan and a refused plan, which
+    /// print all of `output`.
     pub notices: String,
     pub mutated: bool,
     /// Set only on a dry run: why a real install of this same request would be
@@ -184,6 +184,14 @@ impl SdkInstallResult {
         } else {
             &self.output
         }
+    }
+
+    /// [`Self::report`] for a run that also tried to finalize the install.
+    /// When finalization found no runtime, no summary follows, so the whole
+    /// report is printed rather than only its notices: the user is never left
+    /// with nothing to say that the install happened.
+    pub(crate) fn report_after_finalizing(&self, verbose: bool, finalized: bool) -> &str {
+        self.report(verbose || !finalized)
     }
 }
 
@@ -882,8 +890,8 @@ fn write_tarball_space_notice(output: &mut String, notices: &mut String, warning
 }
 
 fn write_librocdxg_notices(output: &mut String, notices: &mut String, lines: Vec<String>) {
-    write_librocdxg_report(output, lines.clone());
-    write_librocdxg_report(notices, lines);
+    write_librocdxg_report(output, &lines);
+    write_librocdxg_report(notices, &lines);
 }
 
 /// [`report_runtime_librocdxg_link`] with the WSL gate supplied, so the unit tests
@@ -914,7 +922,7 @@ fn librocdxg_dirs(probe: &RocmSdkPythonProbe) -> Vec<PathBuf> {
     probe.library_paths.clone()
 }
 
-fn write_librocdxg_report(output: &mut String, lines: Vec<String>) {
+fn write_librocdxg_report(output: &mut String, lines: &[String]) {
     for line in lines {
         let _ = writeln!(output, "  {line}");
     }
@@ -1334,6 +1342,26 @@ mod tests {
             "no target".to_owned(),
         );
         assert_eq!(refused.report(false), refused.output);
+    }
+
+    /// A finished install whose finalization found no runtime has no summary
+    /// after it, so a default install prints its whole report instead of only
+    /// its notices, which could be nothing at all.
+    #[test]
+    fn an_install_without_a_summary_prints_its_whole_report() {
+        let installed = SdkInstallResult::installed(
+            "sdk install\n  package_specs: rocm\n".to_owned(),
+            String::new(),
+        );
+        assert_eq!(installed.report_after_finalizing(false, true), "");
+        assert_eq!(
+            installed.report_after_finalizing(false, false),
+            installed.output
+        );
+        assert_eq!(
+            installed.report_after_finalizing(true, true),
+            installed.output
+        );
     }
 
     /// A tarball install's disk-space warning reaches the default output as

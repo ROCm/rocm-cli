@@ -6,7 +6,8 @@
 //!
 //! For `install sdk` it also decides what a finished install prints: the whole
 //! report with `--verbose`, otherwise only the report's notices, and then the
-//! short summary that `finish_sdk_install` prints last.
+//! short summary that `finish_sdk_install` prints last. When there is no
+//! summary to follow, it prints the whole report.
 //!
 //! `sdk_install_request` lives here rather than in `chat.rs` so this module does
 //! not depend on `chat.rs`.
@@ -128,7 +129,10 @@ pub(crate) fn install(target: InstallTarget) -> Result<()> {
                     } else {
                         None
                     };
-                    print!("{}", result.report(verbose));
+                    print!(
+                        "{}",
+                        result.report_after_finalizing(verbose, finalized.is_some())
+                    );
                     let therock::SdkInstallResult {
                         mutated,
                         would_refuse,
