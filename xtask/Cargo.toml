@@ -14,7 +14,7 @@ workspace = true
 
 # `xtask` is every repository command and links `rocm-core`, so a change to
 # `rocm-core` rebuilds its slow release build before the first git hook can run.
-# `xtask-hooks` is the few commands the hooks run (see
+# `xtask-hooks` is the hook commands that do not need `rocm-core` (see
 # `src/hook_commands.rs`), built with `--no-default-features` so that none of the
 # dependencies below that `full` turns on is compiled for it: `cargo hooks` runs it.
 # `cargo xtask` is unchanged and still offers those commands too.

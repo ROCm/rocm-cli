@@ -1,7 +1,7 @@
 [alias]
 xtask = "run --quiet --release -p xtask --"
-# Runs `xtask-hooks`, which carries the git hooks' commands
-# (`xtask/src/hook_commands.rs`) without the `rocm-core` dependency the rest of
+# Runs `xtask-hooks`, which carries the hook commands that do not need `rocm-core`
+# (`xtask/src/hook_commands.rs` lists them) without the dependency the rest of
 # `xtask` links, so a change there does not rebuild it before the first hook can
 # run. `cargo xtask` offers the same commands.
 hooks = "run --quiet --release -p xtask --no-default-features --bin xtask-hooks --"

@@ -43,6 +43,10 @@ minimum_prek_version: '0.4.5'
 # `every_hook_sets_a_priority_and_only_read_only_hooks_share_one` in
 # xtask/src/workflow_contract.rs holds that, and lists the hooks it counts as
 # read-only: a new hook is treated as one that writes until it is added there.
+# One exception: the read-only hooks that run cargo (the `hooks` alias runs
+# `cargo run` without `--locked`) can rewrite a stale `Cargo.lock` when a staged
+# `Cargo.toml` edit made it so, and prek cannot say which hook of the group did.
+# `git diff Cargo.lock` shows it; stage the file and commit again.
 #
 # Commands. A hook that runs a repository check calls `cargo hooks <command>`, the
 # `xtask-hooks` binary built without `rocm-core` (the `hooks` alias in

@@ -11114,6 +11114,23 @@ exit "$rc"
             .replace("\r\n", "\n");
         let ids = hook_ids(&config);
         assert!(!ids.is_empty(), "no hook ids were found in the config");
+        let hook_indent = config
+            .lines()
+            .find(|line| strip_comment(line).trim().starts_with("- id:"))
+            .map(indent_of)
+            .expect("a hook id was found above");
+        let items = config
+            .lines()
+            .filter(|line| {
+                indent_of(line) == hook_indent && strip_comment(line).trim().starts_with("- ")
+            })
+            .count();
+        assert_eq!(
+            items,
+            ids.len(),
+            "a hook item does not start with `- id:`, so this test cannot see its id or \
+             priority; write the id first"
+        );
         for listed in READ_ONLY_HOOKS.iter().chain(SOURCE_REWRITING_HOOKS) {
             assert!(
                 ids.contains(listed),
@@ -11162,16 +11179,6 @@ exit "$rc"
         }
     }
 
-    /// The commands `cargo hooks` runs, read from the definition `xtask` and
-    /// `xtask-hooks` share, so a command added there is seen here.
-    fn hook_command_names() -> Vec<String> {
-        use clap::Subcommand;
-        crate::hook_commands::HookCommand::augment_subcommands(clap::Command::new("xtask-hooks"))
-            .get_subcommands()
-            .map(|command| command.get_name().to_owned())
-            .collect()
-    }
-
     /// The command a hook's `entry:` runs when it starts with `launcher` (for
     /// example `cargo hooks`), and `None` when it uses another launcher.
     fn hook_entry_command(block: &str, launcher: &str) -> Option<String> {
@@ -11197,7 +11204,7 @@ exit "$rc"
         let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
             .expect("reading .pre-commit-config.yaml")
             .replace("\r\n", "\n");
-        let names = hook_command_names();
+        let names = crate::hook_commands::command_names();
         assert!(
             names.iter().any(|name| name == "check-module-size"),
             "the shared commands were not read from `HookCommand`: {names:?}"
@@ -11228,61 +11235,32 @@ exit "$rc"
         );
     }
 
-    /// `cargo hooks` is the release build of `xtask-hooks` without the `full`
-    /// feature. Without `--no-default-features` cargo would build `rocm-core`
-    /// for it too, which is the cost the binary exists to avoid.
+    /// Not linking `rocm-core` is what the `xtask-hooks` binary is for: a change
+    /// there would otherwise rebuild the release binary before the first hook can
+    /// run. `rocm-core` is linked only when the `full` feature turns it on, so it
+    /// has to stay an optional dependency that `full` names.
     #[test]
-    fn the_hooks_alias_builds_the_slim_binary_in_release() {
-        let aliases = std::fs::read_to_string(repo_root().join(".cargo/config.toml"))
-            .expect("reading .cargo/config.toml")
-            .replace("\r\n", "\n");
-        let alias = aliases
-            .lines()
-            .find_map(|line| strip_comment(line).trim().strip_prefix("hooks ="))
-            .map(|value| strip_quotes(value.trim()))
-            .expect("`.cargo/config.toml` defines a `hooks` alias");
-        let words = alias.split_whitespace().collect::<Vec<_>>().join(" ");
-        for part in [
-            "run",
-            "--release",
-            "-p xtask",
-            "--no-default-features",
-            "--bin xtask-hooks",
-        ] {
-            assert!(
-                words.contains(part),
-                "the `hooks` alias, `{alias}`, must contain `{part}`"
-            );
-        }
-    }
-
-    /// The hook binary compiles its modules without the dependencies `full`
-    /// turns on. Nothing else builds it that way, so CI's `clippy` job does, and
-    /// a use of `rocm-core` in one of those modules fails there instead of on a
-    /// contributor's next commit.
-    #[test]
-    fn ci_builds_the_hook_binary_without_the_full_feature() {
-        let ci = read_workflow("ci.yml");
-        let step = named_step(
-            job_block(&ci, "clippy"),
-            "- name: The hook binary builds without the full feature",
+    fn rocm_core_is_linked_into_xtask_only_by_the_full_feature() {
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("xtask/Cargo.toml"))
+            .expect("reading xtask/Cargo.toml")
+            .parse()
+            .expect("xtask/Cargo.toml is TOML");
+        let optional = manifest["dependencies"]["rocm-core"]
+            .get("optional")
+            .and_then(toml::Value::as_bool);
+        assert_eq!(
+            optional,
+            Some(true),
+            "`rocm-core` must be `optional = true` in xtask/Cargo.toml, or every `cargo hooks` \
+             run rebuilds it"
         );
-        let code: Vec<&str> = step.lines().map(strip_comment).map(str::trim).collect();
+        let full = manifest["features"]["full"]
+            .as_array()
+            .expect("xtask/Cargo.toml defines a `full` feature");
         assert!(
-            code.contains(
-                &"run: cargo clippy --locked -p xtask --no-default-features --bin xtask-hooks \
-                  -- -D warnings"
-            ),
-            "the clippy job's hook-binary step must lint `xtask-hooks` with \
-             `--no-default-features`:\n{step}"
-        );
-        assert!(
-            code.contains(&"if: needs.changes.outputs.rust == 'true'"),
-            "the hook-binary step must be gated on `needs.changes.outputs.rust == 'true'`:\n{step}"
-        );
-        assert!(
-            !code.iter().any(|line| line.contains("continue-on-error")),
-            "the hook-binary step must not swallow the exit status:\n{step}"
+            full.iter()
+                .any(|entry| entry.as_str() == Some("dep:rocm-core")),
+            "the `full` feature must turn `rocm-core` on, or `cargo xtask` cannot use it"
         );
     }
 

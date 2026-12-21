@@ -6,9 +6,8 @@
 //!
 //! Each command's implementation lives in its own module; this file holds only
 //! the CLI definition and dispatch. Run via the workspace alias
-//! `cargo xtask <command>`. The commands the git hooks run are defined in
-//! `hook_commands.rs` and flattened into this command tree; the `xtask-hooks`
-//! binary (`hooks_main.rs`) carries only those.
+//! `cargo xtask <command>`. The hook commands that do not need `rocm-core` are
+//! defined in `hook_commands.rs` and flattened into this command tree.
 
 mod affected;
 mod amd_smi_launch_contract;
@@ -180,8 +179,8 @@ pub(crate) enum Command {
     /// edge outside the allowlist pinned in `xtask/src/crate_edges.rs`.
     /// Dev-dependency edges are exempt (Cargo permits those to cycle).
     CheckCrateEdges,
-    // The commands the git hooks run, which the `xtask-hooks` binary carries as well:
-    // the `HookCommand` enum in `xtask/src/hook_commands.rs` lists them.
+    // The hook commands that do not need `rocm-core`: the `HookCommand` enum in
+    // `xtask/src/hook_commands.rs` lists them.
     #[command(flatten)]
     Hook(hook_commands::HookCommand),
     /// Regenerate the published Doctor catalog manifest from the compiled catalog.
@@ -672,13 +671,7 @@ mod tests {
     /// also a command of `xtask` itself, and parses as the `Hook` variant.
     #[test]
     fn every_hook_command_parses_as_the_hook_variant() {
-        use clap::Subcommand;
-        let names: Vec<String> = crate::hook_commands::HookCommand::augment_subcommands(
-            clap::Command::new("xtask-hooks"),
-        )
-        .get_subcommands()
-        .map(|command| command.get_name().to_owned())
-        .collect();
+        let names = crate::hook_commands::command_names();
         assert!(
             !names.is_empty(),
             "no commands were read from `HookCommand`"

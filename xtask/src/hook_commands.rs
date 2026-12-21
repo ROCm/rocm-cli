@@ -2,16 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The commands the git hooks run, in one place so that two binaries share them.
-//!
-//! `xtask` (`src/main.rs`) carries every repository command, and the
-//! `rocm-core` it links makes a release build of it expensive: a change to
-//! `rocm-core` or to any `xtask` file rebuilds it before the first hook can run.
-//! The commands below need none of that, so `xtask-hooks` (`src/hooks_main.rs`)
-//! carries only these, built without the `full` feature, and `cargo hooks` runs
-//! it. `xtask` flattens [`HookCommand`] into its own command tree, so CI's
-//! `cargo xtask check-module-size` and the hooks' `cargo hooks check-module-size`
-//! are one definition with one flag set and one dispatch.
+//! The hook commands that do not need `rocm-core`, defined once so that the
+//! `xtask-hooks` binary (`src/hooks_main.rs`), built without the `full` feature,
+//! and `xtask` (`src/main.rs`) share one definition, one flag set and one dispatch.
+//! The `rocm-core` that `xtask` links makes its release build expensive, which is
+//! why the hooks run these from the binary that does not link it.
 //!
 //! The modules this one reaches are the `mod` declarations in `hooks_main.rs`.
 //! They must not use `rocm-core`, `e2e-report` or any other dependency the `full`
@@ -127,4 +122,14 @@ pub(crate) fn run(command: HookCommand) -> Result<()> {
         HookCommand::PowershellLint { shell, files } => powershell::run(shell, files)?,
     }
     Ok(())
+}
+
+/// The name of each command `HookCommand` defines, read through clap so a command
+/// added to the enum is seen by the tests that call this.
+#[cfg(test)]
+pub(crate) fn command_names() -> Vec<String> {
+    HookCommand::augment_subcommands(clap::Command::new("xtask-hooks"))
+        .get_subcommands()
+        .map(|command| command.get_name().to_owned())
+        .collect()
 }

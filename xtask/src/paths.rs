@@ -9,10 +9,9 @@
 //! resolution logic is unit-testable without mutating process-global state
 //! (which is `unsafe` under edition 2024 and denied workspace-wide).
 //!
-//! `xtask-hooks` compiles this file without the `full` feature (see
-//! `hook_commands.rs`), and only the workspace root and `cargo metadata` helpers
-//! are used there. The target-directory and binary-name helpers serve commands
-//! that exist only in `full` builds, so they are gated to match.
+//! The target-directory and binary-name helpers are gated on the `full` feature:
+//! `xtask-hooks` compiles this file without it (see `hook_commands.rs`), and
+//! there they would be dead code.
 
 #[cfg(feature = "full")]
 use std::ffi::OsString;
@@ -116,9 +115,8 @@ pub fn binary_name(name: &str) -> String {
 /// Run `cargo metadata --format-version 1 --locked <extra_args>` and return its
 /// raw stdout, or a descriptive error if the subprocess fails to run or exits
 /// non-zero. Shared by every command that reduces `cargo metadata` to its own
-/// subset of fields (the `affected`, `crate_edges` and `manifest` modules, of
-/// which `xtask-hooks` has only the last), so the subprocess invocation and
-/// error handling can't drift between them.
+/// subset of fields, so the subprocess invocation and error handling can't
+/// drift between them.
 ///
 /// Always passes `--locked` so callers read the committed `Cargo.lock` exactly,
 /// keeping repeated runs consistent and preventing resolution to newer
