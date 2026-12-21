@@ -409,6 +409,40 @@ mod tests {
         assert_eq!(rows[0].remote, "[::]:0");
     }
 
+    /// Three of `::1`'s four words are all zeros, so reversing or reordering them
+    /// changes nothing and the loopback test cannot show a parser that gets that
+    /// wrong. Here all four words differ (`2001:db8:1:2:3:4:5:6`), and a
+    /// dual-stack listener's IPv4-mapped form is read too.
+    #[test]
+    fn an_ipv6_address_is_read_word_by_word_in_order() {
+        let row = |local: &str, remote: &str, port: &str| {
+            format!(
+                "   0: {local}:{port} {remote}:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7 1 0000000000000000 100 0 0 10 0\n"
+            )
+        };
+        let text = format!(
+            "{HEADER}{}{}",
+            row(
+                "B80D0120020001000400030006000500",
+                "0000000000000000FFFF00000100007F",
+                "2EE0"
+            ),
+            row(
+                "0000000000000000FFFF00000100007F",
+                "B80D0120000000000000000001000000",
+                "2EE1"
+            ),
+        );
+        let rows = parse_proc_net_tcp(&text, 12_000);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].local, "[2001:db8:1:2:3:4:5:6]:12000");
+        assert_eq!(rows[0].remote, "[::ffff:127.0.0.1]:0");
+        let rows = parse_proc_net_tcp(&text, 12_001);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].local, "[::ffff:127.0.0.1]:12001");
+        assert_eq!(rows[0].remote, "[2001:db8::1]:0");
+    }
+
     #[test]
     fn a_line_that_does_not_parse_is_skipped() {
         let text = format!("{HEADER}garbage\n   0: nonsense\n");

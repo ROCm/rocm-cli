@@ -709,10 +709,14 @@ mod tests {
     /// spells them here. This holds the two equal on the rows both read: the same
     /// rows for each port, with the same addresses, state and inode. The `states`
     /// table has a row for every two-digit state code, so a code that one parser
-    /// names and the other leaves `UNKNOWN` fails here whichever code it is.
+    /// names and the other leaves `UNKNOWN` fails here whichever code it is, and
+    /// the `words` table has IPv6 addresses whose words all differ, so a parser that
+    /// reads some of them reversed or out of order fails here too.
     #[test]
     fn the_rocm_core_parser_reads_the_same_rows_as_this_one() {
-        let ports = [11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753, 9_999];
+        let ports = [
+            11_435, 11_436, 8_001, 22, 11_500, 11_536, 41_753, 9_999, 12_000, 12_001,
+        ];
         let header = TCP.lines().next().unwrap_or_default();
         // A row whose address is neither an IPv4 nor an IPv6 length is skipped by both.
         let bad = format!(
@@ -732,7 +736,20 @@ mod tests {
             256,
             "the states table is read in full, so the comparison below is not vacuous"
         );
-        for table in [TCP, TCP6, bad.as_str(), states.as_str()] {
+        // IPv6 rows whose four words all differ, and an IPv4-mapped one, on ports
+        // 12000 and 12001: a parser that reverses only some words, or reads them out
+        // of order, gets a different address from the other one.
+        let words = format!(
+            "{header}\n\
+   0: B80D0120020001000400030006000500:2EE0 0000000000000000FFFF00000100007F:0000 0A 00000000:00000000 00:00000000 00000000     0        0 31 1 0\n\
+   1: 0000000000000000FFFF00000100007F:2EE1 B80D0120000000000000000001000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 32 1 0\n"
+        );
+        assert_eq!(
+            rocm_core::port_sockets::parse_proc_net_tcp(&words, 12_000).len(),
+            1,
+            "the words table is read, so the comparison below is not vacuous"
+        );
+        for table in [TCP, TCP6, bad.as_str(), states.as_str(), words.as_str()] {
             for port in ports {
                 let ours = sockets_where(table, &|p| p == port);
                 let theirs = rocm_core::port_sockets::parse_proc_net_tcp(table, port);
