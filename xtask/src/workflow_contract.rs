@@ -11162,6 +11162,130 @@ exit "$rc"
         }
     }
 
+    /// The commands `cargo hooks` runs, read from the definition `xtask` and
+    /// `xtask-hooks` share, so a command added there is seen here.
+    fn hook_command_names() -> Vec<String> {
+        use clap::Subcommand;
+        crate::hook_commands::HookCommand::augment_subcommands(clap::Command::new("xtask-hooks"))
+            .get_subcommands()
+            .map(|command| command.get_name().to_owned())
+            .collect()
+    }
+
+    /// The command a hook's `entry:` runs when it starts with `launcher` (for
+    /// example `cargo hooks`), and `None` when it uses another launcher.
+    fn hook_entry_command(block: &str, launcher: &str) -> Option<String> {
+        let entry = block
+            .lines()
+            .find_map(|line| strip_comment(line).trim().strip_prefix("entry:"))?
+            .trim();
+        let rest = entry.strip_prefix(launcher)?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.split_whitespace().next()?.to_owned())
+    }
+
+    /// A hook that runs a command `xtask-hooks` offers runs it through `cargo
+    /// hooks`. `cargo xtask` would do the same work but links `rocm-core`, so a
+    /// change there, or to an `xtask` file the command never reads, rebuilds the
+    /// release `xtask` before the hook can start, which took minutes. A hook
+    /// whose command only the full binary has (`catalog`, `pre-push-check`)
+    /// keeps `cargo xtask`.
+    #[test]
+    fn hooks_run_the_commands_both_binaries_share_through_the_slim_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let names = hook_command_names();
+        assert!(
+            names.iter().any(|name| name == "check-module-size"),
+            "the shared commands were not read from `HookCommand`: {names:?}"
+        );
+        let mut through_slim = 0;
+        for id in hook_ids(&config) {
+            let block = hook_block(&config, id);
+            if let Some(command) = hook_entry_command(block, "cargo xtask") {
+                assert!(
+                    !names.contains(&command),
+                    "hook `{id}` runs `cargo xtask {command}`, which `cargo hooks` also \
+                     offers: run it as `cargo hooks {command}`, so that a change to `rocm-core` \
+                     does not rebuild the release `xtask` before the hook can start"
+                );
+            }
+            if let Some(command) = hook_entry_command(block, "cargo hooks") {
+                assert!(
+                    names.contains(&command),
+                    "hook `{id}` runs `cargo hooks {command}`, which is not one of the \
+                     commands `xtask-hooks` has: {names:?}"
+                );
+                through_slim += 1;
+            }
+        }
+        assert!(
+            through_slim > 0,
+            "no hook runs `cargo hooks`, so every hook still builds the full `xtask`"
+        );
+    }
+
+    /// `cargo hooks` is the release build of `xtask-hooks` without the `full`
+    /// feature. Without `--no-default-features` cargo would build `rocm-core`
+    /// for it too, which is the cost the binary exists to avoid.
+    #[test]
+    fn the_hooks_alias_builds_the_slim_binary_in_release() {
+        let aliases = std::fs::read_to_string(repo_root().join(".cargo/config.toml"))
+            .expect("reading .cargo/config.toml")
+            .replace("\r\n", "\n");
+        let alias = aliases
+            .lines()
+            .find_map(|line| strip_comment(line).trim().strip_prefix("hooks ="))
+            .map(|value| strip_quotes(value.trim()))
+            .expect("`.cargo/config.toml` defines a `hooks` alias");
+        let words = alias.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "run",
+            "--release",
+            "-p xtask",
+            "--no-default-features",
+            "--bin xtask-hooks",
+        ] {
+            assert!(
+                words.contains(part),
+                "the `hooks` alias, `{alias}`, must contain `{part}`"
+            );
+        }
+    }
+
+    /// The hook binary compiles its modules without the dependencies `full`
+    /// turns on. Nothing else builds it that way, so CI's `clippy` job does, and
+    /// a use of `rocm-core` in one of those modules fails there instead of on a
+    /// contributor's next commit.
+    #[test]
+    fn ci_builds_the_hook_binary_without_the_full_feature() {
+        let ci = read_workflow("ci.yml");
+        let step = named_step(
+            job_block(&ci, "clippy"),
+            "- name: The hook binary builds without the full feature",
+        );
+        let code: Vec<&str> = step.lines().map(strip_comment).map(str::trim).collect();
+        assert!(
+            code.contains(
+                &"run: cargo clippy --locked -p xtask --no-default-features --bin xtask-hooks \
+                  -- -D warnings"
+            ),
+            "the clippy job's hook-binary step must lint `xtask-hooks` with \
+             `--no-default-features`:\n{step}"
+        );
+        assert!(
+            code.contains(&"if: needs.changes.outputs.rust == 'true'"),
+            "the hook-binary step must be gated on `needs.changes.outputs.rust == 'true'`:\n{step}"
+        );
+        assert!(
+            !code.iter().any(|line| line.contains("continue-on-error")),
+            "the hook-binary step must not swallow the exit status:\n{step}"
+        );
+    }
+
     /// Regression guard: the `license-headers` hook once had a `types_or`
     /// filter (`types_or: [rust, python, shell]`) that let a
     /// `licenserc.toml`- or Markdown-only commit skip it entirely, while
@@ -11268,8 +11392,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-module-size");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-module-size"),
-            "cargo-module-size hook must run exactly `cargo xtask check-module-size`, which \
+            hook_block_sets(block, "entry: cargo hooks check-module-size"),
+            "cargo-module-size hook must run exactly `cargo hooks check-module-size`, which \
              exits non-zero on an offender; a wrapper that always succeeds cannot stop a \
              commit:\n{block}"
         );
@@ -11320,8 +11444,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-duplicate-helpers");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
-            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+            hook_block_sets(block, "entry: cargo hooks check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo hooks check-duplicate-helpers`, \
              which exits non-zero on a new or stale group:\n{block}"
         );
         for (flag, why) in [

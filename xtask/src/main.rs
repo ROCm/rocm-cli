@@ -29,6 +29,7 @@ mod engine_stdio_client_contract;
 mod env_mutation_contract;
 mod eval_fixtures;
 mod gpu_rerun_rate;
+mod hook_commands;
 mod host_baseline_contract;
 mod lychee;
 mod manifest;
@@ -179,20 +180,10 @@ pub(crate) enum Command {
     /// edge outside the allowlist pinned in `xtask/src/crate_edges.rs`.
     /// Dev-dependency edges are exempt (Cargo permits those to cycle).
     CheckCrateEdges,
-    /// Fail if any source file has more production lines than the limit,
-    /// naming each offender with its count. Production lines exclude test-gated
-    /// items (inline `#[cfg(test)]` modules and the like) and test-only files.
-    /// There is one limit for every file and no way to exempt one; the limit
-    /// and the definition are in `xtask/src/module_size.rs`.
-    CheckModuleSize,
-    /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
-    /// body spans at least five lines is token-identical to one in another file, or
-    /// reuses the name of a public function in `rocm-core` or
-    /// `rocm-engine-protocol`, and the group is not listed with a reason in
-    /// `duplicate-helpers.toml`; also fail on a listed group that is gone.
-    /// Methods, shorter functions, copies inside one file and near-copies are
-    /// not seen. The rules are in `xtask/src/duplicate_helpers.rs`.
-    CheckDuplicateHelpers,
+    // The commands the git hooks run, which the `xtask-hooks` binary carries as well:
+    // the `HookCommand` enum in `xtask/src/hook_commands.rs` lists them.
+    #[command(flatten)]
+    Hook(hook_commands::HookCommand),
     /// Regenerate the published Doctor catalog manifest from the compiled catalog.
     Catalog {
         /// Verify the published manifest is current without writing; exit
@@ -220,48 +211,6 @@ pub(crate) enum Command {
         /// of checking against it. Use after adding tests to ratchet a floor up.
         #[arg(long)]
         bless: bool,
-    },
-    /// Regenerate the Cargo dependency table in MANIFEST.md from `cargo metadata`.
-    Manifest {
-        /// Verify the table is up to date without writing; exit non-zero if it would change.
-        #[arg(long)]
-        check: bool,
-    },
-    /// Regenerate THIRD_PARTY_NOTICES.txt from the dependency tree via cargo-about
-    /// (using the committed `about.toml` and `about.hbs`).
-    Tpn {
-        /// Verify the notices file is up to date without writing; exit non-zero if it would change.
-        #[arg(long)]
-        check: bool,
-        /// Warn and pass when cargo-about is missing or not the pinned version, instead of
-        /// failing. For the local git hook; conflicts with --check so CI's gate always runs.
-        #[arg(long, conflicts_with = "check")]
-        if_available: bool,
-    },
-    /// Check that every local markdown link resolves, with lychee and the committed
-    /// `lychee.toml` (the local counterpart of the `docs-links` CI job).
-    Lychee {
-        /// Warn and pass when lychee is not installed, instead of failing. For the
-        /// local git hook; the `docs-links` CI job stays the gate.
-        #[arg(long)]
-        if_available: bool,
-    },
-    /// Verify that commits in a range are cryptographically signed and carry a
-    /// DCO `Signed-off-by` trailer.
-    VerifyCommits {
-        /// Base ref for the `<base>..HEAD` range. Defaults to the PR base branch
-        /// (`origin/$GITHUB_BASE_REF`) in CI, otherwise whichever of `origin/main`
-        /// and `origin/release/*` is closest to `HEAD`.
-        #[arg(long)]
-        base: Option<String>,
-        /// Strict mode: require GitHub to report each signature as "Verified"
-        /// (shells out to the `gh` CLI). Mutually exclusive with `--check-config`.
-        #[arg(long, conflicts_with = "check_config")]
-        require_verified: bool,
-        /// Assert only that commit signing is configured locally, without
-        /// inspecting any commits. Mutually exclusive with `--base`/`--require-verified`.
-        #[arg(long, conflicts_with_all = ["base", "require_verified"])]
-        check_config: bool,
     },
     /// Build the demo binaries and render the deterministic CLI and Console GIFs.
     Demos {
@@ -512,21 +461,6 @@ pub(crate) enum Command {
     /// binaries, or check a built Linux wheel's `manylinux` tag with
     /// `auditwheel`. Never invokes cargo.
     Wheel(wheel::WheelArgs),
-    /// Lint PowerShell scripts with PSScriptAnalyzer (parse errors are reported
-    /// too, so this also covers syntax).
-    PowershellLint {
-        /// PowerShell executable to run (e.g. `pwsh` or `powershell`). When set,
-        /// it is an error if that shell is missing — CI uses this to assert
-        /// coverage under a specific edition. When omitted, `pwsh` then
-        /// `powershell` is auto-detected and the check skips cleanly on a
-        /// non-Windows host, or if neither the shell nor the PSScriptAnalyzer
-        /// module is available.
-        #[arg(long)]
-        shell: Option<String>,
-        /// `.ps1` files to lint. When none are given, all tracked `*.ps1`
-        /// (excluding `third_party/`) are checked.
-        files: Vec<PathBuf>,
-    },
     /// Print an advisory note when a pull request references a bug that still
     /// has an expected-failure row in `tests/e2e-cucumber/expectations.toml`.
     /// Never fails a pull request over its content; CI appends the output to the
@@ -566,31 +500,10 @@ fn run() -> Result<()> {
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,
-        Command::CheckModuleSize => module_size::run()?,
-        Command::CheckDuplicateHelpers => duplicate_helpers::run()?,
+        Command::Hook(command) => hook_commands::run(command)?,
         Command::Catalog { check } => catalog::run(check)?,
         Command::EvalFixtures { check } => eval_fixtures::run(check)?,
         Command::Coverage { bless } => coverage::run(bless)?,
-        Command::Manifest { check } => manifest::run(check)?,
-        Command::Tpn {
-            check,
-            if_available,
-        } => tpn::run(check, if_available)?,
-        Command::Lychee { if_available } => lychee::run(if_available)?,
-        Command::VerifyCommits {
-            base,
-            require_verified,
-            check_config,
-        } => {
-            // `--check-config` is declared `conflicts_with_all = ["base",
-            // "require_verified"]`, so clap rejects those combinations before we
-            // get here.
-            if check_config {
-                verify_commits::check_config()?;
-            } else {
-                verify_commits::run(base, require_verified)?;
-            }
-        }
         Command::Demos { names, skip_build } => demos::run(&names, skip_build)?,
         Command::RemoteSsh => remote_ssh::run()?,
         Command::Package {
@@ -677,7 +590,6 @@ fn run() -> Result<()> {
             &families,
         )?,
         Command::Wheel(args) => wheel::run(&args)?,
-        Command::PowershellLint { shell, files } => powershell::run(shell, files)?,
         Command::XfailHint {
             title,
             body,
