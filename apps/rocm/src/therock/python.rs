@@ -13,7 +13,7 @@
 use super::io::{linux_temp_dir, windows_temp_dir};
 use super::process::{
     capture_python_stdout, progress_line, progress_output_suppressed, run_command,
-    run_command_with_env,
+    run_command_with_env, run_uv_capturing_stderr,
 };
 use super::source::SourceLayout;
 use super::venv_python_path;
@@ -511,34 +511,33 @@ fn ensure_managed_python(
     }
 
     progress_line(format!("Installing Python {version} via uv..."));
-    let install_stdio = || {
-        if progress_output_suppressed() {
-            Stdio::piped()
+    let mut install = Command::new(&uv);
+    // uv would otherwise write a launcher under `~/.local/bin` (or a Windows
+    // registry entry) that outlives the data dir; these variables make it write
+    // neither. Environment variables rather than `--no-bin`/`--no-registry`,
+    // which uv before 0.8.0 rejects; older uv ignores unknown variables.
+    install
+        .args(["python", "install", &version])
+        .envs(uv_python_install_env(paths));
+    let suppressed = progress_output_suppressed();
+    run_uv_capturing_stderr(
+        install,
+        if suppressed {
+            Stdio::null()
         } else {
             Stdio::inherit()
-        }
-    };
-    let install_output = Command::new(&uv)
-        // uv would otherwise write a launcher under `~/.local/bin` (or a Windows
-        // registry entry) that outlives the data dir; these variables make it write
-        // neither. Environment variables rather than `--no-bin`/`--no-registry`,
-        // which uv before 0.8.0 rejects; older uv ignores unknown variables.
-        .args(["python", "install", &version])
-        .envs(uv_python_install_env(paths))
-        .stdin(Stdio::null())
-        .stdout(install_stdio())
-        .stderr(install_stdio())
-        .output()
-        .context("failed to launch uv python install")?;
-    if !install_output.status.success() {
-        let status = install_output.status;
-        let stderr = String::from_utf8_lossy(&install_output.stderr);
-        let stderr = stderr.trim();
-        if stderr.is_empty() {
-            bail!("uv python install {version} failed with {status}");
-        }
-        bail!("uv python install {version} failed with {status}: {stderr}");
-    }
+        },
+        !suppressed,
+        &format!("Installing Python {version} via uv"),
+        "failed to launch uv python install",
+        |status, detail| {
+            if detail.is_empty() {
+                format!("uv python install {version} failed with {status}")
+            } else {
+                format!("uv python install {version} failed with {status}: {detail}")
+            }
+        },
+    )?;
 
     progress_line(format!("Finding Python {version}..."));
     let output = Command::new(&uv)
@@ -3182,6 +3181,65 @@ exit 1
             !config?.tools.contains_key("python"),
             "a failed step saved a managed Python in the configuration"
         );
+        Ok(())
+    }
+
+    /// A `uv python install` that fails on an untrusted certificate says what to
+    /// do about it, and one that fails for any other reason does not.
+    #[cfg(unix)]
+    #[test]
+    fn python_install_failing_on_an_untrusted_certificate_is_followed_by_the_guidance() -> Result<()>
+    {
+        use rocm_core::fake_executable::write_fake_executable;
+        let _guard = PROCESS_ENV_TEST_LOCK.lock().unwrap();
+        // `ensure_uv_binary` in rocm-core's `uv.rs` returns a binary override before it
+        // reads the version, and otherwise looks in the folder `managed_uv_install_dir`
+        // keys by `uv_version`. Clearing the override and pinning the version makes the
+        // fake planted below the one it finds.
+        let uv_release = rocm_core::DEFAULT_UV_VERSION;
+        let _pinned = RestoredEnv::set(&[
+            (rocm_core::uv::UV_BINARY_ENV, None),
+            (rocm_core::uv::UV_VERSION_ENV, Some(Path::new(uv_release))),
+        ]);
+        let mut messages = Vec::new();
+        for (label, stderr) in [
+            (
+                "ensure-python-untrusted-certificate",
+                "error: Failed to install\n  Caused by: invalid peer certificate: UnknownIssuer",
+            ),
+            ("ensure-python-plain-failure", "boom"),
+        ] {
+            let (root, paths) = test_paths(label);
+            let dir = managed_tools_dir(&paths.data_dir)
+                .join("uv")
+                .join(uv_release);
+            fs::create_dir_all(&dir)?;
+            write_fake_executable(
+                &dir.join(rocm_core::uv_binary_name()),
+                // `--version` must succeed: a managed `uv` that does not run is replaced
+                // by a download.
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.0.0'; exit 0; fi\nprintf '%s\\n' '{stderr}' >&2\nexit 1\n"
+                ),
+            )?;
+            let requirement = python_requirement(SourceLayout::Canonical);
+            let version = managed_python_version(requirement);
+            let _quiet = super::super::process::SuppressProgressOutput::new();
+            let error = ensure_managed_python(&paths, requirement, version.clone())
+                .expect_err("a uv that exits 1 must fail the install");
+            fs::remove_dir_all(root).ok();
+            messages.push((version, format!("{error:#}")));
+        }
+        let (version, tls) = &messages[0];
+        assert!(
+            tls.starts_with(&format!("uv python install {version} failed with")),
+            "{tls}"
+        );
+        assert!(tls.contains("SSL_CERT_FILE"), "{tls}");
+        assert!(tls.contains("UV_SYSTEM_CERTS"), "{tls}");
+        let (_, plain) = &messages[1];
+        assert!(plain.ends_with(": boom"), "{plain}");
+        assert!(!plain.contains("SSL_CERT_FILE"), "{plain}");
         Ok(())
     }
 
