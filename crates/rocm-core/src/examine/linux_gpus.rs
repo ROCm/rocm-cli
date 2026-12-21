@@ -396,16 +396,11 @@ fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duratio
 /// launch so a test can hand it an ending the real executor cannot be made to
 /// produce on demand.
 fn apply_rocminfo_capture(e: &mut Examination, capture: &CommandCapture, timeout: Duration) {
-    if matches!(
-        capture.outcome,
-        CommandOutcome::TimedOut | CommandOutcome::WaitFailed
-    ) {
+    if capture.outcome.ran_out_of_time() {
         // Its own status and a failure, unlike the other endings below: reading
         // it as `error rc=124` named an exit code the run never had. A failed
-        // wait counts as a timeout because the executor kills the child when it
-        // cannot wait for it (`Settled::WaitFailed` in `process/bounded.rs`), the
-        // reading `ran_out_of_time` in `framework.rs` takes too. It is checked
-        // before the output text, so a run that printed "ROCk module is NOT
+        // wait counts as a timeout (`CommandOutcome::ran_out_of_time` says why).
+        // It is checked before the output text, so a run that printed "ROCk module is NOT
         // loaded" and then hung reads `timed-out`, not `not-loaded`:
         // `diagnose/linux.rs` adds its "rocminfo says 'ROCk module is NOT
         // loaded'" evidence only for `not-loaded`, so that evidence is absent for

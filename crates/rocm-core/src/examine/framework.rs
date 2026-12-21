@@ -283,16 +283,6 @@ fn empty_probe_note(outcome: CommandOutcome, framework_source: &str) -> &'static
     }
 }
 
-/// Whether a run ended at its deadline. A failure to wait counts, as it does in
-/// [`empty_probe_note`]: the executor killed the child and the output is
-/// whatever had arrived.
-const fn ran_out_of_time(outcome: CommandOutcome) -> bool {
-    matches!(
-        outcome,
-        CommandOutcome::TimedOut | CommandOutcome::WaitFailed
-    )
-}
-
 /// The note for a run that printed something but may have printed less than it
 /// would have: one that was cut off at its deadline, or one that exited `0` while
 /// a descendant was still writing or a pipe failed to read
@@ -300,7 +290,7 @@ const fn ran_out_of_time(outcome: CommandOutcome) -> bool {
 /// is whole, and for one that failed on its own: that one is described by what it
 /// printed.
 fn cut_short_note(label: &str, capture: &CommandCapture) -> Option<String> {
-    if ran_out_of_time(capture.outcome) {
+    if capture.outcome.ran_out_of_time() {
         return Some(format!("{label} timed out; its output may be incomplete."));
     }
     capture
@@ -440,14 +430,15 @@ fn probe_llama_cpp(e: &mut Examination) {
 fn record_llama_cpp_probe(e: &mut Examination, binary: &str, capture: &CommandCapture) {
     let body = format!("{}{}", capture.stdout, capture.stderr);
     if !capture.succeeded() && body.is_empty() {
-        e.framework_notes.push(if ran_out_of_time(capture.outcome) {
-            format!("{binary} --version timed out")
-        } else {
-            format!(
-                "{binary} --version exited rc={}",
-                reported_rc(capture.outcome)
-            )
-        });
+        e.framework_notes
+            .push(if capture.outcome.ran_out_of_time() {
+                format!("{binary} --version timed out")
+            } else {
+                format!(
+                    "{binary} --version exited rc={}",
+                    reported_rc(capture.outcome)
+                )
+            });
         return;
     }
     // Set only now that this probe is the one answering. Setting it on finding
@@ -1309,6 +1300,30 @@ ctypes.WinDLL = Dll
     }
 }
 
+/// The one scripted `CommandCapture` the probe test modules below build theirs
+/// from, so a change to how a capture is assembled is made once.
+#[cfg(test)]
+mod probe_fixtures {
+    use super::{CommandCapture, CommandOutcome};
+
+    pub(super) fn capture(
+        argv: &[&str],
+        outcome: CommandOutcome,
+        stdout: &str,
+        stderr: &str,
+        detail: Option<&str>,
+    ) -> CommandCapture {
+        CommandCapture::from_run(
+            argv.iter().map(|arg| (*arg).to_owned()).collect(),
+            outcome,
+            None,
+            stdout.as_bytes().to_vec(),
+            stderr.as_bytes().to_vec(),
+            detail.map(str::to_owned),
+        )
+    }
+}
+
 /// The notes a torch probe or a llama.cpp version probe that printed nothing
 /// gets, driven over scripted captures so every way a run can end is reachable
 /// on every host (a real wait failure cannot be provoked, and the Windows job
@@ -1316,7 +1331,7 @@ ctypes.WinDLL = Dll
 #[cfg(test)]
 mod empty_probe_note_tests {
     use super::{
-        CommandCapture, CommandOutcome, empty_probe_note, record_llama_cpp_probe,
+        CommandCapture, CommandOutcome, empty_probe_note, probe_fixtures, record_llama_cpp_probe,
         record_pytorch_probe,
     };
     use crate::examine::Examination;
@@ -1330,14 +1345,7 @@ mod empty_probe_note_tests {
         "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv.";
 
     fn capture(outcome: CommandOutcome, stderr: &str) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["python".to_owned()],
-            outcome,
-            None,
-            Vec::new(),
-            stderr.as_bytes().to_vec(),
-            None,
-        )
+        probe_fixtures::capture(&["python"], outcome, "", stderr, None)
     }
 
     #[test]
@@ -1403,14 +1411,7 @@ mod empty_probe_note_tests {
     }
 
     fn llama_capture(outcome: CommandOutcome, stdout: &str) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["llama-cli".to_owned(), "--version".to_owned()],
-            outcome,
-            None,
-            stdout.as_bytes().to_vec(),
-            Vec::new(),
-            None,
-        )
+        probe_fixtures::capture(&["llama-cli", "--version"], outcome, stdout, "", None)
     }
 
     #[test]
@@ -1465,7 +1466,10 @@ mod empty_probe_note_tests {
 /// interpreter through the real executor.
 #[cfg(test)]
 mod cut_short_probe_tests {
-    use super::{CommandCapture, CommandOutcome, record_llama_cpp_probe, record_pytorch_probe};
+    use super::{
+        CommandCapture, CommandOutcome, probe_fixtures, record_llama_cpp_probe,
+        record_pytorch_probe,
+    };
     use crate::examine::Examination;
 
     const WHOLE_JSON: &str =
@@ -1473,14 +1477,7 @@ mod cut_short_probe_tests {
     const STILL_ARRIVING: &str = "output was still arriving when the drain grace ended";
 
     fn capture(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> CommandCapture {
-        CommandCapture::from_run(
-            vec!["probe".to_owned()],
-            outcome,
-            None,
-            stdout.as_bytes().to_vec(),
-            Vec::new(),
-            detail.map(str::to_owned),
-        )
+        probe_fixtures::capture(&["probe"], outcome, stdout, "", detail)
     }
 
     fn torch(capture: &CommandCapture) -> Examination {
