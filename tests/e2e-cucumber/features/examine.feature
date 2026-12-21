@@ -84,7 +84,7 @@ Feature: GPU detection and system inspection
   # the guard that keeps it fixed. On WSL2 the same disagreement came from the
   # skipped hardware probes (the machine-readable form said no GPU beside a
   # human report naming a gfx target); `has_amd_gpu` now follows that target
-  # there, so this runs on WSL2 hosts too and is no longer an expected failure.
+  # there, so this runs on WSL2 hosts too.
   @id:examine-both-forms-agree-on-gpu
   Scenario: examine-08 - Both forms of the inspection agree about the GPU
     When the user inspects the system both in full detail and for scripting

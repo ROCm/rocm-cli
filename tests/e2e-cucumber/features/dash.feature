@@ -918,9 +918,8 @@ Feature: Interactive dashboard
     Then the dashboard exits successfully
 
   # Real engine acceptance: the protocol fixtures of dash-53/54 prove neither
-  # GPU inference nor an engine install. It has no expectations row, so any
-  # failed check fails whichever Linux GPU lane runs it. The "managed runtime
-  # installed" wording is also pinned before merge by the unit tests in
+  # GPU inference nor an engine install. The "managed runtime installed"
+  # wording is also pinned before merge by the unit tests in
   # crates/rocm-dash-tui/src/ui/tabs/pane.rs that check that string, such as
   # `lemonade_line_glyph_is_check_only_when_installed`.
   @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade

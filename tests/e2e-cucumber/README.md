@@ -277,13 +277,6 @@ matches a condition is expected to fail (xfail); if it then passes, that is an
 bug. See `src/expectation.rs` for the resolver and `expectations.toml`'s header
 for the condition grammar.
 
-A scenario whose comment block says **"Expected to FAIL"** keeps that comment
-directly above its `@id:` tag line, with no blank line between them. Two unit
-tests in [`src/expectation.rs`](src/expectation.rs) hold the prose and the file to each other: a row
-must name a scenario that exists, and such a comment must have a row. A blank
-line breaks the binding, and the test then fails naming the comment's own file
-and line. Delete the comment together with the row when the bug is fixed.
-
 On a GPU host, a `serve` precondition that never publishes its model is
 relaunched once — but only for a scenario expected to pass; a known bug keeps its
 shortened `serve_timeout_secs` and fails on the first attempt. The stalled

@@ -106,17 +106,12 @@ reason = "A serve of a short name does not show the full model name the engine w
 #   release channel dash-52 failed once, its model pull refused with a Hugging
 #   Face HTTP 429; that lane's other failures in that run were not examined.
 #
-# None of this covers serve-57 (`serve-lemonade-complex-registered-inference`),
-# which is expected to keep the router after #1150: the scenario's own comment
-# (`COMPLEX_REGISTERED_MODEL` in tests/e2e-cucumber/tests/e2e/serving_steps.rs)
-# records that its Lemonade 11.5.1 catalog entry carries an mmproj file, and an
-# entry with one still goes to the router. That entry has not been checked
-# against a newer Lemonade catalog (2026.44.1, pinned when this was written, or
-# 2026.47.1, pinned now). It has no row; see its comment in
-# model_serving.feature. The evidence is for Lemonade 2026.44.1 with llama.cpp
-# b11580, the pin when it was gathered, not for every build. What is left below
-# is either a different open bug the old rows also masked, or a scenario no
-# Linux lane runs.
+# None of this covers serve-57 (`serve-lemonade-complex-registered-inference`).
+# It has no row. It failed in Strix Halo Ubuntu jobs of the Nightly workflow
+# both before and after #1150; those failures were not diagnosed when the
+# ROCMAI-898 rows were deleted, so whether it needs a row is not settled. What
+# is left below is either a different open bug the old rows also masked, or a
+# scenario no Linux lane runs.
 #
 # serve-09, serve-10 and serve-12 are `@merge-queue`, and no Linux GPU lane runs
 # a merge-queue scenario: `resolve` in tests/e2e-cucumber/src/expectation.rs
@@ -193,11 +188,6 @@ flaky = true
 # published (HTTP 403), and its llama.cpp build had no ROCm 7.14 asset (HTTP
 # 404), so every tier of the alignment failed and the CLI reverted to the pinned
 # ROCm 7.13 backend. That broke runtime-16, which is `@requires-os:windows`.
-# serve-06's row (ROCMAI-900) was deleted, so serve-06 waits the 2400s its own
-# `@serve-timeout` tag asks for. `serve_06_has_no_row_and_keeps_its_tag_timeout`
-# in tests/e2e-cucumber/src/expectation.rs fails if a row for it comes back;
-# `lemonade_alignment_row_applies_only_to_native_windows_with_lemonade` there
-# holds the runtime-16 row below.
 #
 # runtime-16's row (ROCMAI-899) went stale once and is live again. On the
 # 2026-11-18 Windows nightly, the first with Lemonade 2026.44.1 pinned, it
