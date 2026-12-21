@@ -307,7 +307,7 @@ async fn assert_install_ends_with_the_summary(world: &mut E2eWorld) {
         .rsplit_once(" for ")
         .unwrap_or_else(|| panic!("the summary names no target: `{installed}`"));
     assert!(
-        next.starts_with("  Next: run `rocm help`"),
+        next.starts_with("  Next step: run `rocm help`"),
         "the install's last line is not the next step:\n{output}"
     );
 

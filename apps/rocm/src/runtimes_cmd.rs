@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
         // a build date to a dated version, so a dated fixture would not break this.
         let summary = format!(
             "Installed ROCm SDK {} for {} (now the active runtime).\n\
-             \x20 Next: run `rocm help` to see how to use rocm-cli.\n",
+             \x20 Next step: run `rocm help` to see how to use rocm-cli.\n",
             therock::runtime_version_display(&manifest.version),
             manifest.family
         );

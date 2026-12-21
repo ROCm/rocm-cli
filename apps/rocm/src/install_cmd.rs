@@ -4,6 +4,10 @@
 
 //! `rocm install`: the command handler.
 //!
+//! For `install sdk` it also decides what a finished install prints: the whole
+//! report with `--verbose`, otherwise only the report's notices, and then the
+//! short summary that `finish_sdk_install` prints last.
+//!
 //! `sdk_install_request` lives here rather than in `chat.rs` so this module does
 //! not depend on `chat.rs`.
 

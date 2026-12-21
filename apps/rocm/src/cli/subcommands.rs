@@ -148,9 +148,10 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// resolved package list and the folders and manifest it wrote.
         ///
         /// Without it a finished install prints a short summary: the version
-        /// and GPU target installed, that it is now the active runtime, and
-        /// what to run next, after any notice about something the install did
-        /// to your machine. `--dry-run` always prints the whole plan, with or
+        /// and GPU family installed, that it is now the active runtime, and
+        /// what to run next. It comes after the install's other output, such as
+        /// an engine install and any notice about something the install did to
+        /// your machine. `--dry-run` always prints the whole plan, with or
         /// without this flag.
         #[arg(long)]
         verbose: bool,

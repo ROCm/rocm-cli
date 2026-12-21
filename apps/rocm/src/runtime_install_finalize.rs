@@ -1039,7 +1039,7 @@ fn render_sdk_install_success_on(finalized: &SdkInstallFinalization, is_wsl: boo
             therock::runtime_version_display(&finalized.sdk_version),
             finalized.family
         ))
-        .detail("Next", "run `rocm help` to see how to use rocm-cli.")
+        .detail("Next step", "run `rocm help` to see how to use rocm-cli.")
         .render(),
     );
     output
@@ -1779,7 +1779,7 @@ pub(crate) mod tests {
         };
         let rendered = render_sdk_install_success_on(&finalized, true);
         let summary = "Installed ROCm SDK 10.2.0 for gfx94X-dcgpu (now the active runtime).\n\
-                       \x20 Next: run `rocm help` to see how to use rocm-cli.\n";
+                       \x20 Next step: run `rocm help` to see how to use rocm-cli.\n";
         assert!(
             rendered.ends_with(summary),
             "the summary must be the last lines:\n{rendered}"

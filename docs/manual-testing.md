@@ -216,8 +216,8 @@ Expected result:
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
 - A finished install ends with two lines: `Installed ROCm SDK <version> for
-  <target> (now the active runtime).` and an indented ``Next: run `rocm help` ...``. The
-  version and target match the active runtime's row in `rocm runtimes list`,
+  <family> (now the active runtime).` and an indented ``Next step: run `rocm help` ...``.
+  The version and family match the active runtime's row in `rocm runtimes list`,
   and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
   printed. With `--verbose` it is printed, and the install still ends with those
   two lines.
