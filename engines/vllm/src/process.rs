@@ -2536,6 +2536,26 @@ mod tests {
         assert!(status.success(), "{status}");
         let recorded = crate::state::read_service_state(&state).expect("state");
         assert_eq!(recorded["status"], "stopped");
+
+        let log = dir.path().join("svc.log");
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; exit 0"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ") && lines[1].ends_with("exit status: 0"),
+            "{text}"
+        );
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
     }
 
     /// The exit status of a real process that runs `script` under `sh`.
