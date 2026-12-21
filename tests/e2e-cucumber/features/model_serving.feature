@@ -1712,10 +1712,11 @@ Feature: Model serving
   # installed vLLM binds, and a second snapshot taken last, just before the server
   # starts. The log is the one the service record names. It starts a real vLLM
   # server, so it is `@requires-gpu` and, like serve-90, runs at night
-  # (`@nightly`) on the vLLM GPU lanes rather than on every pull request. The text
-  # of the head is held by unit tests in `vllm_port_evidence.rs`, `port_sockets.rs`
-  # and `engines/vllm/src/process.rs`, including a launch through the real spawn
-  # path; this shows the lines reach the log a real engine writes.
+  # (`@nightly`) on the vLLM GPU lanes rather than on every pull request. Unit
+  # tests hold the text of the head (`vllm_port_evidence.rs`, `port_sockets.rs`,
+  # `engines/vllm/src/process.rs`) and that the CLI sets the handover variable
+  # (`spawn.rs`), but none runs the adapter's read of that variable. This shows
+  # the whole path: the lines reach the log a real engine writes.
   @id:serve-vllm-log-starts-with-the-port-evidence @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
   Scenario: serve-96 - A vLLM service log starts with what held the engine's port around its launch
     Given a managed runtime is active
