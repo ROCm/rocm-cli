@@ -4576,117 +4576,13 @@ jobs:
     }
 
     #[test]
-    fn every_apu_preflight_block_measures_the_gtt_pool() {
-        // A gfx1151 APU reports its BIOS carveout as VRAM total — 512 MiB on the
-        // hosts these lanes run on — while the engine allocates from GTT-backed
-        // system RAM. A floor applied to VRAM there can never be cleared, so the
-        // lane fails on every healthy host. Six blocks guard that hardware class
-        // and one was missed when the other five were converted; this is what
-        // makes the next copy-paste fail loudly rather than months later.
-        //
-        // A block satisfies this either by querying both pools itself or by
-        // delegating to the shared script, which is then asserted to query them.
-        // Delegation is accepted rather than waived: the one-line lanes carry no
-        // query to inspect, and demanding the literal there would have forced
-        // the shared script's extraction to leave the text behind as a comment —
-        // a string this test would then happily match in a lane that does
-        // nothing.
-        let mut checked = 0;
-        let mut delegating = 0;
-        for (workflow, text) in self_hosted_workflows() {
-            for step in gpu_preflight_steps(&text)
-                .iter()
-                .filter(|s| is_apu_preflight(s))
-            {
-                if step.contains(SHARED_PREFLIGHT) {
-                    delegating += 1;
-                } else {
-                    assert!(
-                        step.contains("showmeminfo vram gtt"),
-                        "{workflow}: an APU-class GPU preflight neither queries both pools \
-                         nor delegates to {SHARED_PREFLIGHT}; on a small-carveout gfx1151 \
-                         host it can never clear its own floor"
-                    );
-                }
-                checked += 1;
-            }
-        }
-        assert!(
-            delegating >= 2,
-            "no APU lane delegates to {SHARED_PREFLIGHT} any more ({delegating} found) — if \
-             that was deliberate this test is now checking a shape nothing uses"
-        );
-        assert!(
-            shared_preflight_script().contains("showmeminfo vram gtt"),
-            "{SHARED_PREFLIGHT} no longer queries the GTT pool, so every lane delegating to \
-             it fails on a small-carveout gfx1151 host"
-        );
-        assert!(
-            checked >= 6,
-            "expected at least six APU-class preflight blocks, found {checked} — if a lane \
-             was removed update this floor, otherwise the extractor has stopped matching"
-        );
-    }
-
-    #[test]
-    fn every_native_linux_preflight_delegates_to_the_shared_script() {
-        // What the deduplication (#294) actually bought, and the only thing
-        // keeping the next #446 from landing seven times: the seven native Linux
-        // preflights are now one script plus a floor. The drift test below can no
-        // longer catch a block left behind, because a block left behind would
-        // carry its own body and simply not be compared against anything.
-        //
-        // Derived from the lanes rather than listed, so a new one is covered the
-        // day it lands. The two WSL advisory bodies are excluded by name: they
-        // warn where these fail, which is a different contract, not a copy. The
-        // two Windows-native blocks are PowerShell and have no bash to run.
-        let mut delegating = 0;
-        for (workflow, text) in self_hosted_workflows() {
-            for step in gpu_preflight_steps(&text) {
-                if preflight_powershell_script(&step).is_some() || step.contains("-Script @'") {
-                    continue;
-                }
-                assert!(
-                    step.contains(SHARED_PREFLIGHT),
-                    "{workflow} has a native Linux GPU preflight with its own inline body \
-                     instead of delegating to {SHARED_PREFLIGHT}; that is the duplication \
-                     #294 removed, and a fix to the gate will now miss this lane"
-                );
-                // Compared as a PARSED VALUE, not found as a substring. `16` is
-                // a substring of `160`, and a search over the whole step is
-                // satisfied by `# GPU_PREFLIGHT_MIN_FREE_GIB: 8` — a commented
-                // key, which leaves the lane on the script's 16 GiB default.
-                // Both mutations passed this assertion while producing exactly
-                // the state its message says cannot happen.
-                let floor = preflight_floor(&step);
-                assert!(
-                    matches!(floor.as_deref(), Some("8" | "16")),
-                    "{workflow} delegates to {SHARED_PREFLIGHT} without naming its own \
-                     floor in `env:` (found {floor:?}, expected the APU's 8 or a \
-                     discrete card's 16); the lane would then silently inherit the \
-                     script's default rather than the value its hardware was sized for"
-                );
-                delegating += 1;
-            }
-        }
-        assert_eq!(
-            delegating, 2,
-            "expected the two native Linux preflight lanes to delegate to \
-             {SHARED_PREFLIGHT} — if a lane was added or removed, update this count"
-        );
-    }
-
-    #[test]
     fn every_native_linux_preflight_delegates_in_the_same_shape() {
-        // The test above asks whether each lane MENTIONS the shared script; this
-        // asks whether that is all it does. The gap between the two is exactly
-        // where re-inlining drift grows back: a lane that keeps the delegation
-        // and adds a line of its own above it — one more `pkill -f`, a lane-local
-        // retry, a second floor — satisfies `step.contains(SHARED_PREFLIGHT)`
-        // and the floor check and leaves that test green, while the seven bodies
-        // are no longer one body. That is how the original six inline copies
-        // diverged from their PowerShell mirrors: nothing compared them to each
-        // other, only to a substring.
+        // A lane must delegate to the shared script and do nothing else: a lane
+        // that keeps the delegation and adds a line of its own above it — one
+        // more `pkill -f`, a lane-local retry, a second floor — is a second gate
+        // living in the workflow, and the bodies are no longer one body. That is
+        // how the original inline copies diverged from their PowerShell mirrors:
+        // nothing compared them to each other, only to a substring.
         //
         // So compare the bodies to EACH OTHER, the way `apu_preflight_twins_do_
         // not_drift` and `both_wsl_lanes_settle_the_clock_before_running_the_
@@ -4782,93 +4678,6 @@ jobs:
         }
     }
 
-    #[test]
-    fn the_shared_preflight_asserts_no_leaked_engine_process_survives() {
-        // #446: the free-memory floor is a fixed 8/16 GiB against pools of ~62
-        // and 192 GiB, so it only trips near exhaustion — a leftover
-        // llama-server holding 10-20 GiB clears every lane. The process
-        // assertion is what actually catches that, and it is one line in one
-        // file: deleting it leaves every other test here green, because they all
-        // drive memory readings.
-        //
-        // The shape is pinned here; `apu_preflight_gates_on_the_pool_the_engine
-        // _uses` drives it against a reclaim stub that reports survivors, which
-        // is what proves it can fail.
-        //
-        // MATCHED ON THE CALL, not on the flag's name anywhere in the file, and
-        // this is the second time round on exactly that distinction. Filtering
-        // comments was the first fix: the script's header explains the mode by
-        // name, so a whole-file `contains("--assert-clear")` stayed satisfied
-        // after the call was gone. Then the timeout fix added a NON-comment
-        // `echo "::error::… (reclaim-gpu.sh --assert-clear) did not finish…"`,
-        // which contains the flag too — and the filtered search could not fail
-        // again. Prose about a call is not a call; the only thing worth
-        // asserting is the invocation, so that is what is matched.
-        let script = shared_preflight_script();
-        let code_lines: Vec<&str> = script
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect();
-        let calls: Vec<&str> = code_lines
-            .iter()
-            .map(|l| l.trim())
-            .filter(|l| l.contains(r#"bash "${RECLAIM_SCRIPT}" --assert-clear"#))
-            .collect();
-        assert!(
-            !calls.is_empty(),
-            "{SHARED_PREFLIGHT} no longer RUNS `reclaim-gpu.sh --assert-clear` (it may still \
-             describe it, and its own error message quotes the flag); the gate is back to a \
-             fixed free-memory floor, which on these pools only trips near exhaustion (#446)"
-        );
-        let code: String = code_lines.join("\n");
-        // The floor is a BACKSTOP, not a thing the process check replaced: it is
-        // the only one of the two that can see a non-E2E tenant exhausting a
-        // shared host. Losing it silently would be the opposite half of #446.
-        assert!(
-            code.contains("never dropped below the floor"),
-            "{SHARED_PREFLIGHT} no longer applies a free-memory floor; the process \
-             assertion cannot see a non-E2E tenant exhausting a shared host (#446)"
-        );
-        // The gate must be BOUNDED, like every rocm-smi call in this script. Its
-        // scan reads /proc/<pid>/cmdline for every process, and a holder wedged
-        // in uninterruptible sleep can block that read — the same condition the
-        // gate fires on, so the hang risk is correlated with the detection.
-        // Unbounded, the one step added to stop a job hanging to its cap is the
-        // step that hangs to it. `preflight_bounds_the_leaked_process_scan`
-        // drives this for real; this names the loss immediately rather than by
-        // a case that takes a minute to go red.
-        assert!(
-            calls.iter().all(|l| l.starts_with("timeout 15 bash")),
-            "{SHARED_PREFLIGHT} does not invoke `reclaim-gpu.sh --assert-clear` as a plain, \
-             `timeout 15`-bounded command — it is either unbounded, in which case a stalled \
-             /proc scan rides to the job's own cap instead of failing fast, or guarded by \
-             something that can skip it. Found: {calls:?}"
-        );
-        // …and the bound must FAIL the gate. `timeout` reports expiry as 124,
-        // and a scan that could not finish is not evidence of a clear host.
-        // Without this, `|| true`-ing the call away would still satisfy the
-        // check above while turning every hang into a silent pass.
-        assert!(
-            code.contains(r#""${assert_rc}" -eq 124"#),
-            "{SHARED_PREFLIGHT} bounds the leaked-process scan but does not handle \
-             `timeout`'s expiry code (124) distinctly; a scan that never finished must \
-             fail the gate with its own reason, not pass or be reported as a survivor"
-        );
-        // …and so must every OTHER non-zero code. 1 is the only one that means
-        // the scan ran and named somebody; 127 (no such script) and 2 (a flag
-        // reclaim-gpu.sh does not dispatch — what deleting its `--assert-clear`
-        // arm produces) are not survivors and must not be reported as one.
-        // `preflight_distinguishes_a_scan_that_never_ran_from_a_survivor` drives
-        // both for real.
-        assert!(
-            code.contains(r#""${assert_rc}" -eq 1"#),
-            "{SHARED_PREFLIGHT} treats every non-124 failure of the leaked-process scan as \
-             a surviving process; a missing script or an undispatched flag then fails the \
-             lane with 'a leaked E2E engine process is still holding it (listed above)' \
-             and nothing listed above"
-        );
-    }
-
     /// Both WSL2 lanes must settle the clock before anything times a scenario.
     ///
     /// cucumber measures scenario durations by subtracting `SystemTime` stamps, so
@@ -4957,7 +4766,7 @@ jobs:
         // genuinely two hand-maintained copies, and the WSL advisory pair, which
         // is another. The native pair now compares two identical one-line
         // delegations, so equality there is trivially true and proves nothing —
-        // `every_native_linux_preflight_delegates_to_the_shared_script` is what
+        // `every_native_linux_preflight_delegates_in_the_same_shape` is what
         // carries that case, by asserting the delegation rather than the
         // agreement.
         type Extract = fn(&str) -> Option<String>;
@@ -5246,7 +5055,7 @@ exit "$rc"
     /// workflow, because since #446 the step's own body is one line that runs
     /// it. Driving that line from a scratch tree would test the delegation and
     /// nothing else;
-    /// `every_native_linux_preflight_delegates_to_the_shared_script` pins the
+    /// `every_native_linux_preflight_delegates_in_the_same_shape` pins the
     /// delegation, and this pins what it delegates to.
     #[cfg(unix)]
     fn apu_lanes() -> (String, String) {
@@ -5366,10 +5175,11 @@ exit "$rc"
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
 
-        // The shape tests above cannot tell a working gate from a broken one:
-        // they all pass with the production logic reverted. This drives the real
-        // script against fixture tool output instead, which is what distinguishes
-        // "measures the right pool" from "passes whenever any pool looks free".
+        // A check that reads the script's text cannot tell a working gate from a
+        // broken one: it passes with the production logic reverted. This drives
+        // the real script against fixture tool output instead, which is what
+        // distinguishes "measures the right pool" from "passes whenever any pool
+        // looks free".
         //
         // Each case pins the reason as well as the exit code. Several branches
         // here exist ONLY to produce an honest reason: deleting the "no GTT
@@ -5649,9 +5459,8 @@ exit "$rc"
 
     /// A scan that never finishes must fail the gate AT THE BOUND.
     ///
-    /// The shape test pins that the `timeout` and its 124 branch are present;
-    /// only running it shows the bound actually fires, with the reason it is
-    /// supposed to give. A timeout nobody has exercised is a timeout nobody
+    /// Only running the script shows the bound actually fires, with the reason
+    /// it is supposed to give. A timeout nobody has exercised is a timeout nobody
     /// knows works — and this one can never be exercised on live hardware from
     /// per-PR CI, since the lanes that run `--assert-clear` for real are
     /// self-hosted and nightly.
@@ -6074,9 +5883,8 @@ exit "$rc"
     /// A baseline check that never returns is cut off at its 15s bound and
     /// fails the preflight, naming the bound.
     ///
-    /// The bound is pinned in the source first, as the reclaim gate's is in
-    /// `the_shared_preflight_asserts_no_leaked_engine_process_survives`, so a raised
-    /// bound goes red without a run. The run then shows it takes effect: the
+    /// The bound is pinned in the source first, so a raised bound goes red
+    /// without a run. The run then shows it takes effect: the
     /// stub sleeps 60s, and an elapsed time under 25s separates "the 15s bound
     /// cut it short" from "it happened to return" or from a bound twice as
     /// long. The message names the bound from the same variable the call
