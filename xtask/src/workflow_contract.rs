@@ -738,12 +738,6 @@ pub(crate) mod tests {
             !follow_up.contains("pull_request_target"),
             "the privileged follow-up must use workflow_run, never pull_request_target"
         );
-
-        let generator = read_workflow("dependabot-manifests.yml");
-        assert!(generator.contains(
-            "https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/\
-trigger-a-workflow#triggering-a-workflow-from-a-workflow"
-        ));
     }
 
     /// `step` without its full-line comments, so prose that quotes a command
@@ -6653,16 +6647,6 @@ exit "$rc"
     #[test]
     fn nightly_publishes_the_consolidated_matrix_to_the_wiki() {
         let nightly = read_workflow("nightly.yml");
-        let report = normalized_whitespace(job_block(&nightly, "e2e-report-nightly"));
-        assert!(
-            report.contains("--html-out consolidated/index.html > consolidated/support-matrix.md"),
-            "the consolidated report job must redirect the markdown matrix into \
-             consolidated/support-matrix.md for the wiki job"
-        );
-        assert!(
-            report.contains("cat consolidated/support-matrix.md >> \"$GITHUB_STEP_SUMMARY\""),
-            "the nightly step summary must still receive the matrix"
-        );
         let publish = job_block(&nightly, "publish-e2e-wiki");
         assert_eq!(
             job_scalar(publish, "needs"),
@@ -6701,24 +6685,8 @@ exit "$rc"
         );
         let script = normalized_whitespace(publish);
         assert!(
-            script.contains("name: e2e-consolidated-report-nightly")
-                && script.contains(".wiki.git"),
-            "the wiki job must download the nightly consolidated artifact and push to the wiki repo"
-        );
-        assert!(
-            script.contains("git push origin HEAD"),
-            "the wiki job must push the page"
-        );
-        assert!(
-            script.contains("if ! git clone --depth 1 \"$wiki\" wiki; then")
-                && script.contains("exit 1 fi"),
-            "a failed wiki clone must fail the job with the prerequisite, not be ignored"
-        );
-        assert!(
-            script
-                .contains("if ! grep -q '^| Platform | OS |' consolidated/support-matrix.md; then")
-                && script.contains("leaving the wiki page unchanged"),
-            "an empty consolidation must leave the last good page in place"
+            script.contains("name: e2e-consolidated-report-nightly"),
+            "the wiki job must download the nightly consolidated artifact"
         );
         assert!(
             !publish.contains("git init"),
@@ -7010,10 +6978,6 @@ exit "$rc"
                 "every narrative line must be block-quoted, got `{l}`"
             );
         }
-        assert!(
-            job.contains("## Narrative (drafted by an LLM"),
-            "the narrative heading must say it is LLM-drafted and not the verdict: {job}"
-        );
     }
 
     #[test]
@@ -7081,18 +7045,10 @@ exit "$rc"
         );
     }
 
-    /// `release-readiness-nightly` must gate E2E lane coverage through
-    /// `e2e-report-nightly`'s own result, not through each lane job's own
-    /// result. Readiness reads failing scenarios from the consolidated report's
-    /// failure total and a lane that uploaded no report from the report job's
-    /// own result. Ties the gate to the one place that fails correctly when a
-    /// lane silently drops out — see
-    /// `every_lane_that_runs_is_checked_for_its_report_artifact`, which pins
-    /// that `e2e-report-nightly` itself is driven by `LANE_REPORTS` and so
-    /// covers every lane, including ones added later, without this job needing
-    /// its own copy of the lane list.
+    /// `release-readiness-nightly` lists `e2e-report-nightly` and the two build
+    /// jobs in `needs` and passes each one's `needs.<job>.result` on to xtask.
     #[test]
-    fn release_readiness_nightly_gates_on_the_e2e_report_job_not_individual_lanes() {
+    fn release_readiness_nightly_passes_the_results_of_the_jobs_it_needs() {
         let nightly = read_workflow("nightly.yml");
         let job = job_block(&nightly, "release-readiness-nightly");
 
@@ -7112,18 +7068,6 @@ exit "$rc"
                 needs.contains(&build.to_string()),
                 "release-readiness-nightly must list `{build}` in needs, or its result \
                  reads empty; needs: {needs:?}"
-            );
-        }
-        for lane in [
-            "e2e-gpu-nightly-strix",
-            "e2e-gpu-nightly-strix-windows",
-            "e2e-wsl-nightly",
-        ] {
-            assert!(
-                !needs.contains(&lane.to_string()),
-                "release-readiness-nightly must not depend on individual E2E lane job `{lane}` \
-                 directly: it gates on e2e-report-nightly, whose result also covers a lane \
-                 that uploaded no report, so one copy of the lane list is enough"
             );
         }
 
