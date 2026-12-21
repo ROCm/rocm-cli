@@ -1754,6 +1754,8 @@ pub(crate) mod tests {
             on_wsl.contains("warning: ROCm SDK 10.2.0 on WSL2"),
             "{on_wsl}"
         );
+        // Pins the wording only; `sdk_install_finalization_activates_runtime_and_setup_root`
+        // in `runtimes_cmd.rs` proves the runtime really became the active one.
         assert!(
             on_wsl.contains("Installed ROCm SDK 10.2.0 for gfx94X-dcgpu (now the active runtime)."),
             "the warning rides on a report that says what became active:\n{on_wsl}"

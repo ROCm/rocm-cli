@@ -129,11 +129,12 @@ pub(crate) struct SdkInstallResult {
     pub output: String,
     /// The lines of `output` a finished install prints even without
     /// `--verbose`: what the install did that the summary alone would not tell
-    /// the user. That is either something they asked for and would want
-    /// confirmed (a torch kept because they set the opt-out) or something they
-    /// did not ask for (links made for WSL, a disk-space warning). Everything
-    /// else in `output` is the install's metadata. Empty for a plan, which
-    /// prints all of `output`.
+    /// the user. That is what an option they set did to the install, kept or
+    /// not (a torch kept because they set the opt-out, or the note that a
+    /// recreated environment discarded it), or something they did not ask for
+    /// (links made for WSL, a disk-space warning). Everything else in `output`
+    /// is the install's metadata. Empty for a plan, which prints all of
+    /// `output`.
     pub notices: String,
     pub mutated: bool,
     /// Set only on a dry run: why a real install of this same request would be

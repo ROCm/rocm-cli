@@ -346,6 +346,7 @@ async fn assert_install_output_leaves_out_the_plan(world: &mut E2eWorld) {
         "python_wheel_tag:",
         "package_specs:",
         "package_policy:",
+        "python_executable:",
         "site_packages:",
         "manifest:",
     ] {
