@@ -873,6 +873,14 @@ fn report_runtime_librocdxg_link(
     );
 }
 
+/// The disk-space warning is a notice: something the install found about the
+/// machine that the summary alone would not tell the user, so it goes to the
+/// default output as well as the full report.
+fn write_tarball_space_notice(output: &mut String, notices: &mut String, warning: &str) {
+    let _ = writeln!(output, "  {warning}");
+    let _ = writeln!(notices, "  {warning}");
+}
+
 fn write_librocdxg_notices(output: &mut String, notices: &mut String, lines: Vec<String>) {
     write_librocdxg_report(output, lines.clone());
     write_librocdxg_report(notices, lines);
@@ -1117,8 +1125,7 @@ fn install_tarball_runtime(
     prepare_tarball_install_root(paths, &install_root)?;
 
     if let Some(warning) = preflight_tarball_space(&artifact.url, &cache_path, &install_root)? {
-        let _ = writeln!(output, "  {warning}");
-        let _ = writeln!(notices, "  {warning}");
+        write_tarball_space_notice(&mut output, &mut notices, &warning);
     }
 
     let download_label = format!("Downloading {}…", artifact.file_name);
@@ -1327,6 +1334,17 @@ mod tests {
             "no target".to_owned(),
         );
         assert_eq!(refused.report(false), refused.output);
+    }
+
+    /// A tarball install's disk-space warning reaches the default output as
+    /// well as the full report.
+    #[test]
+    fn the_tarball_space_warning_is_written_to_the_report_and_to_the_notices() {
+        let (mut output, mut notices) = (String::new(), String::new());
+        write_tarball_space_notice(&mut output, &mut notices, "warning: low disk space");
+        let line = "  warning: low disk space\n";
+        assert_eq!(output, line);
+        assert_eq!(notices, line);
     }
 
     /// What the WSL link step did to the user's machine is a notice: it reaches
