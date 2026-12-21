@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `serve-90` in `model_serving.feature`: the vLLM server the CLI
-//! started runs inside the managed TheRock runtime.
+//! Steps for `serve-90` and `serve-96` in `model_serving.feature`: the vLLM server
+//! the CLI started runs inside the managed TheRock runtime, and its service log
+//! starts with the socket snapshots rocm took around the launch.
 //!
 //! The scenario takes the server from `rocm services list --json`, the way a
 //! user would: the service record names the engine's state file, and the state
@@ -19,6 +20,7 @@
 use std::path::Path;
 
 use cucumber::then;
+use e2e_cucumber::vllm_port_evidence::check_port_evidence_head;
 use e2e_cucumber::vllm_server_env::{
     MATH_MODULES, RecordedRuntime, check_loaded_modules, check_managed_env, loaded_modules,
     managed_module_roots, parse_environ, recorded_runtime, sibling_sdk_dirs,
@@ -27,9 +29,9 @@ use serde_json::Value;
 
 use crate::E2eWorld;
 
-/// The runtime the engine recorded for the vLLM service this scenario started,
-/// read from the state file its service record names.
-fn served_runtime(world: &E2eWorld) -> RecordedRuntime {
+/// The service record of the vLLM service this scenario started, as
+/// `rocm services list --json` prints it.
+fn served_vllm_record(world: &E2eWorld) -> Value {
     let model = world.model_name.clone().unwrap_or_default().to_lowercase();
     assert!(
         !model.is_empty(),
@@ -53,6 +55,13 @@ fn served_runtime(world: &E2eWorld) -> RecordedRuntime {
         .unwrap_or_else(|| {
             panic!("`rocm services list --json` lists no vLLM service for {model}:\n{stdout}")
         });
+    record.clone()
+}
+
+/// The runtime the engine recorded for the vLLM service this scenario started,
+/// read from the state file its service record names.
+fn served_runtime(world: &E2eWorld) -> RecordedRuntime {
+    let record = served_vllm_record(world);
     let state_path = record
         .get("engine_state_path")
         .and_then(Value::as_str)
@@ -104,4 +113,17 @@ async fn vllm_server_loaded_the_managed_libraries(world: &mut E2eWorld) {
             runtime.pid
         )
     });
+}
+
+#[then("the vLLM service log starts with the socket snapshots rocm took around the launch")]
+async fn vllm_log_starts_with_the_port_evidence(world: &mut E2eWorld) {
+    let record = served_vllm_record(world);
+    let log_path = record
+        .get("log_path")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("the service record names no log_path:\n{record}"));
+    let log = std::fs::read_to_string(log_path)
+        .unwrap_or_else(|e| panic!("cannot read the service log {log_path}: {e}"));
+    check_port_evidence_head(&log)
+        .unwrap_or_else(|why| panic!("the service log {log_path} has no port evidence: {why}"));
 }

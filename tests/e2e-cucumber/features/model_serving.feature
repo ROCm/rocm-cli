@@ -1704,3 +1704,20 @@ Feature: Model serving
     Then serving is refused before any engine starts
     And the user is told no port in that window is free
     And no local server was recorded
+
+  # #1419: a vLLM engine that fails to bind its port left nothing to show what held
+  # it. On a Linux first launch the service log, which `rocm services logs` and
+  # `rocm serve --verbose` print, now starts with lines beginning `rocm: `: the
+  # CLI's snapshot of the sockets on the engine's port, one line on how the
+  # installed vLLM binds, and a second snapshot taken last, just before the server
+  # starts. The log is the one the service record names. It starts a real vLLM
+  # server, so it is `@requires-gpu` and, like serve-90, runs at night
+  # (`@nightly`) on the vLLM GPU lanes rather than on every pull request. The text
+  # of the head is held by unit tests in `vllm_port_evidence.rs`, `port_sockets.rs`
+  # and `engines/vllm/src/process.rs`, including a launch through the real spawn
+  # path; this shows the lines reach the log a real engine writes.
+  @id:serve-vllm-log-starts-with-the-port-evidence @requires-gpu @requires-engine:vllm @requires-os:linux @nightly
+  Scenario: serve-96 - A vLLM service log starts with what held the engine's port around its launch
+    Given a managed runtime is active
+    And a model is being served on GPU
+    Then the vLLM service log starts with the socket snapshots rocm took around the launch
