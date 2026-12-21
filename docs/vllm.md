@@ -22,15 +22,15 @@ runtime check, download, or launch; `rocm engines list` shows the same decision
 as `runtime: unsupported_native_windows`. Use WSL or Linux for vLLM ROCm
 serving, or the Lemonade engine (`--engine lemonade`). No CPU fallback is used.
 
-The `rocm dash` serve wizard honours the same decision rather than offering a
+The `rocm dash` serve wizard honors the same decision instead of offering a
 choice the launch would then refuse. Its model picker marks a recipe this host
 cannot serve, sorts it below the servable ones, and names the reason instead of
-a preferred engine; choosing one explains why rather than staging a launch. Its
+a preferred engine; choosing one explains why instead of staging a launch. Its
 Engine field still lists every engine, but a gated one shows `unavailable: …`
 and Launch refuses with the same WSL-or-Linux guidance. Which recipes those are
 is not read off the catalog's `preferred_engines`: the wizard asks the same
-resolver `rocm serve` uses, so a recipe listing `aim` then `vllm` — which falls
-past both on native Windows and lands on Lemonade — stays available.
+resolver `rocm serve` uses, so a recipe listing `aim` then `vllm` (which falls
+past both on native Windows and lands on Lemonade) stays available.
 
 That verdict is taken once, when the dash starts. The host's OS cannot change
 under it, but a configured `default_engine` can: setting one from the dash's
@@ -209,8 +209,8 @@ can be a build for another ROCm line when one index serves two lines in one
 series. When the build that discovery finds names another ROCm line, the
 installer excludes that exact build (`vllm==<series>.*,!=<version>+<local>`)
 and asks again, until it finds a build for the SDK's own line. A build found
-that way whose local version names no ROCm line (a plain, `+cpu` or git-only
-build) is refused rather than installed. The install output notes the builds it
+that way whose local version names no ROCm line (a plain, `+cpu`, or git-only
+build) is refused instead of installed. The install output notes the builds it
 skipped. Past a fixed number of exclusions it stops, and the error still names
 the cross-line build. When nothing for the SDK's line is left in the series,
 the error lists the builds it excluded, followed by `uv`'s own error.
@@ -710,15 +710,15 @@ For conditional remediation, run `rocm diagnose --symptom '<symptom>'`.
 
 ### What `rocm diagnose` needs to see
 
-`_C` is the ordinary name for a compiled extension across the PyTorch ecosystem
-— torchvision, xformers, bitsandbytes, apex, detectron2 and mmcv all ship one,
+`_C` is the ordinary name for a compiled extension across the PyTorch ecosystem:
+torchvision, xformers, bitsandbytes, apex, detectron2, and mmcv all ship one,
 and all raise the same `AttributeError: '_OpNamespace' '_C' object has no
 attribute '...'` when theirs fails to load. `rocm diagnose` therefore scores that
 line only when the text also identifies vLLM: the word `vllm`, vLLM's
 `EngineCore` process prefix, or one of its own extension names (`_rocm_C`,
 `_moe_C`, `_C_cache_ops`, `_C_stable_libtorch`). A real log line carries one of
-those — the error arrives as
-`(EngineCore pid=629513) ERROR ... AttributeError: '_OpNamespace' '_C' ...` — and
+those (the error arrives as
+`(EngineCore pid=629513) ERROR ... AttributeError: '_OpNamespace' '_C' ...`), and
 so does the command the startup hint prints. A bare `AttributeError` line copied
 out on its own does not: paste the surrounding log lines with it, or run the
 command the startup failure printed.
@@ -768,7 +768,7 @@ the wait. The wrapper marker covers any engine core death, not only a GPU fault.
 The engine's wait stops within its 500 ms poll of the line (a wrapper alone one
 poll later), then tears down the server and records the failure. `rocm serve
 --wait` checks that the server is still running on every poll too, so its own
-failure follows on its next poll rather than up to a further readiness pass.
+failure follows on its next poll instead of up to a further readiness pass.
 
 When the launch failed to become ready, `rocm serve` adds a note quoting that
 line, saying the server cannot recover so a longer wait or readiness timeout will
@@ -786,7 +786,7 @@ The deployment summary that `rocm serve` prints for a launch that is not ready
 carries the note in place of its generic "may still be loading" explanation,
 which tells the user the server may recover: a launch whose log says what it died
 of is not still loading. Its heading and `status` row say so too, reading
-`Deployment summary (failed to start)` and `failed to start` rather than
+`Deployment summary (failed to start)` and `failed to start` instead of
 `not ready yet` and `starting`. This holds for the memory note too. A `--wait` on a
 server an earlier `rocm serve` launched names no cause when it dies, because the
 note is attributed only to the invocation that launched the process.
@@ -805,7 +805,7 @@ passed, so 3 of 4 in all) and two of two passed with
 `--gpu-memory-utilization 0.3`. This is the report that [APUs whose GPU shares
 system memory](#apus-whose-gpu-shares-system-memory) turns into a default. The
 cause is not established; it is thought to be
-in the runtime's memory mapping or the torch/HIP build, not in rocm-cli.
+in the runtime's memory mapping or the torch/HIP build, not in ROCm CLI.
 
 The `GPU stall detected`, `HSA_STATUS_ERROR_` and `illegal memory access` lines are
 also among the markers that end `rocm serve`'s readiness wait early (see [Fatal engine errors during startup](#fatal-engine-errors-during-startup)),

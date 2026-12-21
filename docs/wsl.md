@@ -96,7 +96,7 @@ installed yet.
 
 - **Verify on the root-owned copy:** Do not skip the `sha256sum -c` check,
   because `apt install` runs the package's maintainer scripts as root, and run
-  it on the root-owned copy rather than on a file in `/tmp` that another user
+  it on the root-owned copy instead of on a file in `/tmp` that another user
   could swap after it is checked.
 - **Stop on first failure and clean up:** Each command in the chain runs only
   if the previous one succeeded, so a failed download stops before the check
@@ -198,7 +198,7 @@ the GPU at about 20 MiB/s, where 10.1.0 on the same host managed at least severa
 hundred MiB/s.
 Loading a large model, which is mostly such copies, can then take far longer than
 usual, and `rocm serve` stays not-ready while its server is still loading. The
-slowdown is in the runtime rather than in `rocm-cli`; it is tracked in
+slowdown is in the runtime instead of in ROCm CLI; it is tracked in
 [issue 1143](https://github.com/ROCm/rocm-cli/issues/1143). Other GPUs and newer
 10.2.x builds have not been measured.
 
