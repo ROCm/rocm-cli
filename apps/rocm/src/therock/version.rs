@@ -2,11 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Version grammar for TheRock runtimes: the strict gate an install is routed
-//! on ([`parse_version`]), the PEP 440 ordering used to pick the newest build
-//! ([`compare_version_strings`], [`version_relation`]), the host-version
-//! reader, and the build-date helpers behind `--build-date` and the version
-//! display.
+//! Version grammar for TheRock runtimes: the reader a user's pin is routed and
+//! matched on ([`parse_version_pin`], [`is_stable_release_in_line`]), the strict
+//! grammar for a published build string ([`parse_version`]), the PEP 440
+//! ordering used to pick the newest build ([`compare_version_strings`],
+//! [`version_relation`]), the host-version reader, and the build-date helpers
+//! behind `--build-date` and the version display.
+//!
+//! The pin reader and the ordering share one parser
+//! ([`parse_version_for_ordering`]) on purpose: a pin and the index strings it
+//! is matched against are read by the same grammar, so the two cannot disagree
+//! about one string — the self-contradiction the rest of this module's parsers
+//! are arranged to avoid.
 //!
 //! A leaf of the `therock` module: nothing here depends on the rest of it.
 
@@ -24,16 +31,39 @@ pub(super) struct ParsedVersion {
     pub(super) stage: VersionStage,
 }
 
+/// What [`parse_version_pin`] reads out of a `--version` pin: the parts the
+/// install routing decides on, plus whether the pin names a whole release line
+/// rather than one build.
+#[derive(Debug, Clone)]
+pub(super) struct ParsedVersionPin {
+    /// The major the layout is chosen by.
+    pub(super) major: u32,
+    /// Where the pin sits in its release, so a prerelease pin is not mistaken
+    /// for a stable release pin.
+    pub(super) stage: VersionStage,
+    /// `Some([major, minor])` when the pin is written as a bare `major.minor`
+    /// and nothing else — `10.1`, not `10.1.0` and not `10.1.0a20260823`.
+    ///
+    /// Read from the pin *as the user typed it*, never from
+    /// [`VersionOrderKey::release`]: that vector has its trailing zeros
+    /// stripped, so `10.1.0` and `10.1` collapse onto the same `[10, 1]`. An
+    /// exact `10.1.0` pin would then be treated as a line and match `10.1.2`,
+    /// which is the opposite of what the user asked for.
+    pub(super) release_line: Option<[u64; 2]>,
+}
+
 /// A version's position in the PEP 440 order, as produced by
 /// [`parse_version_for_ordering`].
 ///
 /// Separate from [`ParsedVersion`] because the two answer different questions.
 /// `ParsedVersion` is what [`parse_version`]'s strict grammar gate yields, and
 /// is never compared: the PyTorch stack matchers read its `major`, `minor` and
-/// `stage`, and the layout selection its `major`. This one exists only to be
-/// compared, so its release segment is a vector. Callers do not build or edit
-/// one; only `release` and `stage` are `pub(super)`, because the property
-/// tests read them.
+/// `stage`. This one exists only to be compared, so its release segment is a
+/// vector — and it is also what [`parse_version_pin`] reads a user's pin
+/// through, so the pin an install is routed on and the index strings it is
+/// matched against go through one grammar. Callers do not build or edit one;
+/// only `release` and `stage` are `pub(super)`, because the property tests read
+/// them.
 ///
 /// Field order is the comparison order, and it is PEP 440's: release segment
 /// first, then stage, then the stage's number.
@@ -54,9 +84,10 @@ pub(super) struct VersionOrderKey {
 /// release, and finally any post-release of that final release.
 ///
 /// [`parse_version`] only ever yields `Alpha`, `Rc` or `Stable` — it is the
-/// strict grammar gate for "a version shape this tool will route an install
-/// on", not an ordering parser. The remaining variants come from
-/// [`parse_version_for_ordering`].
+/// strict grammar gate for "a published build string this tool recognises", not
+/// an ordering parser. The remaining variants come from
+/// [`parse_version_for_ordering`], and so from [`parse_version_pin`], which
+/// reads a user's pin through it.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum VersionStage {
     Dev,
@@ -307,6 +338,17 @@ fn parse_version_stage(suffix: &str) -> Option<(VersionStage, u64)> {
     None
 }
 
+/// Strict `major.minor.patch[rcN|aN]` grammar for a *published build string* —
+/// an entry in a package index, a tarball file name, a recorded runtime
+/// version.
+///
+/// All three components are required and the patch is parsed only to be
+/// validated; nothing reads it. That strictness is right for a string a
+/// publisher produced, where a missing component means the string is not a
+/// build name at all. It is wrong for a string a *user* typed, which is why a
+/// `--version` pin goes through [`parse_version_pin`] instead: `10.1` is a
+/// perfectly ordinary way to ask for a release line, and rejecting it here used
+/// to send that request to the layout that provably cannot serve it.
 pub(super) fn parse_version(value: &str) -> Option<ParsedVersion> {
     let value = value.split('+').next().unwrap_or(value);
     let mut parts = value.splitn(3, '.');
@@ -342,6 +384,84 @@ pub(super) fn parse_version(value: &str) -> Option<ParsedVersion> {
         minor,
         stage,
     })
+}
+
+/// Read a user's `--version` pin: the major its install is routed by, the stage
+/// that says whether it names a release or a prerelease, and whether it names a
+/// whole release line.
+///
+/// Built on [`parse_version_for_ordering`] rather than on [`parse_version`], and
+/// not on a third grammar of its own. Two things follow, and both are the point:
+///
+/// * Every shape the index publishes is a shape a pin may name. A pin is only
+///   useful if some published string matches it, and those strings are ordered
+///   by [`parse_version_for_ordering`]; a pin grammar that read fewer of them
+///   could route an install away from the index that holds its build. `10.1`
+///   did exactly that — [`parse_version`] requires three components, so a
+///   two-component pin was unreadable, and an unreadable pin is routed as the
+///   earlier layout (see `layout_serving` in `source.rs`), which publishes no
+///   ROCm 10 at all.
+/// * The two sides of a match agree. The pin and the candidate it is compared
+///   against are read by one parser, so neither can be a version the other
+///   cannot see.
+///
+/// An unreadable pin is still `None`, and still means "nothing can be said
+/// about where this lives". A major too large for a `u32` is unreadable for the
+/// same reason it was before: the layout constants it is compared against are
+/// `u32`.
+pub(super) fn parse_version_pin(value: &str) -> Option<ParsedVersionPin> {
+    let key = parse_version_for_ordering(value)?;
+    // `10.0.0` strips to a `[10]` release and `0.0.0` to an empty one, so the
+    // major is the first component the segment still has and an absent one is
+    // the zero that was stripped.
+    let major = u32::try_from(key.release.first().copied().unwrap_or(0)).ok()?;
+    Some(ParsedVersionPin {
+        major,
+        stage: key.stage,
+        release_line: pinned_release_line(value),
+    })
+}
+
+/// The `[major, minor]` a pin names when it is a bare `major.minor` and nothing
+/// else, so `10.1` is a line and `10.1.0`, `10.1.0a20260823` and `main` are not.
+///
+/// Reads the literal pin, for the reason [`ParsedVersionPin::release_line`]
+/// gives, but strips the same local-version metadata, case and leading `v` that
+/// [`parse_version_for_ordering`] does, so the two do not disagree about one
+/// string. Both components must parse as numbers on their own: `10.1.0` leaves
+/// `1.0` as the minor and `10.1rc1` leaves `1rc1`, and neither is a number.
+fn pinned_release_line(value: &str) -> Option<[u64; 2]> {
+    let value = value.split('+').next().unwrap_or(value).trim();
+    let value = value.to_ascii_lowercase();
+    let value = value.strip_prefix('v').unwrap_or(&value);
+    let (major, minor) = value.split_once('.')?;
+    Some([major.parse().ok()?, minor.parse().ok()?])
+}
+
+/// Whether `version` is a final release of the `[major, minor]` line — what a
+/// bare `major.minor` pin is asking for.
+///
+/// Two halves, both load-bearing:
+///
+/// * The release segment is compared zero-padded, as PEP 440 compares it and as
+///   [`VersionOrderKey`] is built to be compared. The key's trailing zeros are
+///   stripped, so `10.1.0` arrives as `[10, 1]` and `10.0.0` as `[10]`; reading
+///   an absent component as the zero it was means `10.1` matches `10.1.0` and
+///   `10.1.2`, and `10.0` matches `10.0.0`, while `10.10.0` and `10.2.0` match
+///   neither. A plain prefix test would get the `10.0` case wrong.
+/// * The stage must be `Stable`. A line pin names a release, so it must not
+///   resolve to `10.1.0a20260823`. The release channel's own stable filter is
+///   skipped once a pin is present (`select_rocm_version` in
+///   `resolve/wheel.rs` hands a pinned install the whole listing), so this is
+///   the only place that check happens. `Post` is excluded with the
+///   prereleases, which is the same reading [`is_stable_runtime_version`] gives
+///   a post-release.
+pub(super) fn is_stable_release_in_line(version: &str, line: [u64; 2]) -> bool {
+    let Some(key) = parse_version_for_ordering(version) else {
+        return false;
+    };
+    let component = |index: usize| key.release.get(index).copied().unwrap_or(0);
+    key.stage == VersionStage::Stable && component(0) == line[0] && component(1) == line[1]
 }
 
 /// Lenient parse of a host-reported ROCm version for the "is the host newer?"
@@ -497,6 +617,90 @@ const fn is_leap_year(year: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pin reader must read every shape `parse_version` reads *and* the
+    /// two-component pin it rejects, because an unreadable pin is routed to the
+    /// layout that publishes no ROCm 10 at all. The major and stage it yields
+    /// are what the routing decides on, so each row states both.
+    #[test]
+    fn a_pin_is_read_by_its_major_and_stage_whether_or_not_it_names_a_patch() {
+        let rows = [
+            ("10.1", Some((10, VersionStage::Stable))),
+            ("10.1.0", Some((10, VersionStage::Stable))),
+            ("10.1.2", Some((10, VersionStage::Stable))),
+            ("7.9", Some((7, VersionStage::Stable))),
+            ("7.14.1", Some((7, VersionStage::Stable))),
+            ("10.1.0a20260823", Some((10, VersionStage::Alpha))),
+            ("10.1.0rc1", Some((10, VersionStage::Rc))),
+            // Four components: the shape ROCm's own packages are named with.
+            ("10.2.4.100204", Some((10, VersionStage::Stable))),
+            // Not a version at all: nothing can be said about where it lives.
+            ("main", None),
+            ("", None),
+            // An epoch changes what the release numbers mean, so the shared
+            // parser declines it and so does the pin reader.
+            ("1!10.1", None),
+        ];
+        for (pin, expected) in rows {
+            assert_eq!(
+                parse_version_pin(pin).map(|parsed| (parsed.major, parsed.stage)),
+                expected,
+                "{pin}"
+            );
+        }
+    }
+
+    /// Only a literal bare `major.minor` is a release line. Taking this from the
+    /// ordering key instead would collapse `10.1.0` onto `10.1` and let an exact
+    /// pin match the whole line.
+    #[test]
+    fn only_a_literal_two_component_pin_names_a_release_line() {
+        let line = |pin: &str| parse_version_pin(pin).and_then(|parsed| parsed.release_line);
+
+        assert_eq!(line("10.1"), Some([10, 1]));
+        assert_eq!(line("10.0"), Some([10, 0]));
+        // The spellings the shared parser normalises away, so the pin reader and
+        // it do not disagree about one string.
+        assert_eq!(line("v10.1"), Some([10, 1]));
+        assert_eq!(line("10.01"), Some([10, 1]));
+
+        for exact in ["10.1.0", "10.1.2", "10.1.0a20260823", "10.1rc1", "10"] {
+            assert_eq!(line(exact), None, "{exact} names one build, not a line");
+        }
+    }
+
+    /// What a line pin may resolve to: a final release of that exact line, and
+    /// nothing else. `10.10` is the near miss a textual prefix test would let
+    /// through, and the alpha is the one the release channel's own stable filter
+    /// no longer catches once a pin is present.
+    #[test]
+    fn a_release_line_takes_only_its_own_final_releases() {
+        for matching in ["10.1", "10.1.0", "10.1.2", "10.1.0.70102", "10.1.0+local"] {
+            assert!(
+                is_stable_release_in_line(matching, [10, 1]),
+                "{matching} is a release of the 10.1 line"
+            );
+        }
+        for other in [
+            "10.10.0",
+            "10.2.0",
+            "11.1.0",
+            "10.1.0a20260823",
+            "10.1.0rc1",
+            "10.1.0.dev1",
+            "main",
+        ] {
+            assert!(
+                !is_stable_release_in_line(other, [10, 1]),
+                "{other} is not a final release of the 10.1 line"
+            );
+        }
+        // A zero minor is a line like any other, and its releases strip to a
+        // one-component key, so the zero-padded comparison is what finds them.
+        assert!(is_stable_release_in_line("10.0.0", [10, 0]));
+        assert!(is_stable_release_in_line("10.0.1", [10, 0]));
+        assert!(!is_stable_release_in_line("10.0.0", [10, 1]));
+    }
 
     #[test]
     fn runtime_version_display_mentions_embedded_build_date() {

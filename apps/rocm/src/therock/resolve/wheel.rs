@@ -1721,6 +1721,99 @@ mod tests {
         assert_eq!(selected.rocm, "10.1.0a20260822");
     }
 
+    /// A pin naming a release line resolves to the newest *release* of that
+    /// line. Picking among the matches is the ordinary newest-wins sort, so
+    /// what this holds is that the line's own builds are the only candidates:
+    /// a newer line is not an upgrade the user did not ask for, and a
+    /// prerelease of the pinned line is not a release.
+    ///
+    /// The prerelease row matters here and not only in `source.rs`: a pinned
+    /// install skips the release channel's stable filter, because
+    /// [`select_rocm_version`] takes the whole listing once a selector is
+    /// present, so the pin itself is what has to refuse one.
+    #[test]
+    fn a_release_line_pin_resolves_the_newest_release_of_that_line() {
+        let candidates = [
+            "10.1.0".to_owned(),
+            "10.1.2".to_owned(),
+            "10.2.0".to_owned(),
+            "10.1.3a20261201".to_owned(),
+        ];
+        let line = RuntimeVersionSelector::version("10.1").unwrap();
+
+        assert_eq!(
+            select_rocm_version(TheRockChannel::Release, &candidates, Some(&line)),
+            Some("10.1.2".to_owned())
+        );
+        // The same listing on the nightly channel, where no stable filter runs
+        // at all, must still not hand the line pin a prerelease.
+        assert_eq!(
+            select_rocm_version(TheRockChannel::Nightly, &candidates, Some(&line)),
+            Some("10.1.2".to_owned())
+        );
+        // An exact pin is unchanged by any of this.
+        let exact = RuntimeVersionSelector::version("10.1.0").unwrap();
+        assert_eq!(
+            select_rocm_version(TheRockChannel::Release, &candidates, Some(&exact)),
+            Some("10.1.0".to_owned())
+        );
+
+        // The same on the canonical feed, which a ROCm 7 line pin still reads:
+        // the fix is in how a pin is read, not in which layout serves it.
+        let earlier = ["7.14.0".to_owned(), "7.14.1".to_owned(), "7.9.0".to_owned()];
+        assert_eq!(
+            select_rocm_version(
+                TheRockChannel::Release,
+                &earlier,
+                Some(&RuntimeVersionSelector::version("7.14").unwrap()),
+            ),
+            Some("7.14.1".to_owned())
+        );
+    }
+
+    /// The whole stack follows the `rocm` build the line pin resolves, so the
+    /// PyTorch wheels come from `10.1.2` and not from the newest build the
+    /// index happens to publish.
+    #[test]
+    fn a_release_line_pin_selects_the_stack_of_the_build_it_resolves() {
+        let rocm = [
+            "10.1.0".to_owned(),
+            "10.1.2".to_owned(),
+            "10.2.0".to_owned(),
+        ];
+        let torch = [
+            "2.12.0+rocm10.1.0".to_owned(),
+            "2.13.0+rocm10.1.2".to_owned(),
+            "2.14.0+rocm10.2.0".to_owned(),
+        ];
+        let torchvision = [
+            "0.27.0+rocm10.1.0".to_owned(),
+            "0.28.0+rocm10.1.2".to_owned(),
+            "0.29.0+rocm10.2.0".to_owned(),
+        ];
+        let torchaudio = [
+            "2.12.0+rocm10.1.0".to_owned(),
+            "2.13.0+rocm10.1.2".to_owned(),
+            "2.14.0+rocm10.2.0".to_owned(),
+        ];
+        let line = RuntimeVersionSelector::version("10.1").unwrap();
+
+        let selected = select_matching_pip_package_versions(
+            TheRockChannel::Release,
+            &rocm,
+            &torch,
+            &torchvision,
+            &torchaudio,
+            Some(&line),
+        )
+        .expect("the 10.1 line publishes a complete stack");
+
+        assert_eq!(selected.rocm, "10.1.2");
+        assert_eq!(selected.torch, "2.13.0+rocm10.1.2");
+        assert_eq!(selected.torchvision, "0.28.0+rocm10.1.2");
+        assert_eq!(selected.torchaudio, "2.13.0+rocm10.1.2");
+    }
+
     #[test]
     fn auto_select_landing_on_next_major_needs_next_python() {
         // Same feed as `nightly_accepts_future_prerelease_major_without_cli_changes`:

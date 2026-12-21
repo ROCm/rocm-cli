@@ -65,6 +65,11 @@ const NEXT_TORCHAUDIO_VERSION: &str = "2.9.1+rocm10.0.0";
 /// A newer ROCm 10 build published beside `NEXT_ROCM_VERSION`, for the scenario
 /// that pins the older one.
 const NEWER_NEXT_ROCM_VERSION: &str = "10.1.0";
+/// The release line `NEWER_NEXT_ROCM_VERSION` belongs to, as a user pins it when
+/// they want that line's current release rather than one named build. The two
+/// builds this index serves are on different lines, so a pin of this line names
+/// exactly one of them.
+const NEWER_NEXT_ROCM_RELEASE_LINE: &str = "10.1";
 const NEWER_NEXT_TORCH_VERSION: &str = "2.13.0+rocm10.1.0";
 const NEWER_NEXT_TORCHVISION_VERSION: &str = "0.28.0+rocm10.1.0";
 /// Published for `NEWER_NEXT_ROCM_VERSION` after `NEWER_NEXT_TORCH_VERSION`, with
@@ -1503,6 +1508,29 @@ async fn preview_newer_pinned_wheel_install(world: &mut E2eWorld) {
     .await;
 }
 
+#[when(
+    "the user previews a wheel SDK install for arch gfx1200 pinned to the ROCm 10.1 release line"
+)]
+async fn preview_release_line_pinned_wheel_install(world: &mut E2eWorld) {
+    preview_ok(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            RAW_ARCH,
+            "--version",
+            NEWER_NEXT_ROCM_RELEASE_LINE,
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
 #[when("the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0")]
 async fn try_preview_pinned_wheel_install(world: &mut E2eWorld) {
     preview(
@@ -2234,6 +2262,30 @@ async fn preview_resolves_next_pip_index(world: &mut E2eWorld) {
         world,
         &format!("latest_compatible_version: {NEXT_ROCM_VERSION}"),
         "resolved next version",
+    );
+}
+
+/// Both halves of what a release-line pin has to get right, asserted together
+/// because it used to get both wrong at once: the index is what routing the pin
+/// decides, and the version is what matching it against the listing decides. A
+/// pin read as unreadable missed the index, and one matched by exact string
+/// equality missed every build on the line.
+#[then("the preview resolves the newest ROCm 10.1 release from the ROCm 10 pip index")]
+async fn preview_resolves_newest_release_of_the_pinned_line(world: &mut E2eWorld) {
+    let base = next_pip_base(world);
+    assert_contains(world, &format!("canonical_source: {base}"), "next source");
+    assert_contains(world, &format!("index_url: {base}"), "resolved index");
+    assert_contains(
+        world,
+        &format!("latest_compatible_version: {NEWER_NEXT_ROCM_VERSION}"),
+        "newest release of the pinned line",
+    );
+    // The older build sits on the same index and is the one a line pin must not
+    // drift onto.
+    assert!(
+        !stdout(world).contains(&format!("latest_compatible_version: {NEXT_ROCM_VERSION}")),
+        "the 10.1 line pin resolved the 10.0 build:\n{}",
+        stdout(world)
     );
 }
 

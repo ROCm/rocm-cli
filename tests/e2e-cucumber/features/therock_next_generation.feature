@@ -11,7 +11,7 @@ Feature: TheRock "next" ROCm 10 install layout
   # nightly in the canonical stream. The newer layout picks its device payload
   # by exact arch, so a request that reads it also needs a raw GFX arch.
   #
-  # Scenarios 01-05 and 16-23 point source overrides at loopback fixtures
+  # Scenarios 01-05, 16-23 and 27 point source overrides at loopback fixtures
   # through the explicit trust gate; scenario 24 does too, but names a host that
   # resolves nowhere on purpose, reached only through a proxy fixture. Scenario 06 proves the same overrides are
   # inert when the trust gate is absent; scenario 07 supplies the live GPU
@@ -19,8 +19,8 @@ Feature: TheRock "next" ROCm 10 install layout
   #
   # A preview of the newer layout has a real `uv pip compile` choose the torch
   # and torchvision versions, and a preview never fetches `uv` itself. The
-  # scenarios below that print resolved package specs (01, 02, 10, 11, 13, 15,
-  # 20 and 22) therefore start from an installed `uv`, which is the
+  # scenarios below that print resolved package versions (01, 02, 10, 11, 13,
+  # 15, 20, 22 and 27) therefore start from an installed `uv`, which is the
   # precondition they always had when the preview fetched one for them.
   # runtime-27 and runtime-28 in `runtime_setup.feature` pin the preview's
   # behaviour with a `uv` present and with none.
@@ -436,3 +436,20 @@ Feature: TheRock "next" ROCm 10 install layout
     Then the command succeeds and lists the runtime
     And the startup update check recorded that the runtime is behind the index, using the uv that was present
     And no Python was downloaded
+
+  # Naming a release line rather than one build (`--version 10.1`) is the
+  # ordinary way to ask for whatever the current 10.1 release is. It used to be
+  # refused twice over: a pin with no patch component was unreadable, and an
+  # unreadable pin is served by the canonical stream, which publishes no ROCm 10
+  # at all — so the request reached the wrong index and then matched nothing in
+  # it. Reuses the two-build fixture from therock-next-11, where 10.0.0 and
+  # 10.1.0 sit side by side, so the pin has to pick the one on the line it
+  # names; like therock-next-11 it prints resolved package versions, so it
+  # starts from an installed `uv`.
+  @id:therock-next-27-release-line-pin-reads-the-newest-layout
+  Scenario: therock-next-27 - A release install pinned to a ROCm 10 release line reads the newest layout
+    Given a ROCm 10 pip index fixture that also publishes a newer ROCm 10 build
+    And a uv is already installed
+    When the user previews a wheel SDK install for arch gfx1200 pinned to the ROCm 10.1 release line
+    Then the preview resolves the newest ROCm 10.1 release from the ROCm 10 pip index
+    And the preview reports the next source layout generation
