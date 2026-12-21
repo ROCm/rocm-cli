@@ -2386,21 +2386,31 @@ pub(crate) mod tests {
             .to_string();
         let help = flat(&help);
 
-        // Only the sentence that lists the keys counts: the help names some of
-        // them again further down, where they are explained, and a key dropped
-        // from the list would otherwise still be found there.
+        // Only the sentence that lists the keys counts. The `List` doc comment in
+        // `apps/rocm/src/cli/subcommands.rs` names some of them outside it:
+        // `backend_rocm_version` above the sentence and the two timestamps below
+        // it. Searching the whole help would find a key dropped from the list
+        // there, so the help is cut after "except these keys" (which leaves out
+        // the earlier mention) and before "Read a missing one as unknown" (which
+        // leaves out the later ones).
         let (_, after_phrase) = help
             .split_once("except these keys")
             .expect("help says which keys are left out");
-        let (listed, _) = after_phrase
+        let (sentence, _) = after_phrase
             .split_once("Read a missing one as unknown")
             .expect("help tells how to read a missing key");
-        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
-            assert!(
-                listed.contains(&format!("`{key}`")),
-                "the sentence listing the omitted keys names `{key}`:\n{listed}"
-            );
-        }
+        // The text between backticks, which holds only key names in this
+        // sentence: an odd-numbered piece of a split on the backtick.
+        let named: std::collections::BTreeSet<&str> =
+            sentence.split('`').skip(1).step_by(2).collect();
+        let omitted: std::collections::BTreeSet<&str> =
+            rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN
+                .into_iter()
+                .collect();
+        assert_eq!(
+            named, omitted,
+            "the sentence listing the omitted keys names exactly the keys the record omits:\n{sentence}"
+        );
         Ok(())
     }
 

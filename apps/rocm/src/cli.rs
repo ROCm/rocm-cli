@@ -292,7 +292,7 @@ pub(crate) enum Command {
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
         /// `HEAD` request for a file the listing does not size, then a few MB by
-        /// range request, all within that same two-minute budget; no token is
+        /// range request, all within that same budget; no token is
         /// sent, so a gated or private repository cannot be read): weights plus
         /// KV cache at `--context-size` plus a compute buffer and a runtime
         /// reserve, against the dedicated VRAM of
@@ -2167,8 +2167,9 @@ mod tests {
     // stale sentence.
     #[test]
     fn the_model_help_states_the_budget_the_repository_read_shares() {
-        // A literal, because a phrase built from the constant would match every
-        // value of it.
+        // The help spells the figure as a word, so the number that word stands
+        // for is written out here; taking it from `TOTAL_BUDGET` would make the
+        // `assert_eq!` below compare the constant with itself.
         const SPELLED_MINUTES: u64 = 2;
         const PHRASE: &str = "two-minute budget";
         assert_eq!(
