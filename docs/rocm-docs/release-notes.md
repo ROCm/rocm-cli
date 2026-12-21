@@ -11,356 +11,222 @@ Copyright © Advanced Micro Devices, Inc., or its affiliates.
 SPDX-License-Identifier: MIT
 -->
 
-# ROCm CLI 0.3.0 release notes
+# ROCm CLI 0.3.1 release notes
 
 These release notes describe notable changes since the previous ROCm CLI
-release.
+release. For the full list, see the
+[ROCm CLI releases](https://github.com/ROCm/rocm-cli/releases) on GitHub.
 
 ## Release highlights
 
-ROCm CLI 0.3.0 adds a third serving engine and an Anthropic-compatible
-endpoint, makes serving and runtime changes safer, and makes driver
-installation consistent across Linux distributions.
+ROCm CLI 0.3.1 expands `rocm diagnose` for integrated GPUs and project Python
+environments, shortens default `rocm examine` output with a scriptable readiness
+check, reports real GPU and backend support, and strengthens serving,
+dashboard, and install/uninstall safety.
 
-- **AIM serving engine.** Serve AMD Enterprise AI AIM pre-built Docker
-  containers with `--engine aim`, alongside vLLM and Lemonade.
-- **Anthropic-compatible endpoint.** `rocm serve` exposes a `/v1/messages`
-  endpoint, including tool use and streaming.
-- **Follow a starting server.** Stream a server's output, including download
-  progress bars, with `rocm logs --service <id> --follow`.
-- **Safer serving and runtime changes.** `rocm serve` picks a free port without
-  collisions, runtime activation and rollback are transactional, and native
-  Windows refuses vLLM up front with the reason.
-- **Newest stable ROCm by default.** `rocm install sdk` now installs the newest
-  stable ROCm release, and `--python-version` chooses the Python version for a
-  ROCm 10 install.
-- **Repo-native driver installs.** `rocm install driver` uses the same
-  repository-based flow on apt, dnf, and zypper hosts, and adds Ubuntu 26.04.
-  `amdgpu-install` is removed.
-- **Better diagnosis.** `rocm diagnose` takes `--symptom-file`, estimates the
-  memory that a GGUF model needs, and flags an outdated Visual C++ runtime. vLLM
-  startup failures now name the failing line.
-- **Runtime visibility.** `rocm runtimes list` and `rocm examine` show where
-  each runtime came from, and `rocm runtimes list --json` prints JSON.
-- **Lemonade on Linux.** Lemonade is pinned to 2026.44.1 so that a ROCm 10.1 SDK
-  gets a ROCm backend, and installs check glibc and OpenSSL up front.
-- **Security.** Endpoint API key files are accessible only to their owner on
-  every platform. A key-protected vLLM endpoint (a public bind, one served with
-  `--require-api-key`, or one started by `rocm remote serve`) requires the key
-  on every route except `/health` and CORS preflights. A loopback `rocm serve`
-  endpoint still has no key by default.
-
-## Breaking changes
-
-- `amdgpu-install` is removed as an install method, with no deprecation period.
-  `rocm install driver` on dnf and zypper hosts now uses the same repo-native
-  flow as apt: it imports the AMD key, writes a package-manager repository file,
-  and installs `amdgpu-dkms`. The default driver source moves from a pinned
-  `7.2.4` to `latest`.
-- The `ROCM_CLI_AMDGPU_VERSION` and `ROCM_CLI_AMDGPU_PACKAGE_RELEASE`
-  environment variables are no longer read. Set `ROCM_CLI_AMDGPU_DRIVER_VERSION`
-  to pin a specific amdgpu release. `rocm install driver` refuses to plan while
-  either old variable is still set, so an old pin is never silently turned into
-  `latest`.
-- `rocm install sdk` without `--version` now installs the newest stable ROCm
-  release, ROCm 10 or newer, instead of ROCm 7.14. The default Python moves
-  with it, from 3.12 to 3.14. To keep the earlier release, pin it with
-  `--version 7.14.1`. See also the ROCm SDK 10.2.0 entry under Known issues.
+- **Broader diagnosis.** `rocm diagnose` reads symptoms from a file or standard
+  input, accepts an engine name, evaluates integrated GPUs on their shared
+  memory pool, inspects a project's Python environment, and flags CUDA device
+  lists on mixed AMD and NVIDIA hosts.
+- **Short and scriptable `rocm examine`.** `rocm examine` prints a short summary
+  by default with a `Next step:` line (use `--verbose` for the full report), and
+  `rocm examine --check` exits 3 when the host is not ready to serve.
+- **Real GPU and backend support.** `rocm examine` and `rocm serve` report what
+  the host can actually run, including distribution-packaged ROCm SDKs (`dpkg`
+  and `rpm`), and model recommendations match the host's available GPU memory.
+- **Safer serving and control.** Stopping or restarting a server at a terminal
+  asks for confirmation, crashed servers cause `rocm serve` to fail instead of
+  exiting 0, and `rocm serve` shows startup progress and the backend ROCm
+  version.
+- **Lemonade and vLLM reliability.** Lemonade is pinned to 2026.47.1 with a
+  pre-serve test run of the llama.cpp backend, and ROCm 10.x vLLM installs
+  smoke-test the `flash-attn` wheel.
+- **Dashboard and installer improvements.** The dashboard Chat tab names and
+  verifies the connected model, `m` toggles mouse capture so you can copy text,
+  managed `uv` is pinned to 0.13.17, and installers support the `pr-<number>`
+  channel.
 
 ## Added
 
-- `--engine aim` serves AMD Enterprise AI AIM pre-built Docker containers as a
-  third serving engine, alongside vLLM and Lemonade. The engine is opt-in. The
-  catalog gains the AIM images, which resolve through `rocm serve` and appear in
-  `rocm model --verbose`.
-- `rocm logs --service <id> --follow` (also `rocm services logs <id> --follow`)
-  streams a starting server's output, including in-place download progress
-  bars, until the server is no longer starting or running. Press `Ctrl-C` to
-  stop following and leave the server running.
-- `rocm serve` without `--port` picks the first free loopback port in
-  `11435..=11535`. The CLI and the `rocmd` background daemon now claim ports one
-  at a time, so two launches can no longer take the same port. An explicit
-  `--port` behaves as before.
-- `rocm serve` exposes an Anthropic-compatible `/v1/messages` endpoint,
-  including tool use and streaming requests.
-- `rocm runtimes activate`, `rocm runtimes rollback`, and the activation step of
-  `rocm update --activate` and `rocm install sdk` are now transactional. They
-  name the running servers that keep the old runtime. If the second of the two
-  writes (the configuration and the active-runtime marker) fails, the two no
-  longer disagree.
-- `rocm runtimes list` and `rocm examine` show where each runtime came from, and
-  `rocm runtimes list --json` prints the list as JSON.
-- `rocm install sdk` reads the current stable and nightly TheRock hosts by
-  default (`stable.repo.amd.com` and `nightly.repo.amd.com`) and keeps earlier
-  version pins on the old hosts. Its new default release is listed under
-  Breaking changes.
-- `rocm install sdk --python-version X.Y` chooses the Python version for a
-  ROCm 10 SDK install. An install that doesn't need vLLM can use Python 3.10 to
-  3.14. The default stays 3.14.
-- `rocm install driver` plans the Ubuntu 26.04 (`resolute`) DKMS flow and warns
-  about `amdgpu-dkms` left by a previous install, without removing anything.
-- `rocm examine` shows the AMD display driver version, date, and age on Windows,
-  and flags drivers older than the first HIP SDK for Windows.
-- `rocm diagnose` flags a Visual C++ runtime older than 14.40, which can crash
-  programs such as the Lemonade llama.cpp server. `rocm examine --json` gains
-  `msvc_redist_version`, and a new fix (`fix-21-msvc-redist-outdated`) covers
-  the condition. That fix only prints its update plan and never runs the
-  install.
-- `rocm examine` detects `gfx90c` (Renoir and Cezanne Vega integrated GPUs)
-  instead of mapping it to `gfx90X-dcgpu`.
-- vLLM startup failures are easier to diagnose. Serve summaries give
-  out-of-memory diagnostics and guidance. When vLLM aborts at startup because it
-  can't import its engine (for example, a missing `libtorch_cuda.so`), the
-  failure names the failing line and the `rocm diagnose --symptom '<line>'`
-  command that diagnoses it. The `rocm diagnose` fix `fix-17-torch-dlpack` now
-  covers Linux and WSL.
-- `rocm diagnose --symptom-file <path>` reads the symptom text from a file or
-  from standard input, and each match says whether the symptom text contributed
-  to it.
-- `rocm diagnose` estimates the context size and memory that a GGUF model needs.
-- `rocm fix --json` describes each published exit code.
-- vLLM discovery recognizes ROCm 10.2 builds and local version tags of the form
-  `.rocmNNN`.
-- Lemonade installs announce themselves and show their progress, and
-  `rocm storage` reports them.
-- Lemonade managed-serve failures capture the identity of the backend.
-- On Linux, `rocm engines install lemonade` and starting Lemonade check the
-  host's glibc and OpenSSL first, and say what falls short instead of failing at
-  launch. Set `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK=1` to turn the check
-  into a warning on hosts that provide the libraries another way.
-- The dashboard shows recent serving throughput in the instance detail view,
-  shows starting services on the **Home** and **Serving** tabs, and collects GPU
-  and memory metrics in-process on Windows.
-- The dashboard shows one node-efficiency figure everywhere it appears, with a
-  held flag. It also attributes VRAM and power to managed `rocm serve` services,
-  and lists running managed services on Windows.
-- The dashboard chat waits two minutes for a reply by default, and the wait is
-  configurable.
-- The dashboard **Diagnose** screen can prepare a Doctor report. Press `p` to
-  preview what the report would carry (nothing is sent). Press `s` to send it
-  only after approval. Deny is the default.
-- The Doctor skill (`rocm-doctor`), which diagnoses broken ROCm, HIP SDK, and
-  PyTorch setups, stops when the CLI predates the failure catalog that the skill
-  requires. It also covers the two vLLM startup failures above: out of memory,
-  and a `libtorch_cuda.so` import error.
-- Before offering the mail, `rocm diagnose --report` now says that the mail goes
-  from your own account and carries your address, and that the report itself
-  names no user, host, or file path.
-- The dashboard asks for confirmation before quitting while a model is still
-  being served.
-- `rocm install` prints cleaner progress and a completion banner.
-- The engine stdio protocol is now versioned. An engine built for an
-  incompatible protocol is refused with a clear message instead of failing
-  later.
-- An engine caller can withhold an inherited endpoint key file.
+- `rocm diagnose` reads symptom text from a file or standard input with
+  `--symptom-file`, names the engine a symptom came from with `--engine`, and
+  indicates per match whether the symptom text contributed.
+- `rocm diagnose` evaluates an integrated GPU (APU) on the shared memory pool
+  its engine allocates from, sizes the GTT aperture, and detects SVM mapping
+  failures.
+- `rocm diagnose` reports a CUDA device list that reaches ROCm programs on a
+  machine with both AMD and NVIDIA GPUs, and reads a project's own Python
+  environment with `--python`.
+- `rocm examine --check` exits 3 after printing the report when the machine is
+  not ready to serve a model, and `rocm examine --json` adds a
+  `summary.readiness` object.
+- `rocm examine` and `rocm diagnose` recognize a ROCm SDK installed from
+  distribution packages (`dpkg` on Debian and Ubuntu, `rpm` on Fedora and RHEL)
+  instead of reporting no SDK.
+- `rocm examine` and `rocm serve` report the real GPU and backend support of the
+  host instead of a static ROCm claim.
+- `rocm examine` ends on a `Next step:` line, and its Driver line states in
+  plain words what is missing on a WSL host.
+- `rocm serve` names the ROCm version of the backend a server runs on.
+- `rocm serve` shows progress while the server starts until it is ready or
+  stalls, and `rocm install` shows Lemonade install progress.
+- `rocm install sdk` quotes what `rocm diagnose` ranks first when no GPU is
+  detected.
+- The installer can install a pull request's CI build with the `pr-<number>`
+  channel.
+- Lemonade is pinned to 2026.47.1 (previously 2026.44.1) with the same glibc and
+  OpenSSL requirements.
+- The Lemonade llama.cpp backend is test-run after an install and before
+  serving. A backend that fails to run or lists no GPU is refused immediately
+  with the binary, command, and exit code instead of timing out later during
+  readiness checks.
+- ROCm 10.x vLLM installs smoke-test the `flash-attn` wheel.
+- The dashboard names the connected model in the **Chat** tab and checks that
+  the model is still served when the **Chat** tab opens.
+- The dashboard adds an `m` key to release and restore mouse capture so terminal
+  text can be selected and copied.
+- Models are recommended and listed according to what the host can actually run,
+  including on an integrated GPU's shared memory pool.
+- Documentation adds a compatibility page, an environment variable reference,
+  and an agent interfaces page covering plain-language requests, MCP setup, and
+  telemetry.
 
 ## Changed
 
-- `rocm serve <model>` on a host with no usable AMD GPU now succeeds when the
-  model matches an already-running managed service for the same engine, and
-  prints the reuse summary. Every other case is still refused under the default
-  `gpu_required` policy.
-- The dashboard serve wizard is now model selection plus inline **Advanced**
-  settings, validated the same way as the CLI before approval.
-- The dashboard assistant no longer advertises the `list_skills` and
-  `skill_plan` tools, whose install recipes could not run.
+- Stopping or restarting a server from a terminal now asks for confirmation
+  first.
+- `rocm examine` prints a short result by default; use `--verbose` for the full
+  report.
+- `rocm examine --framework` now requires `--json`.
+- `rocm uninstall` exits 5 when declined, and a refusal now ends with a `Try:`
+  line.
+- `rocm install sdk --channel` and `rocm runtimes adopt --channel` with an
+  unknown channel now exit 2 as a usage error instead of 1.
+- Managed `uv` is pinned to 0.13.17 instead of the latest release.
+  `ROCM_CLI_UV_VERSION` still selects another release.
+- Installs read the current stable and nightly TheRock hosts by default; earlier
+  pins stay on the old hosts.
+- A key-protected AIM endpoint now requires the key on every route, matching
+  vLLM.
 
 ## Resolved issues
 
-### Install and uninstall
-
-- Fixed `rocm install sdk --dry-run` downloading `uv` and installing a managed
-  Python on a host without a usable Python. The preview now says that a real
-  install would prepare Python (`python_note:`) and changes nothing.
-- Fixed `rocm install sdk --dry-run` for a ROCm 10 SDK downloading `uv` to
-  choose the torch and torchvision versions, even on a host with a usable
-  Python. The preview now uses `uv` only if one is already installed. Without
-  one, it leaves those versions unresolved and says why (`resolution_note:`).
-- Fixed `rocm uninstall --dry-run` creating the folders that it then listed for
-  removal.
-- Fixed `rocm uninstall` leaving behind the `PATH` change that the installer
-  made, and, on Windows, leaving the running `rocm.exe` in the install folder.
-  The installers now record their `PATH` change so that uninstall can undo
-  exactly that change.
-- Fixed `rocm storage` and `rocm uninstall` acting on the default `~/.rocm/cache`
-  instead of `<data>/cache` when `ROCM_CLI_CONFIG_DIR` and `ROCM_CLI_DATA_DIR`
-  are set but `ROCM_CLI_CACHE_DIR` is not.
-- Fixed vLLM installs on ROCm 10.x failing with an unsatisfiable `amd-aiter`
-  pin. The `flash-attn` and `amd-aiter` pins now come from what the discovered
-  vLLM depends on.
-- Fixed `rocm engines install lemonade` failing on every run when a kept ROCm
-  alignment pin names a download that is no longer served. The packaged backend
-  pins are now restored.
-- Fixed a ROCm 10.1 SDK getting no usable Lemonade ROCm backend. Lemonade is now
-  pinned to 2026.44.1, which has one.
-- Fixed a vLLM install being reported as usable before its pinned `tensorizer`
-  package imports.
-- Fixed the update check preparing a managed Python.
-- Fixed the installer not configuring fish when fish isn't the login shell.
-- Fixed installer download progress drawing outside the terminal.
-- Fixed `rocm uninstall` printing a wrong dry-run footer and answering `--force`
-  with `--force-dev-binaries`.
-
-### Configuration and runtimes
-
-- Fixed an unreadable `config.json` being replaced with defaults.
-- Fixed running ROCm 7 and ROCm 10 runtimes side by side, and a removed rollback
-  target staying in the active-runtime marker.
-- Fixed the SDK torch stack being dropped or replaced when torch alignment is
-  disabled, and the ROCm 10 SDK torch and torchvision not being bounded to the
-  series that vLLM pairs.
-- Fixed a second `amd-smi` library ending up in the runtime's torch.
-- Fixed a managed runtime on WSL not loading its own `librocdxg`, and not saying
-  when it doesn't.
-
 ### Serving and services
 
-- Fixed `rocm serve --engine vllm` on native Windows printing
-  `managed service launched` and exiting with code 0 while the engine died with
-  no output. It, and `rocm engines install vllm`, now refuse up front and give
-  the platform reason.
-- Fixed `rocm serve` on Windows reporting a managed server as started when it
-  exited immediately. It now fails fast and shows the startup log.
-- Fixed `rocm services` reporting an unconfirmed stop as stopped.
-- Fixed `rocm serve` hanging, and surviving `Ctrl-C`, when `amd-smi` ran against
-  a kernel driver in a bad state. The `/dev/kfd` pre-flight check now runs every
-  time `amd-smi` is launched, and an `amd-smi` child can no longer outlive its
+- Fixed `rocm serve` exiting 0 when a managed server crashed. It now logs the
+  crash, exits non-zero, and reports whether the server was crashed, killed, or
+  stopped.
+- Fixed the readiness wait for vLLM continuing after the engine logged a fatal
+  error. It now stops and names the error, and `rocm serve --wait` and restarts
+  notice a crashed engine on the next poll instead of waiting for the readiness
   timeout.
-- Fixed `--gpu` accepting an index that Windows does not have.
-- Fixed an unknown service ID surfacing the raw operating system error instead
-  of saying that the service was not found.
-- Fixed managed-service recovery from the embedded and the standalone daemon.
-  Managed services are now stopped through one routine shared by `rocm` and
-  `rocmd`, with hardened identity, liveness, and tree-kill handling on Windows.
-- Fixed Lemonade and vLLM teardown not escalating to `SIGKILL` when an engine
-  ignores the polite stop request.
-- Fixed Lemonade service state being written non-atomically, so that concurrent
-  writers could corrupt it.
-- Fixed serving a Lemonade model registered by name on Linux, and discovering
-  serving models in the dashboard.
-- Fixed a Hugging Face repository with no variant being passed to Lemonade. It's
-  now refused up front.
-- Fixed the small assistant in the catalog pointing at the wrong GGUF build for
-  Lemonade.
-- Fixed `rocm serve` not saying in its summary when the post-launch smoke test
-  fails.
-- Fixed log tails being reported as empty when the log had content.
-- Fixed the service ID being dropped from inline `key=value` service rows.
-- Fixed a key-protected vLLM endpoint answering clients without the key on
-  routes outside the OpenAI `/v1` API, such as `/invocations`, `/tokenize`, and
-  `/metrics`. An endpoint is key-protected when it binds a public interface
-  (`--allow-public-bind`), is served with `--require-api-key`, or is started by
-  `rocm remote serve`. Every route now requires the key except `GET` and `HEAD`
-  requests to `/health` and CORS preflights. A loopback `rocm serve` endpoint
-  without `--require-api-key` still has no key. Because `/metrics` now needs the
-  key, `rocm dash` can't show engine metrics for a key-protected vLLM server,
-  and `rocm bench load` can't benchmark one.
-- Fixed an endpoint API key file being readable by other accounts. On Windows
-  it inherited the permissions of the data directory, and on Linux storing a key
-  again kept a loosened file mode. Key files are now accessible only to their
-  owner on every platform, and storing a key again repairs the permissions.
+- Fixed AIM endpoints not requiring the endpoint key on every server route.
+- Fixed AIM not waiting out a container removal that Docker reports as already
+  in progress.
+- Fixed a restart refusing its port while a lingering socket cleared.
+- Fixed a Windows engine not being watched through its process handle and a
+  concurrent stop being lost.
+- Fixed `rocm serve` sizing the Lemonade context window too large on an
+  integrated GPU and not warning about ROCm SDK 10.2.0 on WSL2.
+- Fixed the vLLM memory reservation on an APU being larger than needed.
+- Fixed Lemonade serving of registered models labeled `chat`, device-row backend
+  family reporting, ROCm backend selection, repeated backend alignment retries,
+  removing the installed runtime before the new one was extracted, install
+  progress, and backend listing.
+- Fixed a staged Lemonade ROCm root's version file leaving behind a temporary
+  file if renaming failed.
+- Fixed a truncated `running.json` blocking ComfyUI commands.
+- Fixed ComfyUI keeping the `triton` package a runtime holds when `torch`
+  requires another version.
+- Fixed `rocm remote` acting on unvalidated session records.
+
+### Install and uninstall
+
+- Fixed `rocm install sdk` failing with "Invalid entry point name in
+  `[console_scripts]`" when a newer `uv` was downloaded. Managed `uv` is now
+  pinned to 0.13.17; `ROCM_CLI_UV_VERSION` still chooses another release.
+- Fixed `rocm install sdk --channel` and `rocm runtimes adopt --channel` with an
+  unknown channel failing inside the install with exit code 1. It is now a usage
+  error with exit code 2 that lists the valid channels.
+- Fixed `rocm install sdk --dry-run` succeeding where a real install would
+  refuse.
+- Fixed downloads not honoring the standard proxy variables.
+- Fixed the managed Python being installed outside the data directory and its
+  folder not resolving through symlinks.
+- Fixed SDK `torch` pins and companion recovery for vLLM installs, and vLLM
+  builds for another ROCm line being selected.
+- Fixed an installed vLLM whose compiled extensions fail to import being
+  reported as usable.
+- Fixed runtime manifests risking partial writes during updates.
+- Fixed the WSL ROCDXG package being staged in a world-readable directory.
+- Fixed `install.sh` deleting a file outside the install folder or stopping when
+  the previous install record held an entry with `..` in it. Both installers now
+  read boolean switches such as `ROCM_CLI_REQUIRE_SIGNATURE` the same way, in
+  any case.
+- Fixed `rocm uninstall` refusals not saying how to proceed. Refusals now end
+  with a `Try:` line, refuse protected roots, show sizes, and exit 5 when
+  declined.
+- Fixed `rocm uninstall` reporting `removed cache` while files remained on
+  another disk when the config folder was a link to it. The entry is now left in
+  place and listed as such.
+- Fixed `rocm uninstall` failing on a directory symlink or junction root on
+  Windows. The link is now unlinked without following it.
+- Fixed the update check printing on stdout and breaking `--json`, and waiting
+  for a `uv` download before an unrelated command ran.
 
 ### Detection and diagnosis
 
-- Fixed `rocm examine` reporting `wsl_rocdxg_missing` and
-  `rocm serve --gpu auto` refusing with `no usable AMD GPU detected` on WSL when
-  `librocdxg.so` is reachable only through `LD_LIBRARY_PATH`.
-- Fixed `rocm examine --json` not reporting an AMD GPU on WSL when the Windows
-  host has one.
-- Fixed `rocm diagnose` listing `fix-13-hip-sdk-missing` as the top result on
-  hosts with no HIP-based setup.
-- Fixed commands that `rocm diagnose` prints for Windows not running in
-  PowerShell.
-- Fixed a host ROCm version with a non-numeric build suffix, such as
-  `7.2.4-98rc1`, being silently read as `7.2.4`. It is now treated as unknown.
-- Fixed `/etc/os-release` being parsed differently by the driver plan,
-  `rocm examine`, and the OpenMPI hint, so that a quoted `ID='ubuntu'` read as an
-  unsupported distribution. One parser now reads it, and `/usr/lib/os-release` is
-  used when `/etc/os-release` is absent.
-- Fixed `rocm diagnose --report --send` and the dashboard send action never
-  opening a mail client on Windows, because the link was cut off at the `&`
-  character.
-- Fixed `rocm examine` not reporting `amdkfd_loaded` and `amdgpu_loaded` when
-  the drivers are built into the kernel.
-- Fixed a timed-out `rocm fix` step not being reported as a timeout.
-- Fixed wording in several places in the Doctor skill and `rocm fix`.
-
-### Daemon and automation
-
-- Fixed automation stores (events, audit, and proposals) losing records when
-  several writers wrote at once. A store whose last record was incomplete and
-  couldn't be repaired by replacing the file, for example on a full disk or when
-  Windows security software held the file open, could stop `rocmd` from
-  starting. It is now repaired in place.
-- Fixed automation stores growing without bound. They are now capped by rotation
-  and compaction.
-- Fixed a detached `rocm daemon` staying alive on native Windows after
-  `rocm serve` and `rocm services stop`. It now runs only while an automation
-  needs it, and `rocm services stop` and the uninstall plan say what remains.
-- Fixed `rocmd` reporting a timeout when a child process wrote more output than
-  a pipe can hold, because it did not read the output until the child exited.
-- Fixed `rocmd` leaving an engine child process running when the supervisor
-  couldn't record it.
+- Fixed `rocm examine` matching `rocminfo` readings by position instead of PCI
+  address, and not identifying AMD GPUs by device ID.
+- Fixed `rocm examine --framework` without `--json` silently dropping the flag.
+  It is now a usage error that names the flag to add.
+- Fixed `rocm examine --json` leaving `cpu_model` empty and `cpu_vendor` unknown
+  on WSL.
+- Fixed Granite Ridge integrated GPUs not being classified as integrated.
+- Fixed `rocm diagnose` ranking, WSL2 `/dev/shm` claims, vLLM GPU memory faults,
+  render-group plans, and `fix-1` evaluation.
+- Fixed `rocm diagnose` reporting `amdgpu` as blacklisted for a malformed
+  `blacklistamdgpu` line in `modprobe.d`.
+- Fixed `rocm fix` and `rocm diagnose` exit codes being undocumented.
+- Fixed the Doctor skill (`skills/rocm-doctor`) acting on behavior the CLI does
+  not perform, and not routing a `torch` GPU failure with no vendor named.
 
 ### Dashboard and chat
 
-- Fixed the dashboard daemon dropping managed services when the registry could
-  not be read, and keeping a stale Lemonade instance after its host or port
-  changed.
-- Fixed the dashboard **Hardware** tab labeling binary VRAM figures as GB instead
-  of GiB.
-- Fixed the dashboard header warning badge (`⚠ N`) giving no way to read the
-  warnings. It now opens their text.
-- Fixed the dashboard **Services** manager showing every service's status as
-  healthy, including stopped and failed services.
-- Fixed the dashboard showing an idle server's all-time time to first token
-  (TTFT) and time per output token (TPOT) indefinitely. Values are now held,
-  marked with `*`, and then cleared.
-- Fixed dashboard chat tool calls stalling other dashboard work while a slow
-  probe ran.
-- Fixed chat with the ChatGPT sign-in silently ignoring `--temperature`,
-  `--top-p`, and `--max-tokens`. It now warns.
-- Fixed the dashboard running a different tool call from the one its approval
-  card shows. It now runs exactly the call you approved.
-- Fixed local Qwen3 chat answers in the dashboard being lost to unbounded
-  reasoning, and dashboard chat tool output swamping small-context models.
-- Fixed the dashboard **Home** hero showing a `-0` throughput, the two
-  **Observe** heroes disagreeing on throughput, ADLX initialization on Windows,
-  and CPU graphs not rendering continuously.
+- Fixed the dashboard chatting with the first model a server lists instead of
+  the served model, and offering models and engines the host cannot serve.
+- Fixed dashboard keys, prompts, and scrolling: the quit prompt on a short
+  terminal, Caps Lock handling, the serve console `Esc` hint, streaming job
+  dialogs, and the tiny-menu fallback.
+- Fixed a surviving dashboard not taking over the telemetry daemon, and updated
+  vLLM KV-cache and time per output token (TPOT) metric names.
+- Fixed model output being able to rewrite the terminal or a pasted command line
+  in chat.
+- Fixed an OpenAI-compatible stream failing silently on an in-band error
+  payload, and local context overflows in one-shot chat not being explained.
+- Fixed chat saying no server is running when a ready server is not an
+  assistant.
 
-### Command output
+### Daemon and command output
 
-- Fixed command previews that did not read back as the exact arguments that run.
-  Arguments are now quoted for a POSIX shell, including in copyable lines.
-- Fixed CLI output such as `rocm model` showing an em dash as `ΓÇö` on Windows
-  consoles that use the OEM code page. Output text is now ASCII.
-- Fixed `rocm version` reporting the frozen 0.1.0 instead of the release tag.
-- Fixed a `[y/N]` answer that isn't understood being silently treated as no. The
-  prompt now says so, and ends the line on EOF.
-- Fixed the natural-language plan shown to you being built separately from the
-  plan that runs, so that a cloud planner's non-deterministic answer could make
-  them differ. The plan is now built once per request.
+- Fixed concurrent `rocm config` changes from two terminals undoing each other.
+  Updates now take turns.
+- Fixed the `rocmd` background daemon's MCP and sandbox tools running `rocmd`
+  instead of the `rocm` binary installed beside it.
+- Fixed `rocm`, `rocmd`, and the dashboard not reporting one labeled version.
+- Fixed `rocm storage report` naming and measuring the wrong folder for the
+  Hugging Face model cache when `HF_HOME` is unset.
+- Fixed long command descriptions in `--help` not wrapping with a hanging
+  indent.
 
 ## Known issues
 
-- A dashboard that reconnects to the same daemon can show up to about 30 recent
-  chart points twice, because the daemon replays its recent snapshots to every
-  client that connects and the dashboard appends them to the history it
-  already has.
-- Instinct serving on RHEL 9.6 can still need manual vLLM, OpenMPI, and
+- Instinct serving on RHEL 9.6 can still require manual vLLM, OpenMPI, and
   `amdsmi` workarounds.
-- The AIM engine runs the same vLLM server inside its container but doesn't
-  install the every-route key check. A key-protected AIM endpoint has only
-  vLLM's own `VLLM_API_KEY` check, so routes such as `/invocations`,
-  `/tokenize`, and `/metrics` answer without the key. This is fixed in builds
-  made after 0.3.0, which require the endpoint key on every server route.
-- On ROCm SDK 10.2.0 with Lemonade 2026.44.1 (observed on Strix Halo in WSL2),
-  copies between ordinary host memory and the GPU run at roughly 20 MiB/s, more
-  than 100 times slower than on 10.1.0, so loading a large model takes many
-  minutes. While ROCm SDK 10.2.0 is the newest stable release,
-  `rocm install sdk` without `--version` installs it. `rocm serve` with Lemonade
-  stops the server at its 2-minute readiness timeout and marks the service as
-  failed. As a workaround, install ROCm SDK 10.1.0 with
-  `rocm install sdk --version 10.1.0`, or run `rocm runtimes rollback` if a 10.1
-  runtime was the previous one. Then start serving again with
-  `rocm serve <model>`.
+- ROCm SDK 10.2.0 on WSL2 (observed on Strix Halo with Lemonade 2026.44.1)
+  copies between ordinary host memory and the GPU at roughly 20 MiB/s, so
+  loading a large model takes many minutes and `rocm serve` with Lemonade can
+  stop at its readiness timeout. `rocm serve` now sizes the context window for
+  an integrated GPU and warns about SDK 10.2.0 on WSL2. Workaround: install ROCm
+  SDK 10.1.0 with `rocm install sdk --version 10.1.0`, or run
+  `rocm runtimes rollback` if a 10.1 runtime was the previous one.
