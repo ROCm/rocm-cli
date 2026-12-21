@@ -1789,9 +1789,10 @@ async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
 /// `<data>/python`.
 #[given("the recording uv downloads a Python of its own whenever it is allowed to")]
 async fn recording_uv_downloads_python_when_allowed(world: &mut E2eWorld) {
-    world
-        .command_env_remove
-        .extend(["UV_PYTHON_DOWNLOADS", "UV_PYTHON_INSTALL_DIR"]);
+    world.command_env_remove.extend([
+        rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV,
+        rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV,
+    ]);
     world
         .command_env
         .push(("FAKE_UV_COMPILE_DOWNLOADS_PYTHON", "1".into()));

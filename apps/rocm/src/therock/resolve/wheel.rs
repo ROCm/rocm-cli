@@ -2319,9 +2319,10 @@ mod tests {
         let uv = dir.join("uv");
         std::fs::create_dir_all(dir).expect("create the uv folder");
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\necho \"${{UV_PYTHON_DOWNLOADS:-unset}}\" >> '{}'\ncat > /dev/null\nprintf '%s\\n' 'rocm==10.0.0' 'torch==2.10.0+rocm10.0.0' 'torchvision==0.25.0+rocm10.0.0' 'torchaudio==2.9.1+rocm10.0.0'\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\necho \"${{{downloads_env}:-unset}}\" >> '{}'\ncat > /dev/null\nprintf '%s\\n' 'rocm==10.0.0' 'torch==2.10.0+rocm10.0.0' 'torchvision==0.25.0+rocm10.0.0' 'torchaudio==2.9.1+rocm10.0.0'\n",
             log.display(),
-            downloads_log.display()
+            downloads_log.display(),
+            downloads_env = rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV
         );
         rocm_core::fake_executable::write_fake_executable(&uv, script)
             .expect("plant the stand-in uv");
@@ -2575,7 +2576,8 @@ mod tests {
             );
             assert_eq!(run.uv_runs.lines().count(), 1, "{}", run.uv_runs);
             // Whatever the environment running the test holds, passed on untouched.
-            let ambient = std::env::var("UV_PYTHON_DOWNLOADS").unwrap_or_else(|_| "unset".into());
+            let ambient = std::env::var(rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV)
+                .unwrap_or_else(|_| "unset".into());
             assert_eq!(
                 run.python_downloads,
                 format!("{ambient}\n"),

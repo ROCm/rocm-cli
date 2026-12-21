@@ -38,7 +38,9 @@
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
-use e2e_cucumber::fake_uv_python::{INSTALL_DIR_ENV, default_install_dir, interpreter_path};
+use e2e_cucumber::fake_uv_python::{
+    DOWNLOADS_ENV, INSTALL_DIR_ENV, default_install_dir, interpreter_path,
+};
 
 fn main() {
     if std::env::var_os("FAKE_UV_DRAIN_STDIN").is_some() {
@@ -98,7 +100,7 @@ fn download_python_for_compile() {
     if command != "pip" || subcommand != "compile" {
         return;
     }
-    if std::env::var("UV_PYTHON_DOWNLOADS").is_ok_and(|value| value == "never") {
+    if std::env::var(DOWNLOADS_ENV).is_ok_and(|value| value == "never") {
         return;
     }
     let Some(version) = args
