@@ -292,9 +292,10 @@ pub(crate) enum Command {
         /// recipe and this host's GPU. A GGUF outside the catalog is estimated
         /// from its file header (for a remote file: one repository listing, a
         /// `HEAD` request for a file the listing does not size, then a few MB by
-        /// range request; no token is sent, so a gated or private repository
-        /// cannot be read): weights plus KV cache at `--context-size` plus a
-        /// compute buffer and a runtime reserve, against the dedicated VRAM of
+        /// range request, all within that same two-minute budget; no token is
+        /// sent, so a gated or private repository cannot be read): weights plus
+        /// KV cache at `--context-size` plus a compute buffer and a runtime
+        /// reserve, against the dedicated VRAM of
         /// the GPU with the most of it - or, on an integrated GPU, against the
         /// shared memory pool its engine allocates from, which is a ceiling the
         /// operating system draws on too and is reported as such - labelled
