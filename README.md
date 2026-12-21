@@ -1456,13 +1456,12 @@ lookup finds nothing; it tells you what it couldn't find instead.
 #### Behind a corporate proxy
 
 Some networks re-sign HTTPS traffic with their own root certificate. There,
-`rocm install sdk` can fail with an untrusted-certificate error (`UnknownIssuer`)
-while it reads the package index or looks up the ROCm 10 package metadata, and
-the error then ends with advice for it. Which variable helps depends on what
-failed: the metadata lookup, which runs `uv`, can be fixed with either variable
-below, while a download that ROCm CLI makes itself, such as the package index
-lookup, is fixed only by `SSL_CERT_FILE` (or by adding the root certificate to
-the operating system's store). Set the variable, then run the command again.
+`rocm install sdk` fails with an untrusted-certificate error (`UnknownIssuer`)
+and prints advice for it. Which variable helps depends on what failed: a step
+that runs `uv` can be fixed with either variable below, while a download that
+ROCm CLI makes itself, such as the package index lookup, is fixed only by
+`SSL_CERT_FILE` (or by adding the root certificate to the operating system's
+store). Set the variable, then run the command again.
 
 `SSL_CERT_FILE` names a PEM file. It replaces the certificates that are
 trusted, so the file must hold your system's CA bundle plus your organization's
