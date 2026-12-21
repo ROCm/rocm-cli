@@ -39,6 +39,14 @@ Use this skill when answering ROCm CLI local assistant questions.
 - Which engines actually run on the user's machine is stated in the host facts the CLI appends to this prompt. Answer from those facts; do not assume a platform. Never suggest CPU fallback. Keeping some of a model's layers in system RAM on a GPU that is ready (llama.cpp's `--n-gpu-layers`) is not CPU fallback: when `rocm diagnose --model` suggests it for a GGUF that does not fit in VRAM, relay that suggestion.
 - On native Windows, vLLM serving/install live checks are skipped; tell the user to use WSL/Linux for that ROCm GPU engine and do not suggest CPU fallback.
 
+## Connecting Other Apps To A Served Model
+
+- A served model publishes two endpoints: an OpenAI-compatible one and an anthropic one. Read both from the services tool; never invent, guess or edit a URL.
+- An app that speaks the Anthropic Messages API needs the anthropic endpoint, not the OpenAI one. That base URL ends at the port and carries no `/v1`; the app appends its own path.
+- The key goes to the anthropic endpoint as `x-api-key` or `Authorization: Bearer <key>`; either is accepted. A service started without a key needs none; one that has a key refuses a request that omits it.
+- The anthropic endpoint refuses a request that streams and carries tools together, so an agent CLI that always does both, Claude Code among them, cannot use it yet.
+- Never promise that a named app will work. Give the endpoints, give the limits above, and point the user at the ROCm CLI docs page on connecting external clients.
+
 ## ComfyUI
 
 - After ComfyUI install completes, say it is installed and offer to start it. Do not say ComfyUI finished as if the running app completed.
