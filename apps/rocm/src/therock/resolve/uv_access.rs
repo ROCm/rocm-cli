@@ -11,7 +11,8 @@
 //! there and otherwise skips the step. [`plan_version_resolution`] decides which,
 //! as a pure function of the layout, the access and whether a `uv` is present, so
 //! that every combination is tested without a network. `wheel.rs` acts on the
-//! answer.
+//! answer. The same access also decides whether that `uv pip compile` may download
+//! a Python of its own ([`UvAccess::lets_uv_download_python`]).
 
 use super::super::source::SourceLayout;
 use anyhow::{Context, Result};

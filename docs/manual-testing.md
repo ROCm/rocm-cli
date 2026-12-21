@@ -262,7 +262,7 @@ Expected result:
 - On the same host, with a wheel runtime registered whose manifest records no
   usable Python, `rocm update` (also `--json` and `--dry-run`) still reports.
   The text report gives the runtime's verdict and a `python_note:` line saying
-  an update would use `uv` to install the managed Python, which the check did
+  an update would use `uv` to install the managed Python, which the report did
   not do. Afterwards the data folder has no `tools` folder and the config folder
   has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
   or newer runtime these still resolve the package versions with `uv` and can
