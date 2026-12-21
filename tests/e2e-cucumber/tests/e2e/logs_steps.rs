@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `rocm logs`. Plant deterministic command-log files in the isolated
+//! Steps for `logs.feature`, `rocm logs`. Plant deterministic command-log files in the isolated
 //! data dir, then assert on the search output. `logs` reads only the TAIL of each
 //! file, so the matching lines are planted WITHIN the tail window and the
 //! assertion is on the MATCH COUNT (deterministic), not the recent-line total

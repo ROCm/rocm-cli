@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The embeddable Lemonade runtime: download, extraction and manifest persistence.
+//!
+//! `LemonadeRuntime` and `resolve_runtime` are defined here, not in `backend_alignment`, so a
+//! module that needs the persisted manifest can import this one without importing
+//! `backend_alignment`.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::step_progress::{ProgressConfig, StepProgress};
 use rocm_core::{

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for the chat scenarios: a served mock model, the service listing, and chat
+//! requests through the API and the `rocm chat` CLI.
+
 use cucumber::{given, then, when};
 use e2e_cucumber::mock_server::{
     MockServer, ServiceRecordOptions, chat_text_reply, chat_tool_call_reply,

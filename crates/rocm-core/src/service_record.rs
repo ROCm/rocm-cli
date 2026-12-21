@@ -7,13 +7,10 @@
 //! Identity, endpoint, process-identity (PID + start-ticks for safe stop /
 //! PID-reuse protection), and inference-readiness bookkeeping.
 //!
-//! Used by `apps/rocm` and `apps/rocmd`; `rocm-dash-daemon` also reads this
-//! on-disk format at runtime, through its own `ServiceRecord` mirror struct
-//! in `registry.rs` rather than this type, and the serde test guards that
-//! contract. `rocm-engine-protocol` mentions `ManagedServiceRecord` solely in
-//! a doc comment. `rocm-dash-core` does not depend on `rocm-core` at all;
-//! `rocm-dash-collectors` does since EAI-8457, but only for the shared bounded
-//! `/dev/kfd` probe, and it never reads this on-disk format either.
+//! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
+//! format in `registry.rs`; its test
+//! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes
+//! this type and reads it back through the mirror.
 
 use anyhow::{Context, Result};
 use serde::Serialize;

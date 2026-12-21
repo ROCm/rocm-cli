@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! TheRock SDK install orchestration, and parent of the `therock/` child modules,
+//! which hold the other clusters.
+
 /// Property-based tests for version ordering and update-source selection.
 /// A child module so it can reach this module's private items, and the
 /// `pub(super)` comparators in `version`, directly.

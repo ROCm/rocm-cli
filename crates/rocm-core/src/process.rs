@@ -13,8 +13,7 @@
 //! The bounded subprocess executor — [`run_with_timeout`], which runs a command
 //! to completion with both streams captured and a real time bound, and
 //! [`run_bounded`], the same executor returning a typed capture — lives in the
-//! private `bounded` submodule, split out to keep this file under the module
-//! size limit, and is re-exported from here under its original paths.
+//! private `bounded` submodule and is re-exported from here.
 
 use crate::DEFAULT_LOCAL_HOST;
 use anyhow::{Context, Result, bail};

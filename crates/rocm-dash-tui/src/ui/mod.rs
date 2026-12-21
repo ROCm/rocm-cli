@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The dashboard renderer's entry points: `draw` and `draw_focused`.
+
 pub mod approval;
 pub mod automations_manager;
 pub mod bench_run;
@@ -321,7 +323,7 @@ fn draw_active_manager(f: &mut Frame, rect: Rect, state: &mut AppState, theme: &
 
     // Console sub-view: whichever manager is streaming a job shows the shared
     // job console here, panned by the single `console_scroll`/`console_hscroll`
-    // source. Centralized so the 13 managers don't each duplicate the branch.
+    // source. Centralized so the managers don't each duplicate the branch.
     if let Some(job_id) = state.active_job_id().map(ToOwned::to_owned) {
         // A manager can point its console at a different job, or restart the
         // same one, without the overlay ever closing — so the view is

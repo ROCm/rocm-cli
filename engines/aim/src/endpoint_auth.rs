@@ -5,25 +5,17 @@
 //! Endpoint API-key enforcement for an AIM container.
 //!
 //! AIM images bundle vLLM's OpenAI server, so an endpoint key reaches it as
-//! `VLLM_API_KEY` — and, as with the native vLLM engine, that check alone
-//! guards only a fixed set of path prefixes (`/v1` and a few others) while the
-//! server also answers `/invocations`, `/tokenize`, `/metrics` and more. A
-//! keyed launch therefore also installs the shared every-route middleware
-//! (`rocm_engine_protocol::endpoint_auth`):
+//! `VLLM_API_KEY` — and, as with the native vLLM engine, that check alone leaves
+//! routes such as `/invocations`, `/tokenize` and `/metrics` open. A keyed launch
+//! therefore also installs the shared every-route middleware
+//! (`rocm_engine_protocol::endpoint_auth`). Its key, like the other values set
+//! here, reaches the container through the env file `docker.rs` writes, not the
+//! `docker` command line.
 //!
-//! - the module is written under this engine's data directory and bind-mounted
-//!   read-only into the container at [`CONTAINER_MODULE_DIR`];
-//! - that directory is prepended to the container's `PYTHONPATH`, ahead of the
-//!   value the caller or the image would otherwise have given it;
-//! - `--middleware` is added through `AIM_ENGINE_ARGS`, the JSON object of
-//!   extra `vllm serve` arguments the AIM runtime merges into the selected
-//!   profile's own, keeping any arguments the caller passed there.
-//!
-//! All three travel in the container's env file, never on the `docker` command
-//! line. Because the container's vLLM is not under this process's control,
+//! Because the container's vLLM is not under this process's control,
 //! the supervisor does not take the middleware's presence on trust: once the
 //! container is ready it calls [`PROBE_ROUTE`] without the key and refuses to
-//! serve unless that is refused ([`verify_every_route_guarded`]).
+//! serve unless that answers `401` ([`verify_every_route_guarded`]).
 
 use anyhow::{Context, Result, bail};
 use rocm_engine_protocol::endpoint_auth::{

@@ -4,18 +4,11 @@
 
 //! Approval-gate seam.
 //!
-//! This is a **render + event seam ONLY**. The decision *logic* — what an
-//! approval actually does (run a CLI command, enable full access, approve a
-//! proposal) — stays CLI-side. This module renders an
-//! [`ApprovalRequest`] and reports the user's [`ApprovalVerdict`]; the caller
-//! maps the verdict onto a CLI-side action.
-//!
-//! It must never gain a mutating capability and never touches the read-only
-//! chat seam ([`crate::agent::AgentClient`]).
-//!
-//! Keymap mirrors the frozen rocm-cli `pending_approval` screen: Up/Down/Tab
-//! move the cursor; `y` approves; `n` denies; Esc cancels; Enter performs the
-//! highlighted choice.
+//! A **render + event seam only**: it renders an [`ApprovalRequest`] and reports
+//! the user's [`ApprovalVerdict`]. What an approval actually does (run a CLI
+//! command, enable full access, approve a proposal) stays CLI-side. The module
+//! holds no mutating capability and does not touch the read-only chat seam
+//! ([`crate::agent::AgentClient`]).
 
 use crossterm::event::KeyCode;
 use ratatui::Frame;

@@ -2,20 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm examine`: the command handler (`examine`), which prints the short
-//! report through `examine_report_text.rs`'s `examine_concise_report`, with
-//! `--verbose` the full one through its `examine_human_report`, or with
-//! `--json` the `ExamineJson` document built here — the `Examination`
-//! verbatim plus an `ExamineJsonSummary` of what the CLI knows but the probe
-//! cannot (`ExamineJson`, `ExamineJsonSummary`). With `--check`, a host that is
-//! not ready also ends the command with `rocm_core::NOT_READY_EXIT_CODE` once
-//! the report is printed (`exit_unless_ready`).
-//!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `examine` is `pub(crate)`: `dispatch()` calls it
-//! through the re-import `use crate::examine_cmd::examine;`. The two document
-//! types have no user outside this module and stay private. There is no test
-//! in this crate that calls `examine` or builds the document directly.
+//! `rocm examine`: the command handler and the `--json` document it prints.
 
 use anyhow::Result;
 use rocm_core::{AppPaths, ExamineSummary, RocmCliConfig};

@@ -2,25 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The CLI's audit and lifecycle log: `record_cli_audit_event` writes one
-//! audit event through `rocm_core::append_audit_event`, then appends the same
-//! event as a text line to `logs/cli-lifecycle.log` and to a per-action file
-//! under `logs/cli/` (`append_cli_lifecycle_logs`, `render_cli_lifecycle_log_line`,
-//! `append_text_log_line`, `cli_lifecycle_log_path`, `cli_action_log_path`),
-//! with `sanitize_log_component`/`sanitize_log_value` keeping file names and
-//! log lines to one safe line each.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. This module depends only on `rocm_core`. Callers in
-//! other modules keep reaching these items as `crate::<name>` through the
-//! `use crate::cli_audit::{...};` re-import in `main.rs`; `git grep` for the
-//! name finds them, so they are not listed here. `record_cli_audit_event`,
-//! `cli_lifecycle_log_path` and `sanitize_log_value` are `pub(crate)`; every
-//! other item has no caller outside this module and stays private.
-//!
-//! The two regression tests for this log live in this module's own
-//! `mod tests`, reaching the shared `test_paths` fixture through
-//! `crate::tests::`.
+//! The CLI's audit events and the text lifecycle log under `logs/` they are also
+//! written to.
 
 use std::fs;
 use std::io::Write;

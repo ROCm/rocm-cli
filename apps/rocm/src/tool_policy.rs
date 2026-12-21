@@ -6,22 +6,9 @@
 //! tools a model may request, which of them run immediately, and which need
 //! the user's approval first.
 //!
-//! `validate_chat_tool_call` and the `validate_chat_*_tool_call` family
-//! reject malformed or unsafe requests (a CPU or public-bind `serve`, a
-//! protected install folder, a service id or watcher mode that does not parse);
-//! `chat_rocm_command_action` and `chat_rocm_command_action_from_args` sort a
-//! `rocm` argv into a read-only command or one that needs approval
-//! (`ChatRocmCommandAction`); `chat_tool_approval_request` builds the approval
-//! prompt (`ChatToolApprovalRequest`) the dashboard shows;
-//! `chat_tool_call_is_read_only` is the one yes/no a caller asks before
-//! running a call; and `rocm_chat_tool_requested_args` and
-//! `rocm_chat_tool_requested_command` turn a tool call into the argv and the
-//! one-line command it stands for.
-//!
-//! The module was relocated verbatim from `chat.rs`, whose child modules call
-//! into it and which re-exports the items other modules reach as `chat::<item>`. It calls
-//! nothing in `chat.rs` and nothing in `freeform_planner.rs`, which is what
-//! lets the planner call into it without importing `chat`.
+//! Outside its tests this module calls nothing in `chat.rs` (which re-exports
+//! its items as `chat::<item>`) or `freeform_planner.rs`, so the planner can call
+//! it without importing `chat`.
 
 use crate::rocm_argv::{
     chat_cli_arg_value, chat_cli_arg_value_checked, chat_cli_has_flag, ensure_flag,

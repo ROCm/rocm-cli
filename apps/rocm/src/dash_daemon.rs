@@ -4,15 +4,14 @@
 
 //! The embedded telemetry daemon behind a live `rocm dash`.
 //!
-//! Every live dashboard of a user points at the same unix socket, and the
-//! daemon runs inside a dashboard process rather than on its own. So each live
-//! dashboard runs a *keeper*: a task that tries to serve the socket, and while
-//! another dashboard's daemon owns it, keeps trying a few times a second. The
-//! daemon's own socket claim (`rocm_dash_daemon::server`) lets exactly one of
-//! them bind and refuses the rest with `SocketInUse`, which is what the keeper
-//! retries on. When the owning dashboard closes -- or is killed -- one of the
-//! dashboards still open takes over within a poll, and every client's
-//! reconnect loop finds the socket served again.
+//! A live dashboard points at the user's unix socket, and the daemon runs inside
+//! a dashboard process rather than on its own. So a live dashboard runs a
+//! *keeper*: a task that tries to serve the socket, and while another
+//! dashboard's daemon owns it, keeps trying a few times a second. The daemon's
+//! own socket claim (`rocm_dash_daemon::server`) refuses a second binder with
+//! `SocketInUse`, which is what the keeper retries on. When the owning dashboard
+//! closes -- or is killed -- one of the dashboards still open takes over within a
+//! poll.
 //!
 //! Unix only: there is no daemon socket on Windows, where the dashboard
 //! collects in process.
