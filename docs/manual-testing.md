@@ -2905,8 +2905,8 @@ Expected result:
   estimated, saying that only that many smallest are read in one command and to
   ask about one of them by name.
 - No `mmproj-*.gguf` appears as a quantization.
-- The whole thing finishes within two minutes, or says which quantizations the
-  budget did not reach.
+- The whole thing finishes within the budget `rocm diagnose --help` states under
+  `--model`, or says which quantizations the budget did not reach.
 - Asking about one of the quantizations by name (`<owner>/<repo>:<QUANT>`)
   gives the full breakdown for it, and its total agrees with that row.
 
