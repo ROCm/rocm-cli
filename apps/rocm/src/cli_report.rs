@@ -3,14 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared formatter for the "headline, then indented `key: value` details"
-//! convention already used ad hoc across the CLI (SDK install success,
-//! service stop/restart, runtime activation). Every action a user approves
-//! should produce an equally clear reaction; this gives commands a single
-//! place to build that reaction instead of hand-rolling `println!`/`writeln!`
-//! sequences.
-//!
-//! It also holds [`JsonOrText`] and [`print_json_or_text`], the one way a
-//! command with a `--json` flag prints a single value as either JSON or text.
+//! convention. An action a user approves should get an equally clear reaction;
+//! this gives commands one place to build that reaction instead of hand-rolling
+//! `println!`/`writeln!` sequences.
 
 use std::fmt::Write as _;
 
@@ -81,7 +76,9 @@ pub(crate) fn write_marked_row(
 /// limit, a note about how the value was gathered), put it in a small borrowing
 /// view struct that serializes as the value and implements this trait. Output
 /// that streams, has a different shape in each mode, or interleaves other work
-/// (side effects, audit events) with the printing stays hand-written.
+/// (side effects, audit events) with the printing stays hand-written. An
+/// existing `--json` call site that fits it (one value, one text rendering) and
+/// branches by hand moves over when a change touches it.
 pub(crate) trait JsonOrText: Serialize {
     fn render_text(&self) -> String;
 

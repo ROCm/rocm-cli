@@ -4,11 +4,8 @@
 
 //! The runners of `rocm fix`: one per auto-applicable fix.
 //!
-//! A runner takes the caller's [`FixOptions`] (the Linux override runner takes
-//! none: it only reports), prints the exact change, honors `--dry-run`, asks
-//! for consent through [`confirm`] and returns an [`exit`] code. The `_linux`
-//! and `_windows` variants are plain functions that every platform compiles;
-//! the catalog in `fix/catalog.rs` names the entry point of each recipe's
+//! The `_linux` and `_windows` variants are plain functions that every platform
+//! compiles; the catalog in `fix/catalog.rs` names the entry point of each recipe's
 //! runner and the running OS decides which variant runs.
 
 use super::catalog::{
@@ -47,7 +44,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn is_root() -> bool {
-    run("id", &["-u"], QUERY_TIMEOUT).1.trim() == "0"
+    run("id", &["-u"], QUERY_TIMEOUT).stdout.trim() == "0"
 }
 
 /// Pick the shell rc file to append to (.zshrc for zsh, else .bashrc).

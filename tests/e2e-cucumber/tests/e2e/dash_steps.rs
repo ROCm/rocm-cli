@@ -1586,6 +1586,67 @@ async fn press_escape(world: &mut E2eWorld) {
         .unwrap_or_else(|e| panic!("failed to send Escape: {e}"));
 }
 
+#[when("the user toggles mouse capture")]
+async fn toggle_mouse_capture(world: &mut E2eWorld) {
+    session(world)
+        .send("m")
+        .unwrap_or_else(|e| panic!("failed to send m: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is on")]
+async fn mouse_tracking_mode_is_on(world: &mut E2eWorld) {
+    // Polls rather than reading `mouse_capture_active()` immediately: a
+    // keystroke just sent races the reader thread actually processing the
+    // response bytes, the same reason every other emitted-state read in this
+    // driver waits first (`wait_for_screen`, `wait_for_refusal`).
+    session(world)
+        .wait_for_mouse_capture(true, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned on: {e}"));
+}
+
+#[then("the terminal's mouse-tracking mode is off")]
+async fn mouse_tracking_mode_is_off(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_mouse_capture(false, default_timeout())
+        .await
+        .unwrap_or_else(|e| panic!("mouse-tracking mode never turned off: {e}"));
+}
+
+// The two steps below read the footer's own label off the real screen, in the
+// same scenario that reads the terminal's real tracking mode — so "the footer
+// reflects the terminal's actual state" is asserted against both halves at
+// once, rather than resting on in-process unit tests that never drive a
+// terminal. The label fits on the Home tab at the default 80-column pty
+// (`which_help_and_theme_chips_survive_at_the_minimum_supported_width` renders
+// that row), so there is no width reason to check it only in-process.
+//
+// The released label contains the captured one, so the "on" check has to
+// require `mouse off` to be absent rather than merely matching `mouse`.
+#[then("the footer says mouse capture is off")]
+async fn footer_says_mouse_capture_off(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the footer to read `mouse off`",
+            |screen| screen.contains("mouse off"),
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the footer never reported capture released: {e}"));
+}
+
+#[then("the footer says mouse capture is on")]
+async fn footer_says_mouse_capture_on(world: &mut E2eWorld) {
+    session(world)
+        .wait_for_screen_where(
+            "the footer to read `mouse` without `off`",
+            |screen| screen.contains("mouse") && !screen.contains("mouse off"),
+            default_timeout(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the footer never reported capture restored: {e}"));
+}
+
 #[when("the user opens dashboard help")]
 async fn open_dashboard_help(world: &mut E2eWorld) {
     session(world)

@@ -6,80 +6,11 @@
 //! plus the managed-service record reads and the `stop_server` answer shape the
 //! stop and restart paths build on.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change, and later
-//! narrowed twice: the process-control cluster (stop, restart and the internal
-//! sandbox-tool runner) lives in `service_control.rs`, and the `--follow` tail
+//! The process-control cluster (stop, restart and the internal sandbox-tool
+//! runner) lives in `service_control.rs`, and the `--follow` tail
 //! (`follow_service_logs`, `FollowCursor`, `FollowFooter`) in
-//! `service_log_follow.rs` (see `docs/architecture.md`). The log *views* here
-//! read a bounded tail (`rocm_core::LogTail`), which is not what a
-//! `FollowCursor` does.
-//!
-//! This module owns: the CLI/TUI logs browser (`render_logs_text`,
-//! `render_logs_browser_text`, `render_logs_browser_page_text`,
-//! `render_logs_browser_page_text_with_options`, `logs_browser_total_pages`,
-//! the `LogBrowserEntry` type, `collect_log_browser_entries`,
-//! `filter_log_browser_entries`, `log_browser_source_label`,
-//! `write_past_attempts_hint`), the `rocm services`/`rocm services logs`
-//! status surfaces (`render_services_text`, `render_services_json`,
-//! `render_service_logs_text`, `render_service_logs_text_with_options`,
-//! `render_service_action_result`, `read_managed_service_manifest`,
-//! `load_managed_service`), the internal `rocmd`-compatible
-//! status surface (`render_internal_status_text`), the `stop_server` answer shape
-//! (`internal_stop_server_value`, `service_stop_unconfirmed`) and its renderer
-//! (`render_unconfirmed_service_stop`, `process_check_command`), plus
-//! `validate_service_id`, `list_log_files`, `read_optional_tail_lines`, and the
-//! CLI-lifecycle-log tail formatting helpers (`format_cli_lifecycle_tail_line`,
-//! `lifecycle_event_label`, `humanize_log_label`, `lifecycle_field`,
-//! `read_log_tail`).
-//!
-//! The `LogBrowserEntry` struct moved here with the logs browser and stays
-//! private.
-//!
-//! `dispatch()` calls directly into this module at several points —
-//! `render_internal_status_text`, `render_service_logs_text`,
-//! `render_logs_browser_text`, and `render_logs_text` — re-imported via
-//! `use crate::services_text::{...};`. `services_cmd.rs`'s `services()` calls
-//! `render_services_text`, `render_services_json` and
-//! `render_service_logs_text` through its own imports, its
-//! `service_action_approved` reads `validate_service_id` and
-//! `read_managed_service_manifest`, and its `finish_service_action` reads
-//! `render_service_action_result`, `render_service_action_result_with_helper_note`
-//! and `service_stop_unconfirmed`. `service_records.rs`
-//! reads `validate_service_id` (in `service_record_artifacts` and
-//! `remove_managed_service_record`) and
-//! `load_managed_service` (in `remove_managed_service_record` and
-//! `apply_service_prune_plan`).
-//! `load_managed_service` is `pub(crate)` and read from `runtime_services.rs`
-//! (reconciling live servers against a runtime activation), from
-//! `service_control.rs` and from `managed_service_status.rs`'s own test module;
-//! `read_managed_service_manifest` (also read from `services_cmd.rs`),
-//! `internal_stop_server_value` and `process_check_command` are `pub(crate)` for
-//! `service_control.rs` (the last one only for its tests); `load_managed_service` and
-//! `render_service_logs_text` are also what `service_log_follow.rs` calls back
-//! into this module for (the liveness re-read and the snapshot it prints before
-//! the follow starts); `read_log_tail`, `render_logs_text`,
-//! `render_logs_browser_text`, `render_services_text` and
-//! `render_service_logs_text` are also `pub(crate)` and read from
-//! `chat/mcp_bridge.rs`'s read-only command runner; `validate_service_id` is also
-//! `pub(crate)` and read from `tool_policy.rs`'s service-tool validation,
-//! `services_cmd.rs` and `service_records.rs`; `read_optional_tail_lines` and
-//! `render_service_action_result` are also `pub(crate)` and read from
-//! `service_launch.rs`'s managed-spawn/attach path. Every other item in this
-//! list has no caller outside this module and stays private.
-//!
-//! The regression tests for what stays here live in this module's own
-//! `mod tests`, reaching shared fixtures (`test_paths`) through `crate::tests::`
-//! the same way other mechanically relocated modules do. The tests that drive
-//! the stop and restart paths moved to `service_control.rs` and the ones that
-//! drive the `--follow` tail to `service_log_follow.rs`; `assert_no_retry_line`
-//! stays here as a `pub(crate)` helper because it checks this module's
-//! unconfirmed-stop rendering and `service_launch.rs`'s tests read it too. Two
-//! tests that call `load_managed_service` only incidentally — their primary
-//! subject is `runtime_services::pin_service_record_to_runtime`/
-//! `restore_service_record_pin` and
-//! `runtime_services::restart_service_onto_runtime_with`'s outcome
-//! classification respectively — stay in `main.rs`'s shared `mod tests`
-//! instead.
+//! `service_log_follow.rs`. The log *views* here read a bounded tail
+//! (`rocm_core::LogTail`), which is not what a `FollowCursor` does.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -2402,6 +2333,139 @@ pub(crate) mod tests {
         assert!(
             rendered.contains("  Read the newest: rocm services logs svc-failed-newest"),
             "{rendered}"
+        );
+        Ok(())
+    }
+
+    /// What `rocm services list --json` leaves out while a value is unknown is what
+    /// its `--help` and the README say it leaves out. The keys come from one list in
+    /// `rocm-core`, which a test there holds equal to the record's own skip rules;
+    /// this one holds the real output, the help text and the README paragraph to it.
+    #[test]
+    fn services_json_leaves_out_the_keys_the_help_and_the_readme_name() -> Result<()> {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        let (root, paths) = test_paths("services-json-omitted");
+        paths.ensure()?;
+        ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11442,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        )
+        .write()?;
+        let output = render_services_json(&paths, true)?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let record = listed
+            .get(0)
+            .and_then(serde_json::Value::as_object)
+            .expect("one record is listed");
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(
+                !record.contains_key(key),
+                "`{key}` is left out of a record that has no value for it:\n{output}"
+            );
+        }
+
+        // The help and the README both say "six keys": a list of another length
+        // has to change that sentence with it.
+        assert_eq!(rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN.len(), 6);
+
+        let mut cli = crate::cli_command();
+        let help = cli
+            .find_subcommand_mut("services")
+            .and_then(|services| services.find_subcommand_mut("list"))
+            .expect("services list subcommand")
+            .render_long_help()
+            .to_string();
+        let help = flat(&help);
+
+        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
+        let paragraph = readme
+            .split("\n\n")
+            .find(|paragraph| paragraph.starts_with("`rocm services list --json` prints"))
+            .map(flat)
+            .expect("the README paragraph on `rocm services list --json`");
+
+        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
+            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
+            assert!(
+                paragraph.contains(&format!("`{key}`")),
+                "the README paragraph names `{key}`"
+            );
+        }
+        for text in [&help, &paragraph] {
+            assert!(text.contains("six keys"), "{text}");
+        }
+        Ok(())
+    }
+
+    /// The help and the README say a listing can be what writes
+    /// `settled_stop_unix_ms` (a requested stop is confirmed by whichever of the
+    /// stop, a listing, `rocm dash` or the daemon sees the processes gone first)
+    /// and that `relaunch_started_unix_ms` belongs to `rocm services restart`
+    /// alone. This drives the listing: a record carrying a stop request and naming
+    /// no process gets the stamp in the output and on disk, and no relaunch stamp.
+    /// The text naming the keys is `services_json_leaves_out_the_keys_the_help_and_the_readme_name`'s.
+    #[test]
+    fn a_listing_confirms_a_requested_stop_and_never_stamps_a_relaunch() -> Result<()> {
+        let (root, paths) = test_paths("services-json-settles-stop");
+        paths.ensure()?;
+        let mut record = ManagedServiceRecord::new(
+            &paths,
+            "svc-stop-requested",
+            "vllm",
+            "qwen",
+            "Qwen/Qwen3.5",
+            "127.0.0.1",
+            11443,
+            "managed",
+            std::process::id(),
+            None,
+            None,
+            None,
+        );
+        "stopped".clone_into(&mut record.status);
+        record.clear_recorded_processes();
+        record.stop_requested_unix_ms = Some(1234);
+        record.write()?;
+        assert!(record.settled_stop_unix_ms.is_none(), "premise");
+
+        let output = render_services_json(&paths, true)?;
+        let on_disk = ManagedServiceRecord::read_manifest(&paths, "svc-stop-requested")?;
+        let _ = fs::remove_dir_all(root);
+
+        let listed: serde_json::Value = serde_json::from_str(&output)?;
+        let listed = listed.get(0).expect("the record is listed");
+        assert_eq!(
+            listed.get("settled_stop_unix_ms"),
+            Some(&serde_json::json!(1234)),
+            "the listing carries the stamp of the stop it confirmed:\n{output}"
+        );
+        assert!(
+            listed
+                .get("stop_requested_unix_ms")
+                .is_some_and(serde_json::Value::is_null),
+            "the request itself is consumed:\n{output}"
+        );
+        assert!(
+            listed.get("relaunch_started_unix_ms").is_none(),
+            "only a restart stamps a relaunch:\n{output}"
+        );
+        assert_eq!(
+            on_disk.settled_stop_unix_ms,
+            Some(1234),
+            "the listing persisted what it confirmed"
         );
         Ok(())
     }

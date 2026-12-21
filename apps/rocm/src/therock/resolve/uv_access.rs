@@ -4,13 +4,14 @@
 
 //! Who may fetch `uv` while a wheel stack is resolved.
 //!
-//! On the ROCm 10 layout `uv pip compile` is the one step of resolution that can
-//! download the managed `uv` and create the data folder's `tools` folder. A real
-//! install and an update ([`UvAccess::Acquire`]) take it as they always did; a
-//! preview ([`UvAccess::PresentOnly`]) runs a `uv` that is already there and
-//! otherwise skips the step. [`plan_version_resolution`] decides which, as a pure
-//! function of the layout, the access and whether a `uv` is present, so that every
-//! combination is tested without a network. `wheel.rs` acts on the answer.
+//! On the ROCm 10 layout `uv pip compile` can download the managed `uv` and
+//! create the data folder's `tools` folder. A real install and an update
+//! ([`UvAccess::Acquire`]) take it; a preview or the
+//! startup update check ([`UvAccess::PresentOnly`]) runs a `uv` that is already
+//! there and otherwise skips the step. [`plan_version_resolution`] decides which,
+//! as a pure function of the layout, the access and whether a `uv` is present, so
+//! that every combination is tested without a network. `wheel.rs` acts on the
+//! answer.
 
 use super::super::source::SourceLayout;
 use anyhow::{Context, Result};
@@ -26,7 +27,8 @@ pub(super) enum UvAccess {
     /// A real install or an update: take the managed `uv`, downloading it if no
     /// copy is installed yet. This is what resolution has always done.
     Acquire,
-    /// A preview: use a `uv` that is already there and never fetch one.
+    /// A preview or the startup update check: use a `uv` that is already there and
+    /// never fetch one.
     PresentOnly,
 }
 

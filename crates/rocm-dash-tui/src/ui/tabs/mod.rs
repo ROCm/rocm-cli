@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Tabbed view modes. Each tab module exposes a single
-//! `pub fn draw(f, area, state, theme)` so they can be implemented in parallel
-//! without touching shared files.
+//! Tabbed view modes and the folder-tab chrome.
+//!
+//! `outlined_chip_spans` computes the tab-chip geometry; the painter (`draw_tab_panel`) and
+//! the click hit-test (`compute_chip_layout`) are both built on it, so a click resolves to
+//! the tab drawn at that column.
 
 pub mod bench;
 pub mod chat;

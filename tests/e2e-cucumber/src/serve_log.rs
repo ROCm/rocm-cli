@@ -14,26 +14,7 @@
 //! `--managed` is what makes a stall this opaque: `rocm serve` returns as soon as
 //! the supervisor is launched, so an engine that dies afterwards leaves a **zero**
 //! exit code and no CLI-side error at all. Nothing about the failure is visible
-//! from the exit status, which is why this module collects the evidence from
-//! elsewhere — the CLI's own output, the engine's log, and the device state.
-//!
-//! Two things come out of here, and a failing serve step wants both:
-//!
-//! - [`service_log_tail`] — the last lines, quoted straight into the panic so the
-//!   job log explains itself without downloading anything;
-//! - [`archive_service_log`] — the whole file, copied into the results directory
-//!   CI uploads, because the tail cannot show the engine's STARTUP banner (which
-//!   backend and device it chose), and the temp directory holding the original is
-//!   deleted with the scenario.
-//!
-//! The file also holds the loopback-port probing the harness uses when a fixed
-//! port is not usable: [`port_is_bindable`] (does a bind succeed),
-//! [`wait_for_port_usable`] (poll until it does, or report who holds it),
-//! [`kill_listeners_on_port_async`] (the bounded kill that wait retries with) and
-//! [`port_holders`] / [`port_holders_async`] / [`probe_text`] (the holder listing
-//! a failure quotes). The serve steps call all but the listing; `http_server.rs`
-//! calls only [`port_holders_async`], from the bind-failure path of its in-process
-//! test servers, which is not a serve step.
+//! from the exit status, so the evidence has to come from elsewhere.
 
 use std::path::Path;
 use std::time::Duration;

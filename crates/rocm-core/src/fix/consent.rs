@@ -4,16 +4,9 @@
 
 //! Consent and the shared execution helpers of `rocm fix`.
 //!
-//! The consent decision (`consent_without_prompt`, `confirm`), the timeouts
-//! the runners run host commands under, the running-OS family a recipe is
-//! selected by (`current_os`), and the stderr/stdout helpers (`fail!`,
-//! `relay_output`) that cannot themselves panic when a pipe is closed. Used
-//! by `fix.rs` and its runners.
-//!
-//! Also the one way a runner runs a host command ([`run_step`]) and reports
-//! how it ended ([`Step`], [`StepFailure`]): the line printed and the exit
-//! code returned come from the same value, so a timeout cannot be reported as
-//! an exit code, nor an unfinished change as "NOT changed".
+//! A step's failure ([`Step`], [`StepFailure`]) carries the line printed and the exit
+//! code returned as one value, so a timeout cannot be reported as an exit code, nor an
+//! unfinished change as "NOT changed".
 
 use super::options::exit;
 use crate::command_capture::{CommandCapture, CommandOutcome};
@@ -64,10 +57,12 @@ pub(super) fn relay_output(out: &str, err: &str) {
 /// The runners take this as an injected
 /// `FnMut(&str, &[&str], Duration) -> CommandCapture`, so their tests drive
 /// every [`CommandOutcome`] without a real `setx`, `PowerShell` or `sudo`. It
-/// calls the bounded executor directly rather than the `probe_exec::run`
-/// adapter, which folds a timeout and a failed wait into exit code `124` and
-/// a program that cannot start into `127` -- which is how a timed-out
-/// `usermod` used to be reported as "usermod exited 124".
+/// calls the bounded executor directly, naming the program in the executor's
+/// messages, rather than `probe_exec::run`, which returns the same capture and
+/// labels it `process`. Before `run` returned the capture it folded a timeout
+/// and a failed wait into exit code `124` and a program that cannot start into
+/// `127` -- which is how a timed-out `usermod` used to be reported as "usermod
+/// exited 124".
 ///
 /// The executor stops the direct child only (see `process/bounded.rs`), so a
 /// command run under `sudo` may still finish after a timeout; [`Step::failure`]

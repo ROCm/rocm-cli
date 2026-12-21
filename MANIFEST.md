@@ -398,7 +398,6 @@ repository.
 | regex | 1.13.2 | MIT OR Apache-2.0 |
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
-| reqwest | 0.12.28 | MIT OR Apache-2.0 |
 | reqwest | 0.13.4 | MIT OR Apache-2.0 |
 | rig-core | 0.38.1 | MIT |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
@@ -710,7 +709,8 @@ When a wheel-format SDK install is performed and no `uv` binary is available
 via `ROCM_CLI_UV_BINARY`, the CLI downloads a standalone `uv` binary from the
 official uv GitHub releases at `https://github.com/astral-sh/uv/releases/`.
 The binary is cached in the rocm-cli managed data directory and reused for
-subsequent operations. The version may be pinned via `ROCM_CLI_UV_VERSION`.
+subsequent operations. This build downloads the `uv` release it pins, in its own
+folder, and `ROCM_CLI_UV_VERSION` chooses another release or `latest`.
 
 `uv`'s own content-addressed package cache is also kept in the managed data
 directory (at `<data-dir>/uv-cache`), so that it is reachable from the
@@ -868,18 +868,19 @@ from the dependency lockfile by [`cargo-about`] using the committed `about.toml`
 dependency tree changes — and as part of every release — with:
 
 ```bash
-cargo install cargo-about@0.9.1 --locked --features cli   # one-time
 cargo xtask tpn
 ```
 
-With the prek hooks installed this runs automatically whenever you commit a
-dependency-graph change, so the notices rarely go stale by hand; the hook skips
-if cargo-about is absent or not the pinned version.
+`cargo xtask tpn` needs `cargo-about` at one version; it names that version and
+prints the install command when yours is missing or different. With the prek hooks
+installed this runs automatically whenever you commit a dependency-graph change, so
+the notices rarely go stale by hand; the hook skips if cargo-about is absent or
+not that version.
 
 CI verifies the committed file is current with `cargo xtask tpn --check`; a new
 dependency under a license not listed in `about.toml` fails the check until the
-license is reviewed and added (or the dependency dropped). CI pins the
-cargo-about version shown above — install that same version so your regenerated
-file matches the check.
+license is reviewed and added (or the dependency dropped). CI runs the same
+cargo-about version `cargo xtask tpn` names, so your regenerated file matches the
+check.
 
 [`cargo-about`]: https://github.com/EmbarkStudios/cargo-about

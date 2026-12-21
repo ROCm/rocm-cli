@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The sandbox-tool vocabulary types. This module imports no other module of the crate, so the
+//! vocabulary can be used without importing `cli`.
+
 use clap::ValueEnum;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, ValueEnum)]

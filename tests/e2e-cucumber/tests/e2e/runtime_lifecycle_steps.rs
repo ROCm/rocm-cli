@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for the runtime state machine: `runtimes activate/rollback/uninstall/
-//! import`. Black-box against the isolated runtimes registry. A real SDK runtime
+//! Steps for `runtime_lifecycle.feature`, the runtime state machine.
+//! Black-box against the isolated runtimes registry. A real SDK runtime
 //! needs a multi-GiB download and a GPU family, so instead these plant READ-ONLY
 //! `tarball` runtime manifests: the CLI validates a read-only tarball runtime by
-//! only requiring its `install_root` to be a directory holding a non-dot payload
-//! file — no python, no GPU, no download. That makes the whole state machine
+//! requiring its `install_root` to be a directory holding a non-dot payload
+//! entry (`validate_runtime_manifest_for_activation` in
+//! `apps/rocm/src/runtime_registry.rs`) — no python, no GPU, no download. That makes the whole state machine
 //! exercisable on the mock lane. Contracts verified against the running Linux
 //! binary (EAI-8072). Related EAI-7404.
 
@@ -70,7 +71,7 @@ const SERVICE_PORT: u16 = 58_921;
 /// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
 /// scenario is about one version). Returns the install_root so a scenario can
 /// assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
+pub(crate) fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),

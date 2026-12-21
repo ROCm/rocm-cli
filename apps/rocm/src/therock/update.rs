@@ -9,9 +9,11 @@
 //! preview). They differ in `PythonAccess`: given a wheel runtime that records
 //! no usable Python, the plan prepares a managed Python (an apply needs one),
 //! while the check works the wheel tag out from the interpreter the layout
-//! requires and carries a `python_note` saying the preparation was left undone
+//! requires and carries a `python_note` saying the preparation was left undone.
+//! The startup check differs in `UvFetch` too: it never downloads `uv`.
 //! (`resolve_latest_for_manifest` re-resolves a wheel runtime through
-//! `resolve_pip_runtime_with_timeout` and a tarball one through
+//! `resolve_pip_runtime_with_timeout`, or through
+//! `resolve_pip_runtime_present_uv_with_timeout` under `UvFetch::Never`, and a tarball one through
 //! `resolve_tarball_artifact_with_timeout`, on the layout the runtime was
 //! installed from) and `runtime_freshness` classifies it (`RuntimeFreshness`:
 //! up to date, update available, repair available, or ahead of the index) into
@@ -31,13 +33,14 @@
 use super::family::family_override_or_recovered_arch;
 use super::process::SuppressProgressOutput;
 use super::python::{
-    PythonLauncher, PythonRequirement, PythonSource, plan_python_launcher,
+    PythonLauncher, PythonRequirement, PythonSource, WheelCompatibility, plan_python_launcher,
     python_launcher_install_ready, python_requirement, python_requirement_for_tag,
     resolve_python_launcher, wheel_compatibility_for_python,
 };
 use super::resolve::{
-    AggregateDeviceTarget, resolve_pip_runtime_with_timeout, resolve_tarball_artifact_with_timeout,
-    wheel_runtime_composition,
+    AggregateDeviceTarget, PipRuntimePlan, PipRuntimeResolution,
+    resolve_pip_runtime_present_uv_with_timeout, resolve_pip_runtime_with_timeout,
+    resolve_tarball_artifact_with_timeout, wheel_runtime_composition,
 };
 use super::source::{SourceLayout, THEROCK_NEXT_MIN_MAJOR, TheRockChannel};
 use super::version::{parse_version, runtime_version_display, version_relation};
@@ -107,6 +110,18 @@ pub(crate) struct RuntimeUpdatePlan {
 enum PythonAccess {
     MayPrepare,
     SearchOnly,
+}
+
+/// Whether resolving a wheel runtime's latest version may download `uv`.
+///
+/// The ROCm 10 layout has `uv pip compile` choose the `torch` builds, which
+/// fetches a managed `uv` when none is installed. The network timeout of a check
+/// does not bound that download, so a check that runs ahead of another command
+/// goes without.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum UvFetch {
+    MayDownload,
+    Never,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -425,8 +440,13 @@ fn plan_runtime_update(
     download_timeout_secs: Option<u64>,
     python_access: PythonAccess,
 ) -> Result<RuntimeUpdatePlan> {
-    let latest =
-        resolve_latest_for_manifest(paths, manifest, download_timeout_secs, python_access)?;
+    let latest = resolve_latest_for_manifest(
+        paths,
+        manifest,
+        download_timeout_secs,
+        python_access,
+        UvFetch::MayDownload,
+    )?;
     let freshness = runtime_freshness_with_manifests(
         manifests,
         manifest,
@@ -532,11 +552,53 @@ pub(crate) fn recorded_python_version(manifest: &InstalledRuntimeManifest) -> Op
         .then(|| recorded_python_requirement(manifest, layout).version)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_pip_runtime_for_check(
+    paths: &AppPaths,
+    channel: TheRockChannel,
+    family_override: Option<&str>,
+    wheel_compatibility: &WheelCompatibility,
+    layout_override: Option<SourceLayout>,
+    include_devel: bool,
+    download_timeout_secs: Option<u64>,
+    uv_fetch: UvFetch,
+) -> Result<PipRuntimeResolution> {
+    match uv_fetch {
+        UvFetch::MayDownload => resolve_pip_runtime_with_timeout(
+            paths,
+            channel,
+            family_override,
+            wheel_compatibility,
+            None,
+            layout_override,
+            include_devel,
+            download_timeout_secs,
+        ),
+        UvFetch::Never => match resolve_pip_runtime_present_uv_with_timeout(
+            paths,
+            channel,
+            family_override,
+            wheel_compatibility,
+            None,
+            layout_override,
+            include_devel,
+            download_timeout_secs,
+        )? {
+            PipRuntimePlan::Resolved(resolution) => Ok(resolution),
+            PipRuntimePlan::NeedsUv(unresolved) => bail!(
+                "ROCm {} needs uv, and no managed uv is installed; the startup check does not download it (`rocm update` does)",
+                unresolved.rocm_version
+            ),
+        },
+    }
+}
+
 fn resolve_latest_for_manifest(
     paths: &AppPaths,
     manifest: &InstalledRuntimeManifest,
     download_timeout_secs: Option<u64>,
     python_access: PythonAccess,
+    uv_fetch: UvFetch,
 ) -> Result<ResolvedRuntimeUpdate> {
     let channel = TheRockChannel::parse(&manifest.channel)?;
     let layout = manifest_source_layout(manifest)?;
@@ -569,17 +631,17 @@ fn resolve_latest_for_manifest(
                 }
             };
             let family_override = manifest_wheel_family_override(manifest);
-            let resolution = resolve_pip_runtime_with_timeout(
+            let resolution = resolve_pip_runtime_for_check(
                 paths,
                 channel,
                 Some(family_override.as_str()),
                 &wheel_compatibility,
-                None,
                 Some(layout),
                 // An update re-resolves for the install it will reinstall, so it
                 // must resolve against the extras that runtime already has.
                 manifest.includes_devel(),
                 download_timeout_secs,
+                uv_fetch,
             )?;
             // Prefer the device payload this runtime was actually built with over
             // a fresh host probe. Planning must predict the key an apply will
@@ -724,6 +786,7 @@ fn build_startup_update_check_record(
         manifest,
         download_timeout_secs,
         PythonAccess::SearchOnly,
+        UvFetch::Never,
     ) {
         Ok(latest) => {
             let freshness = runtime_freshness_with_manifests(

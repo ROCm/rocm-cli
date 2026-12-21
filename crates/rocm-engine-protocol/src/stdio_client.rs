@@ -8,15 +8,8 @@
 //! serves one request; an `install` or a `launch` starts two, one after the
 //! other: the `capabilities` check described below, then the request itself.
 //!
-//! `rocm` and `rocmd` both talk to engines this way and share this one
-//! implementation. They differ in *which* process they start (`rocm` runs the
-//! resolved engine binary with `stdio`, or answers a built-in engine in its own
-//! process without a child at all; `rocmd` runs `rocm __engine-stdio <engine>`),
-//! and that stays with each caller. What is shared is everything that follows
-//! the choice of program: the request framing, the environment, how stderr is
-//! handled, the write guard against SIGPIPE, what a failing exit status or an
-//! unusable answer is reported as, and decoding the response. The few things
-//! the callers want differently are the fields of [`EngineStdioOptions`].
+//! Which program to start is the caller's choice; the few other things callers
+//! want differently are the fields of [`EngineStdioOptions`].
 //!
 //! It is also where the engine protocol version is enforced on the client side
 //! (the rule is in the `protocol_version` module). An answer's
@@ -30,15 +23,12 @@
 //! unless that answer is in a protocol this build can use. The other methods are
 //! sent once, as they are.
 //!
-//! The whole of an engine's stdout must be its one answer: an engine writes
-//! only its JSON answer to stdout and its logs to stderr. Output that is not
-//! exactly one envelope is refused, never salvaged, and the error says what was
-//! wrong with it: nothing printed; other output before or after an answer,
-//! which it quotes; or JSON that is not an envelope, or not JSON, quoting the
-//! start of stdout.
+//! The whole of an engine's stdout must be its one answer, with its logs on
+//! stderr. Output that is not exactly one envelope is refused rather than
+//! salvaged (see `unreadable_stdout`), and the error says what was wrong with it.
 //!
 //! The request and the child's lifetime are not bounded by a timeout: an engine
-//! install legitimately runs for minutes, and no caller has ever set one. That
+//! install legitimately runs for minutes. That
 //! holds for the `capabilities` child that goes before an `install` or a
 //! `launch` too, so those requests wait, unbounded, on two children in turn.
 //!
@@ -46,9 +36,7 @@
 //! limit rather than an oversight. The answer is read to the end of the child's
 //! stdout, and the stderr collector is joined, so an engine that leaves a
 //! grandchild holding either pipe open makes the request wait for that grandchild
-//! to exit. Both clients this one replaces behaved the same way (`rocm` read
-//! stdout to the end then joined its stderr thread; `rocmd` used
-//! `wait_with_output`). The `capabilities` check before an `install` or a
+//! to exit. The `capabilities` check before an `install` or a
 //! `launch` is a second child exposed to the same wait, so an engine that
 //! leaves a grandchild holding a pipe can hang the check as well as the
 //! request; the daemon is long lived and a hung request holds its caller.
@@ -57,17 +45,15 @@
 //! deadline after it exits, and choosing what to report when the deadline
 //! passes (an answer already complete? a partial one?). That is a timeout
 //! policy for an engine contract nothing here sets, so it is left to be decided
-//! on its own. The one wait this client adds itself, for the stderr of a child
-//! whose request could not be written, is bounded by `EXITED_STDERR_GRACE`.
+//! on its own. The wait for the stderr of a child it has already killed, after
+//! a request that could not be written or an answer that could not be read, is
+//! bounded by `EXITED_STDERR_GRACE`.
 //!
-//! A request that cannot be written is the other place the answer-wins rule does
-//! not apply: if the engine answered and exited without draining a request larger
-//! than a pipe buffer, the write fails, the child is killed and its stdout is
-//! never read, so the error carries its stderr and not its answer. Every engine
-//! here (`lemonade`, `vllm`, `aim`, and the `rocm __engine-stdio` verb that serves
-//! the built-in ones, once it has accepted the engine name) reads stdin to the end
-//! before it answers, so reaching this needs an engine that breaks the
-//! protocol. Decoding such an answer would mean
+//! A request that cannot be written is reported by its error even when the
+//! engine answered: if the engine answered and exited without draining a request
+//! larger than a pipe buffer, the write fails, the child is killed and its stdout
+//! is never read, so the error carries its stderr and not its answer. Decoding
+//! such an answer would mean
 //! waiting, up to a deadline, for the child to finish printing it and to exit
 //! before deciding it is complete, and an engine that has stopped reading is no
 //! engine to wait for, so it is left as a documented limit.
@@ -82,18 +68,6 @@
 //! sink, not just a quiet engine. It is accepted: a guard that could be taken
 //! back mid-write does not exist, and without one a closed sink would end
 //! `rocm` before the request could report why.
-//!
-//! These three are deliberate tradeoffs, not oversights: the wait on pipes held
-//! by a grandchild is unbounded, an answer from an engine that exits without
-//! draining a large request is not decoded, and SIGPIPE stays ignored
-//! process-wide while a stalled stderr forward blocks. Only the first is
-//! partly cheap to bound: the stderr side would be one deadline on
-//! `StderrCollector::finish`, but stdout is read to its end on the calling thread,
-//! so a bound there needs a second reader thread and a decision on what to report
-//! when it fires, and bounding one pipe and not the other would be a half
-//! measure. The stderr is read from the moment the child starts, on its own
-//! thread, so an engine that fills it before draining a large request cannot
-//! deadlock the write.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};

@@ -2,12 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Which TheRock package family a request targets: resolving it from an
-//! explicit `--family`, the environment, a managed runtime or the host GPU, the
-//! refusals for a GPU that has no ROCm build, recovering the exact arch behind a
-//! grouped family, and the recovery hint appended when no runtime is found.
-//!
-//! Builds on the `source` types; nothing in `source` depends on this module.
+//! Which TheRock package family a request targets, and the refusals when none
+//! resolves. Builds on the `source` types.
 
 use super::source::{FamilyResolution, TheRockChannel};
 use anyhow::{Result, bail};
@@ -921,6 +917,26 @@ mod tests {
 
         let message = unsupported_requested_target_message("gfx90c", "ROCM_CLI_THEROCK_FAMILY");
         assert!(message.contains("ROCM_CLI_THEROCK_FAMILY"), "{message}");
+    }
+
+    /// `rocm examine` advises `rocm install sdk --family <target>` when the
+    /// managed SDK is for another GPU family, because without the flag the managed
+    /// runtime's family wins (the test below). This is the other half of that
+    /// advice: the flag outranks the managed runtime.
+    #[test]
+    fn resolve_family_prefers_an_explicit_family_over_the_managed_runtime() -> Result<()> {
+        let (root, paths) = test_paths("resolve-family-explicit-over-managed");
+        let manifest = test_runtime_manifest("active", "therock-release:gfx120X-all", 1);
+        write_test_runtime_manifest(&paths, &manifest)?;
+
+        let resolution = resolve_family(&paths, Some("gfx1100"))?;
+
+        assert_ne!(resolution.family, "gfx120X-all");
+        assert_eq!(Some(resolution.family), normalize_therock_family("gfx1100"));
+        assert_eq!(resolution.source, "manifest");
+        assert_eq!(resolution.raw_arch.as_deref(), Some("gfx1100"));
+        let _ = fs::remove_dir_all(root);
+        Ok(())
     }
 
     #[test]

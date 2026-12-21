@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The shared library of the workspace.
+
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +37,7 @@ pub mod confirm;
 pub mod crypto;
 pub mod diagnose;
 pub mod disk_space;
+mod distro_sdk;
 mod download;
 pub mod endpoint_key;
 mod endpoint_readiness;
@@ -71,6 +74,7 @@ pub mod report;
 pub mod report_delivery;
 pub mod report_rollup;
 pub mod report_trend;
+mod rocm_capture;
 pub mod rocm_install;
 pub mod runtime;
 pub mod runtime_rocdxg;
@@ -81,6 +85,8 @@ pub mod step_progress;
 pub mod terminal;
 pub mod user_path;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod directory_link;
 #[cfg(any(test, feature = "test-support"))]
 pub mod foreign_temp_probe;
 pub mod tensorizer_override;
@@ -112,10 +118,7 @@ pub use binary_paths::{
     daemon_binary_path, engine_binary_path, sibling_binary_path, sibling_binary_path_from,
 };
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
-pub use command_capture::{
-    CommandCapture, CommandOutcome, command_capture_text, run_program_capture_with_env,
-    run_rocm_capture_with_env,
-};
+pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
     AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
     DashboardDaemonConfig, DashboardTuiConfig, EngineUserConfig, ManagedToolConfig,
@@ -144,6 +147,7 @@ pub use disk_space::{
     estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
     mount_for_path, on_same_mount, warn_if_low_space, with_margin,
 };
+pub use distro_sdk::DistroSdk;
 pub use download::{
     Backoff, DOWNLOAD_CHUNK_BYTES, DOWNLOAD_MAX_ATTEMPTS, DownloadOutcome, DownloadRequest,
     download_file_streaming, download_file_streaming_with_progress, download_file_to_path,
@@ -166,9 +170,9 @@ pub use examine::{
 };
 pub use fix::{
     CATALOG_CONTRACT_VERSION, CatalogManifest, DRY_RUN_NOTICE, FixOptions, FixPreview,
-    ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL, apply as apply_fix, catalog_manifest,
-    catalog_manifest_json, exit as fix_exit, fix_plan_text, fix_preview_text,
-    list_recipes as list_fix_recipes,
+    LLAMACPP_BACKEND_CRASH_FIX_ID, ManifestEntry, ManifestPlatform, NON_INTERACTIVE_REFUSAL,
+    apply as apply_fix, catalog_manifest, catalog_manifest_json, exit as fix_exit, fix_plan_text,
+    fix_preview_text, list_recipes as list_fix_recipes,
 };
 pub use gfx_target::{
     GpuSupportLevel, VULKAN_ONLY_SUPPORT_CLAIM, VULKAN_UNCONFIRMED_CLAIM,
@@ -182,14 +186,15 @@ pub use gfx_target::{
 pub use hardware_root::host_path;
 pub use host_gpu::ldconfig_cache;
 pub use host_gpu::{
-    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary, VulkanDevice,
-    VulkanEvidence, VulkanStatus, VulkanSupport, WSL_ROCDXG_READY, WindowsGpuListing,
-    WslHostDriverProbe, WslSummary, default_engine_for_host, default_engine_for_platform,
-    detect_gpu_driver_version, detect_host_gfx_target, detect_host_gpu_diagnostics,
-    detect_host_gpu_summary, detect_host_unified_memory_gib, detect_system_ram_gib,
-    detect_vulkan_support, gpu_visibility_mask_in_effect, has_usable_amd_gpu, is_amdgpu_device,
-    is_wsl_host, pinned_gpu_name, preferred_serve_engine_for_host_gpu_summary,
-    usable_amd_gpu_indices, windows_amd_gpu_listing,
+    DEVICE_VISIBILITY_VARIABLES, DriverSummary, ExamineSummary, HostGpuSummary,
+    NOT_READY_EXIT_CODE, Readiness, SetupStage, VulkanDevice, VulkanEvidence, VulkanStatus,
+    VulkanSupport, WSL_GPU_PLUMBING_MISSING, WSL_ROCDXG_MISSING, WSL_ROCDXG_READY,
+    WindowsGpuListing, WslHostDriverProbe, WslSummary, default_engine_for_host,
+    default_engine_for_platform, detect_gpu_driver_version, detect_host_gfx_target,
+    detect_host_gpu_diagnostics, detect_host_gpu_summary, detect_host_unified_memory_gib,
+    detect_system_ram_gib, detect_vulkan_support, gpu_visibility_mask_in_effect,
+    has_usable_amd_gpu, is_amdgpu_device, is_wsl_host, pinned_gpu_name,
+    preferred_serve_engine_for_host_gpu_summary, usable_amd_gpu_indices, windows_amd_gpu_listing,
 };
 #[cfg(any(target_os = "linux", test))]
 use host_gpu::{KfdGpuNode, kfd_gpu_nodes_in};
@@ -268,7 +273,8 @@ pub use report_trend::{
     RiseRule as ReportRiseRule, RuleProblem as ReportRuleProblem, TrendView as ReportTrendView,
     Week as ReportWeek,
 };
-pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_sdk, detect_legacy_rocm_summary};
+pub use rocm_capture::{run_program_capture_with_env, run_rocm_capture_with_env};
+pub use rocm_install::{LegacyRocmSummary, detect_legacy_rocm_summary};
 use rocm_install::{RocmInstall, discover_rocm_installs, rocm_install_version};
 use runtime::env_path_override;
 pub use runtime::{
@@ -298,7 +304,8 @@ pub use service_identity::{ServiceId, generate_service_id};
 pub use service_record::{
     BACKEND_ROCM_VERSION_STATE_KEY, INFERENCE_PROBE_ATTEMPTED_STATE_KEY,
     INFERENCE_PROBE_RETRY_INTERVAL, INFERENCE_VERIFIED_STATE_KEY, ManagedServiceNotFound,
-    ManagedServiceRecord, engine_stop_decides_confirmation,
+    ManagedServiceRecord, SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN,
+    engine_stop_decides_confirmation,
 };
 pub use sigpipe::with_sigpipe_ignored;
 pub use tensorizer_override::{
@@ -306,11 +313,11 @@ pub use tensorizer_override::{
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
 pub use uv::{
-    DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
-    UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, find_uv_binary,
-    split_local_version, uv_binary_name, uv_cache_source, uv_command_env, uv_http_timeout_secs,
-    uv_pip_check_args, uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject,
-    violations_requiring,
+    DEFAULT_UV_TIMEOUT_SECS, DEFAULT_UV_VERSION, DependencyViolation, UV_CACHE_DIR_ENV,
+    UV_CACHE_DIR_OVERRIDE_ENV, UvCacheSource, ViolationSubject, check_dependencies,
+    ensure_uv_binary, find_uv_binary, split_local_version, uv_binary_name, uv_cache_source,
+    uv_command_env, uv_http_timeout_secs, uv_pip_check_args, uv_pip_freeze_args,
+    uv_pip_install_base, uv_venv_args, violation_subject, violations_requiring,
 };
 pub use vllm_fatal::{
     FatalStartupFinding, VLLM_FATAL_STARTUP_DETECTED_PREFIX, vllm_fatal_startup_finding,
@@ -336,7 +343,10 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`].
+/// [`test_work_dir_from`]. It sits outside the gate because `xtask/Cargo.toml` depends on
+/// `rocm-core` without `test-support`, and enabling that feature there would, by Cargo's
+/// feature unification, compile the test support into `rocm` and `rocmd` in a build that
+/// includes xtask.
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

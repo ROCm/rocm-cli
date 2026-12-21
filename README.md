@@ -169,7 +169,13 @@ write (your own file, or a link) is left as it is: the installer prints a note
 that completions were not installed, and `rocm uninstall` leaves it too.
 
 Setting `ROCM_CLI_UPDATE_SHELL_PATH=0` skips every shell profile, fish's and
-its completions included. Rerun the installer any time to upgrade.
+its completions included. Both installers read their on/off switches
+(`ROCM_CLI_UPDATE_SHELL_PATH`, `ROCM_CLI_REQUIRE_SIGNATURE`, plus
+`ROCM_CLI_DOWNLOAD_ONLY` in `install.sh` and `ROCM_CLI_UPDATE_USER_PATH` in
+`install.ps1`) the same way: `1`, `true`, `yes` or `on` turns one on and `0`,
+`false`, `no` or `off` turns it off, in any case. An unset, empty or blank
+value keeps the switch's default. Any other value, such as `ture`, stops the
+installer with an error before anything is downloaded. Rerun the installer any time to upgrade.
 `rocm uninstall` removes the binaries and the fish completions the installer
 wrote for them, and undoes the `PATH` change too when no other program lives
 in that directory.
@@ -234,7 +240,8 @@ separate job, so a failing test elsewhere in the run leaves it in place, but a
 failure in the lint or formatting checks that gate it leaves none, and the
 Windows build is packaged after that job's install lifecycle checks, so a
 failure there leaves none either. Builds are unsigned and unreviewed, so only the download's checksum is
-verified, and asking for a signature (`ROCM_CLI_REQUIRE_SIGNATURE=1`, or a
+verified, and asking for a signature (`ROCM_CLI_REQUIRE_SIGNATURE=1`, `true`,
+`yes` or `on` in any case, or a
 signing key) fails instead of being skipped. They are kept for 7 days, so an
 older pull request needs a new push or a re-run. `ROCM_CLI_GITHUB_REPO` points
 the lookup at a fork. `ROCM_CLI_DOWNLOAD_BASE` cannot be combined with a pull
@@ -644,7 +651,16 @@ rocm examine --verbose
 When `active_runtime_status` reports `ready`, you can serve a model now. A
 machine can also have an existing ROCm install that `rocm examine --verbose`
 reports as `legacy_rocm_status: detected_unmanaged`, alongside the managed
-runtime. To
+runtime. On Linux, including WSL, a ROCm Core SDK that your distribution
+installed from its own packages (Debian, Ubuntu, Fedora or RHEL) is found too.
+It lives under `/usr`, so it has no path to list: `rocm examine --verbose` reports it
+as `legacy_rocm_status: detected_distro` and shows its version and package on the
+`distro_rocm` line. `rocm diagnose` and `rocm version` report the same install.
+If the machine also has an install under `/opt`, both are reported. An rpm
+`rocm-core` package from AMD is AMD's own install and is not reported this way.
+If an AMD driver repository (such as the `amdgpu.list` that
+`rocm install driver` writes) is also present, the SDK is still found, and `rocm diagnose` still offers its
+AMD repository repair on that host. To
 install a runtime, or to get a different version or configuration, run:
 
 ```
@@ -701,7 +717,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 | Command | Description |
 |---|---|
 | `rocm` | Open the launcher menu (setup, serve, diagnose, chat, dashboard) |
-| `rocm examine` | Check GPU, ROCm install, and managed folders |
+| `rocm examine` | Check GPU, ROCm install, and managed folders; `--check` exits non-zero when the machine is not ready to run a model |
 | `rocm diagnose` | Match this machine against known ROCm, PyTorch, and llama.cpp failure modes |
 | `rocm diagnose --model <model>` | Say whether a model will run here, before downloading it; for a GGUF, estimate the largest context that fits |
 | `rocm diagnose --report` | Show what this machine would contribute to a problem report, and send nothing |
@@ -734,7 +750,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--verbose | --json] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json [--framework auto|pytorch|llama-cpp|skip]] [--check]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
@@ -745,14 +761,24 @@ By default it prints a short result that fits one screen: whether a GPU and a
 ROCm install were found, the driver state (with what is missing when the driver
 is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
 report instead: every host detail, the runtime state and the engine inventory.
+Both reports end with a `Next step:` line naming the command to run next for
+this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
+is not complete; `rocm install sdk` when the GPU is supported by ROCm and no SDK
+is installed; `rocm install sdk --family <arch>` (your GPU's arch) when an SDK for a
+different GPU is installed, so that one is not picked again; `rocm serve <model>` once it is, or for a GPU this
+version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
+that only the Vulkan backend can use. A command with `<model>` says that it
+stands for a model name, and that `rocm model` lists recommended ones. The line
+is left out when no `rocm` command applies: when no Vulkan
+driver was found, or when the Vulkan driver could not be confirmed.
 `--json` emits the machine-readable report for diagnosis tooling. `--verbose`
 and `--json` cannot be combined, since the JSON report is always the full one.
 The keys this README names, such as `active_runtime_status` and
 `effective_default_engine`, are in the full report. To check the same machine
 against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
-[Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
-framework the `--json` report probes
+[Diagnose and fix](#diagnose-and-fix)). `--framework` requires `--json` and
+controls which ML framework the JSON report probes
 for its ROCm build and compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.
@@ -760,7 +786,27 @@ for its ROCm build and compiled GPU architectures:
 - `skip` runs no framework probe at all, which is fastest and still enough to
   answer GPU and driver questions.
 
-`--framework` only affects the JSON report, not the human-readable one.
+The human-readable report does not probe a framework, so `--framework` without
+`--json` is refused.
+
+To test from a script whether this machine is ready to run a model, pass
+`--check`: the command prints the report as usual and exits with code 3 when the
+machine is not ready. Without `--check`, `rocm examine` exits 0 whatever it
+finds, and a non-zero exit means the examination could not run. The `--json`
+report carries the same answer in `summary.readiness`:
+
+| Field | Meaning |
+|---|---|
+| `ready` | `true` when a model can be served here now |
+| `state` | `ready`, `runtime-missing`, `gpu-not-visible`, `vulkan-only`, `unrecognized-gpu`, `vulkan-unconfirmed` or `no-gpu-backend` |
+| `next_step` | The `rocm` command the `Next step:` line names, or `null` when no `rocm` command applies |
+
+A machine is ready when a GPU is visible and a ROCm runtime built for it is
+installed (`ready`), or when a GPU that ROCm has no build for has a Vulkan driver
+(`vulkan-only`). A GPU this version does not recognize is not ready, because
+nothing here shows that it works; the `Next step:` line still suggests trying
+`rocm serve <model>`. An existing ROCm install that ROCm CLI did not set up does
+not make a machine ready, since `rocm serve` uses the runtimes ROCm CLI manages.
 
 On Windows, the full human-readable report also shows the AMD display driver's
 `driver_version` and `driver_date`, and a `driver_age` line. `driver_age`
@@ -1724,6 +1770,20 @@ record, so it tries the alignment again sooner. See
 [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install) for the details and for
 `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT`, which turns all of this off.
 
+Once the backend is installed, ROCm CLI runs it briefly — `--version` and
+`--list-devices` — before trusting it, and does the same again when `rocm serve`
+picks a route. A backend that is installed and whose libraries all resolve can
+still die the instant it starts, and that used to surface only as a readiness
+wait running out minutes later with no exit code in it. So an install that
+would previously have succeeded now fails when the backend will not run,
+naming the binary, the exit code in decimal and hexadecimal — or, when a signal
+killed the backend and so left no exit code, that signal — and a fix to
+apply; a backend that runs but lists no GPU device is refused too, rather than
+served on the CPU. Set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
+an empty one included) to skip both runs on a host where they are wrong about a
+backend that does work. See
+[Lemonade backend test run](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-test-run).
+
 Lemonade's ROCm backend also needs a ROCm runtime, and unless it is given one
 it downloads its own: several gigabytes, separate from the managed SDK. ROCm
 CLI offers it the active SDK instead, through `ROCM_PATH`, and Lemonade uses
@@ -2375,9 +2435,10 @@ stop` reports that the server was stopped before it became ready and leaves it
 failing to start, or a GPU fault: see
 [Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
 for the lines that count) gives up within seconds of that line rather than at
-the timeout. `--wait` checks that the server is still running between its
-45-second readiness passes, so it can report that failure up to about 45
-seconds after the line, and the failure names the line. For a server an earlier
+the timeout, tears down its server and records the failure. `--wait` checks
+that the server is still running on every poll, so it reports that failure on
+its next poll rather than up to a further readiness pass, and the failure
+names the line. For a server an earlier
 `rocm serve` launched, which this invocation only waits on, it names no cause
 and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
 in the background; a generated API key (public bind) is printed when the wait
@@ -2642,6 +2703,17 @@ rocm services restart <service-id> [--yes]
 rocm services remove <service-id> --yes [--force]
 rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
+
+`rocm services list --json` prints the stored records. A field with no value is
+`null`, except six keys that a record leaves out until it has a value for them:
+`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+`relaunch_started_unix_ms`. Read a missing one as unknown.
+`relaunch_started_unix_ms` is written by `rocm services restart`, between
+stopping a server and recording its replacement. `settled_stop_unix_ms` is
+written once a requested stop is confirmed, and whichever of
+`rocm services stop`, a later `rocm services list`, `rocm dash` or the daemon
+sees the stopped processes first is the one that writes it.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
@@ -3180,11 +3252,11 @@ since is left in place, and the review says so under `Left alone:`. If the
 file cannot be removed, uninstall prints a warning naming it and carries on,
 because the completions are only a convenience; delete it yourself then.
 
-On Linux, if a config, data, or cache folder is a link to somewhere else (for
-example a cache moved to a bigger disk), `rocm uninstall` removes the link and
-does not follow it, whether or not the setting ends in a `/`, so the folder it
-points to is left alone unless it is, or lies inside, another folder being
-removed (a cache link into the config folder, say).
+If a config, data, or cache folder is a link to somewhere else (for example a
+cache moved to a bigger disk), `rocm uninstall` removes the link and does not
+follow it, whether or not the setting ends in a `/`, so the folder it points
+to is left alone unless it is, or lies inside, another folder being removed (a
+cache link into the config folder, say).
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
@@ -3342,7 +3414,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## More docs
 
-- [Architecture and module map](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
+- [Architecture overview](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
 - [Testing and verification](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md)
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)

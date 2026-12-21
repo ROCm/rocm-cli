@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Whether the model a scenario waits for is loaded, as a server's `/v1/models` and
+//! `/v1/health` bodies report it.
+//!
+//! The decisions over a response body are pure functions, so they have unit tests that need
+//! no server.
+
 use std::time::Duration;
 
 use serde_json::Value;

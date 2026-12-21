@@ -346,10 +346,9 @@ jobs:
         if: needs.changes.outputs.heavy == 'true'
         run: cargo xtask smoke --skip-build
 
-      - name: Acceptance harness self-tests
+      - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         run: |
-          python scripts/comfyui_therock_gpu_test.py --self-test
           python scripts/local_assistant_therock_gpu_test.py --self-test
 
       - name: Portable WSL build deps self-test
@@ -743,11 +742,6 @@ jobs:
       # block would let an early self-test fail unseen. Enforced for every pwsh
       # step by `no_pwsh_step_lets_a_failing_native_command_pass_unseen` in
       # xtask/src/workflow_contract.rs.
-      - name: Acceptance harness self-test (ComfyUI)
-        if: needs.changes.outputs.heavy == 'true'
-        shell: pwsh
-        run: python .\scripts\comfyui_therock_gpu_test.py --self-test
-
       - name: Acceptance harness self-test (local assistant)
         if: needs.changes.outputs.heavy == 'true'
         shell: pwsh
@@ -1390,10 +1384,6 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-crate-edges
 
-      - name: Every production source file has an entry in docs/architecture.md
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo xtask check-architecture-doc
-
       - name: Published Doctor catalog is current
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask catalog --check
@@ -1678,6 +1668,12 @@ jobs:
       # check — pinning the hash here makes that fail instead. To upgrade, bump
       # the version and replace the hash with the new release's published
       # .sha256 (confirm the bytes first).
+      #
+      # The local `license-headers` prek hook needs the same version: it runs
+      # whatever `hawkeye` is on PATH and does not check which one, and a
+      # different version can apply other header rules than this job does. A
+      # contributor installs it with `cargo install hawkeye@<this version
+      # without the leading v> --locked`.
       HAWKEYE_VERSION: v7.0.0
       HAWKEYE_SHA256: 2617b43ec6f871511f7b381e3d34544d6aa47c2468541ca67102d69ff7d0f541
       HAWKEYE_INSTALL_DIR: ${{ github.workspace }}/.hawkeye-bin
@@ -1732,7 +1728,8 @@ jobs:
           args: --config lychee.toml './**/*.md'
           fail: true
           # Explicit, so an action bump can't silently drift from the version
-          # CONTRIBUTING.md pins for the local `lychee` prek hook — bump both.
+          # `LYCHEE_VERSION` in xtask/src/lychee.rs pins for the local `lychee`
+          # prek hook; `pinned_version_matches_ci` there fails if they differ.
           lycheeVersion: v0.24.2
 
   docs-build:

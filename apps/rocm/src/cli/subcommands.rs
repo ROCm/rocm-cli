@@ -7,11 +7,8 @@
 //! `runtimes`, `storage`, `comfyui`, `services`, `automations`, `config` and
 //! `setup`.
 //!
-//! A pure relocation out of [`super`], which keeps `Cli` and the root
-//! `Command` these verbs hang off, and re-exports everything here so every
-//! caller still reaches them as `crate::ServicesCommand` and so on.
-//! Declaration order is unchanged, because it sets the order of each
-//! command's help list.
+//! Declaration order is load-bearing, because it sets the order of each command's
+//! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
 use crate::cli_args::{
@@ -472,6 +469,17 @@ pub(crate) enum ServicesCommand {
     /// pin when the alignment failed and `rocm serve` fell back to it, so after a
     /// fallback it can differ from the active runtime's. `rocm runtimes list`
     /// shows each runtime's version and which one is active.
+    ///
+    /// `--json` prints the stored records. A field with no value is `null`,
+    /// except six keys that a record leaves out until it has a value for them:
+    /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
+    /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
+    /// `relaunch_started_unix_ms`. Read a missing one as unknown.
+    /// `relaunch_started_unix_ms` is written by `rocm services restart`, between
+    /// stopping a server and recording its replacement. `settled_stop_unix_ms`
+    /// is written once a requested stop is confirmed, and whichever of
+    /// `rocm services stop`, a later `rocm services list`, `rocm dash` or the
+    /// daemon sees the stopped processes first is the one that writes it.
     List {
         /// Include failed, stopped, and old service records.
         #[arg(short, long)]

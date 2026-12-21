@@ -3,14 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Managed Python for TheRock installs: finding an interpreter that can serve
-//! the install (an explicit `ROCM_CLI_PYTHON`, one on `PATH`, or the managed one
-//! `uv` provisions), the interpreter the layout requires (`python_requirement`),
-//! the wheel tags that interpreter reports, and creating the runtime's virtual
-//! environment.
+//! the install, the interpreter the layout requires (`python_requirement`), and
+//! creating the runtime's virtual environment.
 //!
 //! Builds on `io`, `process` and `source` (`python_requirement` takes a
-//! `SourceLayout`); nothing in those depends on this module. The one item it
-//! reads from `therock.rs` is `venv_python_path`, which stays there for good
+//! `SourceLayout`). It reads `venv_python_path` from `therock.rs`, which keeps it
 //! with the other keys and roots helpers.
 
 use super::io::{linux_temp_dir, windows_temp_dir};
@@ -2807,7 +2804,9 @@ exit 1
     #[cfg(unix)]
     fn plant_fake_uv(paths: &AppPaths, python: &Path, log: &Path) -> Result<()> {
         use rocm_core::fake_executable::write_fake_executable;
-        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
         fs::create_dir_all(&dir)?;
         let uv = dir.join(rocm_core::uv_binary_name());
         let script = format!(
@@ -3076,7 +3075,9 @@ exit 1
         fs::create_dir_all(&python_dir)?;
         let python = write_fake_python_with_venv(&python_dir, "python")?;
         let log = root.join("uv.log");
-        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
         fs::create_dir_all(&dir)?;
         let script = format!(
             "#!/bin/sh\necho \"$* dir=$UV_PYTHON_INSTALL_DIR bin=$UV_PYTHON_INSTALL_BIN reg=$UV_PYTHON_INSTALL_REGISTRY\" >> '{log}'\nif [ \"$1 $2\" = \"python find\" ]; then echo '{python}'; fi\nexit 0\n",

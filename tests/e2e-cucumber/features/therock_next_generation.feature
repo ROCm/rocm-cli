@@ -391,3 +391,19 @@ Feature: TheRock "next" ROCm 10 install layout
     When the user previews a tarball SDK install for arch gfx1200 pinned to ROCm 10.0.0
     Then the preview resolves the ROCm 10 tarball catalog behind the proxy
     And the preview selects the real tarball artifact
+
+  # The startup update check runs ahead of almost every command, with its own
+  # 2 second network budget for each request. Choosing the ROCm 10 package
+  # versions is the one step of it that can fetch `uv`, and that download is not
+  # bounded by the budget, so a host with no `uv` made an unrelated command wait
+  # for it. The check goes without: it records that it needs `uv` and the command
+  # runs undelayed. `rocm update` remains where `uv` is fetched for an update.
+  @id:therock-next-25-startup-update-check-never-downloads-uv @requires-os:linux
+  Scenario: therock-next-25 - A command run on a host with a ROCm 10 runtime and no uv does not wait for the startup update check to download one
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no uv and no usable Python
+    And a registered ROCm 10 wheel runtime with a grouped family
+    When the user lists the runtimes with the startup update check on
+    Then the command succeeds and lists the runtime
+    And the startup update check recorded that it needs uv instead of downloading it
+    And nothing was downloaded or prepared

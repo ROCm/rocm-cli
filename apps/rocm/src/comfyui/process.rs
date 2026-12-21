@@ -2,26 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Starting, stopping and watching the ComfyUI process this CLI launches.
-//!
-//! [`start`] checks the installed folder, runs the GPU check, launches ComfyUI
-//! in the background (a detached child on Linux, a hidden PowerShell launcher on
-//! Windows) and waits for its port to answer; [`stop`] ends the process tree the
-//! saved state names, or sets aside a saved state that cannot be parsed
-//! without stopping anything. [`evaluate_running_state`] is how `status` and the
-//! reinstall guard ([`running_from`], [`refuse_while_running`],
-//! [`running_advice`]) tell a running, a still-loading and a stopped ComfyUI
-//! apart. The saved state itself, and the types in it, stay in the parent
-//! module.
+//! Starting, stopping and watching the ComfyUI process this CLI launches. The saved
+//! state itself, and the types in it, stay in the parent module.
 
 use super::runtime_env::{
     apply_runtime_environment, runtime_environment_assignments, runtime_environment_for_manifest,
     same_path_text,
 };
 use super::{
-    APP_ID, APP_NAME, ComfyUiManifest, ComfyUiRunReport, ComfyUiRunState,
-    ComfyUiRuntimeEnvironment, ComfyUiStartOptions, ComfyUiState, DefaultAddressCheck,
-    SavedRunState, UnreadableRunState, app_root, capture_configured_command, check_default_address,
+    APP_ID, APP_NAME, CapturedCommandOutput, ComfyUiManifest, ComfyUiRunReport, ComfyUiRunState,
+    ComfyUiRuntimeEnvironment, ComfyUiStartOptions, ComfyUiState, CommandTimedOut,
+    DefaultAddressCheck, LAUNCHER_TIMEOUT, PROCESS_LISTING_TIMEOUT, SavedRunState,
+    UnreadableRunState, app_root, capture_configured_command, check_default_address,
     child_path_string, interrupted_reinstall_advice, load_manifest, models_folder_for_manifest,
     probe_comfyui, read_saved_state, save_state, something_answers_note, source_swap,
     start_log_path_for_manifest, state_path, unreadable_next_step, unreadable_state_aside_path,
@@ -457,6 +449,7 @@ fn spawn_comfyui_background_windows(
     let output = capture_configured_command(
         command,
         &format!("run ComfyUI launcher {}", launcher_path.display()),
+        LAUNCHER_TIMEOUT,
     )?;
     let pid_text = fs::read_to_string(&pid_path).unwrap_or_default();
     let _ = fs::remove_file(&pid_path);
@@ -539,17 +532,22 @@ fn windows_process_is_running(pid: u32) -> bool {
     let filter = format!("PID eq {pid}");
     let mut command = Command::new(rocm_core::windows_system_tool("tasklist.exe"));
     command.args(["/FI", &filter, "/FO", "CSV", "/NH"]);
-    let Ok(output) = capture_configured_command(command, "check ComfyUI process") else {
-        return false;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if stdout.contains(&format!("\"{pid}\"")) {
-        return true;
+    let result =
+        capture_configured_command(command, "check ComfyUI process", PROCESS_LISTING_TIMEOUT);
+    process_listing_verdict(result, pid)
+}
+
+/// Whether `pid` is running, from the result of one `tasklist` listing.
+///
+/// A listing that did not finish says nothing about the process, so it counts as
+/// running: reading it as gone would let `stop` drop the record of a ComfyUI that
+/// still runs, and a reinstall replace the code under it. A listing that could
+/// not be started or that failed reads as not running, as it always did.
+fn process_listing_verdict(result: Result<CapturedCommandOutput>, pid: u32) -> bool {
+    match result {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")),
+        Err(error) => error.is::<CommandTimedOut>(),
     }
-    if !output.status.success() {
-        return false;
-    }
-    false
 }
 
 fn unix_process_is_running(pid: u32) -> bool {
@@ -952,5 +950,41 @@ mod tests {
         );
         assert!(!aside_exists);
         Ok(())
+    }
+
+    /// A `tasklist` listing that did not finish says nothing about the process, so
+    /// it counts as running: reading it as gone would let `stop` drop the record
+    /// of a ComfyUI that still runs.
+    #[test]
+    fn a_process_listing_that_did_not_finish_counts_as_running() {
+        let timed_out: Result<CapturedCommandOutput> = Err(CommandTimedOut {
+            label: "check ComfyUI process".to_owned(),
+            timeout: Duration::from_secs(30),
+        }
+        .into());
+        assert!(process_listing_verdict(timed_out, 4242));
+        // One that could not be started or failed is not a ComfyUI that runs.
+        let failed: Result<CapturedCommandOutput> = Err(anyhow::anyhow!("failed to start command"));
+        assert!(!process_listing_verdict(failed, 4242));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_listing_names_the_process_only_by_its_quoted_pid() {
+        use std::os::unix::process::ExitStatusExt;
+        let listing = |text: &str| -> Result<CapturedCommandOutput> {
+            Ok(CapturedCommandOutput {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: text.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            })
+        };
+        let csv = "\"python.exe\",\"4242\",\"Console\",\"1\",\"50,000 K\"\r\n";
+        assert!(process_listing_verdict(listing(csv), 4242));
+        assert!(!process_listing_verdict(listing(csv), 424));
+        assert!(!process_listing_verdict(
+            listing("INFO: No tasks are running which match the specified criteria.\r\n"),
+            4242
+        ));
     }
 }

@@ -5,15 +5,10 @@
 //! Installing ComfyUI: fetching and unpacking its source, installing its Python
 //! dependencies into the selected ROCm runtime, and checking the AMD GPU.
 //!
-//! [`install`] is the `rocm comfyui install` action, including its dry run and
-//! the reinstall path that replaces ComfyUI's code (see
-//! [`super::source_swap`]) while refusing to do so under a running ComfyUI. The
-//! dependency step pins the runtime's own torch stack with a constraints file so
-//! a transitive dependency cannot replace it with a CUDA build, takes the
-//! installed `triton`, which torch requires an exact build of, as that
-//! requirement with an overrides file, and streams uv's output to the install log.
-//!
-//! The manifest, the log paths and the GPU probe stay in the parent module.
+//! The dependency step pins the runtime's own torch stack with a constraints file so
+//! a transitive dependency cannot replace it with a CUDA build, and takes the
+//! installed `triton`, which torch requires an exact build of, as that requirement
+//! with an overrides file.
 
 use super::process::{refuse_while_running, running_advice, running_from};
 use super::runtime_env::{
@@ -21,7 +16,7 @@ use super::runtime_env::{
 };
 use super::{
     APP_ID, APP_NAME, COMFYUI_SOURCE_ARCHIVE_NAME, ComfyUiInstallOptions, ComfyUiManifest,
-    ComfyUiProbe, ComfyUiRuntimeEnvironment, capture_configured_command,
+    ComfyUiProbe, ComfyUiRuntimeEnvironment, TORCH_STACK_PROBE_TIMEOUT, capture_configured_command,
     comfyui_source_archive_url, install_log_path_from_app_root, interrupted_reinstall_advice,
     models_folder_for_source, probe_comfyui, quote_log_arg, reused_source_url, runtime_app_root,
     save_manifest, source_path_from_app_root, source_swap, unfinished_install_advice,
@@ -730,6 +725,7 @@ fn probe_torch_stack_versions(
     let output = capture_configured_command(
         command,
         &format!("probe managed torch stack with {}", python.display()),
+        TORCH_STACK_PROBE_TIMEOUT,
     )?;
     if !output.status.success() {
         bail!(

@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `artifact_prefetch.feature`: an approved `rocmd` prefetch of a signed
+//! direct-download artifact whose cache marker cannot be published.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

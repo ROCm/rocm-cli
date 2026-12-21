@@ -15,6 +15,10 @@
 //! liveness: `status` re-probes the remote rather than trusting what was
 //! written here, because both halves can disappear without anyone updating a
 //! local file.
+//!
+//! A record names commands this tool runs on another machine, so the directory is
+//! private to its owner on unix (`ensure_sessions_dir`) and `read_one` vets each
+//! record it reads.
 
 use std::fs;
 use std::path::{Path, PathBuf};

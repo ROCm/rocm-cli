@@ -51,10 +51,8 @@
 //! window is short in a single-process, one-shot install (not measured). A name
 //! that vanishes between the first check and the re-check is simply linked.
 //!
-//! Only wheel runtime installs and updates (`install_wheel_runtime`) link.
-//! Tarballs ship both names, and an adopted or imported runtime is never linked
-//! by the CLI. The link is not tracked by the installer, so an uninstall that
-//! removes the runtime's files by package leaves it behind.
+//! Nothing here records the link, so removing the runtime's files by package
+//! leaves it behind.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -289,10 +287,10 @@ pub fn link_runtime_copy(copy: &Path) -> io::Result<Linked> {
 /// and the rename is replaced. If the rename fails, or the name is refused, the
 /// temporary is removed, and a failure to remove it is part of the returned error.
 ///
-/// The temporary's name carries the process id and a process-wide counter, so two
-/// replacements in one process never share one. A leftover from a crashed process
-/// could only collide after the pid is reused, and then `symlink` fails with
-/// `File exists`, which is reported, not acted on.
+/// The swap itself, the temporary's name and its cleanup are
+/// `replace_symlink_with`'s in [`crate::atomic_write`] (the core of
+/// `replace_symlink_atomically_if`); the re-check is the hook passed to it. `dir`
+/// is the directory `link` is in.
 #[cfg(unix)]
 fn replace_with_link(dir: &Path, link: &Path) -> io::Result<bool> {
     replace_with_link_using(
@@ -312,39 +310,26 @@ fn replace_with_link_using(
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
     remove: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<bool> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let temporary = dir.join(format!(
-        ".{OPENED_NAME}.tmp-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::os::unix::fs::symlink(SHIPPED_NAME, &temporary)?;
+    debug_assert_eq!(link.parent(), Some(dir), "the link is in `dir`");
     // Whether the name dangled at the final check: only then was a link replaced.
     let mut replaced_dangling = false;
-    let outcome = match state(link) {
-        NameState::Dangling => {
-            replaced_dangling = true;
-            rename(&temporary, link)
-        }
-        NameState::Absent => rename(&temporary, link),
-        NameState::Resolves => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "File exists (it resolves now)",
-        )),
-    };
-    if let Err(error) = outcome {
-        return Err(match remove(&temporary) {
-            Ok(()) => error,
-            Err(cleanup) => io::Error::new(
-                error.kind(),
-                format!(
-                    "{error}; and the temporary link {} could not be removed: {cleanup}",
-                    temporary.display()
-                ),
-            ),
-        });
-    }
+    crate::atomic_write::replace_symlink_with(
+        Path::new(SHIPPED_NAME),
+        link,
+        || match state(link) {
+            NameState::Dangling => {
+                replaced_dangling = true;
+                Ok(())
+            }
+            NameState::Absent => Ok(()),
+            NameState::Resolves => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "File exists (it resolves now)",
+            )),
+        },
+        rename,
+        remove,
+    )?;
     Ok(replaced_dangling)
 }
 
@@ -823,11 +808,14 @@ mod tests {
             assert!(!linked.replaced_dangling);
         }
 
-        /// Two threads replacing dangling links in one directory at once (two
-        /// runtime copies in one directory is the shape the counter exists for):
-        /// every temporary name must differ, or one rename fails or a link is lost.
+        /// Two threads replacing different dangling links in one directory at once
+        /// (two runtime copies in one directory): neither swap may fail or lose the
+        /// other's link. The shared helper names each temporary link after the link
+        /// it replaces (`create_temporary_link` in `atomic_write.rs`), so these
+        /// threads never reach the same temporary name; a name another call holds is
+        /// covered by `a_taken_temporary_name_is_skipped_and_left_untouched` there.
         #[test]
-        fn concurrent_replacements_in_one_directory_use_distinct_temporary_names() {
+        fn concurrent_replacements_of_different_links_in_one_directory_do_not_disturb_each_other() {
             const ROUNDS: usize = 200;
             let dir = tempfile::tempdir().expect("temp dir");
             let barrier = std::sync::Barrier::new(2);

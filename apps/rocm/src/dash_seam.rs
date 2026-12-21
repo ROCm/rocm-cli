@@ -4,7 +4,8 @@
 
 //! Bin-side implementation of the dash execution seam.
 //!
-//! The dash crates stay free of `rocm-core`; this module lives in the bin
+//! `rocm-dash-tui` (like `rocm-dash-core`) must stay free of `rocm-core`, which
+//! `cargo xtask check-crate-edges` enforces; this module lives in the bin
 //! (`apps/rocm`, which owns `rocm-core` and the tool engine) and implements the
 //! rocm-core-free [`RocmToolExecutor`] boundary by reusing the existing bin
 //! engine functions. Plain data in/out only — no dash internals leak here.
@@ -120,7 +121,7 @@ impl RocmToolExecutor for BinToolExecutor {
             // `crates/rocm-dash-tui/src/app/tool_approval.rs`. [`failure_text`] renders
             // the whole chain, so a failure of the capture itself shows its cause
             // and not only that the program failed to run (`run_program_capture_with_env` in
-            // `rocm-core`'s `command_capture.rs` adds that context).
+            // `rocm-core`'s `rocm_capture.rs` adds that context).
             Err(e) => RocmToolOutcome::Error(failure_text(&e)),
         }
     }

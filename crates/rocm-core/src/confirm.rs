@@ -4,37 +4,15 @@
 
 //! The shared `[y/N]` confirmation prompt.
 //!
-//! Before this module existed, `fix.rs`, `apps/rocm/src/uninstall_plan.rs` and
-//! `apps/rocm/src/therock/consent.rs` each hand-rolled the same print-prompt /
-//! flush stdout / read a line / normalize / match `"y"`/`"yes"` sequence. This
-//! is that sequence, split into the two fallible steps callers compose.
-//!
 //! [`print_prompt`] and [`read_answer`] stay two calls rather than one bundled
-//! "ask and read" function because `fix/consent.rs`'s `confirm()` attempts the read
-//! even when the prompt couldn't be written — its behavior before this module
-//! existed — while `uninstall_plan.rs` and `therock/consent.rs` treat a failed
-//! write as fatal, each with their own phase-specific message. A single
+//! "ask and read" function so a caller can choose whether a failed write is fatal. A single
 //! `Result`-returning function can't express "ignore this step's error and
 //! keep going"; only a caller holding a separate `Result` per step can.
 //!
 //! Both take the stream to use (`&mut impl Write` / `&mut impl BufRead`)
 //! rather than reaching for `stdin()`/`stdout()` themselves, so the sequence
 //! — including a write failure and an EOF read — is unit-testable here
-//! without a controlled terminal. Real callers pass `std::io::stdout()` and
-//! `std::io::stdin().lock()`.
-//!
-//! [`read_answer`] also tells the user when their answer was not understood, and
-//! ends the prompt line when the input ended without a newline. Both go to the
-//! `out` stream the caller passes, so every caller gets them and none can forget.
-//! `y`/`yes` approve; `n`/`no`/an empty line decline silently (an empty line is
-//! the documented default); anything else declines with a line saying so, rather
-//! than being mistaken for a deliberate "no".
-//!
-//! [`interactive_terminal`] answers the question callers ask before prompting at
-//! all: whether this process has a terminal on both streams.
-//! [`require_yes_or_interactive`] is the guard built on it for a mutating
-//! command that confirms with a `[y/N]` prompt: `--yes` approves, a terminal
-//! gets asked, and anything else is refused with one shared message.
+//! without a controlled terminal.
 
 use anyhow::{Result, bail};
 use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
@@ -162,6 +140,9 @@ pub fn interactive_terminal() -> bool {
 /// `--yes` is checked first, so it never touches the terminal probe. Commands
 /// whose refusal deliberately differs (a different exit code, or two consents
 /// that are not interchangeable) do not use this.
+///
+/// A new `--yes`-gated command that confirms with the `[y/N]` prompt calls this
+/// instead of re-deriving the `yes` / [`interactive_terminal`] / `bail!` sequence.
 pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
     require_yes_or_interactive_with(yes, action, interactive_terminal)
 }
@@ -171,6 +152,10 @@ pub fn require_yes_or_interactive(yes: bool, action: &str) -> Result<bool> {
 /// The refusal is then testable without depending on how the test runner's
 /// streams are wired, here and in a caller that adds to the refusal. The probe
 /// is only called when `yes` is false.
+///
+/// A command whose refusal needs a `Try:` footer calls this and passes the
+/// refusal through [`advise`](crate::recovery_hint::advise), as `uninstall.rs`
+/// and `services_cmd.rs` in `apps/rocm` do.
 pub fn require_yes_or_interactive_with(
     yes: bool,
     action: &str,

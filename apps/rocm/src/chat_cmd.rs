@@ -3,36 +3,16 @@
 // SPDX-License-Identifier: MIT
 
 //! `rocm chat`: the command handler (`run_chat_command`), the body of the
-//! `Command::Chat` arm of `dispatch()` relocated here. In a terminal with no
-//! `--prompt` it hands off to the dashboard chat (`dash::run_chat`), noting on
-//! standard error that `--provider` is not applied there (`chat_route` makes
-//! that decision); otherwise it takes the prompt from `--prompt` or piped
-//! standard input and prints the reply through `chat::render_chat_prompt_text`,
-//! or the status screen through `chat::render_chat_text` when there is no
-//! prompt at all.
+//! `Command::Chat` arm of `dispatch()`.
 //!
-//! Relocated from `main.rs`; see `docs/architecture.md`. This is a module of
-//! its own, not part of `chat.rs`, because the handler calls into both
-//! `chat.rs` and `dash.rs` while `dash.rs` already calls into `chat.rs`:
-//! placing it in `chat.rs` would make the two
-//! depend on each other. This module depends on both, and neither depends on
-//! it. `Provider`, the clap enum behind `--provider`, lives in `cli.rs`, and
-//! `ChatInferenceParams` stays in `main.rs`; `run_chat_command` is `pub(crate)` for `dispatch()`,
-//! which calls it through the re-import `use crate::chat_cmd::run_chat_command;`.
+//! This is a module of its own, not part of `chat.rs`, because the handler calls
+//! into both `chat.rs` and `dash.rs` while `dash.rs` already calls into `chat.rs`:
+//! placing it in `chat.rs` would make the two depend on each other, so this module
+//! depends on both.
 //!
-//! The source-text tests in this module's own `mod tests`
-//! (`command_chat_interactive_routes_to_dash_run_chat_not_tui`,
-//! `command_chat_honors_chat_mock_and_keeps_prompt_passthrough`,
-//! `command_chat_reads_prompt_from_piped_stdin` and
-//! `command_chat_wires_chat_route_and_its_note_from_the_real_invocation`) read
-//! this file at test time and assert on the text of `run_chat_command`, so a
-//! rename of the function or of the calls they look for has to be made there
-//! too. They share
-//! `slice_braced_block` and `strip_line_comments` with `main.rs`'s tests through
-//! `crate::tests::`. The routing decision itself is `chat_route`, tested by
-//! `chat_route_notes_the_provider_flag_only_where_the_dashboard_drops_it`, and
-//! the line it prints is `write_route_note`, tested by
-//! `write_route_note_emits_the_dashboard_note_and_nothing_else`.
+//! The source-text tests in this module's own `mod tests` read this file at test
+//! time and assert on the text of `run_chat_command`, so a rename of the function
+//! or of the calls they look for has to be made there too.
 
 use anyhow::Result;
 use rocm_core::{AppPaths, interactive_terminal};

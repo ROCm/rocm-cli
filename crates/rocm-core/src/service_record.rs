@@ -7,13 +7,10 @@
 //! Identity, endpoint, process-identity (PID + start-ticks for safe stop /
 //! PID-reuse protection), and inference-readiness bookkeeping.
 //!
-//! Used by `apps/rocm` and `apps/rocmd`; `rocm-dash-daemon` also reads this
-//! on-disk format at runtime, through its own `ServiceRecord` mirror struct
-//! in `registry.rs` rather than this type, and the serde test guards that
-//! contract. `rocm-engine-protocol` mentions `ManagedServiceRecord` solely in
-//! a doc comment. `rocm-dash-core` does not depend on `rocm-core` at all;
-//! `rocm-dash-collectors` does since EAI-8457, but only for the shared bounded
-//! `/dev/kfd` probe, and it never reads this on-disk format either.
+//! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
+//! format in `registry.rs`; its test
+//! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes
+//! this type and reads it back through the mirror.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -53,6 +50,22 @@ pub const INFERENCE_PROBE_ATTEMPTED_STATE_KEY: &str = "inference_probe_attempted
 /// user, so the unthrottled cost lands exactly where it is most visible. The
 /// price of throttling is that readiness can be noticed up to this late.
 pub const INFERENCE_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The keys a [`ManagedServiceRecord`] leaves out of its JSON while it has no
+/// value for them, where every other optional key is written as `null`.
+///
+/// `rocm services list --json` prints the records as they serialize, so these are
+/// the keys its `--help` and the README name. The test
+/// `keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips` holds this
+/// list equal to the record's `skip_serializing_if` fields.
+pub const SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN: [&str; 6] = [
+    "served_model_id",
+    "backend_rocm_version",
+    "settled_stop_unix_ms",
+    "relaunch_started_unix_ms",
+    "anthropic_endpoint_url",
+    "anthropic_endpoint_mode",
+];
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ManagedServiceRecord {
@@ -737,6 +750,120 @@ mod tests {
     use super::*;
     use crate::foreign_temp_probe::assert_write_spares_foreign_temp_files;
     use crate::test_support::{probe_test_record, retired_temp_path, temp_app_paths};
+
+    /// The record with a value in every optional field. Built with a full struct
+    /// literal on purpose: a field added to the record does not compile here until
+    /// someone decides how this test should set it.
+    fn with_every_optional_field_set(base: &ManagedServiceRecord) -> ManagedServiceRecord {
+        let some_text = || Some("set".to_owned());
+        ManagedServiceRecord {
+            service_id: base.service_id.clone(),
+            engine: base.engine.clone(),
+            model_ref: base.model_ref.clone(),
+            canonical_model_id: base.canonical_model_id.clone(),
+            served_model_id: some_text(),
+            backend_rocm_version: some_text(),
+            host: base.host.clone(),
+            port: base.port,
+            endpoint_url: base.endpoint_url.clone(),
+            mode: base.mode.clone(),
+            status: base.status.clone(),
+            supervisor_pid: base.supervisor_pid,
+            engine_pid: Some(2),
+            supervisor_start_ticks: Some(3),
+            engine_start_ticks: Some(4),
+            requires_api_key: base.requires_api_key,
+            runtime_id: some_text(),
+            env_id: some_text(),
+            device_policy: some_text(),
+            gpu_indices: base.gpu_indices.clone(),
+            engine_recipe_json: some_text(),
+            restart_count: base.restart_count,
+            last_restart_unix_ms: Some(5),
+            stop_requested_unix_ms: Some(6),
+            settled_stop_unix_ms: Some(7),
+            relaunch_started_unix_ms: Some(8),
+            inference_probe_attempted_at_unix_ms: Some(9),
+            startup_phase: some_text(),
+            inference_verified_at_unix_ms: Some(10),
+            anthropic_endpoint_url: some_text(),
+            anthropic_endpoint_mode: some_text(),
+            manifest_path: base.manifest_path.clone(),
+            log_path: base.log_path.clone(),
+            engine_state_path: base.engine_state_path.clone(),
+            created_at_unix_ms: base.created_at_unix_ms,
+        }
+    }
+
+    /// `rocm services list --json` prints the records as they serialize, and its
+    /// `--help` and the README name the keys a record leaves out while it has no
+    /// value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
+    /// so the list has to be exactly the keys a record with nothing known lacks
+    /// compared with one with everything known: a skip rule added or dropped on
+    /// the record changes the output and has to change the list with it. The
+    /// other optional keys are written as `null`, which the second half pins for
+    /// a sample of them.
+    #[test]
+    fn keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips() {
+        use std::collections::BTreeSet;
+
+        let (root, paths) = temp_app_paths("omitted-when-unknown");
+        let unknown = ManagedServiceRecord::new(
+            &paths,
+            "svc-omitted",
+            "vllm",
+            "model",
+            "Org/model",
+            "127.0.0.1",
+            11434,
+            "managed",
+            1,
+            None,
+            None,
+            None,
+        );
+        let known = with_every_optional_field_set(&unknown);
+        let json = |record: &ManagedServiceRecord| serde_json::to_value(record).expect("serialize");
+        let keys = |value: &serde_json::Value| -> BTreeSet<String> {
+            value
+                .as_object()
+                .expect("a record is a JSON object")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let (unknown_json, known_json) = (json(&unknown), json(&known));
+        let (unknown_keys, known_keys) = (keys(&unknown_json), keys(&known_json));
+
+        let left_out: BTreeSet<String> = known_keys.difference(&unknown_keys).cloned().collect();
+        let named: BTreeSet<String> = SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN
+            .iter()
+            .map(|key| (*key).to_owned())
+            .collect();
+        assert_eq!(
+            left_out, named,
+            "the keys a record with nothing known leaves out, against the named list"
+        );
+        assert!(
+            unknown_keys.is_subset(&known_keys),
+            "no key may appear only while its value is unknown"
+        );
+
+        for key in [
+            "device_policy",
+            "engine_pid",
+            "env_id",
+            "runtime_id",
+            "startup_phase",
+        ] {
+            assert_eq!(
+                unknown_json.get(key),
+                Some(&serde_json::Value::Null),
+                "`{key}` is written as null while unknown, not left out"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
 
     /// An unknown id reads as one plain sentence pointing at the listing
     /// command, with no OS error chained under it.
