@@ -2,16 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Resolving the SDK tarball a request installs: reading the catalog's
-//! scrapeable index (`parse_tarball_index_html`, with `validate_tarball_file_name`
-//! refusing an entry that is not a plain file name), choosing the newest archive
-//! this request can install (`select_tarball_candidate`, `tarball_family_token`),
-//! and tying that to the resolved family and source (`resolve_tarball_artifact`).
+//! Resolving the SDK tarball a request installs from the catalog's scrapeable
+//! index.
 //!
-//! Builds on `fetch`, `family`, `source` and `version`. The one item it reads
-//! from `therock.rs` is the platform token it matches archive names against,
-//! `platform_tarball_token`, which stays there for good with the other keys and
-//! roots helpers.
+//! Builds on `fetch`, `family`, `source` and `version`. It reads the platform
+//! token it matches archive names against, `platform_tarball_token`, from
+//! `therock.rs`, which keeps it with the other keys and roots helpers.
 
 use super::super::family::{family_resolution_hint, resolve_family};
 use super::super::fetch::download_text_cached;

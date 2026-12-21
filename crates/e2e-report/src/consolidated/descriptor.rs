@@ -5,11 +5,12 @@
 //! Artifact-name identity: parses a report's artifact/directory name (e.g.
 //! `e2e-gpu-strix-windows-nightly-report`) into the platform, OS, legacy
 //! known-bugs flag and channel it stands for, and owns the platform-label rule
-//! ([`full_platform_label`]) every report surface derives its lane name from.
+//! ([`full_platform_label`]).
 //! The artifact-name table (`KNOWN_PLATFORMS`) is also what maps a
 //! `platform.json` `platform_slug` back to an artifact name
 //! ([`artifact_name_for_platform_slug`], used by `xtask` for a report downloaded
 //! without its per-artifact directory), so the two directions read one table.
+//! A leaf of `consolidated`: it imports nothing from the parent module.
 
 /// The platform/OS a report belongs to, parsed from its artifact name.
 ///

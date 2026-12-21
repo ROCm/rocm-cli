@@ -11,6 +11,9 @@
 //! GPU, no real model, fully deterministic. Runs until signalled; xtask kills it
 //! when rendering finishes.
 //!
+//! The printed `export ROCM_CLI_*=...` lines and the trailing `rocm-demo-env ready on`
+//! marker are the output format; its parser is `read_environment` in `xtask/src/demos.rs`.
+//!
 //! Usage: `rocm-demo-env --root <dir> [--model <id>]`
 
 #![allow(

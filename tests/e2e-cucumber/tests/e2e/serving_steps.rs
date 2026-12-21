@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `model_serving.feature`.
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;

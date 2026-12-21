@@ -10,9 +10,9 @@
 //! than a chat prompt with tool definitions needs, so the load must be given a
 //! size instead.
 //!
-//! The estimate is `rocm-core`'s [`estimate_fit`], the one `rocm diagnose --model`
-//! runs: from the GGUF header, the largest context whose weights, KV cache,
-//! compute buffer and runtime reserve fit. What it is compared against is the
+//! The estimate is `rocm-core`'s [`estimate_fit`]: from the GGUF header, the
+//! largest context whose weights, KV cache, compute buffer and runtime reserve
+//! fit. What it is compared against is the
 //! pool an integrated GPU shares with the operating system (the same figure
 //! [`rocm_core::detect_host_unified_memory_gib`] reads for the readiness check),
 //! scaled by [`SHARED_POOL_BUDGET`] because that figure is a ceiling the rest of
@@ -31,6 +31,10 @@
 //! already about to serve. Where the window cannot be chosen, or would come out
 //! smaller than the 4096 tokens Lemonade falls back to anyway, the load is left
 //! exactly as it would have been and the reason goes to the serve log.
+//!
+//! On the router route `reference_for_checkpoint` here resolves a checkpoint to a cached
+//! GGUF through `direct_llama.rs`'s `parse_hf_checkpoint`, `hf_checkpoint_gguf_matches` and
+//! `first_shard_of_complete_set`, which own the hub-cache and split-shard lookup.
 
 use rocm_core::gguf::parse_gguf_header;
 use rocm_core::gguf_fit::{CannotEstimateReason, FitRequest, KvCacheType, estimate_fit};

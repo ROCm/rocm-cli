@@ -3,13 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Shared fixtures for building a throwaway [`AppPaths`] under a per-test
-//! [`TestRoot`], and for seeding the automation audit store that
-//! `automation.rs`'s tests drive. `jsonl_store.rs`'s tests use only the
-//! throwaway directory: the engine is generic, so they carry their own record.
+//! [`TestRoot`], and for seeding the automation audit store.
 //!
-//! Used from every module split out of this crate's former `lib.rs` god file
-//! so the fixtures stay in one place rather than drifting across copies; the
-//! directories themselves come from [`crate::test_scratch`].
+//! The directories themselves come from [`crate::test_scratch`].
 
 pub(crate) use crate::test_scratch::TestRoot;
 use crate::{AppPaths, AuditEventRecord, ManagedServiceRecord, unix_time_millis};

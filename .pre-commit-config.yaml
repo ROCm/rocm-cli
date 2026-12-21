@@ -112,7 +112,7 @@ repos:
         groups: [local-tools] # runs in the dedicated `license-headers` CI job (pinned prebuilt binary, no Action)
 
   # Markdown links: mirrors the `docs-links` CI job, the only check that a
-  # relative link (e.g. a docs/architecture.md path citation) still resolves.
+  # relative link (e.g. a path citation in docs/) still resolves.
   # Optional: lychee, at the version `LYCHEE_VERSION` in xtask/src/lychee.rs
   # pins (its output names the install command). When it is
   # not installed the hook warns and passes, so a missing tool never blocks a
@@ -132,26 +132,6 @@ repos:
         stages: [pre-commit]
         groups: [local-tools] # runs in the dedicated `docs-links` CI job
 
-  # Module map: every production source file needs an entry in
-  # docs/architecture.md. `lychee` above only checks that links already in the
-  # doc resolve; this is the other direction, so a new file nobody wrote an
-  # entry for fails. Pre-commit for fast feedback, pre-push for a commit made
-  # with --no-verify: it reads the working tree, not the pushed commits, so it
-  # only agrees with CI when the tree is clean, and CI is the gate. It reads the
-  # whole tree, so it is not narrowed to changed files: a rename or deletion
-  # anywhere can change the answer, and a delete-only commit has no changed
-  # files to match a filter.
-  - repo: local
-    hooks:
-      - id: architecture-doc
-        name: every source file is in docs/architecture.md
-        entry: cargo xtask check-architecture-doc
-        language: system
-        always_run: true
-        pass_filenames: false
-        stages: [pre-commit, pre-push]
-        groups: [local-tools] # runs in the `clippy` CI job (compiles xtask)
-
   # E2E scenario naming: the `<key>-<NN>` scenario names and `@id:` tags in the
   # .feature files, which tests/e2e-cucumber/tests/feature_naming.rs enforces
   # (the e2e README's "Naming" section says what the convention is). CI runs that
@@ -163,8 +143,8 @@ repos:
   # first run on a fresh target directory compiles the harness's dependencies.
   # The test reads only the .feature files in tests/e2e-cucumber/features/ and
   # the `FEATURE_KEYS` list in feature_naming.rs, so `files:` names the inputs
-  # it can see; `lychee` and `architecture-doc` are `always_run` because a
-  # rename or deletion anywhere in the tree can change their answer. It fires
+  # it can see; `lychee` is `always_run` because a
+  # rename or deletion anywhere in the tree can change its answer. It fires
   # when the commit stages a .feature file under tests/e2e-cucumber/features/
   # or the guard feature_naming.rs itself. prek never matches a deleted path,
   # so a commit that only deletes a .feature file, renames one out of

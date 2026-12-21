@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `therock_next_generation.feature`.
+//! Steps for `therock_next_generation.feature` and `download_progress_pty.feature`.
 //!
 //! Scenarios 01-05 serve both the canonical release layout and the ROCm 10
 //! ("next") layout from one loopback server, under `current/` and `next/`

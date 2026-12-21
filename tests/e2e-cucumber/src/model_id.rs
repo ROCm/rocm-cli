@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Whether the model id a server reports names the model a scenario requested.
+
 /// Whether a response's model id identifies the model requested by the scenario.
 ///
 /// Lemonade may report only a concrete GGUF artifact filename, while vLLM echoes

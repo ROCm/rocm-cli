@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Automation event and audit-log writes, and managed-service registry reads.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, AutomationEventRecord, AutomationRuntimeState,

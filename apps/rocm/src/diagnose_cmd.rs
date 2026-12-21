@@ -2,32 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! `rocm diagnose` and `rocm fix`: the command handlers (`diagnose`, `fix`) and
-//! the report step behind `rocm diagnose --report` — `show_prepared_report`
-//! prints what a report would carry (built by `prepare_cli_report`, which names
-//! this build's leading version) and offers it through `perform_delivery`,
-//! which acts on a delivery decision with an injected `Opener`, and
-//! `established_entry` picks the catalog entry a report names.
+//! `rocm diagnose` and `rocm fix`: the command handlers, and the report step behind
+//! `rocm diagnose --report`.
 //!
-//! Relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. Since then `--model` has gained the GGUF estimate's
-//! flags, `--report` ignores a model question and says so on stderr, and
-//! `--python` points the examination at a project's own interpreter
-//! (`project_environment_interpreter`); an activated `VIRTUAL_ENV` only prints
-//! a hint to pass it.
-//! `diagnose` and `fix` are `pub(crate)`: `dispatch()` calls them through the
-//! re-import `use crate::diagnose_cmd::{diagnose, fix};`. The other functions
-//! have no caller outside this module and stay private. `diagnose` gets its `--model` verdict from
-//! `model_fit.rs`'s `assess_model_on_this_host`, and `fix` reports a failing
-//! exit code to `main()` through `FixExitCode`, which stays in `main.rs` with
-//! the rest of the exit-code plumbing and is reached as `crate::FixExitCode`.
-//!
-//! The report and delivery regression tests live in this module's own `mod
-//! tests`. The `exit_code_for_*` tests and
-//! `dispatch_carries_fixs_exit_code_through_to_exit_code_for`, whose subject is
-//! that exit-code plumbing, stay in `main.rs`, as does
-//! `the_dashboard_approval_and_the_cli_give_the_same_sender_notice`, which
-//! compares two constants and calls nothing from this module.
+//! `diagnose` gets its `--model` verdict from `model_fit.rs`'s
+//! `assess_model_on_this_host`. `fix` reports a failing exit code to `main()`
+//! through `FixExitCode`, which stays in `main.rs` with the rest of the exit-code
+//! plumbing.
 
 use anyhow::{Result, bail};
 use rocm_core::browser::Opener;

@@ -51,10 +51,8 @@
 //! window is short in a single-process, one-shot install (not measured). A name
 //! that vanishes between the first check and the re-check is simply linked.
 //!
-//! Only wheel runtime installs and updates (`install_wheel_runtime`) link.
-//! Tarballs ship both names, and an adopted or imported runtime is never linked
-//! by the CLI. The link is not tracked by the installer, so an uninstall that
-//! removes the runtime's files by package leaves it behind.
+//! Nothing here records the link, so removing the runtime's files by package
+//! leaves it behind.
 
 use std::io;
 use std::path::{Path, PathBuf};

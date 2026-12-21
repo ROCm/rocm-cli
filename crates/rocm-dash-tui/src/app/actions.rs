@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `KeyAction` dispatch: translating a key press (or a resolved mouse hit)
-//! into a `KeyAction`, and applying it to reducer state. Split out of
-//! `app/mod.rs` to keep the core reducer focused.
+//! into a `KeyAction`, and applying it to reducer state.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 

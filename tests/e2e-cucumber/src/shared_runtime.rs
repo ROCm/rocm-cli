@@ -6,16 +6,15 @@
 //! a scenario sharing it keeps `uv`'s interpreters.
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
-//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). Serving out of
-//! that tree used to need no further wiring: the CLI auto-selects a runtime when
-//! exactly one is installed, and the tree held exactly one.
-//!
-//! That stopped being true once the pre-warm started adopting a newer runtime
-//! side by side with the old one. The CLI's auto-selection is deliberately
-//! all-or-nothing — with two installed it refuses to guess and serve fails with
-//! "no active ROCm runtime is configured" — so a tree holding more than one
-//! silently broke every GPU serve scenario. The count is not something the suite
-//! controls: it follows whatever the upstream channel index has published.
+//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). The CLI
+//! auto-selects a runtime only when exactly one is ready (`single_ready_runtime_key`
+//! in `apps/rocm/src/engine_runtime_select.rs`), but the pre-warm can
+//! adopt a newer runtime side by side with the old one, so the tree may hold more
+//! than one. The CLI's auto-selection is deliberately all-or-nothing — with several
+//! ready it refuses to guess and serve fails with "no active ROCm runtime is
+//! configured" — so relying on the count would make `rocm serve` fail.
+//! The count is not something the suite controls: it follows whatever the upstream
+//! channel index has published.
 //!
 //! So the scenario names its runtime explicitly instead of relying on the count.
 //! The pre-warm activates the runtime it installed and the CLI records that in

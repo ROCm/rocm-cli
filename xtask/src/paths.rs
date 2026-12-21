@@ -4,14 +4,6 @@
 
 //! Shared workspace-path resolution for the repository tasks.
 //!
-//! Several subcommands need to answer the same questions — where is the
-//! workspace root, which `target/` directory is active, where do the built
-//! release binaries land, and what is a binary's platform file name. Those
-//! answers were previously duplicated (and could drift) across `e2e.rs`,
-//! `demos.rs`, and the packaging scripts. Centralizing them here keeps a single
-//! definition that honors `CARGO_TARGET_DIR`, an optional cross-compilation
-//! target triple, and the platform executable suffix.
-//!
 //! Each function that reads an environment variable is a thin wrapper over a
 //! pure `*_from` core that takes the resolved override as a parameter, so the
 //! resolution logic is unit-testable without mutating process-global state

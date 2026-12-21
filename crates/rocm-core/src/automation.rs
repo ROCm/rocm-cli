@@ -4,31 +4,27 @@
 
 //! Automation-daemon runtime state and its on-disk records.
 //!
-//! The running daemon's live snapshot (`AutomationRuntimeState`), the
-//! logically append-only JSONL stores for watcher action events
-//! (`AutomationEventRecord`), audit log entries, and review proposals, and
-//! the accessors used to read them back. The built-in watcher catalog
-//! (`BuiltinWatcherSpec`/`builtin_watcher(s)`) lives in `config.rs`, next to
-//! `WatcherMode`, which it and this module both read.
+//! The built-in watcher catalog (`BuiltinWatcherSpec`/`builtin_watcher(s)`)
+//! lives in `config.rs`, next to `WatcherMode`, so that `config.rs` does not need
+//! to import this module.
 //!
-//! The `rocm` CLI and `rocmd` write these stores concurrently. The machinery
-//! that makes that safe — the per-store `.lock` file (`jsonl_lock_path`),
-//! single-line appends, torn-tail repair, rotation and the tail-first readers
-//! — is the generic JSONL engine in `jsonl_store.rs`; this module owns which
-//! stores exist, their record types and the policy applied to each.
+//! The machinery that makes concurrent writes to these stores safe — the
+//! per-store `.lock` file (`jsonl_lock_path`), single-line appends, torn-tail
+//! repair, rotation and the tail-first readers — is the generic JSONL engine in
+//! `jsonl_store.rs`; this module owns which stores exist, their record types and
+//! the policy applied to each.
 //!
 //! The events and audit stores are additionally capped by size-based rotation
 //! (see [`EVENT_LOG_ROTATE_BYTES`]): an append that finds the live file at the
 //! cap rotates it aside first, and the recent-record readers span the rotated
-//! generations. The proposals store is never rotated, because a pending
-//! proposal must stay findable by id until it is reviewed; instead the status
-//! rewrite compacts it, dropping all but the newest
+//! generations. The proposals store is not rotated (`append_automation_proposal`),
+//! because a pending proposal must stay findable by id until it is reviewed;
+//! instead the status rewrite compacts it, dropping all but the newest
 //! [`REVIEWED_PROPOSALS_RETAINED`] reviewed proposals.
 //!
-//! `AutomationTriggerEvent` is also defined here, but this module persists
-//! none of it: it is the in-memory trigger type passed between `rocmd`'s
-//! watcher and webhook plumbing (`apps/rocmd/src/watchers.rs`,
-//! `apps/rocmd/src/webhook.rs`), never serialized.
+//! `AutomationTriggerEvent` is also defined here, but this module does not
+//! persist it: it is the in-memory trigger type passed between `rocmd`'s watcher
+//! and webhook plumbing.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

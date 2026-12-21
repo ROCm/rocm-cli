@@ -2,31 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The one place every `rocm services <action> <id> --yes` hint is built, and
-//! the `rocm logs --service <id>` hints beside them.
+//! The `rocm services <action> <id> --yes` hints for a named service, and the
+//! `rocm logs --service <id>` hints beside them.
 //!
-//! `main.rs`, `remote/mod.rs`, and `serve_summary.rs` each used to format this
-//! string by hand, and it drifted: `serve_summary.rs`'s stop row printed the
-//! hint without `--yes`, even though the command it names refuses without it
-//! outside a terminal (#417). A caller that needs this text calls a function
-//! here instead of writing another `format!`.
-//!
-//! The module also holds the small helpers that turn a service tool name
-//! (`stop_server`, `restart_server`) into the words those hints and messages
-//! are built from — the command (`service_action_command`), the progressive
-//! verb (`service_action_verb`) and the past tense (`service_action_past_tense`)
-//! — plus `sandbox_tool_arg_from_service_tool`, which maps the tool name to its
-//! `SandboxToolArg`. They were relocated verbatim from `main.rs`; `services_cmd.rs`
-//! calls all four: `service_action_approved` uses `service_action_verb` and
-//! `service_action_command`, `run_approved_service_action_with` uses
-//! `service_action_past_tense` and `sandbox_tool_arg_from_service_tool`, and
-//! `finish_service_action` uses `service_action_past_tense`. `services_text.rs`
-//! reads `service_action_past_tense` from here too.
-//!
-//! The service id goes through [`shell_quote`] here, once, so every hint is a
-//! line whose words are exactly the argv it names: an id that is not a single
-//! inert word still pastes back as one argument. An ordinary id is inert and is
-//! printed unchanged.
+//! The service id goes through [`shell_quote`] here, once: an id that is not a
+//! single inert word still pastes back as one argument. An ordinary id is inert
+//! and is printed unchanged.
 
 use anyhow::{Result, bail};
 

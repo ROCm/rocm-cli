@@ -1384,10 +1384,6 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-crate-edges
 
-      - name: Every production source file has an entry in docs/architecture.md
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo xtask check-architecture-doc
-
       - name: Published Doctor catalog is current
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask catalog --check

@@ -5,11 +5,8 @@
 //! Acquisition and invocation helpers for the [`uv`](https://github.com/astral-sh/uv)
 //! package manager.
 //!
-//! `uv` replaces the previous `python -m venv` + `python -m ensurepip` +
-//! `python -m pip install` flow used to provision managed runtimes. This module owns
-//! downloading a standalone `uv` binary into the managed cache and the small set of
-//! argument/environment helpers shared by `apps/rocm` and the engine crates (both of
-//! which depend only on `rocm-core`).
+//! `uv` provisions the managed Python runtimes (virtual environments and their
+//! packages).
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};

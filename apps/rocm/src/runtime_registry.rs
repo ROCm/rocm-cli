@@ -4,29 +4,18 @@
 
 //! The installed-runtime registry: the manifest model every runtime install
 //! writes, where those manifests live on disk, the loaders that read them back,
-//! and the registry selection and activation validation built on them (picking
-//! the active or a named runtime, and checking that a manifest is usable).
+//! and the selection and activation validation built on them.
 //!
-//! This is a crate-level module that depends on neither `therock` (which writes
+//! A crate-level module that depends on neither `therock` (which writes
 //! manifests when it installs a runtime) nor `runtimes_cmd` (which lists and
-//! activates them); both build on it. `runtimes_cmd` re-exports the selection
-//! and path-helper names that other modules import from it, but it,
-//! `runtime_adopt` and `runtime_uninstall` still reach the manifest model (the
-//! manifest and probe types and the loaders) through `therock`'s re-exports,
-//! along with a few `therock` helpers. So `runtimes_cmd` depends on `therock`,
-//! while `therock` no longer depends on `runtimes_cmd` in production code. It
-//! also holds `paths_equivalent` and `normalize_path_for_compare`, which adopt
-//! and uninstall both need, and the on-disk active-runtime marker
-//! (`ActiveRuntimeMarker`, `active_runtime_marker_path`,
-//! `active_runtime_marker_matches`, `write_active_runtime_marker`,
-//! `forget_active_runtime_rollback_target`) that activation and rollback write,
-//! and that uninstall reads, removes when it names the removed runtime as the
-//! one in use, and otherwise rewrites to drop that runtime as its rollback
-//! target; `runtimes_cmd.rs`'s module doc lists every writer and remover. The
-//! serde shape of [`InstalledRuntimeManifest`] and its probe structs is the
+//! activates them).
+//!
+//! The serde shape of [`InstalledRuntimeManifest`] and its probe structs is the
 //! on-disk contract of the registry files and of each install's
-//! `.rocm-cli-runtime.json`; the marker is user state too, and its serde shape
-//! is as fixed.
+//! `.rocm-cli-runtime.json`; the active-runtime marker is user state too, and
+//! its serde shape is as fixed. `only_the_shared_routine_writes_a_registry_entry`
+//! scans the source for the ordinary write forms that would bypass
+//! `write_runtime_manifest`.
 
 use anyhow::{Context, Result, bail};
 use rocm_core::{
@@ -621,8 +610,8 @@ pub(crate) fn load_runtime_manifests_reporting_unparsed(
     Ok((manifests, unparsed))
 }
 
-/// The sort key that puts an installed runtime in the registry's one
-/// newest-install-first order: [`rocm_core::newest_install_first_key`] over the
+/// The sort key that puts an installed runtime in newest-install-first order:
+/// [`rocm_core::newest_install_first_key`] over the
 /// manifest's install time and runtime key. A manifest carries no path, so full
 /// ties keep the order they were read in.
 pub(crate) fn manifest_sort_key(

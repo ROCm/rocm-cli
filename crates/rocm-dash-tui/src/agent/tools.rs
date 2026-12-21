@@ -6,10 +6,7 @@
 //! read-only and mutating ROCm machine-inspection tools and their registration
 //! onto a Rig `AgentBuilder`.
 //!
-//! Split out of `agent.rs` to keep the `AgentClient` seam focused. The shared
-//! seam types (`StateSnapshot`, `AgentError`, `AgentClient`) stay in
-//! `agent/mod.rs`; the JSON summarization these tools call lives in
-//! `agent::snapshot`.
+//! The JSON summarization these tools call lives in `agent::snapshot`.
 //!
 //! This is also where a read-only tool result is shaped for the model:
 //! [`model_facing_tool_result`] drops the command output the bin's MCP

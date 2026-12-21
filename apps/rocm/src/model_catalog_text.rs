@@ -2,33 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The `rocm model` (alias `models`) catalog renderer: the curated list of
-//! recommended models grouped by hardware target
-//! (`render_model_registry_text_with_context_and_host`) and the verbose
-//! per-recipe diagnostics behind `rocm model --verbose`
-//! (`render_model_registry_verbose_text_with_context_and_host`), which cover
-//! artifact and download-rule metadata, host-RAM and GPU fit, manual-alternative
-//! recommendations, and per-engine support and adapter-availability notes.
-//! `format_bytes`, the human-readable size formatter the verbose listing uses,
-//! lives here too and is also read from `storage.rs` and `automations.rs`.
+//! The `rocm model` (alias `models`) catalog renderer, plain and `--verbose`.
+//!
+//! Both renderers take the host's memory as `model_fit.rs`'s `ListingGpuMemory`,
+//! so the figure is printed with which kind of memory it is.
 //!
 //! Two items here exist so that nothing has to read a listing back as prose:
 //! `text_is_model_catalog_listing` recognises either listing from the header
 //! each one writes, and `model_recipe_engine_availability` answers "can this
-//! host run this recipe's preferred engines" as values. `chat/summaries.rs`
-//! uses both to build the chat's deterministic model summary, which used to be
-//! parsed out of the verbose listing's `aliases=[…] min_gpu_mem=…` rows.
+//! host run this recipe's preferred engines" as values.
 //!
-//! Relocated verbatim from `examine_report_text.rs`, which keeps the
-//! `rocm examine` report and the engine-inventory listing. The two halves do not
-//! call each other: this module reaches only the engine-availability helpers in
-//! `engine_ipc.rs`, `PlatformRuleOut` and the platform-gate functions that
-//! `main.rs` re-imports from `model_fit.rs`, and `serve_engine_select.rs`'s
-//! `select_serve_engine`.
-//!
-//! The two renderers and `format_bytes` are `pub(crate)`; `main.rs` imports them
-//! and `chat/mcp_bridge.rs`, `storage.rs` and `automations.rs` reach them as
-//! `crate::<name>`. Every other item is private.
+//! The `rocm examine` report and the engine-inventory listing are in
+//! `examine_report_text.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
