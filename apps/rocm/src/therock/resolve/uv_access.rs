@@ -96,9 +96,7 @@ pub(super) fn uv_for_compile(
 ) -> Result<PathBuf> {
     match choice {
         UvChoice::Existing(uv) => Ok(uv),
-        UvChoice::Acquire => {
-            acquire().context("failed to acquire uv for ROCm X metadata resolution")
-        }
+        UvChoice::Acquire => acquire().context("failed to acquire uv"),
     }
 }
 
@@ -195,7 +193,7 @@ mod tests {
     }
 
     /// The compile step runs the `uv` it was given, and asks for one only on
-    /// `Acquire`, with the context a failed fetch has always carried.
+    /// `Acquire`; a failed fetch is reported as "failed to acquire uv" with its cause.
     #[test]
     fn the_compile_step_acquires_uv_only_when_told_to() {
         let acquired = std::cell::Cell::new(0);
@@ -215,9 +213,6 @@ mod tests {
         assert_eq!(acquired.get(), 1, "a present uv is not acquired again");
 
         let error = uv_for_compile(UvChoice::Acquire, || bail!("no network")).unwrap_err();
-        assert_eq!(
-            format!("{error:#}"),
-            "failed to acquire uv for ROCm X metadata resolution: no network"
-        );
+        assert_eq!(format!("{error:#}"), "failed to acquire uv: no network");
     }
 }

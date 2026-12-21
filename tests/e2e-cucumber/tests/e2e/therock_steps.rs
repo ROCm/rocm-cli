@@ -20,6 +20,12 @@
 //! and refusal logic for a supplied exact arch; this one proves the exact arch
 //! can come from `resolve_family`'s host probe (`detect_host_gfx_target`) and that
 //! the resulting managed SDK/Torch stack executes a real GPU kernel.
+//!
+//! Also the steps of `runtime_setup.feature`'s runtime-40 and runtime-41, the
+//! failed-managed-Python and failed-package-lookup installs: a recording `uv`
+//! that fails every command, and assertions on the sentence naming the failed
+//! step (runtime-40) or on the first cause the error lists (runtime-41),
+//! together with the state the failure leaves behind.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -2536,10 +2542,12 @@ print(json.dumps({"rocm_sdk": rocm_sdk.__version__, "torch": torch.__version__, 
     let result = std::process::Command::new(python)
         .args(["-c", script])
         .output()
-        .unwrap_or_else(|error| panic!("failed to launch managed ROCm X Python {python}: {error}"));
+        .unwrap_or_else(|error| {
+            panic!("failed to launch managed ROCm 10 and newer Python {python}: {error}")
+        });
     assert!(
         result.status.success(),
-        "managed ROCm X SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        "managed ROCm 10 and newer SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
         result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
@@ -2912,5 +2920,118 @@ async fn preview_resolves_next_nightly_index_for_the_build_date(world: &mut E2eW
         !stdout(world).contains(&earlier) && !stdout(world).contains("multi-arch-v2"),
         "a pin to a newest-layout build date reached the earlier stream:\n{}",
         stdout(world)
+    );
+}
+
+/// A `uv` that exits 1 whatever it is asked. It reads standard input to the end first:
+/// the CLI writes the requirements to `uv pip compile -` before it reads anything
+/// back, so a stand-in that exited early could break that write instead of failing
+/// the way a real `uv` does. runtime-40 reuses the step where `uv python install`
+/// runs with null standard input (`ensure_managed_python` spawns it that way), so the
+/// drain meets the end of input at once and changes nothing there.
+#[given("the recording uv fails every command")]
+async fn recording_uv_fails_every_command(world: &mut E2eWorld) {
+    world.command_env.push(("FAKE_UV_EXIT_CODE", "1".into()));
+    world.command_env.push(("FAKE_UV_DRAIN_STDIN", "1".into()));
+}
+
+/// The outermost message of the error the CLI printed: `rocm` writes a failure as
+/// `Error: <message>` followed by a `Caused by:` section for what is beneath it.
+fn error_headline(world: &E2eWorld) -> String {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .unwrap_or_else(|| panic!("the CLI printed no `Error:` line:\n{stderr}"))
+        .to_owned()
+}
+
+#[then(
+    "the failure opens by saying the Python the SDK runs on could not be prepared, with the uv command beneath it"
+)]
+async fn failure_opens_with_the_python_step(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let headline = error_headline(world);
+    assert!(
+        headline.starts_with("Preparing Python ")
+            && headline.ends_with(", which the SDK runs on, failed"),
+        "the error should open with the step that failed, not the command: {headline:?}\n{stderr}"
+    );
+    // The command line stays, as the cause under the sentence, for anyone searching for it.
+    let command = stderr
+        .find("uv python install ")
+        .unwrap_or_else(|| panic!("the uv command line is gone from the error:\n{stderr}"));
+    let headline_at = stderr
+        .find(&headline)
+        .unwrap_or_else(|| panic!("the headline {headline:?} is not in the error:\n{stderr}"));
+    assert!(
+        headline_at < command,
+        "the command line should come after the sentence:\n{stderr}"
+    );
+    assert!(
+        stderr[command..].contains("failed with exit status: 1"),
+        "the command line should still say how uv failed:\n{stderr}"
+    );
+}
+
+/// What the headline claims by saying the step failed: no record of a managed
+/// Python (the registry entry a successful step writes) and nothing in the runtimes
+/// folder.
+#[then("no managed Python was recorded and no runtime was installed")]
+async fn no_python_recorded_and_no_runtime_installed(world: &mut E2eWorld) {
+    let data = crate::e2e::uninstall_steps::data_dir(world);
+    let records: Vec<_> = e2e_cucumber::tree_files::files_under(&data)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "python.json"))
+        .collect();
+    assert!(
+        records.is_empty(),
+        "a managed Python was recorded although the step failed: {records:?}"
+    );
+    let runtimes = e2e_cucumber::tree_files::files_under(&data.join("runtimes"));
+    assert!(
+        runtimes.is_empty(),
+        "a runtime was installed although the step failed: {runtimes:?}"
+    );
+}
+
+/// The first line of the `Caused by:` section, the nearest cause beneath the
+/// headline, without its `0: ` index (a lone cause has none).
+fn first_cause(world: &E2eWorld) -> String {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    let mut lines = stderr.lines().skip_while(|line| *line != "Caused by:");
+    let cause = lines
+        .nth(1)
+        .unwrap_or_else(|| panic!("the CLI printed no `Caused by:` section:\n{stderr}"))
+        .trim();
+    cause.strip_prefix("0: ").unwrap_or(cause).to_owned()
+}
+
+#[then(
+    "the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up"
+)]
+async fn failure_lists_the_lookup_first(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        first_cause(world),
+        "Looking up the package versions for ROCm 10 and newer failed",
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("is not jointly installable"),
+        "the cause should stay under the sentence:\n{stderr}"
+    );
+    // "ROCm X" was the code's word for ROCm 10 and newer; no user would type it.
+    let reported = format!("{}\n{stderr}", stdout(world));
+    assert!(!reported.contains("ROCm X "), "{reported}");
+}
+
+#[then("the recording uv was asked to compile the package versions")]
+async fn recording_uv_was_asked_to_compile(world: &mut E2eWorld) {
+    let log = std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default();
+    assert!(
+        log.lines().any(|line| line.starts_with("pip compile ")),
+        "uv never ran the compile, so it is not what failed:\nuv log:\n{log}\nstderr:\n{}",
+        world.cli_stderr.as_deref().unwrap_or_default()
     );
 }
