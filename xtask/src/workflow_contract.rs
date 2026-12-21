@@ -11052,6 +11052,116 @@ exit "$rc"
         block.lines().any(|line| strip_comment(line).contains(word))
     }
 
+    /// The hooks that only read the tree. Only these may share a `priority`, which
+    /// makes prek run them at the same time; a hook missing from this list is
+    /// treated as one that writes, so it needs a priority of its own.
+    const READ_ONLY_HOOKS: &[&str] = &[
+        "check-yaml",
+        "check-merge-conflict",
+        "shellcheck",
+        "commit-signing-configured",
+        "verify-commits",
+        "license-headers",
+        "lychee",
+        "cargo-fmt",
+        "powershell-script-analyzer",
+        "cargo-module-size",
+        "cargo-duplicate-helpers",
+    ];
+
+    /// The hooks that rewrite source files. Each runs before every read-only
+    /// hook, so a check sees the file as the fixer left it, as it did when the
+    /// hooks ran one after another in file order.
+    const SOURCE_REWRITING_HOOKS: &[&str] = &[
+        "trailing-whitespace",
+        "end-of-file-fixer",
+        "mixed-line-ending",
+        "ruff-check",
+        "ruff-format",
+    ];
+
+    /// Every hook id in `.pre-commit-config.yaml`, in file order.
+    fn hook_ids(config: &str) -> Vec<&str> {
+        config
+            .lines()
+            .filter_map(|line| strip_comment(line).trim().strip_prefix("- id:"))
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The `priority:` a hook's block sets, or `None` when it sets none.
+    fn hook_priority(config: &str, id: &str) -> Option<u32> {
+        hook_block(config, id).lines().find_map(|line| {
+            let value = strip_comment(line).trim().strip_prefix("priority:")?;
+            Some(value.trim().parse().unwrap_or_else(|_| {
+                panic!("hook `{id}`'s `priority:` is not a non-negative integer: {value}")
+            }))
+        })
+    }
+
+    /// prek gives a hook with no `priority` its position in the file, which would
+    /// interleave with the numbers the others set, and it runs hooks that share a
+    /// priority at the same time. So every hook sets one, and a hook shares its
+    /// priority only with hooks that never write to the tree: a hook that
+    /// rewrites a file while another reads it makes the second one's answer
+    /// depend on timing, and prek cannot say which hook of a group changed a
+    /// file. Source-rewriting hooks also have to come before the read-only
+    /// ones, or a check would judge the file as it was before the fixer ran.
+    #[test]
+    fn every_hook_sets_a_priority_and_only_read_only_hooks_share_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let ids = hook_ids(&config);
+        assert!(!ids.is_empty(), "no hook ids were found in the config");
+        for listed in READ_ONLY_HOOKS.iter().chain(SOURCE_REWRITING_HOOKS) {
+            assert!(
+                ids.contains(listed),
+                "`{listed}` is listed in this test but is not a hook in \
+                 .pre-commit-config.yaml; it was renamed or removed, so update the list"
+            );
+        }
+
+        let mut by_priority = std::collections::BTreeMap::<u32, Vec<&str>>::new();
+        for id in &ids {
+            let priority = hook_priority(&config, id).unwrap_or_else(|| {
+                panic!(
+                    "hook `{id}` sets no `priority:`; without one prek uses the hook's position \
+                     in the file, which interleaves with the explicit numbers"
+                )
+            });
+            by_priority.entry(priority).or_default().push(id);
+        }
+        for (priority, group) in &by_priority {
+            if group.len() < 2 {
+                continue;
+            }
+            for id in group {
+                assert!(
+                    READ_ONLY_HOOKS.contains(id),
+                    "hook `{id}` shares priority {priority} with {group:?}, so prek would run \
+                     it at the same time as them, but it is not in READ_ONLY_HOOKS. Give it a \
+                     priority of its own, or add it to the list if it never writes to the tree"
+                );
+            }
+        }
+
+        let first_read_only = READ_ONLY_HOOKS
+            .iter()
+            .map(|id| hook_priority(&config, id).expect("checked above"))
+            .min()
+            .expect("READ_ONLY_HOOKS is not empty");
+        for id in SOURCE_REWRITING_HOOKS {
+            let priority = hook_priority(&config, id).expect("checked above");
+            assert!(
+                priority < first_read_only,
+                "source-rewriting hook `{id}` has priority {priority}, which is not before \
+                 the first read-only hook ({first_read_only}), so a check could read a file \
+                 before the fixer has rewritten it"
+            );
+        }
+    }
+
     /// Regression guard: the `license-headers` hook once had a `types_or`
     /// filter (`types_or: [rust, python, shell]`) that let a
     /// `licenserc.toml`- or Markdown-only commit skip it entirely, while

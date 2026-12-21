@@ -22,6 +22,23 @@
 
 default_install_hook_types: [pre-commit, pre-push]
 
+# Order and parallelism. prek runs hooks in ascending `priority` and runs the hooks
+# that share a priority at the same time (`PREK_MAX_CONCURRENCY` caps how many; the
+# prek job in `.github/workflows/ci.yml` pins the version CI runs). A hook with no
+# `priority` gets its position in this file, which would interleave with the
+# numbers below, so every hook sets one:
+#   10-50    hooks that rewrite source files, one priority each, so that no file is
+#            rewritten while another hook reads it and prek can say which hook
+#            changed one
+#   100      the read-only checks, one group: each only reads the tree, so they
+#            run together and the group takes about as long as its slowest check
+#   200-420  hooks that compile and test, or rewrite a generated file, one
+#            priority each (the pre-push cargo steps are the last)
+# Only a hook that never writes to the tree may share a priority. The test
+# `every_hook_sets_a_priority_and_only_read_only_hooks_share_one` in
+# xtask/src/workflow_contract.rs holds that, and lists the hooks it counts as
+# read-only: a new hook is treated as one that writes until it is added there.
+
 # Vendored sources are checked into third_party/ and must not be reformatted or
 # linted by our hooks.
 exclude: '^third_party/'
@@ -36,13 +53,18 @@ repos:
       # or `cargo xtask tpn --check` would fail against freshly generated output.
       - id: trailing-whitespace
         exclude: '^THIRD_PARTY_NOTICES\.txt$'
+        priority: 10
       - id: end-of-file-fixer
         exclude: '^THIRD_PARTY_NOTICES\.txt$'
+        priority: 20
       - id: check-yaml
+        priority: 100
       - id: check-merge-conflict
+        priority: 100
       - id: mixed-line-ending
         args: [--fix=lf] # repo standardises on LF endings (see .gitattributes)
         exclude: '^THIRD_PARTY_NOTICES\.txt$'
+        priority: 30
 
   # Python: lint + format every Python file in the repository.
   - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -50,7 +72,9 @@ repos:
     hooks:
       - id: ruff-check
         args: [--fix]
+        priority: 40
       - id: ruff-format
+        priority: 50
 
   # Shell scripts (install.sh, scripts/*.sh). `--enable=all` turns on every
   # optional check; SC2310/SC2312 (set -e suppression in conditionals) are
@@ -63,6 +87,7 @@ repos:
         # flow sequence splits on the comma, dropping SC2312 from the exclude
         # list and passing it to shellcheck as a (nonexistent) filename.
         args: [--enable=all, "--exclude=SC2310,SC2312"]
+        priority: 100
 
   # Commit trust: signing + DCO sign-off are enforced, not just policy.
   # `--check-config` is a fast local-config assertion run on every commit;
@@ -76,6 +101,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # local-only; CI uses the `commit-signatures` job
+        priority: 100
       - id: verify-commits
         name: verify commits are signed and signed-off
         entry: cargo xtask verify-commits
@@ -83,6 +109,7 @@ repos:
         pass_filenames: false
         stages: [pre-push]
         groups: [local-tools] # local-only; CI uses the `commit-signatures` job
+        priority: 100
 
   # License headers: mirrors the fast/hawkeye CI check.
   # Requires: the `hawkeye` binary on PATH, at the version the `license-headers`
@@ -110,6 +137,7 @@ repos:
                           # always_run removes that gap instead of chasing it
         pass_filenames: false
         groups: [local-tools] # runs in the dedicated `license-headers` CI job (pinned prebuilt binary, no Action)
+        priority: 100
 
   # Markdown links: mirrors the `docs-links` CI job, the only check that a
   # relative link (e.g. a path citation in docs/) still resolves.
@@ -131,6 +159,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # runs in the dedicated `docs-links` CI job
+        priority: 100
 
   # E2E scenario naming: the `<key>-<NN>` scenario names and `@id:` tags in the
   # .feature files, which tests/e2e-cucumber/tests/feature_naming.rs enforces
@@ -163,6 +192,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles e2e-cucumber; CI runs the test in `test` and `windows-debug`
+        priority: 200
 
   # Rust + PowerShell: mirror the CI checks using the local toolchain.
   - repo: local
@@ -185,6 +215,7 @@ repos:
         entry: rustfmt --check --edition 2024
         language: system
         types: [rust]
+        priority: 100
       # The three pre-push cargo steps run through `cargo xtask pre-push-check`,
       # which narrows each to the crates the push affects (the changed crates and
       # everything that depends on them, selected as CI's `cargo xtask affected`
@@ -212,6 +243,7 @@ repos:
         verbose: true # shows which crates the push selected
         stages: [pre-push] # compiles the workspace; too slow for every commit
         groups: [local-tools] # runs in the dedicated `clippy` CI job
+        priority: 400
       - id: cargo-clippy-e2e
         name: cargo clippy (e2e harness + steps)
         # e2e-cucumber's `e2e` test sets `harness = false, test = false` (see its
@@ -226,6 +258,7 @@ repos:
         verbose: true
         stages: [pre-push]
         groups: [local-tools] # runs in the dedicated `clippy` CI job
+        priority: 410
       - id: cargo-test
         name: cargo test
         entry: cargo xtask pre-push-check test
@@ -235,6 +268,7 @@ repos:
         verbose: true
         stages: [pre-push]
         groups: [local-tools] # runs in the `test` and `windows-debug` CI jobs
+        priority: 420
       - id: powershell-script-analyzer
         name: PSScriptAnalyzer
         # Lints every .ps1 with PSScriptAnalyzer, which also covers syntax (a file
@@ -246,6 +280,7 @@ repos:
         files: \.ps1$
         verbose: true # shows why it skipped
         groups: [local-tools] # runs in the dedicated `powershell-lint` CI job
+        priority: 100
 
   # Generated manifests: MANIFEST.md's dependency table and THIRD_PARTY_NOTICES.txt
   # are derived from the dependency graph and gated byte-for-byte in CI (`cargo
@@ -270,6 +305,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        priority: 300
       - id: cargo-catalog
         name: Published Doctor catalog is current
         # The catalog the CLI ships and the file tools read have to be the same
@@ -282,6 +318,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        priority: 310
       - id: cargo-module-size
         name: Source files are within the module-size limit
         # Check-only: it never rewrites or restages anything. Blocking, the local
@@ -302,6 +339,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        priority: 100
       - id: cargo-duplicate-helpers
         name: Helper functions are not duplicated beyond duplicate-helpers.toml
         # Check-only: it never rewrites or restages anything. Blocking, the local
@@ -325,6 +363,7 @@ repos:
         pass_filenames: false
         stages: [pre-commit]
         groups: [local-tools] # compiles xtask; CI covers it in the `clippy` job
+        priority: 100
       - id: cargo-tpn
         name: THIRD_PARTY_NOTICES.txt is current
         # `--if-available` skips cleanly when cargo-about is absent or not the
@@ -346,3 +385,4 @@ repos:
         verbose: true # shows why it skipped
         stages: [pre-commit]
         groups: [local-tools] # CI covers it in the `third-party-notices` job
+        priority: 320
