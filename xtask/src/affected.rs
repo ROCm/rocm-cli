@@ -647,12 +647,12 @@ mod tests {
     }
 
     /// A graph with the crates whose tests read docs and skills from outside
-    /// their own directory, and a leaf that reads nothing. `rocm-core` is one of
-    /// them, for `README.md` alone, and has to exist here: a declared reader the
-    /// graph does not know widens the selection to the whole workspace, so
-    /// leaving it out would fail these tests against `Selection::Workspace`
-    /// instead of the package set they name -- a confusing failure about this
-    /// fixture rather than about the behaviour under test.
+    /// their own directory, and crates that read none of them (`rocm-core`, a
+    /// leaf): a declared reader the graph does not know widens the selection to
+    /// the whole workspace, so leaving `rocm` or `xtask` out would fail these
+    /// tests against `Selection::Workspace` instead of the package set they
+    /// name -- a confusing failure about this fixture rather than about the
+    /// behaviour under test.
     fn reader_graph() -> Graph {
         let crate_dirs = vec![
             ("rocm".to_string(), "apps/rocm".to_string()),
@@ -678,21 +678,17 @@ mod tests {
     /// `advised_commands` reads every `README.md`, `docs/` and `skills/` file).
     #[test]
     fn a_doc_or_skill_a_test_reads_selects_its_readers_in_ci() {
-        for path in ["docs/testing.md", "skills/rocm-cli-assistant/SKILL.md"] {
+        for path in [
+            "README.md",
+            "docs/testing.md",
+            "skills/rocm-cli-assistant/SKILL.md",
+        ] {
             assert_eq!(
                 select_with_readers(&[path.to_string()], &reader_graph()),
                 Selection::Packages(names(&["rocm", "xtask"])),
                 "{path}"
             );
         }
-        // The README has a third reader: `rocm-core` holds the quantization cap
-        // the README prints. Asserted apart from the others so that the extra
-        // crate is this file's claim about the README specifically, rather than
-        // something every doc quietly drags in.
-        assert_eq!(
-            select_with_readers(&["README.md".to_string()], &reader_graph()),
-            Selection::Packages(names(&["rocm", "rocm-core", "xtask"]))
-        );
     }
 
     /// The widening adds to the directory-based selection and keeps its other

@@ -55,7 +55,7 @@ pub const INFERENCE_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// value for them, where every other optional key is written as `null`.
 ///
 /// `rocm services list --json` prints the records as they serialize, so these are
-/// the keys its `--help` and the README name. The test
+/// the keys `rocm services list --help` names. The test
 /// `keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips` holds this
 /// list equal to the record's `skip_serializing_if` fields.
 pub const SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN: [&str; 6] = [
@@ -795,9 +795,9 @@ mod tests {
         }
     }
 
-    /// `rocm services list --json` prints the records as they serialize, and its
-    /// `--help` and the README name the keys a record leaves out while it has no
-    /// value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
+    /// `rocm services list --json` prints the records as they serialize, and
+    /// `rocm services list --help` names the keys a record leaves out while it
+    /// has no value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
     /// so the list has to be exactly the keys a record with nothing known lacks
     /// compared with one with everything known: a skip rule added or dropped on
     /// the record changes the output and has to change the list with it. The

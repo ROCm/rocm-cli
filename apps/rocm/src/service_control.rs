@@ -3396,10 +3396,10 @@ mod tests {
         Ok(())
     }
 
-    /// The restart's `--help` and the README give the wait in seconds as prose, so
-    /// a change to `LINGERING_SOCKET_WAIT` has to reach them too.
+    /// The restart's `--help` gives the wait in seconds as prose, so a change to
+    /// `LINGERING_SOCKET_WAIT` has to reach it too.
     #[test]
-    fn the_restart_help_and_readme_state_the_wait_the_restart_makes() {
+    fn the_restart_help_states_the_wait_the_restart_makes() {
         let phrase = format!(
             "up to {} seconds",
             rocm_core::LINGERING_SOCKET_WAIT.as_secs()
@@ -3417,15 +3417,6 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(flatten(&help).contains(&phrase), "{help}");
-
-        let readme = fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
-        )
-        .expect("read README.md");
-        assert!(
-            flatten(&readme).contains(&phrase),
-            "README.md lacks `{phrase}`"
-        );
     }
 
     /// A port something actually holds reads as a collision, which is what the
