@@ -2386,8 +2386,20 @@ pub(crate) mod tests {
             .to_string();
         let help = flat(&help);
 
+        // Only the sentence that lists the keys counts: the help names some of
+        // them again further down, where they are explained, and a key dropped
+        // from the list would otherwise still be found there.
+        let (_, after_phrase) = help
+            .split_once("except these keys")
+            .expect("help says which keys are left out");
+        let (listed, _) = after_phrase
+            .split_once("Read a missing one as unknown")
+            .expect("help tells how to read a missing key");
         for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
-            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
+            assert!(
+                listed.contains(&format!("`{key}`")),
+                "the sentence listing the omitted keys names `{key}`:\n{listed}"
+            );
         }
         Ok(())
     }

@@ -2709,7 +2709,7 @@ rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 `rocm services list --json` prints the stored records. A field with no value is
 `null`, except a few keys that a record leaves out until it has a value for
 them; read a missing one as unknown. `rocm services list --help` names those
-keys and says which command writes the two timestamps among them.
+keys.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
