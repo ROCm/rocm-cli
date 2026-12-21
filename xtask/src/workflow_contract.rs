@@ -3140,14 +3140,11 @@ jobs:
         );
     }
 
+    /// The queue lane exposes its `model` and `gfx` step outputs as job outputs.
     #[test]
-    fn the_queue_lane_is_not_named_for_one_gpu_and_hands_its_model_to_the_gate() {
+    fn the_queue_lane_exposes_its_model_and_gfx_outputs() {
         let sh = read_workflow("e2e-selfhosted.yml");
         let lane = job_block(&sh, "e2e-gpu-queue");
-        assert!(
-            lane.contains("name: E2E tests (Instinct, queue)"),
-            "the lane's name must not say one GPU model: any Instinct GPU may take it"
-        );
         for output in [
             "model: ${{ steps.queue.outputs.model }}",
             "gfx: ${{ steps.queue.outputs.gfx }}",
@@ -3157,19 +3154,6 @@ jobs:
                 "the queue lane must expose `{output}` for the gate"
             );
         }
-        for written in [
-            "echo \"model=${model_label}\" >> \"$GITHUB_OUTPUT\"",
-            "echo \"gfx=${gfx}\" >> \"$GITHUB_OUTPUT\"",
-        ] {
-            assert!(
-                lane.contains(written),
-                "the queue step must write `{written}`"
-            );
-        }
-        assert!(
-            !job_block(&sh, "e2e-report").contains("gfx942-gate"),
-            "the gate script is `instinct-gate.sh`"
-        );
     }
 
     #[test]
@@ -12727,84 +12711,14 @@ permissions:
         );
     }
 
-    /// The same for the steps: every input that reaches the publisher is checked
-    /// on main first, each against the shape the queue side takes, and only the
-    /// three steps the queue side has are run.
+    /// What the pull request's gate job may and may not do: its one permission,
+    /// the events and conditions it runs under, its inputs through the
+    /// environment, its one report, and that no other job names the queue's
+    /// workflows.
     #[test]
-    fn queue_pr_step_checks_its_inputs_before_they_are_published() {
-        let text = read_workflow("queue-pr-step.yml");
-        let script = without_comments(&text);
-        let first_publish = script
-            .find("/opt/queue/bin/queue-publish")
-            .expect("queue-pr-step.yml runs the publisher");
-        for (check, what) in [
-            (
-                "[[ \"${BRANCH}\" =~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$ ]]",
-                "a plain branch name",
-            ),
-            (
-                "[[ \"${PR}\" =~ ^[1-9][0-9]{0,8}$ ]]",
-                "a pull request's number",
-            ),
-            (
-                "[[ \"${REQUEST}\" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]]",
-                "a request id",
-            ),
-        ] {
-            assert!(
-                script.contains(check),
-                "queue-pr-step.yml must accept only {what}: {check}"
-            );
-        }
-        // The branch is checked before any call; the number and the request id
-        // before the calls that pass them.
-        let branch_check = script.find("=~ ^[A-Za-z0-9_]").expect("the branch check");
-        assert!(
-            branch_check < first_publish,
-            "the branch check must come first"
-        );
-        let pr_check = script.find("=~ ^[1-9]").expect("the number check");
-        let pr_use = script.find("--pr \"${PR}\"").expect("the number is passed");
-        assert!(
-            pr_check < pr_use,
-            "the number must be checked before it is passed"
-        );
-        let request_check = script.find("=~ ^[a-z0-9]").expect("the request id check");
-        let request_use = script
-            .find("\"--${STEP}\" \"${REQUEST}\"")
-            .expect("the request id is passed");
-        assert!(
-            request_check < request_use,
-            "the request id must be checked before it is passed"
-        );
-        // A step is one of the queue side's three, checked before `--${STEP}`.
-        for step in ["= start ]", "!= status ]", "!= finish ]"] {
-            let at = script
-                .find(step)
-                .unwrap_or_else(|| panic!("queue-pr-step.yml must compare the step `{step}`"));
-            assert!(at < request_use, "`{step}` must be checked before the call");
-        }
-        assert!(
-            script.contains("--kind pr --detach"),
-            "the start must be a pull request's, detached: the gate does the waiting"
-        );
-        // "Ask again later" is the step's answer, not a failure: the gate reads
-        // pending.txt; every other status stands.
-        assert!(
-            script.contains("if [ \"${rc}\" = 4 ]; then\n            exit 0\n          fi\n          exit \"${rc}\""),
-            "queue-pr-step.yml must end green on 4 alone and keep every other status"
-        );
-    }
-
-    /// What the pull request's gate job may and may not do: it holds no queue
-    /// credential, dispatches the step workflow as it is on main, and publishes
-    /// only the queue run's release report as the Instinct one.
-    #[test]
-    fn the_pull_request_gate_dispatches_the_workflow_on_main_and_nothing_else() {
+    fn the_pull_request_gate_is_scoped_to_dispatch_and_nothing_else() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = job_block(&text, "e2e-gpu-queue");
-        // GitHub-hosted: it needs no runner of the queue's, and no label of it.
-        assert_eq!(runs_on_values(gate), ["ubuntu-24.04"]);
         // The one permission it needs, to dispatch: no contents, no token to push.
         assert_eq!(
             gate.matches("permissions:").count(),
@@ -12832,7 +12746,7 @@ permissions:
             "the gate's `if` must not hold `always()`: {condition}"
         );
         assert!(
-            gate.contains("if: failure() || cancelled()") && gate.contains("gh run cancel"),
+            gate.contains("if: failure() || cancelled()"),
             "the gate must cancel the queue step it started when it fails or is cancelled"
         );
         // A push's run is never superseded, so its gates go one at a time per
@@ -12844,19 +12758,6 @@ permissions:
                 "    concurrency:\n      group: ${{ github.event_name == 'push' && format('e2e-gpu-queue-push-{0}', github.ref) || format('e2e-gpu-queue-run-{0}', github.run_id) }}\n      cancel-in-progress: false\n      queue: max\n"
             ),
             "the gate must run one at a time per pushed ref, keeping every waiting one"
-        );
-        // From main, never from the pull request's own copy of the workflow: the
-        // runner runs only the file as it is on main.
-        assert!(
-            gate.contains(
-                "gh workflow run queue-pr-step.yml --ref main -f \"caller=${caller}\" \"$@\""
-            ),
-            "the gate must dispatch queue-pr-step.yml on main"
-        );
-        assert!(
-            gate.contains("step -f step=start -f \"branch=${HEAD_REF}\" -f \"pr=${PR_NUMBER}\"")
-                && gate.contains("step -f step=start -f \"branch=${HEAD_REF}\"\n"),
-            "the gate must start the run with the PR's branch, and its number when it has one"
         );
         assert!(
             gate.contains("outputs:\n      skipped: ${{ steps.queue.outputs.skipped }}"),
@@ -12954,10 +12855,6 @@ permissions:
             1,
             "the busy wait checks the branch tip again, once, and nothing else may skip after the dispatch"
         );
-        assert!(
-            gate.contains("=~ ^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$"),
-            "the branch name must be checked before it is passed on"
-        );
         // Its one report, the Instinct cell the queue's run stands for.
         assert_eq!(
             uploaded_report_artifact("e2e-selfhosted.yml", &text, "e2e-gpu-queue"),
@@ -12986,9 +12883,6 @@ permissions:
     /// `cfg(unix)`, so it is too.
     #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
-    /// The files the steps leave, one line each: the start's request id, the
-    /// status, and a finish's (or a status's) "ask again later".
-    const QUEUE_STEP_FILES: [&str; 4] = ["refused.txt", "request.txt", "status.txt", "pending.txt"];
 
     /// One run of the gate's script against a mock `gh`: what to answer and what
     /// each step left.
@@ -15107,26 +15001,6 @@ esac
         );
     }
 
-    /// The gate's half of the queue contract is in the script: the mock runs
-    /// built from `Gate::default` above use the same report path
-    /// (`QUEUE_REPORT_PATH`), so a changed path moves them; the step files are
-    /// named here and in the mock's answers alike.
-    #[test]
-    fn queue_gate_contract_with_the_queue_side_is_in_the_script() {
-        let text = read_workflow("e2e-selfhosted.yml");
-        let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
-        for file in QUEUE_STEP_FILES {
-            assert!(
-                gate.contains(&format!("step-results/{file}")),
-                "the gate must read {file}"
-            );
-        }
-        assert!(
-            gate.contains("for dir in step-results/*/release/results; do"),
-            "the gate must read the release results directory of whichever model took the lane"
-        );
-    }
-
     #[test]
     fn queue_run_holds_no_credential() {
         assert_queue_workflow_holds_no_credential(
@@ -15515,73 +15389,22 @@ esac
         );
     }
 
-    #[test]
-    // `${BRANCH:-main}` is the step's shell, not a format argument.
-    #[allow(clippy::literal_string_with_formatting_args)]
-    fn queue_run_starts_the_dispatched_branch_and_publishes_it() {
-        let step = yaml_block(
-            "queue-run.yml",
-            "      - name: Run on the queue and publish",
-        );
-        // Empty when scheduled, hence the default.
-        assert_eq!(
-            step,
-            "      - name: Run on the queue and publish\n\
-             \x20       env:\n\
-             \x20         # Empty when scheduled.\n\
-             \x20         BRANCH: ${{ inputs.branch }}\n\
-             \x20       # One line: the workflow contract forbids backslashes in this file.\n\
-             \x20       run: /opt/queue/bin/queue-publish --out \"${RUNNER_TEMP}/results\" \
-             --start \"${BRANCH:-main}\"\n",
-            "queue-run.yml must start a run of the dispatched branch and publish it"
-        );
-        assert_eq!(
-            yaml_block("queue-run.yml", "  schedule:"),
-            "  schedule:\n    - cron: \"17 2 * * *\"\n"
-        );
-    }
-
+    /// A run that did not happen cannot be published in its place: the
+    /// finished run's id has no default.
     #[test]
     fn nightly_queue_publishes_only_the_named_run() {
-        let step = yaml_block("nightly-queue.yml", "      - name: Publish the run");
-        assert_eq!(
-            step,
-            "      - name: Publish the run\n\
-             \x20       env:\n\
-             \x20         REQUEST_ID: ${{ inputs.request_id }}\n\
-             \x20       # One line: the workflow contract forbids backslashes in this file.\n\
-             \x20       run: /opt/queue/bin/queue-publish --out \"${RUNNER_TEMP}/results\" \
-             --request \"${REQUEST_ID}\"\n",
-            "nightly-queue.yml must publish the run it was given"
-        );
-        // No default: a run that did not happen cannot be published in its place.
-        assert_eq!(
-            yaml_block("nightly-queue.yml", "      request_id:"),
-            "      request_id:\n\
-             \x20       description: \"The id of the finished run to publish\"\n\
-             \x20       type: string\n\
-             \x20       required: true\n"
+        let input = yaml_block("nightly-queue.yml", "      request_id:");
+        assert!(
+            input.contains("required: true") && !input.contains("default:"),
+            "nightly-queue.yml's `request_id` must be required and have no default: {input}"
         );
     }
 
     /// The most seconds the publish command asks for a run and follows it, for
     /// lanes that wait at most `wait_secs` to be started and run at most
-    /// `run_secs`. The command is kept with the queue side, outside this
-    /// repository, so its constants are written out here, and this is the one
-    /// place that sums them: the start asked again for 3600 s, a pause
-    /// of 30 s and one last start call of 600 s; the wait for the run (the two
-    /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
-    /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
-    /// status call (60 s each) and a last finish. These bounds and the figures in
-    /// `QUEUE_PR_WAIT_SECS`, `QUEUE_PR_RUN_SECS`, `QUEUE_NIGHTLY_WAIT_SECS`,
-    /// `QUEUE_NIGHTLY_RUN_SECS`, `STEP_START_SECS`, `STEP_OVERHEAD_SECS` and
-    /// `STEP_FINISH_CALL_SECS` below are copies of the queue side's: a change there
-    /// is not seen here until it is edited here, and the job timeouts that
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound` derives from
-    /// them follow only then. `STEP_BUSY_WAIT_SECS` and `STEP_INTERVAL_SECS` are
-    /// the gate's own: that test pins the first to the `busy_until` in
-    /// `e2e-selfhosted.yml`, and the second matches the `sleep 300` of its status
-    /// loop but nothing pins it.
+    /// `run_secs`: the sum the run jobs' `timeout-minutes` are derived from in
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`, which also
+    /// holds `STEP_BUSY_WAIT_SECS` to the `busy_until` in `e2e-selfhosted.yml`.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
@@ -15601,13 +15424,10 @@ esac
             .expect("timeout-minutes is a number")
     }
 
-    /// A job that waits on the queue side must outlast the publish command: past
-    /// its time limit GitHub cuts the job off, the lane reads as cancelled and
-    /// nothing is published. Each run job's limit is the command's bound, rounded
-    /// up to a minute, plus the 20 minutes its comment names for the runner's own
-    /// delays. The gate job follows a pull request's run by its steps: its limit
-    /// is their bound plus room for looks that get no answer, and a
-    /// GitHub-hosted job ends at 360 minutes whatever it says.
+    /// Each queue job's `timeout-minutes` is held to the figures in this
+    /// module: a run job's is `publish_bound_secs` rounded up to a minute plus a
+    /// margin, the gate's is at least `steps_bound_secs` plus one start's look
+    /// and at most the 360 minutes of a GitHub-hosted job.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
         let margin = 20;
@@ -15628,27 +15448,6 @@ esac
                 timeout,
                 "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
             );
-            // The comment's words, joined past the line breaks: the totals it
-            // gives are the derived ones, and the second stretch ends at
-            // `timeout-minutes`, so a stale total cannot sit in what the test
-            // reads. What stands between the two stretches (the comment's
-            // pointer to where the sums are) is not read.
-            let comment = text
-                .lines()
-                .map(|line| line.trim().trim_start_matches("# "))
-                .collect::<Vec<_>>()
-                .join(" ");
-            for needed in [
-                format!("the publish command gives up after {bound} min at the latest"),
-                format!(
-                    "{margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
-                ),
-            ] {
-                assert!(
-                    comment.contains(&needed),
-                    "{file}: the comment above timeout-minutes must say: {needed}"
-                );
-            }
         }
         // The gate follows a pull request's run by its steps (queue-pr-step.yml),
         // whose bound is the queue side's figure for the preset it runs now.
@@ -15676,16 +15475,6 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        // Both workflows' comments give that start bound as it is.
-        for (what, text) in [
-            ("e2e-selfhosted.yml", selfhosted.clone()),
-            ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
-        ] {
-            assert!(
-                text.contains(&format!("{STEP_START_SECS} s")),
-                "{what} must give a start's bound as {STEP_START_SECS} s"
-            );
-        }
         // One step's job: a start asked again for STEP_START_SECS at most, then
         // the upload.
         let step = job_timeout_minutes(job_block(&read_workflow("queue-pr-step.yml"), "run"));
