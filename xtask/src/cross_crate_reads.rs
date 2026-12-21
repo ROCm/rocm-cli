@@ -413,15 +413,15 @@ mod tests {
     /// Repo-relative targets of the `include_str!`/`include_bytes!` literals in
     /// the file `file_rel`.
     fn include_targets(file_rel: &str, text: &str) -> Vec<String> {
-        if !text.contains("include_str!(") && !text.contains("include_bytes!(") {
+        let needles = ["include_str!(", "include_bytes!("];
+        if !needles.iter().any(|needle| text.contains(needle)) {
             return Vec::new();
         }
         let dir = file_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
         let code = code_mask(text);
         let mut targets = Vec::new();
-        for macro_name in ["include_str", "include_bytes"] {
-            let needle = format!("{macro_name}!(");
-            for (at, _) in text.match_indices(&needle) {
+        for needle in needles {
+            for (at, _) in text.match_indices(needle) {
                 if !code[at] {
                     continue;
                 }
