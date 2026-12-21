@@ -50,7 +50,7 @@ prek install -t pre-push    # heavier checks on push (clippy + tests of the crat
 
 `prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes (the `license-headers` hook is the exception: its comment in `.pre-commit-config.yaml` says what it does without `hawkeye`). A hook that can skip is `verbose`, so the reason it skipped prints under its `Passed` line.
 
-`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set. Most hooks that run a repository check call `cargo hooks <command>`; the comment on the `hooks` alias in `.cargo/config.toml` says what that is, and `cargo xtask <command>` runs the same checks.
+`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set. Most hooks that run a repository check call `cargo hooks <command>`; the comment on the `hooks` alias in `.cargo/config.toml` says what that is, and `cargo xtask <command>` runs the same checks. The file also sets the oldest `prek` it works with, and `prek` refuses an older one and says how to update.
 
 The pre-push hooks check only the crates your push affects, selected the way CI's `cargo xtask affected` does, and skip a step that already passed on the same tree. Each step prints the scope it chose and why, or why it skipped. The module docs of `xtask/src/prepush.rs` and `xtask/src/prepush_stamp.rs` say how. To see what a push would check without compiling anything (the steps are `clippy`, `clippy-e2e`, and `test`), run:
 
@@ -63,9 +63,9 @@ The `clippy` and `cargo test` hooks build with the `e2e-test-hooks` feature off.
 Some hooks need a tool installed locally, which `prek` does not provision: `hawkeye` (license headers), `cargo-about` (`THIRD_PARTY_NOTICES.txt`), `lychee` (markdown links) and PowerShell with PSScriptAnalyzer (`.ps1` files). Install the version CI uses, so a local run applies the rules CI does:
 
 - `hawkeye`: the version `HAWKEYE_VERSION` names in the `license-headers` job of `.github/workflows/ci.yml`. The comment beside it says how to install it. The comment on the `license-headers` hook in `.pre-commit-config.yaml` says what the hook does without the binary and which files it scans.
-- `cargo-about`: `cargo xtask tpn` names the version and prints the install command when it is missing or another version.
-- `lychee`: `cargo xtask lychee` does the same.
-- PowerShell: the PSScriptAnalyzer version is the one pinned in the `powershell-lint` job of `.github/workflows/ci.yml`. `cargo xtask powershell-lint` says when it runs or skips and how to install the module.
+- `cargo-about`: `cargo hooks tpn` (or `cargo xtask tpn`) names the version and prints the install command when it is missing or another version.
+- `lychee`: `cargo hooks lychee` (or `cargo xtask lychee`) does the same.
+- PowerShell: the PSScriptAnalyzer version is the one pinned in the `powershell-lint` job of `.github/workflows/ci.yml`. `cargo hooks powershell-lint` (or `cargo xtask powershell-lint`) says when it runs or skips and how to install the module.
 
 To commit or push without a hook, for example while you iterate without its tool, name it: `SKIP=<hook id> git commit ...` or `SKIP=<hook id> git push`. The CI job for that check still enforces it.
 

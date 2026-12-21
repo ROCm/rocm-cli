@@ -4,11 +4,11 @@
 
 //! Repository task runner.
 //!
-//! Provides release-artifact signing, the MANIFEST.md dependency-table
-//! generator, third-party-notices generation, commit-trust verification,
-//! PowerShell linting, and markdown-link checking. Each command's
-//! implementation lives in its own module; this file holds only the CLI
-//! definition and dispatch. Run via the workspace alias `cargo xtask <command>`.
+//! Each command's implementation lives in its own module; this file holds only
+//! the CLI definition and dispatch. Run via the workspace alias
+//! `cargo xtask <command>`. The commands the git hooks run are defined in
+//! `hook_commands.rs` and flattened into this command tree; the `xtask-hooks`
+//! binary (`hooks_main.rs`) carries only those.
 
 mod affected;
 mod amd_smi_launch_contract;
@@ -666,6 +666,31 @@ mod tests {
         })
         .expect("the dispatch succeeds");
         seen.expect("the arm calls run")
+    }
+
+    /// `HookCommand` is flattened into `Command`, so each command it defines is
+    /// also a command of `xtask` itself, and parses as the `Hook` variant.
+    #[test]
+    fn every_hook_command_parses_as_the_hook_variant() {
+        use clap::Subcommand;
+        let names: Vec<String> = crate::hook_commands::HookCommand::augment_subcommands(
+            clap::Command::new("xtask-hooks"),
+        )
+        .get_subcommands()
+        .map(|command| command.get_name().to_owned())
+        .collect();
+        assert!(
+            !names.is_empty(),
+            "no commands were read from `HookCommand`"
+        );
+        for name in names {
+            let cli = Cli::try_parse_from(["xtask", name.as_str()])
+                .unwrap_or_else(|error| panic!("`xtask {name}` does not parse: {error}"));
+            assert!(
+                matches!(cli.command, Command::Hook(_)),
+                "`xtask {name}` must reach the flattened `Hook` variant"
+            );
+        }
     }
 
     #[test]
