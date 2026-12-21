@@ -6,53 +6,27 @@
 //!
 //! The probes that decide what GPU, driver and platform the CLI is running on
 //! resolve their path through [`host_path`] instead of naming the absolute path
-//! directly. That is every one of these reads, and only these:
-//!
-//! - device nodes: `/dev/kfd`, the render nodes under `/dev/dri`, `/dev/dxg`;
-//! - `sysfs`: the `/sys/class/kfd/kfd` class device and the KFD topology under
-//!   `/sys/class/kfd/kfd/topology/nodes`, the
-//!   DRM cards under `/sys/class/drm`, `/sys/bus/pci/drivers/amdgpu`,
-//!   `/sys/module/amdgpu` and
-//!   `/sys/module/amdgpu/version`;
-//! - `procfs`: `/proc/version`, `/proc/cpuinfo`, `/proc/meminfo`,
-//!   `/proc/cmdline`, `/proc/modules` (the fallback when `lsmod` cannot run)
-//!   and `/proc/1/cgroup`;
-//! - the `/etc/os-release` behind the distro fields and name `rocm examine`
-//!   reports, falling back to `/usr/lib/os-release` when the former is absent,
-//!   per `os-release(5)`;
-//! - the modprobe configuration directories `/etc/modprobe.d`,
-//!   `/usr/lib/modprobe.d` and `/run/modprobe.d`;
-//! - the WSL plumbing: the `/usr/lib/wsl/lib` directory check and
-//!   `/usr/lib/wsl/lib/libdxcore.so`;
-//! - the WSL ROCDXG check: `lib/librocdxg.so` and `share/rocdxg/dids.conf`,
-//!   looked for under `/opt/rocm` and under each discovered ROCm install,
-//!   and `lib/librocdxg.so` again in each directory on `LD_LIBRARY_PATH`;
-//! - the container markers `/.dockerenv` and `/run/.containerenv`;
-//! - the dpkg status file `/var/lib/dpkg/status`, which holds the
-//!   distribution's `librocm-core1` record (`distro_sdk.rs`);
-//! - the package-manager repository marker files `rocm examine` reads to label a
-//!   repository-managed ROCm, `REPO_NATIVE_INSTALL_MARKERS` in
-//!   `examine/rocm_install_probe.rs`: `amdgpu`, `rocm` and (apt only) `radeon`
-//!   entries under `/etc/apt/sources.list.d`, `/etc/yum.repos.d` and
-//!   `/etc/zypp/repos.d`.
+//! directly. The paths covered are device nodes (`/dev/kfd`, `/dev/dri`,
+//! `/dev/dxg`), `sysfs` (KFD, DRM and the `amdgpu` driver), `procfs`, the
+//! `/etc/os-release` behind the distro fields `rocm examine` reports (falling
+//! back to `/usr/lib/os-release`, per `os-release(5)`), the modprobe
+//! configuration directories, the WSL plumbing and the ROCDXG check, the
+//! container markers, the dpkg status file (`distro_sdk.rs`) and the
+//! package-manager repository marker files
+//! (`REPO_NATIVE_INSTALL_MARKERS` in `examine/rocm_install_probe.rs`).
 //!
 //! Deliberately NOT routed: anything a real process acts on rather than reads
-//! to describe the machine. ROCm install discovery itself — which installs
-//! exist under `/opt` and `/usr/local`, their paths and versions — reads the
-//! real host, because the CLI prints those paths and writes them into shell rc
-//! files; only the ROCDXG existence check above looks under them through the
-//! root. The `/usr/lib/wsl/lib` loader entry goes into a real engine's
-//! `LD_LIBRARY_PATH`; re-rooting it would put the simulated directory in front
-//! of a real loader. Programs the probes execute, such as `ldconfig`, stay on
-//! the real host too: a simulated root holds no binary to run, which is why the
-//! `rpm -q rocm-core` query behind the distribution-SDK check on an rpm host is
-//! not re-rooted (the e2e suite puts a stand-in `rpm` on `PATH`). Every
-//! package-manager plan reads the real `/etc/os-release` (with the same
-//! `/usr/lib/os-release` fallback) — the OpenMPI, libatomic and libnuma install
-//! hints in `openmpi.rs`, and the driver, OpenMPI and runtime-library installs
-//! in the `rocm` binary — because the commands it builds run against the real
-//! machine. Process liveness under `/proc/<pid>` and `/dev/shm` sizing are
-//! about this process's environment, not the hardware.
+//! to describe the machine. ROCm install discovery reads the real host, because
+//! the CLI prints those paths and writes them into shell rc files. The
+//! `/usr/lib/wsl/lib` loader entry goes into a real engine's `LD_LIBRARY_PATH`;
+//! re-rooting it would put the simulated directory in front of a real loader.
+//! Programs the probes execute, such as `ldconfig`, stay on the real host too: a
+//! simulated root holds no binary to run, which is why the `rpm -q rocm-core`
+//! query behind the distribution-SDK check on an rpm host is not re-rooted (the
+//! e2e suite puts a stand-in `rpm` on `PATH`). A package-manager plan reads the
+//! real os-release through [`real_os_release`], because the commands it builds
+//! run against the real machine. Process liveness under `/proc/<pid>` and
+//! `/dev/shm` sizing are about this process's environment, not the hardware.
 //!
 //! Routed, but with the real device keeping a veto: the two `amd-smi`
 //! pre-flights. Each decides whether a real `amd-smi` process may start, so
@@ -61,31 +35,28 @@
 //! `amd-smi` on a machine without one. They are:
 //!
 //! - the `rocm dash` collector's, where `apps/rocm/src/dash.rs` passes the
-//!   re-rooted path down to the dash daemon. `rocm-dash-collectors` does depend
-//!   on this crate (EAI-8457) and shares [`crate::device_readable_bounded`], but
-//!   it is still *handed* the re-rooted path rather than calling [`host_path`]
-//!   itself: the path has to come from the same resolution `apps/rocm` used for
-//!   its own probes, and the daemon that carries it in between
-//!   (`rocm-dash-daemon`) has no dependency on this crate to resolve it with.
-//!   The presentation layer, `rocm-dash-tui`, has no edge to this crate at all
-//!   and is the one the `crate_edges.rs` allowlist still forbids;
-//! - the synchronous one behind `crate::amd_smi_json`, which `rocm serve` and
-//!   `rocmd` reach and which calls [`host_path`] itself.
+//!   re-rooted path down to the dash daemon. `rocm-dash-collectors` depends on
+//!   this crate (EAI-8457) and shares [`crate::device_readable_bounded`], but it
+//!   is *handed* the re-rooted path rather than calling [`host_path`] itself: the
+//!   path has to come from the same resolution `apps/rocm` used for its own
+//!   probes;
+//! - the synchronous one behind `crate::amd_smi_json`, which calls
+//!   [`host_path`] itself.
 //!
 //! The WSL reachability verdict still substitutes for the whole device check in
-//! both, as it always has, so the veto does not cover it.
+//! both, so the veto does not cover it.
 //!
 //! In a normal build [`host_path`] is the identity: the path is returned as
-//! written and the probes read the real host. Only a build compiled with the
+//! written and the probes read the real host. A build compiled with the
 //! `e2e-test-hooks` Cargo feature honours [`TEST_HOST_ROOT_ENV`], which re-roots
 //! those absolute paths under a directory the E2E suite populated with a
 //! simulated host — a KFD topology for a GPU that is not there, a `/dev/dxg`
 //! that makes a bare-metal runner read as WSL. Without the feature the
-//! override logic does not exist, so a stray environment variable can never
-//! change what a release build believes about its hardware.
+//! override logic does not exist (`hardware_root`), so a stray environment
+//! variable cannot change what a release build believes about its hardware.
 //!
-//! Callers keep reporting the logical path (`/dev/kfd`), never the re-rooted
-//! one: the fake root decides what the probes *find*, not what the CLI *says*.
+//! The fake root decides what the probes *find*, not what the CLI *says*: report
+//! the logical path (`/dev/kfd`), not the re-rooted one.
 
 use std::path::{Path, PathBuf};
 

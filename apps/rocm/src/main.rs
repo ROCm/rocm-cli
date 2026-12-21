@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the `rocm` binary: `main` and `run`, `dispatch()` over the clap
+//! `Command` tree, and the handlers for `version` and bare `rocm`.
+
 #[cfg(test)]
 mod advised_commands;
 /// Shared archive generator and filesystem oracle for the extraction property
@@ -58,6 +61,7 @@ mod provider_keys;
 mod providers;
 mod python_install;
 mod remote;
+mod remove_with_fallback;
 mod rocm_argv;
 mod runtime_adopt;
 mod runtime_advisory;
@@ -715,8 +719,7 @@ pub(crate) struct ChatInferenceParams {
 fn dispatch(cli: Cli) -> Result<()> {
     // `storage` is excluded alongside the other self-referential commands: it
     // reports and reclaims disk, and the startup update check writes its own
-    // record to the cache and asks the network (and on the ROCm 10 layout can
-    // fetch `uv`), which a disk report should not.
+    // record to the cache and asks the network, which a disk report should not.
     if !matches!(
         cli.command,
         Some(

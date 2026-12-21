@@ -750,7 +750,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--verbose | --json] [--check] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json [--framework auto|pytorch|llama-cpp|skip]] [--check]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
@@ -777,8 +777,8 @@ The keys this README names, such as `active_runtime_status` and
 `effective_default_engine`, are in the full report. To check the same machine
 against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
-[Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
-framework the `--json` report probes
+[Diagnose and fix](#diagnose-and-fix)). `--framework` requires `--json` and
+controls which ML framework the JSON report probes
 for its ROCm build and compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.
@@ -786,7 +786,8 @@ for its ROCm build and compiled GPU architectures:
 - `skip` runs no framework probe at all, which is fastest and still enough to
   answer GPU and driver questions.
 
-`--framework` only affects the JSON report, not the human-readable one.
+The human-readable report does not probe a framework, so `--framework` without
+`--json` is refused.
 
 To test from a script whether this machine is ready to run a model, pass
 `--check`: the command prints the report as usual and exits with code 3 when the
@@ -1918,9 +1919,10 @@ find the file and its size), a `HEAD` request for a file the listing does not
 size, then a few megabytes fetched by HTTP range request. The weights are never
 downloaded.
 
-Set `HF_ENDPOINT` to use a mirror. A remote read has two minutes in all, so on
-a slow link it can take that long to fail. No token is sent, so a gated or
-private repository cannot be read.
+Set `HF_ENDPOINT` to use a mirror. A remote read has an overall time budget
+(`rocm diagnose --help` gives it under `--model`), so on a slow link it can
+take that long to fail. No token is sent, so a gated or private repository
+cannot be read.
 
 It then estimates weights, plus the KV cache at `--context-size` (default 4096)
 and `--kv-cache-type` (default `f16`), plus a compute buffer and a runtime
@@ -2041,11 +2043,12 @@ the parts and the list of what would make it fit.
 Each row is read from its own file's header: the weights are a file's size less
 *its* header, so one quantization's header is never reused to size another.
 That costs one request per quantization, so the read is bounded twice —
-the 12 smallest quantizations at most, and the same two-minute budget for the
-whole repository. Anything past either is listed as **not estimated**, with the
-reason, and never guessed; naming that quantization on its own reads and sizes
-it, because that asks for the one header this run skipped, on a fresh budget
-and outside the cap. A quantization that was *reached* and could not be read —
+the smallest quantizations only, up to a cap, and the same time budget for the
+whole repository (`rocm diagnose --help` gives both figures under `--model`).
+Anything past either is listed as **not estimated**, with the reason, and never
+guessed; naming that quantization on its own reads and sizes it, because that
+asks for the one header this run skipped, on a fresh budget and outside the
+cap. A quantization that was *reached* and could not be read —
 a gated or private repository, a file that is not there, a header that will not
 parse — is listed separately and is **not** offered that remedy: naming it asks
 for the same file again and fails the same way, so the reason on its row is
@@ -2704,15 +2707,9 @@ rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
 
 `rocm services list --json` prints the stored records. A field with no value is
-`null`, except six keys that a record leaves out until it has a value for them:
-`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
-`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
-`relaunch_started_unix_ms`. Read a missing one as unknown.
-`relaunch_started_unix_ms` is written by `rocm services restart`, between
-stopping a server and recording its replacement. `settled_stop_unix_ms` is
-written once a requested stop is confirmed, and whichever of
-`rocm services stop`, a later `rocm services list`, `rocm dash` or the daemon
-sees the stopped processes first is the one that writes it.
+`null`, except a few keys that a record leaves out until it has a value for
+them; read a missing one as unknown. `rocm services list --help` names those
+keys.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
@@ -2764,8 +2761,9 @@ nothing, and leaves the stop request recorded.
 After the stop confirms, `restart` first gives a lingering socket time to
 clear. On the default `127.0.0.1` host, a port that nothing listens on but that
 still cannot be bound, because the stopped server's last connection is closing,
-is waited for, for up to 75 seconds, with a line on stderr saying so; a port
-something does listen on is refused at once. Then `restart` takes the same
+is waited for, for a bounded time (`rocm services restart --help` gives it),
+with a line on stderr saying so; a port something does listen on is refused at
+once. Then `restart` takes the same
 launch lock `rocm serve` uses and re-checks the port before it respawns: if
 another live managed service is now recorded on that port, or (on the default
 `127.0.0.1` host only) the port is bound by another process, it refuses and the
@@ -3238,7 +3236,10 @@ on it (the review names them), and with `--keep-binaries`. A `PATH` line you
 wrote yourself is never touched. The `PATH` change is undone first: if it can't
 be, nothing is removed, so you can fix the cause and run `rocm uninstall` again.
 Each step is reported as it finishes, so if a later step fails, the output
-still shows what was already removed.
+still shows what was already removed. A folder that a link removed earlier cut
+off from its path is the one exception: it is reported once the other steps
+have had their turn, because a later step can still remove the place it is in,
+and it is reported even if a later step fails.
 
 On Linux it also removes the fish completion script (`completions/rocm.fish`
 in fish's config folder) that the installer recorded writing, even when the
@@ -3251,11 +3252,36 @@ since is left in place, and the review says so under `Left alone:`. If the
 file cannot be removed, uninstall prints a warning naming it and carries on,
 because the completions are only a convenience; delete it yourself then.
 
-On Linux, if a config, data, or cache folder is a link to somewhere else (for
-example a cache moved to a bigger disk), `rocm uninstall` removes the link and
-does not follow it, whether or not the setting ends in a `/`, so the folder it
-points to is left alone unless it is, or lies inside, another folder being
-removed (a cache link into the config folder, say).
+If a config, data, or cache folder is a link to somewhere else (for example a
+cache moved to a bigger disk), `rocm uninstall` removes the link and does not
+follow it, whether or not the setting ends in a `/`, so the folder it points
+to is left alone unless it is, or lies inside, another folder being removed (a
+cache link into the config folder, say).
+On Linux or WSL, when that link is itself being removed, a folder spelled through it, like the
+default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
+that path once the link is gone (the link is removed first, because removals run
+in the order of the paths as written), so `rocm uninstall` does not remove it by
+that path: the review lists it under `Left alone:` with where it really is and says
+it can be deleted by hand, and the run does not report it as removed. It stays
+there unless another folder being removed holds it, for example a config or data folder set to the link's
+target, and then the review says under `Please review:` that it goes with that
+folder. This follows how the settings are written: the same cache written as its
+real location is removed, and so is a cache spelled through the link when no
+setting names the link (by default that takes `--keep-config` and `--keep-data`
+together). A spelling the review does not match to the link, such as one with a
+`..` before the link in the path (`x/../.rocm/cache`) or another link that points
+at the config link itself, is not set aside: if it sorts after the link, the run
+says it left that folder in place, and if it sorts before the link, it is
+removed through the link. Another link that points straight at the folder the
+config link points to is a different path that stays reachable, so what is
+spelled through it is removed.
+
+When `rocm uninstall` cannot tell what became of a folder cut off like this, it
+says so instead of calling it removed. If the place the review recorded for it
+cannot be read, it prints `warning: could not check whether … was removed`, with
+the error and where the folder is recorded. If the review recorded no place for
+it, it prints `warning: could not tell whether … was removed`. In both cases,
+look at the folder yourself.
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
@@ -3413,7 +3439,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## More docs
 
-- [Architecture and module map](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
+- [Architecture overview](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
 - [Testing and verification](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md)
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)

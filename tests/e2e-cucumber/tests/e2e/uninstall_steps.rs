@@ -31,14 +31,57 @@ pub(super) fn root(world: &E2eWorld) -> &Path {
         .path()
 }
 
-/// Where the scenario's cache setting points: a link in the isolated root.
+/// Where the scenario's cache setting points: a link inside the scenario's own
+/// home, like [`isolated_config`]/[`isolated_data`] below, rather than outside
+/// it: on Windows the scenario root is itself under `C:\\Users\\<runner>`, so a
+/// folder outside the scenario home would count as another user's home there
+/// (`homes_parents_on` in rocm-core's `runtime.rs` lists the Windows system
+/// drive's `Users` folder, refused by `uninstall_root_verdict_on`'s
+/// `OtherUsersHome` branch there).
 fn cache_link(world: &E2eWorld) -> PathBuf {
-    root(world).join("rocm-cache")
+    home(world).join("rocm-cache")
 }
 
 /// The folder the link points at, holding a file ROCm CLI never created.
 fn link_target(world: &E2eWorld) -> PathBuf {
-    root(world).join("relocated-cache")
+    home(world).join("relocated-cache")
+}
+
+/// A config setting that is a link, to a folder on "another disk" that holds
+/// the cache too: the layout of a config folder moved to a bigger disk.
+fn linked_config(world: &E2eWorld) -> PathBuf {
+    home(world).join("linked-rocm")
+}
+
+/// The cache spelled through [`linked_config`] by way of a step back out of
+/// the plain folder, a spelling the plan does not match to the link:
+/// `leave_entries_behind_planned_links` in `uninstall_plan.rs` compares path
+/// components as written and does not fold the `..`.
+fn cache_with_step_back(world: &E2eWorld) -> PathBuf {
+    let link_name = linked_config(world)
+        .file_name()
+        .expect("the linked config has a file name")
+        .to_owned();
+    stepping_stone(world)
+        .join("..")
+        .join(link_name)
+        .join("cache")
+}
+
+/// Where [`linked_config`] points; its `cache` folder is the cache setting's
+/// real location.
+fn linked_config_target(world: &E2eWorld) -> PathBuf {
+    home(world).join("bigdisk").join("rocm")
+}
+
+/// [`linked_config_target`] as the program prints a real location: resolved
+/// from the home folder, so it also works after a run removed the target itself.
+fn linked_config_target_real(world: &E2eWorld) -> PathBuf {
+    let target = linked_config_target(world);
+    let inside_home = target
+        .strip_prefix(home(world))
+        .expect("the linked config target is inside the home folder");
+    crate::e2e::runtime_steps::canonical_without_verbatim(&home(world)).join(inside_home)
 }
 
 /// A cache link inside the config folder, which the uninstall removes whole.
@@ -218,6 +261,15 @@ async fn cache_is_live_link(world: &mut E2eWorld) {
     E2eWorld::link_directory(&target, &cache_link(world)).expect("failed to plant cache link");
 }
 
+#[given("the config folder is a link to another folder that also holds the cache")]
+async fn config_is_link_holding_cache(world: &mut E2eWorld) {
+    let cache = linked_config_target(world).join("cache");
+    std::fs::create_dir_all(&cache).expect("failed to create the linked folder");
+    std::fs::write(cache.join(USER_FILE), "cached").expect("failed to write the cached file");
+    E2eWorld::link_directory(&linked_config_target(world), &linked_config(world))
+        .expect("failed to plant the config link");
+}
+
 #[given("the cache folder is a link to a folder inside the config folder")]
 async fn cache_is_link_into_config(world: &mut E2eWorld) {
     let target = nested_link_target(world);
@@ -234,6 +286,10 @@ async fn cache_is_dangling_link(world: &mut E2eWorld) {
         std::fs::symlink_metadata(&gone).is_err(),
         "the link target must not exist"
     );
+    // Unlike `cache_is_live_link`/`cache_is_link_into_config` above, this step
+    // plants nothing under `home` as a side effect, so nothing has created it
+    // yet; the link itself now lives there.
+    std::fs::create_dir_all(home(world)).expect("failed to create isolated HOME");
     E2eWorld::link_directory(&gone, &cache_link(world)).expect("failed to plant cache link");
 }
 
@@ -323,6 +379,67 @@ async fn uninstall_cache(world: &mut E2eWorld) {
     let setting = cache_link(world);
     set_env(world, "ROCM_CLI_CACHE_DIR", setting);
     run_uninstall(world, &["--yes", "--keep-config", "--keep-data"]);
+}
+
+#[when("the user uninstalls the linked config and the cache behind it")]
+async fn uninstall_linked_config_and_cache(world: &mut E2eWorld) {
+    let config = linked_config(world);
+    let cache = config.join("cache");
+    set_env(world, "ROCM_CLI_CONFIG_DIR", config);
+    set_env(world, "ROCM_CLI_CACHE_DIR", cache);
+    run_uninstall(world, &["--yes", "--keep-data"]);
+}
+
+/// A plain folder in the home folder to step out of, so a cache setting can be
+/// written with a `..` that the plan does not fold.
+fn stepping_stone(world: &E2eWorld) -> PathBuf {
+    home(world).join("stepping-stone")
+}
+
+#[given("a plain folder in the home folder")]
+async fn plain_folder_in_home(world: &mut E2eWorld) {
+    std::fs::create_dir_all(stepping_stone(world)).expect("failed to create the folder");
+}
+
+#[when(
+    "the user uninstalls the linked config and the cache written with a step back out of that folder"
+)]
+async fn uninstall_linked_config_and_cache_with_dotdot(world: &mut E2eWorld) {
+    let config = linked_config(world);
+    let cache = cache_with_step_back(world);
+    set_env(world, "ROCM_CLI_CONFIG_DIR", config);
+    set_env(world, "ROCM_CLI_CACHE_DIR", cache);
+    run_uninstall(world, &["--yes", "--keep-data"]);
+}
+
+#[then("the review lists the cache for removal")]
+async fn review_lists_cache_for_removal(world: &mut E2eWorld) {
+    // The plan does not match this spelling to the link, so unlike uninstall-35
+    // the cache is not set aside: it is listed, and only the run finds it cut off.
+    let spelled = cache_with_step_back(world);
+    let line = format!("  - cache: {}", spelled.display());
+    assert!(
+        screen_lines(world).contains(&line),
+        "expected a `{line}` line:\n{}",
+        output(world)
+    );
+}
+
+#[then("the run says it left the cache in place where it still is")]
+async fn run_leaves_cache_in_place(world: &mut E2eWorld) {
+    let spelled = cache_with_step_back(world);
+    let really = linked_config_target_real(world).join("cache");
+    let said = format!(
+        "warning: left cache {} in place: it can no longer be reached by that path, and is \
+         still at {}",
+        spelled.display(),
+        really.display()
+    );
+    assert!(
+        screen_lines(world).contains(&said),
+        "expected a `{said}` line:\n{}",
+        output(world)
+    );
 }
 
 #[when("the user previews an uninstall of the config and the linked cache")]
@@ -844,6 +961,154 @@ async fn reports_link_removed(world: &mut E2eWorld) {
     assert!(
         stdout.lines().any(|l| l == line),
         "expected a `{line}` line:\n{stdout}"
+    );
+}
+
+#[then("the review says the cache behind the link is left in place")]
+async fn review_leaves_cache_behind_link(world: &mut E2eWorld) {
+    let link = linked_config(world);
+    let cache = link.join("cache");
+    let left = format!(
+        "  - cache {} is behind the link {}, which is removed without being followed, so it is \
+         left in place (really at {}); delete it yourself if you no longer need it",
+        cache.display(),
+        link.display(),
+        linked_config_target_real(world).join("cache").display()
+    );
+    let lines = screen_lines(world);
+    assert!(
+        lines.contains(&left),
+        "expected a `{left}` line:\n{}",
+        output(world)
+    );
+    // Under `Left alone:`, not somewhere a reader would take for a removal.
+    let heading = lines
+        .iter()
+        .rposition(|line| line == "Left alone:")
+        .unwrap_or_else(|| panic!("no `Left alone:` section:\n{}", output(world)));
+    let at = lines
+        .iter()
+        .position(|line| *line == left)
+        .expect("asserted above");
+    assert!(
+        at > heading,
+        "the line is not under `Left alone:`:\n{}",
+        output(world)
+    );
+    // The listing of what would be removed names the link and not the cache.
+    assert!(
+        lines.contains(&format!("  - config: {}", link.display())),
+        "the config link is not listed for removal:\n{}",
+        output(world)
+    );
+    assert!(
+        !lines.contains(&format!("  - cache: {}", cache.display())),
+        "the cache is listed for removal:\n{}",
+        output(world)
+    );
+}
+
+#[when("the user uninstalls the linked config with the data folder set to where it points")]
+async fn uninstall_linked_config_and_data_at_target(world: &mut E2eWorld) {
+    let config = linked_config(world);
+    set_env(world, "ROCM_CLI_CONFIG_DIR", config.clone());
+    set_env(world, "ROCM_CLI_DATA_DIR", linked_config_target(world));
+    set_env(world, "ROCM_CLI_CACHE_DIR", config.join("cache"));
+    run_uninstall(world, &["--yes"]);
+}
+
+#[then("the review says the cache goes with the data folder that holds it")]
+async fn review_says_cache_goes_with_data(world: &mut E2eWorld) {
+    let link = linked_config(world);
+    let cache = link.join("cache");
+    let target = linked_config_target_real(world);
+    let said = format!(
+        "  - cache {} is behind the link {}, which is removed without being followed, so it is \
+         not removed by that path; it goes with the data folder {}, which holds it (really at {})",
+        cache.display(),
+        link.display(),
+        target.display(),
+        target.join("cache").display()
+    );
+    let lines = screen_lines(world);
+    let at = lines
+        .iter()
+        .position(|line| *line == said)
+        .unwrap_or_else(|| panic!("expected a `{said}` line:\n{}", output(world)));
+    // A removal is under `Please review:`, not filed as something left alone.
+    let review = lines
+        .iter()
+        .position(|line| line == "Please review:")
+        .unwrap_or_else(|| panic!("no `Please review:` section:\n{}", output(world)));
+    let left_alone = lines.iter().position(|line| line == "Left alone:");
+    assert!(
+        review < at && left_alone.is_none_or(|left| at < left),
+        "the line is not under `Please review:`:\n{}",
+        output(world)
+    );
+    // The cache is not also listed as a removal of its own; the folders that
+    // hold it are.
+    assert!(
+        !lines.contains(&format!("  - cache: {}", cache.display())),
+        "the cache is listed for removal as well:\n{}",
+        output(world)
+    );
+    for listed in [
+        format!("  - config: {}", link.display()),
+        format!("  - data: {}", linked_config_target(world).display()),
+    ] {
+        assert!(
+            lines.contains(&listed),
+            "expected a `{listed}` line:\n{}",
+            output(world)
+        );
+    }
+    assert!(
+        !output(world).contains("left in place"),
+        "the review promised the cache stays although the data folder holds it:\n{}",
+        output(world)
+    );
+}
+
+#[then("the folder the linked config points to is gone with the cache in it")]
+async fn linked_target_gone(world: &mut E2eWorld) {
+    let target = linked_config_target(world);
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "{} still exists although the data folder holding it was removed:\n{}",
+        target.display(),
+        output(world)
+    );
+}
+
+#[then("the linked config folder is gone")]
+async fn linked_config_gone(world: &mut E2eWorld) {
+    let link = linked_config(world);
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "the config link {} must be removed:\n{}",
+        link.display(),
+        output(world)
+    );
+}
+
+#[then("the cache behind the link still holds its files")]
+async fn cache_behind_link_intact(world: &mut E2eWorld) {
+    let file = linked_config_target(world).join("cache").join(USER_FILE);
+    assert!(
+        file.is_file(),
+        "{} was removed although it was reported as left in place:\n{}",
+        file.display(),
+        output(world)
+    );
+}
+
+#[then("the uninstall does not report the cache as removed")]
+async fn cache_not_reported_removed(world: &mut E2eWorld) {
+    assert!(
+        !output(world).contains("removed cache"),
+        "the cache was reported as removed:\n{}",
+        output(world)
     );
 }
 

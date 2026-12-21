@@ -12,12 +12,19 @@ Feature: Uninstall
   # shared caches. The one setting that names a folder outside it, a data
   # folder of `/`, is only ever previewed with --dry-run.
   #
-  # The link scenarios are Linux-only, and the behaviour they pin is only
-  # claimed for Linux: on Windows a directory symlink or junction needs
-  # `remove_dir` rather than `remove_file`, which `rocm uninstall` does not do
-  # yet and nothing here verifies.
+  # The link scenarios that only plant and remove a link run on both
+  # platforms: `remove_path` now falls back to `remove_dir` when `remove_file`
+  # rejects a directory symlink or junction, the case Windows needs that Unix's
+  # `unlink` never distinguishes (ROCMAI-709). Their Windows coverage rests on
+  # a non-blocking lane (`tests/e2e-cucumber/README.md`'s job table), and
+  # `link_directory`'s own doc comment says why that lane commonly takes the
+  # junction branch rather than a real symlink. `uninstall_plan.rs`'s own
+  # `a_directory_symlink_or_junction_root_is_unlinked_not_followed` is what
+  # pins both kinds and both spellings together on every Windows run.
+  # Every link scenario here runs on both platforms unless its own comment
+  # says otherwise.
 
-  @id:uninstall-trailing-slash-link-unlinks-only @requires-os:linux
+  @id:uninstall-trailing-slash-link-unlinks-only
   Scenario: uninstall-01 - A linked cache folder written with a trailing slash is unlinked, not emptied
     Given the cache folder is a link to another folder holding the user's files
     When the user uninstalls only the cache, writing its folder with a trailing slash
@@ -26,7 +33,7 @@ Feature: Uninstall
     And the cache link is gone
     And the folder the link pointed to still holds the user's files
 
-  @id:uninstall-dangling-link-is-removed @requires-os:linux
+  @id:uninstall-dangling-link-is-removed
   Scenario: uninstall-02 - A cache folder that is a broken link is listed and really removed
     Given the cache folder is a link to a folder that no longer exists
     When the user uninstalls only the cache
@@ -34,6 +41,11 @@ Feature: Uninstall
     And the uninstall reports the cache link as removed
     And the cache link is gone
 
+  # Linux-only, unlike uninstall-01/-02/-31/-32/-33 above and below: this pins
+  # ELOOP detection while *checking* a self-referencing link, before `rocm
+  # uninstall` ever reaches `remove_path` — a different layer from the
+  # `remove_file`/`remove_dir` choice ROCMAI-709 fixed, and not proven the same
+  # on Windows.
   @id:uninstall-unreadable-root-stops-before-removing @requires-os:linux
   Scenario: uninstall-03 - A cache folder that cannot be checked stops the uninstall before anything is removed
     Given the config folder holds the user's files
@@ -407,8 +419,8 @@ Feature: Uninstall
   # its lifecycle is unit-tested in `uninstall_plan.rs`
   # (`progress_spans_the_walk_and_is_gone_before_the_sizes_return`) and the
   # spinner itself in `cli_progress.rs`.
-  # Linux only like the rest of this file: the size is platform-neutral code,
-  # but nothing here has been run on Windows, so the claim is not made there.
+  # Linux only: the size is platform-neutral code, but nothing here has been
+  # run on Windows, so the claim is not made there.
   @id:uninstall-review-shows-what-each-entry-holds @requires-os:linux
   Scenario: uninstall-29 - The review shows how much space an entry holds
     Given the config folder holds a file of two mebibytes
@@ -431,7 +443,7 @@ Feature: Uninstall
   # crediting the link with its target's size would overstate what goes. The line
   # says what this entry does and promises nothing about the target, because
   # whether the target survives depends on the other entries (uninstall-33).
-  @id:uninstall-review-shows-a-link-as-a-link @requires-os:linux
+  @id:uninstall-review-shows-a-link-as-a-link
   Scenario: uninstall-31 - A linked cache folder is shown as a link that is unlinked, not as its target's size
     Given the cache folder is a link to another folder holding the user's files
     When the user previews an uninstall of only the cache
@@ -440,14 +452,14 @@ Feature: Uninstall
   # The same line when the link points into the config folder, which the
   # uninstall removes whole: the review must not tell the user the target is
   # kept, and uninstall-33 shows it is not.
-  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config @requires-os:linux
+  @id:uninstall-review-does-not-promise-a-link-target-inside-the-config
   Scenario: uninstall-32 - A cache link into the config folder is not said to keep its target
     Given the cache folder is a link to a folder inside the config folder
     When the user previews an uninstall of the config and the linked cache
     Then the review shows the linked cache as a link that is unlinked and not followed
     And the review does not say what the link points to is kept
 
-  @id:uninstall-link-target-inside-the-config-goes-with-it @requires-os:linux
+  @id:uninstall-link-target-inside-the-config-goes-with-it
   Scenario: uninstall-33 - A folder a cache link points to inside the config folder is removed with the config folder
     Given the cache folder is a link to a folder inside the config folder
     When the user uninstalls the config and the linked cache
@@ -466,3 +478,58 @@ Feature: Uninstall
     Given a Hugging Face model cache in the user's home holds a downloaded model
     When the user asks what ROCm CLI keeps on disk with no Hugging Face cache setting
     Then the storage report names the Hugging Face model cache as the hub folder in the user's home
+
+  # A config folder moved to a bigger disk and left behind as a link
+  # (`~/.rocm`) is the README's own example, and the default cache sits inside it.
+  # Removal unlinks the link and never follows it (uninstall-01 proves that), so
+  # the cache stops resolving by the path the review prints. Listing it as removed
+  # and then reporting `removed cache` told the user a lie: the files are still on
+  # the other disk. The review says it is left in place and where it really is, and
+  # the run agrees with it. The review line and the resulting state are asserted
+  # together because the review's claim is the thing to hold to the behaviour.
+  # Linux only, unlike the link scenarios above: the matching compares the paths
+  # as written, and nothing here has been run on Windows, where a directory
+  # junction can stand for the link and the case of a path can differ, so the
+  # claim is not made there.
+  @id:uninstall-leaves-an-entry-behind-a-planned-link @requires-os:linux
+  Scenario: uninstall-35 - A cache reached through a linked config folder is left in place and not reported as removed
+    Given the config folder is a link to another folder that also holds the cache
+    When the user uninstalls the linked config and the cache behind it
+    Then the uninstall succeeds
+    And the review says the cache behind the link is left in place
+    And the linked config folder is gone
+    And the cache behind the link still holds its files
+    And the uninstall does not report the cache as removed
+
+  # The same linked config folder, but a data folder set to where the link
+  # points: it removes that folder whole, the cache behind the link inside it. The
+  # review must not promise the cache stays (uninstall-35) when it does not, and
+  # says under `Please review:` that it goes with the data folder, since it is a
+  # removal. One real run holds the review line, its section and the resulting
+  # state together, as uninstall-35 does. Linux only, for the reason it gives.
+  @id:uninstall-entry-behind-a-link-goes-with-the-folder-that-holds-it @requires-os:linux
+  Scenario: uninstall-36 - A cache behind a linked config folder goes with a data folder that holds it, and the review says so
+    Given the config folder is a link to another folder that also holds the cache
+    When the user uninstalls the linked config with the data folder set to where it points
+    Then the uninstall succeeds
+    And the review says the cache goes with the data folder that holds it
+    And the linked config folder is gone
+    And the folder the linked config points to is gone with the cache in it
+
+  # A cache setting the plan cannot match to the link, because it is written with a
+  # `..` that is not folded, is not set aside, and is listed for removal. It sorts
+  # after the link, so the link goes first and the cache stops resolving by that
+  # path; the run then says it left the cache in place where it still is, and its
+  # files survive. The scenario holds the run's line and the state together.
+  # Linux only, for the reason uninstall-35 gives.
+  @id:uninstall-run-leaves-a-cut-off-entry-in-place @requires-os:linux
+  Scenario: uninstall-37 - A cache the plan did not match to the linked config is reported as left in place by the run
+    Given the config folder is a link to another folder that also holds the cache
+    And a plain folder in the home folder
+    When the user uninstalls the linked config and the cache written with a step back out of that folder
+    Then the uninstall succeeds
+    And the review lists the cache for removal
+    And the run says it left the cache in place where it still is
+    And the linked config folder is gone
+    And the cache behind the link still holds its files
+    And the uninstall does not report the cache as removed

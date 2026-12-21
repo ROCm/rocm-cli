@@ -7,17 +7,7 @@
 //! `rocm runtimes activate` and `rocm runtimes rollback` change which runtime
 //! the *next* launch uses. A server that is already running keeps serving on
 //! the runtime it started with, and this module is what lets the CLI say so
-//! from state rather than from a fixed note: it reads the live service records,
-//! classifies each against the runtime being activated, renders that as the
-//! service half of the activation report, and — behind `--restart-services
-//! --yes` — moves the stale ones onto the new runtime.
-//!
-//! Full domain extraction per `docs/architecture.md`: this file owns
-//! [`ServiceRuntimeState`], [`RuntimeServiceEntry`], [`FailedServiceRestart`],
-//! [`RuntimeServiceReconciliation`] and [`ServiceRuntimePin`]. `RuntimesCommand`
-//! lives in `cli.rs` (part of the `Command`/`Cli` clap definition); `fn
-//! runtimes()` itself lives in `runtimes_cmd.rs`, which calls back into this
-//! file via `crate::runtime_services`.
+//! from the live service records rather than from a fixed note.
 
 use std::fmt::Write as _;
 

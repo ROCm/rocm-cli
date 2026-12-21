@@ -19,7 +19,7 @@ registering your key on GitHub; the sections below hold the steps. What each
 check does, which flags it takes and where it runs are stated by the code and
 config that run it:
 
-- `cargo xtask verify-commits --help` and the module doc of
+- `cargo hooks verify-commits --help` and the module doc of
   [verify_commits.rs](../xtask/src/verify_commits.rs)
 - the `commit-signatures` job in [ci.yml](../.github/workflows/ci.yml)
 - the `commit-signing-configured` and `verify-commits` hooks in

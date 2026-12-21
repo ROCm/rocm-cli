@@ -4,102 +4,14 @@
 
 //! Engine/runtime selection and HTTP readiness polling: deciding which
 //! runtime (or TheRock env) a `serve`/`engines install` invocation resolves
-//! to (`EngineSelection`, `resolve_engine_selection`,
-//! `validate_engine_selection_runtime`, `single_ready_runtime_key`,
-//! `resolve_runtime_selector_to_exact_key`), small argv-building helpers used
-//! when relaunching a managed engine (`engine_recipe_json_arg`,
-//! `parse_engine_recipe_json_arg`,
-//! `daemon_run_argv`, `managed_service_launcher_path`), the `ROCM_CLI_*`
-//! environment variables every managed child inherits
-//! (`app_path_env_var_values`/`app_path_env_var_refs`, over
-//! [`AppPaths::env_vars`]; a command gets them from `AppPaths::apply_env`, and a `rocm`
-//! child also gets the folders' sources from `rocm_child_app_path_env`), and polling a freshly launched service until it can
-//! actually answer inference requests
-//! (`wait_for_service_http_ready_with_progress`,
-//! `service_http_readiness_paths`, `http_get_local_service`,
-//! `http_post_local_service_json`, `service_http_readiness_response_ready`,
-//! `lemonade_health_ready_for_model`, `model_list_ready_for_model`,
-//! `service_model_gpu_ready`, `service_model_reports_gpu_backend`,
-//! `service_model_names_match`).
+//! to, the `ROCM_CLI_*` environment variables a managed child inherits, and
+//! polling a freshly launched service until it can actually answer inference
+//! requests.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). The cluster ended where the
-//! file's single shared `#[cfg(test)] mod tests` block starts: the function
-//! immediately after it in the original file, `treat_as_natural_language`, is
-//! dispatch-adjacent natural-language-invocation routing that stays in
-//! `main.rs` on purpose — it is not part of this module and is not touched by
-//! this change. Behavior here has changed since the move: a Lemonade router
-//! entry served on Vulkan now counts as ready (`service_model_gpu_ready`), not
-//! only one served on ROCm.
-//!
-//! One item physically interleaved in this span in `main.rs` stayed there
-//! instead of moving: `const fn status_for_readiness` sits between
-//! `wait_for_service_http_ready_with_progress` and
-//! `service_http_readiness_paths`, but it already had callers outside this
-//! cluster — `service_control.rs`'s `record_restart_readiness` (which
-//! `restart_internal_managed_service_with` calls) and `service_launch.rs`,
-//! which reaches it unqualified via `use crate::{...};` — so it stays a shared
-//! crate-root function. Within this module only the retained tests below call
-//! it, via `use crate::status_for_readiness;`.
-//!
-//! `EngineSelection` is not named in isolation anywhere in `main.rs`'s
-//! dispatch/call-site re-import contract, but it is this cluster's own type —
-//! returned by `resolve_engine_selection`/`validate_engine_selection_runtime`
-//! and read nowhere else — so it moves with the functions that produce it,
-//! the same way `ServeEngineSelection` stayed with `select_serve_engine`
-//! when both moved to `serve_engine_select.rs`.
-//!
-//! `resolve_engine_selection` and `validate_engine_selection_runtime` are
-//! `pub(crate)`, read from `engines_cmd.rs` and `serve_cmd.rs` (neither is
-//! called from `main.rs` itself outside its own now-relocated tests);
-//! `EngineSelection`, and its fields, are `pub(crate)` too, since those two
-//! callers read `.runtime_id`/`.env_id`/`.source` directly off the value
-//! `resolve_engine_selection`/`validate_engine_selection_runtime` return.
-//! `resolve_runtime_selector_to_exact_key` is also `pub(crate)`: `engines_cmd.rs`
-//! calls it in production, and `runtimes_cmd.rs`'s own test module calls it
-//! directly too. `single_ready_runtime_key` is called only from
-//! `validate_engine_selection_runtime` in this same module and stays private;
-//! it does not decide which runtime counts as "the one ready runtime" itself,
-//! it asks `runtime_adopt::select_single_ready_runtime`, the rule
-//! `rocm comfyui install` shares.
-//! `engine_recipe_json_arg` is `pub(crate)`, read from `engine_ipc.rs`'s
-//! `engine_request`; `parse_engine_recipe_json_arg` is `pub(crate)`, read
-//! from `main.rs`'s `dispatch()` and `service_control.rs`'s `restart_child_argv`.
-//! `rocm_child_app_path_env` is `pub(crate)`, read from `chat/mcp_bridge.rs`;
-//! `app_path_env_var_values`/
-//! `app_path_env_var_refs` are `pub(crate)`, read from `service_launch.rs`
-//! and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `daemon_run_argv` is `pub(crate)`, read from `main.rs`'s `dispatch()`;
-//! `managed_service_launcher_path` is `pub(crate)`, read from
-//! `service_launch.rs` and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `wait_for_service_http_ready_with_progress` is `pub(crate)`, read from
-//! `service_launch.rs` and from `service_control.rs`'s
-//! `restart_internal_managed_service_with` — the latter for its per-tick hook
-//! rather than for progress, so a stop landing inside the readiness wait is
-//! seen (ROCMAI-541). Both callers also pass it a liveness check now
-//! (ROCMAI-482): `service_launch.rs`'s `wait_for_record_ready` passes
-//! `service_still_live`, and `restart_internal_managed_service_with` passes
-//! `ManagedChildLiveness::is_running` over the restarted child it already
-//! holds, so an engine that exits after the per-caller post-spawn startup
-//! check — but before the HTTP poll's own `timeout` — ends the poll as soon
-//! as the next tick notices, rather than being polled over HTTP for the rest
-//! of the readiness budget. `service_http_lists_model` and
-//! `service_http_inference_answers`, the two halves of its readiness probe, are
-//! `pub(crate)`, read from `serve_progress.rs`'s `wait_for_serve_startup`. `http_post_local_service_json`
-//! is `pub(crate)`, read from `service_control.rs`'s `unload_lemonade_service_model`.
-//! `service_model_names_match` is `pub(crate)`, read from `chat/turn.rs`.
-//! `service_http_readiness_paths`, `http_get_local_service`,
-//! `service_http_readiness_response_ready`, `lemonade_health_ready_for_model`,
-//! `model_list_ready_for_model`, `service_model_gpu_ready`, and
-//! `service_model_reports_gpu_backend` have no callers outside this module
-//! and stay private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_app_paths` fixture (needed by the
-//! `app_path_env_*` tests) through `crate::tests::test_app_paths` the same
-//! way other mechanically relocated modules reach shared fixtures, and
-//! `status_for_readiness` (needed by the readiness-wait tests) through
-//! `crate::status_for_readiness`, since it stays at the crate root per above.
+//! `single_ready_runtime_key` asks `runtime_adopt.rs`'s
+//! `select_single_ready_runtime`, which owns the rule for which runtime counts as
+//! "the one ready runtime". `status_for_readiness`, which turns the wait's result
+//! into a status word, lives in `main.rs`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

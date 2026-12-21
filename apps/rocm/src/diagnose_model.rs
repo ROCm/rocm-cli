@@ -5,15 +5,15 @@
 //! The binary's side of `rocm diagnose --model`'s GGUF context-size estimate.
 //!
 //! The estimate itself lives in `rocm-core` ([`rocm_core::model_readiness`] and
-//! the `gguf*` modules). What is here is what only the binary knows: the flags
+//! the `gguf*` modules). What is here is the binary's side: the flags
 //! as clap parsed them ([`KvCacheTypeArg`], [`ModelQuery`]), what `--report`
 //! says when it is handed a model question it will not answer, and the mask
 //! caveat: whether a device-visibility variable is set (read here), over the
 //! `amd-smi` rows the host's memory was classified from (passed in).
 //!
-//! The `Diagnose` command variant and its dispatch arm stay in `main.rs` with the
-//! rest of the command tree; `diagnose()` is in `diagnose_cmd.rs`, and the host
-//! assessment that calls [`attach_gguf_estimate`] in `model_fit.rs`.
+//! The `Diagnose` command variant is in `cli.rs` and its dispatch arm in
+//! `main.rs`; `diagnose()` is in `diagnose_cmd.rs`, and the host assessment that
+//! calls [`attach_gguf_estimate`] in `model_fit.rs`.
 
 use crate::gpu_policy::GpuVramUsage;
 use clap::ValueEnum;

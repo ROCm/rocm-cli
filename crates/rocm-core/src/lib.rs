@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The shared library of the workspace.
+
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,6 +85,8 @@ pub mod step_progress;
 pub mod terminal;
 pub mod user_path;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod directory_link;
 #[cfg(any(test, feature = "test-support"))]
 pub mod foreign_temp_probe;
 pub mod tensorizer_override;
@@ -309,11 +313,11 @@ pub use tensorizer_override::{
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
 pub use uv::{
-    DEFAULT_UV_TIMEOUT_SECS, DependencyViolation, UV_CACHE_DIR_ENV, UV_CACHE_DIR_OVERRIDE_ENV,
-    UvCacheSource, ViolationSubject, check_dependencies, ensure_uv_binary, find_uv_binary,
-    split_local_version, uv_binary_name, uv_cache_source, uv_command_env, uv_http_timeout_secs,
-    uv_pip_check_args, uv_pip_freeze_args, uv_pip_install_base, uv_venv_args, violation_subject,
-    violations_requiring,
+    DEFAULT_UV_TIMEOUT_SECS, DEFAULT_UV_VERSION, DependencyViolation, UV_CACHE_DIR_ENV,
+    UV_CACHE_DIR_OVERRIDE_ENV, UvCacheSource, ViolationSubject, check_dependencies,
+    ensure_uv_binary, find_uv_binary, split_local_version, uv_binary_name, uv_cache_source,
+    uv_command_env, uv_http_timeout_secs, uv_pip_check_args, uv_pip_freeze_args,
+    uv_pip_install_base, uv_venv_args, violation_subject, violations_requiring,
 };
 pub use vllm_fatal::{
     FatalStartupFinding, VLLM_FATAL_STARTUP_DETECTED_PREFIX, vllm_fatal_startup_finding,
@@ -339,7 +343,10 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`].
+/// [`test_work_dir_from`]. It sits outside the gate because `xtask/Cargo.toml` depends on
+/// `rocm-core` without `test-support`, and enabling that feature there would, by Cargo's
+/// feature unification, compile the test support into `rocm` and `rocmd` in a build that
+/// includes xtask.
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

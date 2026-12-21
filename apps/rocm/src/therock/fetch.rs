@@ -6,10 +6,11 @@
 //! etag cache and detached-signature verification, the streaming artifact
 //! download, and the size and free-space preflight for the tarball.
 //!
-//! Owns the pinned metadata trust root,
-//! which `cargo xtask verify-pinned-keys` checks against the canonical
-//! published key. Depends on `rocm_core::atomic_write` for atomic writes and
-//! on `slugify` in the parent for cache file names.
+//! Owns the pinned metadata trust root (`PINNED_METADATA_PUBLIC_KEY_PEM`, whose
+//! doc says when signature verification is opt-in), which `cargo xtask
+//! verify-pinned-keys` checks against the canonical published key. Depends on
+//! `rocm_core::atomic_write` for atomic writes and on `slugify` in the parent for
+//! cache file names.
 
 use super::slugify;
 use anyhow::{Context, Result, bail};

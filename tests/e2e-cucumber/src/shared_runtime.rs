@@ -6,16 +6,15 @@
 //! a scenario sharing it keeps `uv`'s interpreters.
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
-//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). Serving out of
-//! that tree used to need no further wiring: the CLI auto-selects a runtime when
-//! exactly one is installed, and the tree held exactly one.
-//!
-//! That stopped being true once the pre-warm started adopting a newer runtime
-//! side by side with the old one. The CLI's auto-selection is deliberately
-//! all-or-nothing — with two installed it refuses to guess and serve fails with
-//! "no active ROCm runtime is configured" — so a tree holding more than one
-//! silently broke every GPU serve scenario. The count is not something the suite
-//! controls: it follows whatever the upstream channel index has published.
+//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). The CLI
+//! auto-selects a runtime only when exactly one is ready (`single_ready_runtime_key`
+//! in `apps/rocm/src/engine_runtime_select.rs`), but the pre-warm can
+//! adopt a newer runtime side by side with the old one, so the tree may hold more
+//! than one. The CLI's auto-selection is deliberately all-or-nothing — with several
+//! ready it refuses to guess and serve fails with "no active ROCm runtime is
+//! configured" — so relying on the count would make `rocm serve` fail.
+//! The count is not something the suite controls: it follows whatever the upstream
+//! channel index has published.
 //!
 //! So the scenario names its runtime explicitly instead of relying on the count.
 //! The pre-warm activates the runtime it installed and the CLI records that in
@@ -738,6 +737,18 @@ mod tests {
     /// the account create one, so the caller can skip instead of failing on a
     /// condition of the machine and not of the code. Every other error still
     /// panics.
+    ///
+    /// Deliberately does not fall back to a junction the way
+    /// `rocm_core::directory_link::plant_directory_symlink_or_junction` does
+    /// for `apps/rocm`'s and the `e2e` binary's own fixtures: this helper
+    /// backs this file's own `#[cfg(test)] mod tests` unit tests — e.g.
+    /// `resolves_a_tree_reached_through_a_symlinked_parent` below — added
+    /// under ROCMAI-942 (#1012) specifically so an unprivileged developer's
+    /// local `cargo test --workspace --all-targets` does not go red — a
+    /// different concern from the self-hosted-CI coverage the junction
+    /// fallback exists for. Falling back here would also change what these
+    /// tests exercise (a real symlink vs. a junction), not only whether
+    /// they run.
     fn try_dir_symlink(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         let result = std::os::unix::fs::symlink(target, link);

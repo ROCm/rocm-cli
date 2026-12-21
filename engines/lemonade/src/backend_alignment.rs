@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Aligning Lemonade's llama.cpp backend with the active ROCm SDK.
+
 use anyhow::{Context, Result};
 use rocm_core::{
     AppPaths, RocmCliConfig, active_managed_therock_version, runtime_is_linux, runtime_is_windows,

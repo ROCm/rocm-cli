@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the AIM engine: CLI and engine-protocol envelope dispatch.
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rocm_engine_protocol::{

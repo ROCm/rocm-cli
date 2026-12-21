@@ -121,16 +121,9 @@ Production code must not call `unwrap` or `expect`; clippy enforces it, and
 [Writing Rust tests](testing/rust-tests.md#unwrap-and-expect) says what to
 write instead and how test-only code opts out.
 
-No source file may exceed 1,500 production lines, which leave out test-gated
-items and test-only files, so the tests a fix needs never count against a file.
-`cargo xtask check-module-size` names each file over the limit; there is no
-flag, baseline or exemption, and the split rule is in
-[architecture.md](architecture.md). Comments outside test-gated items count.
-
-Every production source file, and every `.rs` file of `xtask` and the
-end-to-end harness, needs an entry in [architecture.md](architecture.md):
-`cargo xtask check-architecture-doc`. The `lychee` link check is the other
-direction: it confirms that the links already in a doc resolve.
+Source file size is limited. `cargo xtask check-module-size` owns the limit and
+what counts toward it (see [module_size.rs](../xtask/src/module_size.rs)), names
+each file over it, and has no flag, baseline or exemption.
 
 A free function whose body spans five or more lines, copied into another file
 or named like a `pub` function in `rocm-core` or `rocm-engine-protocol`, fails

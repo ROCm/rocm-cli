@@ -50,6 +50,8 @@ prek install -t pre-push    # heavier checks on push (clippy + tests of the crat
 
 `prek` shows a passing hook's output only when the hook is `verbose` or you run `prek run -v`. A hook that skips its check, for example because its tool is missing, still passes (the `license-headers` hook is the exception: its comment in `.pre-commit-config.yaml` says what it does without `hawkeye`). A hook that can skip is `verbose`, so the reason it skipped prints under its `Passed` line.
 
+`prek` runs some hooks at the same time, so their results can arrive in a different order from the one in `.pre-commit-config.yaml`. The header of that file says how the order is set. Most hooks that run a repository check call `cargo hooks <command>`; the comment on the `hooks` alias in `.cargo/config.toml` says what that is, and `cargo xtask <command>` runs the same checks. The file also sets the oldest `prek` it works with, and `prek` refuses an older one and says how to update.
+
 The pre-push hooks check only the crates your push affects, selected the way CI's `cargo xtask affected` does, and skip a step that already passed on the same tree. Each step prints the scope it chose and why, or why it skipped. The module docs of `xtask/src/prepush.rs` and `xtask/src/prepush_stamp.rs` say how. To see what a push would check without compiling anything (the steps are `clippy`, `clippy-e2e`, and `test`), run:
 
 ```bash
@@ -61,9 +63,9 @@ The `clippy` and `cargo test` hooks build with the `e2e-test-hooks` feature off.
 Some hooks need a tool installed locally, which `prek` does not provision: `hawkeye` (license headers), `cargo-about` (`THIRD_PARTY_NOTICES.txt`), `lychee` (markdown links) and PowerShell with PSScriptAnalyzer (`.ps1` files). Install the version CI uses, so a local run applies the rules CI does:
 
 - `hawkeye`: the version `HAWKEYE_VERSION` names in the `license-headers` job of `.github/workflows/ci.yml`. The comment beside it says how to install it. The comment on the `license-headers` hook in `.pre-commit-config.yaml` says what the hook does without the binary and which files it scans.
-- `cargo-about`: `cargo xtask tpn` names the version and prints the install command when it is missing or another version.
-- `lychee`: `cargo xtask lychee` does the same.
-- PowerShell: the PSScriptAnalyzer version is the one pinned in the `powershell-lint` job of `.github/workflows/ci.yml`. `cargo xtask powershell-lint` says when it runs or skips and how to install the module.
+- `cargo-about`: `cargo hooks tpn` names the version and prints the install command when it is missing or another version.
+- `lychee`: `cargo hooks lychee` does the same.
+- PowerShell: the PSScriptAnalyzer version is the one pinned in the `powershell-lint` job of `.github/workflows/ci.yml`. `cargo hooks powershell-lint` says when it runs or skips and how to install the module.
 
 To commit or push without a hook, for example while you iterate without its tool, name it: `SKIP=<hook id> git commit ...` or `SKIP=<hook id> git push`. The CI job for that check still enforces it.
 
@@ -82,21 +84,13 @@ The workspace contains these top-level components:
 
 ### Module organization
 
-New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See [`docs/architecture.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md) for the two extraction patterns in use, the current module map, and the module-organization convention in full.
+New subcommands and subsystems default to their own file from day one. Don't let them grow inside `main.rs`/`lib.rs` waiting for a future extraction pass. See [`docs/architecture.md`](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md) for an overview of how the code is laid out. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") says what a module doc (`//!`) is for.
 
-The `docs-links` job below checks the file links in that document, including every concrete file citation in the per-crate inventories. It checks that they resolve, not that the prose is accurate. Every production source file must also appear in it (see below). Its section headings and directory names stay bare and unchecked.
+Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). File size is checked by `cargo hooks check-module-size` (`xtask/src/module_size.rs`, which owns the limit and what counts toward it, test code excluded). A change that would cross the limit splits the file in the same change instead. The `clippy` CI job fails on a file over the limit. The `cargo-module-size` pre-commit hook is the local mirror of that CI step: it runs the same check and refuses the commit (it only runs if you installed the hooks).
 
-Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). File size is checked by `cargo xtask check-module-size` (`xtask/src/module_size.rs`): no source file may exceed 1,500 production lines, test code excluded. A change that would cross the limit splits the file in the same change instead. The `clippy` CI job fails on a file over the limit. The `cargo-module-size` pre-commit hook is the local mirror of that CI step: it runs the same check and refuses the commit (it only runs if you installed the hooks).
+The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`.
 
-The hook measures the working tree, so it also fails on a Rust file under a crate's `src/` that no `mod` declares, even an untracked scratch file. It also refuses every intermediate commit of a split spread over several commits; commit those steps with `SKIP=cargo-module-size git commit ...`. `docs/architecture.md` has the details.
-
-Copies of a helper function are checked by `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. The module doc of `xtask/src/duplicate_helpers.rs` says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
-
-Every production source file, meaning a `.rs` file under `apps/*/src`, `crates/*/src` or `engines/*/src`, must have an entry in `docs/architecture.md`. So must every `.rs` file under `xtask/src`, `tests/e2e-cucumber/src` and `tests/e2e-cucumber/tests`. Out of scope are `build.rs` files and the `tests/` and `examples/` trees of the product crates. Test-only helpers (`test_support.rs`, `test_env.rs`, `*_proptests.rs`, `*_props.rs`, `*_properties.rs`) of those product crates need no entry; the `xtask` and `tests/e2e-cucumber` trees have no such exemption.
-
-An entry is a relative markdown link to the file, and it has to render as a link. A path inside an HTML comment, a code block, or a code span does not count, and neither does a malformed link (such as one missing its `)`) or an image. Use an inline `[text](path)` link with its text on one line; reference-style links, a `?query` suffix, and root-relative paths are not recognized.
-
-`cargo xtask check-architecture-doc` (`xtask/src/architecture_doc.rs`) enforces this in the `clippy` CI job and in the `architecture-doc` prek hook, which runs on every commit and every push, over the whole tree. A file with no entry fails it, and there is no exemption list. This is the opposite direction to the `lychee` check below, which only confirms that links already in the doc still resolve. The check does not read the prose of an entry, so keeping a description true when a file's role changes is still up to you.
+Copies of a helper function are checked by `cargo hooks check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`), and `duplicate-helpers.toml` lists the groups that exist. The module doc of `xtask/src/duplicate_helpers.rs` says what the check sees and does not see; its failure names every location and says how to resolve it. It also runs as a pre-commit hook if you installed the hooks, and like the module-size hook it reads the working tree, so it refuses the first commit of a consolidation split over several commits; commit those steps with `SKIP=cargo-duplicate-helpers git commit ...`.
 
 Every local (relative-path) Markdown link and `#anchor` fragment in the repository (outside `docs/rocm-docs/`, which `docs-build` covers instead, and hidden directories such as `.github/`, which neither check walks) is checked by the `docs-links` CI job and by the `lychee` prek hook above, both configured by `lychee.toml` (which lists the current exclusions). Both run offline only, so they don't catch broken external `https://` links.
 

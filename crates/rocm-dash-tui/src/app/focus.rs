@@ -3,15 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Focused-host policy: what a dashboard launched with an explicit `Focus`
-//! (Setup, Serve or Examine) does differently from the full dashboard — skip
-//! the daemon client and chat backend, open its one overlay at startup, and
-//! swallow the console keys that would tear down a running job. The one
-//! exemption is the serve launch console, which advertises a confirmation and
-//! owns it: those keys reach it, and approving stops the launch on the way out
-//! (`ui::serve_wizard`'s `focused_host`).
-//!
-//! A leaf module, split out of `app/event_loop.rs`, whose `run` and event loop
-//! call these helpers.
+//! does differently from the full dashboard.
 
 use crossterm::event::KeyCode;
 

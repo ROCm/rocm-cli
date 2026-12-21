@@ -12,9 +12,9 @@
 //! the consuming side matching nothing. The unit tests below tie the two halves
 //! together.
 //!
-//! The name of the environment variable the CLI hands `uv` is defined here too,
+//! The names of the environment variables the CLI hands `uv` are defined here too,
 //! because `fake-uv` is a `[[bin]]` target and cannot reach `rocm-core`, which this
-//! crate depends on only as a dev-dependency. A unit test ties it to the constant
+//! crate depends on only as a dev-dependency. A unit test ties each to the constant
 //! the CLI sets it with, so a rename there cannot leave the stand-in reading a name
 //! nothing sets.
 
@@ -27,6 +27,11 @@ use std::path::{Path, PathBuf};
 /// sets for a scenario that shares the runtimes tree: this library cannot reach
 /// `rocm-core`, so it takes the name from here.
 pub const INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
+
+/// The environment variable `fake-uv` reads to learn whether `uv` may download a Python
+/// (`never` forbids it), as the real `uv` does. Tied to
+/// `rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV` by a unit test below.
+pub const DOWNLOADS_ENV: &str = "UV_PYTHON_DOWNLOADS";
 
 /// The file `fake-uv` leaves in the interpreter folder's `bin` folder.
 pub const INTERPRETER_FILE: &str = "python";
@@ -109,6 +114,13 @@ mod tests {
     #[test]
     fn the_install_dir_variable_is_the_one_the_cli_sets() {
         assert_eq!(INSTALL_DIR_ENV, rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV);
+    }
+
+    /// The variable `fake-uv` reads to decide whether to download is the one the CLI
+    /// sets on the `uv` it spawns to forbid it.
+    #[test]
+    fn the_downloads_variable_is_the_one_the_cli_sets() {
+        assert_eq!(DOWNLOADS_ENV, rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV);
     }
 
     #[test]

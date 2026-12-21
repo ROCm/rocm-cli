@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The cucumber test binary: the `E2eWorld` state, the runner `main`, and the reconciliation
+//! of results with expectations.
+//!
+//! The target is `harness = false` and `test = false` (see this crate's `Cargo.toml`), so a
+//! plain `cargo test` does not run it; `cargo xtask e2e` does.
+
 // Cucumber step functions share one uniform signature — `async fn(world: &mut
 // E2eWorld, ...)` — so the `#[given/when/then]` macros can register them the
 // same way. Many steps neither `.await` nor mutate the world; allow both rather
@@ -718,7 +724,11 @@ impl E2eWorld {
     ///
     /// Self-hosted Windows runners commonly lack `SeCreateSymbolicLinkPrivilege`,
     /// so a failed symlink falls back to a directory junction, which needs neither
-    /// developer mode nor an elevated token and looks the same to the CLI.
+    /// developer mode nor an elevated token and looks the same to the CLI. The
+    /// Windows branch is `rocm_core::directory_link::plant_directory_symlink_or_junction`,
+    /// the same fixture helper `apps/rocm`'s `uninstall_plan.rs` tests plant
+    /// their own symlink/junction fixtures with, so the fallback is defined
+    /// once rather than drifting between two copies.
     #[allow(unused_variables)]
     fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -727,20 +737,7 @@ impl E2eWorld {
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_dir(target, link).or_else(|_| {
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "mklink /J exited with {status}"
-                    )))
-                }
-            })
+            rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -786,7 +783,12 @@ impl E2eWorld {
         }
         let link = data.join("runtimes");
         let _ = std::fs::remove_dir_all(&link);
-        if Self::link_directory(&shared, &link).is_err() {
+        if let Err(error) = Self::link_directory(&shared, &link) {
+            eprintln!(
+                "use_shared_runtimes: falling back to an isolated install, linking {} to {} failed: {error}",
+                link.display(),
+                shared.display()
+            );
             let _ = std::fs::create_dir_all(&link);
         }
     }
@@ -1843,13 +1845,8 @@ fn positional_model(args: &[&str]) -> Option<String> {
 
 /// How long a single inference request may take before the harness gives up.
 ///
-/// This bounds the test's wall-clock, not the product: a genuinely hung backend
-/// (e.g. EAI-7052, lemonade falling back to Vulkan) would otherwise block the
-/// HTTP call forever and let a known-bug scenario run until the CI job limit.
-/// Capping it turns the hang into a prompt failure — exactly the expected
-/// outcome for an `@expected-failure` scenario. 10s is ample for a small model
-/// that is already loaded (serve readiness is waited for separately) to answer a
-/// one-word prompt; override with `E2E_INFERENCE_TIMEOUT_SECS` if needed.
+/// This bounds the test's wall-clock, not the product. Override the default with
+/// `E2E_INFERENCE_TIMEOUT_SECS`.
 fn inference_timeout_secs() -> u64 {
     std::env::var("E2E_INFERENCE_TIMEOUT_SECS")
         .ok()
@@ -1857,16 +1854,8 @@ fn inference_timeout_secs() -> u64 {
         .unwrap_or(10)
 }
 
-/// The inference client timeout for a specific scenario. A large model in eager
-/// mode (e.g. the 27B `@serve-timeout:2400` nightly scenario) can take far longer
-/// than the 10s default just to produce its FIRST token — the model is loaded,
-/// but prefill+generation for a cold BF16 27B exceeds 10s, so the flat cap aborts
-/// the POST with "error sending request" (a client timeout, not a server fault;
-/// this is why a manual `curl -m 60` passed while the suite failed). A scenario
-/// that declared a long serve-readiness budget via `@serve-timeout` clearly runs
-/// a heavy model, so give its inference the same headroom — floor the timeout at
-/// the serve override. Normal/known-bug scenarios have no override and keep the
-/// fast 10s fail-fast (which the EAI-7052 hang-detection relies on).
+/// The inference client timeout for a specific scenario: [`inference_timeout_secs`],
+/// floored at `serve_timeout_override` when the scenario has one.
 fn inference_timeout_for(world: &E2eWorld) -> u64 {
     inference_timeout_secs().max(world.serve_timeout_override.unwrap_or(0))
 }
@@ -1895,8 +1884,8 @@ fn inference_timeout_for(world: &E2eWorld) -> u64 {
 /// the steady-state request on the very same host takes ~1s: run 30614673685
 /// (Strix-Windows) failed this at exactly 10.000s while the next scenario's chat
 /// answered in 1.4s. The aborted attempt still leaves the model resident, so the
-/// retry runs warm. A known-bug scenario keeps its single attempt so hang
-/// detection stays as prompt as `inference_timeout_secs` documents.
+/// retry runs warm. A scenario with an expected-failure row
+/// (`world.expect_xfail`) keeps its single attempt.
 pub async fn request_chat_completion(
     world: &mut E2eWorld,
     prompt: &str,

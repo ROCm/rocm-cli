@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Engine registry seam — one place that maps a discovered serving engine to its per-engine sample parser.
-//!
-//! The daemon can pick a backend per service instead
-//! of hard-coding vLLM. The existing vLLM Prometheus parser
-//! (`vllm_prom::parse`) is reachable through this seam **unchanged**; Lemonade
-//! adds a second parser. This is a focused seam, not a rewrite.
+//! Engine registry seam: maps a discovered serving engine to its per-engine sample parser.
 
 use rocm_dash_core::traits::InstanceSample;
 
@@ -30,10 +25,9 @@ impl EngineKind {
         }
     }
 
-    /// The engine's conventional local port. **Fallback only** — for managed
-    /// services the bound port comes from the registry
-    /// (`ManagedServiceRecord.port`); this default is used only for
-    /// unmanaged/external discovery where no registry record exists.
+    /// The engine's conventional local port. A default for the engine kind: it is
+    /// not the port a managed service is bound to, which its
+    /// `ManagedServiceRecord.port` records.
     pub const fn default_port(self) -> u16 {
         match self {
             Self::Vllm => 8000,
