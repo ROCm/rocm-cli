@@ -32,7 +32,9 @@
 //! `FAKE_UV_COMPILE_DOWNLOADS_PYTHON` — when set, `uv pip compile --python-version <v>`
 //! lays an interpreter folder down the way the real one does when it finds no
 //! interpreter for that version: it downloads one, unless `UV_PYTHON_DOWNLOADS` is
-//! `never`. Where the folder goes is the same as for `FAKE_UV_INSTALLS_PYTHON`.
+//! `never`. It does not look for an interpreter first: it always lays one down, so a
+//! scenario sets it only on a host that has none. Where the folder goes is the same as
+//! for `FAKE_UV_INSTALLS_PYTHON`.
 //! Unset: a compile makes no folder.
 //!
 //! A Rust binary rather than a shell script so the scenarios run on Windows

@@ -286,7 +286,7 @@ Expected result:
   Python: where the machine has a Python the record carries a verdict, and
   where it has none `uv` cannot read an environment and the record reads
   `"status": "error"`, with a message that starts "failed to resolve TheRock"
-  and does not carry `uv`'s own text, and the folders above still empty.
+  and does not carry `uv`'s own text, and the folders above are still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
