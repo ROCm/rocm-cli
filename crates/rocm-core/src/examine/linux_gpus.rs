@@ -3633,47 +3633,10 @@ mod tests {
 #[cfg(unix)]
 mod fact_probe_outcome_tests {
     use super::*;
-    use crate::fake_executable::write_fake_executable;
-    use std::path::PathBuf;
+    use crate::test_support::{Ending, plant_stand_in as plant};
 
     const LSPCI_ROW: &str = "0000:c3:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX] [1002:744c] (rev c8)";
     const LIMIT: Duration = Duration::from_secs(1);
-
-    /// The ways a probe's program can end, as the stand-in's script.
-    enum Ending {
-        Missing,
-        PrintsThenExits(i32),
-        PrintsThenHangs,
-        PrintsThenExitsLeavingAWriter,
-        Killed,
-    }
-
-    /// Plant the stand-in for `ending` that prints `text` first, and return its
-    /// directory (to keep it alive) and its absolute path.
-    fn plant(ending: &Ending, text: &str) -> (tempfile::TempDir, String) {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path: PathBuf = dir.path().join("probe");
-        let script = match ending {
-            Ending::Missing => String::new(),
-            Ending::PrintsThenExits(code) => {
-                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexit {code}\n")
-            }
-            Ending::PrintsThenHangs => {
-                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexec sleep 30\n")
-            }
-            Ending::Killed => format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nkill -9 $$\n"),
-            // A descendant that keeps writing after the program exited 0: the
-            // executor stops waiting for it once its grace ends.
-            Ending::PrintsThenExitsLeavingAWriter => {
-                format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\n(sleep 2; echo late) &\nexit 0\n")
-            }
-        };
-        if !matches!(ending, Ending::Missing) {
-            write_fake_executable(&path, script).expect("plant stand-in");
-        }
-        let program = path.display().to_string();
-        (dir, program)
-    }
 
     fn lspci(ending: &Ending) -> Examination {
         let (_dir, program) = plant(ending, LSPCI_ROW);

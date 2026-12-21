@@ -108,9 +108,19 @@ pub(super) fn probe_hip_sdk_windows(e: &mut Examination) {
     });
 
     let hipinfo = Path::new(&root).join("bin").join("hipInfo.exe");
+    probe_hipinfo_with(e, &hipinfo, HIPINFO_TIMEOUT);
+}
+
+/// How long `hipInfo.exe` gets to answer.
+const HIPINFO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Run `hipinfo` when it is a file, and record how it went in `hipinfo_status`.
+/// The program and its limit are parameters so a test can run a stand-in and wait
+/// out a short limit.
+fn probe_hipinfo_with(e: &mut Examination, hipinfo: &Path, timeout: Duration) {
     if hipinfo.is_file() {
         e.hipinfo_present = true;
-        let capture = run(&hipinfo.to_string_lossy(), &[], Duration::from_secs(15));
+        let capture = run(&hipinfo.to_string_lossy(), &[], timeout);
         if capture.succeeded() {
             e.hipinfo_status = "ok".to_owned();
             fill_unidentified_gpus_from_hipinfo(&mut e.gpus, &capture.stdout);
@@ -219,7 +229,19 @@ pub(super) fn probe_msvc_redist_windows(e: &mut Examination) {
     // be found on PATH and says nothing about the one Windows loads for
     // programs that do not ship their own.
     let script = "foreach ($n in 'msvcp140.dll','vcruntime140.dll') { $f = Join-Path $env:SystemRoot ('System32\\' + $n); if (Test-Path -LiteralPath $f) { (Get-Item -LiteralPath $f).VersionInfo.FileVersion } }";
-    let capture = run("powershell", &["-NoProfile", "-Command", script], MEDIUM);
+    probe_msvc_redist_version_with(e, "powershell", script, MEDIUM);
+}
+
+/// Read the System32 runtime versions through `program` (PowerShell) and record
+/// the oldest in `msvc_redist_version`. The program and its limit are parameters
+/// so a test can run a stand-in and wait out a short limit.
+fn probe_msvc_redist_version_with(
+    e: &mut Examination,
+    program: &str,
+    script: &str,
+    timeout: Duration,
+) {
+    let capture = run(program, &["-NoProfile", "-Command", script], timeout);
     if capture.succeeded() {
         e.msvc_redist_version = oldest_runtime_version(&capture.stdout);
     }
@@ -771,5 +793,107 @@ mod tests {
         probe_gpus_windows(&mut e, &WindowsVideoRead::answered_with(Some(line)));
         assert!(e.gpus.is_empty(), "{:?}", e.gpus);
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+}
+
+/// What the `hipInfo.exe` and PowerShell reads make of each way their program can
+/// end, run through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const HIPINFO_TEXT: &str = "device#0\n  gcnArchName: gfx1100";
+    const RUNTIME_VERSION: &str = "14.29.30133.0";
+
+    fn hipinfo(ending: &Ending) -> Examination {
+        let (_dir, program) = plant_stand_in(ending, HIPINFO_TEXT);
+        let mut e = Examination::default();
+        probe_hipinfo_with(&mut e, Path::new(&program), LIMIT);
+        e
+    }
+
+    fn msvc_version(ending: &Ending) -> Examination {
+        let (_dir, program) = plant_stand_in(ending, RUNTIME_VERSION);
+        let mut e = Examination::default();
+        probe_msvc_redist_version_with(&mut e, &program, "", LIMIT);
+        e
+    }
+
+    #[test]
+    fn hipinfo_that_is_not_there_reads_as_missing() {
+        let e = hipinfo(&Ending::Missing);
+        assert!(!e.hipinfo_present);
+        assert_eq!(e.hipinfo_status, "missing");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn hipinfo_that_exits_non_zero_reports_its_code() {
+        let e = hipinfo(&Ending::PrintsThenExits(3));
+        assert!(e.hipinfo_present);
+        assert_eq!(e.hipinfo_status, "error rc=3");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn hipinfo_that_exits_zero_reads_as_ok() {
+        let e = hipinfo(&Ending::PrintsThenExits(0));
+        assert_eq!(e.hipinfo_status, "ok");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn hipinfo_that_exits_zero_with_a_writer_left_behind_reads_as_ok_with_no_note() {
+        let e = hipinfo(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.hipinfo_status, "ok");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn hipinfo_that_times_out_reads_as_an_error_code_it_never_had() {
+        let e = hipinfo(&Ending::PrintsThenHangs);
+        assert_eq!(e.hipinfo_status, "error rc=124");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn runtime_version_from_a_powershell_that_is_not_there_stays_unset() {
+        let e = msvc_version(&Ending::Missing);
+        assert_eq!(e.msvc_redist_version, "");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn runtime_version_from_a_powershell_that_exits_non_zero_stays_unset() {
+        let e = msvc_version(&Ending::PrintsThenExits(3));
+        assert_eq!(e.msvc_redist_version, "");
+    }
+
+    #[test]
+    fn runtime_version_from_a_powershell_that_exits_zero_is_read() {
+        let e = msvc_version(&Ending::PrintsThenExits(0));
+        assert_eq!(e.msvc_redist_version, RUNTIME_VERSION);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn runtime_version_with_a_writer_left_behind_is_read_with_no_note() {
+        let e = msvc_version(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.msvc_redist_version, RUNTIME_VERSION);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn runtime_version_from_a_powershell_that_times_out_stays_unset_and_says_nothing() {
+        let e = msvc_version(&Ending::PrintsThenHangs);
+        assert_eq!(e.msvc_redist_version, "");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
     }
 }

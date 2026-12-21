@@ -190,6 +190,45 @@ pub(crate) fn retired_temp_path(destination: &std::path::Path, millis: u128) -> 
     destination.with_file_name(name)
 }
 
+/// The ways a stand-in probe program can end, for the tests that run a host
+/// probe through the real executor.
+#[cfg(unix)]
+pub(crate) enum Ending {
+    Missing,
+    PrintsThenExits(i32),
+    PrintsThenHangs,
+    PrintsThenExitsLeavingAWriter,
+    Killed,
+}
+
+/// Plant the stand-in for `ending` that prints `text` first, and return its
+/// directory (to keep it alive) and its absolute path.
+#[cfg(unix)]
+pub(crate) fn plant_stand_in(ending: &Ending, text: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path: PathBuf = dir.path().join("probe");
+    let script = match ending {
+        Ending::Missing => String::new(),
+        Ending::PrintsThenExits(code) => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexit {code}\n")
+        }
+        Ending::PrintsThenHangs => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nexec sleep 30\n")
+        }
+        Ending::Killed => format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\nkill -9 $$\n"),
+        // A descendant that keeps writing after the program exited 0: the
+        // executor stops waiting for it once its grace ends.
+        Ending::PrintsThenExitsLeavingAWriter => {
+            format!("#!/bin/sh\ncat <<'EOT'\n{text}\nEOT\n(sleep 2; echo late) &\nexit 0\n")
+        }
+    };
+    if !matches!(ending, Ending::Missing) {
+        crate::fake_executable::write_fake_executable(&path, script).expect("plant stand-in");
+    }
+    let program = path.display().to_string();
+    (dir, program)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

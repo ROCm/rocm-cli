@@ -41,6 +41,16 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "PATH",
 ];
 
+/// The Windows version line `cmd /C ver` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in on any host (`probe_os` reaches this
+/// only where `runtime_is_windows()` holds, which is fixed at compile time).
+fn windows_os_version_with(program: &str, timeout: std::time::Duration) -> String {
+    run(program, &["/C", "ver"], timeout)
+        .stdout
+        .trim()
+        .to_owned()
+}
+
 pub(super) fn probe_os(e: &mut Examination) {
     // The OS *version*, mirroring examine.py's `platform.version()`. This used
     // to hold `std::env::consts::OS`, which is the OS *name* and so merely
@@ -52,7 +62,7 @@ pub(super) fn probe_os(e: &mut Examination) {
     e.os_version = if runtime_is_linux() {
         run("uname", &["-v"], SHORT).stdout.trim().to_owned()
     } else if runtime_is_windows() {
-        run("cmd", &["/C", "ver"], SHORT).stdout.trim().to_owned()
+        windows_os_version_with("cmd", SHORT)
     } else {
         String::new()
     };
@@ -1986,5 +1996,49 @@ mod tests {
                 "the reads outlived the timeout: {elapsed:?}"
             );
         }
+    }
+}
+
+/// What the Windows version read makes of each way `cmd /C ver` can end, run
+/// through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod windows_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    fn version(ending: &Ending) -> String {
+        let (_dir, program) = plant_stand_in(ending, VER);
+        windows_os_version_with(&program, LIMIT)
+    }
+
+    #[test]
+    fn a_cmd_that_is_not_there_leaves_the_version_empty() {
+        assert_eq!(version(&Ending::Missing), "");
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_gives_the_version_line() {
+        assert_eq!(version(&Ending::PrintsThenExits(0)), VER);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_non_zero_still_gives_what_it_printed() {
+        assert_eq!(version(&Ending::PrintsThenExits(3)), VER);
+    }
+
+    #[test]
+    fn a_cmd_that_times_out_still_gives_what_it_printed() {
+        assert_eq!(version(&Ending::PrintsThenHangs), VER);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_a_writer_left_behind_gives_the_version_line() {
+        assert_eq!(version(&Ending::PrintsThenExitsLeavingAWriter), VER);
     }
 }
