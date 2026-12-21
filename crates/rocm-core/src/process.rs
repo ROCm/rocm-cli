@@ -40,8 +40,12 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod bounded;
+mod tree;
 pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
+#[cfg(not(windows))]
+pub(crate) use tree::signal_process_scope;
+pub(crate) use tree::{TreeRead, process_tree_identities};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -358,83 +362,12 @@ pub fn terminate_process(pid: u32) -> Result<()> {
 /// [`crate::terminate_verified`] with [`crate::KillScope::Tree`] to stop a tree
 /// and know it is gone.
 #[cfg(not(windows))]
-#[allow(unsafe_code)] // libc FFI
 pub fn terminate_process_tree(pid: u32) -> Result<()> {
-    let mut last_error: Option<(u32, std::io::Error)> = None;
-    for target in collect_process_tree(pid) {
-        let status = unsafe { libc::kill(target.cast_signed(), libc::SIGTERM) };
-        if status != 0 {
-            let error = std::io::Error::last_os_error();
-            // A process that already exited (ESRCH) is not a failure here.
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                last_error = Some((target, error));
-            }
-        }
-    }
-    if let Some((target, error)) = last_error {
+    let root = crate::proc_lifecycle::ProcessIdentity::capture(pid);
+    if let Some((target, error)) = tree::signal_verified_tree(&root, libc::SIGTERM) {
         return Err(error).with_context(|| format!("failed to terminate process {target}"));
     }
     Ok(())
-}
-
-/// Send `signal` to `pid`, optionally extending to its transitive children.
-///
-/// Delivery to a process that has already exited (`ESRCH`) counts as success:
-/// the goal — that process no longer running — is already met. Returns `false`
-/// only when a signal could not be delivered for another reason (for example
-/// `EPERM`). Used by the verified-termination logic in [`proc_lifecycle`](crate::proc_lifecycle).
-#[cfg(not(windows))]
-#[allow(unsafe_code)] // libc FFI
-pub(crate) fn signal_process_scope(pid: u32, signal: i32, include_tree: bool) -> bool {
-    let targets = if include_tree {
-        collect_process_tree(pid)
-    } else {
-        vec![pid]
-    };
-    let mut delivered = true;
-    for target in targets {
-        let status = unsafe { libc::kill(target.cast_signed(), signal) };
-        if status != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            delivered = false;
-        }
-    }
-    delivered
-}
-
-/// Snapshot `root` plus its transitive descendants as a flat PID list.
-///
-/// Used by [`proc_lifecycle`](crate::proc_lifecycle) to bind a tree termination to the exact processes
-/// present when the stop began. On platforms without `/proc` only `root` is
-/// returned.
-#[cfg(not(windows))]
-pub(crate) fn process_tree_pids(root: u32) -> Vec<u32> {
-    collect_process_tree(root)
-}
-
-#[cfg(windows)]
-pub(crate) fn process_tree_pids(root: u32) -> Vec<u32> {
-    vec![root]
-}
-
-/// Collect `root` plus all of its transitive descendants by reading `/proc`.
-///
-/// On platforms without `/proc` (for example macOS) only `root` is returned, so
-/// callers degrade to single-process termination rather than failing.
-#[cfg(not(windows))]
-fn collect_process_tree(root: u32) -> Vec<u32> {
-    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            if let Some(ppid) = read_parent_pid(pid) {
-                children.entry(ppid).or_default().push(pid);
-            }
-        }
-    }
-
-    walk_process_tree(root, &children)
 }
 
 /// Walk `root` plus its transitive descendants over an already-built
@@ -443,7 +376,7 @@ fn collect_process_tree(root: u32) -> Vec<u32> {
 /// `root` comes first, every other PID comes after its parent, and no PID is
 /// listed twice, so a cycle in the table ends the walk instead of looping it.
 ///
-/// Split out of [`collect_process_tree`] so the traversal — the part that
+/// Split out of [`process_tree_identities`] so the traversal — the part that
 /// decides which PIDs get signalled — can be exercised against a synthetic
 /// table (cycles, self-parents, shared parents) without touching `/proc`.
 #[cfg(not(windows))]
@@ -461,19 +394,6 @@ fn walk_process_tree(root: u32, children: &std::collections::HashMap<u32, Vec<u3
         }
     }
     order
-}
-
-/// Read the parent PID of `pid` from `/proc/<pid>/stat`.
-///
-/// The `comm` field can contain spaces and parentheses, so the parent PID is
-/// parsed from the text after the final `)`.
-#[cfg(not(windows))]
-fn read_parent_pid(pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    let mut fields = after_comm.split_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse::<u32>().ok()
 }
 
 /// Terminate `pid` together with every transitive child process.
