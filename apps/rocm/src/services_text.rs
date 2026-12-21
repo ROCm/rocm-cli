@@ -2338,11 +2338,11 @@ pub(crate) mod tests {
     }
 
     /// What `rocm services list --json` leaves out while a value is unknown is what
-    /// its `--help` and the README say it leaves out. The keys come from one list in
-    /// `rocm-core`, which a test there holds equal to the record's own skip rules;
-    /// this one holds the real output, the help text and the README paragraph to it.
+    /// its `--help` says it leaves out. The keys come from one list in `rocm-core`,
+    /// which a test there holds equal to the record's own skip rules; this one holds
+    /// the real output and the help text to it.
     #[test]
-    fn services_json_leaves_out_the_keys_the_help_and_the_readme_name() -> Result<()> {
+    fn services_json_leaves_out_the_keys_the_help_names() -> Result<()> {
         let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
 
         let (root, paths) = test_paths("services-json-omitted");
@@ -2377,10 +2377,6 @@ pub(crate) mod tests {
             );
         }
 
-        // The help and the README both say "six keys": a list of another length
-        // has to change that sentence with it.
-        assert_eq!(rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN.len(), 6);
-
         let mut cli = crate::cli_command();
         let help = cli
             .find_subcommand_mut("services")
@@ -2390,33 +2386,39 @@ pub(crate) mod tests {
             .to_string();
         let help = flat(&help);
 
-        let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"))?;
-        let paragraph = readme
-            .split("\n\n")
-            .find(|paragraph| paragraph.starts_with("`rocm services list --json` prints"))
-            .map(flat)
-            .expect("the README paragraph on `rocm services list --json`");
-
-        for key in rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN {
-            assert!(help.contains(&format!("`{key}`")), "help names `{key}`");
-            assert!(
-                paragraph.contains(&format!("`{key}`")),
-                "the README paragraph names `{key}`"
-            );
-        }
-        for text in [&help, &paragraph] {
-            assert!(text.contains("six keys"), "{text}");
-        }
+        // Only the sentence that lists the keys counts, because every backticked
+        // span in the text examined enters the set below. The `List` doc comment
+        // in `apps/rocm/src/cli/subcommands.rs` has others outside that sentence,
+        // so the help is cut after "except these keys" and before "Read a
+        // missing one as unknown".
+        let (_, after_phrase) = help
+            .split_once("except these keys")
+            .expect("help says which keys are left out");
+        let (sentence, _) = after_phrase
+            .split_once("Read a missing one as unknown")
+            .expect("help tells how to read a missing key");
+        // The text between backticks, which holds only key names in this
+        // sentence: an odd-numbered piece of a split on the backtick.
+        let named: std::collections::BTreeSet<&str> =
+            sentence.split('`').skip(1).step_by(2).collect();
+        let omitted: std::collections::BTreeSet<&str> =
+            rocm_core::SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN
+                .into_iter()
+                .collect();
+        assert_eq!(
+            named, omitted,
+            "the sentence listing the omitted keys names exactly the keys the record omits:\n{sentence}"
+        );
         Ok(())
     }
 
-    /// The help and the README say a listing can be what writes
+    /// The help says a listing can be what writes
     /// `settled_stop_unix_ms` (a requested stop is confirmed by whichever of the
     /// stop, a listing, `rocm dash` or the daemon sees the processes gone first)
     /// and that `relaunch_started_unix_ms` belongs to `rocm services restart`
     /// alone. This drives the listing: a record carrying a stop request and naming
     /// no process gets the stamp in the output and on disk, and no relaunch stamp.
-    /// The text naming the keys is `services_json_leaves_out_the_keys_the_help_and_the_readme_name`'s.
+    /// The text naming the keys is `services_json_leaves_out_the_keys_the_help_names`'s.
     #[test]
     fn a_listing_confirms_a_requested_stop_and_never_stamps_a_relaunch() -> Result<()> {
         let (root, paths) = test_paths("services-json-settles-stop");

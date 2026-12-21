@@ -267,12 +267,9 @@ The examples are not the full list:
 - the [reference.md](skills/rocm-doctor/reference.md) table and the
   [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
   fixture bullet describes: they stay until ROCMAI-1822 decides on them
-- the tests in [cli.rs](apps/rocm/src/cli.rs),
-  [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
-  [service_control.rs](apps/rocm/src/service_control.rs) and
-  [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
-  [manual-testing.md](docs/manual-testing.md) sentence to help text or a
-  constant: ROCMAI-1885 removes each or states why it stays
+- the test in [cli.rs](apps/rocm/src/cli.rs) that holds the README's Quick
+  reference table to the commands `rocm --help` lists: it stays until
+  ROCMAI-1812 and ROCMAI-1813 decide on the command reference
 - the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
   in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
   the workflows declare

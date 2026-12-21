@@ -2228,55 +2228,6 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
-    /// README's "It never removes" list names exactly the system roots
-    /// `rocm uninstall` refuses, on both platforms: every root in the list is
-    /// named there, and every system folder named there is refused as one.
-    /// Not `cfg(unix)`: both platforms are parameters, so this runs on every
-    /// lane. README is read at run time rather than embedded, so it is not
-    /// compiled into the test binary as data; `rocm` is already a README
-    /// reader in xtask's `cross_crate_reads`, so a README change runs it.
-    #[test]
-    fn readme_names_every_uninstall_system_root() {
-        let readme =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-                .expect("README.md at the repo root");
-        let section = readme
-            .split_once("It never removes:")
-            .and_then(|(_, rest)| rest.split_once("Anywhere else outside your home folder"))
-            .map(|(section, _)| section)
-            .expect("README's `rocm uninstall` section lists what it never removes");
-        let bullet = section
-            .split("\n- ")
-            .find(|bullet| bullet.starts_with("`/usr`"))
-            .expect("the system-folder bullet");
-        let named: Vec<&str> = bullet.split('`').skip(1).step_by(2).collect();
-        for (platform, drive) in [
-            (rocm_core::RuntimePlatform::Linux, "C:"),
-            (rocm_core::RuntimePlatform::Windows, "C:"),
-        ] {
-            for root in rocm_core::uninstall_system_roots_on(platform, drive) {
-                let shown = if platform.is_windows() {
-                    root.file_name().unwrap().to_string_lossy().into_owned()
-                } else {
-                    root.display().to_string()
-                };
-                assert!(named.contains(&shown.as_str()), "README omits `{shown}`");
-            }
-        }
-        for name in named.iter().filter(|name| !name.contains('<')) {
-            let (path, platform) = if name.starts_with('/') {
-                ((*name).to_owned(), rocm_core::RuntimePlatform::Linux)
-            } else {
-                (format!("C:/{name}"), rocm_core::RuntimePlatform::Windows)
-            };
-            assert_eq!(
-                rocm_core::uninstall_root_verdict_on(Path::new(&path), None, &[], platform, "C:"),
-                rocm_core::UninstallRootVerdict::Refused(rocm_core::ProtectedLocation::System),
-                "README names `{name}` as a system folder"
-            );
-        }
-    }
-
     /// A planned root's path is its compared spelling, with Windows' `\\?\`
     /// prefix stripped (`canonicalize_for_compare`). A root longer than
     /// `MAX_PATH` is still removed from that spelling: `std::fs` adds the

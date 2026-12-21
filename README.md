@@ -1919,9 +1919,10 @@ find the file and its size), a `HEAD` request for a file the listing does not
 size, then a few megabytes fetched by HTTP range request. The weights are never
 downloaded.
 
-Set `HF_ENDPOINT` to use a mirror. A remote read has two minutes in all, so on
-a slow link it can take that long to fail. No token is sent, so a gated or
-private repository cannot be read.
+Set `HF_ENDPOINT` to use a mirror. A remote read has an overall time budget
+(`rocm diagnose --help` gives it under `--model`), so on a slow link it can
+take that long to fail. No token is sent, so a gated or private repository
+cannot be read.
 
 It then estimates weights, plus the KV cache at `--context-size` (default 4096)
 and `--kv-cache-type` (default `f16`), plus a compute buffer and a runtime
@@ -2042,11 +2043,12 @@ the parts and the list of what would make it fit.
 Each row is read from its own file's header: the weights are a file's size less
 *its* header, so one quantization's header is never reused to size another.
 That costs one request per quantization, so the read is bounded twice —
-the 12 smallest quantizations at most, and the same two-minute budget for the
-whole repository. Anything past either is listed as **not estimated**, with the
-reason, and never guessed; naming that quantization on its own reads and sizes
-it, because that asks for the one header this run skipped, on a fresh budget
-and outside the cap. A quantization that was *reached* and could not be read —
+the smallest quantizations only, up to a cap, and the same time budget for the
+whole repository (`rocm diagnose --help` gives both figures under `--model`).
+Anything past either is listed as **not estimated**, with the reason, and never
+guessed; naming that quantization on its own reads and sizes it, because that
+asks for the one header this run skipped, on a fresh budget and outside the
+cap. A quantization that was *reached* and could not be read —
 a gated or private repository, a file that is not there, a header that will not
 parse — is listed separately and is **not** offered that remedy: naming it asks
 for the same file again and fails the same way, so the reason on its row is
@@ -2711,15 +2713,9 @@ rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
 
 `rocm services list --json` prints the stored records. A field with no value is
-`null`, except six keys that a record leaves out until it has a value for them:
-`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
-`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
-`relaunch_started_unix_ms`. Read a missing one as unknown.
-`relaunch_started_unix_ms` is written by `rocm services restart`, between
-stopping a server and recording its replacement. `settled_stop_unix_ms` is
-written once a requested stop is confirmed, and whichever of
-`rocm services stop`, a later `rocm services list`, `rocm dash` or the daemon
-sees the stopped processes first is the one that writes it.
+`null`, except a few keys that a record leaves out until it has a value for
+them; read a missing one as unknown. `rocm services list --help` names those
+keys.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
@@ -2771,8 +2767,9 @@ nothing, and leaves the stop request recorded.
 After the stop confirms, `restart` first gives a lingering socket time to
 clear. On the default `127.0.0.1` host, a port that nothing listens on but that
 still cannot be bound, because the stopped server's last connection is closing,
-is waited for, for up to 75 seconds, with a line on stderr saying so; a port
-something does listen on is refused at once. Then `restart` takes the same
+is waited for, for a bounded time (`rocm services restart --help` gives it),
+with a line on stderr saying so; a port something does listen on is refused at
+once. Then `restart` takes the same
 launch lock `rocm serve` uses and re-checks the port before it respawns: if
 another live managed service is now recorded on that port, or (on the default
 `127.0.0.1` host only) the port is bound by another process, it refuses and the
