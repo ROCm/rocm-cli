@@ -52,7 +52,7 @@ No reboot is needed: ROCDXG is userspace.
 
 Confirm afterwards with `rocm examine --verbose`, which should report
 `driver_status: wsl_rocdxg_ready`. Plain `rocm examine` says the same in its
-`Driver:` line (`wsl rocdxg ready`).
+`Driver:` line (`WSL GPU setup complete`).
 
 The download is verified before it is installed. `rocm install driver` carries a
 SHA-256 digest for each published ROCDXG release and checks the `.deb` against

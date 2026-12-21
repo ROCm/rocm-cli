@@ -7,7 +7,7 @@
 //! and APU classification they share.
 
 use super::{Examination, Gpu};
-use crate::probe_exec::{MEDIUM, run, which};
+use crate::probe_exec::{MEDIUM, reported_rc, run, which};
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,13 +148,13 @@ pub(super) fn probe_gpus_lspci(e: &mut Examination) {
             .push("lspci not found; cannot enumerate PCI GPUs".to_owned());
         return;
     }
-    let (rc, out, _) = run("lspci", &["-nn", "-D"], MEDIUM);
-    if rc != 0 {
+    let capture = run("lspci", &["-nn", "-D"], MEDIUM);
+    if !capture.succeeded() {
         e.probe_failures
             .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
         return;
     }
-    apply_lspci_gpus(e, &out);
+    apply_lspci_gpus(e, &capture.stdout);
 }
 
 /// Fold an `lspci -nn -D` listing into the GPU list, against caller-supplied
@@ -350,21 +350,21 @@ fn probe_gpus_rocminfo(e: &mut Examination) {
         return;
     }
     e.rocminfo_present = true;
-    let (rc, out, err) = run("rocminfo", &[], Duration::from_secs(15));
-    if rc != 0 {
-        let merged = format!("{out}\n{err}").to_lowercase();
+    let capture = run("rocminfo", &[], Duration::from_secs(15));
+    if !capture.succeeded() {
+        let merged = format!("{}\n{}", capture.stdout, capture.stderr).to_lowercase();
         e.rocminfo_status = if merged.contains("rock module is not loaded") {
             "not-loaded".to_owned()
         } else if merged.contains("permission denied") || merged.contains("operation not permitted")
         {
             "permission-denied".to_owned()
         } else {
-            format!("error rc={rc}")
+            format!("error rc={}", reported_rc(capture.outcome))
         };
         return;
     }
     e.rocminfo_status = "ok".to_owned();
-    apply_rocminfo_gpu_agents(e, &out);
+    apply_rocminfo_gpu_agents(e, &capture.stdout);
 }
 
 /// One GPU agent `rocminfo` listed.

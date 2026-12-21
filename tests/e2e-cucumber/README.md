@@ -316,8 +316,8 @@ report names that cell for the GPU the queue recorded) and is the only Instinct 
 from this repository, since the self-hosted MI300X runners are retired. It
 dispatches the queue's own run and publishes that run's release report, so it is
 non-blocking like the lanes above, and `name_filter` and `include_nightly` do not
-reach it (the comment above the job and
-[nightly-on-the-queue.md](../../docs/nightly-on-the-queue.md) cover its triggers).
+reach it (the comment above the job in
+[e2e-selfhosted.yml](../../.github/workflows/e2e-selfhosted.yml) covers its triggers).
 
 The blocking mock job passes when every applicable scenario is pass-or-xfail with
 no XPASS or unexpected failure; the GPU jobs are non-blocking. Each workflow

@@ -51,8 +51,9 @@ jobs:
     # counted from its start. Following the run to its end and finishing it can
     # take 75 min more, and a start held behind another job's finish is asked
     # again for about 70 min more, so the publish command gives up after 321 min
-    # at the latest (docs/nightly-on-the-queue.md has the sum). 20 min are margin
-    # for the runner's own delays and the upload: 341 min.
+    # at the latest (`publish_bound_secs` in xtask/src/workflow_contract.rs
+    # holds the sum). 20 min are margin for the runner's own delays and the
+    # upload: 341 min.
     timeout-minutes: 341
     steps:
       # Anyone who can dispatch names the branch, not only the gate job, so it is

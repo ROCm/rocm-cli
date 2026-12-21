@@ -27,6 +27,12 @@ None of `install`, `start`, or `stop` ever prompt for confirmation; `--yes` is
 accepted on each for consistency with other mutating commands but currently
 has no effect.
 
+`install` and `start` check that the AMD GPU is usable before they go on, and never
+fall back to the CPU. The check waits up to five minutes. If it has not
+finished by then, the command stops it and ends with an error that says so and
+names `rocm examine`, which shows whether the AMD GPU is detected. `start`
+launches nothing in that case.
+
 `install --reinstall` replaces ComfyUI's code in its `source/` folder (the
 folder that contains the `models path:` it prints):
 

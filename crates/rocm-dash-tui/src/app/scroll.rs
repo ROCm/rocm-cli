@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Scroll state: the job-console, log-dock, chat and instance-detail scroll
-//! offsets (clamped through the shared `ScrollState`), the follow-the-tail
-//! measurement the growing surfaces share (`TailViewport`), and recording the
-//! scrollbar tracks a mouse grab resolves against.
+//! offsets (`ScrollState`'s doc says which clamp through it), the
+//! follow-the-tail measurement the growing surfaces share (`TailViewport`), and
+//! recording the scrollbar tracks a mouse grab resolves against.
 //!
 //! A further `impl AppState` block, split out of `app/mod.rs` to keep the core
 //! reducer focused. Deliberately not named `scrollbar`: `app/scrollbar.rs` is
@@ -28,6 +28,14 @@ use super::{AppState, ScrollDrag, ScrollTarget, ScrollbarHandle};
 /// surface from repeating the clamp arithmetic inline instead of building a
 /// `ScrollState`. Storing it in `AppState` would enforce it, at the cost of
 /// changing the plain `u16` offsets the renderer and hit-testing read.
+///
+/// Other surfaces clamp their own way: the chat transcript with a `min()`
+/// against its measured bound (`set_chat_scroll`), the approval dialogs drawn
+/// through `draw_approval_scrolled`, the quit prompt among them, through
+/// `ui/approval.rs`'s `scrolled` (its doc says why; a dialog drawn through
+/// plain `draw_approval` does not scroll), and the GPU list, where
+/// `scroll_to_show` in `ui/tabs/hardware.rs` keeps the selection in view and a
+/// `min()` in its caller `draw_gpus_compact` bounds the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScrollState {
     /// Current offset, in lines (or columns for a horizontal axis).
@@ -50,6 +58,10 @@ pub(crate) struct ScrollState {
 /// rows the content occupies once wrapped and how many rows the viewport has;
 /// the caller stores the results back onto `AppState` for the key handlers and
 /// the scrollbar hit-testing to read.
+///
+/// A surface fed by a growing buffer, whose offset counts from the top, reuses
+/// this instead of re-deriving the follow rule; a fixed-size body has no tail to
+/// follow and stays on the clamp it already uses (see [`ScrollState`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailViewport {
     /// Rows the content occupies in the renderer's own measure. That is after

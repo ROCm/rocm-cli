@@ -73,6 +73,19 @@ pub(crate) enum Command {
     /// --verbose for the full report (every host detail, the runtime state and
     /// the engine inventory) or --json for the machine-readable one.
     ///
+    /// Both text reports end with a `Next step:` line naming the command to run
+    /// next for this machine, for example `rocm diagnose` when the GPU is not
+    /// visible yet (including a WSL host whose driver path is not ready) or
+    /// `rocm install sdk` when it is and no matching SDK is installed. It is
+    /// left out where no `rocm` command applies, such as a GPU with no Vulkan
+    /// driver found, or one the probe could not confirm.
+    ///
+    /// A ROCm install counts whether or not the CLI set it up: one under
+    /// `/opt/rocm`, and on Linux the ROCm Core package a distribution (Debian,
+    /// Ubuntu, Fedora, RHEL) installs from its own packages, which the report
+    /// names as installed from the distribution. The CLI leaves both alone and
+    /// offers its own managed install beside them.
+    ///
     /// The ROCm support sentence (the `rocm_support` line of the full report)
     /// is printed on every host, at one of five levels: ROCm/HIP-supported,
     /// Vulkan-only, Vulkan-unconfirmed, no GPU backend, or unknown. The three
@@ -86,26 +99,53 @@ pub(crate) enum Command {
     /// catalog does not recognize: those are detection gaps, not a verdict on
     /// the hardware, which is why an empty `compatible_therock_family` does not
     /// read as a failed probe.
+    ///
+    /// A script can test whether this machine is ready to run a model without
+    /// reading the text: with --check the command exits with code 3 when it is
+    /// not, after printing the report as usual, and --json carries the same
+    /// answer in `summary.readiness` (`ready`, `state` and `next_step`). Ready
+    /// means a GPU is visible and a ROCm runtime built for it is installed, or a
+    /// GPU with no ROCm build has a Vulkan backend. Without --check the exit code
+    /// stays 0 whatever was found; an examination that could not run exits 1.
     Examine {
         /// Emit the machine-readable Examination JSON (for diagnosis tooling).
         #[arg(long)]
         json: bool,
+        /// Exit with code 3 when this machine is not ready to run a model.
+        ///
+        /// The report is printed first, in whichever form was asked for. Ready
+        /// means the same as `summary.readiness.ready` in --json. Without this
+        /// flag the exit code does not depend on what was found.
+        #[arg(long)]
+        check: bool,
         /// Print the full report instead of the short result.
         ///
         /// Every host detail, the runtime state and the engine inventory. Cannot
-        /// be combined with --json, which is always the full report.
+        /// be combined with --json, which is always the full report, or with
+        /// --framework, which only the machine-readable form takes.
         #[arg(long, conflicts_with = "json")]
         verbose: bool,
-        /// Which machine-learning framework to inspect (affects --json only).
+        /// Which machine-learning framework to inspect (needs --json).
         ///
         /// The probe imports the framework to read its ROCm build and the GPU
         /// architectures it was compiled for, which costs an interpreter start.
         /// Left alone it tries PyTorch and falls back to llama.cpp; name one to
         /// go straight there, or `skip` to leave frameworks out entirely.
         ///
-        /// Only the machine-readable form reports framework state, so this has
-        /// no effect on the human report.
-        #[arg(long, value_enum, default_value_t = FrameworkArg::Auto)]
+        /// Only the machine-readable form reports framework state, so naming a
+        /// framework without --json is refused.
+        // `conflicts_with = "verbose"` is not redundant with `requires = "json"`:
+        // clap drops a requirement on an argument that conflicts with one that is
+        // present, and `--verbose` conflicts with `--json`, so `--verbose
+        // --framework X` would pass `requires` alone.
+        // `examine_framework_needs_json` in this file runs that case.
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = FrameworkArg::Auto,
+            requires = "json",
+            conflicts_with = "verbose"
+        )]
         framework: FrameworkArg,
     },
     /// Check this machine against a closed catalog of known ROCm/PyTorch/llama.cpp failure modes.
@@ -121,6 +161,10 @@ pub(crate) enum Command {
     /// leading `#1`, `#2` are ranking positions for reading order only; `rocm fix`
     /// takes the id, not the position. An established cause that leaves the GPU
     /// unreachable is listed first, and the closing line names the first cause.
+    ///
+    /// It reads the same ROCm install `rocm examine` reports, so a ROCm Core
+    /// package a distribution installed from its own packages counts as
+    /// installed here too.
     ///
     /// On Linux it also sizes an integrated GPU's share of system memory
     /// (`fix-25-apu-unified-memory`): `amdgpu.gttsize` counts MiB and
@@ -400,6 +444,10 @@ pub(crate) enum Command {
     /// A release tag `vX.Y.Z` is shown as `X.Y.Z (tag vX.Y.Z, commit <hash>)`. A
     /// build from `main` is shown as `0.0.0-dev (branch main, commit <hash>)`. A
     /// nightly is shown as `X.(Y+1).0-nightly.<date> (branch main, commit <hash>)`.
+    ///
+    /// With no managed runtime active, the ROCm SDK line also names a ROCm Core
+    /// SDK installed from a Linux distribution's own packages, as `installed
+    /// from the distribution`.
     Version,
     /// Generate a shell completion script for the given shell.
     Completions {
@@ -725,11 +773,12 @@ rocm serve qwen --verbose --device gpu_required")]
         /// (vLLM and AIM after 5 minutes by default, raised with
         /// `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`;
         /// a vLLM engine that logs a fatal error while starting gives up within
-        /// seconds of that line instead, but this wait checks that the server is
-        /// still running only between its 45-second readiness passes, so the
-        /// failure can arrive up to about 45 seconds later; it names that line,
-        /// except for a server an earlier `rocm serve` launched, which it names
-        /// no cause for),
+        /// seconds of that line, tears down its server and records the
+        /// failure instead; this wait checks that the server is still
+        /// running on every poll, so it notices on its next poll rather than
+        /// up to a further readiness pass. It names that line, except for a
+        /// server an earlier `rocm serve` launched, which it names no cause
+        /// for),
         /// with no CLI-side stall limit or deadline. Without it, a terminal gives up when
         /// startup progress stalls or after 30 minutes, and piped output (or a redirected stderr) returns
         /// `starting` after 45 seconds. Also waits on a matching server that is already starting. If the server exits
@@ -1211,6 +1260,116 @@ mod tests {
             message.contains("--verbose") && message.contains("--json"),
             "the refusal names both flags: {message}"
         );
+    }
+
+    /// Only the machine-readable report probes a framework, so naming one
+    /// without `--json` is refused rather than ignored. Leaving the flag off
+    /// still parses on every report, which is the part clap could get wrong:
+    /// `--framework` has a default, and a default must not count as the user
+    /// naming a framework.
+    #[test]
+    fn examine_framework_needs_json() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let framework_of = |args: &[&str]| {
+            let Some(Command::Examine { framework, .. }) = parse(args).expect("parses").command
+            else {
+                panic!("expected the examine command for {args:?}");
+            };
+            framework
+        };
+
+        for args in [&[][..], &["--verbose"][..], &["--json"][..]] {
+            assert_eq!(framework_of(args), FrameworkArg::Auto, "{args:?}");
+        }
+        assert_eq!(
+            framework_of(&["--json", "--framework", "skip"]),
+            FrameworkArg::Skip
+        );
+        assert_eq!(
+            framework_of(&["--framework", "pytorch", "--json"]),
+            FrameworkArg::Pytorch
+        );
+
+        // `--framework auto` names the default value, and still counts as naming a
+        // framework: the refusal is keyed on the flag being given, not on its value.
+        for args in [
+            &["--framework", "skip"][..],
+            &["--framework=llama-cpp"][..],
+            &["--framework", "auto"][..],
+            &["--check", "--framework", "skip"][..],
+        ] {
+            let error = parse(args).expect_err("a framework without --json is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            assert!(
+                error.to_string().contains("--json"),
+                "the refusal names the flag to add for {args:?}: {error}"
+            );
+        }
+
+        // With `--verbose` the missing `--json` is not what clap reports, because
+        // `--verbose` conflicts with it, so the refusal is the conflict.
+        for args in [
+            &["--framework", "pytorch", "--verbose"][..],
+            &["--verbose", "--framework", "skip"][..],
+        ] {
+            let error = parse(args).expect_err("a framework with --verbose is refused");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("--framework") && message.contains("--verbose"),
+                "the refusal names both flags for {args:?}: {message}"
+            );
+        }
+    }
+
+    // Pins the help wording only. The refusal it describes is proven by
+    // `examine_framework_needs_json` and by scenario `examine-120`.
+    #[test]
+    fn examine_help_says_framework_needs_json() {
+        let help = Cli::command()
+            .find_subcommand_mut("examine")
+            .expect("examine subcommand")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("(needs --json)") && !flat.contains("affects --json only"),
+            "{help}"
+        );
+    }
+
+    /// `--check` changes only the exit code, so it goes with every report form
+    /// and is off unless asked for.
+    #[test]
+    fn examine_check_combines_with_every_report_form() {
+        for (args, expected_check) in [
+            (&[][..], false),
+            (&["--check"][..], true),
+            (&["--check", "--json"][..], true),
+            (&["--check", "--verbose"][..], true),
+        ] {
+            let mut argv = vec!["rocm", "examine"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(argv).expect("--check parses with any report form");
+            let Some(Command::Examine { check, .. }) = cli.command else {
+                panic!("expected the examine command for {args:?}");
+            };
+            assert_eq!(check, expected_check, "{args:?}");
+        }
     }
 
     #[test]
@@ -2705,6 +2864,88 @@ mod tests {
             }) => assert!(devel, "--devel should set the flag to true"),
             other => panic!("expected an install sdk target, got {other:?}"),
         }
+    }
+
+    /// The channel a parsed `install sdk` carries, or the clap error.
+    fn install_sdk_channel(args: &[&str]) -> Result<crate::therock::TheRockChannel, clap::Error> {
+        let argv = ["rocm", "install", "sdk"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Install {
+                target: InstallTarget::Sdk { channel, .. },
+            }) => Ok(channel),
+            other => panic!("expected an install sdk target, got {other:?}"),
+        }
+    }
+
+    /// The channel a parsed `runtimes adopt` carries, or the clap error.
+    fn adopt_channel(args: &[&str]) -> Result<Option<crate::therock::TheRockChannel>, clap::Error> {
+        let argv = ["rocm", "runtimes", "adopt", "--python", "python3"]
+            .into_iter()
+            .chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.command {
+            Some(Command::Runtimes {
+                command: Some(RuntimesCommand::Adopt { channel, .. }),
+            }) => Ok(channel),
+            other => panic!("expected a runtimes adopt command, got {other:?}"),
+        }
+    }
+
+    /// A channel that is not one is a usage error that names every channel the
+    /// install path knows, the way `--format` already refuses a bad format, so a
+    /// script can tell a typo (exit 2) from an install that failed (exit 1). The
+    /// names listed are the install path's own variants, so a channel added there
+    /// is listed here without touching either flag.
+    #[test]
+    fn an_unknown_sdk_channel_is_a_usage_error_that_lists_the_channels() {
+        use clap::ValueEnum;
+        let error = install_sdk_channel(&["--channel", "bogus"])
+            .expect_err("a channel that is not one must be refused by the parser");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2, "a usage error exits 2, not 1");
+        let rendered = error.to_string();
+        assert!(rendered.contains("bogus"), "{rendered}");
+        for channel in crate::therock::TheRockChannel::value_variants() {
+            assert!(
+                rendered.contains(channel.as_str()),
+                "the refusal must list `{}`:\n{rendered}",
+                channel.as_str()
+            );
+        }
+
+        let error = adopt_channel(&["--channel", "bogus"])
+            .expect_err("adopt must refuse an unknown channel before probing anything");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    /// Every channel is accepted as typed, in any letter case (the install path
+    /// has always lowercased what it was given), and an install with no
+    /// `--channel` reads the release channel. For adopt, no flag stays no flag so
+    /// the runtime id can still name the channel.
+    #[test]
+    fn sdk_channels_parse_in_any_case_and_default_to_release() {
+        use crate::therock::TheRockChannel;
+        use clap::ValueEnum;
+        for channel in TheRockChannel::value_variants() {
+            let name = channel.as_str();
+            for spelling in [name.to_owned(), name.to_uppercase()] {
+                assert_eq!(
+                    install_sdk_channel(&["--channel", &spelling]).expect("parses"),
+                    *channel
+                );
+                assert_eq!(
+                    adopt_channel(&["--channel", &spelling]).expect("parses"),
+                    Some(*channel)
+                );
+            }
+        }
+        assert_eq!(
+            install_sdk_channel(&[]).expect("parses"),
+            TheRockChannel::Release
+        );
+        assert_eq!(adopt_channel(&[]).expect("parses"), None);
     }
 
     #[test]

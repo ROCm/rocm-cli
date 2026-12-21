@@ -277,6 +277,16 @@ pub(crate) fn apply_action(state: &mut AppState, action: KeyAction) -> bool {
         }
         KeyAction::OpenThemePicker => state.open_theme_picker(),
         KeyAction::ApplyThemePick => state.apply_theme_pick(),
+        KeyAction::ToggleMouseCapture => {
+            state.mouse_capture_enabled = !state.mouse_capture_enabled;
+            state.mouse_capture_dispatch = true;
+            // Releasing capture mid-drag means the terminal, not this app,
+            // owns the mouse from here on — the `MouseEventKind::Up` that
+            // would normally clear `scroll_drag` (`ScrollRelease`) can now
+            // never arrive. Left stale, the next unrelated left-drag on this
+            // tab would resolve against the old grab target.
+            state.scroll_drag = None;
+        }
         KeyAction::OpenMenu => {
             state.modal = Modal::Menu;
             state.menu_sel = 0;
@@ -496,6 +506,11 @@ pub enum KeyAction {
     OpenLogs,
     /// Open the bench-run form overlay.
     OpenBenchRun,
+    /// Release or restore terminal mouse capture (ROCMAI-405): released, the
+    /// terminal's own native text selection works again for copying logs/
+    /// output out of the window; restored, mouse-driven interaction (scrollbar
+    /// drag, tab/footer chip clicks) resumes.
+    ToggleMouseCapture,
 }
 
 /// Whether a crossterm key event should be acted on. Terminals emit
@@ -697,6 +712,7 @@ pub(crate) fn handle_key(
         KeyCode::Char('?') => KeyAction::ToggleHelp,
         KeyCode::Char('!') => KeyAction::OpenWarnings,
         KeyCode::Char('t') => KeyAction::OpenThemePicker,
+        KeyCode::Char('m') => KeyAction::ToggleMouseCapture,
         KeyCode::BackTab => KeyAction::SwitchTab(current.prev()),
         KeyCode::Tab => {
             if k.modifiers.contains(KeyModifiers::SHIFT) {
@@ -879,6 +895,53 @@ mod tests {
         assert_eq!(with_modal(&Modal::Menu), KeyAction::Quit);
         assert_eq!(with_modal(&Modal::Palette), KeyAction::Quit);
         assert_eq!(with_modal(&Modal::Options), KeyAction::Quit);
+    }
+
+    #[test]
+    fn m_toggles_mouse_capture_globally() {
+        assert_eq!(
+            hk(KeyCode::Char('m'), ActiveTab::Home),
+            KeyAction::ToggleMouseCapture
+        );
+    }
+
+    #[test]
+    fn toggle_mouse_capture_flips_state_and_raises_the_dispatch_edge() {
+        // ROCMAI-405: `apply_action` must stay I/O-free (per the
+        // `chat_dispatch`/`chat_persist_dispatch` convention) — it only flips
+        // the flag and raises the edge; the escape sequence is written by
+        // `event_loop` once it drains `mouse_capture_dispatch`.
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        assert!(s.mouse_capture_enabled, "mouse capture starts on");
+        assert!(!s.mouse_capture_dispatch);
+
+        assert!(!apply_action(&mut s, KeyAction::ToggleMouseCapture));
+        assert!(!s.mouse_capture_enabled, "first press releases it");
+        assert!(s.mouse_capture_dispatch);
+
+        // event_loop would have cleared the edge after draining it; simulate
+        // that before the second press.
+        s.mouse_capture_dispatch = false;
+        assert!(!apply_action(&mut s, KeyAction::ToggleMouseCapture));
+        assert!(s.mouse_capture_enabled, "second press restores it");
+        assert!(s.mouse_capture_dispatch);
+    }
+
+    #[test]
+    fn toggle_mouse_capture_clears_a_scrollbar_drag_in_progress() {
+        // Releasing capture mid-drag hands the mouse to the terminal, so the
+        // `MouseEventKind::Up` that normally clears `scroll_drag` via
+        // `ScrollRelease` can never arrive — a stale grab would otherwise
+        // resolve the next unrelated left-drag on this tab against it.
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        apply_action(&mut s, KeyAction::ScrollGrab(ScrollTarget::Console, 0, 0));
+        assert!(s.scroll_drag.is_some(), "test setup: a drag must be active");
+
+        apply_action(&mut s, KeyAction::ToggleMouseCapture);
+        assert!(
+            s.scroll_drag.is_none(),
+            "toggling mouse capture must clear an in-progress scroll drag"
+        );
     }
 
     #[test]
@@ -1800,6 +1863,11 @@ mod tests {
         assert_eq!(with_help(KeyCode::Char('j')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Char('k')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Tab), KeyAction::Nothing);
+        // ROCMAI-405: pins that `m` is absorbed here the same way every other
+        // global hotkey already is (the pre-existing catch-all above, not a
+        // new exclusion this change added) — a future per-key carve-out for
+        // `m` would have to break this rather than pass unnoticed.
+        assert_eq!(with_help(KeyCode::Char('m')), KeyAction::Nothing);
         assert_eq!(with_help(KeyCode::Esc), KeyAction::CloseModal);
         assert_eq!(with_help(KeyCode::Enter), KeyAction::CloseModal);
         assert_eq!(with_help(KeyCode::Char('q')), KeyAction::Quit);
@@ -1820,6 +1888,7 @@ mod tests {
         assert_eq!(with_global_help(KeyCode::PageDown), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Char('g')), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Char('G')), KeyAction::Nothing);
+        assert_eq!(with_global_help(KeyCode::Char('m')), KeyAction::Nothing);
         assert_eq!(with_global_help(KeyCode::Esc), KeyAction::CloseModal);
         assert_eq!(with_global_help(KeyCode::Char('q')), KeyAction::Quit);
     }
@@ -1853,6 +1922,12 @@ mod tests {
         let none = &Modal::None;
         assert_eq!(on('Q', ActiveTab::Home, none), KeyAction::Quit);
         assert_eq!(on('T', ActiveTab::Home, none), KeyAction::OpenThemePicker);
+        // ROCMAI-405: the mouse-capture toggle must be just as Caps-Lock-safe
+        // as every other global letter hotkey here.
+        assert_eq!(
+            on('M', ActiveTab::Home, none),
+            KeyAction::ToggleMouseCapture
+        );
         assert_eq!(on('J', ActiveTab::Home, none), KeyAction::Move(1));
         assert_eq!(on('K', ActiveTab::Home, none), KeyAction::Move(-1));
         for (letter, expected) in [

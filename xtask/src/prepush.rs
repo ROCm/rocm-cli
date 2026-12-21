@@ -16,6 +16,12 @@
 //! directory ([`crate::cross_crate_reads`]). CI stays the complete gate; this
 //! only makes the local early warning cheaper.
 //!
+//! A narrowed step passes `-p` for each selected crate, and Cargo unifies
+//! features across only the packages it builds. A dependency can therefore get
+//! a different feature set than in a `--workspace` build (compare
+//! `cargo tree -e features -i <crate>` with `-p <member>` and with
+//! `--workspace`), so a narrowed pass can differ from the whole workspace's.
+//!
 //! **Fail safe.** Whenever the affected set cannot be determined (`git diff`
 //! fails because the base is not fetched, `cargo metadata` fails, the range lists
 //! no changed files at all, ...) the step runs over the whole workspace, as it

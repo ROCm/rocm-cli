@@ -70,7 +70,7 @@ const SERVICE_PORT: u16 = 58_921;
 /// `version` is the SDK version the manifest records (`PLANTED_VERSION` unless a
 /// scenario is about one version). Returns the install_root so a scenario can
 /// assert the folder's fate.
-fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
+pub(crate) fn plant_runtime(world: &E2eWorld, key: &str, family: &str, version: &str) -> PathBuf {
     assert!(
         key.chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
@@ -2552,4 +2552,78 @@ async fn text_provenance_matches_json(world: &mut E2eWorld) {
             assert_eq!(value, expected, "{key}: {name}:\n{text}\n{listing:#}");
         }
     }
+}
+
+/// A channel no install path knows, for the two commands that take one.
+const UNKNOWN_CHANNEL: &str = "bogus";
+
+#[when("the user previews an SDK install from a channel that does not exist")]
+async fn user_previews_sdk_install_from_an_unknown_channel(world: &mut E2eWorld) {
+    // `--family` and `--dry-run` keep a regression that lets the value through
+    // to a plan: the old failure came from the install path, not the parser, and
+    // nothing here may download or write.
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            UNKNOWN_CHANNEL,
+            "--family",
+            "gfx1100",
+            "--dry-run",
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[when("the user adopts an interpreter into a channel that does not exist")]
+async fn user_adopts_an_interpreter_into_an_unknown_channel(world: &mut E2eWorld) {
+    // The interpreter is a path that is not there, so a command that looked at it
+    // before the channel would fail on that instead of on the channel.
+    let python = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated root")
+        .path()
+        .join("no-such-python")
+        .to_string_lossy()
+        .into_owned();
+    let (stdout, stderr, rc) = crate::run_rocm(
+        world,
+        &[
+            "runtimes",
+            "adopt",
+            "--python",
+            &python,
+            "--channel",
+            UNKNOWN_CHANNEL,
+        ],
+    );
+    record(world, stdout, stderr, rc);
+}
+
+#[then("the CLI refuses the channel as a usage error that lists release and nightly")]
+async fn assert_unknown_channel_is_a_usage_error(world: &mut E2eWorld) {
+    let stdout = world.cli_output.clone().unwrap_or_default();
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    // clap's usage-error exit code, the one a bad `--format` already ends with.
+    assert_eq!(
+        world.cli_rc,
+        Some(2),
+        "an unknown channel is a usage error:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("invalid value '{UNKNOWN_CHANNEL}' for '--channel"))
+            && stderr.contains("For more information, try '--help'"),
+        "the refusal must name the flag and the value:\n{stderr}"
+    );
+    let accepted = stderr
+        .lines()
+        .find(|line| line.contains("possible values"))
+        .unwrap_or_else(|| panic!("the refusal lists no possible values:\n{stderr}"));
+    assert!(
+        accepted.contains("release") && accepted.contains("nightly"),
+        "the refusal must list both channels:\n{stderr}"
+    );
 }

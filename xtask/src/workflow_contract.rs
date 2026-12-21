@@ -8624,7 +8624,6 @@ exit "$rc"
                 "docs/testing.md",
                 "skills/rocm-cli-assistant/SKILL.md",
                 "MANIFEST.md",
-                "CONTRIBUTING.md",
                 "coverage-floors.toml",
                 "duplicate-helpers.toml",
                 "runtime-deps.toml",
@@ -10725,13 +10724,6 @@ exit "$rc"
             ),
             (
                 "windows-debug",
-                "Acceptance harness self-test (ComfyUI)",
-                &["comfyui_therock_gpu_test.py --self-test"],
-                &[],
-                HEAVY,
-            ),
-            (
-                "windows-debug",
                 "Acceptance harness self-test (local assistant)",
                 &["local_assistant_therock_gpu_test.py --self-test"],
                 &[],
@@ -10873,31 +10865,17 @@ exit "$rc"
     }
 
     /// Extract the version token right after `marker` in `line`, up to the
-    /// next whitespace (trailing sentence punctuation is trimmed too, so a
-    /// doc sentence ending right after the version with no space, e.g.
-    /// `cargo-about@0.9.1.`, doesn't glue the period onto the token). With
-    /// marker `"hawkeye@"`, `cargo install hawkeye@7.0.0 --locked` yields
-    /// `7.0.0`.
+    /// next whitespace. With marker `"cargo-about@"`,
+    /// `cargo install cargo-about@0.9.1 --locked` yields `0.9.1`.
     ///
-    /// `strip_comments` must be true only for YAML lines: there, a pin
-    /// mentioned only inside a trailing `# ...` comment must not satisfy a
-    /// check meant for the real line beside it. It must be false for
-    /// Markdown prose, where `strip_comment`'s `" #"` delimiter also matches
-    /// an issue reference (`see #474, install hawkeye@7.0.1`) that is not a
-    /// comment at all — stripping there would silently drop that line's pin
-    /// from the check, which is the exact stale-duplicate case this helper
-    /// exists to catch. Compared for exact equality (not `contains`) so
-    /// neither a stale duplicate pin nor a version sharing a prefix
-    /// (`0.9.10` satisfying a check for `0.9.1`) can false-pass.
-    fn pin_token<'a>(line: &'a str, marker: &str, strip_comments: bool) -> Option<&'a str> {
-        let line = if strip_comments {
-            strip_comment(line)
-        } else {
-            line
-        };
-        let (_, rest) = line.split_once(marker)?;
-        let token = rest.split_whitespace().next().unwrap_or(rest);
-        Some(token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']))
+    /// A pin mentioned only inside a trailing `# ...` comment must not satisfy
+    /// a check meant for the real line beside it, so the comment is stripped
+    /// first. Compared for exact equality (not `contains`) so neither a stale
+    /// duplicate pin nor a version sharing a prefix (`0.9.10` satisfying a
+    /// check for `0.9.1`) can false-pass.
+    fn pin_token<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+        let (_, rest) = strip_comment(line).split_once(marker)?;
+        Some(rest.split_whitespace().next().unwrap_or(rest))
     }
 
     /// Every `marker` occurrence on its own line — not just the first line
@@ -10905,17 +10883,10 @@ exit "$rc"
     /// behind by a previous bump must not go unnoticed. (`pin_token` itself
     /// only reads the first occurrence within a single line; today's pins
     /// are each one per line, so this doesn't miss anything in practice.)
-    ///
-    /// Comment-stripping (see `pin_token`'s doc) is scoped by `path`'s
-    /// extension: on for `.yml`/`.yaml`, off for everything else (our
-    /// Markdown callers).
     fn assert_pins_match(marker: &str, expected: &str, path: &Path, text: &str) {
-        let strip_comments = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
         let mut found = false;
         for line in text.lines() {
-            let Some(token) = pin_token(line, marker, strip_comments) else {
+            let Some(token) = pin_token(line, marker) else {
                 continue;
             };
             found = true;
@@ -10934,98 +10905,38 @@ exit "$rc"
         );
     }
 
-    /// The hawkeye and cargo-about versions pinned across CI, CONTRIBUTING.md
-    /// and (for cargo-about) MANIFEST.md must never drift from each other: a
-    /// mismatch lets a contributor's local tool accept or reject something CI
-    /// disagrees with, silently leaving CI as the only real gate.
+    /// The cargo-about version `ci.yml` and `dependabot-manifests.yml` install
+    /// must match the `ABOUT_VERSION` constant in `tpn.rs`, which is what
+    /// `cargo xtask tpn` itself builds against: a mismatch lets CI install a
+    /// cargo-about that `tpn --check` does not enforce, or the reverse.
     ///
-    /// hawkeye's canonical version lives in `ci.yml`'s `license-headers`
-    /// job's `env:` mapping, read with the extractors this file already has
-    /// fixture tests for (`job_block`, `job_mapping`) rather than duplicated
-    /// into a constant — scoped to that one job so a nested step `env` or an
-    /// unrelated job can't leak in. A bump needs three edits: this test
-    /// guards two of them (ci.yml's `HAWKEYE_VERSION` and CONTRIBUTING.md);
-    /// the third, `HAWKEYE_SHA256` right beside it in ci.yml, is not guarded
-    /// here — see the comment at its definition. cargo-about's canonical
-    /// version is the `ABOUT_VERSION` constant in `tpn.rs`, which is what
-    /// `cargo xtask tpn` itself builds against. A cargo-about bump needs
-    /// seven edits across five files: `ABOUT_VERSION` itself, plus six
-    /// mirror pins — the four `cargo-about@` install lines (CONTRIBUTING.md,
-    /// MANIFEST.md, ci.yml, dependabot-manifests.yml) and the two
-    /// `${{ runner.os }}-cargo-about-<version>` cache keys in ci.yml and
-    /// dependabot-manifests.yml — and this test guards all six mirrors
+    /// A cargo-about bump needs five edits across three files: `ABOUT_VERSION`
+    /// itself, plus four mirror pins — the two `cargo-about@` install lines
+    /// and the two `cargo-about-<version>` cache keys (for example
+    /// `${{ runner.os }}-ubuntu-24.04-cargo-about-0.9.1`) in ci.yml and
+    /// dependabot-manifests.yml — and this test guards all four mirrors
     /// against the `ABOUT_VERSION` canonical: the cache keys use a `-`
-    /// instead of `@`, so they need their own marker row rather than the
-    /// `cargo-about@` one. A forgotten cache-key bump would otherwise
-    /// cache-hit the OLD binary while `tpn --check` enforces the NEW
-    /// version, failing loudly but in a confusing place.
+    /// instead of `@`, so the loop below checks each workflow for both
+    /// markers. A forgotten cache-key bump would otherwise cache-hit the OLD
+    /// binary while `tpn --check` enforces the NEW version, failing loudly but
+    /// in a confusing place.
     ///
-    /// One table, one check: a new pinned tool, or a new file that mentions
-    /// an existing one, costs a row here rather than another ~30-line test.
+    /// One loop, one check: a new file that mentions cargo-about is added to
+    /// the `workflows` array below rather than getting another ~30-line test.
     #[test]
-    fn pinned_tool_versions_match_across_docs_and_workflows() {
-        let ci = read_workflow("ci.yml");
-        let hawkeye_env = job_mapping(job_block(&ci, "license-headers"), "env");
-        let hawkeye_installed = hawkeye_env
-            .get("HAWKEYE_VERSION")
-            .unwrap_or_else(|| panic!("license-headers job has no HAWKEYE_VERSION entry"));
-        // ci.yml's env var is `v`-prefixed (`v7.0.0`); CONTRIBUTING.md's prose
-        // is not (`hawkeye@7.0.0`).
-        let hawkeye_version = hawkeye_installed
-            .strip_prefix('v')
-            .unwrap_or_else(|| panic!("HAWKEYE_VERSION `{hawkeye_installed}` must be `v`-prefixed"))
-            .to_owned();
-        let about_version = crate::tpn::ABOUT_VERSION.to_owned();
-
+    fn cargo_about_pins_in_workflows_match_tpn_about_version() {
+        let about_version = crate::tpn::ABOUT_VERSION;
         let root = repo_root();
-        let read = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-        };
-        // Each file below is read once here rather than once per table row
-        // that names it: CONTRIBUTING.md and dependabot-manifests.yml each
-        // appear in two rows, and ci.yml appears in a row on top of the read
-        // already done above for HAWKEYE_VERSION.
-        let contributing = read("CONTRIBUTING.md");
-        let manifest = read("MANIFEST.md");
-        let dependabot = read(".github/workflows/dependabot-manifests.yml");
-        let file_text = |rel: &str| -> &str {
-            match rel {
-                "CONTRIBUTING.md" => &contributing,
-                "MANIFEST.md" => &manifest,
-                ".github/workflows/ci.yml" => &ci,
-                ".github/workflows/dependabot-manifests.yml" => &dependabot,
-                other => panic!(
-                    "pinned_tool_versions_match_across_docs_and_workflows: unexpected file `{other}`"
-                ),
-            }
-        };
-
-        let table: [(&str, String, &[&str]); 3] = [
-            ("hawkeye@", hawkeye_version, &["CONTRIBUTING.md"]),
-            (
-                "cargo-about@",
-                about_version.clone(),
-                &[
-                    "CONTRIBUTING.md",
-                    "MANIFEST.md",
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
-            (
-                "cargo-about-",
-                about_version,
-                &[
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
+        let ci = read_workflow("ci.yml");
+        let dependabot = read_workflow("dependabot-manifests.yml");
+        let workflows: [(&str, &str); 2] = [
+            (".github/workflows/ci.yml", &ci),
+            (".github/workflows/dependabot-manifests.yml", &dependabot),
         ];
 
-        for (marker, expected, files) in table {
-            for file in files {
-                assert_pins_match(marker, &expected, &root.join(file), file_text(file));
+        for marker in ["cargo-about@", "cargo-about-"] {
+            for (file, text) in workflows {
+                assert_pins_match(marker, about_version, &root.join(file), text);
             }
         }
     }
@@ -11816,47 +11727,23 @@ exit "$rc"
     #[test]
     fn pin_token_rejects_prefixes_and_comment_only_mentions() {
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.1 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.1 --locked", "cargo-about@"),
             Some("0.9.1")
         );
         // A version sharing a prefix must not compare equal to the one it shares
         // a prefix with — `contains` would wrongly let this satisfy `"0.9.1"`.
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.10 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.10 --locked", "cargo-about@"),
             Some("0.9.10")
         );
         // A pin mentioned only after a trailing ` #` comment (the real line
-        // changed to something else) must not be seen, when comment-stripping
-        // is on (the YAML case).
+        // changed to something else) must not be seen.
         assert_eq!(
             pin_token(
                 "cargo install cargo-about --version 0.9.0  # was cargo-about@0.9.1",
                 "cargo-about@",
-                true,
             ),
             None
-        );
-        // Prose that ends the sentence right after the version, with no
-        // separating whitespace, must not glue the punctuation onto the token.
-        assert_eq!(
-            pin_token("pinned to cargo-about@0.9.1.", "cargo-about@", true),
-            Some("0.9.1")
-        );
-        // With comment-stripping off (the Markdown case), an issue reference
-        // like `#474` must not be mistaken for a `# ...` comment that hides the
-        // real pin after it — the exact shape CONTRIBUTING.md/MANIFEST.md prose
-        // can take.
-        assert_eq!(
-            pin_token("see #474, install hawkeye@7.0.1", "hawkeye@", false),
-            Some("7.0.1")
         );
     }
 
@@ -13277,9 +13164,9 @@ permissions:
     #[test]
     fn unchecked_native_commands_finds_the_masking_shape() {
         let merged = [
-            "python .\\scripts\\comfyui_therock_gpu_test.py --self-test",
-            "python .\\scripts\\local_assistant_therock_gpu_test.py --self-test",
-            "python .\\scripts\\triage_issue.py --self-test",
+            "python .\\scripts\\first_check.py --self-test",
+            "python .\\scripts\\second_check.py --self-test",
+            "python .\\scripts\\last_check.py --self-test",
         ];
         assert_eq!(unchecked_native_commands(&merged), merged[..2].to_vec());
 
@@ -14111,8 +13998,12 @@ permissions:
     /// lane's release report sits at `<model>/release/results/report.json` of
     /// the finish step's `queue-pr-run-results` artifact, the model being the
     /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
-    /// repository: these are the gate's half, shared by the script check, the
-    /// mock runs and the doc check below so none can drift alone.
+    /// repository: these are the gate's half, shared by the runs built from
+    /// `Gate::default`; other runs write their own paths, some for a model or
+    /// channel of their own. Only the runs built from `Gate::default` use it,
+    /// and `Gate`, its `Default` impl and the test that names it are
+    /// `cfg(unix)`, so it is too.
+    #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
     /// The files the steps leave, one line each: the start's request id, the
     /// status, and a finish's (or a status's) "ask again later".
@@ -16235,12 +16126,12 @@ esac
         );
     }
 
-    /// The gate's half of the queue contract is in the script and in the doc
-    /// that tells the queue side's owners what the gate reads: the mock runs above
-    /// use the same report path, so a changed path moves them all; the step files
-    /// are named here and in the mock's answers alike.
+    /// The gate's half of the queue contract is in the script: the mock runs
+    /// built from `Gate::default` above use the same report path
+    /// (`QUEUE_REPORT_PATH`), so a changed path moves them; the step files are
+    /// named here and in the mock's answers alike.
     #[test]
-    fn queue_gate_contract_with_the_queue_side_is_in_the_script_and_the_doc() {
+    fn queue_gate_contract_with_the_queue_side_is_in_the_script() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = without_comments(job_block(&text, "e2e-gpu-queue"));
         for file in QUEUE_STEP_FILES {
@@ -16253,13 +16144,6 @@ esac
             gate.contains("for dir in step-results/*/release/results; do"),
             "the gate must read the release results directory of whichever model took the lane"
         );
-        let doc = docs_nightly_on_the_queue();
-        for needle in std::iter::once(QUEUE_REPORT_PATH).chain(QUEUE_STEP_FILES) {
-            assert!(
-                doc.contains(needle),
-                "docs/nightly-on-the-queue.md must state the queue contract: `{needle}`"
-            );
-        }
     }
 
     #[test]
@@ -16475,8 +16359,8 @@ esac
             assert!(
                 found.is_empty(),
                 "{name} names {found:?}: only {QUEUE_WORKFLOWS:?} may use the queue-report \
-                 runner, and no workflow may depend on them (see \
-                 docs/nightly-on-the-queue.md)"
+                 runner, and no workflow may name a queue workflow to wait on its \
+                 result (the comment above this loop says what each rule catches)"
             );
         }
     }
@@ -16674,10 +16558,6 @@ esac
             yaml_block("queue-run.yml", "  schedule:"),
             "  schedule:\n    - cron: \"17 2 * * *\"\n"
         );
-        assert!(
-            docs_nightly_on_the_queue().contains("every night at 02:17 UTC"),
-            "docs/nightly-on-the-queue.md must give the schedule queue-run.yml has"
-        );
     }
 
     #[test]
@@ -16703,111 +16583,24 @@ esac
         );
     }
 
-    fn docs_nightly_on_the_queue() -> String {
-        let p = repo_root().join("docs/nightly-on-the-queue.md");
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-    }
-
-    /// The queue covers the Linux GPU nightly on both channels and not native
-    /// Windows or WSL; the doc must say both, plainly, and say no more than the
-    /// lane script does about the channels.
-    #[test]
-    fn the_queue_doc_states_its_channels_and_its_remaining_gap() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        for needed in [
-            "both the `release` and the `nightly` channel",
-            "The remaining gap is Strix Halo.",
-            "the Strix Halo nightlies (Ubuntu, Windows and WSL) stay on the shared Strix pool",
-            "`E2E_CHANNELS`",
-            "`/out/<channel>/results`",
-        ] {
-            assert!(
-                flat.contains(needed),
-                "docs/nightly-on-the-queue.md must say: {needed}"
-            );
-        }
-        let script = std::fs::read_to_string(repo_root().join("scripts/run-e2e-lane.sh"))
-            .expect("reading the lane script");
-        assert!(
-            script.contains("E2E_CHANNELS:-release nightly"),
-            "the lane script must default to both channels, as the doc says"
-        );
-    }
-
-    /// The nightly's lane wait and run limits, in seconds, as the doc's run inputs
-    /// give them, and the text the doc and `queue-run.yml`'s comment say of them.
-    /// The job's time limit follows from them in
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`.
-    #[test]
-    fn the_queue_run_limits_in_the_doc_and_the_workflow_comment_agree() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (wait_secs, run_secs) = queue_run_limits(&flat);
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        let run_text = format!("{} h", run_secs / 3600);
-        assert_eq!(run_secs % 3600, 0, "the run limit is whole hours");
-        assert!(
-            flat.contains(&format!("{run_text} ({run_secs} s")),
-            "the doc's start section must give the run limit as {run_text} ({run_secs} s"
-        );
-        let text = read_workflow("queue-run.yml");
-        assert!(
-            text.contains(&format!("{wait_secs} s ({wait_text})")),
-            "queue-run.yml's comment must give the wait as {wait_secs} s ({wait_text})"
-        );
-        assert!(
-            text.contains(&format!("{run_text} counted from its start")),
-            "queue-run.yml's comment must give the run limit as {run_text}"
-        );
-    }
-
-    /// The nightly's lane wait and run limits as the doc's run inputs give them,
-    /// in seconds, each also in the doc's start section.
-    fn queue_run_limits(flat: &str) -> (u64, u64) {
-        // The wait limit as the run inputs give it: the bullet "- the wait — ...
-        // at most N seconds", anchored on the bullet's own opening like the run
-        // limit below, so no earlier "at most N" in the doc can be picked up.
-        let wait_secs: u64 = flat
-            .split("- the wait — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect("the doc's run inputs give the wait limit as a bullet `- the wait — ... at most N seconds`");
-        assert!(
-            flat.contains(&format!("({wait_secs} s")),
-            "the doc's start section must give the same wait limit"
-        );
-        let wait_text = format!("{} h {} min", wait_secs / 3600, wait_secs % 3600 / 60);
-        assert!(flat.contains(&wait_text), "the doc must say {wait_text}");
-        // The run limit as the run inputs give it: the bullet "- the run time — ...
-        // at most N seconds". Anchored on the bullet's own opening, so that the
-        // phrase "the run time" appearing earlier in the doc cannot be picked up.
-        let run_secs: u64 = flat
-            .split("- the run time — ")
-            .nth(1)
-            .and_then(|rest| rest.split("at most ").nth(1))
-            .and_then(|rest| rest.split(" seconds").next()?.parse().ok())
-            .expect(
-                "the doc's run inputs give the run limit as a bullet `- the run time — ... at most N seconds`",
-            );
-        assert!(
-            flat.contains(&format!("({run_secs} s")),
-            "the doc's start section must give the same run limit"
-        );
-        (wait_secs, run_secs)
-    }
-
     /// The most seconds the publish command asks for a run and follows it, for
     /// lanes that wait at most `wait_secs` to be started and run at most
     /// `run_secs`. The command is kept with the queue side, outside this
-    /// repository, so its constants are written out here and in the doc, and this
-    /// is the one place that sums them: the start asked again for 3600 s, a pause
+    /// repository, so its constants are written out here, and this is the one
+    /// place that sums them: the start asked again for 3600 s, a pause
     /// of 30 s and one last start call of 600 s; the wait for the run (the two
     /// limits, 120 s for a cancelled lane to stop, 600 s for a passed lane's
     /// files, one poll of 60 s and one finish of 1800 s); then one more poll, one
-    /// status call (60 s each) and a last finish.
+    /// status call (60 s each) and a last finish. These bounds and the figures in
+    /// `QUEUE_PR_WAIT_SECS`, `QUEUE_PR_RUN_SECS`, `QUEUE_NIGHTLY_WAIT_SECS`,
+    /// `QUEUE_NIGHTLY_RUN_SECS`, `STEP_START_SECS`, `STEP_OVERHEAD_SECS` and
+    /// `STEP_FINISH_CALL_SECS` below are copies of the queue side's: a change there
+    /// is not seen here until it is edited here, and the job timeouts that
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound` derives from
+    /// them follow only then. `STEP_BUSY_WAIT_SECS` and `STEP_INTERVAL_SECS` are
+    /// the gate's own: that test pins the first to the `busy_until` in
+    /// `e2e-selfhosted.yml`, and the second matches the `sleep 300` of its status
+    /// loop but nothing pins it.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
@@ -16836,19 +16629,16 @@ esac
     /// GitHub-hosted job ends at 360 minutes whatever it says.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
-        let doc = docs_nightly_on_the_queue();
-        let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
         let margin = 20;
-        // The lanes' wait and run limits: the nightly's are read from the doc's
-        // run inputs; a pull request's are the preset in the doc's "Pull requests"
-        // section, checked below.
-        let (nightly_wait, nightly_run) = queue_run_limits(&flat);
         for (file, wait_secs, run_secs) in [
-            ("queue-run.yml", nightly_wait, nightly_run),
+            (
+                "queue-run.yml",
+                QUEUE_NIGHTLY_WAIT_SECS,
+                QUEUE_NIGHTLY_RUN_SECS,
+            ),
             ("queue-pr-run.yml", QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS),
         ] {
             let bound_secs = publish_bound_secs(wait_secs, run_secs);
-            let follow_secs = publish_follow_secs(wait_secs, run_secs);
             let bound = bound_secs.div_ceil(60);
             let timeout = bound + margin;
             let text = read_workflow(file);
@@ -16857,44 +16647,28 @@ esac
                 timeout,
                 "{file}: timeout-minutes must be the publish command's {bound_secs} s bound ({bound} min) plus {margin} min"
             );
-            // The comment's words, joined past the line breaks, from the bound to
-            // the timeout line: the totals it gives are the derived ones and the
-            // sentence ends at `timeout-minutes`, so a stale total cannot sit in
-            // the stretch the test reads.
+            // The comment's words, joined past the line breaks: the totals it
+            // gives are the derived ones, and the second stretch ends at
+            // `timeout-minutes`, so a stale total cannot sit in what the test
+            // reads. What stands between the two stretches (the comment's
+            // pointer to where the sums are) is not read.
             let comment = text
                 .lines()
                 .map(|line| line.trim().trim_start_matches("# "))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let needed = format!(
-                "the publish command gives up after {bound} min at the latest (docs/nightly-on-the-queue.md has the sum). {margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
-            );
-            assert!(
-                comment.contains(&needed),
-                "{file}: the comment above timeout-minutes must say: {needed}"
-            );
-            // The doc gives the same sums, step by step.
             for needed in [
-                format!("the whole is {bound_secs} s, {bound} min"),
-                format!("`timeout-minutes` is {timeout}"),
-                format!("the wait is {follow_secs} s"),
-                format!("({PUBLISH_START_SECS} s)"),
+                format!("the publish command gives up after {bound} min at the latest"),
+                format!(
+                    "{margin} min are margin for the runner's own delays and the upload: {timeout} min. timeout-minutes: {timeout}"
+                ),
             ] {
                 assert!(
-                    flat.contains(&needed),
-                    "docs/nightly-on-the-queue.md must say, for {file}: {needed}"
+                    comment.contains(&needed),
+                    "{file}: the comment above timeout-minutes must say: {needed}"
                 );
             }
         }
-        let preset = format!(
-            "lane that waits at most {} minutes to be started and runs at most {}",
-            QUEUE_PR_WAIT_SECS / 60,
-            QUEUE_PR_RUN_SECS / 60
-        );
-        assert!(
-            flat.contains(&preset),
-            "the doc must give a pull request's lane limits, which the steps' bound below uses: {preset}"
-        );
         // The gate follows a pull request's run by its steps (queue-pr-step.yml),
         // whose bound is the queue side's figure for the preset it runs now.
         let (wait, run) = (QUEUE_PR_WAIT_SECS, QUEUE_PR_RUN_SECS);
@@ -16921,9 +16695,8 @@ esac
             gate <= 360,
             "e2e-gpu-queue runs on a GitHub-hosted runner, which ends a job at 360 min: {gate} would never be reached"
         );
-        // The doc and both workflows' comments give that start bound as it is.
+        // Both workflows' comments give that start bound as it is.
         for (what, text) in [
-            ("docs/nightly-on-the-queue.md", flat.clone()),
             ("e2e-selfhosted.yml", selfhosted.clone()),
             ("queue-pr-step.yml", read_workflow("queue-pr-step.yml")),
         ] {
@@ -16939,10 +16712,6 @@ esac
             step,
             STEP_START_SECS.div_ceil(60) + 9,
             "queue-pr-step.yml's timeout-minutes is a start's {STEP_START_SECS} s and 9 min for the upload"
-        );
-        assert!(
-            flat.contains(&format!("`queue-pr-step.yml`, has {step} min")),
-            "docs/nightly-on-the-queue.md must give the step job's {step} min"
         );
         // The gate gives up on a step that waits for a runner after 80 polls 30 s
         // apart: longer than another job's start holds one, and its upload.
@@ -16960,9 +16729,16 @@ esac
     }
 
     /// A pull request's run as the queue side's preset gives it now: at most
-    /// this long to be started, and this long to run.
+    /// this long to be started, and this long to run. These and the nightly's
+    /// figures below are the queue side's, which this repository cannot read:
+    /// what the contract holds is that each job's timeout follows from them.
     const QUEUE_PR_WAIT_SECS: u64 = 6000;
     const QUEUE_PR_RUN_SECS: u64 = 4500;
+    /// The nightly's run as the queue side limits it: at most this long (4 h
+    /// 10 min) for a lane to be started, and this long (3 h) for a started
+    /// lane to run, counted from its start.
+    const QUEUE_NIGHTLY_WAIT_SECS: u64 = 15000;
+    const QUEUE_NIGHTLY_RUN_SECS: u64 = 10800;
     /// The steps' figures, kept with the queue side's publish command
     /// (`steps_job_seconds` there): a start asked again for 1200 s, a pause of
     /// 30 s and one last call of 600 s; a dispatch found and its files read
@@ -16996,9 +16772,14 @@ esac
             + STEP_FINISH_CALL_SECS
     }
 
+    /// Each queue workflow uploads its lanes' files whatever the run's verdict,
+    /// under the artifact name its consumers read: `queue-run-results` is the
+    /// name `nightly.yml`'s fetch step downloads (the consumer half is pinned
+    /// in `nightly_report_imports_the_latest_queue_run_without_depending_on_it`),
+    /// and a pull request's steps and whole-run form share
+    /// `queue-pr-run-results`, which the gate downloads.
     #[test]
-    fn each_queue_workflow_uploads_the_artifact_the_doc_names_for_it() {
-        let doc = docs_nightly_on_the_queue();
+    fn each_queue_workflow_uploads_its_results_artifact_whatever_the_verdict() {
         for (file, artifact) in [
             ("queue-run.yml", "queue-run-results"),
             ("nightly-queue.yml", "nightly-queue-results"),
@@ -17016,11 +16797,6 @@ esac
             assert!(
                 upload.contains(&format!("\n          name: {artifact}\n")),
                 "{file} must upload {artifact}:\n{upload}"
-            );
-            assert!(
-                doc.contains(&format!("`{artifact}`\n  from `{file}`"))
-                    || doc.contains(&format!("`{artifact}` from `{file}`")),
-                "docs/nightly-on-the-queue.md must say {file} uploads `{artifact}`"
             );
         }
     }

@@ -108,12 +108,8 @@ runs:
             - 'docs/**'
             - 'skills/**'
             # clippy runs `cargo xtask manifest --check` against this file;
-            # pinned_tool_versions_match_across_docs_and_workflows (xtask)
-            # also reads its cargo-about pin.
+            # manifest_downloads_contract (xtask) also reads it.
             - 'MANIFEST.md'
-            # Carries the hawkeye and cargo-about pins that the same test
-            # reads.
-            - 'CONTRIBUTING.md'
             # The committed per-crate coverage floors. Listed so that lowering
             # a floor re-runs the gate that floor controls.
             - 'coverage-floors.toml'

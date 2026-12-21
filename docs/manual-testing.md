@@ -265,10 +265,12 @@ Expected result:
   verdict and a `python_note:` line saying an update would use `uv` to install
   the managed Python, which the check did not do. Afterwards the data folder has
   no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check still
-  resolves the package versions with `uv` and can fetch the managed `uv` into the
-  data folder, though never a Python. `rocm update --apply` on the same host does
-  prepare the Python, since the install needs it.
+  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
+  package versions only with a `uv` that is already there. With none, the startup
+  check never fetches one: it records a "needs uv" error and no `uv` appears in
+  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
+  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
+  the same host does prepare the Python, since the install needs it.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -581,7 +583,7 @@ Expected result:
   and `rocm services list` gains it once the server is up. After
   `rocm services restart`, the version is cleared and the next `rocm` command that
   reads the server (`rocm services list`) adopts the new process's, so the dashboard
-  can show none until then. The scenario `serve-89` in
+  can show none until then. The scenario `serve-91` in
   [model_serving.feature](../tests/e2e-cucumber/features/model_serving.feature)
   covers the services-list row from a planted record, and each hop has a unit test:
   the engine's pin read (`backend_rocm_version` in
@@ -615,11 +617,21 @@ process is still up, the message names `rocm logs --service <service-id>` and
 `rocm services stop <service-id> --yes`, and `rocm services` still lists the
 server.
 
-If the llama.cpp server exits at start with an access violation (`0xC0000005`
-in `MSVCP140.dll`), the Visual C++ runtime on the machine is probably older than
-14.40. Run `rocm diagnose` and expect `fix-21-msvc-redist-outdated`. `rocm fix
-fix-21-msvc-redist-outdated` prints the update plan and changes nothing. After
-the update, restart Lemonade and repeat the serve command above.
+A llama.cpp backend that dies at start with an access violation (`0xC0000005`
+in `MSVCP140.dll`, from a Visual C++ runtime older than 14.40) no longer reaches
+a running server at all. `rocm engines install lemonade` and `rocm serve`
+test-run the backend with `--version` and `--list-devices` before trusting it,
+so the refusal arrives in seconds, naming the binary, the exit code in decimal
+and hexadecimal (or, on a Linux host where a signal killed the backend, the
+signal, which is what there is instead of an exit code), and
+`rocm fix fix-27-llamacpp-backend-crash` — whose Windows step is
+`fix-21-msvc-redist-outdated`, which prints the update plan and changes nothing.
+After the update, repeat the serve command above. A backend that starts but
+lists no GPU device is refused with a different message and no fix id, pointing
+at `rocm examine` and `rocm diagnose`. To get past either refusal on a host
+where it is wrong, set `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` (any value,
+the empty string included); the old behaviour returns with it — a readiness
+wait that runs out minutes later with no exit code anywhere.
 
 That server is in the background — `rocm serve` returns to the shell once it is
 ready — so stop it before continuing, or it keeps the GPU and port 11435:
@@ -1092,10 +1104,10 @@ Expected result:
   pointer, and the record shows `stopped`. A vLLM engine that logs a fatal error
   during startup (the lines are listed in
   [docs/vllm.md](vllm.md#fatal-engine-errors-during-startup)) gives up within seconds
-  of that line, not at the timeout, but `--wait` checks that the server is still
-  running only between its 45-second readiness passes, so the failure can arrive up
-  to about 45 seconds after the line. It names that log line instead of advising a
-  longer timeout.
+  of that line, not at the timeout, tears down its server and records the
+  failure. `--wait` checks that the server is still running on every poll, so
+  it notices on its next poll rather than up to a further readiness pass. It
+  names that log line instead of advising a longer timeout.
   A `--wait` on a server an earlier `rocm serve` launched names no cause when it dies
   and keeps the readiness-timeout advice.
   When the deployment summary is printed for such a launch, its heading and `status` row
@@ -2454,14 +2466,23 @@ Expected result:
 Interrupting the code swap itself is hard to time by hand; the unit test
 `interrupted_swap_converges_when_run_again` stops it at every step instead.
 
-For the stricter developer GPU test:
+For the stricter developer GPU test, run the nightly scenario `comfyui-24` from
+a source checkout on a host with an AMD GPU:
 
 ```powershell
-python scripts\comfyui_therock_gpu_test.py
+$env:E2E_INCLUDE_NIGHTLY = "1"
+cargo xtask e2e -- -n comfyui-24
 ```
 
-This test may download a small checkpoint and submit a cat image workflow
-through the ComfyUI HTTP API.
+The scenario works in a ROCm CLI state folder of its own, so it leaves your
+installed runtimes and ComfyUI alone; only the system packages that
+`rocm install sdk` itself may add are shared with the host. It installs a
+managed ROCm runtime and ComfyUI there, downloads a small checkpoint of about 2 GiB, starts ComfyUI,
+checks that it runs on the AMD GPU and not the CPU, and has it draw a picture
+through the ComfyUI HTTP API. The picture is saved under the results folder of
+`tests/e2e-cucumber`. A normal `cargo xtask e2e` run skips it. Name it with
+`-n` only on a GPU host: a name selection bypasses the gates that skip it
+elsewhere.
 
 ## 9. Optional Cloud Provider Key
 
@@ -2800,18 +2821,14 @@ Linux or WSL with `bubblewrap` installed, and `isolation: native_restricted` on
 native Windows. The `install_sdk` call fails and names `--allow-mutation`, which
 only an explicit user approval may add.
 
-Known defect: anything in `rocmd` that captures `rocm`'s output through
-`run_rocm_capture_with_env` (every MCP tool that runs a `rocm` command, the
-`examine` call above among them, the `sandbox-run` tools `check_updates` and
-`driver_plan`, and the watchers that run them under a standalone `rocmd run`)
-fails with `unrecognized subcommand` from any `rocmd`
-outside a cargo `deps/` folder, the release bundle and `target/release/`
-included. Both commands still exit 0: `mcp-call` with the error inside an
-`isError: true` result, `sandbox-run` with `"ok": true`, `output.status` set to
-`"error"` and the message in `output.stderr`. `daemon_binary_path` in
-[binary_paths.rs](../crates/rocm-core/src/binary_paths.rs), which that capture
-spawns, finds the sibling `rocm` only inside `deps/` and otherwise runs `rocmd`
-itself. Until that is fixed, expect this failure rather than a result.
+The `examine` call answers with the full report: `isError` is `false` and the
+text has a `driver_status:` line. `rocmd` runs the `rocm` installed beside it
+for this and for every other tool that runs a `rocm` command, so it needs both
+binaries in one folder (the release bundle and `target/release/` have them).
+With no `rocm` beside it the call exits with an error that names the file it
+looked for. The scenario `examine-85` in
+[examine.feature](../tests/e2e-cucumber/features/examine.feature) covers the
+`examine` call.
 
 ## 13. Context-Size Estimate for a GGUF Model
 
