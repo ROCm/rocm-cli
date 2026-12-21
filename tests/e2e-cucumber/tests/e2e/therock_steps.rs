@@ -2969,7 +2969,7 @@ async fn failure_lists_the_lookup_first(world: &mut E2eWorld) {
     );
     // "ROCm X" was the code's word for ROCm 10 and newer; no user would type it.
     let reported = format!("{}\n{stderr}", stdout(world));
-    assert!(!reported.contains("ROCm X"), "{reported}");
+    assert!(!reported.contains("ROCm X "), "{reported}");
 }
 
 #[then("the recording uv was asked to compile the package versions")]

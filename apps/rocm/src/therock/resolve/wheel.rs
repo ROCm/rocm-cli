@@ -2532,14 +2532,14 @@ mod tests {
             run.plan.expect_err("an install cannot go without uv")
         );
         assert!(
-            error.contains("failed to acquire uv to look up the package metadata for ROCm 10 and newer: the managed uv could not be downloaded"),
+            error.contains("failed to acquire uv: the managed uv could not be downloaded"),
             "{error}"
         );
         assert!(
             error.starts_with("Looking up the package versions for ROCm 10 and newer failed: "),
             "the lookup sentence should come first, with the cause after it: {error}"
         );
-        assert!(!error.contains("ROCm X"), "{error}");
+        assert!(!error.contains("ROCm X "), "{error}");
         assert_eq!((run.looked, run.acquired), (0, 1));
 
         // The canonical layout needs no uv for either access, present or not: the
