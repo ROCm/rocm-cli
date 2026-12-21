@@ -30,8 +30,8 @@
 //! and the entry-resolution helpers behind it). `uninstall.rs` calls into it
 //! for `PlanAudience`/`UninstallOptions`/`UninstallPlan`/`UninstallPlanEntry`/
 //! `PlannedAs`/`build_uninstall_plan`/`confirm_uninstall`/`entry_path`/
-//! `is_rocm_install_entry_name`/`measure_plan_sizes_with_spinner`/`recorded_location`/
-//! `remove_path`/`render_uninstall_plan`; `storage.rs` calls into it for
+//! `is_rocm_install_entry_name`/`measure_plan_sizes_with_spinner`/`remove_path`/
+//! `render_uninstall_plan`; `storage.rs` calls into it for
 //! `UninstallPlan`/`UninstallPlanEntry`/`confirm_proceeding_with`; `runtimes_cmd.rs`
 //! calls into it for `confirm_uninstall` (the same `[y/N]` prompt, reused for
 //! `rocm runtimes uninstall`); `chat/mcp_bridge.rs` calls into it for

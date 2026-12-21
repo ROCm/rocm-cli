@@ -5,8 +5,6 @@
 //! Entries spelled through a planned link, which stop resolving once the link is
 //! unlinked: where the review recorded one really is (`recorded_location`), and
 //! setting one aside from the plan (`leave_entries_behind_planned_links`).
-//! `uninstall_plan.rs` calls the second from `finish_actions`, and `uninstall.rs`
-//! reads the first to report what became of the entry.
 
 use std::path::PathBuf;
 
