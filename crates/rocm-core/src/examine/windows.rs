@@ -7,8 +7,9 @@
 
 use super::linux_gpus::{apu_verdict_from_target, classify_amd_marketing_name, gfx_is_apu_family};
 use super::{Examination, Gpu};
+use crate::command_capture::CommandCapture;
 use crate::host_gpu::{AdapterVendor, VideoControllerAdapter, WindowsVideoRead};
-use crate::probe_exec::{MEDIUM, reported_rc, run};
+use crate::probe_exec::{MEDIUM, ended_phrase, reported_rc, run};
 use std::path::Path;
 use std::time::Duration;
 
@@ -121,15 +122,38 @@ fn probe_hipinfo_with(e: &mut Examination, hipinfo: &Path, timeout: Duration) {
     if hipinfo.is_file() {
         e.hipinfo_present = true;
         let capture = run(&hipinfo.to_string_lossy(), &[], timeout);
-        if capture.succeeded() {
-            e.hipinfo_status = "ok".to_owned();
-            fill_unidentified_gpus_from_hipinfo(&mut e.gpus, &capture.stdout);
-        } else {
-            e.hipinfo_status = format!("error rc={}", reported_rc(capture.outcome));
-        }
+        apply_hipinfo_capture(e, &capture, timeout);
     } else {
         e.hipinfo_present = false;
         e.hipinfo_status = "missing".to_owned();
+    }
+}
+
+/// Fold one finished `hipInfo.exe` run into the examination, split from the
+/// process launch so a test can hand it an ending the real executor cannot be made
+/// to produce on demand.
+fn apply_hipinfo_capture(e: &mut Examination, capture: &CommandCapture, timeout: Duration) {
+    if capture.succeeded() {
+        e.hipinfo_status = "ok".to_owned();
+        // The architectures it did list are used; the shortfall is a note and not
+        // a failure, because an entry would grade the whole examination `degraded`
+        // on a host whose list was in fact complete.
+        if let Some(why) = capture.incomplete_output_note() {
+            e.notes.push(format!(
+                "hipInfo.exe output may be incomplete ({why}); a GPU architecture may be missing from its list"
+            ));
+        }
+        fill_unidentified_gpus_from_hipinfo(&mut e.gpus, &capture.stdout);
+    } else if capture.outcome.ran_out_of_time() {
+        // Its own status and a failure: `error rc=124` named an exit code the run
+        // never had, and the run gave no architecture to use.
+        e.hipinfo_status = "timed-out".to_owned();
+        e.probe_failures.push(format!(
+            "{}; GPU architectures not read from it",
+            ended_phrase("hipInfo.exe", capture.outcome, timeout)
+        ));
+    } else {
+        e.hipinfo_status = format!("error rc={}", reported_rc(capture.outcome));
     }
 }
 
@@ -243,7 +267,20 @@ fn probe_msvc_redist_version_with(
 ) {
     let capture = run(program, &["-NoProfile", "-Command", script], timeout);
     if capture.succeeded() {
+        if let Some(why) = capture.incomplete_output_note() {
+            e.notes.push(format!(
+                "PowerShell output may be incomplete ({why}); the oldest runtime version may not have been read"
+            ));
+        }
         e.msvc_redist_version = oldest_runtime_version(&capture.stdout);
+    } else if capture.outcome.ran_out_of_time() {
+        // A note and not a `probe_failures` entry: the version is one fact the
+        // examination reads as unknown when it is empty, and an entry would grade
+        // the whole examination `degraded` for it.
+        e.notes.push(format!(
+            "{}; the runtime version was not read",
+            ended_phrase("PowerShell", capture.outcome, timeout)
+        ));
     }
 }
 
@@ -848,18 +885,48 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
-    fn hipinfo_that_exits_zero_with_a_writer_left_behind_reads_as_ok_with_no_note() {
+    fn hipinfo_that_exits_zero_with_a_writer_left_behind_is_ok_with_a_note() {
         let e = hipinfo(&Ending::PrintsThenExitsLeavingAWriter);
         assert_eq!(e.hipinfo_status, "ok");
+        assert!(
+            e.probe_failures.is_empty(),
+            "a list that may be short is not a failure: {:?}",
+            e.probe_failures
+        );
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("hipInfo.exe output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn hipinfo_that_times_out_says_so_in_its_status_and_as_a_failure() {
+        let e = hipinfo(&Ending::PrintsThenHangs);
+        assert_eq!(e.hipinfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["hipInfo.exe timed out after 1 s; GPU architectures not read from it"]
+        );
         assert!(e.notes.is_empty(), "{:?}", e.notes);
     }
 
     #[test]
-    fn hipinfo_that_times_out_reads_as_an_error_code_it_never_had() {
-        let e = hipinfo(&Ending::PrintsThenHangs);
-        assert_eq!(e.hipinfo_status, "error rc=124");
-        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
-        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    fn hipinfo_whose_wait_failed_reads_as_a_timeout_not_as_error_rc_124() {
+        let (_dir, program) = plant_stand_in(&Ending::PrintsThenExits(0), HIPINFO_TEXT);
+        let mut e = Examination::default();
+        // The executor cannot be made to fail a wait on demand, so the outcome is
+        // the one `ran_out_of_time` counts with a timeout, set on a real capture.
+        let mut capture = run(&program, &[], LIMIT);
+        capture.outcome = crate::command_capture::CommandOutcome::WaitFailed;
+        apply_hipinfo_capture(&mut e, &capture, LIMIT);
+        assert_eq!(e.hipinfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["hipInfo.exe could not be waited for; GPU architectures not read from it"]
+        );
     }
 
     #[test]
@@ -883,17 +950,31 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
-    fn runtime_version_with_a_writer_left_behind_is_read_with_no_note() {
+    fn runtime_version_with_a_writer_left_behind_is_read_with_a_note() {
         let e = msvc_version(&Ending::PrintsThenExitsLeavingAWriter);
         assert_eq!(e.msvc_redist_version, RUNTIME_VERSION);
-        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("PowerShell output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
     }
 
     #[test]
-    fn runtime_version_from_a_powershell_that_times_out_stays_unset_and_says_nothing() {
+    fn runtime_version_from_a_powershell_that_times_out_stays_unset_and_says_so_in_a_note() {
         let e = msvc_version(&Ending::PrintsThenHangs);
         assert_eq!(e.msvc_redist_version, "");
-        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
-        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(
+            e.notes,
+            ["PowerShell timed out after 1 s; the runtime version was not read"]
+        );
+        assert!(
+            e.probe_failures.is_empty(),
+            "an unread version is not a failure: {:?}",
+            e.probe_failures
+        );
     }
 }

@@ -1631,3 +1631,16 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection succeeds without waiting for lspci to answer
     And the inspection reports that lspci timed out and not that it returned non-zero
+
+  # On WSL the examination runs `rocminfo` itself to learn whether the runtime
+  # sees a GPU. A run that hit its limit used to read as "no GPU seen", which the
+  # WSL diagnosis then blames on the Windows host driver, so the stand-in never
+  # answers and the report must leave the question open and say why. The planted
+  # WSL machine is the one `examine-35` uses, and the run lasts the probe's own
+  # limit, which is the same few seconds as `examine-121`'s.
+  @id:examine-wsl-rocminfo-that-never-answers-leaves-gpu-visibility-open @requires-os:linux
+  Scenario: examine-122 - On WSL a rocminfo that never answers leaves the question of GPU visibility open
+    Given a WSL machine whose rocminfo never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for rocminfo to answer
+    And the inspection reports that rocminfo timed out and does not say that no GPU is visible

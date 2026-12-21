@@ -9,7 +9,7 @@
 
 use super::{Examination, Gpu};
 use crate::command_capture::{CommandCapture, CommandOutcome};
-use crate::probe_exec::{MEDIUM, reported_rc, run, which};
+use crate::probe_exec::{MEDIUM, ended_phrase, reported_rc, run, which};
 use std::path::Path;
 use std::time::Duration;
 
@@ -178,16 +178,10 @@ fn probe_gpus_lspci_with(e: &mut Examination, program: &str, timeout: Duration) 
 /// that say which way it ended: a timeout is a different fact from a non-zero
 /// exit, and the entry used to call both "returned non-zero".
 fn lspci_failure_entry(outcome: CommandOutcome, timeout: Duration) -> String {
-    let how = match outcome {
-        CommandOutcome::TimedOut => format!("lspci timed out after {} s", timeout.as_secs()),
-        CommandOutcome::WaitFailed => "lspci could not be waited for".to_owned(),
-        CommandOutcome::Signaled(_) => "lspci was killed by a signal".to_owned(),
-        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
-            "lspci could not be started".to_owned()
-        }
-        CommandOutcome::Exited(_) => "lspci returned non-zero".to_owned(),
-    };
-    format!("{how}; PCI enumeration incomplete")
+    format!(
+        "{}; PCI enumeration incomplete",
+        ended_phrase("lspci", outcome, timeout)
+    )
 }
 
 /// Fold an `lspci -nn -D` listing into the GPU list, against caller-supplied
@@ -406,13 +400,10 @@ fn apply_rocminfo_capture(e: &mut Examination, capture: &CommandCapture, timeout
         // loaded'" evidence only for `not-loaded`, so that evidence is absent for
         // such a run, and the entry says the probe hung.
         e.rocminfo_status = "timed-out".to_owned();
-        let how = if capture.outcome == CommandOutcome::TimedOut {
-            format!("rocminfo timed out after {} s", timeout.as_secs())
-        } else {
-            "rocminfo could not be waited for".to_owned()
-        };
-        e.probe_failures
-            .push(format!("{how}; GPU agents not listed"));
+        e.probe_failures.push(format!(
+            "{}; GPU agents not listed",
+            ended_phrase("rocminfo", capture.outcome, timeout)
+        ));
         return;
     }
     if !capture.succeeded() {

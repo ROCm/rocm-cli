@@ -217,8 +217,8 @@ mod subprocess_runners_pair {
 
     /// What `run_utf16le` gave: how it ended and its decoded stdout.
     fn observe_utf16le(program: &str, args: &[&str], timeout: Duration) -> (Ended, String) {
-        let (outcome, stdout) = run_utf16le(program, args, timeout);
-        (ended_of(outcome), stdout)
+        let (capture, stdout) = run_utf16le(program, args, timeout);
+        (ended_of(capture.outcome), stdout)
     }
 
     /// [`optional_capture_with`] over the one spelling `program`, run for real.
