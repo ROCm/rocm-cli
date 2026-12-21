@@ -99,9 +99,7 @@ pub(crate) mod tests {
 
     /// Split a flattened YAML sequence into its items. Handles the flow form
     /// (`[a, b]`) and the block form, which [`flattened_values`] joins into
-    /// `- a - b`, so the two spellings compare equal. Surrounding quotes are
-    /// stripped from each item too, so `release/**` and `"release/**"` — both
-    /// valid, semantically identical YAML — also compare equal.
+    /// `- a - b`, so the two spellings compare equal.
     fn flattened_list_items(value: &str) -> Vec<String> {
         let value = value.trim();
         let items: Vec<String> =
@@ -1459,15 +1457,12 @@ jobs:
     /// nothing else ties the two together: reverting a nightly job to its old
     /// static labels would leave every other assertion in this file green.
     #[test]
-    fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
+    fn nightly_lanes_share_the_per_pr_runs_on_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
         let nightly = read_workflow("nightly.yml");
         for (per_pr_job, nightly_job) in [
             ("e2e-wsl", "e2e-wsl-nightly"),
             ("e2e-gpu-strix-windows", "e2e-gpu-nightly-strix-windows"),
-            // Off the PR path since the two-node PR scope, so the nightly is where
-            // this lane runs on a schedule: it must not drift back to the
-            // offline static `native` host.
             ("e2e-gpu-strix-ubuntu", "e2e-gpu-nightly-strix"),
         ] {
             let per_pr = runs_on_values(job_block(&sh, per_pr_job));
@@ -1478,8 +1473,7 @@ jobs:
             );
             assert_eq!(
                 per_pr, nightly_values,
-                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
-                 target the same pool"
+                "{nightly_job}'s runs-on must match {per_pr_job}'s exactly"
             );
         }
     }
@@ -4239,8 +4233,7 @@ jobs:
     /// ten times too high satisfied a test asserting the floor; and the search
     /// ran over the whole step, so commenting the key out — `# GPU_PREFLIGHT_
     /// MIN_FREE_GIB: 8`, which leaves the lane running at the script's 16 GiB
-    /// default — satisfied it too. That default on an APU lane is verbatim the
-    /// thing the assertion message says it prevents.
+    /// default — satisfied it too.
     ///
     /// Comment and blank lines are skipped, and only scalar `key: value`
     /// entries are returned; our workflows spell step `env:` no other way.
@@ -6644,8 +6637,11 @@ exit "$rc"
         );
     }
 
+    /// The wiki job needs the report job and runs on its result, the repository
+    /// and `main`; it has `contents: write` and downloads the consolidated
+    /// artifact.
     #[test]
-    fn nightly_publishes_the_consolidated_matrix_to_the_wiki() {
+    fn nightly_wiki_job_is_gated_on_the_report_job_and_main() {
         let nightly = read_workflow("nightly.yml");
         let publish = job_block(&nightly, "publish-e2e-wiki");
         assert_eq!(
@@ -6658,8 +6654,7 @@ exit "$rc"
             "!cancelled()",
             "needs.e2e-report-nightly.result == 'success'",
             // A failed report job is a broken nightly (a lane ran and uploaded
-            // nothing), when the grid is most worth reading; the page guard
-            // below keeps a report without one off the wiki.
+            // nothing), when the grid is most worth reading.
             "needs.e2e-report-nightly.result == 'failure'",
             "github.repository == 'ROCm/rocm-cli'",
             "github.ref == 'refs/heads/main'",
@@ -7154,10 +7149,7 @@ exit "$rc"
     /// every matrix lane must set `fail-fast: false` or one failed leg cancels
     /// its sibling legs (see `matrix_lanes_not_fail_fast_false`). Neither
     /// consolidated report job can be skipped by a failed lane.
-    /// e2e-selfhosted's `e2e-report` runs on
-    /// `always() && (serve changed || dispatch)`, pinned by
-    /// `closing_a_pr_supersedes_its_self_hosted_runs`, which reads no lane
-    /// result. Nightly's `e2e-report-nightly` needs no lane, only
+    /// Nightly's `e2e-report-nightly` needs no lane, only
     /// `e2e-lanes-settled` (pinned by
     /// `nightly_report_reads_lanes_through_the_queue_deadline_job`), which
     /// reports a failed lane in its output rather than failing, and it runs on
@@ -8144,6 +8136,55 @@ exit "$rc"
         }
     }
 
+    /// Category membership that a glob edit can change with CI still green;
+    /// the classify-changes action owns the categories. A canonical-key-only
+    /// change must reach `heavy`, whose gate runs `cargo xtask
+    /// verify-pinned-keys` (`ci.yml`'s "Pinned key consistency check" step);
+    /// Cargo's config and `clippy.toml` are in the categories that build or
+    /// lint; the dash crates stay out of `serve`; and a category holds the
+    /// workflow and action globs together or neither.
+    #[test]
+    fn path_categories_hold_the_paths_a_glob_edit_could_drop() {
+        let filters = paths_filters(&read_classify_action());
+        let heavy = paths_filter(&filters, "heavy");
+        assert!(
+            filter_matches(heavy, "docs/keys/rocm-cli-release-current-public.pem"),
+            "a canonical-key-only change must land in `heavy`, the category that gates the \
+             job running `cargo xtask verify-pinned-keys`"
+        );
+        for category in ["rust", "heavy", "serve"] {
+            assert!(
+                filter_matches(paths_filter(&filters, category), ".cargo/config.toml"),
+                "`.cargo/config.toml` must be in the `{category}` category"
+            );
+        }
+        for category in ["rust", "heavy"] {
+            assert!(
+                filter_matches(paths_filter(&filters, category), "clippy.toml"),
+                "`clippy.toml` must be in the `{category}` category, or an edit to it alone \
+                 skips the clippy it configures"
+            );
+        }
+        let serve = paths_filter(&filters, "serve");
+        for path in [
+            "crates/rocm-dash-tui/src/lib.rs",
+            "crates/rocm-dash-tui/Cargo.toml",
+        ] {
+            assert!(
+                !filter_matches(serve, path),
+                "`{path}` cannot change serve behaviour and must stay out of `serve`"
+            );
+        }
+        for (name, globs) in &filters {
+            assert_eq!(
+                filter_matches(globs, ".github/workflows/ci.yml"),
+                filter_matches(globs, ".github/actions/classify-changes/action.yml"),
+                "the `{name}` category must hold `.github/actions/**` exactly when it holds \
+                 `.github/workflows/**`"
+            );
+        }
+    }
+
     /// The repository files a job's own lines name: a local action it `uses:`
     /// (`./x` stands for `x/action.yml`) and every path under `.github/`,
     /// `scripts/`, `tests/` or an `install*` file at the root that a `run:`,
@@ -8660,8 +8701,6 @@ exit "$rc"
             "the scan must find the scripts the preflight contract tests read; found {named:?}"
         );
         let graph = crate::affected::load_graph().expect("read the workspace graph");
-        // A name with no file behind it is a sample path a classification
-        // test feeds the filters (`scripts/README.txt`), not a read.
         for script in named.iter().filter(|s| repo_root().join(s).is_file()) {
             assert!(
                 filter_matches(rust, script),
@@ -10658,8 +10697,7 @@ exit "$rc"
     fn hook_block_does_not_end_at_a_comment_only_line() {
         // The comment sits at the hook's own `- id:` indent — exactly the
         // indent that used to end the block — with a real filter key after
-        // it. A reformat could leave a repo looking like this; the filter
-        // key must still be visible to the contract test above.
+        // it. A reformat could leave a repo looking like this.
         let yaml = "\
   - repo: local
     hooks:
@@ -10673,8 +10711,8 @@ exit "$rc"
         let block = hook_block(yaml, "license-headers");
         assert!(
             block.contains("types_or:"),
-            "hook_block ended at a comment-only line, hiding a types_or filter that \
-             comes after it:\n{block}"
+            "hook_block ended at a comment-only line, hiding the key that comes after \
+             it:\n{block}"
         );
         assert!(
             !block.contains("cargo-fmt") && !block.contains("always_run"),
@@ -10915,17 +10953,35 @@ jobs:
 
     #[test]
     fn self_hosted_supersession_is_scoped_to_pull_requests() {
+        // e2e-selfhosted.yml owns the group expression and the comment on it.
         // With a limited number of runners, a superseded PR run left in the queue
         // delays every run behind it, so a new push must cancel the PR's older
-        // run. The same must NOT hold for the other triggers: a push or a
-        // merge_group run records a commit that landed, and a dispatch is
-        // deliberate, so none may cancel another or share a group with a PR run.
+        // run, and no other trigger's run may be cancelled. Two properties of
+        // the expression fail without a visible error, so they are held here:
+        // `format()` is always truthy, so ahead of the PR-number arm it would
+        // give every PR run a group of its own and supersession would stop; and
+        // the last arm's key carries the commit, not the ref alone.
         let sh = read_workflow("e2e-selfhosted.yml");
         let group = concurrency_group(&sh);
         assert!(
             group.contains("${{ github.workflow }}-${{ github.event_name }}-"),
             "the group must carry the event name so runs of different triggers never \
              share a group (got `{group}`)"
+        );
+        let fallback = group
+            .find("format(")
+            .unwrap_or_else(|| panic!("the group has no `format()` arm (got `{group}`)"));
+        for earlier in ["github.event.pull_request.number", "github.run_id"] {
+            assert!(
+                group.find(earlier).is_some_and(|at| at < fallback),
+                "`{earlier}` must be keyed before the `format()` arm, or the PR and \
+                 dispatch arms never apply (got `{group}`)"
+            );
+        }
+        assert!(
+            group[fallback..].contains("github.sha"),
+            "the last arm of the group must carry `github.sha`, or a second push to a \
+             branch replaces the first's pending run (got `{group}`)"
         );
         assert_eq!(
             concurrency_cancel_in_progress(&sh),
@@ -10967,14 +11023,11 @@ jobs:
     }
 
     #[test]
-    fn closing_a_pr_supersedes_its_self_hosted_runs() {
+    fn closing_a_pr_runs_only_the_no_op_self_hosted_job() {
         // A merged or closed PR's queued GPU run is dead work that still takes a
         // runner. `closed` is not a default `pull_request` activity type, so it
-        // must be listed; the run it starts joins the PR's group (same key as the
-        // opened/synchronize runs) and so cancels the earlier one. It must run
-        // nothing but the no-op job.
-        // Every assertion reads one job's comment-free block, so prose or another
-        // job cannot satisfy it.
+        // must be listed, and the run it starts must run nothing but the no-op
+        // job. Each assertion reads comment-free text, so prose cannot satisfy it.
         let sh = read_workflow("e2e-selfhosted.yml");
         let on = normalized_whitespace(&yaml_without_comments(&top_level_block(&sh, "on")));
         assert!(
@@ -12655,12 +12708,12 @@ permissions:
         );
     }
 
-    /// What the pull request's gate job may and may not do: its one permission,
-    /// the events and conditions it runs under, its inputs through the
-    /// environment, its one report, and that no other job names the queue's
-    /// workflows.
+    /// The pull request gate job's permission, `if`, concurrency and outputs,
+    /// the events it runs under, its inputs through the environment, where a
+    /// skip may sit in its script, its report artifact, and that no other job
+    /// names the queue's pull request workflows.
     #[test]
-    fn the_pull_request_gate_is_scoped_to_dispatch_and_nothing_else() {
+    fn the_pull_request_gate_job_declares_its_permission_conditions_and_report() {
         let text = read_workflow("e2e-selfhosted.yml");
         let gate = job_block(&text, "e2e-gpu-queue");
         // The one permission it needs, to dispatch: no contents, no token to push.
@@ -15333,10 +15386,9 @@ esac
         );
     }
 
-    /// A run that did not happen cannot be published in its place: the
-    /// finished run's id has no default.
+    /// The `request_id` input is required and has no default.
     #[test]
-    fn nightly_queue_publishes_only_the_named_run() {
+    fn nightly_queue_request_id_is_required_without_a_default() {
         let input = yaml_block("nightly-queue.yml", "      request_id:");
         assert!(
             input.contains("required: true") && !input.contains("default:"),
@@ -15344,19 +15396,17 @@ esac
         );
     }
 
-    /// The most seconds the publish command asks for a run and follows it, for
-    /// lanes that wait at most `wait_secs` to be started and run at most
-    /// `run_secs`: the sum the run jobs' `timeout-minutes` are derived from in
-    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`, which also
-    /// holds `STEP_BUSY_WAIT_SECS` to the `busy_until` in `e2e-selfhosted.yml`.
+    /// The sum the run jobs' `timeout-minutes` are derived from in
+    /// `the_queue_job_timeouts_cover_the_publish_commands_bound`, for lanes that
+    /// wait at most `wait_secs` to be started and run at most `run_secs`. That
+    /// test also holds `STEP_BUSY_WAIT_SECS` to the `busy_until` in
+    /// `e2e-selfhosted.yml`.
     fn publish_bound_secs(wait_secs: u64, run_secs: u64) -> u64 {
         PUBLISH_START_SECS + publish_follow_secs(wait_secs, run_secs) + 60 + 60 + 1800
     }
 
-    /// The start, asked again for 3600 s, a pause of 30 s and one last call of 600 s.
     const PUBLISH_START_SECS: u64 = 3600 + 30 + 600;
 
-    /// The wait for a run, in the sum above.
     fn publish_follow_secs(wait_secs: u64, run_secs: u64) -> u64 {
         wait_secs + run_secs + 120 + 600 + 60 + 1800
     }
@@ -15368,10 +15418,11 @@ esac
             .expect("timeout-minutes is a number")
     }
 
-    /// Each queue job's `timeout-minutes` is held to the figures in this
-    /// module: a run job's is `publish_bound_secs` rounded up to a minute plus a
-    /// margin, the gate's is at least `steps_bound_secs` plus one start's look
-    /// and at most the 360 minutes of a GitHub-hosted job.
+    /// The `run` job's `timeout-minutes` of `queue-run.yml` and
+    /// `queue-pr-run.yml` is `publish_bound_secs` rounded up to a minute plus a
+    /// margin; that of `queue-pr-step.yml` is a start's bound plus 9 minutes; the
+    /// `e2e-gpu-queue` gate's is at least `steps_bound_secs` plus one start's
+    /// look and at most 360 minutes.
     #[test]
     fn the_queue_job_timeouts_cover_the_publish_commands_bound() {
         let margin = 20;
