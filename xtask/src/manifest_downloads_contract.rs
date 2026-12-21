@@ -28,7 +28,7 @@
 //!
 //! It also holds the manifest's version line to the one thing that stays true:
 //! `[workspace.package] version` is a shared placeholder that no release bumps
-//! (`docs/release-trust.md`, "Version mapping"), so a hand-written number there
+//! (see `resolve_version` in [`crate::wheel`]), so a hand-written number there
 //! goes stale at the first release.
 //!
 //! Bidirectional: a [`NOT_A_DOWNLOAD`] entry for a file that no longer names its

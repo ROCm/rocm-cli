@@ -360,7 +360,7 @@ Feature: Uninstall
   # are dry runs from a copy of the binary under test, so nothing is removed and
   # the copy is checked to still be there. Windows `pipx` and `uv tool` copy the
   # launcher into a folder with no Python environment around it, which this
-  # cannot tell from an ordinary install; docs/release-trust.md says so.
+  # cannot tell from an ordinary install.
   @id:uninstall-leaves-python-installed-binaries-to-pip
   Scenario: uninstall-26 - A binary inside a Python environment is left to its package manager
     Given a copy of the CLI inside a Python virtual environment

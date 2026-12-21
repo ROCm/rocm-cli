@@ -287,9 +287,11 @@ above.
 
 A binary that a Python package manager installed is left alone by
 `rocm uninstall`, which says to remove it with `pip uninstall rocm-cli`,
-`pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli` instead. See
-`docs/release-trust.md` for how this channel is secured, and for the one layout
-(a Windows `pipx` or `uv tool` launcher) the uninstall cannot recognise.
+`pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli` instead. The one
+layout it cannot recognise is a Windows `pipx` or `uv tool` install run from the
+launcher those tools copy into `%USERPROFILE%\.local\bin`, a folder with no
+Python environment above it. Use the same `pipx` or `uv tool` command for that
+install. See `docs/release-trust.md` for how this channel is secured.
 
 ## Build from source
 
