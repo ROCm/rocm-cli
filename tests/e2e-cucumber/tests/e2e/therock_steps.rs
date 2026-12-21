@@ -20,6 +20,12 @@
 //! and refusal logic for a supplied exact arch; this one proves the exact arch
 //! can come from `resolve_family`'s host probe (`detect_host_gfx_target`) and that
 //! the resulting managed SDK/Torch stack executes a real GPU kernel.
+//!
+//! Also the steps of `runtime_setup.feature`'s runtime-40 and runtime-41, the
+//! failed-managed-Python and failed-package-lookup installs: a recording `uv`
+//! that fails every command, and assertions on the sentence naming the failed
+//! step (runtime-40) or on the first cause the error lists (runtime-41),
+//! together with the state the failure leaves behind.
 
 use std::fmt::Write as _;
 use std::path::Path;
