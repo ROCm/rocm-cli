@@ -3142,7 +3142,9 @@ exit 1
         let (root, paths) = test_paths("resolve-python-install-fails");
         let empty_path = root.join("no-python-on-path");
         fs::create_dir_all(&empty_path)?;
-        let dir = managed_tools_dir(&paths.data_dir).join("uv").join("latest");
+        let dir = managed_tools_dir(&paths.data_dir)
+            .join("uv")
+            .join(rocm_core::DEFAULT_UV_VERSION);
         fs::create_dir_all(&dir)?;
         // `--version` must succeed: a managed `uv` that does not run is replaced by a
         // download. Everything else, `python install` included, fails the way uv does.
