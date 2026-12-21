@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `runtime_setup.feature`.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;

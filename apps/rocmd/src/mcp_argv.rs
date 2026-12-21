@@ -3,10 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Argument handling for the MCP tools that spawn `rocm`: the read-only
-//! allowlist for the `rocm_command` tool and the builders that turn each
-//! mutating tool's JSON arguments into a `rocm` argv. Nothing here spawns a
-//! process or writes anything; [`crate::mcp`] is the only caller and owns the
-//! dispatch.
+//! allowlist for the `rocm_command` tool and the argv builders for the mutating
+//! tools. Nothing here spawns a process or writes anything. The dispatch is owned
+//! by [`crate::mcp`].
 
 use anyhow::{Context, Result, bail};
 use rocm_core::DEFAULT_LOCAL_HOST;

@@ -14,8 +14,9 @@
 //! ComfyUI reports include an AMD GPU rather than only a CPU, and how a
 //! workflow's progress and output images are read from ComfyUI's JSON.
 //!
-//! Every verdict returns the reason as text for the step to panic with. None
-//! reads the environment, so a failure shows what was judged.
+//! The `check_*` functions and `device_verdict` return the reason as text for the
+//! step to panic with. None reads the environment, so a failure shows what was
+//! judged.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

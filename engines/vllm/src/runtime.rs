@@ -343,9 +343,8 @@ fn load_runtime_manifests_in(
         .collect())
 }
 
-/// Order newest install first by [`rocm_core::newest_install_first_key`], the
-/// one registry order the CLI and `rocm-core` use too, keyed on each manifest's
-/// own file path as the last tiebreak.
+/// Order newest install first by [`rocm_core::newest_install_first_key`], keyed on
+/// each manifest's own file path as the last tiebreak.
 fn sort_manifests_newest_install_first(manifests: &mut [(PathBuf, TheRockRuntimeManifest)]) {
     fn key((path, manifest): &(PathBuf, TheRockRuntimeManifest)) -> impl Ord + '_ {
         rocm_core::newest_install_first_key(

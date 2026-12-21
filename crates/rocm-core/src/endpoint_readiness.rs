@@ -6,14 +6,13 @@
 //!
 //! How far along a managed service's OpenAI-compatible endpoint is: whether it
 //! lists the served model, and whether a real single-token chat request has
-//! come back (see [`EndpointReadiness`]). Also the shared latch-and-throttle
-//! bookkeeping the engine adapters use to record that inference was verified
+//! come back (see [`EndpointReadiness`]). Also the latch-and-throttle
+//! bookkeeping that records that inference was verified
 //! (`engine_state_inference_verified`), and the model-reference matching that
 //! decides whether a listed model id is the one a service was started with.
 //!
-//! The engine state file that latch writes into has several writers, so the
-//! locked, atomic writers for it live here too ([`merge_json_state_file`],
-//! [`write_json_state_file`]).
+//! The locked, atomic writers for the engine state file that latch writes into
+//! live here too ([`merge_json_state_file`], [`write_json_state_file`]).
 //!
 //! The loopback HTTP and TCP primitives these probes are built on live in
 //! `net.rs`; the state-file keys and the probe retry interval that tie the

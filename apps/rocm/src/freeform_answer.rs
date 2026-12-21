@@ -2,20 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Answers a freeform request can get without running a command:
-//! `render_freeform_read_only_answer` answers a plan whose single action needs
-//! no approval and is a read-only `examine`, `comfyui status` or `comfyui logs`,
-//! and `render_freeform_examine_answer` renders the plain-language ROCm status
-//! (or install location) that the `examine` case prints.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change; see
-//! `docs/architecture.md`. `run_freeform` in `main.rs` is the only caller of
-//! `render_freeform_read_only_answer`, which is therefore `pub(crate)` and
-//! re-imported there; `render_freeform_examine_answer` has no caller outside
-//! this module and stays private. It uses `chat::any_substring` and, besides
-//! `chat.rs`, depends on `comfyui.rs`, `runtimes_cmd.rs` and `therock.rs`;
-//! none of those calls back into this module. The two render functions have no
-//! unit test; the note they end on is `managed_runtime_note`, which does.
+//! Answers a freeform request can get without running a command.
 
 use std::fmt::Write as _;
 

@@ -6,22 +6,8 @@
 //! selection and the `apply_event` entry point that folds daemon events into
 //! state.
 //!
-//! The rest of `AppState`'s behaviour lives in child modules, each a further
-//! `impl AppState` block: `app/overlays.rs` (which overlay owns the keyboard,
-//! and the gating predicates), `app/scroll.rs` (scroll offsets),
-//! `app/chat_state.rs` (chat consent, detection and turns),
-//! `app/quit_confirm.rs` and `app/tool_approval.rs` (the two confirmation
-//! prompts), `app/slash.rs` (slash-command routing) and `app/chat.rs`
-//! (`set_chat_config`, plus the chat-agent and endpoint helpers). The other
-//! child modules hold no `AppState` methods: `app/types.rs` (shared type/enum
-//! defs and the menu data), `app/actions.rs` (`KeyAction` dispatch:
-//! `handle_key`, `apply_action`), `app/scrollbar.rs` (mouse hit-testing),
-//! `app/event_loop.rs` (the tick loop), `app/chat_runtime.rs` (the live chat
-//! backend the loop owns), `app/terminal.rs` (terminal restore, shutdown latch,
-//! signal watcher), `app/focus.rs` (focused-host policy), `app/update_check.rs`
-//! (the Updates-tile check) and `app/summary.rs`.
-//! `crate::app::*` paths for the public surface moved out are unchanged via
-//! the re-exports below.
+//! The rest of `AppState`'s behaviour lives in the child modules declared below,
+//! mostly as further `impl AppState` blocks.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -364,6 +350,8 @@ pub struct AppState {
     pub last_footer_chips: Vec<FooterChip>,
     /// Background-job model for operational screens (Phase 3 Wave 1). The
     /// job-bridge runtime streams `StateEvent`s into this from the event loop.
+    /// One `State` holds the jobs of all overlays, so `close_overlays` (which clears the overlay
+    /// states) leaves a closed overlay's jobs in the table.
     pub jobs: rocm_dash_core::state::State,
     /// Services manager overlay (Phase 3 Wave 1). `None` = closed.
     pub services: Option<crate::ui::services_manager::ServicesManagerState>,

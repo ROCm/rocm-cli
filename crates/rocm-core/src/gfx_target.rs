@@ -3,13 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! gfx-target identification and TheRock package-family tables.
-//!
-//! Pure lookups with no probing of their own: pulling a gfx token out of text,
-//! mapping a gfx target to the TheRock family that ships it (and naming the
-//! target that has none), the AMD PCI-device-id and marketing-name tables, and
-//! decoding the kernel's gfx-target version. [`crate::host_gpu`] feeds these
-//! the strings its probes read, and [`crate::managed_runtime`] reads the family
-//! mapping from here.
 
 use crate::host_gpu::HostGpuSummary;
 

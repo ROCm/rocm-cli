@@ -2,17 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Services manager overlay.
+//! Services manager overlay: stop/restart run through the approval gate and the
+//! job-bridge, never inline.
 //!
-//! It lists the managed inference services the daemon surfaces (model · port ·
-//! status · live `gen_tps`, or the last request's rate) and runs stop/restart
-//! **through the approval gate and the job-bridge** — never inline. The serve wizard and the engine manager
-//! follow the same pattern.
-//!
-//! Mutating actions invoke the CLI (`rocm services stop|restart <id> --yes`) as
-//! a background job; the approval *decision* is the user's, captured by the
-//! render+event seam, and the CLI owns the actual mutation — the read-only chat
-//! invariant is untouched.
+//! The approval *decision* is the user's, captured by the render+event seam, and the CLI
+//! (`rocm services stop|restart <id> --yes`, run as a background job) owns the actual
+//! mutation.
 
 use std::collections::HashMap;
 

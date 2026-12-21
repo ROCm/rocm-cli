@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The shared library of the workspace.
+
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -341,7 +343,10 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`].
+/// [`test_work_dir_from`]. It sits outside the gate because `xtask/Cargo.toml` depends on
+/// `rocm-core` without `test-support`, and enabling that feature there would, by Cargo's
+/// feature unification, compile the test support into `rocm` and `rocmd` in a build that
+/// includes xtask.
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

@@ -5,37 +5,6 @@
 //! `rocm automations` command handler, the automation-status/proposal
 //! rendering it prints, and the `rocm daemon --status` background-helper
 //! summary.
-//!
-//! Mechanically relocated from `main.rs` with no behavior change — the
-//! `dispatch()` call site stays `automations(command)`, re-imported with
-//! `render_daemon_text` via
-//! `use crate::automations::{automations, render_daemon_text};`. This
-//! module also owns the rendering/classification helpers behind
-//! `render_automations_text` (the `rocm automations` status
-//! report: watcher status/policy lines, recent automation activity, and
-//! plain-language proposal/audit summaries) and `render_daemon_text` (the
-//! `rocm daemon --status` summary) — both folded in from `main.rs` alongside
-//! the `update_cmd.rs` split in the same PR.
-//!
-//! This module owns: `render_automations_text`, the `ProposalKind`
-//! classification it renders through (`proposal_kind`,
-//! `fallback_tool_for_automation_action`, `proposal_plain_summary`,
-//! `proposal_plain_reason`), the small plain-language label helpers
-//! (`proposal_status_label`, `proposal_bool_argument`,
-//! `automation_event_plain_summary`, `audit_event_plain_summary`,
-//! `watcher_mode_plain_label`, `watcher_last_check`, `watcher_plain_name`,
-//! `watcher_plain_trigger`, `watcher_plain_action`, `watcher_policy_note`),
-//! and `render_daemon_text`. `render_automations_text` and
-//! `render_daemon_text` are `pub(crate)`: `main.rs`'s `dispatch()` calls
-//! `render_daemon_text` directly (via the re-import above), and `chat/mcp_bridge.rs`'s
-//! read-only command runner calls both. Everything else here has no
-//! caller outside this module (including `watcher_policy_note`, which the
-//! `automations()` handler and `render_automations_text` both reach locally
-//! rather than through a crate-root re-import) and stays private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_paths` fixture through `crate::tests::` the
-//! same way other mechanically relocated modules do.
 
 use std::fmt::Write as _;
 

@@ -4,17 +4,9 @@
 
 //! Config + provider manager overlay.
 //!
-//! Folds the frozen `config_manager` and `provider_manager` into one screen:
-//!
-//! - **Show config** (`rocm config show`) — read-only, straight to the job-bridge.
-//! - **Enable / Disable** the selected assistant provider — mutating, routed
-//!   through the approval gate (`rocm config enable-provider|disable-provider`).
-//!
-//! **API keys are NEVER entered or stored here.** Per the chat invariant + D6,
-//! the AMD LLM gateway key (and any provider key the chat surface uses) is
-//! sourced from the environment ONLY — this overlay deliberately offers no
-//! key-entry field and says so. Other config edits (default engine/runtime,
-//! telemetry mode) are documented fast-follows. Zero `std::thread::spawn`/`try_recv`.
+//! **API keys are NEVER entered or stored here.** Provider keys are read from the
+//! environment only, so this overlay deliberately offers no key-entry field and
+//! says so.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;

@@ -10,12 +10,10 @@
 //! reading can still trigger), and the mutating ROCm tools only surface an
 //! approval request.
 //!
-//! THE ONLY MODULE SUBTREE THAT NAMES `rig` TYPES — only `tools` and
-//! `clients` actually import `rig::*` (this file and `snapshot` do not); no
-//! code outside `crate::agent` may name a `rig` type. Everything else talks
-//! to the [`AgentClient`] trait, so the Rig dependency is a single swappable
-//! seam: tests and the offline demo use [`MockAgentClient`]; the live path
-//! uses [`RigAgentClient`] against an OpenAI-compatible endpoint.
+//! Within this module only `tools` and `clients` import `rig::*` (this file and
+//! `snapshot` do not). [`AgentClient`] is the seam to the Rig dependency:
+//! [`MockAgentClient`] serves tests and the offline demo, and [`RigAgentClient`]
+//! the live path against an OpenAI-compatible endpoint.
 //!
 //! Rig API verified against `rig-core = "=0.38.1"` (Context7 `/websites/rig_rs`
 //! and vendored source). The local-endpoint seam is the Chat Completions API
@@ -25,14 +23,8 @@
 //! mutating tool never runs inside that loop: it posts its intent on the
 //! approval channel for the operator and the model is told it was surfaced.
 //!
-//! Split into submodules mirroring the crate's `app/mod.rs` → `app/chat.rs`/
-//! `slash.rs`/`summary.rs` mechanical-relocation convention: this file holds
-//! the shared `AgentClient` seam; `snapshot` holds the pure JSON telemetry
-//! helpers; `tools` holds the rig `Tool` wrappers and dispatch; `clients`
-//! holds the four backend implementations. Like `app/mod.rs`, this file
-//! re-exports the submodules' public items — this module (and its pre-split
-//! `crate::agent::*` surface) has in-crate and cross-crate consumers, so the
-//! existing paths must keep resolving.
+//! This file re-exports the submodules' public items, so the `crate::agent::*` paths
+//! that in-crate and cross-crate consumers use keep resolving.
 
 use async_trait::async_trait;
 

@@ -19,8 +19,7 @@
 //! One rule adds a crate nothing depends on: a changed `proptest-regressions`
 //! file selects `xtask`, which holds the seed guard that reads the whole tree
 //! (see `PROPTEST_GUARD_CRATE`). A changed Rust file reaches that guard through
-//! the `*.rs` entry of [`crate::cross_crate_reads::CROSS_CRATE_READS`], which
-//! selects `xtask` for every Rust change.
+//! the `*.rs` entry of [`crate::cross_crate_reads::CROSS_CRATE_READS`].
 //!
 //! The command prints [`select_with_readers`]: that directory-based selection
 //! widened with the crates whose tests read a changed file from outside their

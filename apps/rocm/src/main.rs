@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Crate root of the `rocm` binary: `main` and `run`, `dispatch()` over the clap
+//! `Command` tree, and the handlers for `version` and bare `rocm`.
+
 #[cfg(test)]
 mod advised_commands;
 /// Shared archive generator and filesystem oracle for the extraction property

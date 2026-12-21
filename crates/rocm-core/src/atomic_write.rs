@@ -2,36 +2,29 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Atomic file replacement, shared by the `rocm` and `rocmd` apps, `rocm-core`'s
-//! own config, automation and service-record writers, and the Lemonade engine.
+//! Atomic file replacement.
 //!
 //! [`write_file_atomically`] stages the bytes in a fresh sibling temp file and
 //! then publishes it over the destination in one step, so a reader sees either
 //! the previous complete file or the new complete file, never a partial one,
 //! and the destination is not removed before the new file takes its place.
 //!
-//! The temp file is named `{file name}.tmp-{pid}-{millis}-{attempt}` and
-//! reserved with `create_new`, so two writers — threads of one process or
-//! separate processes — can never write through the same temp file, even when
-//! their pid and millisecond collide; a collision just moves on to the next
+//! The temp file is reserved with `create_new`, so two writers — threads of one
+//! process or separate processes — cannot write through the same temp file, even
+//! when their pid and millisecond collide; a collision just moves on to the next
 //! attempt. A failed write or publish removes its temp file, with the one
 //! exception described below.
 //!
 //! On Windows the publish tries `rename` first. `std::fs::rename` replaces an
-//! existing file in one step, so a lock-free reader (`RocmCliConfig::load`, the
-//! automation stores) finds the old or the new file and never an absent one.
-//! Only when that rename fails and the destination exists, which is the case of
-//! another process holding it open without delete sharing, does the publish
-//! fall back to `ReplaceFileW`. The concurrency tests below run on every
-//! platform and publish by `rename`; two `ReplaceFileW` publishes of one file in
-//! flight at once are not exercised by any test.
+//! existing file in one step, so a lock-free reader finds the old or the new
+//! file and never an absent one. Only when that rename fails and the destination
+//! exists, which is the case of another process holding it open without delete
+//! sharing, does the publish fall back to `ReplaceFileW`.
 //!
 //! A publish by `rename` leaves the destination with the staged file's
 //! attributes and the ACL its directory hands down, where `ReplaceFileW` carries
-//! over those of the file it replaces. No caller of [`write_file_atomically`]
-//! sets a hidden or read-only flag or a custom ACL on a file it writes, so
-//! nothing is lost today. A file that must keep such settings across a rewrite
-//! should not rely on this writer to carry them over.
+//! over those of the file it replaces. A file that must keep such settings
+//! across a rewrite should not rely on this writer to carry them over.
 //!
 //! [`write_owner_only_file_atomically`] is the variant for secrets. It stages
 //! the bytes in a file only the current user can open (see
@@ -44,9 +37,9 @@
 //! replaces the link with the new file instead of writing the secret through
 //! it to wherever it points.
 //!
-//! The fallback is the one path that can leave the destination absent:
-//! Microsoft documents that `ReplaceFileW`, called without a backup name, can
-//! fail after it has already moved the old file off the destination name
+//! The fallback can leave the destination absent: Microsoft documents that
+//! `ReplaceFileW`, called without a backup name, can fail after it has already
+//! moved the old file off the destination name
 //! (`ERROR_UNABLE_TO_MOVE_REPLACEMENT` and `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`).
 //! The publish then retries once as a plain rename. If that fails too, the
 //! temp file is kept rather than removed, since it holds the only copy of the
@@ -71,10 +64,9 @@
 //!   `config.json`, say — has its *target* replaced through
 //!   [`write_file_atomically`], so the link survives. A link loop is an error.
 //!
-//! A symbolic link is swapped by [`replace_symlink_atomically`] (Unix only)
-//! instead: it makes a temporary link beside the name and renames it over it, with
-//! a hook ([`replace_symlink_atomically_if`]) for a caller that must look at the
-//! name once more first.
+//! A symbolic link itself is swapped by [`replace_symlink_atomically`] (Unix
+//! only) instead, and [`replace_symlink_atomically_if`] adds a hook for a caller
+//! that must look at the name once more first.
 //!
 //! This makes each file individually atomic. It does not serialize a
 //! read-modify-write across processes: two writers that each read, change and
@@ -596,7 +588,7 @@ fn keep_existing_permissions(path: &Path, tmp: &Path) -> Result<()> {
 
 /// Nothing is copied on Windows: a publish by rename leaves the new file with
 /// the staged file's attributes and the ACL its directory hands down (see the
-/// module doc), and no caller sets a mode-like attribute it needs kept.
+/// module doc).
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 // Platform stub. The `cfg` sibling calls non-const code, so making only this

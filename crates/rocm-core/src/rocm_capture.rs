@@ -4,11 +4,6 @@
 
 //! Running the `rocm` CLI as a child process and capturing what it printed.
 //!
-//! Both apps run `rocm` as a child — `rocmd`'s sandbox and MCP clusters, and
-//! `rocm`'s chat tool bridge when it replays an approved mutating command — so
-//! both use the one spawn wrapper here, which returns the shared
-//! [`CommandCapture`] and is formatted by [`crate::command_capture_text`].
-//!
 //! The bounded-execution half — draining both pipes, the deadline, quoting a
 //! timed-out child's output — is [`crate::process::run_with_timeout`]'s, not this
 //! module's. This module sits above [`crate::process`] and

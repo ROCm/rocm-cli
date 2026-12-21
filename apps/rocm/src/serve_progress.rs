@@ -4,10 +4,9 @@
 
 //! Interactive `rocm serve` startup progress.
 //!
-//! Summary mode used to tick one static "Starting …" label and, after 45
-//! seconds, print a finished "not ready yet" summary while the server kept
-//! loading. This module decides the status line from the endpoint and the
-//! engine log, and when that wait is allowed to stop.
+//! This module decides the status line from the endpoint and the engine log,
+//! and when that wait is allowed to stop, so a server that is still loading is
+//! not reported as "not ready yet" after a fixed budget.
 //!
 //! State matrix for the wait. Every pending row has an exit when nothing
 //! new arrives; a download that stops advancing does not spin until the
@@ -26,8 +25,8 @@
 //! into the download stall. The server has answered; the exit stays the
 //! deadline.
 //!
-//! A piped serve keeps the historical status budget and returns the best
-//! readiness instead of this failure. That path has no status line; holding
+//! A piped serve keeps the fixed status budget (`PIPED_SERVE_STATUS_BUDGET`) and
+//! returns the best readiness instead of this failure. That path has no status line; holding
 //! it for a full model load would block CI and the assistant on a server
 //! that never answers.
 
