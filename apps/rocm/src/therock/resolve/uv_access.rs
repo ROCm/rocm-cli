@@ -11,7 +11,8 @@
 //! there and otherwise skips the step. [`plan_version_resolution`] decides which,
 //! as a pure function of the layout, the access and whether a `uv` is present, so
 //! that every combination is tested without a network. `wheel.rs` acts on the
-//! answer.
+//! answer. The same access also decides whether that `uv pip compile` may download
+//! a Python of its own ([`UvAccess::lets_uv_download_python`]).
 
 use super::super::source::SourceLayout;
 use anyhow::{Context, Result};
@@ -30,6 +31,19 @@ pub(super) enum UvAccess {
     /// A preview or the startup update check: use a `uv` that is already there and
     /// never fetch one.
     PresentOnly,
+}
+
+impl UvAccess {
+    /// Whether the `uv pip compile` of a resolution may let `uv` download a Python of its
+    /// own. Left alone, `uv` does that when it finds no interpreter for the version it is
+    /// asked about, which is the case on a host where the CLI prepared none: a preview
+    /// and the update check that runs ahead of other commands prepare no Python, so they
+    /// tell `uv` not to ([`rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV`]). A real install
+    /// prepares one before it resolves, and `rocm update` has always resolved without
+    /// this limit, so both keep the behaviour they had.
+    pub(super) const fn lets_uv_download_python(self) -> bool {
+        matches!(self, Self::Acquire)
+    }
 }
 
 /// What a resolution may do about `uv`: how far it may go ([`UvAccess`]) and the two
@@ -118,6 +132,18 @@ mod tests {
             uv_present.then(|| PathBuf::from("/opt/uv"))
         });
         (decision, looked.get())
+    }
+
+    /// Which accesses let `uv` download a Python of its own while it compiles: a
+    /// real install and an update do, as they always did; a preview, and the update
+    /// check that runs ahead of other commands, prepare no Python and so do not. The
+    /// pure decision, tested on every platform; that the compile carries it to `uv`
+    /// is held by `a_preview_never_acquires_uv_and_a_real_resolution_still_does`
+    /// (wheel.rs, Unix) and, through the built binary, by scenario therock-next-26.
+    #[test]
+    fn only_an_install_and_an_update_let_uv_download_a_python() {
+        assert!(UvAccess::Acquire.lets_uv_download_python());
+        assert!(!UvAccess::PresentOnly.lets_uv_download_python());
     }
 
     /// The state matrix of the decision: both layouts, both accesses, a `uv`
