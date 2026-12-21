@@ -2,16 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The clap value enums behind the `--framework`, `diagnose --engine`,
-//! `--format`, `--provider`, `--mode`, `--device`, `--telemetry` and
-//! `--permissions` style arguments, and the conversions from them to the
-//! library types they stand for.
-//!
-//! Mechanically relocated from `cli.rs` with no behavior change: attributes,
-//! help text, aliases and declaration order are unchanged. `cli.rs` re-exports
-//! each type, so every module keeps reaching them as `crate::cli::Provider` and
-//! so on. `DiagnoseEngineArg` (`diagnose --engine`) is the exception: it was
-//! added here after the move rather than relocated.
+//! The clap value enums behind arguments such as `--framework`, `--provider`,
+//! `--device` and `--permissions`, and the conversions from them to the library
+//! types they stand for. A new value enum belongs here rather than growing `cli.rs`.
 
 use clap::ValueEnum;
 use rocm_core::{

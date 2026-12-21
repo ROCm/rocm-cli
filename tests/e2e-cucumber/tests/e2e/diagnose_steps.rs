@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `diagnose.feature`: `rocm diagnose` matches (a pasted symptom, `--model`,
+//! `--distro`) and `rocm fix` listings, previews, printed verify commands and failing fixes.
+//!
+//! Most steps run the CLI piped. The one that must reach the `[y/N]` prompt of
+//! `rocm fix` runs under a pseudo-terminal, since piped stdin is never a terminal.
+//! Hardware and distro scenarios plant a simulated host under `host-root` in the
+//! isolated directory and point the CLI at it with `ROCM_CLI_TEST_HOST_ROOT`.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;

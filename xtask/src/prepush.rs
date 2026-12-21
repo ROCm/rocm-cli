@@ -5,16 +5,11 @@
 //! `cargo xtask pre-push-check`: the three cargo steps of the pre-push hook
 //! (`clippy`, `clippy-e2e`, `test`), narrowed to the crates the push affects.
 //!
-//! Each step used to lint or test the whole workspace whatever the push
-//! contained, so a one-file change in a leaf crate paid for every crate. The
-//! selection is the one CI uses ([`affected::select_with_readers`]): the crates
-//! whose files changed plus every crate that transitively depends on them, with
-//! a fall back to the whole workspace for anything that cannot be attributed to
-//! one crate (the lockfile, the root manifest, the toolchain file, workflow
-//! files, a doc an xtask test reads, an unrecognized path), widened with the
-//! crates whose tests read a changed file from outside their own crate
-//! directory ([`crate::cross_crate_reads`]). CI stays the complete gate; this
-//! only makes the local early warning cheaper.
+//! Running each step over the whole workspace whatever the push contained would
+//! make a one-file change in a leaf crate pay for every crate. The
+//! selection is [`affected::select_with_readers`]'s, which
+//! [`crate::cross_crate_reads`] widens. This only narrows the local
+//! early warning; it is not the complete gate.
 //!
 //! A narrowed step passes `-p` for each selected crate, and Cargo unifies
 //! features across only the packages it builds. A dependency can therefore get
@@ -24,30 +19,22 @@
 //!
 //! **Fail safe.** Whenever the affected set cannot be determined (`git diff`
 //! fails because the base is not fetched, `cargo metadata` fails, the range lists
-//! no changed files at all, ...) the step runs over the whole workspace, as it
-//! did before, and says why. A step is skipped only when the selection is known
-//! and contains nothing for that step to check, and it prints the reason then
-//! too.
+//! no changed files at all, ...) the step runs over the whole workspace, as an
+//! unnarrowed step would, and says why. A step is skipped on the selection only
+//! when it is known and contains nothing for that step to check, and the reason
+//! is printed then too.
 //!
 //! The range comes from the refs prek exports to a pre-push hook:
 //! `PRE_COMMIT_FROM_REF` is the commit the remote already has (the remote
 //! branch tip for an update, the parent of the first unpushed commit for a new
 //! branch) and `PRE_COMMIT_TO_REF` is what is being pushed. With neither, for a
-//! manual run, it diffs `origin/main...HEAD` like `cargo xtask affected` does.
+//! manual run, it diffs `origin/main...HEAD`.
 //! `--base` overrides the from-ref.
 //!
 //! A step that already passed on this exact tree is skipped, and a green run is
 //! recorded: see [`crate::prepush_stamp`] for what a pass is keyed on (the
-//! step's cargo arguments, so a narrow pass never covers a wider run; the tree
-//! hash of `HEAD`; the toolchain; the environment) and why a dirty working tree
-//! neither uses nor writes one.
-//!
-//! As in [`crate::affected`], the decisions ([`push_from_env`], [`plan`],
-//! [`resolve_selection`]) are pure and unit-tested; running
-//! git and cargo is confined to [`run`], and [`execute`] takes both, the stamps
-//! and the output as parameters so its own behavior (the range it diffs,
-//! `--dry-run`, a failing cargo, a skipped or recorded pass, and what it prints
-//! about each) is tested too.
+//! step's cargo arguments; the tree hash of `HEAD`; the toolchain; the
+//! environment) and why a dirty working tree neither uses nor writes one.
 
 use std::io::Write;
 use std::process::Command;

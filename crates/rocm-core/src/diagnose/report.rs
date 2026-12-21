@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 //! Routing and the text report.
-//!
-//! [`upstream_route`] is the one place a [`Route`] is built, so every command that
-//! has to say "I don't recognise this" sends the user to the same tracker for the
-//! same target. [`render_report_text`] renders a [`DiagnoseReport`] for people.
 
 use super::{DiagnoseReport, HIGH_CONFIDENCE, MIN_SCORE_FOR_MATCH, PythonEnvironment, Route};
 use crate::examine::Examination;

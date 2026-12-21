@@ -12,12 +12,7 @@
 //! to that rule, so an edit to the file alone would never run the test.
 //! [`widen`] adds the reader crates of every changed file in
 //! [`CROSS_CRATE_READS`], and their dependents, to a selection.
-//! [`affected::select_with_readers`] applies it, and both CI's
-//! `cargo xtask affected` and the pre-push hook ([`crate::prepush`]) select
-//! through that one function, so they share every rule: given the same
-//! changed files, they select the same crates. Their changed files can
-//! differ: CI diffs the pull request against its base, while the hook diffs
-//! the pushed range and runs only for a push that changes a Rust file.
+//! [`affected::select_with_readers`] applies it to a set of changed files.
 
 use std::collections::BTreeSet;
 

@@ -5,12 +5,6 @@
 //! The uninstall plan: what would be removed, how that plan is rendered for
 //! review, and the filesystem-removal primitive used to carry it out.
 //!
-//! First relocated mechanically from `main.rs` (the `relocation` class in
-//! `docs/architecture.md`); the protected-root judgment described at the end
-//! was added here afterwards.
-//! `dispatch()`'s call sites are unaffected: none of this module's functions
-//! are called directly from `dispatch()`.
-//!
 //! This is deliberately a separate file from `uninstall.rs`, not folded into
 //! it: `uninstall.rs` owns what `rocm uninstall` itself does — carrying the
 //! plan out (`apply_uninstall_plan`, the one step that deletes), undoing the

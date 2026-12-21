@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The managed-service supervisor: the `rocmd supervise` entry and the recovery respawn.
+
 use crate::daemon_host::DaemonHost;
 use crate::persistence::load_service_record;
 use crate::watchers::stop_requested;

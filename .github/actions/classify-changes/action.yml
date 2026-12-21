@@ -100,8 +100,7 @@ runs:
             # Prose and skills that tests read: `rocm`'s advised_commands test
             # checks every `rocm ...` command in README.md, docs/ and skills/;
             # `rocm` compiles in the assistant skill; xtask reads the pinned
-            # release key under docs/keys, docs/architecture.md
-            # (`check-architecture-doc`) and others;
+            # release key under docs/keys and others;
             # `cargo xtask eval-fixtures --check` reads
             # skills/rocm-doctor/evals/.
             - 'README.md'

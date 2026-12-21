@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The engine protocol contract between `rocm`/`rocmd` and an engine crate.
+
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod fake_engine;
 
@@ -740,21 +742,15 @@ pub fn format_reported_device(
 
 /// The first pinned GPU ordinal recorded in a service state file, if any.
 ///
-/// The ordinal half of what [`format_reported_device`] renders, read from the
-/// state file every engine writes at launch. It lives beside that function for
-/// the same reason that one does: `rocm serve`'s `device:` row and
-/// `rocm services list` print whichever engine answered verbatim, so the two
-/// engines that pin ordinals (`engines/lemonade`, `engines/vllm`) have to agree
-/// on *which* ordinal they report, not only on how it is spelled. They had
-/// byte-identical private copies of this, which is one keystroke away from
-/// disagreeing silently — the same duplication `format_reported_device` was
-/// centralized to end.
+/// The ordinal half of what [`format_reported_device`] renders. It lives beside
+/// that function so engines share one reading of *which* ordinal they report,
+/// not only of how it is spelled.
 ///
 /// `None` covers every shape that is not a usable ordinal: no `gpu_indices`
 /// key, a non-array value, an empty list (a launch that pinned nothing, which
 /// is the default on Windows — see `format_reported_device`), a non-integer
-/// entry, and a value too large for `u32`. Those are "no ordinal to report",
-/// not errors: state files are written by engine processes of possibly
+/// first entry, and a first entry too large for `u32`. Those are "no ordinal to
+/// report", not errors: state files are written by engine processes of possibly
 /// different versions, and a row that says less is better than one that
 /// invents an ordinal or refuses to render.
 #[must_use]
@@ -898,11 +894,6 @@ mod tests {
 
     /// Every shape a state file can carry in `gpu_indices` resolves to "an
     /// ordinal" or "no ordinal", never to a panic or an invented value.
-    ///
-    /// This used to be two byte-identical private helpers in `engines/lemonade`
-    /// and `engines/vllm`, neither of which tested the shapes below; only the
-    /// happy path was reachable from either engine's own tests. Centralizing it
-    /// is what makes the edge cases testable in one place for both callers.
     #[test]
     fn the_first_pinned_ordinal_is_read_and_every_other_shape_is_absent() {
         use serde_json::json;

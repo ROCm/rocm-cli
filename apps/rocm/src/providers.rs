@@ -2,6 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Chat model providers: the request and response types, the `ProviderAdapter`
+//! dispatch to `LocalProvider` and `RemoteProvider`, and the remote HTTP transport.
+//!
+//! Both chat entry points pass their error through `explain_chat_error`, which
+//! applies `rocm_dash_core::chat_error`'s plain-language rewrite of a
+//! context-overflow refusal.
+
 mod local_http;
 mod tool_schema;
 mod wire;

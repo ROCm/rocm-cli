@@ -11,11 +11,9 @@
 //! composed with what the host can offer. **It never fetches weights** — which
 //! is the whole point: a user should not learn a model will not run by starting
 //! a download and waiting for it to fail. The curated path reads nothing beyond
-//! what the caller hands over. A GGUF reference *outside* the catalog is the one
+//! what the caller hands over. A GGUF reference *outside* the catalog is the
 //! exception, and a small one: [`attach_context_estimate`] reads the file's
-//! header (for a remote file: one repository listing, then a few megabytes by
-//! range request) and sizes the
-//! model from it. See [`crate::gguf_fit`].
+//! header and sizes the model from it. See [`crate::gguf_fit`].
 //!
 //! Three distinctions carry the design, and collapsing any of them produces a
 //! confident wrong answer:

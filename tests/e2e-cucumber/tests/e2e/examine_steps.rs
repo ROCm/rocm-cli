@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `examine.feature`.
+//!
+//! Many scenarios plant a simulated host under `host-root` (`ROCM_CLI_TEST_HOST_ROOT`)
+//! and stub probe tools such as `amd-smi` on `PATH`.
+
 use std::path::PathBuf;
 
 use cucumber::{given, then, when};

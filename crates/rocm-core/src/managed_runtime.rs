@@ -4,13 +4,7 @@
 
 //! The TheRock managed-runtime-environment surface.
 //!
-//! `ManagedRuntimeEnvironment`/`FrameworkInterpreter` (and its `InterpreterOrigin`), `active_managed_therock_*`,
-//! `prepend_runtime_paths`, and the registry-manifest probing behind them,
-//! including the managed-SDK probe candidates (`managed_therock_sdk_probe_candidates`,
-//! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps.
-//! amd-smi binary resolution (`resolve_amd_smi_binary*`) reads those same
-//! registry records from [`crate::amd_smi`] — a distinct concern that lives
-//! in its own module.
+//! amd-smi binary resolution (`resolve_amd_smi_binary*`) lives in [`crate::amd_smi`].
 
 use crate::gfx_target::normalize_therock_family;
 use crate::{

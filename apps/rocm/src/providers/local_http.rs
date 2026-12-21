@@ -2,23 +2,13 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The local provider's hand-rolled HTTP/1.1 transport: a blocking JSON POST
-//! ([`post_json_to_local_endpoint`]) and a streamed POST that feeds an SSE
-//! emitter in whichever body framing the engine answers with
-//! ([`stream_json_from_local_endpoint`]: chunked, `Content-Length`, or
-//! close-delimited), plus the `http://` endpoint parser both rely on.
+//! The local provider's hand-rolled HTTP/1.1 transport to an `http://` engine
+//! endpoint: a blocking JSON POST and a streamed one that feeds an SSE emitter.
 //!
-//! The streamed path decodes into the OpenAI-format emitter, so this module
-//! reads `OpenAiSseEmitter`; that is the only edge back into `providers`
-//! besides its shared types.
-//!
-//! Both posts answer a non-200 with the engine's own body alongside the status
-//! line ([`local_endpoint_refusal`]), and both take that body through the same
-//! [`read_refusal_body`], so chunk framing is stripped and the text is capped
-//! whichever funnel the caller came down. The transport does not interpret it
-//! beyond that: a context overflow and any other refusal leave here in the
-//! same shape, and `providers.rs` decides which of them is worth rewriting
-//! (ROCMAI-1407).
+//! Both posts take a non-200 answer's body through the same
+//! [`read_refusal_body`], so a refusal reads the same whichever funnel the
+//! caller came down. The transport does not interpret it: `providers.rs`
+//! decides which refusal is worth rewriting.
 
 use super::wire::OpenAiSseEmitter;
 use super::{ProviderStreamEvent, SseBytesEmitter};

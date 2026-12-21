@@ -4,11 +4,10 @@
 
 //! Whether this host can run a model through Vulkan.
 //!
-//! The CLI has always *asserted* this for a GPU with no ROCm build -- `examine`
-//! told a gfx90c user "the Vulkan backend can still be used" without ever
-//! looking. This probe is what makes that sentence evidence rather than a
-//! promise, and it is what lets a host outside the ROCm compatibility matrix be
-//! described by what it can do instead of only by what it cannot.
+//! A GPU with no ROCm build is told that the Vulkan backend can still be used;
+//! this probe is what makes that sentence evidence rather than a promise, and it
+//! is what lets a host outside the ROCm compatibility matrix be described by what
+//! it can do instead of only by what it cannot.
 //!
 //! Two sources, in increasing order of strength:
 //!

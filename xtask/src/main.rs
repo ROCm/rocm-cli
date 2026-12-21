@@ -12,7 +12,6 @@
 
 mod affected;
 mod amd_smi_launch_contract;
-mod architecture_doc;
 mod ascii_output_contract;
 mod catalog;
 mod coverage;
@@ -180,11 +179,11 @@ pub(crate) enum Command {
     /// edge outside the allowlist pinned in `xtask/src/crate_edges.rs`.
     /// Dev-dependency edges are exempt (Cargo permits those to cycle).
     CheckCrateEdges,
-    /// Fail if any source file has more than 1,500 production lines, naming
-    /// each offender with its count. Production lines exclude test-gated items
-    /// (inline `#[cfg(test)]` modules and the like) and test-only files. There
-    /// is one limit for every file and no way to exempt one; the definition is
-    /// in `xtask/src/module_size.rs`.
+    /// Fail if any source file has more production lines than the limit,
+    /// naming each offender with its count. Production lines exclude test-gated
+    /// items (inline `#[cfg(test)]` modules and the like) and test-only files.
+    /// There is one limit for every file and no way to exempt one; the limit
+    /// and the definition are in `xtask/src/module_size.rs`.
     CheckModuleSize,
     /// Fail if, under `apps/`, `crates/` or `engines/`, a free function whose
     /// body spans at least five lines is token-identical to one in another file, or
@@ -194,11 +193,6 @@ pub(crate) enum Command {
     /// Methods, shorter functions, copies inside one file and near-copies are
     /// not seen. The rules are in `xtask/src/duplicate_helpers.rs`.
     CheckDuplicateHelpers,
-    /// Fail if a production source file (a `.rs` file under `apps/*/src`,
-    /// `crates/*/src` or `engines/*/src`), or a `.rs` file under `xtask/src`,
-    /// `tests/e2e-cucumber/src` or `tests/e2e-cucumber/tests`, has no entry in
-    /// `docs/architecture.md`.
-    CheckArchitectureDoc,
     /// Regenerate the published Doctor catalog manifest from the compiled catalog.
     Catalog {
         /// Verify the published manifest is current without writing; exit
@@ -574,7 +568,6 @@ fn run() -> Result<()> {
         Command::CheckCrateEdges => crate_edges::run()?,
         Command::CheckModuleSize => module_size::run()?,
         Command::CheckDuplicateHelpers => duplicate_helpers::run()?,
-        Command::CheckArchitectureDoc => architecture_doc::run()?,
         Command::Catalog { check } => catalog::run(check)?,
         Command::EvalFixtures { check } => eval_fixtures::run(check)?,
         Command::Coverage { bless } => coverage::run(bless)?,

@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Steps for `lemonade_installs.feature`: what the user is told about the
-//! Lemonade copies ROCm CLI puts on disk (ROCMAI-825).
+//! Lemonade copies ROCm CLI puts on disk.
 //!
 //! Black-box throughout. The two Lemonade trees and the install record are
-//! planted as plain files in the layout the engine writes, so no scenario
-//! downloads anything; the refusal scenario reaches the engine's free-space
+//! planted as plain files in the layout the engine writes rather than
+//! downloaded; the refusal scenario reaches the engine's free-space
 //! check through the `rocm/e2e-test-hooks` override instead of a full drive,
 //! and the host-library refusal through the same build's library override.
 //!
@@ -19,7 +19,7 @@
 //! override.
 //!
 //! And the steps of lemonade-installs-14 to -20, what `rocm serve` shows and does
-//! while Lemonade's backend installs, and the key its request carries (ROCMAI-788).
+//! while Lemonade's backend installs, and the key its request carries.
 //! A stand-in `lemond` (`e2e_cucumber::fake_lemond_install`) plays a scripted event
 //! stream, and the same build's hooks send the install to it, shorten the notice
 //! period and the wait for a silent server, and end the process just after the

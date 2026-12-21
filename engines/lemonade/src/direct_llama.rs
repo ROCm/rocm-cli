@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Model resolution and the direct serve route: a packaged `llama-server` run on a GGUF file.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, format_http_base_url, http_get_text_with_auth, runtime_home_dir};
 use serde_json::{Value, json};
