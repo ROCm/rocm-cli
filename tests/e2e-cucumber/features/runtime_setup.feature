@@ -1027,7 +1027,8 @@ Feature: Runtime configuration
     Then the preview requests the gfx1200 device extras
     And uv was asked to resolve the versions twice and the second try completed the preview
 
-  # ROCMAI-778. runtime-45 and runtime-46 cover `uv`; this covers the CLI's own
+  # ROCMAI-778. runtime-45, runtime-46, runtime-48 and runtime-49 cover `uv`;
+  # this covers the CLI's own
   # downloads. Behind a proxy that re-signs HTTPS, the CLI's read of the package
   # index fails with `invalid peer certificate: UnknownIssuer`, and the failure
   # now ends with what to do: add the root certificate to the operating system's
@@ -1063,3 +1064,53 @@ Feature: Runtime configuration
     And the server logged the CLI refusing its certificate
     When the user previews again with SSL_CERT_FILE naming the certificate authority's file
     Then the second preview got past the certificate check and read the package index
+
+  # ROCMAI-778. Behind a proxy that re-signs HTTPS, `uv` fails with `invalid peer
+  # certificate: UnknownIssuer` and the install used to end on an exit status
+  # with nothing to act on. The failure now ends with the two variables that
+  # make `uv` trust the proxy, `SSL_CERT_FILE` and `UV_SYSTEM_CERTS`.
+  #
+  # The message and the claim it makes are checked together: the same install is
+  # run again with `SSL_CERT_FILE` set, as advised, and gets past the step that
+  # failed (the log shows `python find`, which only runs once `python install`
+  # has succeeded) with no certificate failure left. The recording `uv` cannot
+  # supply a usable interpreter, so the second install still fails further on;
+  # what is asserted is that it passed the certificate check, not that it
+  # completed. The recording `uv` does not read the file `SSL_CERT_FILE` names.
+  # The Given clears `SSL_CERT_FILE`, `UV_SYSTEM_CERTS` and `UV_NATIVE_TLS` from the
+  # CLI's environment so a runner that sets one cannot make the first install
+  # pass. The mirroring of `uv`'s own output at a terminal is runtime-49; the rest of
+  # it is unit-tested in `apps/rocm/src/therock/process.rs`.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-untrusted-certificate-names-the-fix @requires-os:linux
+  Scenario: runtime-48 - An SDK install that uv fails on an untrusted certificate names the variables that fix it, and they do
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    When the user tries to install a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for a second try
+    Then the install fails
+    And the failure names SSL_CERT_FILE and UV_SYSTEM_CERTS after what uv failed to do
+    And the install went no further than uv's request for a managed Python
+    And no runtime was installed
+    When the user installs again with SSL_CERT_FILE naming a certificate bundle
+    Then the second install got past the certificate check and asked uv for the next step
+
+  # ROCMAI-778. `uv` writes to a pipe so a failure can carry its output, and the CLI
+  # copies each chunk to the terminal as it arrives. This runs the install under a
+  # real terminal with a `uv` that writes its certificate error and then stays
+  # running: the line is on the screen while `uv` still runs, before the CLI's own
+  # failure message, which does not repeat what was already shown. It is the
+  # terminal side of runtime-48; the heartbeat for a quiet `uv` is unit-tested in
+  # `apps/rocm/src/therock/process.rs`, as its first line is eight seconds away.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-23.
+  @id:runtime-install-sdk-shows-uv-output-at-a-terminal-as-it-is-written @requires-os:linux
+  Scenario: runtime-49 - At a terminal, uv's output from an SDK install step is shown while uv is still running
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the network re-signs HTTPS with a certificate uv does not trust
+    And the recording uv stays running for a few seconds after it has written its output
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release under a real terminal
+    Then the terminal shows uv's certificate error before the install has reported a failure
+    And the install under the terminal then fails

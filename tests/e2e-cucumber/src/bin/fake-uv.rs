@@ -45,6 +45,10 @@
 //! `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS`, as real `uv` accepts. The files and
 //! stores those name are not read. Every other command behaves as without it.
 //!
+//! `FAKE_UV_EXIT_DELAY_MS` — milliseconds to wait after writing its output and before
+//! exiting, so a scenario can look at a terminal while `uv` is still running (unset:
+//! exit at once).
+//!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
@@ -76,7 +80,7 @@ fn main() {
              Caused by: client error (Connect)\n  \
              Caused by: invalid peer certificate: UnknownIssuer"
         );
-        std::process::exit(1);
+        exit_after_delay(1);
     }
     if std::env::var_os("FAKE_UV_INSTALLS_PYTHON").is_some() {
         install_python();
@@ -93,6 +97,17 @@ fn main() {
         }),
         Err(_) => 0,
     };
+    exit_after_delay(code);
+}
+
+/// Exit with `code` once `FAKE_UV_EXIT_DELAY_MS` has passed.
+fn exit_after_delay(code: i32) -> ! {
+    if let Ok(value) = std::env::var("FAKE_UV_EXIT_DELAY_MS") {
+        let millis: u64 = value.parse().unwrap_or_else(|e| {
+            panic!("FAKE_UV_EXIT_DELAY_MS={value:?} is not a number of milliseconds: {e}")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+    }
     std::process::exit(code);
 }
 
