@@ -374,6 +374,10 @@ fn report_cut_off(cut_off: &[&UninstallPlanEntry], report: &mut dyn FnMut(String
             RecordedPlace::Gone => {
                 report(format!("removed {} {}", entry.kind, entry.path.display()));
             }
+            // Not reached today: `remove_entries` defers only an entry whose
+            // place was found present or unreadable, and whether a place was
+            // recorded does not change between the two looks. Kept so the match
+            // stays exhaustive.
             RecordedPlace::NotRecorded => report(untold_line(entry)),
         }
     }

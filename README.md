@@ -3239,7 +3239,10 @@ on it (the review names them), and with `--keep-binaries`. A `PATH` line you
 wrote yourself is never touched. The `PATH` change is undone first: if it can't
 be, nothing is removed, so you can fix the cause and run `rocm uninstall` again.
 Each step is reported as it finishes, so if a later step fails, the output
-still shows what was already removed.
+still shows what was already removed. A folder that a link removed earlier cut
+off from its path is the one exception: it is reported once the other steps
+have had their turn, because a later step can still remove the place it is in,
+and it is reported even if a later step fails.
 
 On Linux it also removes the fish completion script (`completions/rocm.fish`
 in fish's config folder) that the installer recorded writing, even when the
