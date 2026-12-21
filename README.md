@@ -2158,6 +2158,11 @@ refused. Extended thinking, server tools (web search and the like), and image
 or other non-text content blocks are refused with an Anthropic
 `invalid_request_error` instead of being ignored.
 
+To point another application at either endpoint, see
+[Connect an external client](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/connect-external-clients.md),
+which gives the base URL each client family expects, how the key is sent,
+worked `curl` and SDK examples, and the routes that are still missing.
+
 `--engine aim` runs the model in a Docker container instead of a host
 process; it requires a reachable Docker daemon and is Linux/WSL2 only.
 `ROCM_CLI_AIM_READY_TIMEOUT_SECS` raises the 5-minute readiness wait for a
