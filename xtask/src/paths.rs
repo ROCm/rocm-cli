@@ -116,9 +116,9 @@ pub fn binary_name(name: &str) -> String {
 /// Run `cargo metadata --format-version 1 --locked <extra_args>` and return its
 /// raw stdout, or a descriptive error if the subprocess fails to run or exits
 /// non-zero. Shared by every command that reduces `cargo metadata` to its own
-/// subset of fields ([`crate::affected`], [`crate::crate_edges`],
-/// [`crate::manifest`]), so the subprocess invocation and error handling can't
-/// drift between them.
+/// subset of fields (the `affected`, `crate_edges` and `manifest` modules, of
+/// which `xtask-hooks` has only the last), so the subprocess invocation and
+/// error handling can't drift between them.
 ///
 /// Always passes `--locked` so callers read the committed `Cargo.lock` exactly,
 /// keeping repeated runs consistent and preventing resolution to newer

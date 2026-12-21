@@ -22,15 +22,15 @@
 
 default_install_hook_types: [pre-commit, pre-push]
 
-# The oldest prek this file is known to work with, the one CI runs: prek refuses an
-# older one and says how to update.
+# The oldest prek this file is known to work with: prek refuses an older one and says
+# how to update. The prek job in `.github/workflows/ci.yml` runs a pinned version and
+# fails on its own if that pin falls below this minimum, so no test ties the two.
 minimum_prek_version: '0.4.5'
 
 # Order and parallelism. prek runs hooks in ascending `priority` and runs the hooks
-# that share a priority at the same time (`PREK_MAX_CONCURRENCY` caps how many; the
-# prek job in `.github/workflows/ci.yml` pins the version CI runs). A hook with no
-# `priority` gets its position in this file, which would interleave with the
-# numbers below, so every hook sets one:
+# that share a priority at the same time (prek's documentation says how to cap how
+# many). A hook with no `priority` gets its position in this file, which would
+# interleave with the numbers below, so every hook sets one:
 #   10-50    hooks that rewrite source files, one priority each, so that no file is
 #            rewritten while another hook reads it and prek can say which hook
 #            changed one

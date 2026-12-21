@@ -11430,8 +11430,8 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
-    /// hook and the `clippy` job's step both run the strict command. The check
+    /// `check-duplicate-helpers` only stops a copy if the pre-commit hook and
+    /// the `clippy` job's step both run the strict command. The check
     /// takes no file arguments, so the hook sets `pass_filenames: false`, and
     /// `files:` alone decides when it fires: the Rust sources, and the baseline
     /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
