@@ -150,7 +150,7 @@ pub fn reverse_closure(
 ///   `manifest_downloads_contract` (xtask) reads it.
 /// - `tests/e2e-cucumber/README.md`: read by
 ///   `e2e_readme_lane_lists_match_the_workflows` and
-///   `ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios`
+///   `ci_windows_lifecycle_lane_selects_the_ids_the_e2e_readme_shows`
 ///   (both xtask).
 pub(crate) const XTASK_READ_DOCS: &[&str] = &["MANIFEST.md", "tests/e2e-cucumber/README.md"];
 
@@ -603,7 +603,7 @@ mod tests {
     fn select_e2e_cucumber_readme_forces_workspace() {
         // tests/e2e-cucumber/README.md is read by
         // e2e_readme_lane_lists_match_the_workflows for its lane lists and by
-        // ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios;
+        // ci_windows_lifecycle_lane_selects_the_ids_the_e2e_readme_shows;
         // unlike ordinary Markdown (see select_docs_only_is_empty) it must
         // force a full run, not resolve to `Selection::Empty`.
         let g = graph();

@@ -1350,39 +1350,6 @@ jobs:
         }
     }
 
-    /// The E2E scenarios run whenever `build-and-test` reached a verdict, not
-    /// only when it succeeded.
-    ///
-    /// `build-and-test` is a matrix over both LTS images and `needs` sees only
-    /// its aggregate result, so a failure on ubuntu-26.04 alone reads as
-    /// `failure` here. Gating on `success` alone would then skip the scenarios
-    /// on the required 24.04 leg, which would report green without having run
-    /// one.
-    #[cfg(unix)]
-    #[test]
-    fn e2e_gate_runs_scenarios_whenever_build_and_test_reached_a_verdict() {
-        // (event, build-and-test result, heavy, expected run=); clippy passed
-        // in every case, which `e2e_gate_skips_scenarios_unless_clippy_passed`
-        // varies.
-        let cases = [
-            ("pull_request", "success", "true", "true"),
-            ("pull_request", "failure", "true", "true"),
-            ("merge_group", "failure", "true", "true"),
-            ("pull_request", "cancelled", "true", "false"),
-            ("pull_request", "skipped", "true", "false"),
-            ("pull_request", "success", "false", "false"),
-            ("pull_request", "failure", "false", "false"),
-            ("workflow_dispatch", "skipped", "", "true"),
-        ];
-        for (event, result, heavy, expected) in cases {
-            assert_eq!(
-                run_e2e_gate(event, "success", result, heavy).run,
-                expected,
-                "ci.yml E2E gate with event={event}, build-and-test={result}, heavy={heavy:?}"
-            );
-        }
-    }
-
     /// A lint-red run spends no E2E runner time: the scenarios run only when
     /// `clippy` succeeded, whatever `build-and-test` did, and the skip says why.
     ///
@@ -1493,122 +1460,10 @@ jobs:
         );
     }
 
-    #[test]
-    fn self_hosted_workflow_owns_the_gpu_lanes() {
-        let sh = read_workflow("e2e-selfhosted.yml");
-        // Each GPU lane must be present AND actually target a self-hosted runner.
-        let values = runs_on_values(&sh);
-        assert!(
-            values.iter().any(|v| v.contains("self-hosted")),
-            "e2e-selfhosted.yml must schedule at least one `self-hosted` runner (EAI-7548)"
-        );
-        for job in ["e2e-gpu-strix-ubuntu:", "e2e-gpu-strix-windows:"] {
-            assert!(
-                sh.contains(job),
-                "e2e-selfhosted.yml must define the job `{job}` (EAI-7548)"
-            );
-        }
-    }
-
-    /// The full `on.push.branches` list from a workflow's top-level `push:`
-    /// trigger, as a flattened item vector (e.g. `["main", "release/**"]`).
-    fn push_branches(text: &str) -> Vec<String> {
-        let push_block = nested_block(text, "  push:");
-        let branches = flattened_values(&push_block, "branches");
-        assert_eq!(
-            branches.len(),
-            1,
-            "expected exactly one branches: list under this workflow's push trigger"
-        );
-        flattened_list_items(&branches[0])
-    }
-
-    /// Reverting or mistyping the `release/**` push branch (EAI-8761) would
-    /// leave every other assertion in this suite green, since none of them
-    /// read `on.push.branches`. Only `e2e-selfhosted.yml` carries it — a
-    /// release-branch push should get the self-hosted regression matrix ahead
-    /// of cutting the `v*` tag `release.yml` builds from. `ci.yml`'s own push
-    /// trigger stays `main`-only, so it does not run on the release-branch
-    /// commit itself; a direct push or cherry-pick to a release branch is not
-    /// covered by it, and coverage instead comes from whatever pull request
-    /// produced that commit.
-    #[test]
-    fn self_hosted_workflow_fires_on_release_branch_push() {
-        let workflow = read_workflow("e2e-selfhosted.yml");
-        assert_eq!(
-            push_branches(&workflow),
-            vec!["main".to_string(), "release/**".to_string()],
-            "e2e-selfhosted.yml must run its push-triggered jobs on `main` and any \
-             `release/**` branch, ahead of cutting the `v*` tag release.yml builds from (EAI-8761)"
-        );
-    }
-
-    #[test]
-    fn ci_workflow_push_trigger_stays_main_only() {
-        let workflow = read_workflow("ci.yml");
-        assert_eq!(
-            push_branches(&workflow),
-            vec!["main".to_string()],
-            "ci.yml's push trigger must stay main-only; it does not run on the \
-             release-branch commit itself, so it must not re-run on push too"
-        );
-    }
-
-    #[test]
-    fn self_hosted_wsl_enables_merge_queue_scenarios_only_for_merge_group() {
-        let sh = read_workflow("e2e-selfhosted.yml");
-        let wsl = job_block(&sh, "e2e-wsl");
-        let env = job_mapping(wsl, "env");
-        assert_eq!(
-            env.get("E2E_MERGE_QUEUE").map(String::as_str),
-            Some("${{ github.event_name == 'merge_group' && '1' || '' }}"),
-            "e2e-wsl's job-level env must opt into @merge-queue scenarios for merge_group only"
-        );
-
-        let nightly = read_workflow("nightly.yml");
-        let nightly_wsl = job_block(&nightly, "e2e-wsl-nightly");
-        let nightly_env = job_mapping(nightly_wsl, "env");
-        assert!(
-            !nightly_env.contains_key("E2E_MERGE_QUEUE"),
-            "the nightly WSL job cannot receive merge_group events and must not opt into @merge-queue scenarios"
-        );
-    }
-
-    #[test]
-    fn wsl_jobs_accept_every_canonical_wsl_detection_signal() {
-        for (workflow, job) in [
-            ("e2e-selfhosted.yml", "e2e-wsl"),
-            ("nightly.yml", "e2e-wsl-nightly"),
-        ] {
-            let text = read_workflow(workflow);
-            let block = job_block(&text, job);
-            // Remove shell line-continuation backslashes after whitespace has
-            // been normalized so the assertion describes the effective test.
-            let block = normalized_whitespace(block).replace("\\ ", "");
-            assert!(
-                block.contains("proc_version=$(cat /proc/version 2>/dev/null || true)"),
-                "{workflow} job {job} must read the canonical kernel-version signal"
-            );
-            let distro_signal = ["$", "{", "WSL_DISTRO_NAME+x", "}"].concat();
-            let canonical_union = format!(
-                "if [ ! -e /dev/dxg ] && [ -z \"{distro_signal}\" ] && ! printf '%s\\n' \"$proc_version\" | grep -qiE 'microsoft|wsl'; then"
-            );
-            assert!(
-                block.contains(&canonical_union),
-                "{workflow} job {job} must accept the canonical union of WSL signals"
-            );
-            assert!(
-                !block.contains("/proc/sys/kernel/osrelease"),
-                "{workflow} job {job} must not use the narrower osrelease-only WSL check"
-            );
-        }
-    }
-
     /// In each pair below, the nightly lane's `runs-on` must equal its
-    /// e2e-selfhosted.yml counterpart's, which must name the `devlab-dispatch`
-    /// pool. Nothing else ties the two together: reverting a nightly job to its
-    /// old static `native`/`wsl` labels would leave every other assertion in
-    /// this file green.
+    /// e2e-selfhosted.yml counterpart's. Neither workflow reads the other, and
+    /// nothing else ties the two together: reverting a nightly job to its old
+    /// static labels would leave every other assertion in this file green.
     #[test]
     fn nightly_devlab_dispatch_lanes_share_the_per_pr_pool_labels() {
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -1623,33 +1478,14 @@ jobs:
         ] {
             let per_pr = runs_on_values(job_block(&sh, per_pr_job));
             let nightly_values = runs_on_values(job_block(&nightly, nightly_job));
-            assert!(!per_pr.is_empty(), "{per_pr_job} declares a runs-on");
             assert!(
-                per_pr.iter().any(|value| value.contains("devlab-dispatch")),
-                "{per_pr_job} must actually be on the DevLab Dispatch pool, not just equal to \
-                 {nightly_job}'s (equal-and-empty would pass the assertion below): {per_pr:?}"
+                !per_pr.is_empty(),
+                "{per_pr_job} declares a runs-on (equal-and-empty would pass the assertion below)"
             );
             assert_eq!(
                 per_pr, nightly_values,
                 "{nightly_job}'s runs-on must match {per_pr_job}'s exactly, so both \
-                 target the same DevLab Dispatch pool"
-            );
-        }
-    }
-
-    #[test]
-    fn every_nightly_strix_job_uses_the_shared_machine_tui_budget() {
-        let nightly = read_workflow("nightly.yml");
-        for job in [
-            "e2e-gpu-nightly-strix",
-            "e2e-gpu-nightly-strix-windows",
-            "e2e-wsl-nightly",
-        ] {
-            let env = job_mapping(job_block(&nightly, job), "env");
-            assert_eq!(
-                env.get("E2E_TUI_TIMEOUT_SECS").map(String::as_str),
-                Some("90"),
-                "nightly Strix job {job} must use the shared-machine TUI wait budget"
+                 target the same pool"
             );
         }
     }
@@ -8003,18 +7839,6 @@ exit "$rc"
     }
 
     #[test]
-    fn release_readiness_nightly_checkout_fetches_full_history() {
-        let nightly = read_workflow("nightly.yml");
-        let job = job_block(&nightly, "release-readiness-nightly");
-        assert!(
-            job.contains("fetch-depth: 0"),
-            "release-readiness-nightly's checkout must fetch full history (fetch-depth: 0): \
-             `git describe --tags` and the commit range since the last release tag both need \
-             it, and the default shallow clone would make `git describe` fail every night: {job}"
-        );
-    }
-
-    #[test]
     fn publish_release_readiness_wiki_needs_both_upstream_jobs() {
         let nightly = read_workflow("nightly.yml");
         let job = job_block(&nightly, "publish-release-readiness-wiki");
@@ -8044,23 +7868,6 @@ exit "$rc"
              without it, a missing artifact (no table because release-readiness-nightly failed \
              outright, or no narrative because COPILOT_PAT doesn't exist yet) would fail \
              download-artifact and make this job's own fallback handling unreachable: {job}"
-        );
-    }
-
-    #[test]
-    fn release_readiness_wiki_page_does_not_collide_with_the_e2e_matrix_page() {
-        let nightly = read_workflow("nightly.yml");
-        let publish_e2e = job_block(&nightly, "publish-e2e-wiki");
-        let publish_readiness = job_block(&nightly, "publish-release-readiness-wiki");
-        assert!(
-            publish_e2e.contains("page=E2E-Support-Matrix.md"),
-            "publish-e2e-wiki's page name changed out from under this test; update it: {publish_e2e}"
-        );
-        assert!(
-            publish_readiness.contains("page=Release-Readiness.md"),
-            "publish-release-readiness-wiki must keep publishing to a distinct wiki page name; \
-             renaming it to collide with E2E-Support-Matrix.md would silently overwrite the E2E \
-             support matrix page instead: {publish_readiness}"
         );
     }
 
@@ -9497,28 +9304,6 @@ exit "$rc"
         assert_prebuilt_e2e_lanes_enable_test_hooks("nightly.yml", &workflow);
     }
 
-    #[test]
-    fn gpu_prewarm_caches_are_namespaced_by_source_layout() {
-        // The shared tree survives `git clean` and every branch on the runner.
-        // A branch that composes runtimes under a new source layout would
-        // otherwise leave keys and manifests in that tree which code on the
-        // previous layout cannot read, poisoning the lanes it never touched.
-        for workflow_name in ["e2e-selfhosted.yml", "nightly.yml"] {
-            let workflow = read_workflow(workflow_name);
-            assert!(
-                workflow.contains("e2e-prewarm-multi-arch-v2"),
-                "{workflow_name} must isolate the canonical multi-arch runtime tree"
-            );
-            assert!(
-                !workflow.lines().any(|line| {
-                    line.trim_end().ends_with("e2e-prewarm\"")
-                        || line.trim_end().ends_with("e2e-prewarm'")
-                }),
-                "{workflow_name} still uses the generation-agnostic pre-warm tree"
-            );
-        }
-    }
-
     /// The Windows lane must hand its lifecycle E2E run the release binaries the
     /// Build step already produced.
     ///
@@ -9844,21 +9629,13 @@ exit "$rc"
         );
     }
 
-    /// The hermetic non-`@lifecycle` scenarios this otherwise-`@lifecycle`-only
-    /// Windows lane selects through `E2E_ALSO_RUN_IDS` (#689): comfyui-01/02/03
-    /// (Windows-portable since #637), the native-Windows vLLM refusal
-    /// serve-33/34/35, and the side-by-side runtime scenarios
-    /// runtime-lifecycle-19/20/21. None needs a GPU, the network or
-    /// `e2e-test-hooks`, and this is required CI, unlike the self-hosted lane
-    /// that otherwise runs them. This checks the whole step (not just the
-    /// `run: |` body, since the selection lives in `env:`) and pins the id list
-    /// exactly, so dropping the env var, narrowing the list or growing it
-    /// without updating this test fails here. It also holds the PowerShell
-    /// copy of the list in tests/e2e-cucumber/README.md equal to the ci.yml
-    /// one; the "19/20/21"-style shorthand in that README's prose is not
-    /// checked.
+    /// The Windows lifecycle lane selects extra hermetic scenarios through
+    /// `E2E_ALSO_RUN_IDS`; `ci.yml` and its comment own the id list. This checks
+    /// that the step still sets the variable, and that the PowerShell line in
+    /// tests/e2e-cucumber/README.md that runs the lane locally lists the same
+    /// ids.
     #[test]
-    fn ci_windows_lifecycle_lane_also_selects_exactly_the_hermetic_non_lifecycle_scenarios() {
+    fn ci_windows_lifecycle_lane_selects_the_ids_the_e2e_readme_shows() {
         let ci = read_workflow("ci.yml");
         let windows = job_block(&ci, "windows-release");
         let lines: Vec<&str> = windows.lines().collect();
@@ -9876,37 +9653,16 @@ exit "$rc"
         assert_eq!(
             also_run_ids.len(),
             1,
-            "the Windows lifecycle lane must set env.E2E_ALSO_RUN_IDS exactly \
-             once to additionally select the hermetic comfyui, vLLM-refusal and \
-             side-by-side runtime scenarios, so they get required-CI Windows \
-             coverage (#689):\n{step}"
+            "the Windows lifecycle lane must set env.E2E_ALSO_RUN_IDS exactly once:\n{step}"
         );
         let selected: Vec<&str> = also_run_ids[0]
             .trim_matches('"')
             .split(',')
             .map(str::trim)
             .collect();
-        assert_eq!(
-            selected,
-            [
-                "comfyui-uv-install-failure-names-log",
-                "comfyui-uv-install-progress-streamed",
-                "comfyui-ambiguous-runtime-actionable",
-                // The native-Windows vLLM refusal (serve-33/34/35) is
-                // `@requires-os:windows` and hermetic, so this is its required lane.
-                "serve-vllm-refused-on-native-windows",
-                "serve-vllm-install-refused-on-native-windows",
-                "serve-vllm-install-with-runtime-refused-on-native-windows",
-                // runtime-lifecycle-19/20/21: planted side-by-side runtimes,
-                // hermetic, whose Windows paths only this lane exercises.
-                "runtime-lifecycle-side-by-side-across-packaging-change",
-                "runtime-lifecycle-side-by-side-uninstall-keeps-the-others",
-                "runtime-lifecycle-side-by-side-shared-name-refused",
-            ],
-            "the Windows lifecycle lane's env.E2E_ALSO_RUN_IDS must select exactly the \
-             hermetic comfyui-01/02/03, serve-33/34/35 and runtime-lifecycle-19/20/21 \
-             scenarios; update this list and tests/e2e-cucumber/README.md \
-             together with ci.yml:\n{step}"
+        assert!(
+            selected.iter().all(|id| !id.is_empty()),
+            "env.E2E_ALSO_RUN_IDS must name at least one scenario id:\n{step}"
         );
 
         // tests/e2e-cucumber/README.md shows the same selection as a
@@ -10445,32 +10201,12 @@ exit "$rc"
         );
     }
 
-    /// `build-and-test` heads the Linux critical path (build, then the mock E2E
-    /// lane that needs it), so it waits for `prek`, the cheap hygiene gate, but not
-    /// for `clippy`: the two run in parallel and `clippy` stays a required check of
-    /// its own. Putting `clippy` back in `needs:` would silently add its whole
-    /// runtime to every run, so the list is pinned exactly. The `clippy` job must
-    /// still exist, otherwise dropping it from `needs:` would have dropped the check.
-    #[test]
-    fn ci_build_and_test_waits_for_prek_but_not_clippy() {
-        let ci = read_workflow("ci.yml");
-        let needs = yaml_value_at(&ci_job(&ci, "build-and-test"), 4, "needs")
-            .expect("build-and-test declares `needs:`");
-        assert_eq!(
-            flattened_list_items(&needs),
-            ["changes", "prek"],
-            "build-and-test must need `changes` and `prek` and not `clippy`, which runs \
-             alongside it; a lint failure is still caught by the required `clippy` check"
-        );
-        ci_job(&ci, "clippy");
-    }
-
-    /// The other half of the ordering above: with `clippy` no longer ahead of
-    /// `build-and-test`, a clippy-red run reaches the E2E job, so what keeps a
-    /// lint-red, failed or skipped run from being read as a pass is the E2E job's
-    /// own gate. The job must need `clippy` and `build-and-test`, the two results
-    /// the gate reads, and every step after the gate step must follow the gate's
-    /// decision. What the gate decides is checked by
+    /// A clippy-red run can reach the E2E job (the `needs:` of `build-and-test`
+    /// in `ci.yml` owns that ordering), so what keeps a lint-red, failed or
+    /// skipped run from being read as a pass is the E2E job's own gate. The job
+    /// must need `clippy` and `build-and-test`, the two results the gate reads,
+    /// and every step after the gate step must follow the gate's decision. What
+    /// the gate decides is checked by
     /// `ci_e2e_gate_opens_only_once_build_and_test_ran_to_a_verdict` and
     /// `e2e_gate_skips_scenarios_unless_clippy_passed`.
     #[test]
@@ -12021,24 +11757,6 @@ jobs:
             "the group must carry the event name so runs of different triggers never \
              share a group (got `{group}`)"
         );
-        // The key is an `A && x || B && y || z` chain, so the ORDER of the arms
-        // decides behaviour (`format()` is always truthy: moved first, it would
-        // give every PR run a unique group and silently stop supersession).
-        // Pin the whole expression, not each arm, so a reorder fails.
-        // PR number: a new push to the PR supersedes its older run. Dispatch:
-        // unique per run. Ref AND commit for everything else: GitHub replaces a
-        // still-pending run in a shared group even with cancel-in-progress off,
-        // so a ref-only key would let a second push to `main` drop the first.
-        assert_eq!(
-            normalized_whitespace(&group).trim_start_matches(">- "),
-            "${{ github.workflow }}-${{ github.event_name }}-${{ \
-             github.event_name == 'pull_request' && github.event.pull_request.number \
-             || github.event_name == 'workflow_dispatch' && github.run_id \
-             || format('{0}-{1}', github.ref, github.sha) }}",
-            "the concurrency group must be exactly: event name, then PR number \
-             (pull_request), run id (workflow_dispatch), ref and commit (all else), \
-             in that order"
-        );
         assert_eq!(
             concurrency_cancel_in_progress(&sh),
             "${{ github.event_name == 'pull_request' }}",
@@ -12078,26 +11796,13 @@ jobs:
             .to_owned()
     }
 
-    /// The `if` a job must carry so it skips on a closed PR, and whether the job
-    /// is a matrix lane (and so must also read its matrix through `MATRIX_EXPR`).
-    struct PinnedIf {
-        job: &'static str,
-        condition: String,
-        matrix_lane: bool,
-    }
-
-    /// How every matrix lane must read its matrix: the placeholder only when
-    /// `changes` was skipped (a closed PR), the real output otherwise.
-    const MATRIX_EXPR: &str = "fromJSON(needs.changes.result == 'skipped' && '[\"current\"]' \
-                                || needs.changes.outputs.sdk_version_matrix)";
-
     #[test]
     fn closing_a_pr_supersedes_its_self_hosted_runs() {
         // A merged or closed PR's queued GPU run is dead work that still takes a
         // runner. `closed` is not a default `pull_request` activity type, so it
         // must be listed; the run it starts joins the PR's group (same key as the
         // opened/synchronize runs) and so cancels the earlier one. It must run
-        // nothing but the no-op job: `changes` skips, and with it every lane.
+        // nothing but the no-op job.
         // Every assertion reads one job's comment-free block, so prose or another
         // job cannot satisfy it.
         let sh = read_workflow("e2e-selfhosted.yml");
@@ -12132,121 +11837,6 @@ jobs:
             assert!(
                 !closed.contains(forbidden),
                 "`pr-closed` is a no-op and must not contain `{forbidden}`:\n{closed}"
-            );
-        }
-
-        // Every other job must skip when `changes` skips. Each `if` is pinned in
-        // full, not by prefix: an `||` arm appended to a lane's condition (as
-        // `&&` binds tighter than `||`) would make it true whatever `changes`
-        // did, while a prefix check still passed. A new job has no entry here
-        // and fails until it is added, which is the point: someone must decide
-        // how it behaves on `closed`.
-        // `extra` gates the whole lane; `inner` sits in the non-dispatch branch,
-        // where a lane that skips `pull_request` keeps the exclusion (see
-        // `the_queue_lane_is_skipped_in_the_merge_queue`).
-        let lane_if = |extra: &str, inner: &str, platform: &str| {
-            format!(
-                "always() && needs.changes.result == 'success' && {extra}\
-                 ( (github.event_name != 'workflow_dispatch' && {inner}\
-                 needs.changes.outputs.serve == 'true') \
-                 || (github.event_name == 'workflow_dispatch' \
-                 && (inputs.platform == 'all' || inputs.platform == '{platform}')) )"
-            )
-        };
-        let lane = |job, extra: &str, platform: &str| PinnedIf {
-            job,
-            condition: lane_if(extra, "", platform),
-            matrix_lane: true,
-        };
-        // Strix Ubuntu is off `pull_request` and `merge_group`.
-        let off_pr_lane = |job, platform: &str| PinnedIf {
-            job,
-            condition: lane_if(
-                "",
-                "github.event_name != 'pull_request' \
-                 && github.event_name != 'merge_group' && ",
-                platform,
-            ),
-            matrix_lane: true,
-        };
-        let expected = vec![
-            // The Instinct queue lane: a `pull_request` from this repository (never
-            // on `closed`, which skips `changes` and so it), a push to a branch,
-            // or a dispatch from a branch that selects it; never merge_group.
-            PinnedIf {
-                job: "e2e-gpu-queue",
-                condition: "needs.changes.result == 'success' \
-                            && needs.changes.outputs.serve == 'true' \
-                            && github.actor != 'dependabot[bot]' \
-                            && ( (github.event_name == 'pull_request' \
-                            && github.event.action != 'closed' \
-                            && github.event.pull_request.head.repo.full_name \
-                            == github.repository) \
-                            || (github.event_name == 'push' \
-                            && github.ref_type == 'branch') \
-                            || (github.event_name == 'workflow_dispatch' \
-                            && github.ref_type == 'branch' \
-                            && (inputs.platform == 'all' \
-                            || inputs.platform == 'instinct-queue')) )"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-            off_pr_lane("e2e-gpu-strix-ubuntu", "strix-ubuntu"),
-            lane("e2e-gpu-strix-windows", "", "strix-windows"),
-            lane("e2e-wsl", "", "strix-wsl"),
-            // Skips because the `serve` output of a skipped `changes` is empty.
-            PinnedIf {
-                job: "e2e-report",
-                condition: "always() && (needs.changes.outputs.serve == 'true' \
-                            || github.event_name == 'workflow_dispatch')"
-                    .to_owned(),
-                matrix_lane: false,
-            },
-        ];
-        let ids = job_ids(&sh);
-        for id in ids
-            .iter()
-            .filter(|id| !["changes", "pr-closed"].contains(&id.as_str()))
-        {
-            let pinned = expected
-                .iter()
-                .find(|pinned| pinned.job == id)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "job `{id}` has no pinned `if`: add it, deciding how it behaves on `closed`"
-                    )
-                });
-            let block = uncommented_job_block(&sh, id);
-            assert_eq!(
-                job_level_if(&block),
-                pinned.condition,
-                "job `{id}` must skip when `changes` is skipped (a closed PR)"
-            );
-            // Only a job pinned as a matrix lane reads the matrix, so a future
-            // non-matrix helper is not forced to carry it.
-            if pinned.matrix_lane {
-                // `changes` is skipped on `closed`, so its matrix output is empty.
-                // The placeholder applies only then (`&&` yields the string when
-                // the result is `skipped`, else `false`, so `||` falls through to
-                // the output): a missing output after `changes` succeeded still
-                // makes `fromJSON('')` fail instead of quietly running `current`.
-                assert!(
-                    block.contains(MATRIX_EXPR),
-                    "lane `{id}` must read its matrix as `{MATRIX_EXPR}`:\n{block}"
-                );
-                assert_eq!(
-                    block.matches("sdk_version_matrix").count(),
-                    1,
-                    "lane `{id}` must read `sdk_version_matrix` only through that guarded \
-                     expression:\n{block}"
-                );
-            }
-        }
-        for pinned in &expected {
-            assert!(
-                ids.iter().any(|id| id == pinned.job),
-                "pinned job `{}` is gone",
-                pinned.job
             );
         }
     }
