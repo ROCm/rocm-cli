@@ -15,13 +15,13 @@ use std::ffi::OsString;
 
 #[derive(Parser, Debug)]
 #[command(name = "rocmd", about = "rocm-cli local supervisor", version = env!("ROCM_CLI_VERSION"))]
-pub(crate) struct Cli {
+struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand, Debug)]
-pub(crate) enum Command {
+enum Command {
     Run {
         #[arg(
             long,
