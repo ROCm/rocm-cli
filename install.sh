@@ -254,21 +254,38 @@ has_pinned_release_keys() {
   [ -n "${PINNED_RELEASE_PUBLIC_KEY_CURRENT}" ] || [ -n "${PINNED_RELEASE_PUBLIC_KEY_NEXT}" ]
 }
 
+# Where the signing key comes from: path or pem when the user named one, else
+# pinned. resolve_public_keys, the pull request channel's key check and the
+# signature line all decide from this, so none can disagree with the others.
+signing_key_origin() {
+  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ]; then
+    printf 'path\n'
+  elif [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
+    printf 'pem\n'
+  else
+    printf 'pinned\n'
+  fi
+}
+
 # Emit the candidate signing public keys as newline-separated file paths. An
 # explicit env-provided key wins (an escape hatch for private mirrors); otherwise
 # the pinned production trust roots are used. Requires ${tmp_dir} to exist.
 resolve_public_keys() {
-  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ]; then
-    printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH}"
-    return 0
-  fi
-
-  if [ -n "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
-    key_path="${tmp_dir}/rocm-cli-signing-public-key.pem"
-    printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM}" > "${key_path}"
-    printf '%s\n' "${key_path}"
-    return 0
-  fi
+  case "$(signing_key_origin)" in
+    path)
+      printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH}"
+      return 0
+      ;;
+    pem)
+      key_path="${tmp_dir}/rocm-cli-signing-public-key.pem"
+      printf '%s\n' "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM}" > "${key_path}"
+      printf '%s\n' "${key_path}"
+      return 0
+      ;;
+    *)
+      # pinned: the keys below
+      ;;
+  esac
 
   pinned_index=0
   for pinned_pem in "${PINNED_RELEASE_PUBLIC_KEY_CURRENT}" "${PINNED_RELEASE_PUBLIC_KEY_NEXT}"; do
@@ -475,14 +492,24 @@ profile_has_own_block() {
   ' "$1"
 }
 
+path_edit_record_path() {
+  printf '%s\n' "${INSTALL_DIR}/.rocm-cli-path-edit"
+}
+
+# Set when this run added a line to the record, so that the closing output
+# names the record only for edits this run made, never for a file an earlier
+# run left behind.
+PATH_EDIT_RECORDED=0
+
 # Add one line to the record of the PATH change this installer made, unless it
 # is already there.
 record_path_edit() {
-  record="${INSTALL_DIR}/.rocm-cli-path-edit"
+  record="$(path_edit_record_path)"
   if [ -f "${record}" ] && grep -qxF "$1" "${record}"; then
     return 0
   fi
   printf '%s\n' "$1" >> "${record}"
+  PATH_EDIT_RECORDED=1
 }
 
 # The folder fish reads its config from: $XDG_CONFIG_HOME/fish when that is
@@ -819,7 +846,7 @@ public_keys="$(resolve_public_keys)"
 # CI does not sign pull request bundles, so the pinned release keys do not
 # apply to them: a key is used only when one was named explicitly or a
 # signature was required, and then the missing .sig fails the install.
-if [ -n "${PR_NUMBER}" ] && [ -z "${ROCM_CLI_SIGNING_PUBLIC_KEY_PATH:-}" ] && [ -z "${ROCM_CLI_SIGNING_PUBLIC_KEY_PEM:-}" ]; then
+if [ -n "${PR_NUMBER}" ] && [ "$(signing_key_origin)" = "pinned" ]; then
   public_keys=""
 fi
 
@@ -858,7 +885,17 @@ if [ "${require_sig}" -eq 1 ] || [ -n "${public_keys}" ]; then
     fetch "${sig_url}" "${sig_path}" "required signature sidecar is missing or unavailable: ${sig_url}"
   fi
   verify_signature "${archive_path}" "${sig_path}" "${public_keys}"
-  ok "signature verified"
+  if [ "$(signing_key_origin)" = "pinned" ]; then
+    signing_key_words="the pinned release key"
+  else
+    signing_key_words="the key you supplied"
+  fi
+  if [ -n "${LOCAL_ARCHIVE}" ]; then
+    verified_name="${LOCAL_ARCHIVE##*/}"
+  else
+    verified_name="${asset_base}"
+  fi
+  ok "signature verified: ${verified_name} against ${signing_key_words}"
 fi
 
 # Everything above ran unchanged. Only now, with the artifact proven, is it
@@ -888,6 +925,7 @@ bundle_dir="$(find "${extract_dir}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 
 mkdir -p "${INSTALL_DIR}"
 write_minimal_config_if_missing
+info "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: ~/.rocm); rocm examine --verbose shows them"
 
 # Set physical_dir_result to the symlink-free path of folder $1; fails when it
 # cannot be entered. A sentinel after the path keeps command substitution from
@@ -964,6 +1002,7 @@ while IFS= read -r installed_path; do
   [ -n "${installed_path}" ] || continue
   info "${installed_path}"
 done < "${manifest_path}"
+info "install manifest: ${manifest_path}"
 
 ensure_installer_process_path
 
@@ -1017,6 +1056,11 @@ case ":${PATH}:" in
     info "run: ${INSTALL_DIR}/rocm examine"
     ;;
 esac
+
+# rocm uninstall reads the record to undo the edits above.
+if [ "${PATH_EDIT_RECORDED}" -eq 1 ]; then
+  info "install record of these edits: $(path_edit_record_path)"
+fi
 
 if [ "${UPDATE_SHELL_PATH}" -eq 1 ]; then
   cmd="rocm"
