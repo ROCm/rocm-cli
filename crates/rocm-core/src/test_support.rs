@@ -190,6 +190,25 @@ pub(crate) fn retired_temp_path(destination: &std::path::Path, millis: u128) -> 
     destination.with_file_name(name)
 }
 
+/// A finished run that printed `stdout` and ended as `outcome`, built by hand so a
+/// test on any host (the Windows CI job included) can hand a probe an ending
+/// without starting a program. `detail` is the executor's note that output may be
+/// short, which only an exit `0` reports ([`crate::CommandCapture::incomplete_output_note`]).
+pub(crate) fn capture_ending(
+    outcome: crate::command_capture::CommandOutcome,
+    stdout: &str,
+    detail: Option<&str>,
+) -> crate::CommandCapture {
+    crate::CommandCapture::from_run(
+        vec!["probe".to_owned()],
+        outcome,
+        None,
+        stdout.as_bytes().to_vec(),
+        Vec::new(),
+        detail.map(str::to_owned),
+    )
+}
+
 /// The ways a stand-in probe program can end, for the tests that run a host
 /// probe through the real executor.
 #[cfg(unix)]

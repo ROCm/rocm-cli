@@ -265,7 +265,16 @@ fn probe_msvc_redist_version_with(
     script: &str,
     timeout: Duration,
 ) {
-    let capture = run(program, &["-NoProfile", "-Command", script], timeout);
+    apply_msvc_version_capture(
+        e,
+        &run(program, &["-NoProfile", "-Command", script], timeout),
+        timeout,
+    );
+}
+
+/// [`probe_msvc_redist_version_with`] on a finished run, so a test on any host can
+/// hand it an ending of its choosing.
+fn apply_msvc_version_capture(e: &mut Examination, capture: &CommandCapture, timeout: Duration) {
     if capture.succeeded() {
         if let Some(why) = capture.incomplete_output_note() {
             e.notes.push(format!(
@@ -903,6 +912,13 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
+    fn hipinfo_killed_by_a_signal_reads_as_an_error_not_as_a_timeout() {
+        let e = hipinfo(&Ending::Killed);
+        assert_eq!(e.hipinfo_status, "error rc=-1");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
     fn hipinfo_that_times_out_says_so_in_its_status_and_as_a_failure() {
         let e = hipinfo(&Ending::PrintsThenHangs);
         assert_eq!(e.hipinfo_status, "timed-out");
@@ -964,6 +980,13 @@ mod fact_probe_outcome_tests {
     }
 
     #[test]
+    fn runtime_version_from_a_powershell_killed_by_a_signal_stays_unset() {
+        let e = msvc_version(&Ending::Killed);
+        assert_eq!(e.msvc_redist_version, "");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
     fn runtime_version_from_a_powershell_that_times_out_stays_unset_and_says_so_in_a_note() {
         let e = msvc_version(&Ending::PrintsThenHangs);
         assert_eq!(e.msvc_redist_version, "");
@@ -975,6 +998,158 @@ mod fact_probe_outcome_tests {
             e.probe_failures.is_empty(),
             "an unread version is not a failure: {:?}",
             e.probe_failures
+        );
+    }
+}
+
+/// What the `hipInfo.exe` and PowerShell reads make of each ending, on a
+/// hand-built run, so the Windows CI job runs the matrix too: the sibling module
+/// above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod fact_probe_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::capture_ending;
+    use std::io::ErrorKind;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const RUNTIME_VERSION: &str = "14.29.30133.0";
+
+    fn hipinfo(outcome: CommandOutcome, detail: Option<&str>) -> Examination {
+        let mut e = Examination::default();
+        apply_hipinfo_capture(
+            &mut e,
+            &capture_ending(outcome, "device#0\n  gcnArchName: gfx1100", detail),
+            LIMIT,
+        );
+        e
+    }
+
+    fn msvc_version(outcome: CommandOutcome, detail: Option<&str>) -> Examination {
+        let mut e = Examination::default();
+        apply_msvc_version_capture(
+            &mut e,
+            &capture_ending(outcome, RUNTIME_VERSION, detail),
+            LIMIT,
+        );
+        e
+    }
+
+    #[test]
+    fn hipinfo_reads_each_ending_as_its_own_status() {
+        let denied = ErrorKind::PermissionDenied;
+        for (outcome, status) in [
+            (CommandOutcome::Exited(0), "ok"),
+            (CommandOutcome::Exited(3), "error rc=3"),
+            (CommandOutcome::Signaled(Some(9)), "error rc=-1"),
+            (CommandOutcome::SpawnFailed(denied), "error rc=127"),
+            (CommandOutcome::TimedOut, "timed-out"),
+            (CommandOutcome::WaitFailed, "timed-out"),
+        ] {
+            assert_eq!(hipinfo(outcome, None).hipinfo_status, status, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn hipinfo_that_runs_out_of_time_is_a_failure_that_says_which_way() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "hipInfo.exe timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "hipInfo.exe could not be waited for",
+            ),
+        ] {
+            assert_eq!(
+                hipinfo(outcome, None).probe_failures,
+                [format!("{words}; GPU architectures not read from it")],
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hipinfo_that_did_not_run_out_of_time_adds_no_failure() {
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            let e = hipinfo(outcome, None);
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn hipinfo_that_exits_zero_with_output_still_arriving_is_ok_with_a_note() {
+        let e = hipinfo(CommandOutcome::Exited(0), Some("output still arriving"));
+        assert_eq!(e.hipinfo_status, "ok");
+        assert_eq!(
+            e.notes,
+            [
+                "hipInfo.exe output may be incomplete (output still arriving); a GPU architecture may be missing from its list"
+            ]
+        );
+    }
+
+    #[test]
+    fn runtime_version_is_read_only_from_a_run_that_exited_zero() {
+        assert_eq!(
+            msvc_version(CommandOutcome::Exited(0), None).msvc_redist_version,
+            RUNTIME_VERSION
+        );
+        for outcome in [
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+        ] {
+            let e = msvc_version(outcome, None);
+            assert_eq!(e.msvc_redist_version, "", "{outcome:?}");
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn runtime_version_that_ran_out_of_time_says_which_way_in_a_note() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "PowerShell timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "PowerShell could not be waited for",
+            ),
+        ] {
+            assert_eq!(
+                msvc_version(outcome, None).notes,
+                [format!("{words}; the runtime version was not read")],
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_version_that_ended_otherwise_adds_no_note() {
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::NotFound,
+        ] {
+            let e = msvc_version(outcome, None);
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+        }
+    }
+
+    #[test]
+    fn runtime_version_with_output_still_arriving_is_read_with_a_note() {
+        let e = msvc_version(CommandOutcome::Exited(0), Some("output still arriving"));
+        assert_eq!(e.msvc_redist_version, RUNTIME_VERSION);
+        assert_eq!(
+            e.notes,
+            [
+                "PowerShell output may be incomplete (output still arriving); the oldest runtime version may not have been read"
+            ]
         );
     }
 }

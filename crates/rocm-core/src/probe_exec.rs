@@ -356,6 +356,33 @@ mod tests {
     }
 
     #[test]
+    fn every_ending_has_its_own_words_led_by_the_program() {
+        let limit = Duration::from_secs(7);
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let cases = [
+            (CommandOutcome::TimedOut, "tool timed out after 7 s"),
+            (CommandOutcome::WaitFailed, "tool could not be waited for"),
+            (
+                CommandOutcome::Signaled(Some(9)),
+                "tool was killed by a signal",
+            ),
+            (
+                CommandOutcome::Signaled(None),
+                "tool was killed by a signal",
+            ),
+            (CommandOutcome::NotFound, "tool could not be started"),
+            (
+                CommandOutcome::SpawnFailed(denied),
+                "tool could not be started",
+            ),
+            (CommandOutcome::Exited(3), "tool returned non-zero"),
+        ];
+        for (outcome, words) in cases {
+            assert_eq!(ended_phrase("tool", outcome, limit), words, "{outcome:?}");
+        }
+    }
+
+    #[test]
     fn a_failure_to_wait_is_not_a_timeout_though_both_report_124() {
         // A real failure to wait cannot be provoked, so the captures are scripted.
         // The number the notes spell is the same for both, as it always was; the

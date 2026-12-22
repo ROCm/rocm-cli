@@ -7,6 +7,7 @@
 
 use super::Examination;
 use super::library_copies::libraries_on_ld_path;
+use crate::command_capture::CommandCapture;
 use crate::host_gpu::{
     CpuFacts, read_linux_cpu_facts, run_windows_system_query, windows_cpu_facts_with,
 };
@@ -55,7 +56,16 @@ fn windows_os_version_with(
     program: &str,
     timeout: std::time::Duration,
 ) -> String {
-    let capture = run(program, &["/C", "ver"], timeout);
+    windows_os_version_from(e, &run(program, &["/C", "ver"], timeout), timeout)
+}
+
+/// [`windows_os_version_with`] on a finished run, so a test on any host can hand
+/// it an ending of its choosing.
+fn windows_os_version_from(
+    e: &mut Examination,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> String {
     if capture.outcome.ran_out_of_time() {
         e.notes.push(format!(
             "{}; the Windows version was not read",
@@ -2063,6 +2073,13 @@ mod windows_os_version_outcome_tests {
     }
 
     #[test]
+    fn a_cmd_killed_by_a_signal_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::Killed);
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
     fn a_cmd_that_times_out_leaves_the_version_empty_and_says_so_in_a_note() {
         let (version, e) = version(&Ending::PrintsThenHangs);
         assert_eq!(
@@ -2090,6 +2107,94 @@ mod windows_os_version_outcome_tests {
                 && e.notes[0].contains("still arriving"),
             "{:?}",
             e.notes
+        );
+    }
+}
+
+/// What the Windows version read makes of each ending of `cmd /C ver`, on a
+/// hand-built run, so the Windows CI job runs the matrix too: the sibling module
+/// above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod windows_os_version_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::capture_ending;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    /// The version the read gave for a run that ended as `outcome` having printed
+    /// `stdout`, and the examination it wrote its notes into.
+    fn version(
+        outcome: CommandOutcome,
+        stdout: &str,
+        detail: Option<&str>,
+    ) -> (String, Examination) {
+        let mut e = Examination::default();
+        let version =
+            windows_os_version_from(&mut e, &capture_ending(outcome, stdout, detail), LIMIT);
+        (version, e)
+    }
+
+    #[test]
+    fn a_cmd_that_could_not_be_started_leaves_the_version_empty_and_says_nothing() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            let (version, e) = version(outcome, "", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_or_is_killed_gives_what_it_printed_without_a_note() {
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            let (version, e) = version(outcome, VER, None);
+            assert_eq!(version, VER, "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_runs_out_of_time_leaves_the_version_empty_and_says_which_way_in_a_note() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "cmd timed out after 1 s"),
+            (CommandOutcome::WaitFailed, "cmd could not be waited for"),
+        ] {
+            // Half a line had arrived, which is not a version.
+            let (version, e) = version(outcome, "Microsoft Windows [Vers", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert_eq!(
+                e.notes,
+                [format!("{words}; the Windows version was not read")],
+                "{outcome:?}"
+            );
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_output_still_arriving_gives_the_line_with_a_note() {
+        let (version, e) = version(
+            CommandOutcome::Exited(0),
+            VER,
+            Some("output was still arriving when the wait ended"),
+        );
+        assert_eq!(version, VER);
+        assert_eq!(
+            e.notes,
+            [
+                "cmd output may be incomplete (output was still arriving when the wait ended); the Windows version may be cut short"
+            ]
         );
     }
 }

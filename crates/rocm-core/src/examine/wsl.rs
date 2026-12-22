@@ -7,6 +7,7 @@
 //! host.
 
 use super::{Examination, WSL_MIN_UBUNTU, WSL_PLATFORM_NOTE, WslFacts};
+use crate::command_capture::CommandCapture;
 use crate::probe_exec::{MEDIUM, ended_phrase, run, run_utf16le, which};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -47,11 +48,21 @@ pub(super) fn probe_wsl(e: &mut Examination) {
         host_reachable,
         locally_probed: true,
     });
+    sync_wsl_facts_and_record_sight(e, sight);
+    e.notes.push(WSL_PLATFORM_NOTE.to_owned());
+}
+
+/// Mirror the WSL facts onto the shared fields, then record what the `rocminfo`
+/// run could not say.
+///
+/// One function so the order is held in one place: [`RocminfoSight::record_in`]
+/// overrides the status [`sync_shared_fields_from_wsl`] writes, and run first it
+/// would be overwritten with `unknown`.
+fn sync_wsl_facts_and_record_sight(e: &mut Examination, sight: Option<RocminfoSight>) {
     sync_shared_fields_from_wsl(e);
     if let Some(sight) = sight {
         sight.record_in(e);
     }
-    e.notes.push(WSL_PLATFORM_NOTE.to_owned());
 }
 
 /// Flatten a host-driver probe into the two [`WslFacts`] fields that carry it.
@@ -369,7 +380,8 @@ struct RocminfoSight {
 impl RocminfoSight {
     /// Record what the run could not say in the examination: the status and the
     /// failure of a run that was cut off, and the note of a short one. Called after
-    /// [`sync_shared_fields_from_wsl`], whose status it overrides.
+    /// [`sync_shared_fields_from_wsl`], whose status it overrides, by
+    /// [`sync_wsl_facts_and_record_sight`].
     fn record_in(self, e: &mut Examination) {
         if let Some(failure) = self.timed_out {
             e.rocminfo_status = "timed-out".to_owned();
@@ -384,7 +396,12 @@ impl RocminfoSight {
 /// [`probe_rocminfo_sight`] with the program and its limit passed in, so a test
 /// runs a stand-in program and a limit it can wait out.
 fn probe_rocminfo_sight_with(program: &str, timeout: Duration) -> RocminfoSight {
-    let capture = run(program, &[], timeout);
+    rocminfo_sight_from(&run(program, &[], timeout), timeout)
+}
+
+/// [`probe_rocminfo_sight_with`] on a finished run, so a test on any host can hand
+/// it an ending of its choosing.
+fn rocminfo_sight_from(capture: &CommandCapture, timeout: Duration) -> RocminfoSight {
     if capture.outcome.ran_out_of_time() {
         return RocminfoSight {
             sees_gpu: None,
@@ -1159,7 +1176,10 @@ mod fact_probe_outcome_tests {
         };
         sync_shared_fields_from_wsl(&mut e);
         assert_eq!(e.rocminfo_status, "unknown");
-        sight(&Ending::PrintsThenHangs, ROCMINFO_TEXT).record_in(&mut e);
+        sync_wsl_facts_and_record_sight(
+            &mut e,
+            Some(sight(&Ending::PrintsThenHangs, ROCMINFO_TEXT)),
+        );
         assert_eq!(e.rocminfo_status, "timed-out");
         assert_eq!(
             e.probe_failures,
@@ -1177,9 +1197,135 @@ mod fact_probe_outcome_tests {
             }),
             ..Examination::default()
         };
-        sync_shared_fields_from_wsl(&mut e);
-        sight(&Ending::PrintsThenExits(0), ROCMINFO_TEXT).record_in(&mut e);
+        sync_wsl_facts_and_record_sight(
+            &mut e,
+            Some(sight(&Ending::PrintsThenExits(0), ROCMINFO_TEXT)),
+        );
         assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn rocminfo_killed_by_a_signal_sees_no_gpu_and_says_nothing() {
+        let s = sight(&Ending::Killed, ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(false));
+        assert!(s.timed_out.is_none() && s.short_note.is_none());
+    }
+}
+
+/// What the `rocminfo` read makes of each ending, and how its answer reaches the
+/// examination, on a hand-built run, so the Windows CI job runs the matrix too:
+/// the sibling module above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod rocminfo_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::capture_ending;
+    use std::io::ErrorKind;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const AGENTS: &str = "Name: gfx1100";
+
+    fn sight(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> RocminfoSight {
+        rocminfo_sight_from(&capture_ending(outcome, stdout, detail), LIMIT)
+    }
+
+    #[test]
+    fn a_run_that_ran_out_of_time_leaves_the_question_open_and_says_which_way() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "rocminfo timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "rocminfo could not be waited for",
+            ),
+        ] {
+            // A GPU listed before the cut-off, so a reading of the text alone
+            // would say yes.
+            let s = sight(outcome, AGENTS, None);
+            assert_eq!(s.sees_gpu, None, "{outcome:?}");
+            assert_eq!(
+                s.timed_out,
+                Some(format!("{words}; GPU visibility not determined")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_ended_without_answering_sees_no_gpu_and_says_nothing() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(11)),
+        ] {
+            let s = sight(outcome, "", None);
+            assert_eq!(s.sees_gpu, Some(false), "{outcome:?}");
+            assert!(
+                s.timed_out.is_none() && s.short_note.is_none(),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_exited_zero_answers_by_what_it_listed() {
+        assert_eq!(
+            sight(CommandOutcome::Exited(0), AGENTS, None).sees_gpu,
+            Some(true)
+        );
+        assert_eq!(
+            sight(CommandOutcome::Exited(0), "no agents", None).sees_gpu,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_run_that_exited_zero_with_output_still_arriving_cannot_show_a_gpu_absent() {
+        let why = Some("output still arriving");
+        let listed = sight(CommandOutcome::Exited(0), AGENTS, why);
+        assert_eq!(listed.sees_gpu, Some(true));
+        let unlisted = sight(CommandOutcome::Exited(0), "no agents", why);
+        assert_eq!(unlisted.sees_gpu, None);
+        assert_eq!(
+            unlisted.short_note.as_deref(),
+            Some(
+                "rocminfo output may be incomplete (output still arriving); a GPU agent may be missing from the list"
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_off_run_reads_as_timed_out_after_the_facts_are_synced() {
+        // The call `probe_wsl` makes: the status the sync writes for an unanswered
+        // question is `unknown`, and the sight must come after it.
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: true,
+                rocm_sees_gpu: None,
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_wsl_facts_and_record_sight(&mut e, Some(sight(CommandOutcome::TimedOut, "", None)));
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 1 s; GPU visibility not determined"]
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_rocminfo_run_leaves_the_synced_status_alone() {
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: false,
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_wsl_facts_and_record_sight(&mut e, None);
+        assert_eq!(e.rocminfo_status, "missing");
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
     }
 }
