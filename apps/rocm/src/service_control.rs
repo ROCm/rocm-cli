@@ -4510,9 +4510,12 @@ mod tests {
         assert_eq!(second["pid_outcomes"], serde_json::json!([]), "{second}");
     }
 
-    /// A stop whose recorded process was seen to exit but whose tree kill did not
-    /// complete says so in those words, not as a timeout, and keeps what an
-    /// unconfirmed stop keeps: the claim and the state are checked together.
+    /// A stop whose recorded process was seen to exit but whose processes under it
+    /// were not all taken down and seen to exit (a tree kill that did not complete,
+    /// or a tree that could not be read) says so in those words, not as a timeout,
+    /// and keeps what an unconfirmed stop keeps: the claim and the state are
+    /// checked together. The report is a function of the outcome alone, so one
+    /// injected outcome stands for both causes.
     #[test]
     fn a_stop_with_an_unconfirmed_tree_kill_says_what_happened_and_keeps_the_service() {
         let (root, paths) = test_paths("services-stop-descendants-unconfirmed");

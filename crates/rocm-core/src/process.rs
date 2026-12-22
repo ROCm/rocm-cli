@@ -45,7 +45,7 @@ pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
 #[cfg(not(windows))]
 pub(crate) use tree::signal_process_scope;
-pub(crate) use tree::{TreeRead, process_tree_identities};
+pub(crate) use tree::{SettledTree, TreeRead, process_tree_identities, read_settled_tree};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -338,24 +338,25 @@ pub fn terminate_process(pid: u32) -> Result<()> {
 /// forever. To stop a process and know it is gone, use
 /// [`crate::terminate_verified`].
 #[cfg(not(windows))]
-#[allow(unsafe_code)] // libc FFI
 pub fn terminate_process(pid: u32) -> Result<()> {
-    let status = unsafe { libc::kill(pid.cast_signed(), libc::SIGTERM) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to terminate process {pid}"))
-    }
+    tree::raw_kill(pid, libc::SIGTERM).with_context(|| format!("failed to terminate process {pid}"))
 }
 
-/// Terminate `pid` together with every transitive child process.
+/// Terminate `pid` together with every transitive child process it can verify.
 ///
 /// Long-running engines such as vLLM spawn helper subprocesses (for example the
 /// `EngineCore` worker that holds the GPU allocation). Signalling only the
 /// launcher PID leaves those workers reparented to init, where they keep the
 /// model resident and the device memory pinned. Walking the descendant tree and
 /// signalling each process avoids that leak.
+///
+/// A child is signalled only while its start-time still matches the one the tree
+/// was read with, so a child whose start-time could not be read is skipped, and
+/// the result does not say so. When no read of the tree lists `pid` but the
+/// process is running and is the one that was captured, `pid` alone is signalled,
+/// also with an `Ok` result. An error is returned only when a signal could not be
+/// delivered, or when `pid` is held by another process or cannot be confirmed, in
+/// which case nothing was signalled.
 ///
 /// Like [`terminate_process`], this only sends the request: it does not wait
 /// for the processes to exit and does not escalate to `SIGKILL`. Use

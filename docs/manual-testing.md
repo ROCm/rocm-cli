@@ -1200,11 +1200,13 @@ rocm services restart <service-id> --yes
 `stop` prints `Local server stopped` only once every recorded process is
 confirmed gone; otherwise it prints `Local server stop not confirmed` on stderr,
 keeps the record and any endpoint key, and exits non-zero. It names each
-process that, or a process under it, did not exit. On Windows it also names one
-that did exit while taking the processes under it down did not complete
+process that, or a process under it, did not exit. It also names one that did
+exit while the processes under it were not all taken down and seen to exit, on
+Windows because taking them down did not complete and on Linux because they
+could not all be read
 (`not confirmed: process <pid> (<role>) exited, but a process under it may still
-be running`), and one that was already gone when that step ran with no other
-recorded process confirmed gone (`not confirmed: process <pid> (<role>) was
+be running`). On Windows it names one that was already gone when that step ran
+with no other recorded process confirmed gone (`not confirmed: process <pid> (<role>) was
 already gone when the processes under it were to be taken down`). For one it
 could not verify, it names an operating-system command to check on it. It never
 prints a `retry:` line.

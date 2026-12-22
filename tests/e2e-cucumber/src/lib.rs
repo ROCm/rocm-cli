@@ -252,8 +252,8 @@ pub fn stop_failure_summary(stderr: &str) -> String {
 ///
 /// A newline, not `"; "`: the detail lines a failed stop quotes can contain
 /// `"; "` themselves (`render_unconfirmed_service_stop` in
-/// `apps/rocm/src/services_text.rs`, the "did not complete; rocm does not keep
-/// this warning" wording), so a `"; "` between services would read as part of
+/// `apps/rocm/src/services_text.rs`, the "; rocm does not keep this warning"
+/// wording), so a `"; "` between services would read as part of
 /// the previous service's detail. A failed stop's quoted stderr is one line
 /// already ([`stop_failure_summary`] joins its lines with ` | `), so the newline
 /// is the only line break a quoted stop contributes; the other outcomes

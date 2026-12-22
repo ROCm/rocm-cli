@@ -2821,14 +2821,17 @@ stderr and exits with an error. It keeps the record, which still names the
 processes, and any endpoint key, which the server might still be enforcing.
 
 It names each process that, or a process under it, did not exit after it was
-signaled. On Windows it also names a process that did exit (or was already
-gone) when taking the processes under it down:
+signaled. It also names a process that did exit (or was already gone) when the
+processes under it could not all be taken down and seen to exit:
 
-- Did not complete
-- Found nothing, and no other recorded process is confirmed gone
+- On Windows, taking them down did not complete
+- On Windows, taking them down found nothing, and no other recorded process is
+  confirmed gone
+- On Linux, the processes under it could not all be read, so only what was read
+  was signaled
 
-It names it because, in either case, one of the processes under it might
-still be running.
+It names it because, in each case, one of the processes under it might still be
+running.
 
 For a process it could not verify as the server's (its recorded start-time can
 no longer be read back, or, on Windows, `rocm` cannot query it at all), it
