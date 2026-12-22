@@ -1444,7 +1444,7 @@ mod tests {
     fn latest_meaningful_log_line_leaves_out_the_lines_rocm_wrote_itself() {
         let head = "rocm: socket snapshot, after the port lease was released, before the engine spawns:\n\
             rocm: port 11435: no TCP socket with this local port\n\
-            rocm: vllm 0.9 (/venv/vllm): create_server_socket in entrypoints/x.py: SO_REUSEADDR set, SO_REUSEPORT not set\n";
+            rocm: SO_REUSEADDR set, SO_REUSEPORT not set (vllm 0.9 at /venv/vllm: create_server_socket in entrypoints/x.py)\n";
         let path = std::env::temp_dir().join(format!("serve-progress-{}.log", unique_suffix()));
         std::fs::write(&path, head).unwrap();
         assert_eq!(latest_meaningful_log_line(&path, None), None);

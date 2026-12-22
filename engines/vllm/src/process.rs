@@ -369,7 +369,9 @@ const VLLM_BIND_OPTIONS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prints one line saying whether the installed vLLM's `create_server_socket`
 /// sets `SO_REUSEADDR` and `SO_REUSEPORT` on the listening socket, and which
-/// `vllm` it read.
+/// `vllm` it read. The options come first, because the line is cut at
+/// [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters on its way to the log and the
+/// paths after them can be long.
 ///
 /// It reads the source of the installed package and imports none of it:
 /// `importlib.util.find_spec` locates `vllm` without running its `__init__`, so
@@ -426,19 +428,21 @@ for root in roots:
                 if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                         and node.name == "create_server_socket"):
                     found = options_set(node)
-                    print("vllm %s (%s): create_server_socket in %s: %s" % (
-                        version, root, os.path.relpath(path, root),
-                        ", ".join("%s %s" % (option, found.get(option, "not set")) for option in OPTIONS)))
+                    print("%s (vllm %s at %s: create_server_socket in %s)" % (
+                        ", ".join("%s %s" % (option, found.get(option, "not set")) for option in OPTIONS),
+                        version, root, os.path.relpath(path, root)))
                     raise SystemExit
-print("vllm %s (%s): no create_server_socket under vllm/entrypoints" % (version, roots[0]))
+print("no create_server_socket under vllm/entrypoints (vllm %s at %s)" % (version, roots[0]))
 "#;
 
 /// How much of a failed probe's output the evidence line keeps.
 const VLLM_BIND_OPTIONS_STDERR_KEPT: usize = 200;
 
 /// Another program's text or an error's, as one bounded line for the service log:
-/// control sequences and line breaks removed, so it cannot pass for a log line of
-/// its own, and cut at [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters.
+/// control sequences and line breaks removed by `rocm_core::terminal`'s
+/// `strip_terminal_control_sequences`, the helper every log-line sanitiser in
+/// this change uses, so it cannot pass for a log line of its own, and cut at
+/// [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters.
 fn evidence_text(text: &str) -> String {
     rocm_core::terminal::strip_terminal_control_sequences(text.trim())
         .chars()
@@ -2792,23 +2796,57 @@ mod tests {
     #[cfg(unix)]
     fn bind_options_for_fake_vllm(source: &str) -> Result<String> {
         let dir = tempfile::tempdir()?;
-        let entrypoints = dir.path().join("vllm").join("entrypoints");
+        let line = bind_options_line_in(dir.path(), source)?;
+        let root = dir.path().join("vllm");
+        assert!(line.contains(&root.display().to_string()), "{line}");
+        Ok(line.replace(&root.display().to_string(), "<vllm>"))
+    }
+    /// The line the bind options script prints for a throwaway `vllm` package
+    /// under `parent`, as it prints it.
+    #[cfg(unix)]
+    fn bind_options_line_in(parent: &Path, source: &str) -> Result<String> {
+        let entrypoints = parent.join("vllm").join("entrypoints");
         fs::create_dir_all(&entrypoints)?;
         fs::write(
-            dir.path().join("vllm").join("__init__.py"),
+            parent.join("vllm").join("__init__.py"),
             "raise RuntimeError('imported')",
         )?;
         fs::write(entrypoints.join("server.py"), source)?;
         let output = ProcessCommand::new("python3")
             .arg("-c")
             .arg(VLLM_BIND_OPTIONS_SCRIPT)
-            .env("PYTHONPATH", dir.path())
+            .env("PYTHONPATH", parent)
             .output()?;
         assert!(output.status.success(), "{output:?}");
-        let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let root = dir.path().join("vllm");
-        assert!(line.contains(&root.display().to_string()), "{line}");
-        Ok(line.replace(&root.display().to_string(), "<vllm>"))
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+    /// A package under a long installation path, which the evidence line's bound
+    /// must not turn into a line without the options.
+    #[cfg(unix)]
+    #[test]
+    fn a_long_installation_path_does_not_cut_the_options_out_of_the_evidence() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let parent = dir.path().join("a".repeat(120)).join("b".repeat(120));
+        let source = "import socket\n\
+            def create_server_socket(addr):\n    s = socket.socket()\n\
+            \x20   s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n    return s\n";
+        let line = bind_options_line_in(&parent, source)?;
+        assert!(
+            line.chars().count() > VLLM_BIND_OPTIONS_STDERR_KEPT,
+            "{line}"
+        );
+        let kept = evidence_text(&line);
+        assert!(
+            kept.starts_with("SO_REUSEADDR set, SO_REUSEPORT not set"),
+            "{kept}"
+        );
+        // The same for a package whose source has no such function.
+        let line = bind_options_line_in(&parent, "x = 1\n")?;
+        assert!(
+            evidence_text(&line).starts_with("no create_server_socket under vllm/entrypoints"),
+            "{line}"
+        );
+        Ok(())
     }
     #[cfg(unix)]
     #[test]
@@ -2823,21 +2861,21 @@ mod tests {
             def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(set)?,
-            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
-             SO_REUSEADDR set, SO_REUSEPORT not set"
+            "SO_REUSEADDR set, SO_REUSEPORT not set (vllm unknown version at <vllm>: \
+             create_server_socket in entrypoints/server.py)"
         );
         let unset = "import socket\n\
             def create_server_socket(addr):\n    s = socket.socket()\n    s.bind(addr)\n    return s\n\
             def later():\n    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(unset)?,
-            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
-             SO_REUSEADDR not set, SO_REUSEPORT not set"
+            "SO_REUSEADDR not set, SO_REUSEPORT not set (vllm unknown version at <vllm>: \
+             create_server_socket in entrypoints/server.py)"
         );
         // The package's `__init__` raises, so reading the source never imported it.
         assert!(
             bind_options_for_fake_vllm("x = 1\n")?
-                .ends_with("no create_server_socket under vllm/entrypoints")
+                .starts_with("no create_server_socket under vllm/entrypoints (vllm ")
         );
         Ok(())
     }
@@ -2858,8 +2896,8 @@ mod tests {
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n";
         assert_eq!(
             bind_options_for_fake_vllm(source)?,
-            "vllm unknown version (<vllm>): create_server_socket in entrypoints/server.py: \
-             SO_REUSEADDR not set, SO_REUSEPORT set conditionally"
+            "SO_REUSEADDR not set, SO_REUSEPORT set conditionally (vllm unknown version at \
+             <vllm>: create_server_socket in entrypoints/server.py)"
         );
         Ok(())
     }
@@ -2916,11 +2954,11 @@ mod tests {
         let python = dir.path().join("python-out");
         rocm_core::fake_executable::write_fake_executable(
             &python,
-            "#!/bin/sh\n[ \"$1\" = \"-c\" ] || exit 97\necho 'vllm 9: create_server_socket in a.py: SO_REUSEADDR set, SO_REUSEPORT not set'\n",
+            "#!/bin/sh\n[ \"$1\" = \"-c\" ] || exit 97\necho 'SO_REUSEADDR set, SO_REUSEPORT not set (vllm 9 at /v: create_server_socket in a.py)'\n",
         )?;
         assert_eq!(
             vllm_bind_options_evidence(&test_vllm_runtime(Some(python), None)),
-            "vllm 9: create_server_socket in a.py: SO_REUSEADDR set, SO_REUSEPORT not set"
+            "SO_REUSEADDR set, SO_REUSEPORT not set (vllm 9 at /v: create_server_socket in a.py)"
         );
         Ok(())
     }
