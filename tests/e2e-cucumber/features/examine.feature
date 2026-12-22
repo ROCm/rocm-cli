@@ -1670,3 +1670,40 @@ Feature: GPU detection and system inspection
     Given a Linux machine with an AMD GPU whose rpm says the ROCm Core package is not installed
     When the user inspects that machine in machine-readable form
     Then the inspection reports no distribution package and says nothing about the package query
+
+  # The groups the user belongs to are read by asking `id`, and a hung `id` used to
+  # read as "the user is in neither the render nor the video group", which the
+  # diagnosis took as evidence for adding them to it. The stand-in hangs only when
+  # asked for the group list. The probe's limit is 3 seconds, so the scenario takes
+  # a few seconds more than that.
+  @id:examine-group-listing-that-never-answers-is-not-reported-as-missing-the-render-group @requires-os:linux
+  Scenario: examine-125 - A group lookup that never answers is not reported as the user being outside the render group
+    Given a Linux machine with an AMD GPU whose group listing command never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for the group listing to answer
+    And the inspection says the group lookup timed out and does not say the user is outside the render or video group
+
+  # The runtime package is looked up by asking the package manager, and a hung one
+  # used to read as "no package installed through the package manager", so the
+  # install method could be reported as none, or as an installer's, when it may be a
+  # package. The probe's limit is 8 seconds. The planted GPU is what lets the
+  # failure grade the verdict `degraded`.
+  @id:examine-package-manager-that-never-answers-about-the-runtime-package-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-126 - A package manager that never answers about the ROCm runtime package is reported as having timed out
+    Given a Linux machine with an AMD GPU whose dpkg never answers when asked about the ROCm runtime package
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for dpkg to answer
+    And the inspection reports that the package query timed out and could not check whether the ROCm runtime package is installed
+    And the inspection's verdict is degraded
+
+  # The kernel build line of the machine is read by asking `uname -v`, and a hung
+  # one used to leave whatever part of the line had arrived as the machine's
+  # version. The stand-in prints half a line and hangs only when asked for the
+  # version, so the machine's release, which is read separately, is still read. The
+  # probe's limit is 5 seconds.
+  @id:examine-kernel-build-line-that-never-arrives-is-not-reported-in-part @requires-os:linux
+  Scenario: examine-127 - A kernel build line that never finishes arriving is not reported in part
+    Given a Linux machine whose uname prints half the kernel build line and never finishes when asked for it
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for uname to finish
+    And the inspection reports no kernel build line and says it was not read
