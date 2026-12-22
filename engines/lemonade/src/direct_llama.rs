@@ -194,7 +194,7 @@ pub(crate) fn serve_direct_after_router_failure(
     outcome
 }
 
-pub(crate) fn resolve_direct_llama_model(
+fn resolve_direct_llama_model(
     manifest: &LemonadeInstallManifest,
     model_ref: &str,
 ) -> Result<Option<DirectLlamaModel>> {
@@ -939,7 +939,7 @@ pub(crate) fn llama_server_backend_label(server: &Path) -> String {
 /// Registered model names are exact keys after known shorthand normalization.
 /// Metadata is untrusted: it must name a safe HF checkpoint with an explicit
 /// variant, never a local path or a model guessed from the registered name.
-pub(crate) fn resolve_direct_llama_checkpoint(
+fn resolve_direct_llama_checkpoint(
     manifest: &LemonadeInstallManifest,
     model_ref: &str,
 ) -> Result<Option<HfCheckpoint>> {
@@ -1017,7 +1017,7 @@ fn require_checkpoint_variant(checkpoint: HfCheckpoint, model_ref: &str) -> Resu
     Ok(checkpoint)
 }
 
-pub(crate) fn direct_serve_binary(manifest: &LemonadeInstallManifest) -> Option<PathBuf> {
+fn direct_serve_binary(manifest: &LemonadeInstallManifest) -> Option<PathBuf> {
     if manifest.backend_recipe != crate::LLAMACPP_RECIPE {
         return None;
     }

@@ -171,7 +171,7 @@ const EXTRACTION_LABEL: &str = "Extracting the Lemonade engine";
 /// caller: `start_extraction_progress` runs when an extraction begins and the value
 /// it returns is dropped when the extraction ends, as [`StepProgress`] is, so a test
 /// sees when the report starts and stops without waiting for a real heartbeat.
-pub(crate) fn prepare_embeddable_with_progress<F, P, G>(
+fn prepare_embeddable_with_progress<F, P, G>(
     paths: &AppPaths,
     env_root: Option<&Path>,
     reinstall: bool,
