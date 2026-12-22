@@ -82,6 +82,9 @@ extensions = [
     "sphinx_design",
 ]
 exclude_patterns = []
+# Generate implicit MyST anchors up to h5 so in-page links to #### / #####
+# headings included from README.md resolve instead of raising myst.xref_missing.
+myst_heading_anchors = 5
 # Generate and publish llms.txt and llms-full.txt.
 rocm_docs_generate_llms = True
 rocm_docs_llms_base_url = "https://rocm.docs.amd.com/projects/rocm-cli/en/latest"
