@@ -1201,15 +1201,19 @@ rocm services restart <service-id> --yes
 confirmed gone; otherwise it prints `Local server stop not confirmed` on stderr,
 keeps the record and any endpoint key, and exits non-zero. It names each
 process that, or a process under it, did not exit. It also names one that did
-exit while the processes under it were not all taken down and seen to exit, on
-Windows because taking them down did not complete and on Linux because they
-could not all be read
-(`not confirmed: process <pid> (<role>) exited, but a process under it may still
-be running`). On Windows it names one that was already gone when that step ran
-with no other recorded process confirmed gone (`not confirmed: process <pid> (<role>) was
-already gone when the processes under it were to be taken down`). For one it
-could not verify, it names an operating-system command to check on it. It never
-prints a `retry:` line.
+exit while a process under it may still be running (`not confirmed: process
+<pid> (<role>) exited, but a process under it may still be running`, or on
+Linux, for a stop that needed no `SIGKILL`, `... exited when asked to stop, but
+not every process under it could be seen ...`): on Windows because taking the
+processes under it down did not complete, and on Linux because they were not all
+seen, the process table having been unreadable for the process or having kept
+changing while it was read. That Linux case is hard to produce by hand;
+`service-stop-18` stages it and the unit tests in `proc_lifecycle.rs` cover the
+stop itself. On Windows it names one that was already gone when that step ran
+with no other recorded process confirmed gone (`not confirmed: process <pid>
+(<role>) was already gone when the processes under it were to be taken down`).
+For one it could not verify, it names an operating-system command to check on
+it. It never prints a `retry:` line.
 
 `restart` starts the server again only once its stop has confirmed every
 recorded process gone; otherwise it reports that and starts nothing. On the

@@ -16,9 +16,14 @@
 //! the signal itself, which `kill(2)` by PID cannot close.
 //!
 //! A start-time is a count of ticks since boot with nothing tying it to which boot
-//! it is from ([`ProcessIdentity`]), so an identity that outlives a reboot is not
-//! told from another process by this module; the reads here only compare
-//! start-times taken within one boot.
+//! it is from ([`ProcessIdentity`]). The two reads are within one boot, but the
+//! start-time a caller recorded can be from another, and this module cannot tell
+//! an identity that outlived a reboot from another process on the same PID.
+//!
+//! The tree is a walk of parent PIDs and no more. A process whose launcher exits
+//! and that a process outside the tree then adopts (an orphan goes to the nearest
+//! subreaper, else to init) leaves the tree for good: a read taken while the
+//! launcher is still its parent finds it, and no read taken after does.
 
 use crate::proc_lifecycle::{IdentityState, ProcessIdentity};
 #[cfg(not(windows))]
@@ -37,11 +42,12 @@ pub(crate) enum TreeRead {
     /// start-time both reads saw.
     Tree(Vec<ProcessIdentity>),
     /// The same, but a process under the tree moved while it was read twice: it
-    /// exited, started, or changed parent (its launcher exited and it was adopted).
-    /// What is listed is still verified, but the read did not settle, so it may
-    /// not be the whole tree, and an empty one is not an empty tree.
-    /// [`read_settled_tree`] reads again for it; a caller that does not signals and
-    /// waits on what is listed.
+    /// started, exited, was replaced by another process on its PID, or changed
+    /// parent. What is listed is still verified, but the read did not settle, so it
+    /// may not be the whole tree. [`read_settled_tree`] reads again for it, which
+    /// finds a process that started or exited; it does not find one whose launcher
+    /// exited and that was adopted from outside the tree (see the module doc). A
+    /// caller that does not read again signals and waits on what is listed.
     Unsettled(Vec<ProcessIdentity>),
     /// The root is not in the reads as a process that can be told from a stranger:
     /// it has exited, or a read did not list it, or neither read gave its
@@ -59,16 +65,19 @@ pub(crate) enum TreeRead {
 /// How many times a tree is read for [`read_settled_tree`] while the root is
 /// confirmed running but a read did not list it, or a read did not settle, before
 /// it settles for what it has. The reads follow one another with no pause: a stop
-/// does not wait on a listing, and a failure that lasts all of them ends in the
-/// root-only answer rather than in more waiting.
+/// does not wait on a listing. A failure that lasts all of them ends in
+/// [`SettledTree::RootOnly`] for a root no read listed, and in the last read for
+/// one that never settled, rather than in more waiting.
 pub(crate) const TREE_READ_ATTEMPTS: u32 = 3;
 
 /// What [`read_settled_tree`] came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SettledTree {
-    /// The root and what is under it, the root first. `settled` is `false` when
-    /// every read was [`TreeRead::Unsettled`], so what is listed may not be the
-    /// whole tree.
+    /// The root and what is under it, the root first, except that the root is not
+    /// listed when it exited, or another process took its PID, after a read had
+    /// listed what was under it: those are still to be stopped and the root is
+    /// not. `settled` is `false` when no read settled, so what is listed may not
+    /// be the whole tree.
     Listed {
         members: Vec<ProcessIdentity>,
         settled: bool,
@@ -80,7 +89,9 @@ pub(crate) enum SettledTree {
     /// Another process holds the root's PID ([`TreeRead::RootChanged`]).
     RootChanged,
     /// No read listed the root, and its own identity says it is gone, is another
-    /// process, or cannot be confirmed: nothing is to be signalled on that state.
+    /// process, or cannot be confirmed, and no read had listed anything verified
+    /// under it: nothing is to be signalled on that state. Never
+    /// [`IdentityState::Matches`], which is the one state the reads go on from.
     RootUnusable(IdentityState),
 }
 
@@ -91,9 +102,11 @@ pub(crate) enum SettledTree {
 /// A read that settles is the answer. One that does not is kept and read again,
 /// and when none settles the last one is answered with `settled: false`. A root
 /// the reads did not list is not taken for gone on that evidence: `state` decides,
-/// and only a root that still matches is read again. The one place the stop and
-/// the signalling path decide this, so they cannot come to different answers for
-/// the same reads.
+/// and only a root that still matches is read again. A root that is gone or
+/// replaced by another process after an unsettled read had listed what was under
+/// it leaves that, verified by start-time, to be stopped ([`unusable_root`]). The
+/// stop and the signalling path both settle their reads here, so one set of reads
+/// is settled the same way by each; the two make their own reads.
 pub(crate) fn read_settled_tree(
     mut read: impl FnMut() -> TreeRead,
     state: impl Fn() -> IdentityState,
@@ -111,7 +124,7 @@ pub(crate) fn read_settled_tree(
             TreeRead::RootChanged => return SettledTree::RootChanged,
             TreeRead::RootUnlisted => match state() {
                 IdentityState::Matches => {}
-                other => return SettledTree::RootUnusable(other),
+                other => return unusable_root(other, unsettled),
             },
         }
     }
@@ -121,6 +134,29 @@ pub(crate) fn read_settled_tree(
             settled: false,
         },
         None => SettledTree::RootOnly,
+    }
+}
+
+/// The answer for a root no read listed and whose own identity is not
+/// [`IdentityState::Matches`]. A root that is gone or taken by another process,
+/// after an unsettled read had listed what was under it (the root first), leaves
+/// those processes to be stopped: each is bound to its start-time and is verified
+/// again before it is signalled. A root that cannot be confirmed leaves nothing,
+/// because it may be running and nothing under it is then signalled either.
+fn unusable_root(state: IdentityState, unsettled: Option<Vec<ProcessIdentity>>) -> SettledTree {
+    let under_root: Vec<ProcessIdentity> = match (state, unsettled) {
+        (IdentityState::Gone | IdentityState::Recycled, Some(members)) => {
+            members.into_iter().skip(1).collect()
+        }
+        _ => Vec::new(),
+    };
+    if under_root.is_empty() {
+        SettledTree::RootUnusable(state)
+    } else {
+        SettledTree::Listed {
+            members: under_root,
+            settled: false,
+        }
     }
 }
 
@@ -170,6 +206,9 @@ pub(super) fn kill_pid(pid: u32, signal: i32) -> std::io::Result<()> {
 /// Send `signal` to `root` and to every process under it that is still the one
 /// the tree was read from, and return the last delivery that failed for a reason
 /// other than the process being gone ([`signal_settled`] says which are signalled).
+/// The tree is read here, so it is not the one a caller that waited on an earlier
+/// read holds: a caller that wants to signal exactly what it waits on uses
+/// [`signal_snapshot`].
 #[cfg(not(windows))]
 pub(super) fn signal_verified_tree(
     root: &ProcessIdentity,
@@ -185,6 +224,22 @@ pub(super) fn signal_verified_tree(
         crate::proc_lifecycle::process_start_ticks,
         |pid| kill_pid(pid, signal),
     )
+}
+
+/// Send `signal` to a snapshot the caller already read, without reading the tree
+/// again, so a stop signals the processes it goes on to wait on. Each member is
+/// signalled as [`signal_settled`] signals a listed one: the root when it is in
+/// `members`, a descendant only while its start-time still equals the one the
+/// snapshot gave it. Returns whether every delivery that was attempted succeeded.
+#[cfg(not(windows))]
+pub(crate) fn signal_snapshot(root: u32, members: &[ProcessIdentity], signal: i32) -> bool {
+    signal_members(
+        root,
+        members,
+        crate::proc_lifecycle::process_start_ticks,
+        |pid| kill_pid(pid, signal),
+    )
+    .is_none()
 }
 
 /// What [`signal_verified_tree`] sends for what [`read_settled_tree`] came to, with
@@ -231,7 +286,7 @@ fn signal_settled(
 fn signal_unlisted_root(
     root: &ProcessIdentity,
     state: IdentityState,
-    mut send: impl FnMut(u32) -> std::io::Result<()>,
+    send: impl FnOnce(u32) -> std::io::Result<()>,
 ) -> Option<(u32, std::io::Error)> {
     match state {
         IdentityState::Gone => None,
@@ -247,9 +302,10 @@ fn signal_unlisted_root(
     }
 }
 
-/// [`signal_verified_tree`] over a given snapshot, with the start-time read and
-/// the signal supplied by the caller so a test gives every answer a read can
-/// give, a recycled PID included.
+/// Send to the members of a snapshot, with the start-time read and the signal
+/// supplied by the caller so a test gives every answer a read can give, a
+/// recycled PID included. The one rule behind [`signal_settled`] and
+/// [`signal_snapshot`].
 #[cfg(not(windows))]
 fn signal_members(
     root: u32,
@@ -259,9 +315,11 @@ fn signal_members(
 ) -> Option<(u32, std::io::Error)> {
     let mut last_error = None;
     for member in members {
-        // The root is the process the caller named, and the read that listed it
-        // compared it with the start-time the caller gave, so it is not read again
-        // here; a descendant has only the start-time the reads gave it.
+        // The root is not read again: `verified_snapshot` listed it only after
+        // comparing it with the start-time the caller gave (when the caller gave
+        // one; a caller that gave none has had the two reads compared with each
+        // other), and a stop checked its identity just before. A descendant has
+        // only the start-time the reads gave it, so it is.
         let verified = member.pid == root
             || member
                 .start_ticks
@@ -341,8 +399,9 @@ pub(crate) fn process_tree_identities(root: &ProcessIdentity) -> TreeRead {
 /// The result is [`TreeRead::Unsettled`] when a row that differs between the reads
 /// hangs off the tree in either of them: an empty tree read that way is not one
 /// that is known to be empty, since a process that was handed to the root as its
-/// launcher exited is left out of this read and is found by a later one, which
-/// [`read_settled_tree`] makes.
+/// launcher exited and that was adopted from outside the tree is left out of this
+/// read, and of every later one (see the module doc). A process that started or
+/// exited is found by the next read, which [`read_settled_tree`] makes.
 #[cfg(not(windows))]
 fn verified_snapshot(root: &ProcessIdentity, first: &[Row], second: &[Row]) -> TreeRead {
     let earlier: HashMap<u32, Row> = first.iter().map(|row| (row.pid, *row)).collect();
@@ -423,10 +482,162 @@ fn parse_parent_and_start(stat: &[u8]) -> Option<(u32, Option<u64>)> {
     Some((parent, start_ticks))
 }
 
-// Every test here reads `/proc` or signals by PID, so none builds on Windows, and
-// the module is left out there rather than compiled with nothing in it.
+// Pure logic over the answers of a read: no `/proc`, no signal, so these run on
+// every platform `read_settled_tree` compiles on, Windows included.
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    /// The reads `read_settled_tree` is given, in order, and how many it took.
+    fn settle(answers: Vec<TreeRead>, state: IdentityState) -> (SettledTree, usize) {
+        let mut answers = answers.into_iter();
+        let reads = std::cell::Cell::new(0);
+        let settled = read_settled_tree(
+            || {
+                reads.set(reads.get() + 1);
+                let Some(answer) = answers.next() else {
+                    panic!("more reads than the cap allows");
+                };
+                answer
+            },
+            || state,
+        );
+        (settled, reads.get())
+    }
+
+    pub(super) fn listed(members: &[ProcessIdentity], settled: bool) -> SettledTree {
+        SettledTree::Listed {
+            members: members.to_vec(),
+            settled,
+        }
+    }
+
+    pub(super) const ROOT: ProcessIdentity = ProcessIdentity::new(10, Some(100));
+    pub(super) const CHILD: ProcessIdentity = ProcessIdentity::new(11, Some(110));
+
+    /// A root that no read listed is "gone" only when its own identity confirms it:
+    /// gone, recycled and unconfirmable end the read at the first answer, and
+    /// nothing is signalled or called stopped on a guess.
+    #[test]
+    fn a_root_no_read_lists_is_gone_only_when_its_identity_says_so() {
+        for state in [
+            IdentityState::Gone,
+            IdentityState::Recycled,
+            IdentityState::Indeterminate,
+        ] {
+            let (settled, reads) = settle(vec![TreeRead::RootUnlisted], state);
+            assert_eq!(settled, SettledTree::RootUnusable(state), "{state:?}");
+            assert_eq!(reads, 1, "{state:?}: the answer does not need another read");
+        }
+    }
+
+    /// A root that is running and is the named process, but that no read listed, is
+    /// read for the whole cap and then stands alone: the stop is not ended with a
+    /// confirmed process left running.
+    #[test]
+    fn a_confirmed_root_no_read_lists_is_read_for_the_cap_and_then_stands_alone() {
+        let answers = vec![TreeRead::RootUnlisted; TREE_READ_ATTEMPTS as usize];
+        let (settled, reads) = settle(answers, IdentityState::Matches);
+        assert_eq!(settled, SettledTree::RootOnly);
+        assert_eq!(reads, TREE_READ_ATTEMPTS as usize);
+    }
+
+    /// A read that lists the root after one that did not is the answer, and a read
+    /// that finds another process on the PID ends it at once.
+    #[test]
+    fn a_later_read_that_lists_the_root_is_the_answer() {
+        let (settled, reads) = settle(
+            vec![TreeRead::RootUnlisted, TreeRead::Tree(vec![ROOT, CHILD])],
+            IdentityState::Matches,
+        );
+        assert_eq!(settled, listed(&[ROOT, CHILD], true));
+        assert_eq!(reads, 2);
+
+        let (settled, reads) = settle(vec![TreeRead::RootChanged], IdentityState::Matches);
+        assert_eq!(settled, SettledTree::RootChanged);
+        assert_eq!(reads, 1);
+    }
+
+    /// A read that did not settle is read again, so a process that started under
+    /// the tree while it was read is in the answer; when none settles the last one is
+    /// answered as unsettled, which is what tells the stop it did not see the whole
+    /// tree, and a root that stops being listed after one keeps what it showed.
+    #[test]
+    fn an_unsettled_read_is_read_again_and_kept_when_none_settles() {
+        let (settled, reads) = settle(
+            vec![
+                TreeRead::Unsettled(vec![ROOT]),
+                TreeRead::Tree(vec![ROOT, CHILD]),
+            ],
+            IdentityState::Matches,
+        );
+        assert_eq!(settled, listed(&[ROOT, CHILD], true));
+        assert_eq!(reads, 2);
+
+        let answers = vec![TreeRead::Unsettled(vec![ROOT, CHILD]); TREE_READ_ATTEMPTS as usize];
+        let (settled, reads) = settle(answers, IdentityState::Matches);
+        assert_eq!(settled, listed(&[ROOT, CHILD], false));
+        assert_eq!(reads, TREE_READ_ATTEMPTS as usize);
+
+        let (settled, _) = settle(
+            vec![
+                TreeRead::Unsettled(vec![ROOT]),
+                TreeRead::RootUnlisted,
+                TreeRead::RootUnlisted,
+            ],
+            IdentityState::Matches,
+        );
+        assert_eq!(settled, listed(&[ROOT], false));
+    }
+
+    /// A root that exited, or whose PID another process took, after a read had
+    /// listed what was under it: what was under it is still to be stopped and is
+    /// answered without the root, so a stop is not ended `already_gone` over
+    /// processes that were seen running. A root that cannot be confirmed leaves
+    /// nothing, and a root listed with nothing under it leaves nothing.
+    #[test]
+    fn what_an_unsettled_read_listed_under_a_root_that_then_went_is_kept() {
+        for state in [IdentityState::Gone, IdentityState::Recycled] {
+            let (settled, reads) = settle(
+                vec![
+                    TreeRead::Unsettled(vec![ROOT, CHILD]),
+                    TreeRead::RootUnlisted,
+                ],
+                state,
+            );
+            assert_eq!(settled, listed(&[CHILD], false), "{state:?}");
+            assert_eq!(reads, 2, "{state:?}");
+
+            let (settled, _) = settle(
+                vec![TreeRead::Unsettled(vec![ROOT]), TreeRead::RootUnlisted],
+                state,
+            );
+            assert_eq!(
+                settled,
+                SettledTree::RootUnusable(state),
+                "{state:?}: nothing was listed under the root"
+            );
+        }
+        let (settled, _) = settle(
+            vec![
+                TreeRead::Unsettled(vec![ROOT, CHILD]),
+                TreeRead::RootUnlisted,
+            ],
+            IdentityState::Indeterminate,
+        );
+        assert_eq!(
+            settled,
+            SettledTree::RootUnusable(IdentityState::Indeterminate),
+            "a root that may be running is not signalled, nor anything under it"
+        );
+    }
+}
+
+// The tests here read `/proc` or signal by PID, so none builds on Windows, and the
+// module is left out there rather than compiled with nothing in it.
 #[cfg(all(test, not(windows)))]
 mod tests {
+    use super::settle_tests::{CHILD, ROOT, listed};
     use super::*;
 
     /// The parent PID and the start-time come out of one `/proc/<pid>/stat`, past
@@ -586,11 +797,12 @@ mod tests {
         }
     }
 
-    /// A launcher that exits between the two reads hands its worker to the root:
+    /// A launcher that exits between the two reads hands its worker to the root,
+    /// which is how it goes when the root is a subreaper (a worker handed to a
+    /// process outside the tree is found by no later read, see the module doc):
     /// the worker's row differs between the reads, so it is left out of this
     /// snapshot, and the read says so instead of reporting a tree with nothing
-    /// under the root, which would end the caller's passes with the worker
-    /// running.
+    /// under the root. Reading again finds the worker under the root.
     #[test]
     fn a_worker_handed_to_the_root_between_the_reads_leaves_the_read_unsettled() {
         let first = [row(10, 1, 100), row(20, 10, 200), row(21, 20, 210)];
@@ -627,108 +839,6 @@ mod tests {
             TreeRead::Unsettled(vec![ProcessIdentity::new(10, Some(100))]),
             "20 is in the first read only, under a member of the tree"
         );
-    }
-
-    /// The reads `read_settled_tree` is given, in order, and how many it took.
-    fn settle(answers: Vec<TreeRead>, state: IdentityState) -> (SettledTree, usize) {
-        let mut answers = answers.into_iter();
-        let reads = std::cell::Cell::new(0);
-        let settled = read_settled_tree(
-            || {
-                reads.set(reads.get() + 1);
-                let Some(answer) = answers.next() else {
-                    panic!("more reads than the cap allows");
-                };
-                answer
-            },
-            || state,
-        );
-        (settled, reads.get())
-    }
-
-    fn listed(members: &[ProcessIdentity], settled: bool) -> SettledTree {
-        SettledTree::Listed {
-            members: members.to_vec(),
-            settled,
-        }
-    }
-
-    const ROOT: ProcessIdentity = ProcessIdentity::new(10, Some(100));
-    const CHILD: ProcessIdentity = ProcessIdentity::new(11, Some(110));
-
-    /// A root that no read listed is "gone" only when its own identity confirms it:
-    /// gone, recycled and unconfirmable end the read at the first answer, and
-    /// nothing is signalled or called stopped on a guess.
-    #[test]
-    fn a_root_no_read_lists_is_gone_only_when_its_identity_says_so() {
-        for state in [
-            IdentityState::Gone,
-            IdentityState::Recycled,
-            IdentityState::Indeterminate,
-        ] {
-            let (settled, reads) = settle(vec![TreeRead::RootUnlisted], state);
-            assert_eq!(settled, SettledTree::RootUnusable(state), "{state:?}");
-            assert_eq!(reads, 1, "{state:?}: the answer does not need another read");
-        }
-    }
-
-    /// A root that is running and is the named process, but that no read listed, is
-    /// read for the whole cap and then stands alone: the stop is not ended with a
-    /// confirmed process left running.
-    #[test]
-    fn a_confirmed_root_no_read_lists_is_read_for_the_cap_and_then_stands_alone() {
-        let answers = vec![TreeRead::RootUnlisted; TREE_READ_ATTEMPTS as usize];
-        let (settled, reads) = settle(answers, IdentityState::Matches);
-        assert_eq!(settled, SettledTree::RootOnly);
-        assert_eq!(reads, TREE_READ_ATTEMPTS as usize);
-    }
-
-    /// A read that lists the root after one that did not is the answer, and a read
-    /// that finds another process on the PID ends it at once.
-    #[test]
-    fn a_later_read_that_lists_the_root_is_the_answer() {
-        let (settled, reads) = settle(
-            vec![TreeRead::RootUnlisted, TreeRead::Tree(vec![ROOT, CHILD])],
-            IdentityState::Matches,
-        );
-        assert_eq!(settled, listed(&[ROOT, CHILD], true));
-        assert_eq!(reads, 2);
-
-        let (settled, reads) = settle(vec![TreeRead::RootChanged], IdentityState::Matches);
-        assert_eq!(settled, SettledTree::RootChanged);
-        assert_eq!(reads, 1);
-    }
-
-    /// A read that did not settle is read again, so a process handed to the root
-    /// while it was read is in the answer; when none settles the last one is
-    /// answered as unsettled, which is what tells the stop it did not see the whole
-    /// tree, and a root that stops being listed after one keeps what it showed.
-    #[test]
-    fn an_unsettled_read_is_read_again_and_kept_when_none_settles() {
-        let (settled, reads) = settle(
-            vec![
-                TreeRead::Unsettled(vec![ROOT]),
-                TreeRead::Tree(vec![ROOT, CHILD]),
-            ],
-            IdentityState::Matches,
-        );
-        assert_eq!(settled, listed(&[ROOT, CHILD], true));
-        assert_eq!(reads, 2);
-
-        let answers = vec![TreeRead::Unsettled(vec![ROOT, CHILD]); TREE_READ_ATTEMPTS as usize];
-        let (settled, reads) = settle(answers, IdentityState::Matches);
-        assert_eq!(settled, listed(&[ROOT, CHILD], false));
-        assert_eq!(reads, TREE_READ_ATTEMPTS as usize);
-
-        let (settled, _) = settle(
-            vec![
-                TreeRead::Unsettled(vec![ROOT]),
-                TreeRead::RootUnlisted,
-                TreeRead::RootUnlisted,
-            ],
-            IdentityState::Matches,
-        );
-        assert_eq!(settled, listed(&[ROOT], false));
     }
 
     /// What is signalled for each answer, and that nothing is signalled where the
@@ -979,8 +1089,6 @@ mod tests {
     /// a failure with nothing signalled.
     #[test]
     fn an_unlisted_root_is_signalled_only_when_its_identity_matches() {
-        use crate::proc_lifecycle::IdentityState;
-
         let root = ProcessIdentity::new(10, Some(100));
         for (state, signalled, failed) in [
             (IdentityState::Matches, vec![10], false),

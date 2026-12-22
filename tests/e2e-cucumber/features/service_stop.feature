@@ -76,9 +76,11 @@ Feature: Stopping a managed service
     And the server's record reads stopped and names no process
     And the server's endpoint key file is gone
 
-  # `rocm services stop`'s unconfirmed half. Neither way a stop goes
-  # unconfirmed can be produced from outside the binary — a recorded process
-  # that outlives SIGKILL, or one whose start-time cannot be read back — so the
+  # `rocm services stop`'s unconfirmed half. None of the ways a stop goes
+  # unconfirmed that these scenarios stage can be produced from outside the
+  # binary — a recorded process that outlives SIGKILL, one whose start-time
+  # cannot be read back, or a read of the process table that fails or never
+  # settles (service-stop-18) — so the
   # `e2e-test-hooks` build's `ROCM_E2E_STOP_OUTCOME` seam makes the verified
   # stop report that outcome for the recorded process without signalling it.
   # Everything else runs for real: the stop's record writes, the key handling,
@@ -367,3 +369,21 @@ Feature: Stopping a managed service
     Then the CLI reports the service as stopped
     And the service record on disk is marked stopped
     And the service's log notes that rocm requested the stop
+
+  # The third way a Linux stop goes unconfirmed: the recorded process exited when
+  # asked to stop, but the process table could not be read for it, or kept
+  # changing while it was read, so what was under it was not seen whole and a
+  # process under it may still be running. The `ROCM_E2E_STOP_OUTCOME` seam reports
+  # that outcome as it does the others, so this shows the report, the exit status
+  # and what is kept, not the read that produces it: the unit tests in
+  # `rocm-core`'s `proc_lifecycle.rs` and `process/tree.rs` cover that.
+
+  @id:service-stop-tree-not-seen-fails-and-keeps-the-record
+  @requires-os:linux
+  Scenario: service-stop-18 - A stop that did not see the whole tree under its process fails, keeps the server's record, and names no retry
+    Given a managed server whose recorded process is running
+    And the next stop cannot see the whole tree under that process
+    When the user stops it with --yes
+    Then the CLI reports the stop as not confirmed for a process whose tree was not seen whole
+    And the server's record still names its process and the stop request
+    And the report says the record and the endpoint key were kept, and the key file is still there

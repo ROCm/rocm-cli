@@ -673,10 +673,14 @@ pub(crate) fn render_service_action_result(tool: &str, value: &serde_json::Value
 ///   the deadline (`timed_out`);
 /// - a process that is gone, with the processes under it not all taken down and
 ///   seen to exit (`descendants_unconfirmed`): on Windows the separate kill of
-///   them did not complete, and on Linux the tree under it could not be read, so
-///   only it was signalled. This stop saw the recorded process exit, so it does
+///   them did not complete, and on Linux the stop had to kill and the tree under
+///   it was not seen whole. This stop saw the recorded process exit, so it does
 ///   not say anything outlived a deadline, but one of the processes under it may
 ///   still be running;
+/// - a process that exited when asked to stop, with the tree under it not seen
+///   whole (`tree_not_seen`, Linux): no read of the process table listed it, or
+///   none settled, so a process under it may have been missed and may still be
+///   running;
 /// - a recorded process that exited by itself before the processes under it
 ///   could be taken down (`exited_before_tree_kill`, Windows), with no other
 ///   recorded process confirmed gone to vouch for what was under it: nothing
@@ -723,6 +727,7 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
     let timed_out = with_outcome(rocm_core::TerminationOutcome::TimedOut.as_str());
     let descendants_unconfirmed =
         with_outcome(rocm_core::TerminationOutcome::DescendantsUnconfirmed.as_str());
+    let tree_not_seen = with_outcome(rocm_core::TerminationOutcome::TreeNotSeen.as_str());
     let exited_before_tree_kill =
         with_outcome(rocm_core::TerminationOutcome::ExitedBeforeTreeKill.as_str());
     let unverified = with_outcome(rocm_core::TerminationOutcome::Unverified.as_str());
@@ -752,6 +757,12 @@ fn render_unconfirmed_service_stop(output: &serde_json::Value) -> String {
         let _ = writeln!(
             text,
             "  not confirmed: process {pid} ({role}) exited, but a process under it may still be running, because not every process under it could be taken down and seen to exit; rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"
+        );
+    }
+    for (pid, role) in &tree_not_seen {
+        let _ = writeln!(
+            text,
+            "  not confirmed: process {pid} ({role}) exited when asked to stop, but not every process under it could be seen, so one of them may still be running; rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"
         );
     }
     for (pid, role) in &exited_before_tree_kill {

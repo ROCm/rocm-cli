@@ -519,8 +519,10 @@ pub(crate) enum ServicesCommand {
     /// confirmed gone. Otherwise it reports on stderr that the stop was not
     /// confirmed and exits with an error, keeping the record, which still names
     /// the processes, and any endpoint key, which the server may still be
-    /// enforcing. It names each process that did not exit (on Windows, also one
-    /// whose child processes may still be running), and for one it could not
+    /// enforcing. It names each process that did not exit, and each one that did
+    /// exit while a process under it may still be running (on Windows because
+    /// taking the processes under it down did not complete, on Linux because the
+    /// processes under it could not all be seen), and for one it could not
     /// verify it signals nothing and names an operating-system command to check
     /// on it. It does not suggest running the stop again.
     Stop {

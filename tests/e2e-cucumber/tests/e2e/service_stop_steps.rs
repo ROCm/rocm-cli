@@ -463,6 +463,11 @@ async fn next_stop_unverified(world: &mut E2eWorld) {
     script_next_stop_outcome(world, "unverified");
 }
 
+#[given("the next stop cannot see the whole tree under that process")]
+async fn next_stop_tree_not_seen(world: &mut E2eWorld) {
+    script_next_stop_outcome(world, "tree_not_seen");
+}
+
 // ── Given: an engine child the scenario controls ────────────────────
 
 /// The standalone daemon's file name: `rocmd`, with the platform's suffix.
@@ -1439,6 +1444,19 @@ async fn reports_unconfirmed_unverified(world: &mut E2eWorld) {
     );
     assert!(
         combined.contains(&format!("check: `ps -p {pid} -o pid,args`")),
+        "{combined}"
+    );
+    assert_no_retry_line(&combined);
+}
+
+#[then("the CLI reports the stop as not confirmed for a process whose tree was not seen whole")]
+async fn reports_unconfirmed_tree_not_seen(world: &mut E2eWorld) {
+    let combined = assert_unconfirmed_stop_reported(world);
+    let pid = recorded_pid(world);
+    assert!(
+        combined.contains(&format!(
+            "not confirmed: process {pid} (supervisor) exited when asked to stop, but not every process under it could be seen, so one of them may still be running"
+        )),
         "{combined}"
     );
     assert_no_retry_line(&combined);

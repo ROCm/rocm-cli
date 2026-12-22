@@ -1221,7 +1221,8 @@ mod tests {
     #[test]
     fn a_stop_sorts_each_outcome_into_the_signaled_forced_and_skipped_lists() -> Result<()> {
         use rocm_core::TerminationOutcome::{
-            AlreadyGone, Forced, Graceful, IdentityMismatch, TimedOut, Unverified,
+            AlreadyGone, DescendantsUnconfirmed, Forced, Graceful, IdentityMismatch, TimedOut,
+            TreeNotSeen, Unverified,
         };
         // (outcome, signaled, forced, skipped, stopped)
         let expected = [
@@ -1231,6 +1232,10 @@ mod tests {
             (Graceful, true, false, false, true),
             (Forced, true, true, false, true),
             (TimedOut, true, true, false, false),
+            // The root went away, with what was under it not accounted for: after
+            // `SIGKILL` it is force-signalled, after `SIGTERM` alone it is not.
+            (DescendantsUnconfirmed, true, true, false, false),
+            (TreeNotSeen, true, false, false, false),
         ];
         for (outcome, signaled, forced, skipped, stopped) in expected {
             let (root, paths, service_id) =

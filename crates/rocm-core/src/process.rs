@@ -43,9 +43,9 @@ mod bounded;
 mod tree;
 pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
-#[cfg(not(windows))]
-pub(crate) use tree::signal_process_scope;
 pub(crate) use tree::{SettledTree, TreeRead, process_tree_identities, read_settled_tree};
+#[cfg(not(windows))]
+pub(crate) use tree::{signal_process_scope, signal_snapshot};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///
@@ -377,7 +377,7 @@ pub fn terminate_process_tree(pid: u32) -> Result<()> {
 /// `root` comes first, every other PID comes after its parent, and no PID is
 /// listed twice, so a cycle in the table ends the walk instead of looping it.
 ///
-/// Split out of [`process_tree_identities`] so the traversal — the part that
+/// Split out of the tree read in [`tree`] so the traversal — the part that
 /// decides which PIDs get signalled — can be exercised against a synthetic
 /// table (cycles, self-parents, shared parents) without touching `/proc`.
 #[cfg(not(windows))]
@@ -1365,6 +1365,27 @@ mod tree_properties;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `terminate_process_tree` through the wrapper, on a real process: a live one
+    /// is signalled and gone, and one that is already gone is a success, not an
+    /// error, because the goal is met. The cases that are errors (another process
+    /// on the PID, one that cannot be confirmed) are the signalling decision's, and
+    /// are asserted where it is made, in `process::tree`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminating_a_process_tree_signals_a_live_process_and_accepts_one_already_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn a process to stop");
+        let pid = child.id();
+
+        terminate_process_tree(pid).expect("a live process is signalled");
+        let status = child.wait().expect("reap it");
+        assert!(!status.success(), "it was ended by the signal: {status:?}");
+
+        terminate_process_tree(pid).expect("a process that is gone is not an error");
+    }
 
     /// ROCMAI-541, and the only check that runs on the platform the bug was
     /// reported on: a detached child's stdout AND stderr must both reach the
