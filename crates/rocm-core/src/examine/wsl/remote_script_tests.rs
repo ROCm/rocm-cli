@@ -7,6 +7,7 @@
 //! is pinned without `wsl.exe`. Shell scripts, so Linux tests; the parse side of
 //! the same answers is in the modules of `wsl.rs` that run on every host.
 
+use super::fact_probe_outcome_tests::{printf_of, utf16le};
 use super::*;
 use crate::fake_executable::write_fake_executable;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::process::Command;
 
 /// The host programs the script itself uses, linked into the stand-in distribution
 /// so that `PATH` holds nothing else (and so no `timeout` the host has).
-const SCRIPT_TOOLS: [&str; 6] = ["sh", "uname", "ls", "grep", "cat", "sleep"];
+const SCRIPT_TOOLS: [&str; 5] = ["sh", "uname", "ls", "grep", "sleep"];
 
 /// A stand-in distribution: one directory that is the whole `PATH`.
 struct StandInDistro {
@@ -277,21 +278,22 @@ fn the_rocminfo_limit_is_inside_the_inspection_limit() {
 
 /// What `rocm diagnose --distro` does up to the examination, with a stand-in
 /// `wsl.exe` that lists one distribution and runs the script it is given for real
-/// (its `rocminfo` limit set to `limit_seconds`), on a stand-in distribution.
+/// (its `rocminfo` limit set to `limit_seconds`), on a stand-in distribution. Not
+/// `plant_wsl` of `fact_probe_outcome_tests`, whose `-d` arm prints a canned answer
+/// where this one runs the script; the listing helpers are shared with it.
 fn inspect_through_stand_in_wsl(
     rocminfo: Option<&str>,
     with_timeout: bool,
     limit_seconds: u64,
 ) -> Result<Examination, String> {
     // "Ubuntu\r\n" as UTF-16LE, which is what `wsl.exe -l -q` prints.
-    const LISTING: &str =
-        r"printf '\125\000\142\000\165\000\156\000\164\000\165\000\015\000\012\000'";
+    let listing = printf_of(&utf16le("Ubuntu\r\n"));
     let stand_in = distro(rocminfo, with_timeout);
     let dir = tempfile::tempdir().expect("temp dir");
     let wsl = dir.path().join("wsl-stand-in");
     // `wsl.exe -d NAME --exec /bin/sh -c SCRIPT`: the script is the sixth argument.
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n-l) {LISTING} ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed 's/rocminfo_limit=15$/rocminfo_limit={limit_seconds}/')\n  PATH='{}' exec /bin/sh -c \"$script\" ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n-l) {listing} ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed 's/rocminfo_limit=15$/rocminfo_limit={limit_seconds}/')\n  PATH='{}' exec /bin/sh -c \"$script\" ;;\nesac\n",
         stand_in.bin.display()
     );
     write_fake_executable(&wsl, script).expect("plant wsl");

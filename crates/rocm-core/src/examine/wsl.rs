@@ -401,6 +401,10 @@ fn examination_from_remote_answer(
 /// and is not given a limit it did not state.
 fn remote_rocminfo_limit(fields: &BTreeMap<String, String>) -> Option<Duration> {
     let seconds = fields.get("rocmgfx")?.strip_prefix("timeout:")?;
+    // Digits only: `parse` would also accept a leading `+`.
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     seconds.parse().ok().map(Duration::from_secs)
 }
 
@@ -1034,7 +1038,7 @@ mod fact_probe_outcome_tests {
         WriterLeftBehind,
     }
 
-    fn printf_of(bytes: &[u8]) -> String {
+    pub(super) fn printf_of(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let escaped = bytes.iter().fold(String::new(), |mut out, b| {
             write!(out, "\\{b:03o}").expect("write to a String");
@@ -1043,7 +1047,7 @@ mod fact_probe_outcome_tests {
         format!("printf '{escaped}'")
     }
 
-    fn utf16le(text: &str) -> Vec<u8> {
+    pub(super) fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
@@ -1666,6 +1670,7 @@ mod wsl_exe_ending_tests {
             "rocmgfx=timeout:",
             "rocmgfx=timeout:soon",
             "rocmgfx=timeout:-1",
+            "rocmgfx=timeout:+15",
             "rocmgfx=maybe",
         ] {
             let answer = format!("rocminfo=1\n{line}\n");
