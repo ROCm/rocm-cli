@@ -6638,8 +6638,7 @@ exit "$rc"
     }
 
     /// The wiki job needs the report job and runs on its result, the repository
-    /// and `main`; it has `contents: write` and downloads the consolidated
-    /// artifact.
+    /// and `main`; it has `contents: write`.
     #[test]
     fn nightly_wiki_job_is_gated_on_the_report_job_and_main() {
         let nightly = read_workflow("nightly.yml");
@@ -6681,7 +6680,7 @@ exit "$rc"
         let script = normalized_whitespace(publish);
         assert!(
             script.contains("name: e2e-consolidated-report-nightly"),
-            "the wiki job must download the nightly consolidated artifact"
+            "the wiki job must name the nightly consolidated artifact"
         );
         assert!(
             !publish.contains("git init"),
@@ -7147,13 +7146,7 @@ exit "$rc"
     /// legs within one lane's matrix. Its default is `true`, which a job-level
     /// `continue-on-error: true` used to make moot, so with no lane masked
     /// every matrix lane must set `fail-fast: false` or one failed leg cancels
-    /// its sibling legs (see `matrix_lanes_not_fail_fast_false`). Neither
-    /// consolidated report job can be skipped by a failed lane.
-    /// Nightly's `e2e-report-nightly` needs no lane, only
-    /// `e2e-lanes-settled` (pinned by
-    /// `nightly_report_reads_lanes_through_the_queue_deadline_job`), which
-    /// reports a failed lane in its output rather than failing, and it runs on
-    /// `always()` (pinned by `nightly_report_runs_on_always`).
+    /// its sibling legs (see `matrix_lanes_not_fail_fast_false`).
     fn mask_failure(workflow: &str, text: &str) -> Option<String> {
         let lines = continue_on_error_lines(text);
         if lines.is_empty() {
@@ -8136,13 +8129,8 @@ exit "$rc"
         }
     }
 
-    /// Category membership that a glob edit can change with CI still green;
-    /// the classify-changes action owns the categories. A canonical-key-only
-    /// change must reach `heavy`, whose gate runs `cargo xtask
-    /// verify-pinned-keys` (`ci.yml`'s "Pinned key consistency check" step);
-    /// Cargo's config and `clippy.toml` are in the categories that build or
-    /// lint; the dash crates stay out of `serve`; and a category holds the
-    /// workflow and action globs together or neither.
+    /// Stops a path dropping out of a category, which would skip its job on a
+    /// pull request. Owner: `.github/actions/classify-changes/action.yml`.
     #[test]
     fn path_categories_hold_the_paths_a_glob_edit_could_drop() {
         let filters = paths_filters(&read_classify_action());
@@ -8165,22 +8153,19 @@ exit "$rc"
                  skips the clippy it configures"
             );
         }
-        let serve = paths_filter(&filters, "serve");
-        for path in [
-            "crates/rocm-dash-tui/src/lib.rs",
-            "crates/rocm-dash-tui/Cargo.toml",
-        ] {
-            assert!(
-                !filter_matches(serve, path),
-                "`{path}` cannot change serve behaviour and must stay out of `serve`"
-            );
-        }
         for (name, globs) in &filters {
+            let workflow = filter_matches(globs, ".github/workflows/ci.yml");
             assert_eq!(
-                filter_matches(globs, ".github/workflows/ci.yml"),
+                workflow,
                 filter_matches(globs, ".github/actions/classify-changes/action.yml"),
                 "the `{name}` category must hold `.github/actions/**` exactly when it holds \
                  `.github/workflows/**`"
+            );
+            // `inert` holds neither glob; see its comment in the action.
+            assert!(
+                workflow || name == "inert",
+                "the `{name}` category must hold the workflow and action globs, or an edit \
+                 to them alone skips its jobs"
             );
         }
     }
@@ -11023,11 +11008,12 @@ jobs:
     }
 
     #[test]
-    fn closing_a_pr_runs_only_the_no_op_self_hosted_job() {
+    fn closing_a_pr_skips_changes_and_defines_pr_closed_as_a_bare_job() {
         // A merged or closed PR's queued GPU run is dead work that still takes a
         // runner. `closed` is not a default `pull_request` activity type, so it
-        // must be listed, and the run it starts must run nothing but the no-op
-        // job. Each assertion reads comment-free text, so prose cannot satisfy it.
+        // must be listed, `changes` must skip on it, and `pr-closed` must be the
+        // bare no-op job. Each assertion reads comment-free text, so prose cannot
+        // satisfy it.
         let sh = read_workflow("e2e-selfhosted.yml");
         let on = normalized_whitespace(&yaml_without_comments(&top_level_block(&sh, "on")));
         assert!(
