@@ -11,6 +11,29 @@
 //! the tenths it would print reach 1024, so nothing reads as `1024.0 KiB`.
 //! There is no variant: a command that needs another form says why at its call
 //! site.
+//!
+//! **GiB figures** ([`format_gib`], [`format_gib_tenths`]) print one decimal,
+//! rounded the way [`GibRounding`] says, and the choice follows what the figure
+//! is:
+//!
+//! - a measured figure (free memory, the RAM or VRAM a host reports) floors. A
+//!   card with 8176 MiB would otherwise read `8.0 GiB` beside an `8 GiB`
+//!   requirement it does not meet;
+//! - a requirement or an estimate a user must cover rounds up, so it is never
+//!   understated;
+//! - a derived figure that is neither (a share of RAM, a kernel ceiling) rounds
+//!   to nearest.
+//!
+//! [`format_gib`] leaves the decimal off a whole number (`8 GiB`);
+//! [`format_gib_tenths`] always prints it (`8.0 GiB`), for figures that sit in
+//! a column or a sum. [`format_gib_summary`] is the one deliberate variant: the
+//! `system_ram` line of `rocm examine` drops the decimal from 10 GiB up, so a
+//! summary line stays short and stable. A count of GiB that is already an
+//! integer from the catalog (a recipe's minimum) is printed as it is.
+//!
+//! The kernel-ceiling and RAM-share figures in `diagnose/linux.rs` are derived
+//! estimates written inline as `{:.1} GiB`, which is the nearest rounding
+//! spelled by hand; that file is at its size limit, so they stay as they are.
 
 /// The units [`format_bytes`] prints, smallest first.
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -32,6 +55,50 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// How a GiB figure is cut to the one decimal it prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GibRounding {
+    /// To the nearest tenth.
+    Nearest,
+    /// Down to the tenth below, so a figure is never shown larger than it is.
+    Floor,
+    /// Up to the tenth above, so a figure is never shown smaller than it is.
+    Ceil,
+}
+
+/// `value` GiB with exactly one decimal, cut as `rounding` says: `8.0 GiB`.
+pub fn format_gib_tenths(value: f64, rounding: GibRounding) -> String {
+    let tenths = match rounding {
+        GibRounding::Nearest => value,
+        GibRounding::Floor => (value * 10.0).floor() / 10.0,
+        GibRounding::Ceil => (value * 10.0).ceil() / 10.0,
+    };
+    format!("{tenths:.1} GiB")
+}
+
+/// `value` GiB: `8 GiB` for a whole number, else one decimal cut as `rounding`
+/// says (`7.9 GiB`).
+///
+/// A figure that only reaches a whole number by rounding keeps its decimal:
+/// `Ceil` of 7.98 is `8.0 GiB`.
+pub fn format_gib(value: f64, rounding: GibRounding) -> String {
+    if value.fract().abs() < f64::EPSILON {
+        format!("{value:.0} GiB")
+    } else {
+        format_gib_tenths(value, rounding)
+    }
+}
+
+/// A host's memory on a summary line: no decimal from 10 GiB up (`64 GiB`), one
+/// below (`7.6 GiB`), rounded to nearest.
+pub fn format_gib_summary(value: f64) -> String {
+    if value >= 10.0 {
+        format!("{value:.0} GiB")
+    } else {
+        format!("{value:.1} GiB")
     }
 }
 
@@ -66,6 +133,51 @@ mod tests {
         assert_eq!(format_bytes(1_048_524), "1023.9 KiB");
     }
 
+    /// A card's real VRAM total sits just under its nameplate size (an 8 GiB
+    /// card reports 8176 MiB, 7.9844 GiB), so rounding a measured figure to
+    /// nearest prints `8.0 GiB` against an `8 GiB` recipe minimum on a verdict
+    /// that says the card falls short. Flooring keeps the printed figure
+    /// honestly below the minimum it failed to meet.
+    #[test]
+    fn a_measured_figure_floors_rather_than_rounding_up_to_the_minimum() {
+        let real_eight_gib_card = 8176.0 / 1024.0;
+        assert_eq!(
+            format_gib(real_eight_gib_card, GibRounding::Floor),
+            "7.9 GiB"
+        );
+        assert_eq!(
+            format_gib(real_eight_gib_card, GibRounding::Nearest),
+            "8.0 GiB",
+            "the contrast that makes the floor necessary"
+        );
+    }
+
+    /// A whole number has no decimal in `format_gib` whatever the rounding, and
+    /// always has one in `format_gib_tenths`.
+    #[test]
+    fn a_whole_number_of_gib_drops_its_decimal_only_where_asked() {
+        for rounding in [GibRounding::Nearest, GibRounding::Floor, GibRounding::Ceil] {
+            assert_eq!(format_gib(8.0, rounding), "8 GiB");
+            assert_eq!(format_gib_tenths(8.0, rounding), "8.0 GiB");
+        }
+    }
+
+    /// A requirement the user has to cover is never printed smaller than it is.
+    #[test]
+    fn a_requirement_rounds_up() {
+        assert_eq!(format_gib_tenths(7.01, GibRounding::Ceil), "7.1 GiB");
+        assert_eq!(format_gib(7.98, GibRounding::Ceil), "8.0 GiB");
+    }
+
+    #[test]
+    fn the_summary_figure_drops_its_decimal_from_ten_gib_up() {
+        assert_eq!(format_gib_summary(64.0), "64 GiB");
+        assert_eq!(format_gib_summary(31.4), "31 GiB");
+        assert_eq!(format_gib_summary(10.0), "10 GiB");
+        assert_eq!(format_gib_summary(7.6), "7.6 GiB");
+        assert_eq!(format_gib_summary(9.96), "10.0 GiB");
+    }
+
     // The examples above pin the values somebody thought to write down. The
     // property below states the contract that must hold for EVERY input, and
     // lets proptest look for the inputs that break it. Pure and in-process.
@@ -83,6 +195,37 @@ mod tests {
     }
 
     proptest::proptest! {
+        /// Each rounding stays on its side of the value and within a tenth of
+        /// it, and the three order as floor <= nearest <= ceil. The bounds stop
+        /// just short of a tenth: a floor that lands a whole tenth low (a
+        /// product like `4.1 * 10.0` coming out a hair under 41) sits exactly
+        /// at the edge, and the slack of 1e-9 only absorbs the decimal text.
+        #[test]
+        fn gib_rounding_stays_on_its_side_of_the_value(value in 0.0f64..4096.0) {
+            let parse = |text: String| -> f64 {
+                text.trim_end_matches(" GiB").parse().expect("a number then GiB")
+            };
+            let floor = parse(format_gib_tenths(value, GibRounding::Floor));
+            let nearest = parse(format_gib_tenths(value, GibRounding::Nearest));
+            let ceil = parse(format_gib_tenths(value, GibRounding::Ceil));
+            proptest::prop_assert!(
+                floor <= value + 1e-9 && value - floor < 0.1 - 1e-9,
+                "{value} floored to {floor}",
+            );
+            proptest::prop_assert!(
+                ceil >= value - 1e-9 && ceil - value < 0.1 - 1e-9,
+                "{value} ceiled to {ceil}",
+            );
+            proptest::prop_assert!(
+                (nearest - value).abs() <= 0.05 + 1e-9,
+                "{value} rounded to {nearest}",
+            );
+            proptest::prop_assert!(
+                floor <= nearest + 1e-9 && nearest <= ceil + 1e-9,
+                "{value}: {floor} <= {nearest} <= {ceil} does not hold",
+            );
+        }
+
         /// A size is rendered in the unit it belongs to, which has two edges.
         ///
         /// Upper: never a unit it has outgrown. `1024.0 KiB` means the scaling

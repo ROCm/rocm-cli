@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use rocm_core::human_format::{GibRounding, format_gib};
 use rocm_core::{
     AppPaths, GfxSupport, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
     builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support, format_bytes,
@@ -877,8 +878,8 @@ fn append_model_host_ram_fit_lines(
             let _ = writeln!(
                 output,
                 "      system_ram_reason: host RAM {} meets recipe recommendation {}",
-                format_gib(available),
-                format_gib(f64::from(required))
+                format_gib(available, GibRounding::Floor),
+                format_gib(f64::from(required), GibRounding::Floor)
             );
         }
         Some(available) => {
@@ -886,13 +887,13 @@ fn append_model_host_ram_fit_lines(
             let _ = writeln!(
                 output,
                 "      system_ram_reason: host RAM {} is below recipe recommendation {}",
-                format_gib(available),
-                format_gib(f64::from(required))
+                format_gib(available, GibRounding::Floor),
+                format_gib(f64::from(required), GibRounding::Floor)
             );
             let _ = writeln!(
                 output,
                 "      system_ram_action: consider a smaller recipe or a host with at least {} system RAM for smoother serving",
-                format_gib(f64::from(required))
+                format_gib(f64::from(required), GibRounding::Floor)
             );
         }
         None => {
@@ -953,8 +954,8 @@ fn append_model_fit_lines(
                 let _ = writeln!(
                     output,
                     "      reason: {memory_label} {} meets recipe minimum {}",
-                    format_gib(available),
-                    format_gib(f64::from(required))
+                    format_gib(available, GibRounding::Floor),
+                    format_gib(f64::from(required), GibRounding::Floor)
                 );
                 // The row a user acts on, and the last place this qualification
                 // was missing. `assess_model_readiness` answers `Degraded` for
@@ -995,8 +996,8 @@ fn append_model_fit_lines(
                 let _ = writeln!(
                     output,
                     "      reason: {memory_label} {} is below recipe minimum {}",
-                    format_gib(available),
-                    format_gib(f64::from(required))
+                    format_gib(available, GibRounding::Floor),
+                    format_gib(f64::from(required), GibRounding::Floor)
                 );
                 // An integrated GPU's pool is BIOS and driver policy, not a
                 // card, so "use a GPU with at least N" is advice its owner
@@ -1007,14 +1008,14 @@ fn append_model_fit_lines(
                     writeln!(
                         output,
                         "      action: choose a recipe with min_gpu_mem <= {} -- the figure above is the pool this machine allows its integrated graphics, not a card that can be swapped for a larger one",
-                        format_gib(available)
+                        format_gib(available, GibRounding::Floor)
                     )
                 } else {
                     writeln!(
                         output,
                         "      action: choose a recipe with min_gpu_mem <= {} or use a GPU with at least {} before serving",
-                        format_gib(available),
-                        format_gib(f64::from(required))
+                        format_gib(available, GibRounding::Floor),
+                        format_gib(f64::from(required), GibRounding::Floor)
                     )
                 };
                 append_manual_alternative_lines(output, recipe, gpu_memory_gib);
@@ -1108,7 +1109,10 @@ fn manual_alternative_recommendations(
                 candidate_ref,
                 candidate.min_gpu_mem_gb.map_or_else(
                     || "CPU-only".to_owned(),
-                    |value| format!("{} min GPU", format_gib(f64::from(value)))
+                    |value| format!(
+                        "{} min GPU",
+                        format_gib(f64::from(value), GibRounding::Floor)
+                    )
                 )
             )
         } else {
@@ -1247,15 +1251,6 @@ fn model_registry_reason(reason: String) -> String {
             " No fallback engine is used.",
             " Serving stays blocked until the requested engine adapter is installed.",
         )
-}
-
-#[allow(dead_code)]
-fn format_gib(value: f64) -> String {
-    if (value.fract()).abs() < f64::EPSILON {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{value:.1} GiB")
-    }
 }
 
 #[cfg(test)]
@@ -2043,6 +2038,25 @@ mod tests {
         assert!(rendered.contains("system_ram_fit: below_recommendation"));
         assert!(rendered.contains("host RAM 32 GiB is below recipe recommendation 64 GiB"));
         assert!(rendered.contains("host with at least 64 GiB system RAM for smoother serving"));
+    }
+
+    /// A host that reports 15.98 GiB is below a 16 GiB recommendation, so the
+    /// line must not print it as `16.0 GiB` beside the `16 GiB` it falls short
+    /// of; the fit state on the line above says the same thing it does.
+    #[test]
+    fn host_ram_just_under_a_recommendation_is_not_printed_as_meeting_it() {
+        let rendered =
+            render_model_registry_verbose_text_with_context_and_host(None, None, Some(15.98));
+
+        assert!(
+            rendered.contains("host RAM 15.9 GiB is below recipe recommendation 16 GiB"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("host RAM 16.0 GiB"), "{rendered}");
+        assert!(
+            !rendered.contains("host RAM 15.9 GiB meets recipe recommendation 16 GiB"),
+            "{rendered}"
+        );
     }
 
     #[test]

@@ -286,14 +286,6 @@ pub(super) fn bytes_text_to_gib(value: &str) -> Option<f64> {
     (bytes > 0.0).then_some(bytes / 1024.0 / 1024.0 / 1024.0)
 }
 
-pub(super) fn format_gib_value(value: f64) -> String {
-    if value >= 10.0 {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{value:.1} GiB")
-    }
-}
-
 pub(super) fn normalize_cpu_model(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
