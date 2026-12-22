@@ -4546,10 +4546,7 @@ fn uname_that_stops_half_way_through_the_build_line() -> String {
         .map(|dir| dir.join("uname"))
         .find(|candidate| candidate.is_file())
         .expect("the runner has a `uname` on its PATH");
-    format!(
-        "#!/bin/sh\nif [ \"$1\" = -v ]; then printf '#1 SMP PRE'; exec sleep 120; fi\nexec '{}' \"$@\"\n",
-        real.display()
-    )
+    e2e_cucumber::stand_in_uname::hung_version_uname_script(&real)
 }
 
 /// A simulated Ubuntu-like host root with one GPU, and each `(name, script)` as
