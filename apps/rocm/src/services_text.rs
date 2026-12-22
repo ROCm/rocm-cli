@@ -967,7 +967,7 @@ fn omitted_output_placeholder(label: &str) -> String {
 /// [`read_optional_tail_lines`], keeping what the byte budget left unread so
 /// a caller that describes an empty result can tell an empty log from one
 /// whose newest line is too long to show.
-pub(crate) fn read_optional_log_tail(path: &Path, limit: usize, label: &str) -> rocm_core::LogTail {
+fn read_optional_log_tail(path: &Path, limit: usize, label: &str) -> rocm_core::LogTail {
     if !path.is_file() {
         return rocm_core::LogTail::default();
     }

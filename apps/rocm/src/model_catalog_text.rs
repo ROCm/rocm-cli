@@ -53,7 +53,7 @@ const MODEL_CATALOG_VERBOSE_HEADER: &str = "model recipes";
 /// deciding whether a narrowed list will hold, is about the figure used: it is
 /// a ceiling on memory shared with the operating system rather than memory set
 /// aside for the model.
-pub(crate) const SHARED_POOL_NOTE: &str = " That figure is a ceiling on memory this GPU shares with the operating system, not memory \
+const SHARED_POOL_NOTE: &str = " That figure is a ceiling on memory this GPU shares with the operating system, not memory \
      set aside for it: how much is free depends on what else is running.";
 
 /// Whether `text` is one of the two `rocm model` listings this module renders.
@@ -113,7 +113,7 @@ pub(crate) fn model_recipe_engine_availability(
 /// Each of `recipe`'s preferred engines, in order, with where its adapter is
 /// and what the platform gate says. `docker_reachable` is injected so a caller
 /// listing the whole catalog answers one `docker info` for all of it.
-pub(crate) fn model_recipe_engine_availability_with(
+fn model_recipe_engine_availability_with(
     recipe: &ModelRecipeRecord,
     paths: Option<&AppPaths>,
     docker_reachable: &dyn Fn() -> bool,
