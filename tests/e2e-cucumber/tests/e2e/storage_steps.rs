@@ -93,9 +93,11 @@ async fn assert_shared_caches_are_the_scenarios_own(world: &mut E2eWorld) {
         );
         // The planted file is what was measured: a row that prints the path of
         // a folder it never walked says `not present` or a size of zero.
+        let planted = rocm_core::format_bytes(CACHE_FILE_BYTES as u64);
         assert!(
-            !row.contains("not present") && !row.contains(": 0 bytes"),
-            "the `{label}` row must have measured the {CACHE_FILE_BYTES} planted bytes:\n{row}"
+            !row.contains("not present") && row.contains(&format!(": {planted} ")),
+            "the `{label}` row must have measured the {CACHE_FILE_BYTES} planted bytes \
+             (`{planted}`):\n{row}"
         );
     }
 }

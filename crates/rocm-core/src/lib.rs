@@ -52,6 +52,7 @@ pub mod gguf_source;
 pub mod hardware_root;
 pub mod host_gpu;
 pub mod http_proxy;
+pub mod human_format;
 mod jsonl_store;
 pub mod log_tail;
 pub mod managed_child;
@@ -145,8 +146,8 @@ pub use diagnose::{
 };
 pub use disk_space::{
     SpaceCheck, available_space_for_path, check_space_for_path, ensure_space_for,
-    estimated_extracted_size, format_bytes, insufficient_space_message, map_write_error,
-    mount_for_path, on_same_mount, warn_if_low_space, with_margin,
+    estimated_extracted_size, insufficient_space_message, map_write_error, mount_for_path,
+    on_same_mount, warn_if_low_space, with_margin,
 };
 pub use distro_sdk::DistroSdk;
 pub use download::{
@@ -203,6 +204,7 @@ use host_gpu::{
     detect_linux_sysfs_gfx_target, detect_local_windows_host_driver, detect_wsl_host_driver,
     detect_wsl_summary, is_wsl1_kernel, ldconfig_lists_librocdxg,
 };
+pub use human_format::format_bytes;
 pub use jsonl_store::jsonl_lock_path;
 pub use log_tail::{
     LOG_VIEW_MAX_TAIL_READ, LogDecode, LogTail, newest_line_exceeds_bound_notice,

@@ -12,11 +12,12 @@ use anyhow::{Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, AutomationEventRecord, AutomationProposalRecord,
     AutomationRuntimeState, RocmCliConfig, WatcherMode, builtin_watcher, builtin_watchers,
-    load_recent_audit_events, load_recent_automation_events, load_recent_automation_proposals,
+    format_bytes, load_recent_audit_events, load_recent_automation_events,
+    load_recent_automation_proposals,
 };
 
+use crate::AutomationsCommand;
 use crate::service_launch::ensure_background_helper_running;
-use crate::{AutomationsCommand, format_bytes};
 
 pub(crate) fn automations(command: Option<AutomationsCommand>) -> Result<()> {
     let paths = AppPaths::discover()?;
@@ -620,7 +621,7 @@ mod tests {
         assert!(!rendered.contains("local_webhook_endpoint"));
         assert!(!rendered.contains("command id:"));
         assert!(!rendered.contains("mode:"));
-        assert!(!rendered.contains("1048576 bytes"));
+        assert!(!rendered.contains("1048576 B"));
         assert!(!rendered.contains("recent events:"));
         assert!(!rendered.contains("recent audit:"));
         assert!(!rendered.contains("tool:"));

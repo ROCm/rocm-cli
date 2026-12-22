@@ -22,7 +22,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rocm_core::{AppPaths, RocmCliConfig, interactive_terminal, require_yes_or_interactive_with};
+use rocm_core::{
+    AppPaths, RocmCliConfig, format_bytes, interactive_terminal, require_yes_or_interactive_with,
+};
 use serde::Serialize;
 
 use crate::cli_report::{JsonOrText, json_or_text_string, print_json_or_text};
@@ -34,7 +36,7 @@ use crate::runtimes_cmd::{
 use crate::uninstall_plan::{
     UninstallPlan, UninstallPlanEntry, confirm_proceeding_with, remove_path,
 };
-use crate::{StorageCommand, format_bytes, therock};
+use crate::{StorageCommand, therock};
 
 /// Recent installs kept per retention bucket by default (see
 /// [`retention_group`]): the one in use plus one rollback target. This is the
@@ -83,7 +85,7 @@ impl PathUsage {
 
 /// A size as a report words it: the total when it was read in full, a floor
 /// when part of the tree could not be, and `unread` when none of it could
-/// (`Measurement::nothing_read`), since "0 bytes or more" would claim a reading
+/// (`Measurement::nothing_read`), since "0 B or more" would claim a reading
 /// that never happened.
 fn size_or_floor(bytes: u64, complete: bool, unread: &str) -> String {
     let measurement = Measurement { bytes, complete };
@@ -2371,7 +2373,7 @@ mod tests {
 
     /// A folder that exists but could not be opened at all is measured as an
     /// incomplete zero (`measure_path`); the report words that as unknown, not
-    /// as "0 bytes or more", the same as the uninstall review does.
+    /// as "0 B or more", the same as the uninstall review does.
     #[test]
     fn a_tree_that_could_not_be_read_at_all_is_not_given_a_floor() {
         let usage = |exists, size_bytes, size_complete| PathUsage {

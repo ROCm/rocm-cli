@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 
 use rocm_core::{
     AppPaths, GfxSupport, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
-    builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support,
+    builtin_model_recipes, detect_host_gfx_target, engine_recipe_gfx_support, format_bytes,
     load_model_recipe_registry, model_artifact_cache_status, model_catalog_platforms,
     model_recipe_featured, model_recipe_target_platform_label, normalize_therock_family,
     platform_matches_gfx_family,
@@ -855,30 +855,6 @@ fn artifact_source_policy_label(policy: &str) -> &str {
     }
 }
 
-/// Human-readable size, for `rocm storage`'s cache report and the automations
-/// proposal history. Both report values routinely in the tens of megabytes,
-/// so the intermediate tiers matter: a bare byte count is unreadable there.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    // `{:.1}` rounds, so from 1023.95 of a unit upwards the text already reads
-    // as a full 1024 of it. Step up there rather than printing "1024.0 KiB".
-    const ROUNDS_UP_TO_NEXT_UNIT: f64 = 1023.95;
-
-    let value = bytes as f64;
-    if value < KIB {
-        return format!("{bytes} bytes");
-    }
-    let kib = value / KIB;
-    if kib < ROUNDS_UP_TO_NEXT_UNIT {
-        return format!("{kib:.1} KiB");
-    }
-    let mib = kib / KIB;
-    if mib < ROUNDS_UP_TO_NEXT_UNIT {
-        return format!("{mib:.1} MiB");
-    }
-    format!("{:.1} GiB", mib / KIB)
-}
-
 #[allow(dead_code)]
 fn append_model_host_ram_fit_lines(
     output: &mut String,
@@ -1292,107 +1268,6 @@ mod tests {
 
     use super::*;
     use crate::tests::test_paths;
-
-    /// Just below a unit boundary the value rounds up to a full 1024 of the
-    /// SMALLER unit, which has to be reported as 1.0 of the larger one — the
-    /// same defect `rocm_core::format_bytes` had. Each pair is the last input
-    /// that still belongs to the smaller unit and the first that `{:.1}` rounds
-    /// up to 1024.0 of it; the second used to print "1024.0 KiB" / "1024.0 MiB".
-    #[test]
-    fn format_bytes_steps_up_instead_of_printing_1024_of_the_smaller_unit() {
-        assert_eq!(format_bytes(1023), "1023 bytes");
-        assert_eq!(format_bytes(1024), "1.0 KiB");
-        assert_eq!(format_bytes(1_048_524), "1023.9 KiB");
-        assert_eq!(format_bytes(1_048_525), "1.0 MiB");
-        assert_eq!(format_bytes(1_048_575), "1.0 MiB");
-        assert_eq!(format_bytes(1_048_576), "1.0 MiB");
-        assert_eq!(format_bytes(1_073_689_395), "1023.9 MiB");
-        assert_eq!(format_bytes(1_073_689_396), "1.0 GiB");
-        assert_eq!(format_bytes(1_073_741_823), "1.0 GiB");
-        // GiB is the top unit: nothing to promote to, so 1024 GiB stays in it.
-        assert_eq!(format_bytes(1_099_511_627_776), "1024.0 GiB");
-    }
-
-    /// The units `format_bytes` prints, smallest first.
-    const BYTE_UNITS: [&str; 4] = ["bytes", "KiB", "MiB", "GiB"];
-
-    /// Byte counts that actually visit the unit boundaries. A uniform `u64`
-    /// almost always lands far above the top unit, so on its own it never
-    /// samples the band where `{:.1}` rounding reaches 1024.0. The other arms
-    /// draw uniformly within one unit's range, and from a window just below
-    /// each rounded boundary (KiB→MiB, MiB→GiB) that scales with the boundary,
-    /// as the band does — see `rocm_core::disk_space`'s generator for the full
-    /// reasoning.
-    fn byte_count_strategy() -> impl proptest::strategy::Strategy<Value = u64> {
-        use proptest::prelude::*;
-        prop_oneof![
-            any::<u64>(),
-            (0u32..=3).prop_flat_map(|exponent| {
-                let low = if exponent == 0 {
-                    0
-                } else {
-                    1024u64.pow(exponent)
-                };
-                low..1024u64.pow(exponent + 1)
-            }),
-            (2u32..=3).prop_flat_map(|exponent| {
-                let boundary = 1024u64.pow(exponent);
-                (boundary - boundary / 16384)..=(boundary + 1)
-            }),
-        ]
-    }
-
-    proptest::proptest! {
-        /// A size is rendered in the unit it belongs to, which has two edges.
-        ///
-        /// Upper: below the top unit, the printed mantissa is under 1024.0 —
-        /// otherwise the size is shown in a unit it has outgrown.
-        ///
-        /// Lower: above `bytes`, the printed mantissa is at least 1.0, and the
-        /// next smaller unit would have printed 1024.0 or more — otherwise the
-        /// size was promoted before it reached a whole unit.
-        ///
-        /// Both edges compare the mantissa as printed, in tenths: that is the
-        /// quantity a reader sees, so it is the one the scaling has to decide on.
-        #[test]
-        fn format_bytes_renders_a_size_in_its_own_unit(
-            bytes in byte_count_strategy(),
-        ) {
-            let rendered = format_bytes(bytes);
-            let (value, unit) = rendered
-                .split_once(' ')
-                .expect("rendered size is `<number> <unit>`");
-            let value: f64 = value.parse().expect("numeric part parses");
-            let tenths = (value * 10.0).round();
-            let exponent = BYTE_UNITS
-                .iter()
-                .position(|name| *name == unit)
-                .expect("rendered unit is one of the known units");
-            if exponent + 1 < BYTE_UNITS.len() {
-                proptest::prop_assert!(
-                    tenths < 10_240.0,
-                    "{bytes} rendered as {rendered}, which should have been \
-                     promoted to the next unit",
-                );
-            }
-            if exponent > 0 {
-                proptest::prop_assert!(
-                    tenths >= 10.0,
-                    "{bytes} rendered as {rendered}, which was promoted before \
-                     it reached a whole unit",
-                );
-                // Dividing by a power of two is exact, so this is the value the
-                // smaller unit would have printed, not an approximation of it.
-                let smaller = (1..exponent).fold(bytes as f64, |value, _| value / 1024.0);
-                proptest::prop_assert!(
-                    (smaller * 10.0).round() >= 10_240.0,
-                    "{bytes} rendered as {rendered}, but still fits the smaller \
-                     unit as {smaller:.1} {}",
-                    BYTE_UNITS[exponent - 1],
-                );
-            }
-        }
-    }
 
     #[test]
     fn model_catalog_platform_heading_marks_the_host_gpu_in_ascii() {
