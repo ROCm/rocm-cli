@@ -1657,7 +1657,7 @@ Feature: GPU detection and system inspection
   @id:examine-rpm-that-never-answers-about-rocm-core-is-reported-as-timed-out @requires-os:linux
   Scenario: examine-123 - A package manager that never answers about the ROCm Core package is reported as having timed out
     Given a Linux machine with an AMD GPU whose rpm never answers when asked about the ROCm Core package
-    When the user inspects that machine in machine-readable form and the time it takes is measured
+    When the user inspects that machine in machine-readable form, waiting out the package query's limit, and the time it takes is measured
     Then the inspection succeeds without waiting for rpm to answer
     And the inspection reports that the package query timed out and could not check the distribution's ROCm Core package
     And the inspection's verdict is degraded

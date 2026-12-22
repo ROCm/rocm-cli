@@ -4232,16 +4232,9 @@ async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
 
 #[when("the user inspects that machine in machine-readable form and the time it takes is measured")]
 async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
-    // Off the executor: the scenarios using this step wait out a probe's limit
-    // (8 s each, 16 s for `examine-123`), and a synchronous wait would stop every
-    // other concurrent scenario for that long (see
-    // `run_rocm_with_scenario_env_off_executor`). The clock runs across the await.
     let started = std::time::Instant::now();
-    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
-        world,
-        &["examine", "--framework", "skip", "--json"],
-    )
-    .await;
+    let (stdout, stderr, rc) =
+        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
     world.cli_elapsed = Some(started.elapsed());
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
@@ -4454,6 +4447,28 @@ fn rpm_entries(json: &serde_json::Value, key: &str) -> Vec<String> {
         .filter(|entry| entry.starts_with("rpm"))
         .map(str::to_owned)
         .collect()
+}
+
+/// `examine-123` only. The inspection waits out the probe's limit twice (about 16 s),
+/// and a synchronous wait would stop every other concurrent scenario for that
+/// long (see `run_rocm_with_scenario_env_off_executor`), so it waits off the
+/// executor; the clock runs across that await. The older scenarios that time an
+/// inspection keep the blocking step above, whose budgets assume an uncontended
+/// run, and their budget is 15 s where this one's is 60 s.
+#[when(
+    "the user inspects that machine in machine-readable form, waiting out the package query's limit, and the time it takes is measured"
+)]
+async fn user_times_an_inspection_that_waits_out_the_package_query_limit(world: &mut E2eWorld) {
+    let started = std::time::Instant::now();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &["examine", "--framework", "skip", "--json"],
+    )
+    .await;
+    world.cli_elapsed = Some(started.elapsed());
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
 }
 
 #[then("the inspection succeeds without waiting for rpm to answer")]
