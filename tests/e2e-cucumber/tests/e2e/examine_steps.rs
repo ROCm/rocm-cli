@@ -3758,8 +3758,12 @@ async fn wsl_machine_whose_rocminfo_never_answers(world: &mut E2eWorld) {
         .to_owned();
     let tools = root.join("rocminfo-bin");
     // `exec` makes the sleep the process the CLI started, so the CLI's deadline
-    // kills it and no process is left holding the pipes.
-    plant_rocminfo_script(&tools, "#!/bin/sh\nexec sleep 120\n");
+    // kills it and no process is left holding the pipes. The sleep is named by
+    // path because the planted `PATH` leaves out every runner directory that
+    // holds a `rocminfo`, which on the Instinct lane's runner left neither
+    // `/usr/bin` nor `/bin` in it. A bare `sleep` is then not found, the stand-in
+    // exits 127 at once and the probe reads that as "no GPU seen".
+    plant_rocminfo_script(&tools, "#!/bin/sh\nexec /bin/sleep 120\n");
     set_planted_wsl_path(world, &[tools]);
 }
 
