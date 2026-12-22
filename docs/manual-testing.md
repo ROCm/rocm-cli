@@ -1859,7 +1859,8 @@ Expected result:
   ```
 
   The turn ends with `request timed out after 5s (set ROCM_DASH_CHAT_TIMEOUT_SECS
-  to allow longer)`.
+  to allow longer)`. If the model had already started writing, the text it sent
+  before the budget ran out stays above that error turn.
 - An unusable value (`0`, `abc`, `99999`) keeps the 2 minute default instead of
   disabling the wait. Clear the override with
   `Remove-Item Env:ROCM_DASH_CHAT_TIMEOUT_SECS` afterwards.

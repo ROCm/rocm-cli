@@ -26,7 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::tools::{
     FiredLog, register_rocm_mutating_tools, register_rocm_read_tools, register_telemetry_tools,
 };
-use super::{AgentClient, AgentError, InferenceParams, StateSnapshot, request_timeout};
+use super::{AgentClient, AgentError, DeltaSink, InferenceParams, StateSnapshot, request_timeout};
 
 /// Max tool-calling turns the model may take before producing a final answer.
 const MAX_TOOL_TURNS: usize = 5;
@@ -203,11 +203,9 @@ pub fn annotate_reply(reply: String, fired: &[String]) -> String {
 ///
 /// `backend` tags the lifecycle trace events (request-start / completion /
 /// error / timeout) so a hung or failing chat is traceable to a specific
-/// provider in the client log. The request is non-streaming (rig's
-/// `prompt().await` resolves once with the full reply), so there is no
-/// separate first-byte instant to record — "first-byte" and "completion" are
-/// the same instant here; the elapsed time logged on success is the
-/// request's effective TTFT.
+/// provider in the client log. The elapsed time logged on success covers the
+/// whole request, first token to last; the separate first-token instant is
+/// logged by [`collect_stream`], which is the only place that can see it.
 async fn finish_agent_request<F, E>(
     backend: &'static str,
     req: F,
@@ -286,6 +284,21 @@ where
 /// [`apply_inference_params`] can add the chat-template defaults such a model
 /// needs. The hosted backends pass `None`: their models are never served
 /// locally, and an unrecognised key on a hosted request is a needless risk.
+///
+/// `deltas` receives the answer text as the model generates it. The request is
+/// a streaming one for every backend, tools attached and all: `collect_stream`
+/// below drains `rig`'s multi-turn stream, which carries tool calls and their
+/// results as stream items of their own and runs the tool loop to the final
+/// answer, so nothing is lost by streaming a tool-capable request.
+///
+/// The CLI's own non-dash chat path deliberately does the opposite and drops
+/// `tools` from a streaming body (`rocm_tools && !stream` in
+/// `openai_chat_request_body_with_stream`, `apps/rocm/src/providers/wire.rs`).
+/// That is a limitation of that client, not of the engine: its SSE reader,
+/// `parse_openai_sse_line` in the same file, reads only `delta.content` and
+/// `message.content` and has no `tool_calls` branch, so a model answering a
+/// streaming request with a tool call would have that call silently discarded.
+/// Here `rig` models tool calls, so the same request is safe.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_request<M, P>(
     agent: rig::agent::AgentBuilder<M, P>,
@@ -296,12 +309,14 @@ async fn run_agent_request<M, P>(
     history: &[ChatTurn],
     snapshot: StateSnapshot,
     backend: &'static str,
+    deltas: DeltaSink<'_>,
 ) -> Result<String, AgentError>
 where
     M: rig::completion::CompletionModel + 'static,
+    M::StreamingResponse: rig::completion::GetTokenUsage,
     P: rig::agent::PromptHook<M> + 'static,
 {
-    use rig::completion::Prompt;
+    use rig::streaming::StreamingPrompt;
 
     let Some((last, prior)) = history.split_last() else {
         return Err(AgentError::Empty);
@@ -318,12 +333,113 @@ where
     // Mutating ROCm tools (surface approval; never execute in the rig loop).
     let agent = register_rocm_mutating_tools(agent, executor, approval_tx, &fired).build();
 
-    let req = agent
-        .prompt(last.content.clone())
-        .max_turns(MAX_TOOL_TURNS)
-        .with_history(build_messages(prior));
+    // `multi_turn` is the streaming spelling of the non-streaming path's
+    // `max_turns`: the same budget of tool-calling round trips before the
+    // model has to answer.
+    let prompt = last.content.clone();
+    let prior = build_messages(prior);
+    // One future that opens the stream AND drains it, so the shared budget in
+    // `finish_agent_request` covers the whole generation rather than just the
+    // moment the response headers arrive.
+    let req = async move {
+        let stream = agent
+            .stream_prompt(prompt)
+            .multi_turn(MAX_TOOL_TURNS)
+            .with_history(prior)
+            .await;
+        collect_stream(stream, backend, deltas)
+            .await
+            .map_err(streaming_error_text)
+    };
 
     finish_agent_request(backend, req, &fired).await
+}
+
+/// The user-facing text of a rig streaming failure, with rig's own outer
+/// wrapper stripped.
+///
+/// `StreamingError::Prompt` is `#[error("PromptError: {0}")]` over the
+/// `PromptError` the non-streaming path used to return directly, so passing it
+/// to `AgentError::Request` ("chat request failed: {0}") would prefix every
+/// failure twice — the turn limit would read `chat request failed: PromptError:
+/// MaxTurnError: (reached max turn limit: 5)` where it used to stop at
+/// `MaxTurnError:`. The inner error is what the user could already act on;
+/// naming the rig type that carried it is not. The other arms
+/// (`Completion`, `Tool`) are siblings of `Prompt` rather than a wrapper over
+/// a `PromptError` the way `Prompt(Box<PromptError>)` is, so there is no
+/// doubled prefix to strip and they are left as rig writes them.
+fn streaming_error_text(err: rig::agent::StreamingError) -> String {
+    match err {
+        rig::agent::StreamingError::Prompt(inner) => inner.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Drain one rig multi-turn stream: push every answer-text delta into
+/// `deltas` as it arrives and return the final turn's assembled text.
+///
+/// The returned string is the SAME thing the non-streaming `prompt().await`
+/// used to return — the text of the turn the model finished on — so
+/// everything downstream of [`run_agent_request`] (the fired-tools
+/// annotation, the error mapping, the reducer's finalise step) is unchanged.
+/// The sink is strictly an early view of it.
+///
+/// One consequence worth naming: in a tool-calling request the model may emit
+/// text in an intermediate turn and then answer differently in the final one.
+/// Those intermediate deltas are shown as they arrive and then replaced when
+/// the final reply lands, which is the honest rendering — the UI never
+/// invents text, and what is left on screen is what the model actually
+/// answered.
+///
+/// Reasoning deltas are deliberately dropped rather than shown: they are the
+/// model's scratchpad, not its answer. (`rig` 0.38.1 reads
+/// `choice.delta.reasoning_content` while vLLM 0.35 emits
+/// `choice.delta.reasoning`, so for a locally served model they do not arrive
+/// at all — a mismatch upstream of this crate, and not one this function
+/// should paper over.)
+async fn collect_stream<R>(
+    mut stream: rig::agent::StreamingResult<R>,
+    backend: &'static str,
+    deltas: DeltaSink<'_>,
+) -> Result<String, rig::agent::StreamingError>
+where
+    R: Clone + Unpin + rig::completion::GetTokenUsage,
+{
+    use futures::StreamExt;
+    use rig::agent::MultiTurnStreamItem;
+    use rig::streaming::StreamedAssistantContent;
+
+    let started = Instant::now();
+    let mut first_token_logged = false;
+    let mut streamed = String::new();
+    let mut final_text: Option<String> = None;
+
+    while let Some(item) = stream.next().await {
+        match item? {
+            MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(chunk)) => {
+                if !first_token_logged {
+                    first_token_logged = true;
+                    info!(
+                        backend,
+                        ttft_ms = started.elapsed().as_millis() as u64,
+                        "chat first token"
+                    );
+                }
+                streamed.push_str(&chunk.text);
+                deltas(&chunk.text);
+            }
+            MultiTurnStreamItem::FinalResponse(final_response) => {
+                final_text = Some(final_response.response().to_string());
+            }
+            // Tool calls, tool results, per-call usage, and reasoning are all
+            // part of getting to the answer rather than the answer itself.
+            _ => {}
+        }
+    }
+
+    // A provider that ends the stream without a final response still produced
+    // the text we streamed; show that rather than an empty reply.
+    Ok(final_text.unwrap_or(streamed))
 }
 
 /// Live Rig-backed client for an OpenAI-compatible endpoint. The Rig client is
@@ -426,6 +542,7 @@ where
         &self,
         history: &[ChatTurn],
         snapshot: StateSnapshot,
+        deltas: DeltaSink<'_>,
     ) -> Result<String, AgentError> {
         use rig::client::CompletionClient;
 
@@ -439,6 +556,7 @@ where
             history,
             snapshot,
             "rig-openai",
+            deltas,
         )
         .await
     }
@@ -649,6 +767,7 @@ where
         &self,
         history: &[ChatTurn],
         snapshot: StateSnapshot,
+        deltas: DeltaSink<'_>,
     ) -> Result<String, AgentError> {
         use rig::agent::AgentBuilder;
         use rig::providers::chatgpt::ResponsesCompletionModel;
@@ -703,6 +822,7 @@ where
             history,
             snapshot,
             "chatgpt-oauth",
+            deltas,
         )
         .await
     }
@@ -790,6 +910,7 @@ where
         &self,
         history: &[ChatTurn],
         snapshot: StateSnapshot,
+        deltas: DeltaSink<'_>,
     ) -> Result<String, AgentError> {
         use rig::client::CompletionClient;
 
@@ -808,6 +929,7 @@ where
             history,
             snapshot,
             "anthropic",
+            deltas,
         )
         .await
     }
@@ -907,6 +1029,20 @@ impl MockAgentClient {
     }
 }
 
+/// Feed `text` into `deltas` the way a served model would: in small pieces,
+/// in order.
+///
+/// The offline mock knows its whole answer before it is asked, so without
+/// this `--chat-mock` (and every test that drives it) would exercise a
+/// one-lump arrival no live backend ever produces. Splits after each
+/// whitespace run, so each chunk carries its own trailing space and the
+/// pieces concatenate back to `text` byte for byte.
+fn emit_mock_deltas(text: &str, deltas: DeltaSink<'_>) {
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        deltas(chunk);
+    }
+}
+
 #[async_trait]
 impl AgentClient for MockAgentClient {
     fn model(&self) -> &str {
@@ -921,6 +1057,7 @@ impl AgentClient for MockAgentClient {
         &self,
         history: &[ChatTurn],
         _snapshot: StateSnapshot,
+        deltas: DeltaSink<'_>,
     ) -> Result<String, AgentError> {
         if self.fail {
             return Err(AgentError::Request("mock failure".to_string()));
@@ -940,13 +1077,18 @@ impl AgentClient for MockAgentClient {
                 }) {
                     warn!(error = %e, "mock approval trigger dropped: receiver gone");
                 }
-                return Ok(
-                    "This action needs operator approval; it has been surfaced to \
+                let surfaced = "This action needs operator approval; it has been surfaced to \
                            the operator."
-                        .to_string(),
-                );
+                    .to_string();
+                emit_mock_deltas(&surfaced, deltas);
+                return Ok(surfaced);
             }
         }
+        // The mock has the whole answer up front, so the deltas carry the
+        // reply WITHOUT the fired-tools annotation: that line is appended by
+        // the caller once the reply is complete, which is exactly how a live
+        // backend behaves, and is what the reducer's finalise step is for.
+        emit_mock_deltas(&self.reply, deltas);
         Ok(annotate_reply(self.reply.clone(), &self.cited))
     }
 }
@@ -956,8 +1098,11 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    use rig::wasm_compat::WasmCompatSend;
+
     use crate::agent::{
-        ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES, TELEMETRY_TOOL_NAMES, fixture_snapshot,
+        DISCARD_DELTAS, ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES, TELEMETRY_TOOL_NAMES,
+        fixture_snapshot,
     };
 
     /// A request still running when its budget ends is reported as a timeout
@@ -1175,7 +1320,7 @@ mod tests {
             MockAgentClient::with_tool_call("GPU-2 is at 87% util, 71°C, 250 W.", "gpu_status");
         let history = vec![ChatTurn::user("what's GPU-2 doing?")];
         let reply = agent
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("mock reply");
         assert!(reply.contains("87% util"));
@@ -1190,7 +1335,7 @@ mod tests {
         let agent = MockAgentClient::failing();
         let history = vec![ChatTurn::user("hi")];
         let err = agent
-            .complete(&history, StateSnapshot::default())
+            .complete(&history, StateSnapshot::default(), DISCARD_DELTAS)
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Request(_)));
@@ -1200,7 +1345,7 @@ mod tests {
     async fn mock_empty_history_is_empty_error() {
         let agent = MockAgentClient::new("x");
         let err = agent
-            .complete(&[], StateSnapshot::default())
+            .complete(&[], StateSnapshot::default(), DISCARD_DELTAS)
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::Empty));
@@ -1232,7 +1377,7 @@ mod tests {
 
         let first = vec![ChatTurn::user("please install the sdk")];
         let reply = agent
-            .complete(&first, fixture_snapshot())
+            .complete(&first, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("mock reply");
         assert!(reply.contains("surfaced to"));
@@ -1242,7 +1387,7 @@ mod tests {
             ChatTurn::agent("Installed successfully."),
         ];
         let reply = agent
-            .complete(&follow_up, fixture_snapshot())
+            .complete(&follow_up, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("mock reply");
         assert!(
@@ -1646,7 +1791,7 @@ mod tests {
             .expect("build rig client");
         let history = vec![ChatTurn::user("What's GPU-2 doing? Use the tools.")];
         let reply = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("live reply");
         assert!(!reply.is_empty());
@@ -1679,7 +1824,7 @@ mod tests {
             .expect("build rig client");
         let history = vec![ChatTurn::user("Reply with exactly: gateway ok")];
         let reply = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("gateway reply");
         assert!(!reply.is_empty());
@@ -1821,7 +1966,7 @@ mod tests {
 
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            client.complete(&[], fixture_snapshot()),
+            client.complete(&[], fixture_snapshot(), DISCARD_DELTAS),
         )
         .await
         .expect("complete() must not hang past 5s even if its empty-history guard regresses")
@@ -2085,12 +2230,18 @@ mod tests {
     /// test exercises.
     #[tokio::test]
     async fn run_agent_request_registers_tool_sets_and_enforces_turn_limit() {
-        use rig::test_utils::{MockCompletionModel, MockTurn};
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        let turns: Vec<MockTurn> = (0..MAX_TOOL_TURNS + 5)
-            .map(|i| MockTurn::tool_call(format!("call_{i}"), "gpu_status", json!({})))
+        let turns: Vec<Vec<MockStreamEvent>> = (0..MAX_TOOL_TURNS + 5)
+            .map(|i| {
+                vec![MockStreamEvent::tool_call(
+                    format!("call_{i}"),
+                    "gpu_status",
+                    json!({}),
+                )]
+            })
             .collect();
-        let model = MockCompletionModel::new(turns);
+        let model = MockCompletionModel::from_stream_turns(turns);
         let recorded = model.clone();
         let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
 
@@ -2106,15 +2257,21 @@ mod tests {
             &history,
             fixture_snapshot(),
             "mock-test",
+            DISCARD_DELTAS,
         )
         .await
         .expect_err("a tool-call-only script must exhaust the turn limit");
         let AgentError::Request(msg) = err else {
             panic!("expected AgentError::Request wrapping rig's MaxTurnsError, got {err:?}");
         };
-        assert!(
-            msg.contains(&format!("limit: {MAX_TOOL_TURNS}")),
-            "error should name the configured turn limit, got: {msg}"
+        // Pinned whole, not `contains`: the point is that the streaming path
+        // surfaces the SAME sentence the non-streaming `prompt()` one did,
+        // with no second `PromptError:` wrapper in front of it
+        // (`streaming_error_text`). A `contains` passed either way.
+        assert_eq!(
+            msg,
+            format!("MaxTurnError: (reached max turn limit: {MAX_TOOL_TURNS})"),
+            "the turn-limit failure must read as rig's PromptError does, unwrapped"
         );
 
         // The model actually received the registered tool definitions on the
@@ -2175,11 +2332,18 @@ mod tests {
     async fn run_agent_request_forwards_history_and_params_and_annotates_reply() {
         use rig::completion::Message;
         use rig::completion::message::UserContent;
-        use rig::test_utils::{MockCompletionModel, MockTurn};
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        let model = MockCompletionModel::new([
-            MockTurn::tool_call("call_0", "gpu_status", json!({})),
-            MockTurn::text("GPU 0 is healthy."),
+        let model = MockCompletionModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call(
+                "call_0",
+                "gpu_status",
+                json!({}),
+            )],
+            vec![
+                MockStreamEvent::text("GPU 0 "),
+                MockStreamEvent::text("is healthy."),
+            ],
         ]);
         let recorded = model.clone();
         let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
@@ -2204,6 +2368,7 @@ mod tests {
             &history,
             fixture_snapshot(),
             "mock-test",
+            DISCARD_DELTAS,
         )
         .await
         .expect("scripted tool call then text turn should succeed");
@@ -2283,9 +2448,9 @@ mod tests {
     /// empty history reach the model, would stay green.
     #[tokio::test]
     async fn run_agent_request_returns_empty_for_an_empty_history() {
-        use rig::test_utils::MockCompletionModel;
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        let model = MockCompletionModel::new([]);
+        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let recorded = model.clone();
         let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
 
@@ -2298,6 +2463,7 @@ mod tests {
             &[],
             fixture_snapshot(),
             "mock-test",
+            DISCARD_DELTAS,
         )
         .await
         .expect_err("an empty history must be rejected before any request is built");
@@ -2307,6 +2473,160 @@ mod tests {
             recorded.request_count(),
             0,
             "no request should reach the model for an empty history"
+        );
+    }
+
+    /// The ticket's first acceptance criterion, at the backend seam: answer
+    /// text is handed over in the pieces the model produced it in, while the
+    /// request is still running, and the return value is still the whole
+    /// reply.
+    #[tokio::test]
+    async fn the_answer_reaches_the_sink_in_pieces_and_still_returns_whole() {
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("GPU 0 "),
+            MockStreamEvent::text("is healthy."),
+        ]]);
+        let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
+        let (seen, sink) = recording_sink();
+
+        let reply = run_agent_request(
+            agent,
+            &InferenceParams::default(),
+            None,
+            None,
+            None,
+            &[ChatTurn::user("check gpu 0")],
+            fixture_snapshot(),
+            "mock-test",
+            &sink,
+        )
+        .await
+        .expect("the scripted stream should succeed");
+
+        assert_eq!(
+            recorded(&seen),
+            ["GPU 0 ", "is healthy."],
+            "each scripted chunk must be handed over on its own — one entry \
+             holding the whole answer means it was assembled before the UI \
+             saw any of it"
+        );
+        assert_eq!(reply, "GPU 0 is healthy.");
+    }
+
+    /// Tool traffic is not answer text. A request that calls a tool before
+    /// answering streams only what the model said to the operator, and the
+    /// finished reply still carries the fired-tool annotation — which rides
+    /// the return value, never the deltas, so the reducer's finalise step is
+    /// what puts it on screen.
+    #[tokio::test]
+    async fn a_tool_calling_request_streams_the_answer_not_the_tool_traffic() {
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call(
+                "call_0",
+                "gpu_status",
+                json!({}),
+            )],
+            vec![
+                MockStreamEvent::text("GPU 0 "),
+                MockStreamEvent::text("is healthy."),
+            ],
+        ]);
+        let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
+        let (seen, sink) = recording_sink();
+
+        let reply = run_agent_request(
+            agent,
+            &InferenceParams::default(),
+            None,
+            None,
+            None,
+            &[ChatTurn::user("check gpu 0")],
+            fixture_snapshot(),
+            "mock-test",
+            &sink,
+        )
+        .await
+        .expect("a tool call then a text turn should succeed");
+
+        assert_eq!(
+            recorded(&seen),
+            ["GPU 0 ", "is healthy."],
+            "the tool call itself is not something to show as an answer"
+        );
+        assert!(
+            reply.starts_with("GPU 0 is healthy.") && reply.contains("⚙ via: gpu_status"),
+            "the annotation belongs to the finished reply, not the stream: {reply}"
+        );
+    }
+
+    /// A stream that dies part-way is still an error — but whatever it
+    /// delivered first was really said, so the backend must have handed that
+    /// over before failing. The reducer test
+    /// `a_stream_that_fails_part_way_keeps_its_text_and_stops_the_spinner`
+    /// is the other half: it pins that the partial answer is kept on screen.
+    #[tokio::test]
+    async fn a_stream_that_fails_part_way_has_already_handed_over_what_it_said() {
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        let model = MockCompletionModel::from_stream_turns([[
+            MockStreamEvent::text("GPU 0 "),
+            MockStreamEvent::error("the endpoint went away"),
+        ]]);
+        let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
+        let (seen, sink) = recording_sink();
+
+        let err = run_agent_request(
+            agent,
+            &InferenceParams::default(),
+            None,
+            None,
+            None,
+            &[ChatTurn::user("check gpu 0")],
+            fixture_snapshot(),
+            "mock-test",
+            &sink,
+        )
+        .await
+        .expect_err("a stream that errors must not be reported as a reply");
+
+        assert!(matches!(err, AgentError::Request(_)), "{err:?}");
+        assert_eq!(
+            recorded(&seen),
+            ["GPU 0 "],
+            "the text that arrived before the failure still reached the UI"
+        );
+    }
+
+    /// The offline mock streams too, so `--chat-mock` (and the journeys built
+    /// on it) exercise the same arrival path a served model does rather than
+    /// a one-lump reply no backend produces.
+    #[tokio::test]
+    async fn the_offline_mock_hands_over_its_reply_before_annotating_it() {
+        let (seen, sink) = recording_sink();
+
+        let reply = MockAgentClient::with_tool_call("GPU 2 is hot", "gpu_status")
+            .complete(
+                &[ChatTurn::user("how hot is it?")],
+                StateSnapshot::default(),
+                &sink,
+            )
+            .await
+            .expect("the mock answers");
+
+        let pieces = recorded(&seen);
+        assert!(pieces.len() > 1, "the mock must not answer in one lump");
+        assert_eq!(
+            pieces.concat(),
+            "GPU 2 is hot",
+            "the pieces must reassemble to the reply byte for byte"
+        );
+        assert!(
+            reply.contains("⚙ via: gpu_status") && !pieces.concat().contains("⚙ via"),
+            "the annotation rides the finished reply, not the deltas: {reply}"
         );
     }
 
@@ -2321,7 +2641,7 @@ mod tests {
     /// mutating call's approval intent, and the reply names both tools.
     #[tokio::test]
     async fn run_agent_request_forwards_executor_and_approval_channel() {
-        use rig::test_utils::{MockCompletionModel, MockTurn};
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
         let read_calls = Arc::new(Mutex::new(Vec::new()));
         let exec: SharedRocmToolExecutor = Arc::new(RecordingExec {
@@ -2329,10 +2649,14 @@ mod tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
 
-        let model = MockCompletionModel::new([
-            MockTurn::tool_call("call_0", "doctor", json!({})),
-            MockTurn::tool_call("call_1", "watcher_disable", json!({ "watcher": "w1" })),
-            MockTurn::text("done"),
+        let model = MockCompletionModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("call_0", "doctor", json!({}))],
+            vec![MockStreamEvent::tool_call(
+                "call_1",
+                "watcher_disable",
+                json!({ "watcher": "w1" }),
+            )],
+            vec![MockStreamEvent::text("done")],
         ]);
         let agent = rig::agent::AgentBuilder::new(model).preamble(DEFAULT_PREAMBLE);
         let history = [ChatTurn::user("do stuff")];
@@ -2346,6 +2670,7 @@ mod tests {
             &history,
             fixture_snapshot(),
             "mock-test",
+            DISCARD_DELTAS,
         )
         .await
         .expect("scripted read + mutating calls then a text turn should succeed");
@@ -2554,16 +2879,327 @@ mod tests {
     async fn complete_capturing_backend_tags(
         client: &impl AgentClient,
         history: &[ChatTurn],
-    ) -> (String, Vec<String>) {
+    ) -> (String, Vec<String>, Vec<String>) {
         warm_tracing_interest_cache();
         let backend_tags = Arc::new(CapturedBackendTags::default());
         let tracing_guard = tracing::subscriber::set_default(backend_tags.clone());
+        let (seen, sink) = recording_sink();
         let reply = client
-            .complete(history, fixture_snapshot())
+            .complete(history, fixture_snapshot(), &sink)
             .await
             .expect("scripted single-turn reply should succeed");
         drop(tracing_guard);
-        (reply, backend_tags.snapshot())
+        (reply, recorded(&seen), backend_tags.snapshot())
+    }
+
+    /// A [`DeltaSink`] that remembers every piece it is handed, in order,
+    /// plus a handle to read them back.
+    ///
+    /// Order and PIECES are the point: a single recorded entry holding the
+    /// whole answer means it was assembled before the UI ever saw any of it,
+    /// which is exactly the behaviour streaming replaces.
+    fn recording_sink() -> (Arc<Mutex<Vec<String>>>, impl Fn(&str) + Send + Sync) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&seen);
+        let sink = move |text: &str| match writer.lock() {
+            Ok(mut guard) => guard.push(text.to_string()),
+            Err(poisoned) => poisoned.into_inner().push(text.to_string()),
+        };
+        (seen, sink)
+    }
+
+    /// The pieces a [`recording_sink`] has been handed so far.
+    fn recorded(seen: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        match seen.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Projects the success type out of a `Result`, so [`WireBytes`] below
+    /// can name it.
+    trait ResultOk {
+        type Ok;
+    }
+
+    impl<T, E> ResultOk for Result<T, E> {
+        type Ok = T;
+    }
+
+    /// `bytes::Bytes`, named without adding a dependency on the `bytes` crate.
+    ///
+    /// [`rig::http_client::HttpClientExt`]'s signatures are written in terms
+    /// of that type, so anything implementing the trait has to name it, and
+    /// rig re-exports neither the crate nor the type. Recovering it from the
+    /// item type of rig's own SSE byte stream leaves the dependency list
+    /// exactly as it was.
+    type WireBytes =
+        <<rig::http_client::sse::BoxedStream as futures::Stream>::Item as ResultOk>::Ok;
+
+    /// An HTTP double that BOTH records the request and answers it with
+    /// scripted server-sent events.
+    ///
+    /// `complete()` issues a streaming request for every backend, and none of
+    /// rig 0.38.1's own doubles covers both halves: `RecordingHttpClient`
+    /// records the request but answers `send_streaming` with a 501, while
+    /// `MockStreamingClient` / `SequencedStreamingHttpClient` stream but
+    /// record nothing. The tests below assert on the request body AND need a
+    /// reply, so they need both at once.
+    ///
+    /// The scripted events are returned on EVERY call, which is what lets a
+    /// tool-call script repeat until the agent loop hits its turn limit.
+    #[derive(Clone, Debug, Default)]
+    struct RecordingSseHttpClient {
+        requests: Arc<Mutex<Vec<WireBytes>>>,
+        sse: Arc<Vec<u8>>,
+    }
+
+    impl RecordingSseHttpClient {
+        fn new(sse: impl Into<Vec<u8>>) -> Self {
+            Self {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                sse: Arc::new(sse.into()),
+            }
+        }
+
+        /// The bodies that reached the wire, in order.
+        fn request_bodies(&self) -> Vec<WireBytes> {
+            match self.requests.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+
+        /// The single request this double was expected to see, as JSON.
+        fn only_request_body(&self) -> serde_json::Value {
+            let bodies = self.request_bodies();
+            assert_eq!(bodies.len(), 1, "exactly one request should have been sent");
+            serde_json::from_slice(&bodies[0]).expect("request body is JSON")
+        }
+    }
+
+    impl rig::http_client::HttpClientExt for RecordingSseHttpClient {
+        fn send<T, U>(
+            &self,
+            _req: rig::http_client::Request<T>,
+        ) -> impl std::future::Future<
+            Output = rig::http_client::Result<
+                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+            >,
+        > + WasmCompatSend
+        + 'static
+        where
+            T: Into<WireBytes> + WasmCompatSend,
+            U: From<WireBytes> + WasmCompatSend + 'static,
+        {
+            // Every backend's completion path streams now; a unary call here
+            // is a regression to fail on, not something to serve.
+            std::future::ready(Err(rig::http_client::Error::InvalidStatusCode(
+                http::StatusCode::NOT_IMPLEMENTED,
+            )))
+        }
+
+        fn send_multipart<U>(
+            &self,
+            _req: rig::http_client::Request<rig::http_client::MultipartForm>,
+        ) -> impl std::future::Future<
+            Output = rig::http_client::Result<
+                rig::http_client::Response<rig::http_client::LazyBody<U>>,
+            >,
+        > + WasmCompatSend
+        + 'static
+        where
+            U: From<WireBytes> + WasmCompatSend + 'static,
+        {
+            std::future::ready(Err(rig::http_client::Error::InvalidStatusCode(
+                http::StatusCode::NOT_IMPLEMENTED,
+            )))
+        }
+
+        fn send_streaming<T>(
+            &self,
+            req: rig::http_client::Request<T>,
+        ) -> impl std::future::Future<
+            Output = rig::http_client::Result<rig::http_client::StreamingResponse>,
+        > + WasmCompatSend
+        where
+            T: Into<WireBytes> + WasmCompatSend,
+        {
+            let (_parts, body) = req.into_parts();
+            let body: WireBytes = body.into();
+            match self.requests.lock() {
+                Ok(mut guard) => guard.push(body),
+                Err(poisoned) => poisoned.into_inner().push(body),
+            }
+            let sse = self.sse.clone();
+            async move {
+                let chunk = WireBytes::from(sse.as_ref().clone());
+                let bytes =
+                    futures::stream::iter(vec![Ok::<WireBytes, rig::http_client::Error>(chunk)]);
+                let boxed: rig::http_client::sse::BoxedStream = Box::pin(bytes);
+                rig::http_client::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "text/event-stream")
+                    .body(boxed)
+                    .map_err(rig::http_client::Error::Protocol)
+            }
+        }
+    }
+
+    /// Wrap `frames` as one `data:` event each. `done` appends the
+    /// `[DONE]` sentinel OpenAI-shaped streams end with and Anthropic's does
+    /// not.
+    fn sse_body(frames: &[String], done: bool) -> Vec<u8> {
+        let mut body = String::new();
+        for frame in frames {
+            body.push_str("data: ");
+            body.push_str(frame);
+            body.push_str("\n\n");
+        }
+        if done {
+            body.push_str("data: [DONE]\n\n");
+        }
+        body.into_bytes()
+    }
+
+    /// An OpenAI chat-completions stream that answers with `parts`, one SSE
+    /// frame each, then stops — the shape a served model actually sends, so
+    /// a test can tell "arrived in pieces" from "arrived in one lump".
+    fn openai_text_sse(parts: &[&str]) -> Vec<u8> {
+        let mut frames: Vec<String> = parts
+            .iter()
+            .map(|part| {
+                json!({
+                    "choices": [{ "delta": { "content": part, "tool_calls": [] } }],
+                    "usage": null,
+                })
+                .to_string()
+            })
+            .collect();
+        frames.push(
+            json!({
+                "choices": [{ "delta": { "tool_calls": [] }, "finish_reason": "stop" }],
+                "usage": null,
+            })
+            .to_string(),
+        );
+        sse_body(&frames, true)
+    }
+
+    /// An OpenAI chat-completions stream that calls every `(id, name,
+    /// arguments)` in `calls` and then stops for the results.
+    fn openai_tool_call_sse(calls: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut frames: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name, arguments))| {
+                json!({
+                    "choices": [{
+                        "delta": { "tool_calls": [{
+                            "index": index,
+                            "id": id,
+                            "function": { "name": name, "arguments": arguments },
+                        }] },
+                        "finish_reason": null,
+                    }],
+                    "usage": null,
+                })
+                .to_string()
+            })
+            .collect();
+        frames.push(
+            json!({
+                "choices": [{ "delta": { "tool_calls": [] }, "finish_reason": "tool_calls" }],
+                "usage": null,
+            })
+            .to_string(),
+        );
+        sse_body(&frames, true)
+    }
+
+    /// The `message_start` frame every Anthropic stream opens with.
+    fn anthropic_message_start() -> String {
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg-test",
+                "role": "assistant",
+                "content": [],
+                "model": "test-model",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": { "input_tokens": 1, "output_tokens": 0 },
+            },
+        })
+        .to_string()
+    }
+
+    /// The `message_delta` + `message_stop` frames every Anthropic stream
+    /// closes with.
+    fn anthropic_message_end(stop_reason: &str) -> Vec<String> {
+        vec![
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+                "usage": { "output_tokens": 2 },
+            })
+            .to_string(),
+            json!({ "type": "message_stop" }).to_string(),
+        ]
+    }
+
+    /// An Anthropic message stream that answers with `parts`, one
+    /// `text_delta` each.
+    fn anthropic_text_sse(parts: &[&str]) -> Vec<u8> {
+        let mut frames = vec![
+            anthropic_message_start(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" },
+            })
+            .to_string(),
+        ];
+        for part in parts {
+            frames.push(
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": part },
+                })
+                .to_string(),
+            );
+        }
+        frames.push(json!({ "type": "content_block_stop", "index": 0 }).to_string());
+        frames.extend(anthropic_message_end("end_turn"));
+        sse_body(&frames, false)
+    }
+
+    /// An Anthropic message stream that calls every `(id, name, arguments)`
+    /// in `calls`, each as its own `tool_use` content block.
+    fn anthropic_tool_call_sse(calls: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut frames = vec![anthropic_message_start()];
+        for (index, (id, name, arguments)) in calls.iter().enumerate() {
+            frames.push(
+                json!({
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} },
+                })
+                .to_string(),
+            );
+            frames.push(
+                json!({
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": { "type": "input_json_delta", "partial_json": arguments },
+                })
+                .to_string(),
+            );
+            frames.push(json!({ "type": "content_block_stop", "index": index }).to_string());
+        }
+        frames.extend(anthropic_message_end("tool_use"));
+        sse_body(&frames, false)
     }
 
     /// A preamble distinct from [`DEFAULT_PREAMBLE`], so the
@@ -2574,37 +3210,23 @@ mod tests {
     const TEST_PREAMBLE: &str = "test-only preamble, distinct from the production default";
 
     /// Build a `RigAgentClient` whose HTTP client is a
-    /// [`rig::test_utils::RecordingHttpClient`] scripted with one successful
-    /// OpenAI chat completion, returning both so the caller can drive a real
-    /// `complete()` and then read the request that reached the wire.
+    /// [`RecordingSseHttpClient`] scripted with one successful OpenAI chat
+    /// completion, returning both so the caller can drive a real `complete()`
+    /// and then read the request that reached the wire.
     ///
     /// `RigAgentClient<H>`'s `H` (HTTP client) type parameter — defaulted to
     /// the live `reqwest::Client` for production — exists for exactly this.
+    ///
+    /// The answer is scripted in two pieces so the test seam is the same
+    /// shape as a served model's: a stream, not a single blob.
     fn rig_client_over_recorded_response(
         model: &str,
         params: InferenceParams,
     ) -> (
-        RigAgentClient<rig::test_utils::RecordingHttpClient>,
-        rig::test_utils::RecordingHttpClient,
+        RigAgentClient<RecordingSseHttpClient>,
+        RecordingSseHttpClient,
     ) {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = serde_json::to_vec(&json!({
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "created": 0,
-            "model": model,
-            "system_fingerprint": null,
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": "GPU 0 is healthy."},
-                "logprobs": null,
-                "finish_reason": "stop",
-            }],
-            "usage": {"prompt_tokens": 1, "total_tokens": 2},
-        }))
-        .expect("serialize stub OpenAI completion response");
-        let http_client = RecordingHttpClient::new(response_body);
+        let http_client = RecordingSseHttpClient::new(openai_text_sse(&["GPU 0 ", "is healthy."]));
         let rig_client = rig::providers::openai::CompletionsClient::builder()
             .api_key("sk-test")
             .base_url("http://rocm-dash-tui-test.invalid")
@@ -2670,18 +3292,16 @@ mod tests {
         );
 
         let history = [ChatTurn::user("check gpu 0")];
-        let (reply, tags) = complete_capturing_backend_tags(&client, &history).await;
+        let (reply, deltas, tags) = complete_capturing_backend_tags(&client, &history).await;
         assert_eq!(reply, "GPU 0 is healthy.");
-
-        let requests = http_client.requests();
         assert_eq!(
-            requests.len(),
-            1,
-            "exactly one request should have been sent"
+            deltas,
+            ["GPU 0 ", "is healthy."],
+            "complete() must forward the caller's delta sink, not drop it: the \
+             answer has to reach the UI in the pieces the model sent"
         );
-        let request = &requests[0];
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("request body is JSON");
+
+        let body = http_client.only_request_body();
         assert_forwarded_params(&body, "test-model", 0.4, 256);
         assert_eq!(
             body["messages"][0]["role"].as_str(),
@@ -2710,13 +3330,7 @@ mod tests {
         let history = [ChatTurn::user("check gpu 0")];
         complete_capturing_backend_tags(&client, &history).await;
 
-        let requests = http_client.requests();
-        assert_eq!(
-            requests.len(),
-            1,
-            "exactly one request should have been sent"
-        );
-        serde_json::from_slice(&requests[0].body).expect("request body is JSON")
+        http_client.only_request_body()
     }
 
     /// A model whose chat template reasons without a budget must be told to
@@ -2785,25 +3399,8 @@ mod tests {
     /// `AnthropicAgentClient::complete`'s call site.
     #[tokio::test]
     async fn anthropic_agent_client_complete_forwards_params_to_the_wire() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = serde_json::to_vec(&json!({
-            "type": "message",
-            "id": "msg-test",
-            "model": "test-model",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "GPU 0 is healthy."}],
-            "stop_reason": "end_turn",
-            "stop_sequence": null,
-            "usage": {
-                "input_tokens": 1,
-                "output_tokens": 1,
-                "cache_read_input_tokens": null,
-                "cache_creation_input_tokens": null,
-            },
-        }))
-        .expect("serialize stub Anthropic completion response");
-        let http_client = RecordingHttpClient::new(response_body);
+        let http_client =
+            RecordingSseHttpClient::new(anthropic_text_sse(&["GPU 0 ", "is healthy."]));
         let anthropic_client = rig::providers::anthropic::Client::builder()
             .api_key("sk-ant-test")
             .http_client(http_client.clone())
@@ -2824,18 +3421,16 @@ mod tests {
         };
 
         let history = [ChatTurn::user("check gpu 0")];
-        let (reply, tags) = complete_capturing_backend_tags(&client, &history).await;
+        let (reply, deltas, tags) = complete_capturing_backend_tags(&client, &history).await;
         assert_eq!(reply, "GPU 0 is healthy.");
-
-        let requests = http_client.requests();
         assert_eq!(
-            requests.len(),
-            1,
-            "exactly one request should have been sent"
+            deltas,
+            ["GPU 0 ", "is healthy."],
+            "complete() must forward the caller's delta sink, not drop it: the \
+             answer has to reach the UI in the pieces the model sent"
         );
-        let request = &requests[0];
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("request body is JSON");
+
+        let body = http_client.only_request_body();
         assert_forwarded_params(&body, "test-model", 0.4, 256);
         assert!(
             body["system"].to_string().contains(TEST_PREAMBLE),
@@ -2859,47 +3454,16 @@ mod tests {
     /// two `*_forwards_params_to_the_wire` tests above, which build their
     /// client with `executor: None, approval_tx: None`. Scripts one response
     /// with both a read-tool call (`doctor`) and a mutating-tool call
-    /// (`watcher_disable`); the static `RecordingHttpClient` response repeats
-    /// on every turn, so the agent loop keeps re-issuing both calls until it
-    /// exhausts `MAX_TOOL_TURNS` and returns a turn-limit error — the test
-    /// only needs each tool to have fired at least once before that happens.
+    /// (`watcher_disable`); the scripted stream repeats on every turn, so the
+    /// agent loop keeps re-issuing both calls until it exhausts
+    /// `MAX_TOOL_TURNS` and returns a turn-limit error — the test only needs
+    /// each tool to have fired at least once before that happens.
     #[tokio::test]
     async fn rig_agent_client_complete_forwards_executor_and_approval_channel() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = serde_json::to_vec(&json!({
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "created": 0,
-            "model": "test-model",
-            "system_fingerprint": null,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "type": "function",
-                            "id": "call_0",
-                            "function": { "name": "doctor", "arguments": "{}" },
-                        },
-                        {
-                            "type": "function",
-                            "id": "call_1",
-                            "function": {
-                                "name": "watcher_disable",
-                                "arguments": "{\"watcher\":\"w1\"}",
-                            },
-                        },
-                    ],
-                },
-                "logprobs": null,
-                "finish_reason": "tool_calls",
-            }],
-            "usage": { "prompt_tokens": 1, "total_tokens": 2 },
-        }))
-        .expect("serialize stub OpenAI tool-call response");
-        let http_client = RecordingHttpClient::new(response_body);
+        let http_client = RecordingSseHttpClient::new(openai_tool_call_sse(&[
+            ("call_0", "doctor", "{}"),
+            ("call_1", "watcher_disable", r#"{"watcher":"w1"}"#),
+        ]));
         let rig_client = rig::providers::openai::CompletionsClient::builder()
             .api_key("sk-test")
             .base_url("http://rocm-dash-tui-test.invalid")
@@ -2925,7 +3489,7 @@ mod tests {
 
         let history = [ChatTurn::user("do stuff")];
         let err = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect_err("a tool-call-only script must exhaust the turn limit");
         assert!(
@@ -2953,33 +3517,10 @@ mod tests {
     /// for `AnthropicAgentClient::complete`'s call site.
     #[tokio::test]
     async fn anthropic_agent_client_complete_forwards_executor_and_approval_channel() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = serde_json::to_vec(&json!({
-            "type": "message",
-            "id": "msg-test",
-            "model": "test-model",
-            "role": "assistant",
-            "content": [
-                { "type": "tool_use", "id": "toolu_0", "name": "doctor", "input": {} },
-                {
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "watcher_disable",
-                    "input": { "watcher": "w1" },
-                },
-            ],
-            "stop_reason": "tool_use",
-            "stop_sequence": null,
-            "usage": {
-                "input_tokens": 1,
-                "output_tokens": 1,
-                "cache_read_input_tokens": null,
-                "cache_creation_input_tokens": null,
-            },
-        }))
-        .expect("serialize stub Anthropic tool-call response");
-        let http_client = RecordingHttpClient::new(response_body);
+        let http_client = RecordingSseHttpClient::new(anthropic_tool_call_sse(&[
+            ("call_0", "doctor", "{}"),
+            ("call_1", "watcher_disable", r#"{"watcher":"w1"}"#),
+        ]));
         let anthropic_client = rig::providers::anthropic::Client::builder()
             .api_key("sk-ant-test")
             .http_client(http_client.clone())
@@ -3003,7 +3544,7 @@ mod tests {
 
         let history = [ChatTurn::user("do stuff")];
         let err = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect_err("a tool-call-only script must exhaust the turn limit");
         assert!(
@@ -3027,14 +3568,15 @@ mod tests {
         }
     }
 
-    /// Builds the SSE bytes `rig-core`'s ChatGPT provider expects from a
-    /// unary `send()` call: a single `response.completed` event wrapping a
-    /// full `responses_api::CompletionResponse`. Every field the struct
-    /// requires is given an explicit (usually null/empty) value rather than
-    /// omitted, since `#[serde(flatten)]` on `additional_parameters` does not
-    /// reliably tolerate missing keys the way a non-flattened `Option` field
-    /// does. `output` is the one part callers vary.
-    fn chatgpt_response_completed_sse(output: serde_json::Value) -> Vec<u8> {
+    /// Builds the SSE bytes `rig-core`'s ChatGPT provider expects: the
+    /// `events` the stream emitted while the answer was being written,
+    /// followed by the single `response.completed` event wrapping a full
+    /// `responses_api::CompletionResponse`. Every field that struct requires
+    /// is given an explicit (usually null/empty) value rather than omitted,
+    /// since `#[serde(flatten)]` on `additional_parameters` does not reliably
+    /// tolerate missing keys the way a non-flattened `Option` field does.
+    /// `output` is the finished content; `events` is how it got there.
+    fn chatgpt_sse(events: Vec<String>, output: serde_json::Value) -> Vec<u8> {
         let response = json!({
             "id": "resp-test",
             "object": "response",
@@ -3066,11 +3608,73 @@ mod tests {
             "sequence_number": 1,
             "response": response,
         });
-        format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            serde_json::to_string(&event).expect("serialize chatgpt response.completed event")
+        let mut frames = events;
+        frames.push(
+            serde_json::to_string(&event).expect("serialize chatgpt response.completed event"),
+        );
+        sse_body(&frames, true)
+    }
+
+    /// A ChatGPT Responses stream that answers with `parts`, one
+    /// `response.output_text.delta` each, then completes.
+    fn chatgpt_text_sse(parts: &[&str]) -> Vec<u8> {
+        let events = parts
+            .iter()
+            .enumerate()
+            .map(|(seq, part)| {
+                json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg-test",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "sequence_number": seq,
+                    "delta": part,
+                })
+                .to_string()
+            })
+            .collect();
+        chatgpt_sse(
+            events,
+            json!([{
+                "type": "message",
+                "id": "msg-test",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{ "type": "output_text", "text": parts.concat() }],
+            }]),
         )
-        .into_bytes()
+    }
+
+    /// A ChatGPT Responses stream that calls every `(id, call_id, name,
+    /// arguments)` in `calls` and then completes.
+    fn chatgpt_tool_call_sse(calls: &[(&str, &str, &str, &str)]) -> Vec<u8> {
+        let items: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|(id, call_id, name, arguments)| {
+                json!({
+                    "type": "function_call",
+                    "id": id,
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                    "status": "completed",
+                })
+            })
+            .collect();
+        let events = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": index,
+                    "sequence_number": index,
+                    "item": item,
+                })
+                .to_string()
+            })
+            .collect();
+        chatgpt_sse(events, serde_json::Value::Array(items))
     }
 
     /// As `rig_agent_client_complete_forwards_params_to_the_wire` /
@@ -3103,16 +3707,8 @@ mod tests {
     /// a failed `authorize()` to `AgentError::Auth` would stay green here.
     #[tokio::test]
     async fn chatgpt_agent_client_complete_forwards_model_and_instructions_to_the_wire() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = chatgpt_response_completed_sse(json!([{
-            "type": "message",
-            "id": "msg-test",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{ "type": "output_text", "text": "GPU 0 is healthy." }],
-        }]));
-        let http_client = RecordingHttpClient::new(response_body);
+        let response_body = chatgpt_text_sse(&["GPU 0 ", "is healthy."]);
+        let http_client = RecordingSseHttpClient::new(response_body);
         let chatgpt_client = rig::providers::chatgpt::Client::builder()
             .api_key("test-access-token")
             .http_client(http_client.clone())
@@ -3133,18 +3729,16 @@ mod tests {
         };
 
         let history = [ChatTurn::user("check gpu 0")];
-        let (reply, tags) = complete_capturing_backend_tags(&client, &history).await;
+        let (reply, deltas, tags) = complete_capturing_backend_tags(&client, &history).await;
         assert_eq!(reply, "GPU 0 is healthy.");
-
-        let requests = http_client.requests();
         assert_eq!(
-            requests.len(),
-            1,
-            "exactly one request should have been sent"
+            deltas,
+            ["GPU 0 ", "is healthy."],
+            "complete() must forward the caller's delta sink, not drop it: the \
+             answer has to reach the UI in the pieces the model sent"
         );
-        let request = &requests[0];
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("request body is JSON");
+
+        let body = http_client.only_request_body();
         assert_eq!(
             body["model"].as_str(),
             Some("test-model"),
@@ -3182,19 +3776,11 @@ mod tests {
     fn chatgpt_client_for_dropped_params_warning_test(
         params: InferenceParams,
     ) -> (
-        ChatGptAgentClient<rig::test_utils::RecordingHttpClient>,
-        rig::test_utils::RecordingHttpClient,
+        ChatGptAgentClient<RecordingSseHttpClient>,
+        RecordingSseHttpClient,
     ) {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = chatgpt_response_completed_sse(json!([{
-            "type": "message",
-            "id": "msg-test",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{ "type": "output_text", "text": "GPU 0 is healthy." }],
-        }]));
-        let http_client = RecordingHttpClient::new(response_body);
+        let response_body = chatgpt_text_sse(&["GPU 0 ", "is healthy."]);
+        let http_client = RecordingSseHttpClient::new(response_body);
         let chatgpt_client = rig::providers::chatgpt::Client::builder()
             .api_key("test-access-token")
             .http_client(http_client.clone())
@@ -3255,7 +3841,7 @@ mod tests {
         let default_warn_events = Arc::new(CapturedWarnEvents::default());
         let tracing_guard = tracing::subscriber::set_default(default_warn_events.clone());
         let reply = default_client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("scripted single-turn reply should succeed");
         drop(tracing_guard);
@@ -3265,10 +3851,7 @@ mod tests {
             0,
             "InferenceParams::default() must not emit the dropped-params warning"
         );
-        let default_requests = default_http.requests();
-        assert_eq!(default_requests.len(), 1);
-        let default_body: serde_json::Value =
-            serde_json::from_slice(&default_requests[0].body).expect("request body is JSON");
+        let default_body = default_http.only_request_body();
         let default_obj = default_body
             .as_object()
             .expect("request body is a JSON object");
@@ -3311,7 +3894,7 @@ mod tests {
             let warn_events = Arc::new(CapturedWarnEvents::default());
             let tracing_guard = tracing::subscriber::set_default(warn_events.clone());
             let reply = client
-                .complete(&history, fixture_snapshot())
+                .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
                 .await
                 .expect("scripted single-turn reply should succeed");
             drop(tracing_guard);
@@ -3323,10 +3906,7 @@ mod tests {
                  warning exactly once"
             );
 
-            let requests = http.requests();
-            assert_eq!(requests.len(), 1, "case {label}");
-            let body: serde_json::Value =
-                serde_json::from_slice(&requests[0].body).expect("request body is JSON");
+            let body = http.only_request_body();
             let obj = body.as_object().expect("request body is a JSON object");
             for key in ["temperature", "max_output_tokens", "top_p"] {
                 assert!(
@@ -3343,27 +3923,11 @@ mod tests {
     /// for `ChatGptAgentClient::complete`'s call site.
     #[tokio::test]
     async fn chatgpt_agent_client_complete_forwards_executor_and_approval_channel() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let response_body = chatgpt_response_completed_sse(json!([
-            {
-                "type": "function_call",
-                "id": "fc-0",
-                "call_id": "call_0",
-                "name": "doctor",
-                "arguments": "{}",
-                "status": "completed",
-            },
-            {
-                "type": "function_call",
-                "id": "fc-1",
-                "call_id": "call_1",
-                "name": "watcher_disable",
-                "arguments": "{\"watcher\":\"w1\"}",
-                "status": "completed",
-            },
-        ]));
-        let http_client = RecordingHttpClient::new(response_body);
+        let response_body = chatgpt_tool_call_sse(&[
+            ("fc-0", "call_0", "doctor", "{}"),
+            ("fc-1", "call_1", "watcher_disable", r#"{"watcher":"w1"}"#),
+        ]);
+        let http_client = RecordingSseHttpClient::new(response_body);
         let chatgpt_client = rig::providers::chatgpt::Client::builder()
             .api_key("test-access-token")
             .http_client(http_client.clone())
@@ -3387,7 +3951,7 @@ mod tests {
 
         let history = [ChatTurn::user("do stuff")];
         let err = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect_err("a tool-call-only script must exhaust the turn limit");
         assert!(
@@ -3418,9 +3982,7 @@ mod tests {
     /// `complete()` actually calls it.
     #[tokio::test]
     async fn chatgpt_agent_client_complete_rejects_temperature_and_top_p_before_any_wire_request() {
-        use rig::test_utils::RecordingHttpClient;
-
-        let http_client = RecordingHttpClient::new(Vec::new());
+        let http_client = RecordingSseHttpClient::new(Vec::new());
         let chatgpt_client = rig::providers::chatgpt::Client::builder()
             .api_key("test-access-token")
             .http_client(http_client.clone())
@@ -3442,13 +4004,13 @@ mod tests {
 
         let history = [ChatTurn::user("check gpu 0")];
         let err = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect_err("mutually exclusive temperature/top_p must be rejected");
         assert!(matches!(err, AgentError::Build(_)));
         assert!(err.to_string().contains("either temperature or top_p"));
         assert!(
-            http_client.requests().is_empty(),
+            http_client.request_bodies().is_empty(),
             "complete() must reject before sending any request to the wire"
         );
     }
@@ -3475,7 +4037,7 @@ mod tests {
         .expect("build anthropic client");
         let history = vec![ChatTurn::user("Reply with exactly: anthropic ok")];
         let reply = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("anthropic reply");
         assert!(!reply.is_empty());
@@ -3500,7 +4062,7 @@ mod tests {
         .expect("build chatgpt oauth client");
         let history = vec![ChatTurn::user("Reply with exactly: oauth ok")];
         let reply = client
-            .complete(&history, fixture_snapshot())
+            .complete(&history, fixture_snapshot(), DISCARD_DELTAS)
             .await
             .expect("oauth reply");
         eprintln!("ChatGPT OAuth reply: {reply}");

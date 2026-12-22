@@ -305,6 +305,118 @@ fn with_terminal_unless_shutting_down<T>(
     Some(write())
 }
 
+/// Most client messages applied in one loop iteration before the next
+/// repaint. High enough that a burst of streamed tokens collapses into a
+/// single frame, bounded so a message flood can never starve the keyboard or
+/// the tick.
+const MAX_COALESCED_MSGS: usize = 256;
+
+/// Apply one client message to the app state.
+///
+/// Extracted from the loop's `rx.recv()` arm so the SAME handling can be
+/// replayed over the messages already queued behind it (see
+/// `MAX_COALESCED_MSGS`). Every arm is a pure state mutation — nothing here
+/// touches the terminal or spawns work — which is what makes draining safe.
+fn apply_client_msg(state: &mut AppState, msg: ClientMsg) {
+    match msg {
+        ClientMsg::Connecting => state.conn = ConnState::Connecting,
+        ClientMsg::Connected {
+            host,
+            daemon_version,
+        } => state.on_connected(host, daemon_version),
+        ClientMsg::Disconnected { reason } => {
+            state.conn = ConnState::Disconnected { reason };
+            state.latest = None;
+        }
+        ClientMsg::Event(ev) => state.apply_event(*ev),
+        ClientMsg::HostGpuSnapshot(snap) => state.push_host_gpu_snapshot(*snap),
+        ClientMsg::ManagedInstances(live) => state.set_managed_instances(live),
+        ClientMsg::ReplaySeek => state.reset_for_seek(),
+        ClientMsg::ReplayPosition { elapsed_s, total_s } => {
+            if let Some(r) = state.replay.as_mut() {
+                r.elapsed_s = elapsed_s;
+                r.total_s = total_s;
+            }
+        }
+        // A piece of the in-flight answer: extend the turn it is being
+        // written into. Always ahead of the `ChatReply` that finalises it,
+        // since both ride the same channel.
+        ClientMsg::ChatDelta { text } => state.on_chat_delta(text),
+        ClientMsg::ChatReply { text } => state.on_chat_reply(text),
+        ClientMsg::SlashToolReply { text } => state.on_slash_tool_reply(text),
+        ClientMsg::ChatError { message } => state.on_chat_error(message),
+        ClientMsg::ChatDetectResult { offer } => state.set_detect_result(offer),
+        ClientMsg::ChatEndpointProbe {
+            base_url,
+            epoch,
+            alive,
+        } => state.set_chat_probe_result(&base_url, epoch, alive),
+        // A mutating tool (or slash command) surfaced an approval —
+        // open the modal; nothing executes until the operator approves.
+        ClientMsg::ChatApprovalRequired { intent } => state.open_approval(intent),
+        // An approved action finished: append the result turn and
+        // fire exactly one automatic follow-up agent turn.
+        ClientMsg::ChatApprovalResult { text } => state.on_approval_result(text),
+        // A `/plan` plan completed: render the review and (for a
+        // complete mutating action) hand it to the approval modal.
+        ClientMsg::PlanReady { text, action } => state.on_plan_ready(text, action),
+    }
+}
+
+/// Whether a one-shot edge is waiting for the drain this loop runs after each
+/// `select!`, and so must not have a second request applied on top of it.
+///
+/// Lives beside those drains rather than on `AppState`: which edges the loop
+/// consumes per iteration is the loop's own fact, and a reducer cannot know it.
+/// Only the edges this loop auto-drains each iteration count — a `bool` edge
+/// such as `chat_dispatch` is idempotent to re-raise, so re-applying it loses
+/// nothing, and `approval` waits for a key press rather than for a drain.
+const fn has_unconsumed_edge(state: &AppState) -> bool {
+    state.slash_tool.is_some() || state.plan_request.is_some()
+}
+
+/// Apply `msg`, then whatever is ALREADY queued behind it, and report how many
+/// extra messages that was.
+///
+/// A streamed reply posts one message per token and the loop repaints once per
+/// iteration, so without this a 50 tok/s answer costs 50 full redraws a second.
+/// Draining first collapses a burst of deltas into one frame.
+///
+/// Two things bound the drain, and they bound different failures:
+///
+/// - `MAX_COALESCED_MSGS`, so a message flood cannot starve the key and tick
+///   arms of the `select!` this is called from.
+/// - An unconsumed one-shot edge. The loop drains `slash_tool` and
+///   `plan_request` once per iteration, AFTER the `select!`; both are a single
+///   `Option`, and the reducer behind each (`on_plan_ready`,
+///   `open_approval`) answers a second request arriving while one is still
+///   pending by discarding it with a visible error. Applying a whole batch
+///   before that drain would make two `/plan` completions in one burst
+///   discard the second — a race the pre-coalescing loop could not have,
+///   since it drained between every message. Stopping at the first raised
+///   edge restores that: the rest stay queued and the next iteration takes
+///   them, one repaint later.
+fn apply_and_coalesce(
+    state: &mut AppState,
+    msg: ClientMsg,
+    rx: &mut mpsc::UnboundedReceiver<ClientMsg>,
+) -> usize {
+    apply_client_msg(state, msg);
+    let mut drained = 0_usize;
+    while drained < MAX_COALESCED_MSGS && !has_unconsumed_edge(state) {
+        match rx.try_recv() {
+            Ok(next) => {
+                apply_client_msg(state, next);
+                drained += 1;
+            }
+            // Empty: nothing more is waiting. Disconnected: the next `recv()`
+            // returns `None` and ends the loop.
+            Err(_) => break,
+        }
+    }
+    drained
+}
+
 async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
     // Job-bridge channel (Phase 3 Wave 1): the async runtime streams
@@ -406,43 +518,12 @@ async fn event_loop(terminal: &mut Tui, args: &ResolvedArgs) -> color_eyre::Resu
             }
             maybe_msg = rx.recv() => {
                 match maybe_msg {
-                    Some(ClientMsg::Connecting) => state.conn = ConnState::Connecting,
-                    Some(ClientMsg::Connected { host, daemon_version }) => {
-                        state.on_connected(host, daemon_version);
-                    }
-                    Some(ClientMsg::Disconnected { reason }) => {
-                        state.conn = ConnState::Disconnected { reason };
-                        state.latest = None;
-                    }
-                    Some(ClientMsg::Event(ev)) => state.apply_event(*ev),
-                    Some(ClientMsg::HostGpuSnapshot(snap)) => state.push_host_gpu_snapshot(*snap),
-                    Some(ClientMsg::ManagedInstances(live)) => state.set_managed_instances(live),
-                    Some(ClientMsg::ReplaySeek) => state.reset_for_seek(),
-                    Some(ClientMsg::ReplayPosition { elapsed_s, total_s }) => {
-                        if let Some(r) = state.replay.as_mut() {
-                            r.elapsed_s = elapsed_s;
-                            r.total_s = total_s;
-                        }
-                    }
-                    Some(ClientMsg::ChatReply { text }) => state.on_chat_reply(text),
-                    Some(ClientMsg::SlashToolReply { text }) => state.on_slash_tool_reply(text),
-                    Some(ClientMsg::ChatError { message }) => state.on_chat_error(message),
-                    Some(ClientMsg::ChatDetectResult { offer }) => state.set_detect_result(offer),
-                    Some(ClientMsg::ChatEndpointProbe {
-                        base_url,
-                        epoch,
-                        alive,
-                    }) => state.set_chat_probe_result(&base_url, epoch, alive),
-                    // A mutating tool (or slash command) surfaced an approval —
-                    // open the modal; nothing executes until the operator approves.
-                    Some(ClientMsg::ChatApprovalRequired { intent }) => state.open_approval(intent),
-                    // An approved action finished: append the result turn and
-                    // fire exactly one automatic follow-up agent turn.
-                    Some(ClientMsg::ChatApprovalResult { text }) => state.on_approval_result(text),
-                    // A `/plan` plan completed: render the review and (for a
-                    // complete mutating action) hand it to the approval modal.
-                    Some(ClientMsg::PlanReady { text, action }) => {
-                        state.on_plan_ready(text, action);
+                    // Apply this message and whatever is already behind it, so
+                    // a burst of streamed tokens costs one frame rather than
+                    // one redraw per token. `apply_and_coalesce` owns the
+                    // bounds.
+                    Some(msg) => {
+                        apply_and_coalesce(&mut state, msg, &mut rx);
                     }
                     None => break,
                 }
@@ -987,7 +1068,187 @@ mod tests {
     use super::super::focus::open_overlay_for_focus;
     use super::super::terminal::claim_shutdown;
     use super::super::test_support::{press, st};
+    use crate::app::{ChatRole, ChatTurn};
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    /// The chat arms of [`apply_client_msg`] route to the reducer each message
+    /// means, in the order the channel delivers them.
+    ///
+    /// Worth pinning on its own because `apply_client_msg` is reached ONLY
+    /// from `event_loop`, which no test drives: a `ChatDelta` wired to
+    /// `on_chat_reply` (or dropped entirely) would compile, leave every
+    /// reducer and journey test green, and still mean the dashboard never
+    /// shows an answer until it is finished — the exact behaviour streaming
+    /// exists to replace.
+    #[test]
+    fn the_chat_arms_route_each_message_to_the_reducer_it_names() {
+        let mut s = st();
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.chat_sending = true;
+
+        apply_client_msg(
+            &mut s,
+            ClientMsg::ChatDelta {
+                text: "GPU 0 ".into(),
+            },
+        );
+        apply_client_msg(
+            &mut s,
+            ClientMsg::ChatDelta {
+                text: "is healthy.".into(),
+            },
+        );
+
+        assert_eq!(
+            s.chat.len(),
+            2,
+            "both deltas belong to the one turn they are extending"
+        );
+        let streaming = s.chat.last().expect("the streamed turn");
+        assert_eq!(streaming.role, ChatRole::Agent);
+        assert_eq!(streaming.content, "GPU 0 is healthy.");
+        assert!(
+            s.chat_sending && s.chat_streaming(),
+            "a delta must not end the request it is part of"
+        );
+
+        apply_client_msg(
+            &mut s,
+            ClientMsg::ChatReply {
+                text: "GPU 0 is healthy.\n⚙ via: gpu_status".into(),
+            },
+        );
+
+        assert_eq!(s.chat.len(), 2, "the reply finalises, it does not append");
+        assert_eq!(
+            s.chat.last().expect("the finished turn").content,
+            "GPU 0 is healthy.\n⚙ via: gpu_status"
+        );
+        assert!(
+            !s.chat_sending && !s.chat_streaming(),
+            "the reply ends the request, reopening the input"
+        );
+    }
+
+    /// A burst of deltas is applied in ONE call, so the loop repaints once for
+    /// the whole burst rather than once per token — the batching the streamed
+    /// reply depends on to stay cheap. `event_loop` itself is not drivable
+    /// from a test (raw mode, a real terminal), which is why the drain lives
+    /// in `apply_and_coalesce` and is asserted here.
+    #[test]
+    fn a_burst_of_deltas_is_applied_in_one_drain_rather_than_one_per_frame() {
+        let mut s = st();
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.chat_sending = true;
+        let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
+        for piece in ["GPU ", "0 ", "is ", "healthy."] {
+            tx.send(ClientMsg::ChatDelta {
+                text: piece.to_string(),
+            })
+            .expect("the receiver is alive");
+        }
+        tx.send(ClientMsg::ChatReply {
+            text: "GPU 0 is healthy.\n⚙ via: gpu_status".into(),
+        })
+        .expect("the receiver is alive");
+
+        let first = rx.try_recv().expect("the first delta");
+        let drained = apply_and_coalesce(&mut s, first, &mut rx);
+
+        assert_eq!(
+            drained, 4,
+            "the other three deltas AND the reply, in one go"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing is left queued for a second frame"
+        );
+        assert_eq!(s.chat.len(), 2);
+        assert_eq!(
+            s.chat.last().expect("the finished turn").content,
+            "GPU 0 is healthy.\n⚙ via: gpu_status"
+        );
+        assert!(!s.chat_sending);
+    }
+
+    /// The drain stops at the first unconsumed one-shot edge.
+    ///
+    /// `slash_tool` and `plan_request` are single `Option`s the loop empties
+    /// once per iteration, after this drain; `on_plan_ready` answers a second
+    /// request arriving while one is pending by discarding it with a visible
+    /// error. Applying a whole batch first would therefore make two `/plan`
+    /// completions in one burst lose the second — something the loop could not
+    /// do before it coalesced, since it drained between every message.
+    #[test]
+    fn the_drain_stops_at_an_edge_the_loop_has_not_consumed_yet() {
+        let mut s = st();
+        let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
+        let plan = |name: &str| ClientMsg::PlanReady {
+            text: format!("plan: {name}"),
+            action: Some(crate::app::PlannedAction {
+                args: vec!["install".to_string(), name.to_string()],
+                approval_required: true,
+                has_placeholders: false,
+                provider_assisted: false,
+            }),
+        };
+        tx.send(plan("sdk")).expect("the receiver is alive");
+        tx.send(plan("runtime")).expect("the receiver is alive");
+
+        let first = rx.try_recv().expect("the first plan");
+        let drained = apply_and_coalesce(&mut s, first, &mut rx);
+
+        assert_eq!(drained, 0, "the second plan is left for the next iteration");
+        let req = s.slash_tool.as_ref().expect("the first plan's action");
+        assert_eq!(req.args["args"], serde_json::json!(["install", "sdk"]));
+        assert!(
+            !s.chat.iter().any(|t| t.role == ChatRole::Error),
+            "no plan was discarded, so nothing apologises for one: {:?}",
+            s.chat
+        );
+
+        // Once the loop has taken the edge, the queued plan applies normally.
+        s.slash_tool = None;
+        let second = rx.try_recv().expect("the second plan");
+        apply_and_coalesce(&mut s, second, &mut rx);
+        let req = s.slash_tool.as_ref().expect("the second plan's action");
+        assert_eq!(req.args["args"], serde_json::json!(["install", "runtime"]));
+        assert!(
+            !s.chat.iter().any(|t| t.role == ChatRole::Error),
+            "and it is still not discarded: {:?}",
+            s.chat
+        );
+    }
+
+    /// A failure after some text has arrived keeps what the model really said
+    /// and stops the spinner, through the arm the loop actually takes.
+    #[test]
+    fn the_chat_error_arm_keeps_a_partial_answer_and_stops_the_spinner() {
+        let mut s = st();
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.chat_sending = true;
+        apply_client_msg(
+            &mut s,
+            ClientMsg::ChatDelta {
+                text: "GPU 0 is ".into(),
+            },
+        );
+
+        apply_client_msg(
+            &mut s,
+            ClientMsg::ChatError {
+                message: "the endpoint went away".into(),
+            },
+        );
+
+        assert_eq!(s.chat.len(), 3, "the partial answer stays above the error");
+        assert_eq!(s.chat[1].content, "GPU 0 is ");
+        assert_eq!(s.chat[2].role, ChatRole::Error);
+        assert!(
+            !s.chat_sending && !s.chat_streaming(),
+            "a mid-stream failure must never leave the spinner up"
+        );
+    }
 
     #[test]
     fn drain_mouse_capture_dispatch_reports_the_direction_and_clears_the_edge() {

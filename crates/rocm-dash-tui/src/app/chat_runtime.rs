@@ -439,7 +439,17 @@ impl ChatRuntime {
                     let snapshot = state.state_snapshot();
                     let reply_tx = chat_tx.clone();
                     tokio::spawn(async move {
-                        let msg = match agent.complete(&history, snapshot).await {
+                        // Deltas ride the same channel as the reply, so the
+                        // loop sees every piece of an answer before the reply
+                        // that finalises it. A closed receiver (the dashboard
+                        // is shutting down) simply drops them.
+                        let delta_tx = reply_tx.clone();
+                        let deltas = move |text: &str| {
+                            let _ = delta_tx.send(ClientMsg::ChatDelta {
+                                text: text.to_string(),
+                            });
+                        };
+                        let msg = match agent.complete(&history, snapshot, &deltas).await {
                             Ok(text) => ClientMsg::ChatReply { text },
                             Err(e) => ClientMsg::ChatError {
                                 message: chat_error_message(&e.to_string()),
@@ -563,7 +573,11 @@ mod tests {
         );
 
         let reply = agent
-            .complete(&[ChatTurn::user("hello")], s.state_snapshot())
+            .complete(
+                &[ChatTurn::user("hello")],
+                s.state_snapshot(),
+                crate::agent::DISCARD_DELTAS,
+            )
             .await
             .unwrap();
         assert!(reply.contains("GPU-2 is running hot"), "got: {reply}");
@@ -573,6 +587,7 @@ mod tests {
             .complete(
                 &[ChatTurn::user("Please install the SDK")],
                 s.state_snapshot(),
+                crate::agent::DISCARD_DELTAS,
             )
             .await
             .unwrap();
@@ -1177,10 +1192,23 @@ mod tests {
         rt.drain_dispatch(&mut s, &tx);
 
         assert!(!s.chat_dispatch, "the edge is consumed");
-        match next_msg(&mut rx).await {
-            ClientMsg::ChatReply { text } => assert_eq!(text, "pong"),
-            _ => panic!("expected the agent's reply"),
-        }
+        // The spawned task feeds the answer back as it arrives and then
+        // finalises it, in that order, over the one channel — so the deltas
+        // reach the loop ahead of the reply they belong to.
+        let mut deltas = Vec::new();
+        let reply = loop {
+            match next_msg(&mut rx).await {
+                ClientMsg::ChatDelta { text } => deltas.push(text),
+                ClientMsg::ChatReply { text } => break text,
+                other => panic!("expected the agent's deltas then its reply, got {other:?}"),
+            }
+        };
+        assert_eq!(reply, "pong");
+        assert_eq!(
+            deltas,
+            ["pong"],
+            "the sink the runtime hands the backend must reach the loop"
+        );
         // No edge raised: a second drain must not spawn another request.
         rt.drain_dispatch(&mut s, &tx);
         assert!(

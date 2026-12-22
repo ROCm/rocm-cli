@@ -15,7 +15,7 @@ use rocm_dash_core::metrics::InstanceStatus;
 
 use super::{
     AppState, ChatConsent, ChatEndpointHealth, ChatEndpointRebuild, ChatProbe, ChatProvider,
-    ChatTurn, SlashOutcome,
+    ChatRole, ChatTurn, SlashOutcome,
 };
 
 /// Shown instead of dispatching a message the backing endpoint cannot answer.
@@ -704,16 +704,110 @@ impl AppState {
         }
     }
 
+    /// The transcript turn the in-flight reply is being streamed into, when
+    /// there is one.
+    ///
+    /// The ONE answer to "is that turn mine", asked by every handler that
+    /// touches a streamed turn ([`on_chat_delta`](Self::on_chat_delta),
+    /// [`on_chat_reply`](Self::on_chat_reply),
+    /// [`on_chat_error`](Self::on_chat_error) and
+    /// [`chat_streaming`](Self::chat_streaming)). Held here rather than
+    /// re-spelled at each site: the delta and reply spellings were identical
+    /// by hand and either could have been tightened alone.
+    ///
+    /// Re-checks the role rather than trusting the index, so an index that
+    /// outlived its turn — or that names a slot something else has taken —
+    /// reads as "no turn of mine", which the callers all handle: the next
+    /// delta opens a fresh one and the reply appends its own. That is the exit
+    /// the orphaned-fragment case needs — no path can leave text in a turn
+    /// nothing will ever finish. Emptying the transcript has the same shape,
+    /// though `/clear` cannot itself run under a stream: slash lines go
+    /// through `submit_chat`, which refuses while `chat_sending` is set.
+    fn streamed_turn(&self) -> Option<usize> {
+        let idx = self.chat_stream_turn?;
+        self.chat
+            .get(idx)
+            .filter(|t| t.role == ChatRole::Agent)
+            .map(|_| idx)
+    }
+
+    /// Whether the in-flight reply has begun arriving, i.e. the transcript is
+    /// already showing the answer.
+    ///
+    /// The distinction `chat_sending` alone cannot make: "asked, nothing back
+    /// yet" (show the waiting indicator) versus "the answer is coming in"
+    /// (the transcript is the progress indicator).
+    pub fn chat_streaming(&self) -> bool {
+        self.streamed_turn().is_some()
+    }
+
+    /// Handle a piece of the in-flight reply: start, or extend, the `Agent`
+    /// turn the answer is being written into. Called from `event_loop` on
+    /// `ClientMsg::ChatDelta`.
+    ///
+    /// The turn is created on the FIRST delta rather than at submit time, so
+    /// a backend that never streams, and a request that fails before saying
+    /// anything, leave no empty turn behind to clean up. Every dispatch site
+    /// (`submit_chat`, the `/retry`-style slash paths, the post-approval
+    /// follow-up) therefore streams without having to push a placeholder of
+    /// its own.
+    ///
+    /// Later pieces extend the turn this stream opened, by index — NOT whatever
+    /// turn happens to be last. A `/model` summary, a `/plan` review or a
+    /// `/detect` result landing between two deltas is appended below the
+    /// answer and left alone, and the rest of the answer still goes where the
+    /// first piece went.
+    pub fn on_chat_delta(&mut self, text: String) {
+        // Nothing in flight means this is a leftover from a request that has
+        // already ended; it must not invent a turn.
+        if !self.chat_sending || text.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.streamed_turn() {
+            self.chat[idx].content.push_str(&text);
+        } else {
+            self.chat.push(ChatTurn::agent(text));
+            self.chat_stream_turn = Some(self.chat.len() - 1);
+        }
+    }
+
     /// Handle a successful agent reply: append an `Agent` turn, clear the
     /// in-flight flag. Called from `event_loop` on `ClientMsg::ChatReply`.
+    ///
+    /// When the reply was streamed this FINALISES the turn the deltas were
+    /// written into rather than appending a second one: `text` is the whole
+    /// reply, annotated with the tools that fired, so it replaces the
+    /// accumulated text instead of doubling it. The turn is found by index
+    /// ([`streamed_turn`](Self::streamed_turn)), so an unrelated Agent turn
+    /// pushed while the answer was arriving is never the one overwritten.
     pub fn on_chat_reply(&mut self, text: String) {
-        self.chat.push(ChatTurn::agent(text));
+        match self.streamed_turn() {
+            Some(idx) => self.chat[idx].content = text,
+            None => self.chat.push(ChatTurn::agent(text)),
+        }
+        self.chat_stream_turn = None;
         self.chat_sending = false;
     }
 
     /// Handle an agent failure: append an `Error` turn, clear the in-flight
     /// flag. Called on `ClientMsg::ChatError` — never panics.
+    ///
+    /// A stream that failed part-way has already written a partial `Agent`
+    /// turn. That text is what the model really said, so it stays and the
+    /// error is appended after it; only a blank one is dropped, so the error
+    /// is not preceded by an empty reply. Blank rather than empty because a
+    /// backend whose first piece was whitespace has still said nothing.
+    ///
+    /// Removes it by index — `chat_stream_turn` is the only index this reducer
+    /// keeps, and it is cleared on the next line, so nothing is left pointing
+    /// past the shift.
     pub fn on_chat_error(&mut self, message: String) {
+        if let Some(idx) = self.streamed_turn()
+            && self.chat[idx].content.trim().is_empty()
+        {
+            self.chat.remove(idx);
+        }
+        self.chat_stream_turn = None;
         self.chat.push(ChatTurn::error(message));
         self.chat_sending = false;
     }
@@ -2142,5 +2236,278 @@ mod tests {
         );
         // Not a panic and not in-flight afterwards (sending cleared).
         assert!(!s.chat_sending);
+    }
+
+    // --- streamed replies ----------------------------------------------------
+
+    /// A chat with a request already dispatched: the user turn is recorded
+    /// and the spinner is up, which is the state every delta arrives into.
+    fn mid_request() -> AppState {
+        let mut s = st();
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.chat_sending = true;
+        s
+    }
+
+    #[test]
+    fn the_first_delta_opens_an_agent_turn_and_later_ones_extend_it() {
+        let mut s = mid_request();
+
+        s.on_chat_delta("GPU 0 ".to_string());
+        s.on_chat_delta("is healthy.".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            2,
+            "the whole answer belongs to ONE turn, however many pieces it \
+             arrived in"
+        );
+        let last = s.chat.last().expect("the streamed turn");
+        assert_eq!(last.role, ChatRole::Agent);
+        assert_eq!(last.content, "GPU 0 is healthy.");
+        assert!(
+            s.chat_sending && s.chat_streaming(),
+            "the request is still running, so a further submit is still refused"
+        );
+    }
+
+    #[test]
+    fn the_reply_finalises_the_streamed_turn_rather_than_doubling_it() {
+        let mut s = mid_request();
+        s.on_chat_delta("GPU 0 ".to_string());
+        s.on_chat_delta("is healthy.".to_string());
+
+        // What the backend returns is the WHOLE reply, annotated — not the
+        // last piece of it.
+        s.on_chat_reply("GPU 0 is healthy.\n⚙ via: gpu_status".to_string());
+
+        assert_eq!(s.chat.len(), 2, "no second agent turn");
+        let last = s.chat.last().expect("the finished turn");
+        assert_eq!(last.content, "GPU 0 is healthy.\n⚙ via: gpu_status");
+        assert!(
+            !s.chat_sending && !s.chat_streaming(),
+            "the request is over, so the next one starts clean"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_never_streamed_still_appends_its_own_turn() {
+        // A backend that never uses the sink must behave exactly as before.
+        let mut s = mid_request();
+
+        s.on_chat_reply("GPU 0 is healthy.".to_string());
+
+        assert_eq!(s.chat.len(), 2);
+        let last = s.chat.last().expect("the reply turn");
+        assert_eq!(last.role, ChatRole::Agent);
+        assert_eq!(last.content, "GPU 0 is healthy.");
+        assert!(!s.chat_sending);
+    }
+
+    #[test]
+    fn a_stream_that_fails_part_way_keeps_its_text_and_stops_the_spinner() {
+        let mut s = mid_request();
+        s.on_chat_delta("GPU 0 is ".to_string());
+
+        s.on_chat_error("the endpoint went away".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            3,
+            "the partial answer is real output and stays, with the error \
+             after it"
+        );
+        assert_eq!(s.chat[1].role, ChatRole::Agent);
+        assert_eq!(s.chat[1].content, "GPU 0 is ");
+        assert_eq!(s.chat[2].role, ChatRole::Error);
+        assert!(
+            !s.chat_sending && !s.chat_streaming(),
+            "a failure mid-stream must not leave the spinner up forever"
+        );
+    }
+
+    #[test]
+    fn a_failure_before_any_text_leaves_no_blank_turn_above_the_error() {
+        let mut s = mid_request();
+        // An empty delta must not open a turn of its own.
+        s.on_chat_delta(String::new());
+
+        s.on_chat_error("backend unreachable".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            2,
+            "user turn then error turn, nothing between"
+        );
+        assert_eq!(s.chat[1].role, ChatRole::Error);
+        assert!(!s.chat_sending);
+    }
+
+    /// Sibling of the case above for the branch an empty delta cannot reach:
+    /// `on_chat_delta` drops `""` before a turn exists, so only a first piece
+    /// that is whitespace gets as far as `on_chat_error`'s `trim().is_empty()`
+    /// guard. A backend whose first chunk is a newline has still said nothing.
+    #[test]
+    fn a_failure_after_only_whitespace_leaves_no_blank_turn_above_the_error() {
+        let mut s = mid_request();
+        s.on_chat_delta(" ".to_string());
+        assert_eq!(s.chat.len(), 2, "precondition: the blank turn was opened");
+
+        s.on_chat_error("backend unreachable".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            2,
+            "user turn then error turn — the blank reply is dropped"
+        );
+        assert_eq!(s.chat[1].role, ChatRole::Error);
+        assert!(!s.chat_sending && !s.chat_streaming());
+    }
+
+    #[test]
+    fn a_delta_with_nothing_in_flight_is_dropped_rather_than_inventing_a_turn() {
+        let mut s = st();
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.on_chat_reply("GPU 0 is healthy.".to_string());
+        let before = s.chat.len();
+
+        // A late delta from a request that has already been finalised.
+        s.on_chat_delta(" and getting hotter".to_string());
+
+        assert_eq!(s.chat.len(), before, "no turn is created");
+        assert_eq!(
+            s.chat.last().expect("the reply turn").content,
+            "GPU 0 is healthy.",
+            "and the finished reply is not edited after the fact"
+        );
+    }
+
+    // --- an unrelated Agent turn landing mid-stream ---------------------------
+    //
+    // Four reducers push an Agent turn whatever the in-flight state is, so any
+    // of them can land between two deltas: the two below plus `on_plan_ready`
+    // and `on_approval_result`. Each is reachable
+    // by issuing the slash command and then asking a question before its
+    // off-thread reply gets back. Covered here at the two ends of the class —
+    // the one with no state of its own (`on_slash_tool_reply`) and the one
+    // that pushes on both of its branches (`set_detect_result`) — since all
+    // four reach `on_chat_delta` through the same `streamed_turn` predicate.
+
+    #[test]
+    fn a_slash_tool_summary_arriving_mid_stream_survives_the_rest_of_the_answer() {
+        let mut s = mid_request();
+        s.on_chat_delta("The GPU ".to_string());
+
+        // `/model`'s summary comes back on its own message variant while the
+        // answer is still being written.
+        s.on_slash_tool_reply("model: deepseek-r1 (ready)".to_string());
+
+        s.on_chat_delta("is busy.".to_string());
+        s.on_chat_reply("The GPU is busy.\n⚙ via: gpu_status".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            3,
+            "user turn, the streamed answer, and the summary — nothing invented"
+        );
+        assert_eq!(
+            s.chat[1].content, "The GPU is busy.\n⚙ via: gpu_status",
+            "the whole answer belongs to the turn its first piece opened"
+        );
+        assert_eq!(
+            s.chat[2].content, "model: deepseek-r1 (ready)",
+            "the summary is neither extended by the rest of the answer nor \
+             overwritten by the reply"
+        );
+        assert!(!s.chat_sending && !s.chat_streaming());
+    }
+
+    #[test]
+    fn a_detect_result_arriving_mid_stream_survives_the_rest_of_the_answer() {
+        let mut s = mid_request();
+        s.chat_consent = ChatConsent::Accepted;
+        s.chat_detecting = true;
+        s.on_chat_delta("The GPU ".to_string());
+
+        // `/detect` finding nothing echoes its own Agent turn.
+        s.set_detect_result(None);
+
+        s.on_chat_delta("is busy.".to_string());
+        s.on_chat_reply("The GPU is busy.".to_string());
+
+        assert_eq!(s.chat.len(), 3);
+        assert_eq!(s.chat[1].content, "The GPU is busy.");
+        assert!(
+            s.chat[2].content.contains("no local engine found"),
+            "the detect result is still readable, got: {}",
+            s.chat[2].content
+        );
+        assert!(!s.chat_sending && !s.chat_streaming());
+    }
+
+    /// The failure path of the same interleaving: a partial answer with
+    /// something else below it must not be dropped, and the fragment must not
+    /// be left with no exit (AGENTS.md §3 — every pending state exits on every
+    /// path).
+    #[test]
+    fn a_failure_after_an_interleaved_turn_keeps_the_partial_answer_in_place() {
+        let mut s = mid_request();
+        s.on_chat_delta("The GPU ".to_string());
+        s.on_slash_tool_reply("model: deepseek-r1 (ready)".to_string());
+
+        s.on_chat_error("the endpoint went away".to_string());
+
+        assert_eq!(s.chat.len(), 4);
+        assert_eq!(s.chat[1].content, "The GPU ", "the partial answer stays");
+        assert_eq!(s.chat[2].content, "model: deepseek-r1 (ready)");
+        assert_eq!(s.chat[3].role, ChatRole::Error);
+        assert!(
+            !s.chat_sending && !s.chat_streaming(),
+            "the stream is closed out, so nothing is left pending"
+        );
+    }
+
+    /// The blank-turn cleanup removes the turn the stream opened, by index —
+    /// NOT whatever is last. With something else below it, dropping the last
+    /// turn would delete that instead and leave the blank reply on screen.
+    #[test]
+    fn dropping_a_blank_streamed_turn_does_not_take_the_turn_below_it() {
+        let mut s = mid_request();
+        s.on_chat_delta(" ".to_string());
+        s.on_slash_tool_reply("model: deepseek-r1 (ready)".to_string());
+
+        s.on_chat_error("backend unreachable".to_string());
+
+        assert_eq!(s.chat.len(), 3, "user turn, the summary, then the error");
+        assert_eq!(s.chat[0].role, ChatRole::User);
+        assert_eq!(
+            s.chat[1].content, "model: deepseek-r1 (ready)",
+            "the summary is not what gets dropped"
+        );
+        assert_eq!(s.chat[2].role, ChatRole::Error);
+    }
+
+    /// An index that outlives its turn must read as "not mine" rather than
+    /// panicking or editing whatever took that slot. Emptying the transcript
+    /// is the cheapest way to make one; `/clear` itself cannot get here, since
+    /// `submit_chat` refuses a slash line while a request is in flight.
+    #[test]
+    fn an_index_outliving_its_turn_starts_the_answer_over_rather_than_panicking() {
+        let mut s = mid_request();
+        s.on_chat_delta("The GPU ".to_string());
+
+        s.chat.clear();
+        assert!(!s.chat_streaming(), "nothing on screen is ours any more");
+
+        s.on_chat_delta("is busy.".to_string());
+        s.on_chat_reply("The GPU is busy.".to_string());
+
+        assert_eq!(
+            s.chat.len(),
+            1,
+            "one turn, opened by the delta after the transcript emptied"
+        );
+        assert_eq!(s.chat[0].content, "The GPU is busy.");
+        assert!(!s.chat_sending && !s.chat_streaming());
     }
 }

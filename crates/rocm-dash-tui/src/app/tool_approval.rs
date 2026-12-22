@@ -123,7 +123,7 @@ impl AppState {
     }
 
     /// Append the approved-action result turn AND raise the one-shot
-    /// `chat_dispatch` edge so the agent does EXACTLY ONE automatic follow-up
+    /// `chat_dispatch` edge so the agent does AT MOST ONE automatic follow-up
     /// turn that incorporates the result. The result is pushed as an agent turn
     /// (so `build_messages` sends it as conversational context); `chat_dispatch`
     /// is consumed once by the event loop, so this never loops. A further
@@ -161,9 +161,25 @@ impl AppState {
     pub(crate) fn on_approval_result(&mut self, text: String) {
         self.approval = None;
         self.chat.push(ChatTurn::agent(text));
-        // The result turn is pushed first and kept on refusal: the tool really
-        // did run, and discarding its output would lose work the user approved
-        // — only the follow-up round-trip is withheld.
+        // The result turn is pushed first and kept on either refusal: the tool
+        // really did run, and discarding its output would lose work the user
+        // approved — only the follow-up round-trip is withheld.
+        //
+        // Refuse while a request is already in flight, the same way
+        // `submit_chat` and the `/chat <prompt>` passthrough do. A mutating
+        // tool surfaces its approval from INSIDE a `multi_turn` run that keeps
+        // generating while the card is open, so a quick approval would
+        // otherwise raise a second agent task on the same channel and
+        // interleave two streams' deltas into one answer. Refuse rather than
+        // queue: the request still running is the one that asked for the tool,
+        // the result turn is in the transcript for it and for the user to see,
+        // and a queued follow-up would fire against a transcript that had
+        // moved on. Deliberately above the liveness guard — an endpoint mid-
+        // answer is manifestly not down, so asking would only add a false
+        // refusal turn.
+        if self.chat_sending {
+            return;
+        }
         if self.refuse_dispatch_if_endpoint_down() {
             return;
         }
@@ -702,6 +718,54 @@ mod tests {
         let last = s.chat.last().expect("a turn explaining the refusal");
         assert_eq!(last.role, ChatRole::Error);
         assert_eq!(last.content, super::super::chat_state::ENDPOINT_DOWN_MSG);
+    }
+
+    /// A mutating tool surfaces its approval from inside a `multi_turn` run
+    /// that keeps generating while the card is open, so `chat_sending` is
+    /// still set when a fast approval comes back. Raising the dispatch edge
+    /// there would put a second agent task on the same channel and interleave
+    /// two answers' deltas into one turn.
+    ///
+    /// Refusing matches the other two dispatch sites — `submit_chat` and the
+    /// `/chat <prompt>` passthrough — which both return early on
+    /// `chat_sending`.
+    #[test]
+    fn an_approval_landing_while_the_request_still_runs_raises_no_second_dispatch() {
+        let mut s = st();
+        // The state a surfaced approval is decided in: the request that asked
+        // for the tool has not finished, and is already writing its answer.
+        s.chat.push(ChatTurn::user("install the sdk"));
+        s.chat_sending = true;
+        s.on_chat_delta("Working on it ".to_string());
+
+        s.on_approval_result("Approved · install_sdk: done".to_string());
+
+        assert!(
+            !s.chat_dispatch,
+            "a second agent task must not be spawned beside the running one"
+        );
+        assert!(
+            s.chat_sending,
+            "the original request is still in flight and must stay so"
+        );
+        assert!(
+            s.chat
+                .iter()
+                .any(|t| t.content == "Approved · install_sdk: done"),
+            "the approved action really ran, so its result must survive the refusal"
+        );
+        // The streamed turn is still the one the deltas opened, so the rest of
+        // the running answer lands there rather than on the result turn.
+        s.on_chat_delta("— installed.".to_string());
+        assert_eq!(s.chat[1].content, "Working on it — installed.");
+
+        // Once that request ends, an approval result dispatches as before.
+        s.on_chat_reply("Working on it — installed.".to_string());
+        s.on_approval_result("Approved · install_sdk: done".to_string());
+        assert!(
+            s.chat_dispatch && s.chat_sending,
+            "the follow-up is withheld only while something else is running"
+        );
     }
 
     #[test]
