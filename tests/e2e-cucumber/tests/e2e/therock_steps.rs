@@ -1103,6 +1103,38 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
     .await;
 }
 
+#[when(
+    "the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details"
+)]
+async fn preview_unpinned_wheel_install_asking_for_details(world: &mut E2eWorld) {
+    preview_ok(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            RAW_ARCH,
+            "--verbose",
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[then("the preview is marked as a dry run and claims nothing was installed")]
+async fn preview_claims_nothing_was_installed(world: &mut E2eWorld) {
+    assert_contains(world, "\n  mode: dry-run\n", "the dry-run marker");
+    assert!(
+        !stdout(world).contains("Installed ROCm SDK"),
+        "a preview claimed an install:\n{}",
+        stdout(world)
+    );
+}
+
 /// A release pin below ROCm 10 is the one request that still reads the earlier
 /// (canonical) release stream, so the scenarios whose subject is that stream
 /// say so with a pin instead of leaning on a default that now reads the newest
@@ -2539,6 +2571,9 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
         "wheel",
         "--version",
         &version,
+        // The Thens read what the install resolved (the source's layout generation,
+        // the device target, the interpreter), which only `--verbose` prints.
+        "--verbose",
     ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(

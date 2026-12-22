@@ -765,7 +765,9 @@ pub fn run(
             // active and no terminal to confirm on. It would just leave the
             // packages behind.
             let mut command = rocm_command(&rocm, prewarm_dir);
-            command.args(["install", "sdk", "--channel", channel, "--yes"]);
+            // `--verbose` keeps the install's package list and folders in the CI
+            // log, where a default install now prints only a short summary.
+            command.args(["install", "sdk", "--channel", channel, "--yes", "--verbose"]);
             if let Some(version) = version {
                 command.args(["--version", version]);
             } else if let Some(build_date) = build_date {
