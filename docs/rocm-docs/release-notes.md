@@ -221,6 +221,9 @@ dashboard, and install/uninstall safety.
 
 ## Known issues
 
+- A dashboard that reconnects to the same daemon can show recent chart points
+  twice: the daemon replays recent snapshots and the dashboard appends them to
+  its existing history.
 - Instinct serving on RHEL 9.6 can still require manual vLLM, OpenMPI, and
   `amdsmi` workarounds.
 - ROCm SDK 10.2.0 on WSL2 (observed on Strix Halo with Lemonade 2026.44.1)
