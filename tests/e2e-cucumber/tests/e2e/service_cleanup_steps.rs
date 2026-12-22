@@ -445,7 +445,7 @@ async fn run_prune_any_age(world: &mut E2eWorld) {
 async fn names_the_log(world: &mut E2eWorld) {
     assert_succeeded(world);
     let log = services_dir(world).join(format!("{SERVICE_ID}.log"));
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(&log.display().to_string()),
         "the removal must print the log path while it still exists, got:\n{combined}"
@@ -459,7 +459,7 @@ async fn record_files_gone(world: &mut E2eWorld) {
             !path.exists(),
             "{} should have been deleted, but it is still there:\n{}",
             path.display(),
-            combined_output(world)
+            world.stdout_and_stderr()
         );
     }
 }
@@ -471,7 +471,7 @@ async fn record_files_present(world: &mut E2eWorld) {
             path.exists(),
             "{} must not have been deleted:\n{}",
             path.display(),
-            combined_output(world)
+            world.stdout_and_stderr()
         );
     }
 }
@@ -479,7 +479,7 @@ async fn record_files_present(world: &mut E2eWorld) {
 #[then("the CLI says it kept the record for being recent and names --any-age")]
 async fn kept_for_being_recent(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains("too recent, kept: 1"),
         "a silent keep is indistinguishable from finding nothing, got:\n{combined}"
@@ -493,7 +493,7 @@ async fn kept_for_being_recent(world: &mut E2eWorld) {
 #[then("the CLI does not claim it kept anything for being recent")]
 async fn kept_nothing_for_being_recent(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains("too recent, kept: 0"),
         "a record untouched for a month is not recent, got:\n{combined}"
@@ -506,7 +506,7 @@ async fn launch_lock_present(world: &mut E2eWorld) {
     assert!(
         lock.exists(),
         "the shared launch lock must survive a per-service removal:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -522,7 +522,7 @@ async fn record_not_listed(world: &mut E2eWorld) {
 #[then("the CLI refuses and tells the user to stop the server first")]
 async fn refuses_running(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         rc != 0,
         "removing a running local server must fail, but it exited 0:\n{combined}"
@@ -541,7 +541,7 @@ async fn refuses_running(world: &mut E2eWorld) {
 #[then("the preview lists the record and the leftover file")]
 async fn preview_lists_both(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(SERVICE_ID),
         "the preview must name the record it would remove:\n{combined}"
@@ -580,7 +580,7 @@ async fn prune_did_not_return_before_the_hold(world: &mut E2eWorld) {
          launch held the launch lock — it came back while the lock was still held, so it cannot \
          have waited for it, and whatever else this scenario asserts was not decided by the \
          fix:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -603,7 +603,7 @@ async fn starting_key_present(world: &mut E2eWorld) {
         key.exists(),
         "prune swept the key of a launch that was holding the launch lock, so it \
          read the services directory before the record was published:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
     assert_eq!(
         std::fs::read_to_string(&key).expect("failed to read the endpoint key back"),
@@ -616,7 +616,7 @@ async fn starting_key_present(world: &mut E2eWorld) {
     assert!(
         services.join(format!("{STARTING_ID}.json")).exists(),
         "premise: the staged launch must have published its record:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -627,7 +627,7 @@ async fn record_key_copy_gone(world: &mut E2eWorld) {
         !copy.exists(),
         "{} holds the key and must be deleted with the record:\n{}",
         copy.display(),
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -635,7 +635,7 @@ async fn record_key_copy_gone(world: &mut E2eWorld) {
 /// the user learns that more than the four usual files went.
 #[then("the CLI counts that copy among the files it removed")]
 async fn counts_the_key_copy(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains("files removed: 5"),
         "the removal must count the leftover key copy (4 record files + 1):\n{combined}"
@@ -645,7 +645,7 @@ async fn counts_the_key_copy(world: &mut E2eWorld) {
 #[then("the preview lists the leftover copy of the API key")]
 async fn preview_lists_the_key_copy(world: &mut E2eWorld) {
     let copy = leftover_key_copy(world, ORPHAN_ID);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(&copy.display().to_string()),
         "the preview must name the leftover key copy {}:\n{combined}",
@@ -663,7 +663,7 @@ async fn orphan_key_copy_gone(world: &mut E2eWorld) {
     assert!(
         !copy.exists(),
         "the leftover key copy of a deleted record must be swept:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -673,14 +673,14 @@ async fn orphan_gone(world: &mut E2eWorld) {
     assert!(
         !orphan.exists(),
         "the leftover engine state file must be swept:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
 #[then("the CLI names the file it could not remove and exits non-zero")]
 async fn names_the_unremovable_file(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         rc != 0,
         "a prune that could not delete a file must fail the command, got rc=0:\n{combined}"
@@ -720,7 +720,7 @@ async fn other_record_files_gone(world: &mut E2eWorld) {
             !path.exists(),
             "{} should have been deleted despite the failure elsewhere:\n{}",
             path.display(),
-            combined_output(world)
+            world.stdout_and_stderr()
         );
     }
 }
@@ -735,7 +735,7 @@ async fn prune_is_audited(world: &mut E2eWorld) {
         panic!(
             "failed to read {}: {error}\n{}",
             log.display(),
-            combined_output(world)
+            world.stdout_and_stderr()
         )
     });
     assert!(
@@ -763,21 +763,13 @@ fn backdate(path: &std::path::Path, ago: std::time::Duration) {
         .unwrap_or_else(|error| panic!("failed to backdate {} : {error}", path.display()));
 }
 
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn assert_succeeded(world: &E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
     assert_eq!(
         rc,
         0,
         "expected success, got rc={rc}:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -880,7 +872,7 @@ async fn prune_unqueryable(world: &mut E2eWorld) {
 #[then("the CLI leaves the record alone and names the forced removal")]
 async fn prune_leaves_and_names_force(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(&format!(
             "{SERVICE_ID} is "
@@ -903,7 +895,7 @@ async fn force_remove(world: &mut E2eWorld) {
 #[then("the CLI reports the stop as not confirmed because the process could not be queried")]
 async fn stop_not_confirmed_unverified(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_ne!(rc, 0, "an unverified stop must exit non-zero:\n{combined}");
     assert!(
         combined.contains("Local server stop not confirmed"),
@@ -933,7 +925,7 @@ async fn stop_not_confirmed_unverified(world: &mut E2eWorld) {
 #[then("the CLI refuses the removal and names the forced removal")]
 async fn refuses_and_names_force(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_ne!(rc, 0, "{combined}");
     assert!(
         combined.contains(&format!(
@@ -952,7 +944,7 @@ async fn refuses_and_names_force(world: &mut E2eWorld) {
 #[then("the CLI removes the record and says its process could not be queried")]
 async fn force_removed(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(&format!(
             "--force: process {UNQUERYABLE_PID} could not be queried"
@@ -968,7 +960,7 @@ async fn force_removed(world: &mut E2eWorld) {
 #[then("the CLI refuses the forced removal because the record does not qualify")]
 async fn refuses_force(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_ne!(rc, 0, "{combined}");
     assert!(
         combined.contains("--force removes a record only when"),

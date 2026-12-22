@@ -677,7 +677,7 @@ async fn restart_without_terminal_or_approval(world: &mut E2eWorld) {
 /// Run the command a refusal's `Try:` line gives, as printed.
 #[when("the user runs the command the refusal named")]
 async fn run_the_command_the_refusal_named(world: &mut E2eWorld) {
-    let refusal = combined_output(world);
+    let refusal = world.stdout_and_stderr();
     let command = rocm_core::recovery_hint::try_command(&refusal)
         .unwrap_or_else(|| panic!("the refusal ended with no `Try:` command:\n{refusal}"))
         .to_owned();
@@ -691,7 +691,7 @@ async fn run_the_command_the_refusal_named(world: &mut E2eWorld) {
 /// it.
 #[when("the user runs the stop the refusal named")]
 async fn run_the_stop_the_refusal_named(world: &mut E2eWorld) {
-    let refusal = combined_output(world);
+    let refusal = world.stdout_and_stderr();
     let stops = advised_spans(&refusal, "rocm services stop");
     assert_eq!(
         stops.len(),
@@ -744,7 +744,7 @@ fn run_stop_server_tool(world: &mut E2eWorld, rocmd: PathBuf) {
 #[then("the CLI reports the service as stopped")]
 async fn reports_stopped(world: &mut E2eWorld) {
     assert_succeeded(world);
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains("Local server stopped"),
         "the stop command must say it stopped the server, got:\n{combined}"
@@ -771,7 +771,7 @@ async fn asks_before_restarting(world: &mut E2eWorld) {
 }
 
 fn assert_asked(world: &E2eWorld, question: &str) {
-    let screen = combined_output(world);
+    let screen = world.stdout_and_stderr();
     assert!(
         screen
             .lines()
@@ -798,9 +798,9 @@ fn assert_declined_with(world: &E2eWorld, message: &str) {
         rc,
         0,
         "declining is not a failure, got rc={rc}:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
-    let screen = combined_output(world);
+    let screen = world.stdout_and_stderr();
     assert!(
         screen.lines().any(|line| line.trim() == message),
         "expected a `{message}` line:\n{screen}"
@@ -848,7 +848,7 @@ async fn refuses_restart_without_approval(world: &mut E2eWorld) {
 }
 
 fn assert_refused_for_approval(world: &E2eWorld, verb: &str) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     let rc = world.cli_rc.expect("no command rc recorded");
     assert_eq!(rc, 1, "a refusal exits 1:\n{combined}");
     let wanted = format!(
@@ -871,7 +871,7 @@ async fn refusal_names_the_restart(world: &mut E2eWorld) {
 }
 
 fn assert_refusal_names(world: &E2eWorld, action: &str) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     let wanted = format!("rocm services {action} {SERVICE_ID} --yes");
     assert_eq!(
         rocm_core::recovery_hint::try_command(&combined),
@@ -912,7 +912,7 @@ async fn record_marked_stopped(world: &mut E2eWorld) {
 )]
 async fn restart_refused_without_authentication(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_ne!(
         rc, 0,
         "a restart that would reopen the server anonymously must fail:\n{combined}"
@@ -931,7 +931,7 @@ async fn restart_refused_without_authentication(world: &mut E2eWorld) {
 )]
 async fn restart_refused_for_a_required_key(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_ne!(
         rc, 0,
         "a restart that would reopen the server anonymously must fail:\n{combined}"
@@ -989,7 +989,7 @@ async fn refusal_names_an_accepted_serve_command_with_the_key_flag(world: &mut E
 /// returns it. `expected` is what it must contain to bring the server back where
 /// it was.
 fn check_advised_serve_command(world: &mut E2eWorld, expected: &str) -> String {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     let advised = advised_spans(&combined, "rocm serve <model>");
     assert_eq!(
         advised.len(),
@@ -1030,7 +1030,7 @@ fn check_advised_serve_command(world: &mut E2eWorld, expected: &str) -> String {
 /// the server is still running afterwards is what the next step checks.
 #[then("the refusal names the stop that has to come first")]
 async fn refusal_names_the_stop_first(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     let stops = advised_spans(&combined, "rocm services stop");
     assert_eq!(
         stops.len(),
@@ -1329,7 +1329,7 @@ async fn recorded_process_and_its_child_gone(world: &mut E2eWorld) {
 /// the processes themselves rather than instead of them.
 #[then("the report counts one stopped process")]
 async fn report_counts_one_stopped_process(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(combined.contains("stopped processes: 1"), "{combined}");
 }
 
@@ -1390,7 +1390,7 @@ async fn endpoint_key_gone(world: &mut E2eWorld) {
 /// An unconfirmed stop fails, on stderr, and never claims the server stopped.
 fn assert_unconfirmed_stop_reported(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert_eq!(rc, 1, "an unconfirmed stop must exit 1:\n{combined}");
     let stderr = world.cli_stderr.as_deref().unwrap_or_default();
     assert!(
@@ -1467,7 +1467,7 @@ async fn record_keeps_process_and_marker(world: &mut E2eWorld) {
     "the report says the record and the endpoint key were kept, and the key file is still there"
 )]
 async fn kept_line_names_the_key(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.lines().any(|line| line
             == "  kept: the server record, which still names its processes, and its endpoint key, which the server may still be enforcing"),
@@ -1483,7 +1483,7 @@ async fn kept_line_names_the_key(world: &mut E2eWorld) {
 
 #[then("the report says only the record was kept, and there is no key file")]
 async fn kept_line_omits_the_key(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined
             .lines()
@@ -1513,21 +1513,13 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn assert_succeeded(world: &E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
     assert_eq!(
         rc,
         0,
         "expected success, got rc={rc}:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 

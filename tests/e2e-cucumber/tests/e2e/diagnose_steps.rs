@@ -4334,10 +4334,10 @@ async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
     // Each run consumes the scenario's environment, and both have to see the
     // simulated machine: the inspection is what the Then step checks the
     // premise against.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (stdout, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["diagnose", "--json", "--top", "20"]);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (examined, _, _) = crate::run_rocm_with_scenario_env(world, &["examine", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_outputs = Some(vec![examined]);
@@ -4349,9 +4349,9 @@ async fn user_diagnoses_simulated_machine_json(world: &mut E2eWorld) {
 async fn user_compares_diagnosis_with_fix_preview(world: &mut E2eWorld) {
     // Each run consumes the scenario's environment; both are about the
     // simulated machine.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (diagnosis, _, _) = crate::run_rocm_with_scenario_env(world, &["diagnose", "--top", "20"]);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (preview, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["fix", COMMAND_FAILURE_FIX_ID, "--dry-run"]);
     world.cli_outputs = Some(vec![diagnosis, preview]);
@@ -4632,7 +4632,7 @@ async fn rocm_install_in_a_non_ascii_folder(world: &mut E2eWorld) {
 
 #[when("the user diagnoses that machine with a rocminfo not found symptom, as text and as JSON")]
 async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let args = [
         "diagnose",
         "--symptom",
@@ -4645,7 +4645,7 @@ async fn user_diagnoses_rocminfo_not_found_text_and_json(world: &mut E2eWorld) {
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
     // The same command with `--json`, as the report's note says to run.
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let mut json_args = args.to_vec();
     json_args.push("--json");
     let (json, json_stderr, json_rc) = crate::run_rocm_with_scenario_env(world, &json_args);
@@ -5429,13 +5429,13 @@ const HUB_MODEL_REF: &str = "e2e-owner/e2e-repo:Q4_K_M";
 
 async fn run_hub_model_question(world: &mut E2eWorld, report: bool) {
     // The environment the Given recorded is consumed by one run; keep it for the next.
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let mut args = vec!["diagnose", "--model", HUB_MODEL_REF, "--json"];
     if report {
         args.insert(1, "--report");
     }
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -6779,9 +6779,9 @@ fn run_diagnose(world: &mut E2eWorld, paste: Option<&str>, json: bool) {
     // The planted host holds for the whole scenario, and diagnose-64 asks
     // twice, but running a command consumes the scenario environment. Put it
     // back so the second run examines the same host as the first.
-    let host_env = world.command_env.clone();
+    let host_env = world.save_scenario_env();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, &args);
-    world.command_env = host_env;
+    world.restore_scenario_env(host_env);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -7706,9 +7706,9 @@ fn ask_again_on_the_same_planted_machine(
     world: &mut E2eWorld,
     args: &[&str],
 ) -> (String, String, i32) {
-    let planted = world.command_env.clone();
+    let planted = world.save_scenario_env();
     let result = crate::run_rocm_with_scenario_env(world, args);
-    world.command_env = planted;
+    world.restore_scenario_env(planted);
     result
 }
 
