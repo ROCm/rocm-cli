@@ -288,4 +288,16 @@ mod tests {
         );
         assert_eq!(vllm_fatal_startup_line(&bail), None);
     }
+
+    /// The service log starts with lines rocm writes (a socket snapshot, a probe
+    /// line). They carry other programs' text, a process name or a path, so one can
+    /// hold a failure marker without the engine having failed.
+    #[test]
+    fn a_line_rocm_wrote_that_names_a_failure_marker_is_not_a_failure() {
+        let line = "holder pid=7 comm=GPU stall detected";
+        let written = format!("{}{line}\n", crate::port_sockets::LOG_LINE_PREFIX);
+        assert_eq!(vllm_fatal_startup_line(&written), None);
+        // The same words without the prefix are the engine's, and are found.
+        assert_eq!(vllm_fatal_startup_line(line).as_deref(), Some(line));
+    }
 }

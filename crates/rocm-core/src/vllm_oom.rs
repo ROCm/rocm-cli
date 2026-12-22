@@ -56,14 +56,23 @@ pub const VLLM_OOM_DIAGNOSE_COMMAND: &str = "rocm diagnose --symptom";
 /// [`crate::vllm_fatal::vllm_fatal_startup_line`] would otherwise find the quote after
 /// the original and read it as a second failure.
 ///
+/// A line that starts with [`crate::port_sockets::LOG_LINE_PREFIX`] is rocm's too:
+/// the snapshots and the probe line written ahead of the engine's output carry
+/// other programs' text, a process name or a path, which can hold a failure
+/// marker without the engine having failed.
+///
 /// Pinned by `the_engine_hint_is_never_quoted_back_as_the_users_own_line` for the
-/// two out-of-memory markers and by
+/// two out-of-memory markers, by
 /// `the_engines_own_bail_is_not_read_back_as_a_second_failure` in
-/// `crate::vllm_fatal` for the third.
+/// `crate::vllm_fatal` for the third, and by
+/// `a_line_rocm_wrote_at_the_head_of_the_log_is_never_the_users_own_line` here and
+/// `a_line_rocm_wrote_that_names_a_failure_marker_is_not_a_failure` there for the
+/// prefix.
 pub(crate) fn is_rocm_authored_log_line(segment: &str) -> bool {
     segment.contains(VLLM_OOM_DETECTED_PREFIX)
         || segment.contains(VLLM_OOM_DIAGNOSE_COMMAND)
         || segment.contains(crate::vllm_fatal::VLLM_FATAL_STARTUP_DETECTED_PREFIX)
+        || segment.starts_with(crate::port_sockets::LOG_LINE_PREFIX)
 }
 
 /// Whether one log segment carries a genuine out-of-memory failure, scored with
@@ -466,6 +475,25 @@ mod tests {
             proximate,
             "the displayed row must be the last one that scored, not the first"
         );
+    }
+
+    #[test]
+    fn a_line_rocm_wrote_at_the_head_of_the_log_is_never_the_users_own_line() {
+        // The lines rocm writes ahead of the engine's output carry other programs'
+        // text, a process name or a path. One that scores as an OOM must not be
+        // chosen, nor displace the engine's own line in a newest-first scan.
+        let real_line = "torch.OutOfMemoryError: HIP out of memory. Tried to allocate 7.21 GiB.";
+        let written = format!(
+            "{}holder pid=7 comm=RuntimeError: HIP out of memory. Tried to allocate 1.00 GiB.\n",
+            crate::port_sockets::LOG_LINE_PREFIX
+        );
+        let tail = format!("{real_line}\n{written}");
+        assert_eq!(
+            vllm_oom_diagnose_symptom(&tail),
+            Some(format!("vllm: {real_line}"))
+        );
+        // Alone it is not an OOM at all.
+        assert_eq!(vllm_oom_diagnose_symptom(&written), None);
     }
 
     #[test]
