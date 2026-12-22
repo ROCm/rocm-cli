@@ -1196,10 +1196,10 @@ and GPU family it installed, that this is now the active runtime, and the next
 command to run. The summary comes last, after whatever else the install prints:
 the progress of an engine it installs for your GPU, and anything it did to your
 machine that the summary alone would not tell you, such as leaving in place a
-PyTorch you asked it to keep or linking a library for WSL. Pass `--verbose` to
-also print the install's details: where the packages came from, the resolved
-package list, and the folders and manifest it wrote. `--dry-run` prints the
-whole plan, with or without `--verbose`.
+PyTorch because `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` is set, or linking a
+library for WSL. Pass `--verbose` to also print the install's details: where
+the packages came from, the resolved package list, and the folders and manifest
+it wrote. `--dry-run` prints the whole plan, with or without `--verbose`.
 
 To remove ROCm CLI and what it manages, see
 [Logs and cleanup](#logs-and-cleanup).

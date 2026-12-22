@@ -133,7 +133,9 @@ pub(crate) struct SdkInstallResult {
     /// not (a torch kept because they set the opt-out, or the note that a
     /// recreated environment discarded it), or something they did not ask for
     /// (links made for WSL, a disk-space warning). Everything else in `output`
-    /// is the install's metadata. Empty for a plan and a refused plan, which
+    /// is the install's metadata. The warnings and notes the install prints
+    /// live while it runs go through `progress_line` and are always shown, so
+    /// they are not collected here. Empty for a plan and a refused plan, which
     /// print all of `output`.
     pub notices: String,
     pub mutated: bool,
