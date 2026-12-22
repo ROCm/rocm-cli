@@ -16,9 +16,9 @@
 //! rounded the way [`GibRounding`] says, and the choice follows what the figure
 //! is:
 //!
-//! - a measured figure (free memory, the RAM or VRAM a host reports) floors. A
-//!   card with 8176 MiB would otherwise read `8.0 GiB` beside an `8 GiB`
-//!   requirement it does not meet;
+//! - a measured figure (free memory, the RAM or VRAM a host reports, the size
+//!   of a file) floors. A card with 8176 MiB would otherwise read `8.0 GiB`
+//!   beside an `8 GiB` requirement it does not meet;
 //! - a requirement or an estimate a user must cover rounds up, so it is never
 //!   understated;
 //! - a derived figure that is neither (a share of RAM, a kernel ceiling) rounds
@@ -42,16 +42,18 @@
 //!   them, so the result can be N plus the marker. It is for an excerpt, where
 //!   N says how much of the source is kept;
 //! - [`truncate_within`] never returns more than N characters, marker
-//!   included. It is for a slot of fixed size, such as a progress label;
-//! - [`truncate_chars_with`] takes the marker, for the one place that quotes
-//!   captured output with `...[truncated]` so the cut cannot be taken for the
-//!   output's own text.
+//!   included, unless N is smaller than the marker, when it returns the marker
+//!   alone. It is for a slot of fixed size, such as a progress label;
+//! - [`truncate_chars_with`] takes the marker, for `truncate_to_chars` in
+//!   `process/bounded.rs`, which quotes captured output with `...[truncated]`
+//!   so the cut cannot be taken for the output's own text.
 //!
-//! Two places keep their own cut. `truncate_to_width` in
-//! `apps/rocm/src/cli_progress.rs` counts terminal columns, which `rocm-core`
-//! has no table for, and ends in the one-column `…`. `echoed_answer` in
-//! `confirm.rs` puts the marker after the closing quote of a typed answer, but
-//! uses [`truncate_chars_with`] for the cut itself.
+//! A cut written by hand elsewhere belongs here unless it is named below.
+//! `truncate_to_width` in `apps/rocm/src/cli_progress.rs` counts terminal
+//! columns, which `rocm-core` has no table for, and ends in the one-column `…`.
+//! `echoed_answer` in `confirm.rs` puts the marker after the closing quote of a
+//! typed answer, so it takes the cut from [`truncate_chars_with`] and adds the
+//! marker itself.
 
 /// The units [`format_bytes`] prints, smallest first.
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -139,7 +141,8 @@ pub fn truncate_chars(text: &str, keep_chars: usize) -> String {
 }
 
 /// `text` as it is if it fits in `max_chars`, else cut so that it and its
-/// [`ELLIPSIS`] together fit: for a slot of fixed size.
+/// [`ELLIPSIS`] together fit: for a slot of fixed size. A `max_chars` smaller
+/// than the marker gets the marker alone.
 pub fn truncate_within(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_owned()

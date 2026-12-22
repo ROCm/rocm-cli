@@ -2042,6 +2042,28 @@ mod tests {
         );
     }
 
+    /// A card that reports 11.98 GiB is below a 12 GiB minimum, so neither the
+    /// reason nor the advice may print it as `12.0 GiB`: the advice would offer
+    /// recipes needing up to 12 GiB to a card that cannot run them.
+    #[test]
+    fn gpu_memory_just_under_a_minimum_is_not_printed_as_meeting_it() {
+        let rendered = render_model_registry_verbose_text_with_context_and_host(
+            None,
+            Some(ListingGpuMemory::dedicated(11.98)),
+            None,
+        );
+
+        assert!(
+            rendered.contains("aggregate GPU VRAM 11.9 GiB is below recipe minimum 12 GiB"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("choose a recipe with min_gpu_mem <= 11.9 GiB"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("12.0 GiB"), "{rendered}");
+    }
+
     #[test]
     fn render_model_registry_text_reports_supported_and_unsupported_gpu_fit() {
         let rendered = render_model_registry_verbose_text_with_context_and_host(

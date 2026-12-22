@@ -621,7 +621,10 @@ mod tests {
         assert!(!rendered.contains("local_webhook_endpoint"));
         assert!(!rendered.contains("command id:"));
         assert!(!rendered.contains("mode:"));
-        assert!(!rendered.contains("1048576 B"));
+        assert!(
+            !rendered.contains("1048575"),
+            "no raw byte count: {rendered}"
+        );
         assert!(!rendered.contains("recent events:"));
         assert!(!rendered.contains("recent audit:"));
         assert!(!rendered.contains("tool:"));

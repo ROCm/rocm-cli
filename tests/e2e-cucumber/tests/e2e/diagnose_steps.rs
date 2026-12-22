@@ -7042,9 +7042,10 @@ const GFX1100_TARGET_VERSION: u32 = 110_000;
 /// A 4.5 GiB BIOS carve-out, in bytes: what every adapter query reports as an
 /// APU's memory, and what a fit check must NOT be reached against.
 ///
-/// Deliberately **not** a whole number of GiB. `format_gib` renders a whole
-/// figure with no decimal at all (`format_gib_renders_a_whole_number_with_no_decimal`
-/// pins `format_gib(8.0) == "8 GiB"`), so a 4 GiB carve-out reaches the report
+/// Deliberately **not** a whole number of GiB. `rocm_core::human_format::format_gib`
+/// renders a whole figure with no decimal at all (its test
+/// `a_whole_number_of_gib_drops_its_decimal_only_where_asked` pins
+/// `format_gib(8.0, ..) == "8 GiB"`), so a 4 GiB carve-out reaches the report
 /// as the bare string `"4 GiB"` -- which any recipe minimum of 4 GiB produces
 /// too. An assertion that the carve-out is absent could then not tell the two
 /// apart. `"4.5 GiB"` can only have come from this fixture. See
@@ -7178,22 +7179,15 @@ fn gib(bytes: u64) -> f64 {
 
 /// A planted byte count exactly as an evidence line would spell it.
 ///
-/// Mirrors both branches of `rocm_core::model_readiness::format_gib`, which is
-/// `pub(crate)` and so cannot be called from the E2E binary -- including the
-/// one that renders a whole number with no decimal at all
-/// (`format_gib_renders_a_whole_number_with_no_decimal` pins
-/// `format_gib(8.0) == "8 GiB"`). Deriving the string from the fixture is the
-/// point: the guard in [`assert_unreadable_shared_pool_claims_no_figure`] used
-/// to carry a hand-typed `"offers 4.0 GiB"`, a form `format_gib` never produces
-/// for a whole-GiB figure, so it matched nothing and could not fail however
-/// wrong the report got.
+/// The report floors a measured figure and leaves the decimal off a whole
+/// number, which is `rocm_core::human_format::format_gib` with
+/// `GibRounding::Floor`. Deriving the string from the fixture is the point: the
+/// guard in [`assert_unreadable_shared_pool_claims_no_figure`] used to carry a
+/// hand-typed `"offers 4.0 GiB"`, a form `format_gib` never produces for a
+/// whole-GiB figure, so it matched nothing and could not fail however wrong the
+/// report got.
 fn as_rendered(bytes: u64) -> String {
-    let value = gib(bytes);
-    if value.fract().abs() < f64::EPSILON {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{:.1} GiB", (value * 10.0).floor() / 10.0)
-    }
+    rocm_core::human_format::format_gib(gib(bytes), rocm_core::human_format::GibRounding::Floor)
 }
 
 /// The carve-out as the report would spell it.
