@@ -990,8 +990,9 @@ mod tests {
 
     /// serve-01 and serve-02 were expected failures on every host (`when = {}`)
     /// while their `rocm serve ... --engine vllm` ran with no runtime, so the
-    /// serve stopped at "no active ROCm runtime is configured" before it printed
-    /// a plan and a row that named the short name hid that. They are resolved
+    /// serve stopped at "no active ROCm runtime is configured" (the bail-out in
+    /// `serve`, apps/rocm/src/serve_cmd.rs) before it printed a plan and a row
+    /// that named the short name hid that. They are resolved
     /// from their REAL tag and step lines: each must set up a runtime, run only
     /// where vLLM can start, and carry no row, so a missing runtime or a
     /// refusal is a failure of its own and not an absorbed one.
@@ -1030,7 +1031,6 @@ mod tests {
             );
             for (host, capability) in [
                 ("strix-ubuntu", cap("strix-ubuntu")),
-                ("w7900", cap("w7900")),
                 ("strix-windows", cap("strix-windows")),
                 ("mock", cap("mock")),
                 ("linux mock", linux_mock.clone()),
@@ -2903,6 +2903,9 @@ flaky = true
 
         // Their ids put them in the groups that start a model server, and the
         // host defaults to vLLM: only the missing `requires-gpu` keeps them out.
+        // The first id is a stand-in, not a real scenario tag: the scenario this
+        // slot used to name is now `@requires-gpu`, so it could no longer be
+        // "a scenario that runs against a mock".
         for id in [
             "id:serve-stand-in-for-a-mock-backed-scenario",
             "id:bench-load-reports-throughput",

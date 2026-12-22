@@ -42,8 +42,10 @@
 # `serve-short-name-consistent-across-engines`) used to be listed here with
 # `when = {}`, so every host and every failure was expected. The failures the lane
 # logs showed were not a short name left unexpanded: with no runtime set up the
-# vLLM serve stopped at "no active ROCm runtime is configured" before it printed a
-# plan, and on native Windows at the designed vLLM refusal (serve-33). The
+# vLLM serve stopped at "no active ROCm runtime is configured" (the bail-out in
+# `serve`, apps/rocm/src/serve_cmd.rs, that comes before the plan is printed)
+# before it printed a plan, and on native Windows at the designed vLLM refusal
+# (serve-33). The
 # scenarios now set up a runtime and run only where vLLM can start, so they are
 # expected to pass, and a serve refused before its plan fails them under the
 # refusal's own message. A row for them should be added only for a failure seen

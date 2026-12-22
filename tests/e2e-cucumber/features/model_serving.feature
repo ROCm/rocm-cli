@@ -23,7 +23,9 @@ Feature: Model serving
   # `stop_managed_services` in tests/e2e-cucumber/tests/e2e.rs),
   # so the scenario needs `a managed runtime is active` and a host vLLM can start
   # on. Without a runtime the serve stops with "no active ROCm runtime is
-  # configured" before any plan, which says nothing about the name.
+  # configured" before any plan (the bail-out in `serve`, apps/rocm/src/serve_cmd.rs,
+  # that precedes the plan print and is skipped for an engine that
+  # `engine_manages_own_runtime` names), which says nothing about the name.
   #
   # `@requires-gpu @requires-engine:vllm` skips it, rather than expecting a failure,
   # wherever `resolve` in tests/e2e-cucumber/src/expectation.rs finds no GPU or finds

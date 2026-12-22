@@ -1997,9 +1997,10 @@ const SHORT_NAME_UNDER_TEST: &str = "qwen2.5";
 /// launch a real server after it has printed its plan (`start_managed_service`,
 /// defined in apps/rocm/src/service_launch/start.rs and called from
 /// apps/rocm/src/serve_cmd.rs), and `run_rocm` waits for the pipes to close, which
-/// a supervisor that inherited them keeps open. `run_rocm_bounded` writes to files
-/// and kills the child at the deadline. The server it launched is stopped when the
-/// scenario ends (`stop_managed_services`, called from `E2eWorld`'s `Drop`).
+/// a supervisor that inherited them keeps open. `run_rocm_bounded`
+/// (tests/e2e-cucumber/tests/e2e.rs) writes to files and kills the child at the
+/// deadline. The server it launched is stopped when the scenario ends
+/// (`stop_managed_services`, in that same file, called from `E2eWorld`'s `Drop`).
 fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
