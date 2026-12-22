@@ -3271,22 +3271,28 @@ computer: its binaries, configuration, data, and caches. It lists what it will
 do and asks `[y/N]` (default: no) before doing it.
 
 Each folder in the list shows its size, the total size of the files below it (a
-file with several names counts once per name), so you can see what an entry such
-as `~/.rocm` contains before you answer. Measuring a large install can take
-several seconds, and longer the first time after a while; at a terminal a spinner
-on stderr shows while it does. A size followed by `or more` means part of the
-folder could not be read, and `size unknown` means none of it could. A folder
-inside another listed folder, such as the cache folder inside `~/.rocm`, says so
-instead of repeating a size that is already counted there, and a folder listed twice
-under two spellings of the same location is counted once. A folder that is a
-link is shown as one: that entry unlinks it and does not follow it, so what it
-points to is removed only if it is, or lies inside, another folder in the listing (a
-cache link into the config folder, say), and then with that folder.
-A run with `--yes`, or one outside a terminal without it (which is refused), is not
-measured, since nobody is deciding on the sizes; a `--dry-run` always is. On every run
-that will remove something, with or without the question, the review says that
-removal is permanent: nothing is moved to a trash and ROCm CLI keeps no copy. (A
-`--dry-run` removes nothing, so it does not say this.)
+file with several names counts once per name), so you can see what an entry
+such as `~/.rocm` contains before you answer. Measuring a large install can
+take several seconds, and longer the first time after a while; at a terminal a
+spinner on stderr shows while it does.
+
+Size reporting details:
+
+- A size followed by `or more` means part of the folder could not be read, and
+  `size unknown` means none of it could.
+- A folder inside another listed folder (such as the cache folder inside
+  `~/.rocm`) says so instead of repeating a size already counted there, and a
+  folder listed twice under two spellings of the same location is counted once.
+- A folder that is a link is shown as one: that entry unlinks it and does not
+  follow it, so what it points to is removed only if it is, or lies inside,
+  another folder in the listing (such as a cache link into the config folder),
+  and then with that folder.
+
+A run with `--yes`, or one outside a terminal without it (which is refused), is
+not measured since nobody is deciding on the sizes; a `--dry-run` always is. On
+every run that will remove something (with or without the question), the review
+notes that removal is permanent: nothing is moved to a trash and ROCm CLI keeps
+no copy. (A `--dry-run` removes nothing, so it omits this line.)
 
 Only `y` or `yes` proceeds. Enter, `n` and `no` cancel: it prints
 `uninstall cancelled`, removes nothing and exits with code 5, the status `rocm
@@ -3361,27 +3367,31 @@ because the completions are only a convenience; delete it yourself then.
 
 If a config, data, or cache folder is a link to somewhere else (for example a
 cache moved to a bigger disk), `rocm uninstall` removes the link and does not
-follow it, whether or not the setting ends in a `/`, so the folder it points
-to is left alone unless it is, or lies inside, another folder being removed (a
-cache link into the config folder, say).
-On Linux or WSL, when that link is itself being removed, a folder spelled through it, like the
-default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
-that path once the link is gone (the link is removed first, because removals run
-in the order of the paths as written), so `rocm uninstall` does not remove it by
-that path: the review lists it under `Left alone:` with where it really is and says
-it can be deleted by hand, and the run does not report it as removed. It stays
-there unless another folder being removed holds it, for example a config or data folder set to the link's
-target, and then the review says under `Please review:` that it goes with that
-folder. This follows how the settings are written: the same cache written as its
-real location is removed, and so is a cache spelled through the link when no
-setting names the link (by default that takes `--keep-config` and `--keep-data`
-together). A spelling the review does not match to the link, such as one with a
-`..` before the link in the path (`x/../.rocm/cache`) or another link that points
-at the config link itself, is not set aside: if it sorts after the link, the run
-says it left that folder in place, and if it sorts before the link, it is
-removed through the link. Another link that points straight at the folder the
-config link points to is a different path that stays reachable, so what is
-spelled through it is removed.
+follow it, whether or not the setting ends in a `/`. The target folder is left
+alone unless it is, or lies inside, another folder being removed (a cache link
+into the config folder, say).
+
+On Linux or WSL, when that link is itself being removed, a folder spelled
+through it (such as the default cache at `~/.rocm/cache` when `~/.rocm` is the
+link) cannot be reached by that path once the link is gone, because removals
+run in the order of the paths as written. In that case:
+
+- `rocm uninstall` does not remove it by that path; the review lists it under
+  `Left alone:` with its real location, notes that it can be deleted by hand,
+  and does not report it as removed.
+- If another folder being removed holds it (for example, a config or data
+  folder set to the link's target), the review notes under `Please review:`
+  that it goes with that folder.
+- This follows how the settings are written: the same cache written as its real
+  location is removed, and so is a cache spelled through the link when no
+  setting names the link (by default that takes `--keep-config` and
+  `--keep-data` together).
+- A spelling the review does not match to the link — such as one with a `..`
+  before the link (`x/../.rocm/cache`) or another link pointing at the config
+  link itself — is not set aside: if it sorts after the link, the run says it
+  left that folder in place, and if it sorts before the link, it is removed
+  through the link. Another link pointing straight at the config link's target
+  stays reachable, so what is spelled through it is removed.
 
 When `rocm uninstall` cannot tell what became of a folder cut off like this, it
 says so instead of calling it removed. If the place the review recorded for it
@@ -3447,19 +3457,21 @@ folder as usual. It never removes:
 Anywhere else outside your home folder — `/opt/rocm-cli`, `/srv/rocm`,
 `/mnt/d/rocm`, another disk — it removes a folder only if it carries a
 `.rocm-cli-root` file. ROCm CLI writes that file only into a folder it creates
-itself: the config, data and cache folders when its setup, its first log line
-or its first config save creates them, the cache folder its download metadata
-or a vLLM install first writes to, and an SDK `--prefix` it creates. A folder
-that already existed, one made by hand, one made by a release before this one,
-or one some other command happened to create first is not marked, and is
-refused rather than removed until you create the file or keep the folder. The check looks at where a folder really is as well as how it is
-written, so `ROCM_CLI_DATA_DIR=.` run from your home folder, a home reached
-through a linked parent folder, or a system folder reached through a link is
-caught too. A setting that names a file or a link rather than a folder is
-judged by where its folder really is: with `~/x` a link to `/etc`,
-`~/x/config.json` is refused as `/etc/config.json`. The link itself is only
-unlinked, never followed. If a system folder that exists cannot be resolved,
-nothing can be judged against it, so the uninstall is refused as unresolvable.
+itself: the config, data, and cache folders when setup, the first log line, or
+the first config save creates them; the cache folder its download metadata or a
+vLLM install first writes to; and an SDK `--prefix` it creates. A folder that
+already existed, was made by hand, was made by an earlier release, or was
+created by some other command is not marked and is refused until you create the
+file or keep the folder.
+
+The check inspects where a folder really lives as well as how it is written, so
+`ROCM_CLI_DATA_DIR=.` run from your home folder, a home reached through a
+linked parent folder, or a system folder reached through a link is caught too.
+A setting naming a file or a link rather than a folder is judged by where its
+folder really is: with `~/x` linked to `/etc`, `~/x/config.json` is refused as
+`/etc/config.json` (the link itself is only unlinked, never followed). If an
+existing system folder cannot be resolved, the uninstall is refused as
+unresolvable.
 
 If a folder is refused (for example `ROCM_CLI_DATA_DIR=/`, or an SDK installed
 with `--prefix ~`), the review lists it under "Refused" with why and the
