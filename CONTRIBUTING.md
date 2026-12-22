@@ -88,7 +88,7 @@ New subcommands and subsystems default to their own file from day one. Don't let
 
 Crate-layering invariants, such as `rocmd` never depending on `rocm`, are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`). A source file stays under a size limit that `cargo xtask check-module-size` (`xtask/src/module_size.rs`) owns. A change that would cross the limit splits the file in the same change instead.
 
-Don't copy a helper function: look for an existing one first, and move a copy you need in a second place to where both callers can reach it. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") and `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`) own this rule.
+Don't copy a helper function: look for an existing one first. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 6 ("rocm-cli Architecture Guardrails") and `cargo xtask check-duplicate-helpers` (`xtask/src/duplicate_helpers.rs`) own this rule.
 
 Cite a specific repository file in Markdown as a link relative to the citing file, not as a bare backtick path. The link check is configured by `lychee.toml` and run by the `docs-links` CI job. [AGENTS.md](https://github.com/ROCm/rocm-cli/blob/main/AGENTS.md) section 5 ("Investigate rocm-cli Before Editing") owns the rule and where it does not apply, this file included.
 
