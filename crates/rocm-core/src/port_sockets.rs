@@ -16,7 +16,8 @@
 //! socket's inode against `/proc/<pid>/fd` of the processes it can read. A
 //! `TIME_WAIT` socket has inode 0 and no holder. A process whose descriptors it
 //! cannot read, another user's for one, is not reported: its sockets read as
-//! "holder not found".
+//! "holder not found". The walk ends once every wanted socket has a holder, and
+//! stops after `HOLDER_SCAN_BUDGET` with a line saying so.
 //!
 //! The e2e harness reads the same two files for its own failure reports
 //! (`tcp_state_name`, `socket_address` and `sockets_where` in
@@ -228,6 +229,21 @@ fn render_snapshot(
     text
 }
 
+/// How long the walk of `/proc/<pid>/fd` that names holders may run. It runs
+/// while the launch lock is held, so a host with very many processes must not keep
+/// that lock for long.
+#[cfg(any(target_os = "linux", test))]
+const HOLDER_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a walk of `/proc/<pid>/fd` found for the wanted inodes, and whether it
+/// stopped at [`HOLDER_SCAN_BUDGET`] before it had looked everywhere.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct HolderScan {
+    found: BTreeMap<u64, String>,
+    cut_short: bool,
+}
+
 /// The snapshot for `port`, reading the two socket tables through `read_file` and
 /// the holders of the wanted inodes through `holders`.
 ///
@@ -237,7 +253,7 @@ fn render_snapshot(
 #[cfg(any(target_os = "linux", test))]
 fn snapshot_with(
     read_file: &dyn Fn(&str) -> std::io::Result<String>,
-    holders: &dyn Fn(&BTreeSet<u64>) -> BTreeMap<u64, String>,
+    holders: &dyn Fn(&BTreeSet<u64>) -> HolderScan,
     port: u16,
 ) -> String {
     let mut rows = Vec::new();
@@ -263,16 +279,23 @@ fn snapshot_with(
         .collect();
     // A scan of every process's descriptors, so only when a socket has an owner
     // to look for.
-    let found = if wanted.is_empty() {
-        BTreeMap::new()
+    let scan = if wanted.is_empty() {
+        HolderScan::default()
     } else {
         holders(&wanted)
     };
     let mut text = if tables_read == 0 {
         format!("port {port}: no socket table could be read")
     } else {
-        render_snapshot(port, &rows, &|inode| found.get(&inode).cloned())
+        render_snapshot(port, &rows, &|inode| scan.found.get(&inode).cloned())
     };
+    if scan.cut_short {
+        let _ = write!(
+            text,
+            "\n  (the holder scan stopped after {} s, so a holder may be missing)",
+            HOLDER_SCAN_BUDGET.as_secs()
+        );
+    }
     for failure in unread {
         let _ = write!(text, "\n  (could not read {failure})");
     }
@@ -320,11 +343,21 @@ pub fn port_snapshot_log_block(port: u16, moment: &str) -> String {
 ///
 /// `comm` is another process's text and is passed on as it is: the renderer
 /// makes every holder one line ([`one_line`]).
+///
+/// It ends as soon as every wanted inode has a holder, and at [`HOLDER_SCAN_BUDGET`]
+/// with what it has, saying so in [`HolderScan::cut_short`].
 #[cfg(target_os = "linux")]
-fn holders_by_inode(wanted: &BTreeSet<u64>) -> BTreeMap<u64, String> {
-    let mut holders = BTreeMap::new();
+fn holders_by_inode(wanted: &BTreeSet<u64>) -> HolderScan {
+    holders_by_inode_within(wanted, HOLDER_SCAN_BUDGET)
+}
+
+/// [`holders_by_inode`] with the budget given, so a test can use a short one.
+#[cfg(target_os = "linux")]
+fn holders_by_inode_within(wanted: &BTreeSet<u64>, budget: std::time::Duration) -> HolderScan {
+    let started = std::time::Instant::now();
+    let mut scan = HolderScan::default();
     let Ok(procs) = std::fs::read_dir("/proc") else {
-        return holders;
+        return scan;
     };
     for entry in procs.flatten() {
         let name = entry.file_name();
@@ -339,6 +372,10 @@ fn holders_by_inode(wanted: &BTreeSet<u64>) -> BTreeMap<u64, String> {
             continue;
         };
         for fd in fds.flatten() {
+            if started.elapsed() >= budget {
+                scan.cut_short = true;
+                return scan;
+            }
             let Ok(target) = std::fs::read_link(fd.path()) else {
                 continue;
             };
@@ -347,15 +384,19 @@ fn holders_by_inode(wanted: &BTreeSet<u64>) -> BTreeMap<u64, String> {
                 .strip_prefix("socket:[")
                 .and_then(|rest| rest.strip_suffix(']'))
                 .and_then(|inode| inode.parse::<u64>().ok())
-                .filter(|inode| wanted.contains(inode) && !holders.contains_key(inode))
+                .filter(|inode| wanted.contains(inode) && !scan.found.contains_key(inode))
             else {
                 continue;
             };
             let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-            holders.insert(inode, format!("pid={pid} comm={}", comm.trim_end()));
+            scan.found
+                .insert(inode, format!("pid={pid} comm={}", comm.trim_end()));
+            if scan.found.len() == wanted.len() {
+                return scan;
+            }
         }
     }
-    holders
+    scan
 }
 
 #[cfg(test)]
@@ -519,8 +560,8 @@ mod tests {
         );
     }
 
-    fn no_holders(_: &BTreeSet<u64>) -> BTreeMap<u64, String> {
-        BTreeMap::new()
+    fn no_holders(_: &BTreeSet<u64>) -> HolderScan {
+        HolderScan::default()
     }
 
     /// A host whose `tcp` table is [`table`] and which has no `tcp6` one.
@@ -571,14 +612,64 @@ mod tests {
             &only_v4,
             &|wanted| {
                 asked.borrow_mut().extend(wanted.iter().copied());
-                BTreeMap::from([(4242, "pid=7 comm=python3".to_owned())])
+                HolderScan {
+                    found: BTreeMap::from([(4242, "pid=7 comm=python3".to_owned())]),
+                    cut_short: false,
+                }
             },
             11435,
         );
         assert!(text.contains("[pid=7 comm=python3]"), "{text}");
+        assert!(!text.contains("holder scan stopped"), "{text}");
         // The listener's inode and no other: not the TIME_WAIT row's 0, not the
         // other port's 9999.
         assert_eq!(*asked.borrow(), BTreeSet::from([4242]));
+    }
+
+    #[test]
+    fn a_holder_scan_that_stopped_early_says_so_instead_of_reading_as_complete() {
+        let text = snapshot_with(
+            &only_v4,
+            &|_| HolderScan {
+                found: BTreeMap::new(),
+                cut_short: true,
+            },
+            11435,
+        );
+        assert!(
+            text.contains("(the holder scan stopped after 2 s, so a holder may be missing)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("holder not found among the processes this one can read"),
+            "{text}"
+        );
+    }
+
+    /// Against the real kernel: with room to run, the walk names this process as the
+    /// holder of a listener it owns and does not report itself cut short; with none,
+    /// it stops at once and says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_holder_walk_stops_at_its_budget_and_otherwise_finishes() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let table = std::fs::read_to_string("/proc/net/tcp").expect("read /proc/net/tcp");
+        let rows = parse_proc_net_tcp(&table, port);
+        let inode = rows.first().expect("the listener is in the table").inode;
+        let wanted = BTreeSet::from([inode]);
+
+        let scan = holders_by_inode_within(&wanted, std::time::Duration::from_mins(1));
+        assert!(!scan.cut_short);
+        let holder = scan.found.get(&inode).expect("the listener has a holder");
+        assert!(
+            holder.starts_with(&format!("pid={} ", std::process::id())),
+            "{holder}"
+        );
+
+        let scan = holders_by_inode_within(&wanted, std::time::Duration::ZERO);
+        assert!(scan.cut_short);
+        assert!(scan.found.is_empty(), "{:?}", scan.found);
     }
 
     #[test]
