@@ -190,21 +190,25 @@ pub(crate) fn retired_temp_path(destination: &std::path::Path, millis: u128) -> 
     destination.with_file_name(name)
 }
 
-/// A finished run that printed `stdout` and ended as `outcome`, built by hand so a
+/// The one scripted `CommandCapture` the probe test modules build theirs from, so a
+/// change to how a capture is assembled is made once: a finished run of `argv`
+/// that printed `stdout` and `stderr` and ended as `outcome`, built by hand so a
 /// test on any host (the Windows CI job included) can hand a probe an ending
 /// without starting a program. `detail` is the executor's note that output may be
 /// short, which only an exit `0` reports ([`crate::CommandCapture::incomplete_output_note`]).
-pub(crate) fn capture_ending(
+pub(crate) fn scripted_capture(
+    argv: &[&str],
     outcome: crate::command_capture::CommandOutcome,
     stdout: &str,
+    stderr: &str,
     detail: Option<&str>,
 ) -> crate::CommandCapture {
     crate::CommandCapture::from_run(
-        vec!["probe".to_owned()],
+        argv.iter().map(|arg| (*arg).to_owned()).collect(),
         outcome,
         None,
         stdout.as_bytes().to_vec(),
-        Vec::new(),
+        stderr.as_bytes().to_vec(),
         detail.map(str::to_owned),
     )
 }

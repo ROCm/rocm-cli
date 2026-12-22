@@ -1300,30 +1300,6 @@ ctypes.WinDLL = Dll
     }
 }
 
-/// The one scripted `CommandCapture` the probe test modules below build theirs
-/// from, so a change to how a capture is assembled is made once.
-#[cfg(test)]
-mod probe_fixtures {
-    use super::{CommandCapture, CommandOutcome};
-
-    pub(super) fn capture(
-        argv: &[&str],
-        outcome: CommandOutcome,
-        stdout: &str,
-        stderr: &str,
-        detail: Option<&str>,
-    ) -> CommandCapture {
-        CommandCapture::from_run(
-            argv.iter().map(|arg| (*arg).to_owned()).collect(),
-            outcome,
-            None,
-            stdout.as_bytes().to_vec(),
-            stderr.as_bytes().to_vec(),
-            detail.map(str::to_owned),
-        )
-    }
-}
-
 /// The notes a torch probe or a llama.cpp version probe that printed nothing
 /// gets, driven over scripted captures so every way a run can end is reachable
 /// on every host (a real wait failure cannot be provoked, and the Windows job
@@ -1331,10 +1307,11 @@ mod probe_fixtures {
 #[cfg(test)]
 mod empty_probe_note_tests {
     use super::{
-        CommandCapture, CommandOutcome, empty_probe_note, probe_fixtures, record_llama_cpp_probe,
+        CommandCapture, CommandOutcome, empty_probe_note, record_llama_cpp_probe,
         record_pytorch_probe,
     };
     use crate::examine::Examination;
+    use crate::test_support::scripted_capture;
 
     const NOT_STARTED: &str = "The torch probe interpreter could not be started.";
     const TIMED_OUT: &str = "The torch probe timed out.";
@@ -1345,7 +1322,7 @@ mod empty_probe_note_tests {
         "Could not import torch; if PyTorch is in a venv, activate it and re-run inside that venv.";
 
     fn capture(outcome: CommandOutcome, stderr: &str) -> CommandCapture {
-        probe_fixtures::capture(&["python"], outcome, "", stderr, None)
+        scripted_capture(&["python"], outcome, "", stderr, None)
     }
 
     #[test]
@@ -1411,7 +1388,7 @@ mod empty_probe_note_tests {
     }
 
     fn llama_capture(outcome: CommandOutcome, stdout: &str) -> CommandCapture {
-        probe_fixtures::capture(&["llama-cli", "--version"], outcome, stdout, "", None)
+        scripted_capture(&["llama-cli", "--version"], outcome, stdout, "", None)
     }
 
     #[test]
@@ -1466,18 +1443,16 @@ mod empty_probe_note_tests {
 /// interpreter through the real executor.
 #[cfg(test)]
 mod cut_short_probe_tests {
-    use super::{
-        CommandCapture, CommandOutcome, probe_fixtures, record_llama_cpp_probe,
-        record_pytorch_probe,
-    };
+    use super::{CommandCapture, CommandOutcome, record_llama_cpp_probe, record_pytorch_probe};
     use crate::examine::Examination;
+    use crate::test_support::scripted_capture;
 
     const WHOLE_JSON: &str =
         r#"{"ok": true, "version": "2.5.0", "hip": "6.4.0", "arch_list": ["gfx1100"]}"#;
     const STILL_ARRIVING: &str = "output was still arriving when the drain grace ended";
 
     fn capture(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> CommandCapture {
-        probe_fixtures::capture(&["probe"], outcome, stdout, "", detail)
+        scripted_capture(&["probe"], outcome, stdout, "", detail)
     }
 
     fn torch(capture: &CommandCapture) -> Examination {

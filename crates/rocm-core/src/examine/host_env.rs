@@ -61,6 +61,11 @@ fn windows_os_version_with(
 
 /// [`windows_os_version_with`] on a finished run, so a test on any host can hand
 /// it an ending of its choosing.
+///
+/// Unlike the `hipInfo.exe` and PowerShell reads, which use their output only
+/// from a run that exited `0`, this keeps what `cmd` printed after any ending but
+/// a timeout or a failed wait: it did so before the timeout was told apart, and
+/// the tests pin it.
 fn windows_os_version_from(
     e: &mut Examination,
     capture: &CommandCapture,
@@ -2118,7 +2123,7 @@ mod windows_os_version_outcome_tests {
 mod windows_os_version_ending_tests {
     use super::*;
     use crate::command_capture::CommandOutcome;
-    use crate::test_support::capture_ending;
+    use crate::test_support::scripted_capture;
     use std::io::ErrorKind;
     use std::time::Duration;
 
@@ -2133,8 +2138,11 @@ mod windows_os_version_ending_tests {
         detail: Option<&str>,
     ) -> (String, Examination) {
         let mut e = Examination::default();
-        let version =
-            windows_os_version_from(&mut e, &capture_ending(outcome, stdout, detail), LIMIT);
+        let version = windows_os_version_from(
+            &mut e,
+            &scripted_capture(&["probe"], outcome, stdout, "", detail),
+            LIMIT,
+        );
         (version, e)
     }
 

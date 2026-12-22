@@ -218,32 +218,69 @@ fn probe_wsl_distro_with(
     // header the parser fails to recognise is not skipped -- it is taken for a
     // distribution name.
     let (listing, listed) = run_utf16le(program, &["-l", "-q"], list_timeout);
-    if !listing.succeeded() {
-        return Err(if listing.outcome.ran_out_of_time() {
-            format!(
-                "could not list WSL distributions; {}",
-                ended_phrase(WSL_EXE, listing.outcome, list_timeout)
-            )
-        } else {
-            "could not list WSL distributions".to_owned()
-        });
-    }
-    // A list cut short can lack the distribution asked for, or the other one that
-    // makes the only one listed not the only one installed, so the shortfall goes
-    // into the refusal and, where a distribution was chosen for the user, beside
-    // the facts.
-    let list_note = listing.incomplete_output_note();
-    let distros = parse_wsl_distro_list(&listed);
-    let selected = select_wsl_distro(distro, &distros).map_err(|why| match list_note {
-        Some(note) => format!("{why}; the WSL distribution list may be incomplete ({note})"),
-        None => why,
-    })?;
+    let (selected, list_note) =
+        choose_distro_from_listing(distro, &listing, &listed, list_timeout)?;
 
     let capture = run(
         program,
         &["-d", &selected, "--exec", "/bin/sh", "-c", WSL_REMOTE_PROBE],
         inspect_timeout,
     );
+    examination_from_remote_answer(
+        distro,
+        &selected,
+        list_note.as_deref(),
+        &capture,
+        inspect_timeout,
+        || host_driver_fields(crate::detect_local_windows_host_driver()),
+    )
+}
+
+/// Fold a finished `wsl.exe -l -q` run into the distribution to inspect and, where
+/// the listing may be short, the note about it.
+///
+/// A list cut short can lack the distribution asked for, or the other one that
+/// makes the only one listed not the only one installed, so the shortfall goes
+/// into the refusal and, where a distribution was chosen for the user, beside
+/// the facts.
+fn choose_distro_from_listing(
+    distro: Option<&str>,
+    listing: &CommandCapture,
+    listed: &str,
+    timeout: Duration,
+) -> Result<(String, Option<String>), String> {
+    if !listing.succeeded() {
+        return Err(if listing.outcome.ran_out_of_time() {
+            format!(
+                "could not list WSL distributions; {}",
+                ended_phrase(WSL_EXE, listing.outcome, timeout)
+            )
+        } else {
+            "could not list WSL distributions".to_owned()
+        });
+    }
+    let list_note = listing.incomplete_output_note();
+    let distros = parse_wsl_distro_list(listed);
+    let selected = select_wsl_distro(distro, &distros).map_err(|why| match list_note {
+        Some(note) => format!("{why}; the WSL distribution list may be incomplete ({note})"),
+        None => why,
+    })?;
+    Ok((selected, list_note.map(str::to_owned)))
+}
+
+/// Fold a finished `wsl.exe -d <distro> --exec /bin/sh -c <probe>` run into the
+/// examination, or into the refusal when it did not exit `0`.
+///
+/// `host_driver` is asked only once the answer is accepted, because it queries
+/// the Windows host and a refused run has no use for the result.
+fn examination_from_remote_answer(
+    distro: Option<&str>,
+    selected: &str,
+    list_note: Option<&str>,
+    capture: &CommandCapture,
+    inspect_timeout: Duration,
+    host_driver: impl FnOnce() -> (bool, Option<String>),
+) -> Result<Examination, String> {
     if !capture.succeeded() {
         // A run that hit its limit does not say the distribution is stopped: it may
         // have started slowly, or a command in the script may not have finished
@@ -266,8 +303,7 @@ fn probe_wsl_distro_with(
         .filter_map(|line| line.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect();
-    let (host_reachable, host_driver_version) =
-        host_driver_fields(crate::detect_local_windows_host_driver());
+    let (host_reachable, host_driver_version) = host_driver();
 
     let mut e = Examination {
         os_family: "linux".to_owned(),
@@ -284,7 +320,7 @@ fn probe_wsl_distro_with(
     }
     if let Some(why) = capture.incomplete_output_note() {
         e.notes.push(format!(
-            "the answer from '{selected}' may be incomplete ({why}); a fact missing from it reads as absent"
+            "the answer from '{selected}' may be incomplete ({why}); a fact missing from it reads as absent or unknown"
         ));
     }
     let rocminfo = parse_remote_flag(&fields, "rocminfo");
@@ -306,7 +342,12 @@ fn probe_wsl_distro_with(
         // Files, not environment, so the remote script can answer this one.
         librocdxg_beside_runtime: parse_remote_flag(&fields, "librocdxg_beside_runtime"),
         rocminfo,
-        rocm_sees_gpu: rocminfo.then(|| parse_remote_flag(&fields, "rocmgfx")),
+        // `None` when the answer ended before the `rocmgfx` line: a missing line is
+        // not "rocminfo listed no GPU", which `check_wsl_6_host_driver_too_old`
+        // reads as evidence of an old Windows driver.
+        rocm_sees_gpu: rocminfo
+            .then(|| parse_remote_tristate(&fields, "rocmgfx"))
+            .flatten(),
         distro_supported: distro_clears_wsl_floor(&e.distro_id, &e.distro_version),
         // Running on the host, the driver is a local question rather than one
         // that has to cross the interop boundary. It can still go unanswered —
@@ -930,6 +971,8 @@ mod fact_probe_outcome_tests {
     use crate::test_support::{Ending, plant_stand_in};
 
     const LIMIT: Duration = Duration::from_secs(1);
+    // Longer than `LIMIT`, so a call that swaps the two limits names the wrong one.
+    const INSPECT_LIMIT: Duration = Duration::from_secs(2);
     const ROCMINFO_TEXT: &str = "Name: gfx1100";
     const REMOTE_ANSWER: &str = "kernel=5.15.153.1-microsoft-standard-WSL2\ndxg=1\ndxcore=1\nwsllib=1\nlibrocdxg=1\ndids=1\nlibrocdxg_beside_runtime=1\nldconfig=1\nrocminfo=1\nrocmgfx=1\nid=ubuntu\nversion=24.04\n";
 
@@ -981,12 +1024,12 @@ mod fact_probe_outcome_tests {
 
     fn inspect(list: Reply, inspect: Reply) -> Result<Examination, String> {
         let (_dir, program) = plant_wsl(list, inspect);
-        probe_wsl_distro_with(None, &program, LIMIT, LIMIT)
+        probe_wsl_distro_with(None, &program, LIMIT, INSPECT_LIMIT)
     }
 
     fn inspect_named(list: Reply, inspect: Reply, name: &str) -> Result<Examination, String> {
         let (_dir, program) = plant_wsl(list, inspect);
-        probe_wsl_distro_with(Some(name), &program, LIMIT, LIMIT)
+        probe_wsl_distro_with(Some(name), &program, LIMIT, INSPECT_LIMIT)
     }
 
     fn sight(ending: &Ending, text: &str) -> RocminfoSight {
@@ -1080,7 +1123,7 @@ mod fact_probe_outcome_tests {
         let refused = inspect(Reply::Whole, Reply::Hangs).expect_err("refused");
         assert_eq!(
             refused,
-            "could not inspect 'Ubuntu'; wsl.exe timed out after 1 s, so the probe inside the distribution did not finish"
+            "could not inspect 'Ubuntu'; wsl.exe timed out after 2 s, so the probe inside the distribution did not finish"
         );
         assert!(!refused.contains("stopped"), "{refused}");
     }
@@ -1220,14 +1263,17 @@ mod fact_probe_outcome_tests {
 mod rocminfo_ending_tests {
     use super::*;
     use crate::command_capture::CommandOutcome;
-    use crate::test_support::capture_ending;
+    use crate::test_support::scripted_capture;
     use std::io::ErrorKind;
 
     const LIMIT: Duration = Duration::from_secs(1);
     const AGENTS: &str = "Name: gfx1100";
 
     fn sight(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> RocminfoSight {
-        rocminfo_sight_from(&capture_ending(outcome, stdout, detail), LIMIT)
+        rocminfo_sight_from(
+            &scripted_capture(&["probe"], outcome, stdout, "", detail),
+            LIMIT,
+        )
     }
 
     #[test]
@@ -1327,5 +1373,204 @@ mod rocminfo_ending_tests {
         sync_wsl_facts_and_record_sight(&mut e, None);
         assert_eq!(e.rocminfo_status, "missing");
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+}
+
+/// What the two `wsl.exe` reads make of each ending, on hand-built runs, so the
+/// Windows CI job runs them: `wsl.exe` exists only on a Windows host, and the
+/// stand-in tests above need a shell script and run on Unix only.
+#[cfg(test)]
+mod wsl_exe_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+
+    const LIST_LIMIT: Duration = Duration::from_secs(1);
+    const INSPECT_LIMIT: Duration = Duration::from_secs(2);
+    const ANSWER: &str = "kernel=5.15.153.1-microsoft-standard-WSL2\ndxg=1\ndxcore=1\nwsllib=1\nlibrocdxg=1\ndids=1\nlibrocdxg_beside_runtime=1\nldconfig=1\nrocminfo=1\nrocmgfx=1\nid=ubuntu\nversion=24.04\n";
+    const STILL_ARRIVING: &str = "output still arriving";
+
+    fn listing(
+        distro: Option<&str>,
+        outcome: CommandOutcome,
+        detail: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        let listed = if distro.is_some() {
+            "Ubuntu\r\nDebian\r\n"
+        } else {
+            "Ubuntu\r\n"
+        };
+        let capture = scripted_capture(&["wsl.exe"], outcome, "", "", detail);
+        choose_distro_from_listing(distro, &capture, listed, LIST_LIMIT)
+    }
+
+    /// The examination after one `-d` run, and how often the host driver was asked.
+    fn inspection(
+        outcome: CommandOutcome,
+        answer: &str,
+        detail: Option<&str>,
+    ) -> (Result<Examination, String>, usize) {
+        let asked = Cell::new(0);
+        let result = examination_from_remote_answer(
+            None,
+            "Ubuntu",
+            None,
+            &scripted_capture(&["wsl.exe"], outcome, answer, "", detail),
+            INSPECT_LIMIT,
+            || {
+                asked.set(asked.get() + 1);
+                (true, Some("31.0.101".to_owned()))
+            },
+        );
+        (result, asked.get())
+    }
+
+    #[test]
+    fn a_listing_that_ran_out_of_time_is_refused_with_the_limit_it_had() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "wsl.exe timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "wsl.exe could not be waited for",
+            ),
+        ] {
+            assert_eq!(
+                listing(None, outcome, None),
+                Err(format!("could not list WSL distributions; {words}")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listing_that_ended_any_other_way_is_refused_without_a_reason() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            assert_eq!(
+                listing(None, outcome, None),
+                Err("could not list WSL distributions".to_owned()),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_listing_gives_the_first_distribution_and_no_note() {
+        assert_eq!(
+            listing(None, CommandOutcome::Exited(0), None),
+            Ok(("Ubuntu".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn a_listing_with_output_still_arriving_is_used_and_carries_its_note() {
+        assert_eq!(
+            listing(None, CommandOutcome::Exited(0), Some(STILL_ARRIVING)),
+            Ok(("Ubuntu".to_owned(), Some(STILL_ARRIVING.to_owned())))
+        );
+    }
+
+    #[test]
+    fn a_short_listing_that_lacks_the_named_distribution_says_it_may_be_incomplete() {
+        let refused = listing(
+            Some("Fedora"),
+            CommandOutcome::Exited(0),
+            Some(STILL_ARRIVING),
+        )
+        .expect_err("refused");
+        assert_eq!(
+            refused,
+            format!(
+                "no WSL distribution named 'Fedora'; found: Ubuntu, Debian; the WSL distribution list may be incomplete ({STILL_ARRIVING})"
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_that_ran_out_of_time_says_the_probe_did_not_finish_and_not_that_the_distribution_is_stopped()
+     {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "wsl.exe timed out after 2 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "wsl.exe could not be waited for",
+            ),
+        ] {
+            let (refused, asked) = inspection(outcome, ANSWER, None);
+            assert_eq!(
+                refused.expect_err("refused"),
+                format!(
+                    "could not inspect 'Ubuntu'; {words}, so the probe inside the distribution did not finish"
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(asked, 0, "{outcome:?}: a refused run does not ask the host");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_ended_any_other_way_reads_as_a_distribution_that_may_be_stopped() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            let (refused, asked) = inspection(outcome, ANSWER, None);
+            assert_eq!(
+                refused.expect_err("refused"),
+                "could not inspect 'Ubuntu'; the distribution may be stopped or unreachable",
+                "{outcome:?}"
+            );
+            assert_eq!(asked, 0, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_whole_answer_gives_the_examination_and_asks_the_host_once() {
+        let (result, asked) = inspection(CommandOutcome::Exited(0), ANSWER, None);
+        let e = result.expect("examination");
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.wsl.as_ref().map(|w| w.rocm_sees_gpu), Some(Some(true)));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn an_answer_cut_short_before_the_gpu_line_leaves_gpu_visibility_open() {
+        // `rocminfo=1` arrived and `rocmgfx=` did not: reading the missing line as
+        // 0 would make `check_wsl_6_host_driver_too_old` blame the Windows driver.
+        let cut = "kernel=5.15.153.1-microsoft-standard-WSL2\nrocminfo=1\n";
+        let (result, _) = inspection(CommandOutcome::Exited(0), cut, Some(STILL_ARRIVING));
+        let e = result.expect("examination");
+        let wsl = e.wsl.expect("wsl facts");
+        assert!(wsl.rocminfo);
+        assert_eq!(wsl.rocm_sees_gpu, None);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("the answer from 'Ubuntu' may be incomplete")
+                && e.notes[0].ends_with("a fact missing from it reads as absent or unknown"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn a_whole_answer_reads_what_rocminfo_listed() {
+        for (line, sees) in [("rocmgfx=1", Some(true)), ("rocmgfx=0", Some(false))] {
+            let answer = format!("rocminfo=1\n{line}\n");
+            let (result, _) = inspection(CommandOutcome::Exited(0), &answer, None);
+            let wsl = result.expect("examination").wsl.expect("wsl facts");
+            assert_eq!(wsl.rocm_sees_gpu, sees, "{line}");
+        }
+        let (result, _) = inspection(CommandOutcome::Exited(0), "rocminfo=0\nrocmgfx=0\n", None);
+        let wsl = result.expect("examination").wsl.expect("wsl facts");
+        assert_eq!(wsl.rocm_sees_gpu, None, "no rocminfo asks no question");
     }
 }

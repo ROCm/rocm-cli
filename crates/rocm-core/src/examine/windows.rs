@@ -1009,17 +1009,33 @@ mod fact_probe_outcome_tests {
 mod fact_probe_ending_tests {
     use super::*;
     use crate::command_capture::CommandOutcome;
-    use crate::test_support::capture_ending;
+    use crate::test_support::scripted_capture;
     use std::io::ErrorKind;
 
     const LIMIT: Duration = Duration::from_secs(1);
     const RUNTIME_VERSION: &str = "14.29.30133.0";
 
+    /// The examination after one run, holding one AMD GPU the earlier probes could
+    /// not identify and that the run's listing, when it is used, names `gfx1100`.
     fn hipinfo(outcome: CommandOutcome, detail: Option<&str>) -> Examination {
-        let mut e = Examination::default();
+        let mut e = Examination {
+            gpus: vec![Gpu {
+                name: "AMD Radeon (unnamed)".to_owned(),
+                is_amd: true,
+                is_apu: Some(false),
+                ..Gpu::default()
+            }],
+            ..Examination::default()
+        };
         apply_hipinfo_capture(
             &mut e,
-            &capture_ending(outcome, "device#0\n  gcnArchName: gfx1100", detail),
+            &scripted_capture(
+                &["probe"],
+                outcome,
+                "device#0\n  gcnArchName: gfx1100",
+                "",
+                detail,
+            ),
             LIMIT,
         );
         e
@@ -1029,7 +1045,7 @@ mod fact_probe_ending_tests {
         let mut e = Examination::default();
         apply_msvc_version_capture(
             &mut e,
-            &capture_ending(outcome, RUNTIME_VERSION, detail),
+            &scripted_capture(&["probe"], outcome, RUNTIME_VERSION, "", detail),
             LIMIT,
         );
         e
@@ -1076,6 +1092,28 @@ mod fact_probe_ending_tests {
         ] {
             let e = hipinfo(outcome, None);
             assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn hipinfo_names_the_unidentified_gpu_from_a_run_that_exited_zero_whole_or_short() {
+        for detail in [None, Some("output still arriving")] {
+            let e = hipinfo(CommandOutcome::Exited(0), detail);
+            assert_eq!(e.gpus[0].gfx_target, "gfx1100", "{detail:?}");
+        }
+    }
+
+    #[test]
+    fn hipinfo_leaves_the_gpu_unidentified_when_the_run_did_not_exit_zero() {
+        for outcome in [
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            let e = hipinfo(outcome, None);
+            assert_eq!(e.gpus[0].gfx_target, "", "{outcome:?}");
         }
     }
 
