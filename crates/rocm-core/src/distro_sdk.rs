@@ -34,6 +34,7 @@
 
 use crate::probe_exec::{MEDIUM, run, which};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// The dpkg database: one stanza per package, blank-line separated.
 const DPKG_STATUS: &str = "/var/lib/dpkg/status";
@@ -116,13 +117,19 @@ pub(crate) fn detect_distro_sdk_with(
 /// What `rpm` prints for the ROCm Core package, or `None` where there is no `rpm`
 /// or it does not have the package.
 fn query_rpm() -> Option<String> {
-    if !which("rpm") {
+    query_rpm_with("rpm", MEDIUM)
+}
+
+/// [`query_rpm`] with the program and its limit passed in, so a test runs a
+/// stand-in program and a limit it can wait out.
+fn query_rpm_with(program: &str, timeout: Duration) -> Option<String> {
+    if !which(program) {
         return None;
     }
     let capture = run(
-        "rpm",
+        program,
         &["-q", "--qf", RPM_QUERY_FORMAT, RPM_ROCM_CORE],
-        MEDIUM,
+        timeout,
     );
     capture.succeeded().then_some(capture.stdout)
 }
@@ -418,5 +425,66 @@ mod tests {
 
         assert_eq!(detect_distro_sdk_on(false, rpm), None);
         assert!(detect_distro_sdk_on(true, rpm).is_some());
+    }
+}
+
+/// What the `rpm` query makes of each way its program can end, run through the
+/// real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod rpm_query_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+
+    const ANSWER: &str = "rocm-core 7.1.1 Fedora Project";
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn query(ending: &Ending, text: &str) -> Option<String> {
+        let (_dir, program) = plant(ending, text);
+        query_rpm_with(&program, LIMIT)
+    }
+
+    #[test]
+    fn an_rpm_that_is_not_installed_answers_nothing() {
+        assert_eq!(query(&Ending::Missing, ""), None);
+    }
+
+    #[test]
+    fn a_package_rpm_does_not_have_answers_nothing() {
+        // `rpm -q` of a package that is absent prints this and exits 1.
+        let text = "package rocm-core is not installed";
+        assert_eq!(query(&Ending::PrintsThenExits(1), text), None);
+    }
+
+    #[test]
+    fn an_rpm_that_exits_non_zero_answers_nothing() {
+        assert_eq!(query(&Ending::PrintsThenExits(3), ANSWER), None);
+    }
+
+    #[test]
+    fn an_rpm_that_times_out_answers_nothing_even_after_printing() {
+        assert_eq!(query(&Ending::PrintsThenHangs, ANSWER), None);
+    }
+
+    #[test]
+    fn an_rpm_killed_by_a_signal_answers_nothing() {
+        assert_eq!(query(&Ending::Killed, ANSWER), None);
+    }
+
+    #[test]
+    fn an_rpm_that_exits_zero_answers_what_it_printed() {
+        assert_eq!(
+            query(&Ending::PrintsThenExits(0), ANSWER).as_deref(),
+            Some("rocm-core 7.1.1 Fedora Project\n")
+        );
+    }
+
+    #[test]
+    fn an_rpm_that_exits_zero_with_a_writer_left_behind_answers_what_arrived() {
+        assert_eq!(
+            query(&Ending::PrintsThenExitsLeavingAWriter, ANSWER).as_deref(),
+            Some("rocm-core 7.1.1 Fedora Project\n")
+        );
     }
 }
