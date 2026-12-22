@@ -12,10 +12,13 @@
 //! record names; this module holds the rule over its text, so its own `#[test]`s
 //! run (the `e2e` target's step functions are not run by `cargo test`).
 //!
-//! The prefix and the snapshot heading are copies of what `rocm_core::port_sockets`
-//! writes, which this library may not depend on outside its tests (see
-//! `xtask/src/crate_edges.rs`). The tests below build a head from that module's own
-//! output and hold the prefix equal to its constant.
+//! The prefix, the snapshot heading and the texts of the bind options line are
+//! copies of what `rocm_core::port_sockets` and the vLLM adapter write. This
+//! library may not depend on either outside its tests (see
+//! `xtask/src/crate_edges.rs`), and the adapter's text is in no crate a test here
+//! can read. The tests below build the snapshots from `rocm_core`'s own output and
+//! hold the prefix equal to its constant; the bind options line is held by the
+//! cases below and by the adapter's own tests.
 
 /// What every line rocm writes at the head of the log starts with.
 const LINE_PREFIX: &str = "rocm: ";
@@ -23,56 +26,99 @@ const LINE_PREFIX: &str = "rocm: ";
 /// What the first line of a snapshot block starts with.
 const SNAPSHOT_HEADING: &str = "rocm: socket snapshot, ";
 
+/// The two options the bind options line reports on.
+const OPTION_NAMES: [&str; 2] = ["SO_REUSEADDR", "SO_REUSEPORT"];
+
+/// What the bind options line starts with when the probe could not say.
+const PROBE_FAILURES: [&str; 4] = [
+    "rocm: the bind options probe ",
+    "rocm: no python interpreter is recorded",
+    "rocm: vllm is not importable",
+    "rocm: no create_server_socket under",
+];
+
 /// How many lines of the log a failure quotes, each cut to [`QUOTED_LINE_CHARS`].
 const QUOTED_LINES: usize = 12;
 
 /// How many characters of a quoted line a failure keeps.
 const QUOTED_LINE_CHARS: usize = 200;
 
-/// `Ok` when `log` starts with a socket snapshot and holds exactly two before the
-/// first line that is not rocm's own, and why not otherwise.
+/// What the line between the two snapshots says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProbeLine {
+    /// It reports both `SO_REUSEADDR` and `SO_REUSEPORT`.
+    Options,
+    /// It says the probe could not report them, and why.
+    Failed(String),
+}
+
+/// What the bind options line says, or why `log` has no such head.
 ///
-/// The head is the run of lines starting [`LINE_PREFIX`] at the top of the log; a
-/// snapshot the server's own output interrupts does not count.
-pub fn check_port_evidence_head(log: &str) -> Result<(), String> {
+/// The head must hold a snapshot, then a bind options line, then a second
+/// snapshot, all before the first line that is not rocm's own. The head is the run of lines starting [`LINE_PREFIX`] at the top of the log; a
+/// snapshot the server's own output interrupts does not count. A line that names
+/// one of the two options and not the other is not the bind options line.
+pub fn check_port_evidence_head(log: &str) -> Result<ProbeLine, String> {
     let head: Vec<&str> = log
         .lines()
         .take_while(|line| line.starts_with(LINE_PREFIX))
         .collect();
-    let snapshots = head
+    let headings: Vec<usize> = head
         .iter()
-        .filter(|line| line.starts_with(SNAPSHOT_HEADING))
-        .count();
-    if head
-        .first()
-        .is_some_and(|line| line.starts_with(SNAPSHOT_HEADING))
-        && snapshots == 2
-    {
-        return Ok(());
-    }
-    let quoted: Vec<String> = log
-        .lines()
-        .take(QUOTED_LINES)
-        .map(|line| line.chars().take(QUOTED_LINE_CHARS).collect())
+        .enumerate()
+        .filter(|(_, line)| line.starts_with(SNAPSHOT_HEADING))
+        .map(|(index, _)| index)
         .collect();
-    Err(format!(
-        "the log should start with a block of `{LINE_PREFIX}` lines that begins and holds \
-         exactly two `{SNAPSHOT_HEADING}...` snapshots; its head has {} such line(s) and \
-         {snapshots} snapshot(s). First lines:\n{}",
-        head.len(),
-        quoted.join("\n")
-    ))
+    let probe = match headings.as_slice() {
+        [0, second] => second.checked_sub(1).map(|index| head[index]),
+        _ => None,
+    };
+    let verdict = probe.and_then(probe_line);
+    verdict.ok_or_else(|| {
+        let quoted: Vec<String> = log
+            .lines()
+            .take(QUOTED_LINES)
+            .map(|line| line.chars().take(QUOTED_LINE_CHARS).collect())
+            .collect();
+        format!(
+            "the log should start with a block of `{LINE_PREFIX}` lines holding a \
+             `{SNAPSHOT_HEADING}...` snapshot first, a line saying how vLLM binds \
+             (naming {} and {}, or why the probe could not) and a second snapshot; its \
+             head has {} such line(s) and {} snapshot(s). First lines:\n{}",
+            OPTION_NAMES[0],
+            OPTION_NAMES[1],
+            head.len(),
+            headings.len(),
+            quoted.join("\n")
+        )
+    })
+}
+
+/// Which kind of bind options line `line` is, if it is one.
+fn probe_line(line: &str) -> Option<ProbeLine> {
+    if OPTION_NAMES.iter().all(|name| line.contains(name)) {
+        Some(ProbeLine::Options)
+    } else if PROBE_FAILURES.iter().any(|start| line.starts_with(start)) {
+        Some(ProbeLine::Failed(line.to_owned()))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A head built from the producer's own text, the way the adapter writes it.
-    fn written_head() -> String {
-        let block = |moment: &str| rocm_core::port_sockets::port_snapshot_log_block(11_435, moment);
+    const OPTIONS_LINE: &str = "rocm: SO_REUSEADDR set, SO_REUSEPORT not set (vllm 0.1 at /x: create_server_socket in a.py)\n";
+
+    fn block(moment: &str) -> String {
+        rocm_core::port_sockets::port_snapshot_log_block(11_435, moment)
+    }
+
+    /// A head built from the producer's own snapshots, with `middle` between them.
+    fn head_with(middle: &str) -> String {
         format!(
-            "{}rocm: vllm 0.1 (/x): create_server_socket in a.py: SO_REUSEADDR set\n{}",
+            "{}{middle}{}",
             block("after the port lease was released, before the engine spawns"),
             block("just before the vLLM server starts"),
         )
@@ -85,43 +131,101 @@ mod tests {
 
     #[test]
     fn a_head_the_producer_wrote_passes_with_the_servers_output_after_it() {
-        let log = format!("{}INFO server is up\nINFO more\n", written_head());
-        assert_eq!(check_port_evidence_head(&log), Ok(()));
+        let log = format!("{}INFO server is up\nINFO more\n", head_with(OPTIONS_LINE));
+        assert_eq!(check_port_evidence_head(&log), Ok(ProbeLine::Options));
+    }
+
+    #[test]
+    fn a_probe_that_could_not_report_is_told_apart_from_one_that_did() {
+        for failure in [
+            "rocm: no python interpreter is recorded for this vLLM runtime\n",
+            "rocm: the bind options probe printed nothing\n",
+            "rocm: the bind options probe exited with code 3: Traceback\n",
+            "rocm: the bind options probe was ended by a signal: Killed\n",
+            "rocm: the bind options probe did not run: exceeded 10s timeout\n",
+            "rocm: vllm is not importable by this interpreter\n",
+            "rocm: no create_server_socket under vllm/entrypoints (vllm 0.1 at /x)\n",
+        ] {
+            assert_eq!(
+                check_port_evidence_head(&head_with(failure)),
+                Ok(ProbeLine::Failed(failure.trim_end().to_owned())),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_snapshots_with_no_bind_options_line_between_them_fail() {
+        let why = check_port_evidence_head(&head_with("")).expect_err("no probe line");
+        assert!(why.contains("a line saying how vLLM binds"), "{why}");
+        // Some other rocm line between them is not it.
+        assert!(check_port_evidence_head(&head_with("rocm: a note\n")).is_err());
+    }
+
+    #[test]
+    fn a_line_naming_only_one_of_the_options_fails() {
+        assert!(
+            check_port_evidence_head(&head_with("rocm: SO_REUSEADDR set (vllm 0.1 at /x)\n"))
+                .is_err()
+        );
+        assert!(
+            check_port_evidence_head(&head_with("rocm: SO_REUSEPORT not set (vllm 0.1 at /x)\n"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_bind_options_line_must_come_after_the_first_snapshot() {
+        let log = format!(
+            "{OPTIONS_LINE}{}{}INFO server\n",
+            block("first"),
+            block("second")
+        );
+        assert!(check_port_evidence_head(&log).is_err());
     }
 
     #[test]
     fn a_log_that_starts_with_the_servers_own_output_fails() {
-        let log = format!("INFO server is up\n{}", written_head());
+        let log = format!("INFO server is up\n{}", head_with(OPTIONS_LINE));
         assert!(check_port_evidence_head(&log).is_err());
         assert!(check_port_evidence_head("").is_err());
     }
 
     #[test]
     fn one_snapshot_fails() {
-        let block = rocm_core::port_sockets::port_snapshot_log_block(11_435, "only moment");
-        let log = format!("{block}rocm: a probe line\nINFO server\n");
+        let log = format!("{}{OPTIONS_LINE}INFO server\n", block("only moment"));
         let why = check_port_evidence_head(&log).expect_err("one snapshot is not two");
         assert!(why.contains("1 snapshot(s)"), "{why}");
     }
 
     #[test]
     fn a_snapshot_after_the_servers_output_began_does_not_count() {
-        let block = |moment: &str| rocm_core::port_sockets::port_snapshot_log_block(11_435, moment);
-        let log = format!("{}INFO server\n{}", block("first"), block("second"));
+        let log = format!(
+            "{}{OPTIONS_LINE}INFO server\n{}",
+            block("first"),
+            block("second")
+        );
         assert!(check_port_evidence_head(&log).is_err());
     }
 
     #[test]
     fn a_head_that_does_not_begin_with_a_snapshot_fails() {
-        let block = rocm_core::port_sockets::port_snapshot_log_block(11_435, "a moment");
-        let log = format!("rocm: a probe line\n{block}{block}INFO server\n");
+        let log = format!(
+            "{OPTIONS_LINE}{}{}INFO server\n",
+            block("a moment"),
+            block("another")
+        );
         assert!(check_port_evidence_head(&log).is_err());
     }
 
     #[test]
     fn three_snapshots_fail() {
-        let block = rocm_core::port_sockets::port_snapshot_log_block(11_435, "a moment");
-        let log = format!("{block}{block}{block}INFO server\n");
+        let log = format!(
+            "{}{OPTIONS_LINE}{}{}INFO server\n",
+            block("one"),
+            block("two"),
+            block("three")
+        );
         assert!(check_port_evidence_head(&log).is_err());
     }
 

@@ -20,7 +20,7 @@
 use std::path::Path;
 
 use cucumber::then;
-use e2e_cucumber::vllm_port_evidence::check_port_evidence_head;
+use e2e_cucumber::vllm_port_evidence::{ProbeLine, check_port_evidence_head};
 use e2e_cucumber::vllm_server_env::{
     MATH_MODULES, RecordedRuntime, check_loaded_modules, check_managed_env, loaded_modules,
     managed_module_roots, parse_environ, recorded_runtime, sibling_sdk_dirs,
@@ -124,6 +124,13 @@ async fn vllm_log_starts_with_the_port_evidence(world: &mut E2eWorld) {
         .unwrap_or_else(|| panic!("the service record names no log_path:\n{record}"));
     let log = std::fs::read_to_string(log_path)
         .unwrap_or_else(|e| panic!("cannot read the service log {log_path}: {e}"));
-    check_port_evidence_head(&log)
+    let probe = check_port_evidence_head(&log)
         .unwrap_or_else(|why| panic!("the service log {log_path} has no port evidence: {why}"));
+    // On a real runtime the probe has an interpreter and a vLLM to read, so a line
+    // saying it could not report the options is a failure of the evidence too.
+    assert_eq!(
+        probe,
+        ProbeLine::Options,
+        "the service log {log_path} has no bind options line: {probe:?}"
+    );
 }
