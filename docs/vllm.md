@@ -276,22 +276,25 @@ The check has two side effects:
 
 The probe and the upgrade each have a five-minute timeout.
 
-When the install discovered a `flash-attn` build (including the plain wheel
-that replaces a cross-line one), it then checks that the wheel loads. The
-check runs in the runtime's own interpreter, under the environment the server
-is launched with. It imports `flash_attn_2_cuda` and runs a small fp16
-`flash_attn_func` forward on a visible GPU. An import or forward that fails
-fails the install, and the message names the wheel file. The index serves
-`flash-attn` without a ROCm local version, so a rebuild of the same release
-replaces the wheel under the same name; this check is what notices one that no
-longer loads. The same check runs on a repeat `rocm engines install vllm`
-against a runtime on a discovery line that needs no install, so a wheel that
-failed once is not reported as installed on the next run. With no GPU visible, or a torch that does not import, the
-install keeps going with a warning that the wheel was not exercised. The
-check never runs the forward on the CPU. The install warnings also name the
-wheel file, the sha256 the index lists for that file (or why it is
-unavailable), and whether the version carries a ROCm tag. The check pins no
-hash and refuses no wheel.
+When the install discovers a `flash-attn` build (including the plain wheel that
+replaces a cross-line one), it checks that the wheel loads. The check runs in
+the runtime's own interpreter under the same environment the server uses,
+importing `flash_attn_2_cuda` and running a small fp16 `flash_attn_func`
+forward on a visible GPU.
+
+- If the import or forward fails, the install fails and names the wheel file.
+  Because the index serves `flash-attn` without a ROCm local version, a rebuild
+  of the same release replaces the wheel under the same name; this check catches
+  one that no longer loads.
+- The same check runs on a repeat `rocm engines install vllm` against a runtime
+  on a discovery line that needs no install, so a wheel that failed once is not
+  reported as installed on the next run.
+- With no GPU visible, or a `torch` that does not import, the install continues
+  with a warning that the wheel was not exercised. The check never runs the
+  forward on the CPU.
+- Install warnings also name the wheel file, the sha256 the index lists for it
+  (or why it is unavailable), and whether the version carries a ROCm tag. The
+  check pins no hash and refuses no wheel.
 
 `flash-attn` and `amd-aiter` are the exception to the per-package series match
 above. The vLLM wheel declares the exact builds of both that it was built
@@ -548,29 +551,29 @@ a tiny model. ROCm CLI helps in three ways:
   heavily used, `rocm serve` prints a note. The note appears before launch on
   the plain path, or in the post-readiness summary in the default interactive
   mode. For vLLM, the note also points to `--gpu-memory-utilization` as the fix.
-- **Out-of-memory (OOM) failures hint the workaround.** When a startup failure log shows an
-  out-of-memory error, the failure message suggests retrying with a smaller
-  reservation, such as `--gpu-memory-utilization 0.5`, or targeting a less busy
-  GPU with `--gpu <index>`. That wording is for a launch on vLLM's own default
-  reservation. A launch that carried a reservation is told the fraction it had
-  and to go below it. The summary `rocm serve` prints says that `rocm-cli`
-  applied the fraction when it did so itself on a GPU that shares system memory,
-  once, in the note announcing the default, which its out-of-memory note then
-  does not repeat;
-  the vLLM engine's own failure message reads only its argv and cannot tell a
-  default from a chosen value, so it states that the launch ran with the fraction
-  and not who chose it. `rocm diagnose`, which reads a
-  pasted error and not a launch, adds that on such a GPU `rocm serve` already
-  reserves 0.3. It also points to `rocm diagnose --symptom '<the
-  error>'` for the full conditional remediation (busy GPU versus a model that
-  does not fit). "Shows an out-of-memory error" means a line carrying an allocator-shaped
+- **Out-of-memory (OOM) failures hint the workaround.** When a startup failure
+  log shows an out-of-memory error, the failure message suggests retrying with a
+  smaller reservation (such as `--gpu-memory-utilization 0.5`) or targeting a
+  less busy GPU with `--gpu <index>`, and points to
+  `rocm diagnose --symptom '<the error>'` for the full conditional remediation
+  (busy GPU versus a model that does not fit).
+
+  That wording applies to a launch on vLLM's own default reservation. A launch
+  that carried a reservation is told the fraction it had and to go below it.
+  The `rocm serve` summary notes when `rocm-cli` applied the fraction itself on
+  a GPU that shares system memory (once, in the note announcing the default,
+  without repeating it in the OOM note); the vLLM engine's own failure message
+  reads only its argv and cannot tell a default from a chosen value, so it
+  states only the fraction. `rocm diagnose`, which reads a pasted error rather
+  than a launch, adds that on such a GPU `rocm serve` already reserves 0.3.
+
+  "Shows an out-of-memory error" means a line carrying an allocator-shaped
   signature: `HIP out of memory`, `CUDA out of memory`, `hipErrorOutOfMemory`,
   or a `torch.OutOfMemoryError` corroborated by an allocator message. A bare
   `HIP error: out of memory`, a kernel OOM-killer line, or vLLM's generic
-  `EngineCore` wrapper deliberately gets no memory hint: each of those also
-  appears for failures that have nothing to do with memory, and the same
-  threshold governs `rocm diagnose`, so hinting here would contradict the
-  diagnosis there.
+  `EngineCore` wrapper deliberately gets no memory hint: each also appears for
+  unrelated failures, and the same threshold governs `rocm diagnose`, so
+  hinting here would contradict the diagnosis there.
 
   The printed command quotes your actual failing line when it can be rendered as
   one intact single-quoted argument; a line carrying an apostrophe or terminal
@@ -809,21 +812,21 @@ also among the markers that end `rocm serve`'s readiness wait early (see [Fatal 
 so a launch that hits this fault fails with the named line instead of at its timeout.
 
 `rocm diagnose --symptom '<those lines>'` matches `fix-24-vllm-gpu-memory-fault`
-on Linux and WSL. The text must also identify vLLM (the word `vllm`, the
-`EngineCore` process prefix, or `create_kv_cache_views`), because the HSA and
-torch lines on their own are what any ROCm program prints when it faults. Naming
-the engine with `--engine vllm` stands in for that text on this entry, as it does
-on `fix-16-vllm-oom`: you have said the paste is vLLM's, so the fault line alone is
-enough. It does not on `fix-23-vllm-extension-load`. Without `--engine`, the word
-is looked for anywhere in the paste, not on the fault line itself, so a paste that
-mentions vLLM and also holds another program's fault gets the same verdict. The fix
-is print-only: `rocm fix fix-24-vllm-gpu-memory-fault` prints
+on Linux and WSL. Because the HSA and torch lines on their own are what any
+ROCm program prints when it faults, the text must also identify vLLM (the word
+`vllm`, the `EngineCore` process prefix, or `create_kv_cache_views`). Naming
+the engine with `--engine vllm` stands in for that text on this entry (as on
+`fix-16-vllm-oom`, though not on `fix-23-vllm-extension-load`), so the fault
+line alone is enough. Without `--engine`, the word is looked for anywhere in
+the paste, not on the fault line itself, so a paste mentioning vLLM alongside
+another program's fault gets the same verdict.
+
+The fix is print-only: `rocm fix fix-24-vllm-gpu-memory-fault` prints
 `rocm serve <model> --engine vllm --gpu-memory-utilization 0.3` and changes
-nothing. That is a workaround that asks for less memory. On a GPU that shares
-system memory `rocm serve` already applies 0.3 when you chose no value, so there
-the plan also prints a command with a smaller fraction to try. If the engine still
-faults at a small value, the fault is below vLLM, so report it with the runtime
-version and the full log.
+nothing. On a GPU that shares system memory, `rocm serve` already applies 0.3
+when no value is chosen, so the plan also prints a command with a smaller
+fraction to try. If the engine still faults at a small value, the fault is
+below vLLM; report it with the runtime version and the full log.
 
 ## Tool calling
 
