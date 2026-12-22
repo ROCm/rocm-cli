@@ -100,6 +100,45 @@ fn merge_json_state_file_with(
         return Ok(());
     };
     let _lock = FileLock::acquire(json_state_lock_path(path))?;
+    merge_under_lock(path, patch, read, before_publish)
+}
+
+/// [`merge_json_state_file`], but gives up when another holder of the file's lock
+/// has not let go within `timeout`.
+///
+/// For a caller that must not wait on whoever holds the lock: a process that
+/// records something on its way out, and has to exit whether or not the record
+/// could be written. Returns `Ok(true)` when the patch
+/// was merged and `Ok(false)` when the lock could not be taken in time, in which
+/// case the file is untouched.
+///
+/// # Errors
+///
+/// Fails for the reasons [`merge_json_state_file`] does, other than the lock being
+/// held.
+pub fn merge_json_state_file_within(
+    path: &Path,
+    patch: &serde_json::Value,
+    timeout: Duration,
+) -> Result<bool> {
+    let Some(patch) = patch.as_object() else {
+        return Ok(true);
+    };
+    let Some(_lock) = FileLock::try_acquire_within(json_state_lock_path(path), timeout)? else {
+        return Ok(false);
+    };
+    merge_under_lock(path, patch, |path| fs::read(path), || {})?;
+    Ok(true)
+}
+
+/// The read, merge and atomic publish of [`merge_json_state_file`], for a caller
+/// that holds the file's lock.
+fn merge_under_lock(
+    path: &Path,
+    patch: &serde_json::Map<String, serde_json::Value>,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+    before_publish: impl FnOnce(),
+) -> Result<()> {
     let mut object = match read(path) {
         Ok(bytes) => existing_state_object(path, &bytes)?,
         Err(error) if error.kind() == ErrorKind::NotFound => serde_json::Map::new(),
@@ -1609,6 +1648,48 @@ mod tests {
         assert_eq!(
             written,
             serde_json::json!({ "server_pid": 42, "status": "ready" })
+        );
+        Ok(())
+    }
+
+    /// The bounded merge does not wait on a holder that never lets go: it gives up
+    /// after its timeout, leaves the file as it was, and reports that it did not
+    /// write. With the lock free it merges like the unbounded one and releases it.
+    #[test]
+    fn a_bounded_state_file_merge_gives_up_on_a_lock_that_stays_held() -> Result<()> {
+        let dir = json_state_dir("merge-within");
+        let path = dir.join("svc.json");
+        fs::write(&path, br#"{"server_pid": 42}"#)?;
+        let patch = serde_json::json!({ "status": "failed" });
+
+        let free = merge_json_state_file_within(&path, &patch, Duration::from_secs(5))?;
+        let after_free: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let released = !state_lock_is_held(&path);
+
+        fs::write(&path, br#"{"server_pid": 42}"#)?;
+        let holder = FileLock::acquire(json_state_lock_path(&path))?;
+        let started = Instant::now();
+        let held = merge_json_state_file_within(&path, &patch, Duration::from_millis(200))?;
+        let waited = started.elapsed();
+        let after_held: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        drop(holder);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(free, "a free lock is taken and the patch merged");
+        assert!(released, "the lock is released once the merge returns");
+        assert_eq!(
+            after_free,
+            serde_json::json!({ "server_pid": 42, "status": "failed" })
+        );
+        assert!(!held, "a lock that stays held is reported, not waited on");
+        assert!(
+            waited < Duration::from_secs(5),
+            "the wait is bounded by the timeout, not by the holder: {waited:?}"
+        );
+        assert_eq!(
+            after_held,
+            serde_json::json!({ "server_pid": 42 }),
+            "the file is untouched when the lock could not be taken"
         );
         Ok(())
     }

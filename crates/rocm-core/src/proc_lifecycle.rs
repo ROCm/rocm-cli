@@ -1144,7 +1144,7 @@ pub fn process_start_ticks(_pid: u32) -> Option<u64> {
 /// look like a timeout. Detached engine processes are reparented to init and
 /// reaped promptly, so this mainly guards the reaped-by-us and slow-init cases.
 #[cfg(target_os = "linux")]
-fn process_has_exited(pid: u32) -> bool {
+pub(crate) fn process_has_exited(pid: u32) -> bool {
     match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_state_char(&stat) == Some('Z'),
         // No stat file: the process is gone; `process_is_running` handles the
@@ -1158,7 +1158,7 @@ fn process_has_exited(pid: u32) -> bool {
 // arm `const` would give the two platforms different signatures and push
 // `missing_const_for_fn` onto every caller in turn.
 #[allow(clippy::missing_const_for_fn)]
-fn process_has_exited(_pid: u32) -> bool {
+pub(crate) fn process_has_exited(_pid: u32) -> bool {
     false
 }
 

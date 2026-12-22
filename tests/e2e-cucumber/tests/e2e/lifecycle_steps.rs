@@ -2885,7 +2885,7 @@ async fn when_install_pty_without_curl(world: &mut E2eWorld) {
 /// Splits on `:`, so this is Unix-shaped. Every caller sits behind a
 /// `@requires-os:linux` scenario; it compiles on Windows but would not find
 /// anything there.
-fn which_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn which_on_path(name: &str) -> Option<PathBuf> {
     std::env::var("PATH").ok().and_then(|path| {
         path.split(':')
             .map(|dir| Path::new(dir).join(name))
