@@ -84,7 +84,7 @@ Feature: GPU detection and system inspection
   # the guard that keeps it fixed. On WSL2 the same disagreement came from the
   # skipped hardware probes (the machine-readable form said no GPU beside a
   # human report naming a gfx target); `has_amd_gpu` now follows that target
-  # there, so this runs on WSL2 hosts too and is no longer an expected failure.
+  # there, so this runs on WSL2 hosts too.
   @id:examine-both-forms-agree-on-gpu
   Scenario: examine-08 - Both forms of the inspection agree about the GPU
     When the user inspects the system both in full detail and for scripting
@@ -729,12 +729,15 @@ Feature: GPU detection and system inspection
   # inspection must finish well inside that and still list the GPU, so what the
   # tool printed before it exited is still collected. It does not pin the length
   # of the grace: that is the unit tests' (`subprocess_runners_pair`).
+  # The short listing is also a note and not a failure: the inspection says the
+  # PCI list may be incomplete and records no `lspci` failure.
   @id:examine-lspci-leaving-a-background-process-does-not-hold-up-the-inspection @requires-os:linux
   Scenario: examine-48 - A PCI listing tool that leaves a background process behind does not hold up the inspection
     Given a machine whose lspci prints a GPU and leaves a background process holding its output open
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection finishes long before the background process does
     And the inspection lists the GPU that lspci printed
+    And the inspection notes that the PCI list may be incomplete without reporting a failure
 
   # A ROCm wheel ships `librocdxg.so.1` beside `libhsa-runtime64`, but the HSA
   # runtime opens `librocdxg.so`, a name the wheel does not ship, so on WSL2 it
@@ -1543,3 +1546,101 @@ Feature: GPU detection and system inspection
     Given a machine with an AMD GPU this version does not recognize and a working driver
     When the user checks the machine
     Then the report ends by telling the user to run "rocm serve <model>"
+
+  # `rocm examine --check` and the `readiness` object of `--json` are one answer
+  # to "can a model be served here", read from the same decision as the closing
+  # `Next step:` line. The exit code is opt-in: the plain forms keep exiting 0
+  # for a machine that is not ready (examine-117, examine-118), because callers
+  # such as `rocm remote doctor` examine machines that are not ready on purpose.
+  @id:examine-check-fails-for-a-machine-without-a-gpu @requires-os:linux
+  Scenario: examine-113 - A script learns that a machine without a GPU is not ready
+    Given a machine with no AMD GPU
+    When a script checks whether the machine is ready
+    Then the check reports the machine as not ready, distinctly from an error
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-check-fails-for-a-gpu-without-a-rocm-runtime @requires-os:linux
+  Scenario: examine-114 - A machine with a working GPU but no ROCm runtime is not ready
+    Given a machine with a supported AMD GPU and a working driver
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check reports the machine as not ready, distinctly from an error
+    And the machine-readable report says the machine is not ready
+    And the machine-readable report gives the reason "runtime-missing"
+    And the machine-readable report names "rocm install sdk" as the next step
+
+  @id:examine-check-passes-for-a-ready-machine @requires-os:linux
+  Scenario: examine-115 - A machine with a GPU, its driver and a ROCm runtime for that GPU is ready
+    Given a machine with a supported AMD GPU, a working driver and a ROCm runtime installed for that GPU
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check succeeds
+    And the machine-readable report says the machine is ready
+    And the machine-readable report names "rocm serve <model>" as the next step
+
+  @id:examine-check-fails-when-wsl-cannot-reach-the-host-gpu @requires-os:linux
+  Scenario: examine-116 - On WSL, a GPU the Windows host sees but the distro cannot reach is not ready
+    Given a WSL machine whose Windows host has an AMD GPU but whose ROCDXG library is in neither the linker cache nor LD_LIBRARY_PATH
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check reports the machine as not ready, distinctly from an error
+    And the machine-readable report gives the reason "gpu-not-visible"
+    And the machine-readable report names "rocm diagnose" as the next step
+
+  @id:examine-without-check-still-succeeds-when-not-ready @requires-os:linux
+  Scenario: examine-117 - Without the check, a machine that is not ready is still reported without failing
+    Given a machine with no AMD GPU
+    When the user checks the machine
+    Then the short report is printed with a successful exit
+    And the report ends by telling the user to run "rocm diagnose"
+
+  @id:examine-json-without-check-still-succeeds-when-not-ready @requires-os:linux
+  Scenario: examine-118 - The machine-readable report of a machine that is not ready is printed without failing
+    Given a machine with no AMD GPU
+    When the user inspects that machine in machine-readable form
+    Then the machine-readable report is printed with a successful exit
+    And the machine-readable report says the machine is not ready
+
+  @id:examine-check-passes-for-a-gpu-that-only-vulkan-can-use @requires-os:linux
+  Scenario: examine-119 - A GPU with no ROCm build but a working Vulkan driver is ready for the Vulkan engine
+    Given a machine whose GPU has no official support but has a working Vulkan driver
+    When a script checks whether the machine is ready and reads the machine-readable report
+    Then the check succeeds
+    And the machine-readable report says the machine is ready
+    And the machine-readable report names "rocm serve <model> --engine lemonade" as the next step
+
+  # Only the machine-readable report probes a framework, so `--framework` used
+  # to be accepted on the short and full reports and do nothing. Naming one now
+  # needs `--json`, as asking for both reports needs one of them left out
+  # (`examine-82`). Leaving the flag off keeps working in every other scenario
+  # here, and `--framework skip --json` in the ones that inspect a machine for
+  # scripting.
+  @id:examine-refuses-a-framework-choice-without-the-machine-readable-report
+  Scenario: examine-120 - Naming a framework without asking for the machine-readable report is refused
+    When the user names a framework without asking for the machine-readable report
+    Then the command is refused and asking for the machine-readable report as well gives it
+    And naming a framework together with the full report is refused too
+
+  # `lspci` is the one probe that lists a machine's GPUs, and a hung one used to
+  # be recorded as "returned non-zero", an exit it never made. The stand-in
+  # never answers, so the run lasts the probe's own limit (a few seconds), the
+  # inspection must finish well inside the stand-in's 120 s sleep, and it must
+  # name the timeout. A slow `lspci` that exits 0 is
+  # `examine-48`'s, and a hung `rocminfo` on WSL is `examine-122`'s; the native
+  # Linux `rocminfo` and the framework probes have unit tests and no scenario yet.
+  @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-121 - A PCI listing tool that never answers is reported as having timed out
+    Given a machine whose lspci never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for lspci to answer
+    And the inspection reports that lspci timed out and not that it returned non-zero
+
+  # On WSL the examination runs `rocminfo` itself to learn whether the runtime
+  # sees a GPU. A run that hit its limit used to read as "no GPU seen", which the
+  # WSL diagnosis then blames on the Windows host driver, so the stand-in never
+  # answers and the report must leave the question open and say why. The planted
+  # WSL machine is the one `examine-35` uses, and the run lasts the probe's own
+  # limit, which is the same few seconds as `examine-121`'s.
+  @id:examine-wsl-rocminfo-that-never-answers-leaves-gpu-visibility-open @requires-os:linux
+  Scenario: examine-122 - On WSL a rocminfo that never answers leaves the question of GPU visibility open
+    Given a WSL machine whose rocminfo never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for rocminfo to answer
+    And the inspection reports that rocminfo timed out and does not say that no GPU is visible

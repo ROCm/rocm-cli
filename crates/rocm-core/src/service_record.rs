@@ -7,13 +7,10 @@
 //! Identity, endpoint, process-identity (PID + start-ticks for safe stop /
 //! PID-reuse protection), and inference-readiness bookkeeping.
 //!
-//! Used by `apps/rocm` and `apps/rocmd`; `rocm-dash-daemon` also reads this
-//! on-disk format at runtime, through its own `ServiceRecord` mirror struct
-//! in `registry.rs` rather than this type, and the serde test guards that
-//! contract. `rocm-engine-protocol` mentions `ManagedServiceRecord` solely in
-//! a doc comment. `rocm-dash-core` does not depend on `rocm-core` at all;
-//! `rocm-dash-collectors` does since EAI-8457, but only for the shared bounded
-//! `/dev/kfd` probe, and it never reads this on-disk format either.
+//! `rocm-dash-daemon` has its own `ServiceRecord` mirror struct for this on-disk
+//! format in `registry.rs`; its test
+//! `managed_service_record_startup_phase_survives_cross_crate_serde` serializes
+//! this type and reads it back through the mirror.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -58,9 +55,12 @@ pub const INFERENCE_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 /// value for them, where every other optional key is written as `null`.
 ///
 /// `rocm services list --json` prints the records as they serialize, so these are
-/// the keys its `--help` and the README name. The test
+/// the keys `rocm services list --help` names. The test
 /// `keys_omitted_when_unknown_are_exactly_the_ones_the_record_skips` holds this
-/// list equal to the record's `skip_serializing_if` fields.
+/// list equal to the record's `skip_serializing_if` fields, and
+/// `services_json_leaves_out_the_keys_the_help_names` in
+/// `apps/rocm/src/services_text.rs` holds the help's sentence listing them
+/// equal to this list.
 pub const SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN: [&str; 6] = [
     "served_model_id",
     "backend_rocm_version",
@@ -798,9 +798,9 @@ mod tests {
         }
     }
 
-    /// `rocm services list --json` prints the records as they serialize, and its
-    /// `--help` and the README name the keys a record leaves out while it has no
-    /// value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
+    /// `rocm services list --json` prints the records as they serialize, and
+    /// `rocm services list --help` names the keys a record leaves out while it
+    /// has no value for them. Those names are [`SERVICE_RECORD_KEYS_OMITTED_WHEN_UNKNOWN`],
     /// so the list has to be exactly the keys a record with nothing known lacks
     /// compared with one with everything known: a skip rule added or dropped on
     /// the record changes the output and has to change the list with it. The

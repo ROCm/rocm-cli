@@ -4,13 +4,7 @@
 
 //! The TheRock managed-runtime-environment surface.
 //!
-//! `ManagedRuntimeEnvironment`/`FrameworkInterpreter` (and its `InterpreterOrigin`), `active_managed_therock_*`,
-//! `prepend_runtime_paths`, and the registry-manifest probing behind them,
-//! including the managed-SDK probe candidates (`managed_therock_sdk_probe_candidates`,
-//! `TheRockSdkProbeCandidate`) and the library directories a managed runtime keeps.
-//! amd-smi binary resolution (`resolve_amd_smi_binary*`) reads those same
-//! registry records from [`crate::amd_smi`] — a distinct concern that lives
-//! in its own module.
+//! amd-smi binary resolution (`resolve_amd_smi_binary*`) lives in [`crate::amd_smi`].
 
 use crate::gfx_target::normalize_therock_family;
 use crate::{
@@ -835,6 +829,30 @@ mod tests {
     use crate::runtime_python_executable_name;
     use crate::test_support::temp_app_paths;
     use crate::unix_time_millis;
+
+    #[test]
+    fn a_runtime_with_no_recorded_site_packages_still_contributes_its_library_dirs() -> Result<()> {
+        let (scratch, _paths) = temp_app_paths("sdk-library-paths-root-only");
+        let sdk_root = scratch.join("sdk-root");
+        let lib = sdk_root.join("lib");
+        let lib64 = sdk_root.join("lib64");
+        let sysdeps = lib.join("rocm_sysdeps").join("lib");
+        for dir in [&lib, &lib64, &sysdeps] {
+            fs::create_dir_all(dir)?;
+        }
+
+        let mut paths = Vec::new();
+        collect_sdk_library_paths(&sdk_root, &mut paths);
+
+        assert_eq!(
+            paths,
+            vec![lib, lib64, sysdeps],
+            "every library directory under the root that exists is contributed, and `bin`, \
+             which is not on disk, is not"
+        );
+        fs::remove_dir_all(scratch).ok();
+        Ok(())
+    }
 
     #[test]
     fn managed_therock_family_uses_runtime_manifest_not_host_mapping() -> Result<()> {

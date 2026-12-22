@@ -9,7 +9,7 @@
 //! backticked span that starts with `rocm`, so `rocm diagnose --top 3` is held
 //! to the clap tree. The skill also names flags without a command: "`--top N`
 //! limits the text report", "refuse `--json` with an id". Those spans start with
-//! the flag, so that check never sees them, and a flag the CLI renamed or
+//! the flag, not `rocm`, so a flag the CLI renamed or
 //! removed stays in the prose, telling an agent to pass an argument that exits 2.
 //!
 //! This reads `skills/rocm-doctor/reference.md` and `SKILL.md`. In

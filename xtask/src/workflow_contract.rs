@@ -8624,7 +8624,6 @@ exit "$rc"
                 "docs/testing.md",
                 "skills/rocm-cli-assistant/SKILL.md",
                 "MANIFEST.md",
-                "CONTRIBUTING.md",
                 "coverage-floors.toml",
                 "duplicate-helpers.toml",
                 "runtime-deps.toml",
@@ -10866,31 +10865,17 @@ exit "$rc"
     }
 
     /// Extract the version token right after `marker` in `line`, up to the
-    /// next whitespace (trailing sentence punctuation is trimmed too, so a
-    /// doc sentence ending right after the version with no space, e.g.
-    /// `cargo-about@0.9.1.`, doesn't glue the period onto the token). With
-    /// marker `"hawkeye@"`, `cargo install hawkeye@7.0.0 --locked` yields
-    /// `7.0.0`.
+    /// next whitespace. With marker `"cargo-about@"`,
+    /// `cargo install cargo-about@0.9.1 --locked` yields `0.9.1`.
     ///
-    /// `strip_comments` must be true only for YAML lines: there, a pin
-    /// mentioned only inside a trailing `# ...` comment must not satisfy a
-    /// check meant for the real line beside it. It must be false for
-    /// Markdown prose, where `strip_comment`'s `" #"` delimiter also matches
-    /// an issue reference (`see #474, install hawkeye@7.0.1`) that is not a
-    /// comment at all — stripping there would silently drop that line's pin
-    /// from the check, which is the exact stale-duplicate case this helper
-    /// exists to catch. Compared for exact equality (not `contains`) so
-    /// neither a stale duplicate pin nor a version sharing a prefix
-    /// (`0.9.10` satisfying a check for `0.9.1`) can false-pass.
-    fn pin_token<'a>(line: &'a str, marker: &str, strip_comments: bool) -> Option<&'a str> {
-        let line = if strip_comments {
-            strip_comment(line)
-        } else {
-            line
-        };
-        let (_, rest) = line.split_once(marker)?;
-        let token = rest.split_whitespace().next().unwrap_or(rest);
-        Some(token.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']))
+    /// A pin mentioned only inside a trailing `# ...` comment must not satisfy
+    /// a check meant for the real line beside it, so the comment is stripped
+    /// first. Compared for exact equality (not `contains`) so neither a stale
+    /// duplicate pin nor a version sharing a prefix (`0.9.10` satisfying a
+    /// check for `0.9.1`) can false-pass.
+    fn pin_token<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+        let (_, rest) = strip_comment(line).split_once(marker)?;
+        Some(rest.split_whitespace().next().unwrap_or(rest))
     }
 
     /// Every `marker` occurrence on its own line — not just the first line
@@ -10898,17 +10883,10 @@ exit "$rc"
     /// behind by a previous bump must not go unnoticed. (`pin_token` itself
     /// only reads the first occurrence within a single line; today's pins
     /// are each one per line, so this doesn't miss anything in practice.)
-    ///
-    /// Comment-stripping (see `pin_token`'s doc) is scoped by `path`'s
-    /// extension: on for `.yml`/`.yaml`, off for everything else (our
-    /// Markdown callers).
     fn assert_pins_match(marker: &str, expected: &str, path: &Path, text: &str) {
-        let strip_comments = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"));
         let mut found = false;
         for line in text.lines() {
-            let Some(token) = pin_token(line, marker, strip_comments) else {
+            let Some(token) = pin_token(line, marker) else {
                 continue;
             };
             found = true;
@@ -10927,98 +10905,38 @@ exit "$rc"
         );
     }
 
-    /// The hawkeye and cargo-about versions pinned across CI, CONTRIBUTING.md
-    /// and (for cargo-about) MANIFEST.md must never drift from each other: a
-    /// mismatch lets a contributor's local tool accept or reject something CI
-    /// disagrees with, silently leaving CI as the only real gate.
+    /// The cargo-about version `ci.yml` and `dependabot-manifests.yml` install
+    /// must match the `ABOUT_VERSION` constant in `tpn.rs`, which is what
+    /// `cargo xtask tpn` itself builds against: a mismatch lets CI install a
+    /// cargo-about that `tpn --check` does not enforce, or the reverse.
     ///
-    /// hawkeye's canonical version lives in `ci.yml`'s `license-headers`
-    /// job's `env:` mapping, read with the extractors this file already has
-    /// fixture tests for (`job_block`, `job_mapping`) rather than duplicated
-    /// into a constant — scoped to that one job so a nested step `env` or an
-    /// unrelated job can't leak in. A bump needs three edits: this test
-    /// guards two of them (ci.yml's `HAWKEYE_VERSION` and CONTRIBUTING.md);
-    /// the third, `HAWKEYE_SHA256` right beside it in ci.yml, is not guarded
-    /// here — see the comment at its definition. cargo-about's canonical
-    /// version is the `ABOUT_VERSION` constant in `tpn.rs`, which is what
-    /// `cargo xtask tpn` itself builds against. A cargo-about bump needs
-    /// seven edits across five files: `ABOUT_VERSION` itself, plus six
-    /// mirror pins — the four `cargo-about@` install lines (CONTRIBUTING.md,
-    /// MANIFEST.md, ci.yml, dependabot-manifests.yml) and the two
-    /// `${{ runner.os }}-cargo-about-<version>` cache keys in ci.yml and
-    /// dependabot-manifests.yml — and this test guards all six mirrors
+    /// A cargo-about bump needs five edits across three files: `ABOUT_VERSION`
+    /// itself, plus four mirror pins — the two `cargo-about@` install lines
+    /// and the two `cargo-about-<version>` cache keys (for example
+    /// `${{ runner.os }}-ubuntu-24.04-cargo-about-0.9.1`) in ci.yml and
+    /// dependabot-manifests.yml — and this test guards all four mirrors
     /// against the `ABOUT_VERSION` canonical: the cache keys use a `-`
-    /// instead of `@`, so they need their own marker row rather than the
-    /// `cargo-about@` one. A forgotten cache-key bump would otherwise
-    /// cache-hit the OLD binary while `tpn --check` enforces the NEW
-    /// version, failing loudly but in a confusing place.
+    /// instead of `@`, so the loop below checks each workflow for both
+    /// markers. A forgotten cache-key bump would otherwise cache-hit the OLD
+    /// binary while `tpn --check` enforces the NEW version, failing loudly but
+    /// in a confusing place.
     ///
-    /// One table, one check: a new pinned tool, or a new file that mentions
-    /// an existing one, costs a row here rather than another ~30-line test.
+    /// One loop, one check: a new file that mentions cargo-about is added to
+    /// the `workflows` array below rather than getting another ~30-line test.
     #[test]
-    fn pinned_tool_versions_match_across_docs_and_workflows() {
-        let ci = read_workflow("ci.yml");
-        let hawkeye_env = job_mapping(job_block(&ci, "license-headers"), "env");
-        let hawkeye_installed = hawkeye_env
-            .get("HAWKEYE_VERSION")
-            .unwrap_or_else(|| panic!("license-headers job has no HAWKEYE_VERSION entry"));
-        // ci.yml's env var is `v`-prefixed (`v7.0.0`); CONTRIBUTING.md's prose
-        // is not (`hawkeye@7.0.0`).
-        let hawkeye_version = hawkeye_installed
-            .strip_prefix('v')
-            .unwrap_or_else(|| panic!("HAWKEYE_VERSION `{hawkeye_installed}` must be `v`-prefixed"))
-            .to_owned();
-        let about_version = crate::tpn::ABOUT_VERSION.to_owned();
-
+    fn cargo_about_pins_in_workflows_match_tpn_about_version() {
+        let about_version = crate::tpn::ABOUT_VERSION;
         let root = repo_root();
-        let read = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
-        };
-        // Each file below is read once here rather than once per table row
-        // that names it: CONTRIBUTING.md and dependabot-manifests.yml each
-        // appear in two rows, and ci.yml appears in a row on top of the read
-        // already done above for HAWKEYE_VERSION.
-        let contributing = read("CONTRIBUTING.md");
-        let manifest = read("MANIFEST.md");
-        let dependabot = read(".github/workflows/dependabot-manifests.yml");
-        let file_text = |rel: &str| -> &str {
-            match rel {
-                "CONTRIBUTING.md" => &contributing,
-                "MANIFEST.md" => &manifest,
-                ".github/workflows/ci.yml" => &ci,
-                ".github/workflows/dependabot-manifests.yml" => &dependabot,
-                other => panic!(
-                    "pinned_tool_versions_match_across_docs_and_workflows: unexpected file `{other}`"
-                ),
-            }
-        };
-
-        let table: [(&str, String, &[&str]); 3] = [
-            ("hawkeye@", hawkeye_version, &["CONTRIBUTING.md"]),
-            (
-                "cargo-about@",
-                about_version.clone(),
-                &[
-                    "CONTRIBUTING.md",
-                    "MANIFEST.md",
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
-            (
-                "cargo-about-",
-                about_version,
-                &[
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/dependabot-manifests.yml",
-                ],
-            ),
+        let ci = read_workflow("ci.yml");
+        let dependabot = read_workflow("dependabot-manifests.yml");
+        let workflows: [(&str, &str); 2] = [
+            (".github/workflows/ci.yml", &ci),
+            (".github/workflows/dependabot-manifests.yml", &dependabot),
         ];
 
-        for (marker, expected, files) in table {
-            for file in files {
-                assert_pins_match(marker, &expected, &root.join(file), file_text(file));
+        for marker in ["cargo-about@", "cargo-about-"] {
+            for (file, text) in workflows {
+                assert_pins_match(marker, about_version, &root.join(file), text);
             }
         }
     }
@@ -11134,6 +11052,218 @@ exit "$rc"
         block.lines().any(|line| strip_comment(line).contains(word))
     }
 
+    /// The hooks that only read the tree. Only these may share a `priority`, which
+    /// makes prek run them at the same time; a hook missing from this list is
+    /// treated as one that writes, so it needs a priority of its own.
+    const READ_ONLY_HOOKS: &[&str] = &[
+        "check-yaml",
+        "check-merge-conflict",
+        "shellcheck",
+        "commit-signing-configured",
+        "verify-commits",
+        "license-headers",
+        "lychee",
+        "cargo-fmt",
+        "powershell-script-analyzer",
+        "cargo-module-size",
+        "cargo-duplicate-helpers",
+    ];
+
+    /// The hooks that rewrite source files. Each runs before every read-only
+    /// hook, so a check sees the file as the fixer left it, as it did when the
+    /// hooks ran one after another in file order.
+    const SOURCE_REWRITING_HOOKS: &[&str] = &[
+        "trailing-whitespace",
+        "end-of-file-fixer",
+        "mixed-line-ending",
+        "ruff-check",
+        "ruff-format",
+    ];
+
+    /// Every hook id in `.pre-commit-config.yaml`, in file order.
+    fn hook_ids(config: &str) -> Vec<&str> {
+        config
+            .lines()
+            .filter_map(|line| strip_comment(line).trim().strip_prefix("- id:"))
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The `priority:` a hook's block sets, or `None` when it sets none.
+    fn hook_priority(config: &str, id: &str) -> Option<u32> {
+        hook_block(config, id).lines().find_map(|line| {
+            let value = strip_comment(line).trim().strip_prefix("priority:")?;
+            Some(value.trim().parse().unwrap_or_else(|_| {
+                panic!("hook `{id}`'s `priority:` is not a non-negative integer: {value}")
+            }))
+        })
+    }
+
+    /// prek gives a hook with no `priority` its position in the file, which would
+    /// interleave with the numbers the others set, and it runs hooks that share a
+    /// priority at the same time. So every hook sets one, and a hook shares its
+    /// priority only with hooks that never write to the tree: a hook that
+    /// rewrites a file while another reads it makes the second one's answer
+    /// depend on timing, and prek cannot say which hook of a group changed a
+    /// file. Source-rewriting hooks also have to come before the read-only
+    /// ones, or a check would judge the file as it was before the fixer ran.
+    #[test]
+    fn every_hook_sets_a_priority_and_only_read_only_hooks_share_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let ids = hook_ids(&config);
+        assert!(!ids.is_empty(), "no hook ids were found in the config");
+        let hook_indent = config
+            .lines()
+            .find(|line| strip_comment(line).trim().starts_with("- id:"))
+            .map(indent_of)
+            .expect("a hook id was found above");
+        let items = config
+            .lines()
+            .filter(|line| {
+                indent_of(line) == hook_indent && strip_comment(line).trim().starts_with("- ")
+            })
+            .count();
+        assert_eq!(
+            items,
+            ids.len(),
+            "a hook item does not start with `- id:`, so this test cannot see its id or \
+             priority; write the id first"
+        );
+        for listed in READ_ONLY_HOOKS.iter().chain(SOURCE_REWRITING_HOOKS) {
+            assert!(
+                ids.contains(listed),
+                "`{listed}` is listed in this test but is not a hook in \
+                 .pre-commit-config.yaml; it was renamed or removed, so update the list"
+            );
+        }
+
+        let mut by_priority = std::collections::BTreeMap::<u32, Vec<&str>>::new();
+        for id in &ids {
+            let priority = hook_priority(&config, id).unwrap_or_else(|| {
+                panic!(
+                    "hook `{id}` sets no `priority:`; without one prek uses the hook's position \
+                     in the file, which interleaves with the explicit numbers"
+                )
+            });
+            by_priority.entry(priority).or_default().push(id);
+        }
+        for (priority, group) in &by_priority {
+            if group.len() < 2 {
+                continue;
+            }
+            for id in group {
+                assert!(
+                    READ_ONLY_HOOKS.contains(id),
+                    "hook `{id}` shares priority {priority} with {group:?}, so prek would run \
+                     it at the same time as them, but it is not in READ_ONLY_HOOKS. Give it a \
+                     priority of its own, or add it to the list if it never writes to the tree"
+                );
+            }
+        }
+
+        let first_read_only = READ_ONLY_HOOKS
+            .iter()
+            .map(|id| hook_priority(&config, id).expect("checked above"))
+            .min()
+            .expect("READ_ONLY_HOOKS is not empty");
+        for id in SOURCE_REWRITING_HOOKS {
+            let priority = hook_priority(&config, id).expect("checked above");
+            assert!(
+                priority < first_read_only,
+                "source-rewriting hook `{id}` has priority {priority}, which is not before \
+                 the first read-only hook ({first_read_only}), so a check could read a file \
+                 before the fixer has rewritten it"
+            );
+        }
+    }
+
+    /// The command a hook's `entry:` runs when it starts with `launcher` (for
+    /// example `cargo hooks`), and `None` when it uses another launcher.
+    fn hook_entry_command(block: &str, launcher: &str) -> Option<String> {
+        let entry = block
+            .lines()
+            .find_map(|line| strip_comment(line).trim().strip_prefix("entry:"))?
+            .trim();
+        let rest = entry.strip_prefix(launcher)?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.split_whitespace().next()?.to_owned())
+    }
+
+    /// A hook that runs a command `xtask-hooks` offers runs it through `cargo
+    /// hooks`. `cargo xtask` would do the same work but links `rocm-core`, so a
+    /// change there, or to an `xtask` file the command never reads, rebuilds the
+    /// release `xtask` before the hook can start, which took minutes. A hook
+    /// whose command only the full binary has (`catalog`, `pre-push-check`)
+    /// keeps `cargo xtask`.
+    #[test]
+    fn hooks_run_the_commands_both_binaries_share_through_the_slim_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let names = crate::hook_commands::command_names();
+        assert!(
+            names.iter().any(|name| name == "check-module-size"),
+            "the shared commands were not read from `HookCommand`: {names:?}"
+        );
+        let mut through_slim = 0;
+        for id in hook_ids(&config) {
+            let block = hook_block(&config, id);
+            if let Some(command) = hook_entry_command(block, "cargo xtask") {
+                assert!(
+                    !names.contains(&command),
+                    "hook `{id}` runs `cargo xtask {command}`, which `cargo hooks` also \
+                     offers: run it as `cargo hooks {command}`, so that a change to `rocm-core` \
+                     does not rebuild the release `xtask` before the hook can start"
+                );
+            }
+            if let Some(command) = hook_entry_command(block, "cargo hooks") {
+                assert!(
+                    names.contains(&command),
+                    "hook `{id}` runs `cargo hooks {command}`, which is not one of the \
+                     commands `xtask-hooks` has: {names:?}"
+                );
+                through_slim += 1;
+            }
+        }
+        assert!(
+            through_slim > 0,
+            "no hook runs `cargo hooks`, so every hook still builds the full `xtask`"
+        );
+    }
+
+    /// Not linking `rocm-core` is what the `xtask-hooks` binary is for: a change
+    /// there would otherwise rebuild the release binary before the first hook can
+    /// run. `rocm-core` is linked only when the `full` feature turns it on, so it
+    /// has to stay an optional dependency that `full` names.
+    #[test]
+    fn rocm_core_is_linked_into_xtask_only_by_the_full_feature() {
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("xtask/Cargo.toml"))
+            .expect("reading xtask/Cargo.toml")
+            .parse()
+            .expect("xtask/Cargo.toml is TOML");
+        let optional = manifest["dependencies"]["rocm-core"]
+            .get("optional")
+            .and_then(toml::Value::as_bool);
+        assert_eq!(
+            optional,
+            Some(true),
+            "`rocm-core` must be `optional = true` in xtask/Cargo.toml, or every `cargo hooks` \
+             run rebuilds it"
+        );
+        let full = manifest["features"]["full"]
+            .as_array()
+            .expect("xtask/Cargo.toml defines a `full` feature");
+        assert!(
+            full.iter()
+                .any(|entry| entry.as_str() == Some("dep:rocm-core")),
+            "the `full` feature must turn `rocm-core` on, or `cargo xtask` cannot use it"
+        );
+    }
+
     /// Regression guard: the `license-headers` hook once had a `types_or`
     /// filter (`types_or: [rust, python, shell]`) that let a
     /// `licenserc.toml`- or Markdown-only commit skip it entirely, while
@@ -11225,69 +11355,6 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-architecture-doc` is only a gate if all three places
-    /// that can fail a change actually run it: the pre-commit hook, the pre-push
-    /// hook (which reads the working tree, so it catches a commit made with
-    /// `--no-verify` only when the tree is clean) and a `rust`-gated
-    /// step in the `clippy` CI job. The hook must also see every commit: the
-    /// answer depends on the whole tree, so a `files:` filter would let a
-    /// delete-only or doc-only commit skip it. CI's `rust` path filter must
-    /// include the doc itself, because deleting an entry changes the answer
-    /// though no `*.rs` file moved.
-    #[test]
-    fn architecture_doc_check_runs_in_hooks_and_ci() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "architecture-doc");
-        assert!(
-            hook_block_sets(block, "entry: cargo xtask check-architecture-doc"),
-            "architecture-doc hook must run `cargo xtask check-architecture-doc`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "stages: [pre-commit, pre-push]"),
-            "architecture-doc hook must run at both pre-commit and pre-push:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "always_run: true"),
-            "architecture-doc hook must set `always_run: true`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "pass_filenames: false"),
-            "architecture-doc hook must set `pass_filenames: false`:\n{block}"
-        );
-        for filter_key in ["types:", "types_or:", "files:", "exclude:"] {
-            assert!(
-                !block.contains(filter_key),
-                "architecture-doc hook must not have a file filter (`{filter_key}`): the check \
-                 reads the whole tree, so narrowing it would let a commit skip it:\n{block}"
-            );
-        }
-
-        let ci = read_workflow("ci.yml");
-        let command = "run: cargo xtask check-architecture-doc";
-        let at = ci
-            .find(command)
-            .unwrap_or_else(|| panic!("ci.yml must run `{command}`"));
-        let gate = ci[..at]
-            .lines()
-            .rev()
-            .take(2)
-            .any(|line| line.trim() == "if: needs.changes.outputs.rust == 'true'");
-        assert!(
-            gate,
-            "the `{command}` step must be gated on `needs.changes.outputs.rust == 'true'`, \
-             like the other xtask checks in the clippy job"
-        );
-
-        let filters = paths_filters(&read_classify_action());
-        assert!(
-            filter_matches(paths_filter(&filters, "rust"), "docs/architecture.md"),
-            "the `rust` path filter must include docs/architecture.md, so a doc-only edit \
-             re-runs `{command}`"
-        );
-    }
-
     /// The `cargo-module-size` hook is the local mirror of the module-size step in
     /// the `clippy` CI job, and it only stops a commit if it runs the strict
     /// command itself: the `check-module-size-advisory` wrapper it used to run
@@ -11303,8 +11370,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-module-size");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-module-size"),
-            "cargo-module-size hook must run exactly `cargo xtask check-module-size`, which \
+            hook_block_sets(block, "entry: cargo hooks check-module-size"),
+            "cargo-module-size hook must run exactly `cargo hooks check-module-size`, which \
              exits non-zero on an offender; a wrapper that always succeeds cannot stop a \
              commit:\n{block}"
         );
@@ -11341,8 +11408,8 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
-    /// hook and the `clippy` job's step both run the strict command. The check
+    /// `check-duplicate-helpers` only stops a copy if the pre-commit hook and
+    /// the `clippy` job's step both run the strict command. The check
     /// takes no file arguments, so the hook sets `pass_filenames: false`, and
     /// `files:` alone decides when it fires: the Rust sources, and the baseline
     /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
@@ -11355,8 +11422,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-duplicate-helpers");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
-            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+            hook_block_sets(block, "entry: cargo hooks check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo hooks check-duplicate-helpers`, \
              which exits non-zero on a new or stale group:\n{block}"
         );
         for (flag, why) in [
@@ -11809,47 +11876,23 @@ exit "$rc"
     #[test]
     fn pin_token_rejects_prefixes_and_comment_only_mentions() {
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.1 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.1 --locked", "cargo-about@"),
             Some("0.9.1")
         );
         // A version sharing a prefix must not compare equal to the one it shares
         // a prefix with — `contains` would wrongly let this satisfy `"0.9.1"`.
         assert_eq!(
-            pin_token(
-                "cargo install cargo-about@0.9.10 --locked",
-                "cargo-about@",
-                true
-            ),
+            pin_token("cargo install cargo-about@0.9.10 --locked", "cargo-about@"),
             Some("0.9.10")
         );
         // A pin mentioned only after a trailing ` #` comment (the real line
-        // changed to something else) must not be seen, when comment-stripping
-        // is on (the YAML case).
+        // changed to something else) must not be seen.
         assert_eq!(
             pin_token(
                 "cargo install cargo-about --version 0.9.0  # was cargo-about@0.9.1",
                 "cargo-about@",
-                true,
             ),
             None
-        );
-        // Prose that ends the sentence right after the version, with no
-        // separating whitespace, must not glue the punctuation onto the token.
-        assert_eq!(
-            pin_token("pinned to cargo-about@0.9.1.", "cargo-about@", true),
-            Some("0.9.1")
-        );
-        // With comment-stripping off (the Markdown case), an issue reference
-        // like `#474` must not be mistaken for a `# ...` comment that hides the
-        // real pin after it — the exact shape CONTRIBUTING.md/MANIFEST.md prose
-        // can take.
-        assert_eq!(
-            pin_token("see #474, install hawkeye@7.0.1", "hawkeye@", false),
-            Some("7.0.1")
         );
     }
 

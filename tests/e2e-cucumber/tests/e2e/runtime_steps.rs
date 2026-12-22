@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `runtime_setup.feature`.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;
@@ -274,6 +276,98 @@ async fn user_reinstalls_sdk_with_yes(world: &mut E2eWorld) {
     world.cli_output = Some(stdout);
 }
 
+#[when("the user reinstalls the SDK with --yes and asks for its details")]
+async fn user_reinstalls_sdk_with_yes_and_details(world: &mut E2eWorld) {
+    let stdout = crate::run_rocm_ok(world, &["install", "sdk", "--yes", "--verbose"]);
+    world.cli_output = Some(stdout);
+}
+
+/// The line a finished install ends with, split into the version and the target
+/// it names, and the line after it, which names the next step.
+///
+/// The claim is checked against the runtime the install registered: the version
+/// and target it names are the ones `rocm runtimes list` shows for the runtime
+/// that is active. A summary that only had the right shape would pass a runtime
+/// that was never activated.
+#[then("the install ends by naming what was installed as the active runtime and what to run next")]
+async fn assert_install_ends_with_the_summary(world: &mut E2eWorld) {
+    let output = world.cli_output.clone().expect("no install output");
+    let lines: Vec<&str> = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let [.., installed, next] = lines.as_slice() else {
+        panic!("the install printed too little to end with a summary:\n{output}");
+    };
+    let named = installed
+        .strip_prefix("Installed ROCm SDK ")
+        .and_then(|rest| rest.strip_suffix(" (now the active runtime)."))
+        .unwrap_or_else(|| panic!("the install does not end with its summary:\n{output}"));
+    let (version, target) = named
+        .rsplit_once(" for ")
+        .unwrap_or_else(|| panic!("the summary names no target: `{installed}`"));
+    assert!(
+        next.starts_with("  next step: run `rocm help`"),
+        "the install's last line is not the next step:\n{output}"
+    );
+
+    let key = active_runtime_key(world)
+        .unwrap_or_else(|| panic!("the install said it is active, but none is:\n{output}"));
+    let (runtimes, _, _) = crate::run_rocm(world, &["runtimes", "list"]);
+    let row = runtimes
+        .lines()
+        .find(|line| line.contains(&format!("{key} runtime_id=")))
+        .unwrap_or_else(|| panic!("`runtimes list` has no row for {key}:\n{runtimes}"));
+    assert!(
+        row.contains(&format!("version={version} ")) && row.contains(&format!("family={target} ")),
+        "the summary names `{version}` for `{target}`, which is not what is active:\n{row}"
+    );
+}
+
+/// What a default install leaves out: the plan and the folders it wrote. These
+/// are the lines the install prints, and a default install keeps only its summary
+/// and any notice about what it did to the machine.
+#[then("the install output leaves out the package plan")]
+async fn assert_install_output_leaves_out_the_plan(world: &mut E2eWorld) {
+    let output = world.cli_output.as_deref().expect("no install output");
+    // The plan block opens with this line, so a plan line that is none of the
+    // fields below still shows up as the block itself.
+    assert!(
+        !output.lines().any(|line| line.trim() == "sdk install"),
+        "a default install printed the plan block:\n{output}"
+    );
+    for detail in [
+        "canonical_source:",
+        "target_family:",
+        "device_target:",
+        "index_url:",
+        "runtime_key:",
+        "python_launcher:",
+        "python_wheel_tag:",
+        "package_specs:",
+        "package_policy:",
+        "python_executable:",
+        "site_packages:",
+        "manifest:",
+    ] {
+        assert!(
+            !output.contains(detail),
+            "a default install printed `{detail}`:\n{output}"
+        );
+    }
+}
+
+#[then("the install output carries the package plan and the folders it wrote")]
+async fn assert_install_output_carries_the_plan(world: &mut E2eWorld) {
+    let output = world.cli_output.as_deref().expect("no install output");
+    for detail in ["package_specs:", "python_executable:", "manifest:"] {
+        assert!(
+            output.contains(detail),
+            "`--verbose` left out `{detail}`:\n{output}"
+        );
+    }
+}
+
 /// TheRock GPU targets this step may ask for, in preference order, each paired
 /// with the package family it resolves to. The install reads the newest layout,
 /// which picks its device payload by exact arch and refuses a grouped family
@@ -384,43 +478,53 @@ fn torch_alignment_lines(output: &str) -> Vec<&str> {
 /// The vLLM requirement the verdicts are judged against, asked of the runtime only
 /// when a `not_applicable` line makes it matter. Every other verdict is decided by
 /// its own text, so a probe that cannot run is never reported as an alignment result.
-fn engine_requirement_for(lines: &[&str], output: &str) -> EngineTorchRequirement {
+fn engine_requirement_for(lines: &[&str], world: &E2eWorld) -> EngineTorchRequirement {
     if lines.iter().any(|line| line.starts_with("not_applicable")) {
-        engine_torch_requirement(output)
+        engine_torch_requirement(world)
     } else {
         EngineTorchRequirement::Declared
     }
 }
 
-/// What the runtime's interpreter printed for `args`, where `output` is an install's
-/// output naming its `python_executable`.
+/// What the active runtime's interpreter printed for `args`.
 ///
-/// Runs under the probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2 minutes by default)
-/// through `interpreter_output`, so a hung interpreter fails the step with a named
-/// reason instead of stalling every later scenario on the GPU lane, which runs one
-/// at a time. A probe that prints nothing is an error, so one that only imports
-/// prints a marker. The steps that find the interpreter in a runtime's manifest
-/// instead of an install's output use `runtime_python_output`.
-fn install_python_output(
-    output: &str,
+/// The interpreter is the one the active runtime's manifest records, not the one an
+/// install's output names: the output names it only under `--verbose`, and a
+/// scenario about what an install left behind must not depend on how much that
+/// install printed. It runs under the probe deadline (`E2E_PROBE_TIMEOUT_SECS`, 2
+/// minutes by default) through `interpreter_output`, so a hung interpreter fails the
+/// step with a named reason instead of stalling every later scenario on the GPU
+/// lane, which runs one at a time. A probe that prints nothing is an error, so one
+/// that only imports prints a marker. The steps that read the one fresh manifest
+/// directly use `runtime_python_output`.
+fn active_runtime_python_output(
+    world: &E2eWorld,
     args: &[&str],
 ) -> Result<String, e2e_cucumber::capability::ProbeError> {
-    let python = super::examine_steps::field_value(output, "python_executable")
-        .unwrap_or_else(|| panic!("the install output names no python_executable:\n{output}"));
-    e2e_cucumber::installed_sdk::interpreter_output(python, args)
+    let key = active_runtime_key(world).expect("no runtime is active after the install");
+    let runtimes_dir = world
+        .isolated_root
+        .as_ref()
+        .expect("scenario has no isolated state root")
+        .path()
+        .join("data/runtimes");
+    let python = e2e_cucumber::shared_runtime::recorded_interpreter(&runtimes_dir, &key)
+        .unwrap_or_else(|why| panic!("the manifest of runtime {key} is {why}"))
+        .unwrap_or_else(|| panic!("runtime {key} records no python_executable"));
+    e2e_cucumber::installed_sdk::interpreter_output(&python.to_string_lossy(), args)
 }
 
-/// Whether the vLLM installed in the runtime that `output` describes requires
-/// torch in its own package metadata.
+/// Whether the vLLM installed in the active runtime requires torch in its own
+/// package metadata.
 ///
 /// Asked of the runtime's interpreter rather than read from the CLI's output, so
 /// the answer does not depend on the thing being judged. The ROCm 10.x vLLM wheel
 /// declares no torch and the engine install pins and realigns the torch trio
 /// itself, which is the case where this is `Absent` and `not_applicable` is the
 /// right verdict.
-fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
-    let requirement = install_python_output(
-        output,
+fn engine_torch_requirement(world: &E2eWorld) -> EngineTorchRequirement {
+    let requirement = active_runtime_python_output(
+        world,
         &[
             "-c",
             "import importlib.metadata as m, re\n\
@@ -446,9 +550,9 @@ fn engine_torch_requirement(output: &str) -> EngineTorchRequirement {
 /// against a different torch imports fine and only fails here, on an undefined
 /// torch symbol. The CLI installs only ROCm builds, so both are always present.
 /// The verdict itself is `engine_import_verdict`.
-fn assert_engine_stack_imports(output: &str) {
-    let imported = install_python_output(
-        output,
+fn assert_engine_stack_imports(world: &E2eWorld, output: &str) {
+    let imported = active_runtime_python_output(
+        world,
         &[
             "-c",
             "import torch, torchvision, vllm, vllm._C, vllm._rocm_C; print('imported')",
@@ -476,7 +580,7 @@ async fn assert_torch_alignment_settled(world: &mut E2eWorld) {
     // `not_applicable` is unsettled too, except over an engine that declares no
     // torch requirement.
     let lines = torch_alignment_lines(output);
-    let engine = engine_requirement_for(&lines, output);
+    let engine = engine_requirement_for(&lines, world);
     for line in &lines {
         assert!(
             is_settled(line, engine),
@@ -484,7 +588,7 @@ async fn assert_torch_alignment_settled(world: &mut E2eWorld) {
         );
     }
     if lines.iter().any(|line| line.starts_with("not_applicable")) {
-        assert_engine_stack_imports(output);
+        assert_engine_stack_imports(world, output);
     }
     // Asserted on the verdict, not on the divergence lines. Requiring
     // `expected_divergence` whenever `divergence:` appears cannot fail: one render
@@ -533,7 +637,7 @@ async fn assert_torch_alignment_opted_out(world: &mut E2eWorld) {
     let lines = torch_alignment_lines(output);
     let line = lines[0];
     let kept_torch =
-        verdict == "disabled" || is_settled(line, engine_requirement_for(&lines, output));
+        verdict == "disabled" || is_settled(line, engine_requirement_for(&lines, world));
     assert!(
         kept_torch,
         "the opt-out left torch in a state this tool does not produce (`{line}`):\n{output}"
@@ -575,8 +679,8 @@ async fn assert_sdk_install_kept_torch(world: &mut E2eWorld) {
         !kept_version.is_empty(),
         "`torch_kept:` names no torch version: {kept_line}"
     );
-    let installed_version = install_python_output(
-        output,
+    let installed_version = active_runtime_python_output(
+        world,
         &[
             "-c",
             "import importlib.metadata as m; print(m.version('torch'))",
@@ -1848,6 +1952,27 @@ async fn install_sdk_help_separates_consents(world: &mut E2eWorld) {
     assert!(
         flat.contains("does not approve system-package installs"),
         "expected `rocm install sdk --help` to say the narrow flag excludes system-package installs, got:\n{out}"
+    );
+}
+
+/// `--verbose` is documented, with its one exception. The exception is a claim
+/// about behavior: scenario `runtime-install-preview-verbose-prints-the-plan`
+/// proves that a preview prints its whole plan with the flag, and the scenarios
+/// that preview without it prove the same plan.
+#[then(
+    "the help offers a flag that adds the install's details and says a preview always shows its plan"
+)]
+async fn install_sdk_help_offers_verbose(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().unwrap_or_default();
+    assert!(
+        out.contains("--verbose"),
+        "expected `rocm install sdk --help` to offer --verbose, got:\n{out}"
+    );
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("Also print the install's details")
+            && flat.contains("`--dry-run` always prints the whole plan"),
+        "expected `rocm install sdk --help` to say what --verbose adds and that a preview always shows its plan, got:\n{out}"
     );
 }
 

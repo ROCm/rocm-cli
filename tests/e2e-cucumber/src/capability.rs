@@ -4,7 +4,7 @@
 
 //! Host capability probe for the E2E suite.
 //!
-//! The suite is black-box (it never imports rocm-cli crates), but its
+//! This probe is black-box (it does not import rocm-cli crates), but the suite's
 //! per-scenario expectations must still follow the product's real behaviour —
 //! chiefly *which serve engine the CLI would pick on this host*. We learn that
 //! by spawning the real binary (`rocm examine --verbose` + `rocm engines list`) once at
@@ -15,19 +15,14 @@
 //! `preferred_serve_engine_for_therock_family` logic. It will drift if the product
 //! changes engine support, so the unit tests below guard it.
 //!
-//! The AMD GPU *count* is re-implemented for the same reason (see
-//! `probe_amd_gpu_count`): no `rocm` command reports the count `--gpu`
-//! validation is built on. `rocm examine --json`'s `gpus[]` matches it only
-//! while KFD reports a GPU node; otherwise it holds whatever the PCI scan,
-//! `rocminfo` or the sysfs fallback found, so a scenario whose premise is a
-//! multi-GPU host cannot gate on it.
+//! The AMD GPU *count* is re-implemented for the same reason.
 //!
-//! `examine`'s `default_engine` now reports the host's real engine rather than the
-//! old hardcoded `"lemonade"` constant, so this could in principle be replaced by
-//! reading the product's own answer. Deliberately KEEP the re-implementation: the
-//! `examine-reports-host-default-engine` scenario asserts the product's value
-//! against this one, and that check is only meaningful while the two are derived
-//! independently. Reading the product value here would turn it into a tautology.
+//! `examine`'s `default_engine` reports the host's real engine, so this could in
+//! principle be replaced by reading the product's own answer. Deliberately KEEP the
+//! re-implementation: the `examine-reports-host-default-engine` scenario asserts the
+//! product's value against this one, and that check is only meaningful while the two
+//! are derived independently. Reading the product value here would turn it into a
+//! tautology.
 
 use std::sync::OnceLock;
 
@@ -1328,15 +1323,17 @@ fn host_has_usable_gpu_with_mask(
 /// How many AMD GPUs the kernel exposes to this job, independent of any
 /// visibility mask. `None` when the count could not be determined.
 ///
-/// This is the file's second deliberate re-implementation (see the module
-/// header). Off WSL it mirrors the product's
+/// This is the file's second deliberate re-implementation. Off WSL it mirrors the product's
 /// `combine_amd_gpu_counts(linux_kfd_gpu_node_count(), linux_drm_amdgpu_card_count())`
 /// in rocm-core. On WSL the product answers from the `/dev/dxg` passthrough
 /// instead (one device when it is ready, none otherwise), while this probe
 /// finds no KFD topology and no amdgpu DRM card and counts 0. The two differ
 /// there, but neither exceeds one, so `@requires-multi-gpu` skips either way.
-/// It is re-implemented because no `rocm` command reports that count (see the
-/// module header) and the suite is black-box — it cannot ask the crate.
+/// It is re-implemented because no `rocm` command reports that count and the
+/// suite is black-box — it cannot ask the crate. `rocm examine --json`'s `gpus[]`
+/// matches it only while KFD reports a GPU node; otherwise it holds what the PCI
+/// scan, `rocminfo` or the sysfs fallback found (`probe_gpus_after_lspci` in
+/// rocm-core's `examine/linux_gpus.rs`).
 ///
 /// It must answer the same "how many devices does the kernel EXPOSE"
 /// question the product's `--gpu` validation is built on, which is why it

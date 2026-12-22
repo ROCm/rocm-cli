@@ -7,27 +7,7 @@
 //! `ExamineSummary`'s `HostGpuSummary`/`DriverSummary`/`WslSummary` aggregation
 //! and the driver-summary and gfx-target fallback chains that feed it. The
 //! gfx-target and TheRock-family tables those chains consult live in
-//! [`crate::gfx_target`], and this module re-exports the public ones so their
-//! `crate::host_gpu::` paths keep resolving. `interactive_terminal` lives in
-//! [`crate::confirm`] and is re-exported here too, so the
-//! `crate::host_gpu::interactive_terminal` path keeps resolving.
-//!
-//! The probes live in child modules: `capture` (optional-command capture),
-//! `os_facts` (kernel, distro, CPU and RAM), `linux` (sysfs, KFD and DRM),
-//! `gpu_visibility` (which GPUs this process may use), `unified_memory` (the
-//! pool an APU's engine allocates a model from, which is neither its VRAM
-//! carve-out nor installed RAM), `vulkan` (whether a model can run through
-//! Vulkan on this host: ICD manifests, the Windows Khronos registry and
-//! `vulkaninfo`, classified into `VulkanStatus`), `windows_inventory` (the
-//! Windows display-adapter inventory), `wsl` (WSL detection and the Windows host
-//! driver as seen from the guest), `render` (the `rocm examine` text of an
-//! `ExamineSummary`), `diagnostics` (the GPU detection diagnostics text) and
-//! `engine_default` (the default serve engine).
-//!
-//! The `examine` child modules and `fix.rs` still reach several items here
-//! through `lib.rs`'s flat `crate::` re-export paths rather than
-//! `crate::host_gpu::` — a deliberate transitional step from the mechanical
-//! extraction, not an oversight.
+//! [`crate::gfx_target`].
 
 pub use crate::confirm::interactive_terminal;
 pub use crate::gfx_target::{
@@ -57,6 +37,7 @@ mod engine_default;
 mod gpu_visibility;
 pub(crate) mod linux;
 mod os_facts;
+mod readiness;
 mod render;
 mod unified_memory;
 mod vulkan;
@@ -81,6 +62,7 @@ pub use linux::is_amdgpu_device;
 pub(crate) use linux::pci_bus_device_function;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use linux::{KfdGpuNode, kfd_gpu_nodes_in};
+pub use readiness::{NOT_READY_EXIT_CODE, Readiness, SetupStage};
 pub use unified_memory::detect_host_unified_memory_gib;
 pub use vulkan::{
     VulkanDevice, VulkanEvidence, VulkanStatus, VulkanSupport, amd_icd_driver_label,

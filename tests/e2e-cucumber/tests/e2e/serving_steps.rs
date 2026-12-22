@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `model_serving.feature`.
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -695,15 +697,7 @@ fn serve_target_tuple(engine: &str) -> (&'static str, &'static str, &'static str
 
 /// The model the default-engine (no `--engine`) serve step should request.
 ///
-/// This is deliberately NOT `host_serve_target` — that step passes no `--engine`,
-/// so the CLI resolves the engine from the model's own `preferred_engines`, and
-/// the model choice therefore determines WHICH engine runs. The default-engine
-/// xfail matrix depends on that resolution: on an Instinct host the request must
-/// resolve to a GGUF recipe on lemonade (EAI-7052 — see expectations.toml), NOT
-/// to vLLM. So this stays lemonade-preferred on every host; the smaller model
-/// used by vLLM applies only to the explicit-engine path. The model hangs at load
-/// on Instinct (EAI-7052, xfail) so its size is irrelevant to
-/// wall-clock here — behaviour preservation is what matters.
+/// This is deliberately NOT `host_serve_target`.
 fn default_engine_serve_target() -> &'static str {
     if e2e_cucumber::capability::host_capability().effective_serve_engine == "lemonade" {
         "Qwen3-0.6B-GGUF"
@@ -2039,23 +2033,11 @@ async fn user_lists_recommended_models(world: &mut E2eWorld) {
 
 #[when("the user serves a model without specifying an engine")]
 async fn user_serves_default_engine(world: &mut E2eWorld) {
-    // This scenario tests automatic *engine selection* — a platform-agnostic
-    // behaviour. Omit `--engine` so the CLI picks the engine itself (the behaviour
-    // under test), and serve by canonical ID (not the `qwen2.5` alias, which would
-    // also depend on EAI-7219).
+    // Omit `--engine` so the CLI picks the engine itself (the behaviour under
+    // test), and serve by canonical ID (not the `qwen2.5` alias, which would also
+    // depend on EAI-7219).
     //
-    // Selection is RECIPE-driven, not platform-driven: `rocm serve <model>` with
-    // no `--engine` resolves the request to the recipe's preferred model+engine,
-    // which may differ from what was requested (e.g. Qwen2.5-1.5B → a GGUF recipe
-    // on lemonade). So the readiness wait must key on the model the CLI ACTUALLY
-    // resolved (parsed from the serve plan), not the requested one — hardcoding the
-    // requested model made this time out on hosts where the recipe resolved to a
-    // different model, for reasons unrelated to engine selection.
-    //
-    // Uses `default_engine_serve_target` (a lemonade-preferred model), NOT
-    // `host_serve_target`: the model here drives engine resolution, and the xfail
-    // matrix requires this to resolve to lemonade on Instinct (EAI-7052). See that
-    // fn's doc comment.
+    // Uses `default_engine_serve_target`, NOT `host_serve_target`.
     let model = default_engine_serve_target();
     let device_state = ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
@@ -3506,12 +3488,46 @@ async fn when_cli_reports_ready(world: &mut E2eWorld) {
     // Read readiness from the CLI's own view (`services list`), not a direct
     // endpoint poll — this is the signal a user/automation waits on before
     // sending traffic (EAI-7333 concerns exactly this signal being trustworthy).
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    //
+    // Listed until a row says `status: ready`, not once. `rocm serve` returns
+    // when the endpoint answers, but the listing reads the status the engine
+    // wrapper writes to its state file, and Lemonade writes `ready` there only
+    // after its own chat smoke test (`serve_router` in `router_serve.rs`,
+    // `record_ready` in `direct_llama.rs`). A listing taken before that showed
+    // `status: starting` on the Windows Strix Halo lane, with the Anthropic
+    // endpoint already published. The row text, not the bare word: the header
+    // line counts a `running` record as ready (`Status: 1 ready`) and reads
+    // `Status: none ready` with nothing live, and neither means a ready row.
+    let ready = list_services_until(world, |listing| listing.contains("status: ready")).await;
     assert!(
-        stdout.contains("ready"),
-        "CLI does not report any service ready:\n{stdout}"
+        ready,
+        "CLI does not report any service ready after {}s:\n{}",
+        SERVICES_LISTING_WAIT.as_secs(),
+        world.cli_output.as_deref().unwrap_or_default()
     );
-    world.cli_output = Some(stdout);
+}
+
+/// How long a step waits for `rocm services list` to show what the serving
+/// process publishes after `rocm serve` has returned.
+const SERVICES_LISTING_WAIT: Duration = Duration::from_secs(30);
+
+/// List services until `done` accepts the listing or [`SERVICES_LISTING_WAIT`]
+/// passes, keeping the last listing in `world.cli_output`. Returns whether
+/// `done` accepted it.
+async fn list_services_until(world: &mut E2eWorld, done: impl Fn(&str) -> bool) -> bool {
+    let deadline = Instant::now() + SERVICES_LISTING_WAIT;
+    loop {
+        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        let accepted = done(&stdout);
+        world.cli_output = Some(stdout);
+        if accepted {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 // ── Then ───────────────────────────────────────────────────────────
@@ -3563,20 +3579,17 @@ async fn assert_lemonade_recovery_guidance(world: &mut E2eWorld) {
 /// model, so a service the CLI already calls ready may not show it on the first
 /// listing.
 async fn listed_anthropic_endpoint(world: &mut E2eWorld) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
-        let found = stdout.lines().find_map(|line| {
-            line.trim_start()
-                .strip_prefix("anthropic endpoint: ")
-                .map(str::to_owned)
-        });
-        world.cli_output = Some(stdout);
-        if found.is_some() || Instant::now() >= deadline {
-            return found;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    list_services_until(world, |listing| anthropic_endpoint_row(listing).is_some()).await;
+    anthropic_endpoint_row(world.cli_output.as_deref().unwrap_or_default())
+}
+
+/// The URL on the first `anthropic endpoint:` row of a `services list` listing.
+fn anthropic_endpoint_row(listing: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("anthropic endpoint: ")
+            .map(str::to_owned)
+    })
 }
 
 /// What a missing `anthropic endpoint:` row has to be explained by: the
@@ -5497,10 +5510,8 @@ async fn assert_services_list_reports_device(world: &mut E2eWorld) {
     //   waited - has one.
     //
     // An earlier revision asserted that a `ready` summary must carry the row.
-    // That is the exact false failure this note describes, and it was invisible
-    // only because serve-07 is xfail'd on lemonade+linux (see the comment on
-    // that scenario in model_serving.feature). What remains asserted is the
-    // half that is a real invariant: the two surfaces read one engine over one
+    // That is the exact false failure this note describes. What remains asserted
+    // is the half that is a real invariant: the two surfaces read one engine over one
     // RPC, so where both speak they must say the same thing.
     //
     // **State plainly what this cannot do today.** On every current lane the

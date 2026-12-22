@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The `rocm-engine-lemonade` crate root: command-line and engine-protocol dispatch, and
+//! the service-lifecycle orchestration that calls across the modules.
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rocm_core::{AppPaths, DEFAULT_LOCAL_PORT, normalize_runtime_path_for_host, runtime_is_linux};
@@ -62,10 +65,9 @@ mod test_http;
 #[cfg(test)]
 mod test_support;
 
-// Re-exported so this stays reachable at its pre-split crate-root path —
-// `backend_alignment` is a private module, but this constant was `pub` at
-// the crate root before the split, and `apps/rocm` depends on this crate's
-// lib target.
+// Re-exported because `backend_alignment` is a private module: this crate-root
+// name is the public path to the constant for a crate that depends on this
+// library target.
 pub use backend_alignment::LEMONADE_BACKEND_ALIGNMENT_DISABLED_ENV;
 // The read-only view of Lemonade's install trees and record that `apps/rocm`
 // needs for `rocm storage` and `rocm runtimes uninstall`; see `footprint`.

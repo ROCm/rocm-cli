@@ -158,6 +158,7 @@ Feature: Release install lifecycle
     And an installer fixture has a malformed current key and the generated public key next
     And the signed bundle is installed through the pinned-key fixture
     Then the installer reports the signature verified
+    And the installer says the bundle archive was checked against the pinned release key
     And the installed rocm binary is present
 
   @id:lifecycle-windows-all-pinned-keys-malformed @lifecycle @requires-os:windows
@@ -902,10 +903,77 @@ Feature: Release install lifecycle
     When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "False"
     Then the installer does not touch the user PATH
     And the installed rocm and rocmd binaries are present
+
+  # ── What the installer says it wrote, and what it verified ───────────
+  #
+  # The wording is the installers' to own; these scenarios hold each statement
+  # to the state it describes: a listed file exists, the archive named is the
+  # one that was installed, and the folder named is the one the installed tool
+  # reports (lifecycle-75; lifecycle-77 repeats only the wording, which is the
+  # same on Windows). The line naming the pinned release key is not reachable
+  # with a key the user supplies: lifecycle-11 reaches it through the
+  # PowerShell installer's pinned-key fixture, and tests/install-sh/run.sh does
+  # the same for install.sh with a copy that pins its own test key.
+
+  @id:lifecycle-linux-install-lists-its-records @lifecycle @requires-os:linux
+  Scenario: lifecycle-73 - Linux - a finished install lists the install manifest beside the programs, and names no record of edits when it made none
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    Then the installer lists the install manifest beside the installed programs
+    And the installer names no record of edits because it made none
+
+  @id:lifecycle-linux-signature-line-names-archive-and-key @lifecycle @requires-os:linux
+  Scenario: lifecycle-74 - Linux - the signature line says which archive was checked and that the user's own key was used
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key PEM
+    And the signed bundle is installed with the public key PEM
+    Then the installer says the bundle archive was checked against the key the user supplied
+
+  @id:lifecycle-linux-install-says-where-files-live @lifecycle @requires-os:linux
+  Scenario: lifecycle-75 - Linux - the installer says where ROCm CLI keeps its files, and the installed tool keeps them there
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    And the installed rocm examine runs with the default folders
+    Then the installer says where ROCm CLI keeps its files
+    And the installed rocm keeps its data and cache in the folder the installer named
+
+  @id:lifecycle-linux-install-names-its-edit-record @lifecycle @requires-os:linux
+  Scenario: lifecycle-76 - Linux - an install that edits the shell profile names the record of that edit
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file updating the shell profile
+    Then the installer names the record of the edits it made
+
+  @id:lifecycle-windows-install-states-records-key-and-folder @lifecycle @requires-os:windows
+  Scenario: lifecycle-77 - Windows - the installer lists its install manifest, names the archive and key it verified, and says where ROCm CLI keeps its files
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    Then the installer lists the install manifest beside the installed programs
+    And the installer says the bundle archive was checked against the key the user supplied
+    And the installer says where ROCm CLI keeps its files
+
+  @id:lifecycle-windows-install-names-its-edit-record @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-78 - Windows - an install that adds the install folder to the user PATH names the record of that edit
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the user PATH is captured for restoration
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed updating the user PATH
+    Then the installer names the record of the edits it made
+
   # `tests/install-sh/run.sh` covers the other combinations of what the closing
   # hint is chosen from; see its closing-hint block.
   @id:lifecycle-linux-install-no-restart-when-rocm-on-path @lifecycle @requires-os:linux
-  Scenario: lifecycle-73 - Linux - reinstalling where rocm already works says no restart is needed
+  Scenario: lifecycle-79 - Linux - reinstalling where rocm already works says no restart is needed
     Given a freshly built release tree
     And a generated signing keypair
     And the login shell is bash
@@ -917,7 +985,7 @@ Feature: Release install lifecycle
     And rocm runs by name in that same terminal
 
   @id:lifecycle-linux-install-new-terminal-when-path-changed @lifecycle @requires-os:linux
-  Scenario: lifecycle-74 - Linux - a first install that adds rocm to the PATH asks for a new terminal
+  Scenario: lifecycle-80 - Linux - a first install that adds rocm to the PATH asks for a new terminal
     Given a freshly built release tree
     And a generated signing keypair
     And the login shell is bash
@@ -927,7 +995,7 @@ Feature: Release install lifecycle
     And a new terminal that reads the shell profile runs rocm by name
 
   @id:lifecycle-linux-install-unsaved-profile-names-the-binary @lifecycle @requires-os:linux
-  Scenario: lifecycle-75 - Linux - a profile that cannot be saved does not promise that a new terminal will help
+  Scenario: lifecycle-81 - Linux - a profile that cannot be saved does not promise that a new terminal will help
     Given a freshly built release tree
     And a generated signing keypair
     And the login shell is bash
@@ -939,7 +1007,7 @@ Feature: Release install lifecycle
     And the installed rocm binary runs by its path
 
   @id:lifecycle-linux-install-new-terminal-when-profile-predates-terminal @lifecycle @requires-os:linux
-  Scenario: lifecycle-76 - Linux - a profile set up before this terminal started still asks for a new terminal
+  Scenario: lifecycle-82 - Linux - a profile set up before this terminal started still asks for a new terminal
     Given a freshly built release tree
     And a generated signing keypair
     And the login shell is bash
@@ -950,7 +1018,7 @@ Feature: Release install lifecycle
     And a new terminal that reads the shell profile runs rocm by name
 
   @id:lifecycle-linux-install-new-terminal-when-another-rocm-comes-first @lifecycle @requires-os:linux
-  Scenario: lifecycle-77 - Linux - a different rocm that comes first does not count as rocm already working
+  Scenario: lifecycle-83 - Linux - a different rocm that comes first does not count as rocm already working
     Given a freshly built release tree
     And a generated signing keypair
     And the login shell is bash

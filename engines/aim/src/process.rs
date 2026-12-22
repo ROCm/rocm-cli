@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The AIM container lifecycle.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::require_nonempty;
 use rocm_engine_protocol::{

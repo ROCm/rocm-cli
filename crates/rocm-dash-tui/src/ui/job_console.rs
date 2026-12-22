@@ -5,9 +5,8 @@
 //! Job console widget.
 //!
 //! Renders a [`JobState`] from the reducer: a status header, the streamed
-//! output ring, and key hints. This is the shared "running job" surface every
-//! operational screen reuses instead of the frozen rocm-cli `running_job`
-//! modal. The widget is read-only over the reducer's job model.
+//! output ring, and key hints. This is the shared "running job" surface for
+//! operational screens.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;

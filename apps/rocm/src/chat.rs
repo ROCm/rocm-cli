@@ -2,22 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! The chat assistant's entry points and the module that ties its pieces
-//! together: reading a piped prompt (`read_piped_prompt`), the status screen
-//! (`render_chat_text`), the one-shot reply text (`render_chat_prompt_text`) and
-//! the clap value parsers for the sampling flags. The work behind them is split
-//! into child modules, each a leaf of the call graph below the turn loop: `turn`
-//! (the turn loop, the system prompt and the transcript), `intent` (the
-//! prompt-intent heuristics), `mcp_bridge` (the MCP tool bridge and in-process
-//! command execution) and `summaries` (the deterministic tool-output
-//! summaries). The tool-call validation and approval policy lives in
+//! The chat assistant's entry points, and the parent of the child modules that do
+//! its work. The tool-call validation and approval policy lives in
 //! `tool_policy.rs`.
-//!
-//! Callers in other modules, production and test-only, reach the moved items
-//! through the `chat::` module boundary, so this module re-exports each one
-//! another module reads (`run_internal_mcp_call`, `mcp_call_cli_arguments`,
-//! `rocm_chat_tool_system_prompt_for_host`, the tool-policy items, `any_substring`
-//! and `ensure_flag`, and the test-only ones under `#[cfg(test)]`).
 
 mod intent;
 mod mcp_bridge;

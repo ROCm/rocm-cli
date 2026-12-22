@@ -215,9 +215,16 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
+- A finished install ends with two lines: `Installed ROCm SDK <version> for
+  <family> (now the active runtime).` and an indented ``next step: run `rocm help` ...``.
+  The version and family match the active runtime's row in `rocm runtimes list`,
+  and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
+  printed. With `--verbose` it is printed, and the install still ends with those
+  two lines.
 - `rocm install sdk ... --dry-run` never prompts, whatever the active default
   is: the preview stops before the consent gate. It does refuse what the install
-  would refuse before that gate: see the no-GPU line below.
+  would refuse before that gate: see the no-GPU line below. It prints its whole
+  plan with or without `--verbose`.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -260,17 +267,33 @@ Expected result:
   preview again, and it prints the complete plan; so does a preview with
   `ROCM_CLI_UV_BINARY` naming a `uv`.
 - On the same host, with a wheel runtime registered whose manifest records no
-  usable Python, `rocm update` (also `--json`, `--dry-run`, and the check the
-  CLI runs at startup) still reports. The text report gives the runtime's
-  verdict and a `python_note:` line saying an update would use `uv` to install
-  the managed Python, which the check did not do. Afterwards the data folder has
-  no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
-  package versions only with a `uv` that is already there. With none, the startup
-  check never fetches one: it records a "needs uv" error and no `uv` appears in
-  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
-  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
-  the same host does prepare the Python, since the install needs it.
+  usable Python, `rocm update` (also `--json` and `--dry-run`) still reports.
+  The text report gives the runtime's verdict and a `python_note:` line saying
+  an update would use `uv` to install the managed Python, which the report did
+  not do. Afterwards the data folder has no `tools` folder and the config folder
+  has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
+  or newer runtime these still resolve the package versions with `uv` and can
+  fetch the managed `uv` into the data folder, and `uv` itself downloads a
+  Python to run the compile when the machine has none (into the `python` folder
+  of the data folder, or the one `UV_PYTHON_INSTALL_DIR` names).
+  `rocm update --apply` on the same host does prepare the Python, since the
+  install needs it.
+- The check `rocm` runs before other commands (at most every 12 hours) prints
+  nothing and downloads no `uv` or Python. With the same runtime registered, no
+  check on record (no `therock/startup-update-check.json` in the cache folder)
+  and a file named `python3` on `PATH` that is not a working interpreter,
+  `rocm runtimes list` prints only its own listing, and afterwards the data
+  folder has no `tools` folder and no `python` folder (or, where
+  `UV_PYTHON_INSTALL_DIR` names one, that folder holds nothing new), and the
+  config folder has no `config.json`. With a ROCm 10 or newer runtime registered
+  and no `uv` installed, the check does not check it: the record reads
+  `"status": "error"` and says the runtime needs `uv`, and `rocm update` is what
+  checks that runtime (and can fetch `uv` to do it). With a `uv` installed, the
+  check runs it once, for `uv pip compile`, and tells it not to download a
+  Python: where the machine has a Python the record carries a verdict, and
+  where it has none `uv` cannot read an environment and the record reads
+  `"status": "error"`, with a message that starts "failed to resolve TheRock"
+  and does not carry `uv`'s own text, and the folders above are still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -2605,13 +2628,74 @@ Expected result:
   (`Scripts` on Windows) and run
   `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
   A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
-  environment around it is not recognised ([release-trust.md](release-trust.md)).
+  environment around it is not recognised.
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
   `HOME=$(mktemp -d) rocm uninstall --keep-binaries --dry-run`, then `ls -A`
   on that folder. It adds no line about how to remove anything (scenario
   `uninstall-09`).
+- On Linux or WSL, with the config folder a link to another folder that also
+  holds the cache (the layout of a config folder moved to a bigger disk,
+  scenario `uninstall-35`), the cache is left in place, and neither the review
+  nor the run calls it removed. Use a scratch home, so every folder is inside it:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/.rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the config link for removal and says under `Left alone:`
+  that the cache is `behind the link` and `really at` the other folder, and that
+  you can delete it yourself; the run
+  prints `removed config` and no `removed cache` line. For the case where a
+  data folder holds the cache (scenario `uninstall-36`), make a fresh scratch
+  home as above and run the same command with the data folder set to where the
+  link points and `--keep-data` left out:
+
+  ```bash
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/.rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/bigdisk/rocm" ROCM_CLI_CACHE_DIR="$scratch/.rocm/cache" \
+    rocm uninstall --keep-binaries --yes
+  ```
+
+  The review says under `Please review:` that the cache goes with the data
+  folder, and `"$scratch/bigdisk/rocm"` is gone afterwards.
+
+  For a cache written with a `..` before the link (scenario `uninstall-37`), which
+  the review does not match to the link, make a fresh scratch home and name the
+  folders so the cache path sorts after the link:
+
+  ```bash
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/bigdisk/rocm/cache" "$scratch/stepping-stone"
+  echo cached > "$scratch/bigdisk/rocm/cache/keep.txt"
+  ln -s "$scratch/bigdisk/rocm" "$scratch/linked-rocm"
+  env HOME="$scratch" ROCM_CLI_CONFIG_DIR="$scratch/linked-rocm" \
+    ROCM_CLI_DATA_DIR="$scratch/data" \
+    ROCM_CLI_CACHE_DIR="$scratch/stepping-stone/../linked-rocm/cache" \
+    rocm uninstall --keep-binaries --keep-data --yes
+  ls "$scratch/bigdisk/rocm/cache"   # expect keep.txt
+  ```
+
+  The review lists the cache for removal, since it does not see it behind the
+  link, and the run prints `removed config` and then
+  `warning: left cache … in place`, naming where the cache really is.
+
+  The other two outcomes for a folder cut off this way, `warning: could not check
+  whether … was removed` (the place the review recorded for it cannot be read)
+  and `warning: could not tell whether … was removed` (the review recorded no
+  place for it), need a place that cannot be read after the review or an entry
+  with no recorded place, which none of the layouts above produces. The unit
+  tests `an_entry_whose_recorded_location_cannot_be_read_is_not_reported_removed`
+  and `an_entry_with_no_recorded_place_is_not_reported_removed` in `uninstall.rs`
+  cover them; there is no manual run.
 - With a `rocm remote` session record that is refused (see *Remote session
   records* in section 4), the dry run warns that it `could not be used and may
   still name models running on remote machines`, names the file, and says
@@ -2905,8 +2989,8 @@ Expected result:
   estimated, saying that only that many smallest are read in one command and to
   ask about one of them by name.
 - No `mmproj-*.gguf` appears as a quantization.
-- The whole thing finishes within two minutes, or says which quantizations the
-  budget did not reach.
+- The whole thing finishes within the budget `rocm diagnose --help` states under
+  `--model`, or says which quantizations the budget did not reach.
 - Asking about one of the quantizations by name (`<owner>/<repo>:<QUANT>`)
   gives the full breakdown for it, and its total agrees with that row.
 

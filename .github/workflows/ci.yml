@@ -405,12 +405,12 @@ jobs:
   # Fine-grained test selection (the second half of smarter CI; the path-based
   # job skip is the `changes` job above). Runs cargo's unit + integration tests
   # for only the crates a change can reach — the changed crates, the crates
-  # whose tests read a changed file from outside their own directory (any Rust
-  # file adds xtask; docs/ and skills/ add rocm and xtask; README.md adds
-  # rocm, rocm-core and xtask; see
-  # CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs), plus their transitive
-  # dependents, computed by `cargo xtask affected` from the workspace
-  # dependency graph — instead of the whole workspace.
+  # whose tests read a changed file from outside their own directory
+  # (CROSS_CRATE_READS in xtask/src/cross_crate_reads.rs names those files and
+  # their crates; XTASK_READ_DOCS in xtask/src/affected.rs lists the docs whose
+  # edit runs the whole workspace), plus their transitive dependents, computed
+  # by `cargo xtask affected` from the workspace dependency graph — instead of
+  # the whole workspace.
   #
   # Merge-queue safety: the narrowing happens ONLY on pull_request. On push and
   # in the merge queue the selection is forced to `--workspace`, so post-merge
@@ -1384,10 +1384,6 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-crate-edges
 
-      - name: Every production source file has an entry in docs/architecture.md
-        if: needs.changes.outputs.rust == 'true'
-        run: cargo xtask check-architecture-doc
-
       - name: Published Doctor catalog is current
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask catalog --check
@@ -1410,6 +1406,14 @@ jobs:
       - name: Helper functions are not duplicated beyond duplicate-helpers.toml
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-duplicate-helpers
+
+      # The git hooks run `cargo hooks`, the `xtask-hooks` binary built without the
+      # `full` feature, so it does not link `rocm-core`. Nothing else builds it that
+      # way, so a use of `rocm-core` (or of another dependency `full` gates) in one
+      # of its modules fails here rather than on a contributor's next commit.
+      - name: The hook binary builds without the full feature
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked -p xtask --no-default-features --bin xtask-hooks -- -D warnings
 
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this
@@ -1672,6 +1676,12 @@ jobs:
       # check — pinning the hash here makes that fail instead. To upgrade, bump
       # the version and replace the hash with the new release's published
       # .sha256 (confirm the bytes first).
+      #
+      # The local `license-headers` prek hook needs the same version: it runs
+      # whatever `hawkeye` is on PATH and does not check which one, and a
+      # different version can apply other header rules than this job does. A
+      # contributor installs it with `cargo install hawkeye@<this version
+      # without the leading v> --locked`.
       HAWKEYE_VERSION: v7.0.0
       HAWKEYE_SHA256: 2617b43ec6f871511f7b381e3d34544d6aa47c2468541ca67102d69ff7d0f541
       HAWKEYE_INSTALL_DIR: ${{ github.workspace }}/.hawkeye-bin
@@ -1726,7 +1736,8 @@ jobs:
           args: --config lychee.toml './**/*.md'
           fail: true
           # Explicit, so an action bump can't silently drift from the version
-          # CONTRIBUTING.md pins for the local `lychee` prek hook — bump both.
+          # `LYCHEE_VERSION` in xtask/src/lychee.rs pins for the local `lychee`
+          # prek hook; `pinned_version_matches_ci` there fails if they differ.
           lycheeVersion: v0.24.2
 
   docs-build:

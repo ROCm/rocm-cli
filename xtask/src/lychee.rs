@@ -30,9 +30,9 @@ use crate::paths;
 
 /// lychee config, committed at the workspace root.
 const LYCHEE_CONFIG: &str = "lychee.toml";
-/// lychee version the `docs-links` CI job runs. Kept in sync with ci.yml's
-/// `lycheeVersion` and CONTRIBUTING.md's install line by
-/// `pinned_version_matches_ci_and_contributing` below.
+/// lychee version the `docs-links` CI job runs, and the one [`install_hint`]
+/// tells a contributor to install. Kept in sync with ci.yml's `lycheeVersion`
+/// by `pinned_version_matches_ci` below.
 const LYCHEE_VERSION: &str = "0.24.2";
 
 /// Usability of the local lychee install.
@@ -274,28 +274,21 @@ mod tests {
         );
     }
 
-    /// The pinned constant, the version CI runs, and the version contributors
-    /// are told to install must never drift apart.
+    /// The pinned constant and the version CI runs must never drift apart.
     #[test]
-    fn pinned_version_matches_ci_and_contributing() {
+    fn pinned_version_matches_ci() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("xtask crate has a parent directory")
             .to_path_buf();
-        for (file, expected) in [
-            (
-                ".github/workflows/ci.yml",
-                format!("lycheeVersion: v{LYCHEE_VERSION}"),
-            ),
-            ("CONTRIBUTING.md", install_hint()),
-        ] {
-            let path = root.join(file);
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
-            assert!(
-                text.contains(&expected),
-                "{file} must contain `{expected}` to match LYCHEE_VERSION in lychee.rs"
-            );
-        }
+        let file = ".github/workflows/ci.yml";
+        let expected = format!("lycheeVersion: v{LYCHEE_VERSION}");
+        let path = root.join(file);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        assert!(
+            text.contains(&expected),
+            "{file} must contain `{expected}` to match LYCHEE_VERSION in lychee.rs"
+        );
     }
 }

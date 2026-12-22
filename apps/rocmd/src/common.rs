@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Small helpers for running the `rocm` binary and reading payload strings.
+
 use crate::daemon_host::DaemonHost;
 use anyhow::Result;
 use rocm_core::{AppPaths, CommandCapture};

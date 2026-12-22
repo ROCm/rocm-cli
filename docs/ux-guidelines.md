@@ -37,7 +37,7 @@ These guidelines are project constraints for user-facing ROCm CLI flows.
 
 - First-time setup choices must persist across runs.
 - Store user-facing setup settings in JSON under the user's home `.rocm`
-  directory, for example `~/.rocm/config.json`.
+  directory (`config_path` in [paths.rs](../crates/rocm-core/src/paths.rs)).
 - Keep the persisted format readable and recoverable.
 
 ## Permissions
@@ -77,10 +77,6 @@ These guidelines are project constraints for user-facing ROCm CLI flows.
   job in the job console or Home activity feed, counts as the active focus and
   uses cyan/accent. A background in-progress state the user is not necessarily
   watching, such as an instance still starting up, uses yellow/orange/warn.
-  Exception: the LOGS dock renders a running job's entire streamed output in
-  its status color, not just a small badge, so it keeps `Running` neutral
-  rather than accent there — full-width saturated cyan would hurt readability
-  of the log body itself (see `dock::logs_dock`).
 - Do not show a persistent Activity pane by default.
 - Do not show a prompt/composer on screens where no assistant or server session
   exists. Use a main menu with clickable/arrow-key rows until the user starts or
@@ -152,11 +148,8 @@ not append raw command reports to the transcript as the primary experience.
 Hidden compatibility aliases should follow the same navigability rules when
 typed, even when they are intentionally left out of completions and help.
 
-Current navigable surfaces include `/home`, `/examine`, `/setup`, `/permissions`,
-`/runtimes`, `/engine`, `/model`, `/plan`, `/config`, `/automations`,
-`/reviews`, `/approve`, `/reject`, `/edit`, `/install`, `/services`, `/logs`,
-`/gpu`, `/update`, `/daemon`, `/chat`, `/provider`, `/uninstall`, `/comfyui`,
-and `/serve`.
+The slash commands are handled in `handle_slash_command` in
+[slash.rs](../crates/rocm-dash-tui/src/app/slash.rs).
 
 Acceptance for each command surface: opening the command shows a stable screen,
 Up/Down and Tab/Shift+Tab move the current choice when there is more than one
@@ -167,11 +160,6 @@ will change before approval.
 
 Command navigability follow-up notes:
 
-- No locally tracked TUI command navigability gaps are open after the
-  provider-key, Logs/service detail, all-command navigability, model-picker,
-  install-completion, Shift+Tab reverse-navigation, completion simplification,
-  default-runtime validation, progress-label, engine-detail, setup-cancel,
-  body-visible error, and async Examine background-blocking follow-ups.
 - Keep primary panes free of raw backend labels after new command surfaces are
   added; raw command output belongs in Logs or explicit help/debug views.
 - Hide advanced file locations in TUI first views by default and expose them
@@ -182,8 +170,5 @@ Command navigability follow-up notes:
 
 ## Machine-Readable Output
 
-- Text for a person is the default; `--json` is an explicit opt-in per command.
-- With `--json`, stdout carries one JSON document and nothing else. Progress,
-  warnings and diagnostics go to stderr so a piped document stays parseable.
-- Which commands have `--json`, the frozen contracts, and the rules for
-  changing a documented field are in [json-output.md](json-output.md).
+Text for a person is the default. See [json-output.md](json-output.md) for
+`--json`.

@@ -6,72 +6,19 @@ SPDX-License-Identifier: MIT
 
 # Demo screencasts
 
-The README embeds two complete terminal demos:
+The README embeds two terminal demos: **ROCm CLI**, a first-use journey, and
+**ROCm Console**, a tour of the full-screen TUI with simulated telemetry. Both are
+[VHS](https://github.com/charmbracelet/vhs) tapes in `docs/tapes/`, rendered in CI and
+published to the orphan **`media`** branch; GIFs are never committed to source
+branches. `cargo xtask demos` sets up the environment before VHS starts (see the
+module doc of [demos.rs](../xtask/src/demos.rs)), and the
+[demo-gifs workflow](../.github/workflows/demo-gifs.yml) renders and publishes.
 
-- **ROCm CLI** follows a first-use journey from environment inspection through
-  local-model chat.
-- **ROCm Console** tours the real full-screen TUI with deterministic simulated
-  telemetry and its offline chat backend.
-
-Both are authored as [VHS](https://github.com/charmbracelet/vhs) tapes, rendered
-in CI, and published to the orphan **`media`** branch. GIFs are never committed
-to source branches; the README references them by absolute raw URL.
-
-## Layout
-
-| Path | Purpose |
-| --- | --- |
-| `docs/tapes/cli.tape` | CLI first-use journey. |
-| `docs/tapes/console.tape` | Interactive Console tour using `--demo --chat-mock`. |
-| `xtask/src/demos.rs` | Builds binaries, starts the isolated mock service, runs VHS, and cleans up. |
-| `tests/e2e-cucumber/src/bin/rocm-demo-env.rs` | Mock-service helper: reuses the e2e harness's loopback OpenAI server and plants a service record under isolated config. |
-| `.github/workflows/demo-gifs.yml` | Installs VHS and publishes generated GIFs to `media`. |
-| `docs/media/` | Git-ignored render output directory. |
-
-## Deterministic environment
-
-`cargo xtask demos` performs all setup before VHS starts:
-
-1. Builds release versions of `rocm` and `rocm-demo-env`.
-2. Starts `rocm-demo-env`, which reuses the end-to-end harness's loopback
-   OpenAI-compatible server and plants a managed-service record under isolated
-   config, data, and cache directories.
-3. Waits for the helper to publish all required environment paths and its
-   readiness marker.
-4. Prepends the release binary directory to `PATH`, renders the selected tapes,
-   then stops the helper and removes its temporary state.
-
-Setup deliberately does not live inside a tape. VHS advances on a fixed clock
-and does not wait for commands to finish, so hidden setup can race subsequent
-keystrokes. The tapes remain pure visible command/key sequences against an
-already-ready environment.
-
-The Console needs no ROCm hardware: `rocm dash --demo` replays the project's
-seeded synthetic telemetry through the same UI as a live daemon, and visibly
-marks it **SIMULATED DATA**. `--chat-mock`, which `--help` does not list,
-provides the deterministic offline chat response; a message containing the
-phrase "install the sdk" instead triggers the mock's tool-approval demo path,
-surfacing an approval prompt instead of the plain reply. The CLI's service and
-chat commands use only the loopback mock. Neither demo downloads a model or
-calls a cloud provider.
-
-## Storyboards
-
-### CLI
-
-`cli.tape` demonstrates:
-
-1. `rocm examine`
-2. `rocm engines list`
-3. `rocm model`
-4. `rocm services list`
-5. one-shot `rocm chat` against the discovered mock service
-
-### Console
-
-`console.tape` launches `rocm dash --demo --chat-mock`, visits Home, ROCm,
-Serving, Observe, and Chat, asks which simulated GPU needs attention, opens the
-built-in help, and exits cleanly.
+The Console needs no ROCm hardware: `rocm dash --demo` marks its telemetry
+**SIMULATED DATA**. `--chat-mock`, which `--help` does not list, gives it a
+deterministic offline chat reply; a message containing "install the sdk" instead
+surfaces the mock's tool-approval prompt (`MockAgentClient` in
+[clients.rs](../crates/rocm-dash-tui/src/agent/clients.rs)).
 
 ## Regenerate
 
@@ -115,9 +62,7 @@ realistic chat response.
 4. Verify the story without relying on GPU hardware, model downloads, or
    non-loopback services.
 
-## Workflow triggers
+## Stale README image
 
-The workflow runs on `workflow_dispatch` and on published releases, never on
-pull requests. Rendering is slow and would churn the generated-media branch.
 GitHub proxies README images through a cache; append a release-based query
 parameter if a regenerated image appears stale.

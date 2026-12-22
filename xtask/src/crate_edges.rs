@@ -5,8 +5,7 @@
 //! Guard the first-party crate dependency graph against undeclared layering
 //! edges.
 //!
-//! `rocm-cli`'s workspace has three layering invariants that are otherwise
-//! enforced and documented nowhere else in the repo:
+//! `rocm-cli`'s workspace has three layering invariants, enforced here:
 //!
 //! 1. `rocmd` must never depend on `rocm` (the reverse holds: `rocm` depends
 //!    on `rocmd` for the in-process `rocm daemon` foreground path).
@@ -19,8 +18,7 @@
 //! GPU metrics and gates that spawn on the same `/dev/kfd` device, so it shares
 //! `rocm_core::device_readable_bounded` rather than restating the bounded open
 //! and its probe budget. A second copy of that primitive would be free to drift
-//! from the gate it belongs to. The TUI makes no such call and keeps the
-//! stricter rule.
+//! from the gate it belongs to. The TUI keeps the stricter rule.
 //!
 //! A literal cycle check would be a no-op: Cargo's resolver already rejects
 //! dependency cycles among normal/build dependencies. The value here is
@@ -31,7 +29,7 @@
 //! [`ALLOWLIST`] fails, and so does an [`ALLOWLIST`] entry with no
 //! matching edge — a removed dependency must have its entry removed too,
 //! or it could be silently reintroduced later without the review this
-//! guard exists to force. This file is the only written record of these
+//! guard exists to force. This file is the source of truth for these
 //! rules; keep this comment and [`ALLOWLIST`] in sync with reality.
 //!
 //! Dev-dependencies are exempt: Cargo permits dev-dependency cycles (e.g.

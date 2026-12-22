@@ -39,12 +39,10 @@ pub(crate) fn healthcheck_service(request: HealthcheckRequest) -> Result<Healthc
 
 /// [`healthcheck_service`] against an explicit state path.
 ///
-/// Split out the way `engines/lemonade`'s `healthcheck_service_at` already is:
-/// [`service_files`] resolves through the caller's real `AppPaths`, so the RPC
-/// handler itself could not be driven from a test, and the `device` it answers
-/// with was only covered by calling [`reported_device`] directly — a test that
-/// stays green if this handler stops consulting it at all (see
-/// `healthcheck_rpc_answers_with_the_device_the_state_file_describes`).
+/// Split out because [`service_files`] resolves through the caller's real
+/// `AppPaths`, so a test could not drive the RPC handler itself. The `device`
+/// it answers with comes from [`reported_device`]; see
+/// `healthcheck_rpc_answers_with_the_device_the_state_file_describes`.
 pub(crate) fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckResponse> {
     let state = read_service_state(state_path).ok();
     let endpoint_url = state.as_ref().and_then(endpoint_url_from_state);
@@ -87,21 +85,19 @@ pub(crate) fn healthcheck_service_at(state_path: &Path) -> Result<HealthcheckRes
 
 /// The device string reported once state exists for the service.
 ///
-/// vLLM only ever runs on ROCm here (`device_policy` is pinned to
-/// `gpu_required` at launch), so the backend half is fixed — but the shape has
-/// to match what `engines/lemonade` reports, because
-/// `rocm serve`'s `device:` row and `rocm services list` print whichever engine
-/// answered verbatim. It used to be the literal `"rocm_gpu"`, so the same row
-/// read `rocm_gpu` for vLLM and `vulkan gpu 0` for Lemonade, and neither
-/// README.md nor `docs/manual-testing.md` described the former. Both halves are
-/// now formatted by [`rocm_engine_protocol::format_reported_device`], shared
-/// with Lemonade, which is also what keeps an unpinned launch from rendering a
-/// dangling `rocm gpu`.
+/// vLLM runs on ROCm only here (`process::normalize_vllm_device_policy`
+/// resolves the policy to `gpu_required` or refuses it), so the backend half
+/// is fixed — but the shape has to match what `engines/lemonade` reports,
+/// because `rocm serve`'s `device:` row and `rocm services list` print
+/// whichever engine answered verbatim. Both halves are formatted by
+/// [`rocm_engine_protocol::format_reported_device`], shared with Lemonade,
+/// which is also what keeps an unpinned launch from rendering a dangling
+/// `rocm gpu`.
 ///
 /// The ordinal comes from
 /// [`rocm_engine_protocol::first_gpu_index_from_state`] for the same reason:
 /// this engine and Lemonade read the same `gpu_indices` key out of state files
-/// of the same shape, and had byte-identical private copies of that read.
+/// of the same shape.
 fn reported_device(state: &Value) -> String {
     rocm_engine_protocol::format_reported_device(
         "rocm",
@@ -240,14 +236,13 @@ pub(crate) fn read_service_state(path: &Path) -> Result<Value> {
 /// Replace the service's state file whole, under the state directory's lock
 /// and published atomically ([`rocm_core::write_json_state_file`]).
 ///
-/// [`write_running_state`] is the only caller; the terminal status is a patch
-/// ([`write_terminal_state`]). It used to be a lock-free `fs::write`, which is
-/// a problem this PR's own change made reachable: the document being written
-/// now includes a host GPU probe (`rocm_core::pinned_gpu_name`, up to seconds
-/// on Windows), and `rocmd`'s Anthropic-proxy thread — a thread of *this*
-/// process — publishes its endpoint into the same file in that window. Going
-/// through `write_json_state_file` both orders this against every merge and
-/// carries that publication through the rewrite, as `engines/lemonade`'s
+/// [`write_running_state`] writes through it; the terminal status is a patch
+/// ([`write_terminal_state`]). The document it writes includes a host GPU
+/// probe (`rocm_core::pinned_gpu_name`, up to seconds on Windows), and
+/// `rocmd`'s Anthropic-proxy thread — a thread of *this* process — publishes
+/// its endpoint into the same file in that window. Going through
+/// `write_json_state_file` both orders this against a concurrent merge and carries
+/// that publication through the rewrite, as `engines/lemonade`'s
 /// `write_state` does.
 fn write_state(path: &Path, value: &Value) -> Result<()> {
     rocm_core::write_json_state_file(path, value)
@@ -739,10 +734,9 @@ mod tests {
     /// The `device` the Healthcheck RPC *itself* answers with, not the private
     /// formatter it is supposed to call.
     ///
-    /// Every other device test in the three engines calls `reported_device`
-    /// directly, so reverting this handler's `Some(state) => reported_device`
-    /// wiring to the old hardcoded literal kept the whole suite green. This
-    /// drives the handler.
+    /// This drives the handler rather than `reported_device`, so reverting its
+    /// `Some(state) => reported_device` wiring to a hardcoded literal turns it
+    /// red.
     ///
     /// The planted state carries no endpoint, so no HTTP probe is made and
     /// `listed`/`ready` are false — which is the point: this engine reports

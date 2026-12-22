@@ -267,26 +267,17 @@ The examples are not the full list:
 - the [reference.md](skills/rocm-doctor/reference.md) table and the
   [SKILL.md](skills/rocm-doctor/SKILL.md) sentences that §7's `reference.md`
   fixture bullet describes: they stay until ROCMAI-1822 decides on them
-- the tests in [cli.rs](apps/rocm/src/cli.rs),
-  [gguf_source.rs](crates/rocm-core/src/gguf_source.rs),
-  [service_control.rs](apps/rocm/src/service_control.rs) and
-  [uninstall_plan.rs](apps/rocm/src/uninstall_plan.rs) that hold a README or
-  [manual-testing.md](docs/manual-testing.md) sentence to help text or a
-  constant: ROCMAI-1885 removes each or states why it stays
-- the tool-version pins in [CONTRIBUTING.md](CONTRIBUTING.md) and
-  [MANIFEST.md](MANIFEST.md), which
-  `pinned_tool_versions_match_across_docs_and_workflows` in
-  [workflow_contract.rs](xtask/src/workflow_contract.rs) and
-  `pinned_version_matches_ci_and_contributing` in
-  [lychee.rs](xtask/src/lychee.rs) hold to the workflows and to the version
-  constants in xtask
+- the test in [cli.rs](apps/rocm/src/cli.rs) that holds the README's Quick
+  reference table to the commands `rocm --help` lists: it stays until
+  ROCMAI-1812 and ROCMAI-1813 decide on the command reference
 - the lane lists in the e2e README, which `e2e_readme_lane_lists_match_the_workflows`
   in [workflow_contract.rs](xtask/src/workflow_contract.rs) holds to the lanes
   the workflows declare
 
-The pin tests also tie a workflow to a Rust constant (`ci.yml` to
-`ABOUT_VERSION`, say). That is not a transitional copy but §3's case, where
-neither side can read the other.
+A test that ties a workflow to a Rust constant (`ci.yml` to `ABOUT_VERSION`,
+say, in `cargo_about_pins_in_workflows_match_tpn_about_version` in
+[workflow_contract.rs](xtask/src/workflow_contract.rs)) is not a transitional
+copy but §3's case, where neither side can read the other.
 
 For the docs, PR text and commit messages a change touches or owes:
 
@@ -313,11 +304,6 @@ For the docs, PR text and commit messages a change touches or owes:
   [lychee.toml](lychee.toml) says why the link check skips it), README.md and
   CONTRIBUTING.md, and a link leaving a skill folder in `skills/` (published or embedded elsewhere, §7). This covers citations you add or
   edit, not converting existing bare paths in an unrelated change
-- when you add, rename or remove a source file that `cargo xtask check-architecture-doc`
-  covers ([architecture_doc.rs](xtask/src/architecture_doc.rs) says which files),
-  update its entry in [docs/architecture.md](docs/architecture.md) in the same change; the check fails
-  on a file with no entry, but reads no prose, so keeping an entry's description
-  true is still on you
 - write the PR body from the final diff, not the first commit, and re-read it after
   every review-fix commit: it lists every user-visible change (including ones on other
   platforms), names the lane that exercises the new behavior, and states the reason when
@@ -333,7 +319,8 @@ For the docs, PR text and commit messages a change touches or owes:
 
 ## 6) rocm-cli Architecture Guardrails
 
-- new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; [docs/architecture.md](docs/architecture.md) has the module map and says where a command's enum and dispatch go and which modules are exceptions
+- new subsystems/subcommands: default their domain implementation to its own file from day one, not growth inside `main.rs`/`lib.rs` awaiting a future extraction pass; the "Where new code goes" section of [docs/architecture.md](docs/architecture.md#where-new-code-goes) says where a new command's enum, dispatch and handler go
+- a module doc (`//!`) says why the file exists, its role and boundary, or a rationale or constraint the code does not show, or points at an owner by file and symbol; it does not restate what the code says and makes no claim about other callers or files. A file whose role is clear from its name and contents needs one short line or none. Nothing checks module docs, and no document keeps an entry per file
 - `crates/rocm-engine-protocol` is a contract surface; verify all impacted engines after protocol changes
 - first-party crate-layering invariants (e.g. `rocmd` must never depend on `rocm`) are enforced by `cargo xtask check-crate-edges` (`xtask/src/crate_edges.rs`); a new first-party dependency edge failing that check means the edge needs review, not a bypass
 - source file size is checked by `cargo xtask check-module-size` ([`module_size.rs`](xtask/src/module_size.rs), which owns the limit): a PR that would push a file past it splits the file in the same change; do not raise the limit or opt a file out. A file over it is split before anything else merges, for the reason the module-size step's comment in [`ci.yml`](.github/workflows/ci.yml) gives
@@ -341,8 +328,8 @@ For the docs, PR text and commit messages a change touches or owes:
 - preserve strict GPU-required behavior; do not introduce silent CPU fallback
 - respect platform gates (for example, native Windows handling for vLLM)
 - pin third-party GitHub Actions to a full commit SHA with a trailing version comment, never a moving tag (`@v2`, `@main`); a retagged or compromised action otherwise enters CI silently. Bump the SHA and its trailing version comment together when upgrading
-- before hand-rolling CLI output (completion reports, progress/spinner indicators, confirmation/approval prompts, `Try:` recovery footers, marked listings, `--json` output) or dash-TUI code (approval prompts, job consoles, panels, status colors, text fields, scrolling, keyboard shortcuts), look for a shared component in the module map in [docs/architecture.md](docs/architecture.md) and the module docs of the files it names, and reuse it instead of duplicating the pattern inline (e.g. [`cli_report.rs`](apps/rocm/src/cli_report.rs)'s `ActionReport`); extend the component if it does not yet cover the needed case. The CLI and the dash-TUI each have their own set, and the two are not interchangeable. `cargo test -p xtask dash_text_edit_contract` ([`dash_text_edit_contract.rs`](xtask/src/dash_text_edit_contract.rs)) fails a hand-rolled text-field edit in the dash-TUI
-- before adding any other helper function (formatting, parsing, endpoint or path handling, a file or HTTP utility), look for one that already does the job: search the crate you are in, `crates/rocm-core` and `crates/rocm-engine-protocol` by name and by purpose, and the shared components the module map names. Use it, or extend it where it nearly fits. A helper that a second module or crate needs goes to the lowest crate both callers may depend on, normally `crates/rocm-core`, and is not copied: a copy keeps the old behavior when the original is fixed, so the callers of the copy do not get the fix. A copy that has to stay, such as the dash-TUI's `quote_display_arg` (the dash-TUI may not depend on `rocm-core`, see [`crate_edges.rs`](xtask/src/crate_edges.rs)), says why in a comment and is held equal to its original by a test, as the property test in [`shell_quote.rs`](apps/rocm/src/shell_quote.rs) holds that one
+- before hand-rolling CLI output (completion reports, progress/spinner indicators, confirmation/approval prompts, `Try:` recovery footers, marked listings, `--json` output) or dash-TUI code (approval prompts, job consoles, panels, status colors, text fields, scrolling, keyboard shortcuts), look for a shared component in the overview in [docs/architecture.md](docs/architecture.md), and reuse it instead of duplicating the pattern inline (e.g. [`cli_report.rs`](apps/rocm/src/cli_report.rs)'s `ActionReport`); extend the component if it does not yet cover the needed case. The CLI and the dash-TUI each have their own set, and the two are not interchangeable. `cargo test -p xtask dash_text_edit_contract` ([`dash_text_edit_contract.rs`](xtask/src/dash_text_edit_contract.rs)) fails a hand-rolled text-field edit in the dash-TUI
+- before adding any other helper function (formatting, parsing, endpoint or path handling, a file or HTTP utility), look for one that already does the job: search the crate you are in, `crates/rocm-core` and `crates/rocm-engine-protocol` by name and by purpose, and the shared components the bullet above points to. Use it, or extend it where it nearly fits. A helper that a second module or crate needs goes to the lowest crate both callers may depend on, normally `crates/rocm-core`, and is not copied: a copy keeps the old behavior when the original is fixed, so the callers of the copy do not get the fix. A copy that has to stay, such as the dash-TUI's `quote_display_arg` (the dash-TUI may not depend on `rocm-core`, see [`crate_edges.rs`](xtask/src/crate_edges.rs)), says why in a comment and is held equal to its original by a test, as the property test in [`shell_quote.rs`](apps/rocm/src/shell_quote.rs) holds that one
 - supported host platforms are Windows and Linux only (including WSL where documented)
 - platforms outside Windows/Linux are unsupported; do not implement, debug, or "fix" unsupported-platform behavior
   - if a test fails only on unsupported platforms (e.g., macOS), skip or mark as out of scope; do not alter logic to make it pass

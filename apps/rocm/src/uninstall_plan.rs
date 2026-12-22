@@ -5,12 +5,6 @@
 //! The uninstall plan: what would be removed, how that plan is rendered for
 //! review, and the filesystem-removal primitive used to carry it out.
 //!
-//! First relocated mechanically from `main.rs` (the `relocation` class in
-//! `docs/architecture.md`); the protected-root judgment described at the end
-//! was added here afterwards.
-//! `dispatch()`'s call sites are unaffected: none of this module's functions
-//! are called directly from `dispatch()`.
-//!
 //! This is deliberately a separate file from `uninstall.rs`, not folded into
 //! it: `uninstall.rs` owns what `rocm uninstall` itself does — carrying the
 //! plan out (`apply_uninstall_plan`, the one step that deletes), undoing the
@@ -53,7 +47,9 @@
 //! protected locations (`judge_uninstall_root`), so a refused root lands in
 //! `UninstallPlan::refused` with the advice that clears it, and records what
 //! each planned entry was (`PlannedAs`) so `uninstall.rs` can check it again
-//! right before removing it (with `entry_path`).
+//! right before removing it (with `entry_path`). An entry spelled through another
+//! planned link is set aside at the end of the build (`finish_actions`), because
+//! that path stops naming anything once the link is unlinked.
 //!
 //! `measure_plan_sizes` returns the sizes its callers store in `UninstallPlan::sizes`
 //! before the review is printed, so each listed entry can show what it holds
@@ -72,7 +68,13 @@ use rocm_core::{AppPaths, daemon_binary_path};
 
 use crate::disk_usage::{Measurement, measure_path};
 use crate::managed_service_status::load_managed_services;
+use crate::remove_with_fallback::first_then_on_failure;
 use crate::{format_bytes, python_install, remote, uninstall};
+
+mod links;
+
+use links::leave_entries_behind_planned_links;
+pub(crate) use links::recorded_location;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct UninstallOptions {
@@ -784,8 +786,6 @@ pub(crate) fn build_uninstall_plan_with(
         }
     }
 
-    plan.warnings.extend(shared_cache_notes(&plan.actions));
-
     let managed_services = load_managed_services(paths).unwrap_or_default();
     if !managed_services.is_empty() {
         plan.warnings.push(format!(
@@ -866,6 +866,17 @@ pub(crate) fn build_uninstall_plan_with(
         ));
     }
 
+    finish_actions(&mut plan, &shared_cache_candidates());
+    Ok(plan)
+}
+
+/// Settle which entries the plan really removes, then describe what that
+/// leaves: the notes about shared caches are about the entries that remain, so
+/// they are computed after the entries that stay in place have left the list.
+fn finish_actions(plan: &mut UninstallPlan, shared: &[SharedCache]) {
+    leave_entries_behind_planned_links(plan);
+    plan.warnings
+        .extend(shared_cache_notes_for(&plan.actions, shared));
     // Sorted so `dedup_by` sees a path planned twice side by side. A path also
     // sorts before every path inside it, so a folder is removed before anything
     // planned inside it, which is then gone by its turn: `recheck` in
@@ -874,7 +885,6 @@ pub(crate) fn build_uninstall_plan_with(
     plan.actions
         .sort_by(|left, right| left.path.cmp(&right.path));
     plan.actions.dedup_by(|left, right| left.path == right.path);
-    Ok(plan)
 }
 
 /// Plan removing the installed binaries beside the running one, which
@@ -1133,18 +1143,6 @@ pub(crate) fn render_uninstall_plan(
     output
 }
 
-/// Caches that ROCm CLI causes to be filled but does not own.
-///
-/// These are usually the largest things on disk after an install, so a plan
-/// that stays silent about them reads as a clean slate it does not deliver.
-/// Each one that exists is reported either way: left in place when it sits
-/// outside every root being removed, or deleted when it sits inside one — the
-/// case where staying silent would be worst, because a root pointed at
-/// something like `~/.cache` takes these caches with it.
-fn shared_cache_notes(planned: &[UninstallPlanEntry]) -> Vec<String> {
-    shared_cache_notes_for(planned, &shared_cache_candidates())
-}
-
 /// A shared cache, named the two ways a plan may need to talk about it.
 pub(crate) struct SharedCache {
     pub(crate) path: PathBuf,
@@ -1158,7 +1156,16 @@ pub(crate) struct SharedCache {
     pub(crate) pronoun: &'static str,
 }
 
-/// The pure part of [`shared_cache_notes`], so the classification is testable
+/// Caches that ROCm CLI causes to be filled but does not own.
+///
+/// These are usually the largest things on disk after an install, so a plan
+/// that stays silent about them reads as a clean slate it does not deliver.
+/// Each one that exists is reported either way: left in place when it sits
+/// outside every root being removed, or deleted when it sits inside one — the
+/// case where staying silent would be worst, because a root pointed at
+/// something like `~/.cache` takes these caches with it.
+///
+/// Takes the candidates as an argument so the classification is testable
 /// without depending on the caller's real environment.
 ///
 /// A planned root only takes a cache with it when it is a real directory: a
@@ -1396,7 +1403,12 @@ pub(crate) fn remove_path(path: &Path) -> Result<()> {
     };
     let path = path.as_path();
     if metadata.file_type().is_symlink() || metadata.is_file() {
-        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+        // A directory symlink or junction on Windows is removed with
+        // `remove_dir`; `first_then_on_failure`'s own doc comment covers why
+        // this is shared with `comfyui::source_swap::remove_path_io` instead
+        // of duplicated.
+        first_then_on_failure(|| fs::remove_file(path), || fs::remove_dir(path))
+            .with_context(|| format!("failed to remove {}", path.display()))?;
     } else if metadata.is_dir() {
         fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))?;
     } else {
@@ -1794,6 +1806,291 @@ mod tests {
         assert!(error.contains("is your home folder"), "{error}");
         assert!(thesis_left, "the home folder was emptied");
         assert!(config_left, "a refused plan still removed another root");
+    }
+
+    /// `~/.rocm` is a link to another disk and the default cache sits inside it,
+    /// spelled through the link. Removal unlinks the link and never follows it,
+    /// so the cache could not be reached afterwards: it is left alone and the
+    /// review says so, rather than listing it as removed.
+    #[test]
+    #[cfg(unix)]
+    fn an_entry_spelled_through_a_linked_root_is_left_alone_and_said_so() {
+        let root = std::env::temp_dir().join(format!("rocm-behind-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let real = home.join("bigdisk").join("rocm");
+        std::fs::create_dir_all(real.join("cache")).unwrap();
+        let link = home.join(".rocm");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let paths = AppPaths {
+            config_dir: link.clone(),
+            data_dir: home.join("data"),
+            cache_dir: link.join("cache"),
+        };
+        let options = super::UninstallOptions {
+            keep_binaries: true,
+            ..super::UninstallOptions::default()
+        };
+        let plan = super::build_uninstall_plan_for_home(
+            &paths,
+            &rocm_core::AppPathSources::default(),
+            &options,
+            Some(&home),
+        )
+        .unwrap();
+        let text = plan.skipped.join("\n");
+        let kinds: Vec<_> = plan.actions.iter().map(|entry| entry.kind).collect();
+        let canonical_cache = rocm_core::canonicalize_for_compare(&real.join("cache")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kinds, ["config"], "{plan:?}");
+        assert!(
+            text.contains(&format!(
+                "cache {} is behind the link {}, which is removed without being followed, so it \
+                 is left in place (really at {}); delete it yourself if you no longer need it",
+                link.join("cache").display(),
+                link.display(),
+                canonical_cache.display()
+            )),
+            "{text}"
+        );
+    }
+
+    fn entry_planned_as(
+        kind: &'static str,
+        path: &Path,
+        planned: super::PlannedAs,
+    ) -> super::UninstallPlanEntry {
+        super::UninstallPlanEntry {
+            kind,
+            path: path.to_path_buf(),
+            planned,
+        }
+    }
+
+    /// The warning about a shared cache is about what the plan still removes: a
+    /// cache left in place behind a link is "not removed", and must not also be
+    /// announced as deleted with a `--keep-cache` advice that changes nothing.
+    #[test]
+    #[cfg(unix)]
+    fn a_cache_left_behind_a_link_is_not_announced_as_deleted() {
+        let root = std::env::temp_dir().join(format!("rocm-notes-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("bigdisk");
+        std::fs::create_dir_all(real.join("cache").join("hub")).unwrap();
+        let link = root.join("config");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cache = link.join("cache");
+        let mut plan = super::UninstallPlan {
+            actions: vec![
+                entry_planned_as(
+                    "config",
+                    &link,
+                    super::PlannedAs::Link {
+                        parent: Some(root.clone()),
+                    },
+                ),
+                entry_planned_as("cache", &cache, super::PlannedAs::Dir(real.join("cache"))),
+            ],
+            ..super::UninstallPlan::default()
+        };
+        super::finish_actions(&mut plan, &[test_shared_cache(cache.join("hub"))]);
+        let notes = plan.warnings.join("\n");
+        let kinds: Vec<_> = plan.actions.iter().map(|entry| entry.kind).collect();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kinds, ["config"], "{plan:?}");
+        assert!(!notes.contains("WILL BE DELETED"), "{notes}");
+        assert!(notes.contains("not removed"), "{notes}");
+    }
+
+    /// The cache is spelled through the link, but a data folder set to where the
+    /// link points removes the folder holding it. The review must not promise it
+    /// stays: it goes with that folder, and says so.
+    #[test]
+    fn an_entry_behind_a_link_goes_with_a_real_folder_that_holds_it() {
+        let link = Path::new("/h").join(".rocm");
+        let real = Path::new("/h").join("bigdisk").join("rocm");
+        let cache = link.join("cache");
+        let mut plan = super::UninstallPlan {
+            actions: vec![
+                entry_planned_as(
+                    "config",
+                    &link,
+                    super::PlannedAs::Link {
+                        parent: Some(PathBuf::from("/h")),
+                    },
+                ),
+                entry_planned_as("cache", &cache, super::PlannedAs::Dir(real.join("cache"))),
+                entry_planned_as("data", &real, super::PlannedAs::Dir(real.clone())),
+            ],
+            ..super::UninstallPlan::default()
+        };
+        super::leave_entries_behind_planned_links(&mut plan);
+        let kinds: Vec<_> = plan.actions.iter().map(|entry| entry.kind).collect();
+        let warnings = plan.warnings.join("\n");
+
+        assert_eq!(kinds, ["config", "data"], "{plan:?}");
+        assert!(
+            warnings.contains(&format!(
+                "cache {} is behind the link {}, which is removed without being followed, so it \
+                 is not removed by that path; it goes with the data folder {}, which holds it \
+                 (really at {})",
+                cache.display(),
+                link.display(),
+                real.display(),
+                real.join("cache").display()
+            )),
+            "{warnings}"
+        );
+        // A removal is not filed as something left alone.
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    }
+
+    /// A link nested in another planned link is cut off by that one, so an entry
+    /// behind both is said to be behind the outer link, which is the one that
+    /// goes first.
+    #[test]
+    fn an_entry_behind_nested_links_names_the_outermost() {
+        let outer = Path::new("/h").join(".rocm");
+        let inner = outer.join("conf");
+        let cache = inner.join("cache");
+        let link = |kind, path: &Path| {
+            entry_planned_as(
+                kind,
+                path,
+                super::PlannedAs::Link {
+                    parent: Some(PathBuf::from("/real")),
+                },
+            )
+        };
+        let mut plan = super::UninstallPlan {
+            actions: vec![
+                link("config", &inner),
+                link("data", &outer),
+                entry_planned_as("cache", &cache, super::PlannedAs::Unchecked),
+            ],
+            ..super::UninstallPlan::default()
+        };
+        super::leave_entries_behind_planned_links(&mut plan);
+        let skipped = plan.skipped.join("\n");
+
+        assert!(
+            skipped.contains(&format!(
+                "cache {} is behind the link {},",
+                cache.display(),
+                outer.display()
+            )),
+            "{skipped}"
+        );
+        assert!(
+            !skipped.contains(&format!("the link {},", inner.display())),
+            "{skipped}"
+        );
+    }
+
+    /// An entry that is itself a link or a file, behind a planned link, is left
+    /// in place with where it really is, as a folder is: the location comes from
+    /// the same value the run reads.
+    #[test]
+    fn a_link_or_file_behind_a_link_is_left_in_place_with_where_it_is() {
+        let link = Path::new("/h").join(".rocm");
+        let parent = Path::new("/h").join("bigdisk").join("rocm");
+        let mut plan = super::UninstallPlan {
+            actions: vec![
+                entry_planned_as(
+                    "config",
+                    &link,
+                    super::PlannedAs::Link {
+                        parent: Some(PathBuf::from("/h")),
+                    },
+                ),
+                entry_planned_as(
+                    "cache",
+                    &link.join("cache-link"),
+                    super::PlannedAs::Link {
+                        parent: Some(parent.clone()),
+                    },
+                ),
+                entry_planned_as(
+                    "binary",
+                    &link.join("rocm"),
+                    super::PlannedAs::File {
+                        parent: Some(parent.clone()),
+                    },
+                ),
+                entry_planned_as("config", &link.join("x"), super::PlannedAs::Unchecked),
+            ],
+            ..super::UninstallPlan::default()
+        };
+        super::leave_entries_behind_planned_links(&mut plan);
+        let note = plan.skipped.join("\n");
+
+        assert_eq!(plan.actions.len(), 1, "{plan:?}");
+        for name in ["cache-link", "rocm"] {
+            assert!(
+                note.contains(&format!(
+                    "left in place (really at {})",
+                    parent.join(name).display()
+                )),
+                "{note}"
+            );
+        }
+        assert!(
+            note.ends_with(&format!(
+                "config {} is behind the link {}, which is removed without being followed, so it \
+                 is left in place; delete it yourself if you no longer need it",
+                link.join("x").display(),
+                link.display()
+            )),
+            "an entry with no recorded location still says it is left: {note}"
+        );
+    }
+
+    /// The other side of the order: a spelling the plan does not match to the
+    /// link, here a `..` before it, that sorts before the link is removed while
+    /// the link still exists, so it goes through the link to the real folder. The
+    /// order comes from `finish_actions`, which this builds the plan through.
+    #[test]
+    #[cfg(unix)]
+    fn an_unmatched_spelling_that_sorts_before_the_link_is_removed_through_it() {
+        let root = std::env::temp_dir().join(format!("rocm-sort-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let real = home.join("bigdisk").join("rocm");
+        std::fs::create_dir_all(real.join("cache")).unwrap();
+        std::fs::write(real.join("cache").join("blob"), b"x").unwrap();
+        std::fs::create_dir_all(home.join(".a")).unwrap();
+        let link = home.join(".rocm");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cache = home.join(".a").join("..").join(".rocm").join("cache");
+        let paths = AppPaths {
+            config_dir: link.clone(),
+            data_dir: home.join("data"),
+            cache_dir: cache,
+        };
+        let options = super::UninstallOptions {
+            yes: true,
+            keep_binaries: true,
+            ..super::UninstallOptions::default()
+        };
+        let plan = super::build_uninstall_plan_for_home(
+            &paths,
+            &rocm_core::AppPathSources::default(),
+            &options,
+            Some(&home),
+        )
+        .unwrap();
+        let order: Vec<_> = plan.actions.iter().map(|entry| entry.kind).collect();
+        let outcome = crate::uninstall::apply_uninstall_plan(&plan);
+        let cache_left = real.join("cache").exists();
+        let link_left = std::fs::symlink_metadata(&link).is_ok();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(order, ["cache", "config"], "{plan:?}");
+        outcome.expect("the plan applies");
+        assert!(!cache_left, "the cache was kept although it sorts first");
+        assert!(!link_left, "the config link was not removed");
     }
 
     fn refused_plan(root: &Path) -> super::UninstallPlan {
@@ -2209,9 +2506,9 @@ mod tests {
 
     /// Where these tests build their fake homes: the temp folder, unless it
     /// is inside a folder of homes. There a fake home's siblings are judged
-    /// as other users' homes (`homes_parents_on` in rocm-core's `runtime.rs`
-    /// lists `/home` and `/Users`), which these tests do not mean, so such a
-    /// temp folder is swapped for `/tmp`.
+    /// as other users' homes (`homes_parents_on` in rocm-core's
+    /// `runtime/deletion_guards.rs` lists `/home` and `/Users`), which these
+    /// tests do not mean, so such a temp folder is swapped for `/tmp`.
     fn sandbox_base() -> PathBuf {
         let temp = std::env::temp_dir();
         if cfg!(unix) && (temp.starts_with("/home") || temp.starts_with("/Users")) {
@@ -2226,55 +2523,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         root.canonicalize().unwrap()
-    }
-
-    /// README's "It never removes" list names exactly the system roots
-    /// `rocm uninstall` refuses, on both platforms: every root in the list is
-    /// named there, and every system folder named there is refused as one.
-    /// Not `cfg(unix)`: both platforms are parameters, so this runs on every
-    /// lane. README is read at run time rather than embedded, so it is not
-    /// compiled into the test binary as data; `rocm` is already a README
-    /// reader in xtask's `cross_crate_reads`, so a README change runs it.
-    #[test]
-    fn readme_names_every_uninstall_system_root() {
-        let readme =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
-                .expect("README.md at the repo root");
-        let section = readme
-            .split_once("It never removes:")
-            .and_then(|(_, rest)| rest.split_once("Anywhere else outside your home folder"))
-            .map(|(section, _)| section)
-            .expect("README's `rocm uninstall` section lists what it never removes");
-        let bullet = section
-            .split("\n- ")
-            .find(|bullet| bullet.starts_with("`/usr`"))
-            .expect("the system-folder bullet");
-        let named: Vec<&str> = bullet.split('`').skip(1).step_by(2).collect();
-        for (platform, drive) in [
-            (rocm_core::RuntimePlatform::Linux, "C:"),
-            (rocm_core::RuntimePlatform::Windows, "C:"),
-        ] {
-            for root in rocm_core::uninstall_system_roots_on(platform, drive) {
-                let shown = if platform.is_windows() {
-                    root.file_name().unwrap().to_string_lossy().into_owned()
-                } else {
-                    root.display().to_string()
-                };
-                assert!(named.contains(&shown.as_str()), "README omits `{shown}`");
-            }
-        }
-        for name in named.iter().filter(|name| !name.contains('<')) {
-            let (path, platform) = if name.starts_with('/') {
-                ((*name).to_owned(), rocm_core::RuntimePlatform::Linux)
-            } else {
-                (format!("C:/{name}"), rocm_core::RuntimePlatform::Windows)
-            };
-            assert_eq!(
-                rocm_core::uninstall_root_verdict_on(Path::new(&path), None, &[], platform, "C:"),
-                rocm_core::UninstallRootVerdict::Refused(rocm_core::ProtectedLocation::System),
-                "README names `{name}` as a system folder"
-            );
-        }
     }
 
     /// A planned root's path is its compared spelling, with Windows' `\\?\`
@@ -2300,6 +2548,87 @@ mod tests {
         assert!(spelling.len() > 260, "{spelling}");
         removed.unwrap();
         assert!(gone, "the long root is still there");
+    }
+
+    /// Plants `link` as a directory symlink to `target`, falling back to a
+    /// junction when the host grants no `SeCreateSymbolicLinkPrivilege` (common
+    /// on self-hosted CI runners) — `rocm_core::directory_link`'s fixture
+    /// helper, which `tests/e2e-cucumber/tests/e2e.rs`'s `link_directory` uses
+    /// for the same fallback, so the two never drift apart under separate
+    /// copies.
+    #[cfg(windows)]
+    fn plant_directory_symlink(target: &Path, link: &Path) {
+        rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to plant a directory link at {}: {error}",
+                    link.display()
+                )
+            });
+    }
+
+    /// Plants `link` as a directory junction to `target` unconditionally, so
+    /// junction removal is covered even on a host where
+    /// [`plant_directory_symlink`] already fell back to one itself.
+    #[cfg(windows)]
+    fn plant_junction(target: &Path, link: &Path) {
+        rocm_core::directory_link::plant_directory_junction(target, link).unwrap_or_else(|error| {
+            panic!("failed to plant a junction at {}: {error}", link.display())
+        });
+    }
+
+    /// A function that plants a directory link of one kind or another
+    /// (`plant_directory_symlink`, `plant_junction`) at `link`, pointing at
+    /// `target`. Named so the table below in
+    /// `a_directory_symlink_or_junction_root_is_unlinked_not_followed` reads as
+    /// a plain array type instead of tripping clippy's `type_complexity` lint.
+    #[cfg(windows)]
+    type DirectoryLinkPlanter = fn(&Path, &Path);
+
+    /// `remove_path` unlinks a directory symlink or junction root itself,
+    /// never following it into its target — the Windows side of the bug this
+    /// module's `remove_path` fixed: `fs::remove_file` alone (`DeleteFileW`)
+    /// rejects a directory symlink or junction, which needs `fs::remove_dir`
+    /// (`RemoveDirectoryW`) instead. Covers both kinds of link, each with and
+    /// without a trailing `\` in the path handed to `remove_path` (`entry_path`
+    /// already strips that before the metadata check, so this does not repeat
+    /// the Linux trailing-slash scenarios' own coverage of that part).
+    #[test]
+    #[cfg(windows)]
+    fn a_directory_symlink_or_junction_root_is_unlinked_not_followed() {
+        let root = sandbox("windows-link-removal");
+        let kinds: [(&str, DirectoryLinkPlanter); 2] = [
+            ("symlink", plant_directory_symlink),
+            ("junction", plant_junction),
+        ];
+        for (kind, plant) in kinds {
+            for trailing_slash in [false, true] {
+                let target = root.join(format!("{kind}-{trailing_slash}-target"));
+                let link = root.join(format!("{kind}-{trailing_slash}-link"));
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("keep.txt"), b"user data").unwrap();
+                plant(&target, &link);
+                let spelling = if trailing_slash {
+                    PathBuf::from(format!(r"{}\", link.display()))
+                } else {
+                    link.clone()
+                };
+                super::remove_path(&spelling).unwrap_or_else(|error| {
+                    panic!(
+                        "failed to remove the {kind} link (trailing_slash={trailing_slash}): {error}"
+                    )
+                });
+                assert!(
+                    std::fs::symlink_metadata(&link).is_err(),
+                    "the {kind} link is still there"
+                );
+                assert!(
+                    target.join("keep.txt").exists(),
+                    "the {kind}'s target was followed and deleted"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The review's dry run planned all of these for deletion. Each is refused
@@ -2663,6 +2992,45 @@ mod tests {
         assert!(plan.refused.is_empty(), "{plan:?}");
         assert_eq!(plan.actions.len(), 1, "{plan:?}");
         assert_eq!(plan.actions[0].path, home.join("venv"), "{plan:?}");
+        assert!(
+            matches!(plan.actions[0].planned, super::PlannedAs::Link { .. }),
+            "{plan:?}"
+        );
+    }
+
+    /// A link root outside home needs no marker to be removed: `judge_uninstall_root`'s
+    /// `!metadata.is_dir()` branch acts on `Refused` alone and waves `NeedsMarker` through
+    /// unchecked, unlike its directory branch's `NeedsMarker if !is_root_marker(..)` arm,
+    /// which refuses as `NotMarked` without one. No file here is ever created as
+    /// `rocm_core::ROCM_CLI_ROOT_MARKER`, so a refusal would mean the asymmetry broke.
+    /// This is now the only coverage of that asymmetry: `tests/e2e-cucumber`'s
+    /// `uninstall-01`/`-02`/`-31` planted their cache link outside the scenario home
+    /// the same way until ROCMAI-709 moved it inside home (to clear Windows's
+    /// `OtherUsersHome` refusal there), which took the e2e scenarios off this branch.
+    #[test]
+    // Unix only: it needs a folder outside the sandbox home that is not another
+    // user's, and on Windows the temp folder is itself inside `C:\\Users\\<runner>`,
+    // where everything outside the sandbox home counts as another user's home.
+    #[cfg(unix)]
+    fn a_link_root_outside_home_is_planned_without_a_marker() {
+        let root = sandbox("link-outside-home-no-marker");
+        let home = root.join("users").join("home");
+        let target = root.join("elsewhere-target");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("rocm-cache");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let plan = super::build_uninstall_plan_for_home(
+            &data_only(link.clone(), &root),
+            &rocm_core::AppPathSources::default(),
+            &keep_binaries(),
+            Some(&home),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(plan.refused.is_empty(), "{plan:?}");
+        assert_eq!(plan.actions.len(), 1, "{plan:?}");
+        assert_eq!(plan.actions[0].path, link, "{plan:?}");
         assert!(
             matches!(plan.actions[0].planned, super::PlannedAs::Link { .. }),
             "{plan:?}"
