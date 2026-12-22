@@ -389,6 +389,9 @@ mod tests {
     /// the first byte of what it matched, so a call shown in a doc comment
     /// (`repo_root().join("...")`) or held in a test fixture string is not
     /// taken for a read.
+    ///
+    /// It lexes the whole file, so a scanner builds it only after finding its
+    /// needle in the text: most files hold none of them.
     fn code_mask(text: &str) -> Vec<bool> {
         let stripped = crate::rust_source::strip_literals_and_comments(text);
         // The stripper writes one character for every character it reads.
@@ -403,12 +406,15 @@ mod tests {
     /// Repo-relative targets of the `include_str!`/`include_bytes!` literals in
     /// the file `file_rel`.
     fn include_targets(file_rel: &str, text: &str) -> Vec<String> {
+        let needles = ["include_str!(", "include_bytes!("];
+        if !needles.iter().any(|needle| text.contains(needle)) {
+            return Vec::new();
+        }
         let dir = file_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
         let code = code_mask(text);
         let mut targets = Vec::new();
-        for macro_name in ["include_str", "include_bytes"] {
-            let needle = format!("{macro_name}!(");
-            for (at, _) in text.match_indices(&needle) {
+        for needle in needles {
+            for (at, _) in text.match_indices(needle) {
                 if !code[at] {
                     continue;
                 }
@@ -431,6 +437,9 @@ mod tests {
     /// which [`checkout_scratch_problem`] rejects.
     fn manifest_reads(text: &str) -> Vec<Read> {
         let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        if !text.contains(&needle) {
+            return Vec::new();
+        }
         let bytes = text.as_bytes();
         let code = code_mask(text);
         let mut reads = Vec::new();
@@ -492,6 +501,9 @@ mod tests {
     /// call. A path joined later, or built at run time, is not seen.
     fn root_join_targets(text: &str) -> Vec<String> {
         let needle = "repo_root()";
+        if !text.contains(needle) {
+            return Vec::new();
+        }
         let code = code_mask(text);
         let mut targets = Vec::new();
         for (at, _) in text.match_indices(needle) {
