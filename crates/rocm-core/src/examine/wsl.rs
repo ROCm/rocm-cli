@@ -1574,3 +1574,8 @@ mod wsl_exe_ending_tests {
         assert_eq!(wsl.rocm_sees_gpu, None, "no rocminfo asks no question");
     }
 }
+
+/// [`WSL_REMOTE_PROBE`] run for real against stand-in programs.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod remote_script_tests;
