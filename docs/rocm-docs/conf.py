@@ -82,6 +82,9 @@ extensions = [
     "sphinx_design",
 ]
 exclude_patterns = []
+# Generate and publish llms.txt and llms-full.txt.
+rocm_docs_generate_llms = True
+rocm_docs_llms_base_url = "https://rocm.docs.amd.com/projects/rocm-cli/en/latest"
 
 # -- Sphinx setup ----------------------------------------------------------
 
