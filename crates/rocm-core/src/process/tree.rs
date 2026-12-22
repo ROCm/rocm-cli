@@ -37,11 +37,16 @@ pub(crate) enum TreeRead {
     /// not be the whole tree. Callers act on it as they do on [`TreeRead::Tree`];
     /// none reads again.
     Unsettled(Vec<ProcessIdentity>),
-    /// The root is not there to read: it has exited.
-    RootGone,
-    /// A process holds the root's PID, but it is not the one that was named: its
-    /// start-time differs from the one given, or between the two reads. Nothing
-    /// under it belongs to the caller.
+    /// The root is not in the reads as a process that can be told from a stranger:
+    /// it has exited, or a read did not list it, or neither read gave its
+    /// start-time although the caller named one. Only the process's own identity
+    /// says which ([`identity_state`](crate::proc_lifecycle::identity_state)), so
+    /// the caller asks it before it concludes anything.
+    RootUnlisted,
+    /// A process holds the root's PID, but it is not the one that was named: two
+    /// readable start-times differ, between the two reads or from the one given.
+    /// A start-time that could not be read is no evidence either way and does not
+    /// land here. Nothing under it belongs to the caller.
     RootChanged,
 }
 
@@ -92,6 +97,10 @@ pub(super) fn kill_pid(pid: u32, signal: i32) -> std::io::Result<()> {
 /// that exited and was handed to an unrelated process in between reads
 /// differently and is skipped, and one whose start-time was never readable cannot
 /// be verified and is skipped too.
+///
+/// A root the reads did not list is signalled alone when its own identity still
+/// confirms it ([`signal_unlisted_root`]): a read that failed to list it is no
+/// reason to leave a running, confirmed process unsignalled.
 #[cfg(not(windows))]
 pub(super) fn signal_verified_tree(
     root: &ProcessIdentity,
@@ -104,12 +113,42 @@ pub(super) fn signal_verified_tree(
             crate::proc_lifecycle::process_start_ticks,
             |pid| kill_pid(pid, signal),
         ),
-        TreeRead::RootGone => None,
+        TreeRead::RootUnlisted => {
+            signal_unlisted_root(root, crate::proc_lifecycle::identity_state(root), |pid| {
+                kill_pid(pid, signal)
+            })
+        }
         TreeRead::RootChanged => Some((
             root.pid,
             std::io::Error::other(
                 "another process now holds this PID; nothing under it was signalled",
             ),
+        )),
+    }
+}
+
+/// What [`signal_verified_tree`] does for a root the reads did not list, given
+/// what its own identity says: signal it alone only when it is running and is the
+/// named process, count a process that is gone as done, and report anything else
+/// as a failure without signalling.
+#[cfg(not(windows))]
+fn signal_unlisted_root(
+    root: &ProcessIdentity,
+    state: crate::proc_lifecycle::IdentityState,
+    send: impl FnOnce(u32) -> std::io::Result<()>,
+) -> Option<(u32, std::io::Error)> {
+    use crate::proc_lifecycle::IdentityState;
+
+    match state {
+        IdentityState::Gone => None,
+        IdentityState::Matches => send(root.pid).err().map(|error| (root.pid, error)),
+        IdentityState::Recycled => Some((
+            root.pid,
+            std::io::Error::other("another process now holds this PID; nothing was signalled"),
+        )),
+        IdentityState::Indeterminate => Some((
+            root.pid,
+            std::io::Error::other("this PID could not be confirmed; nothing was signalled"),
         )),
     }
 }
@@ -192,10 +231,14 @@ pub(crate) fn process_tree_identities(root: &ProcessIdentity) -> TreeRead {
 /// (its PID now names another process) or that moved to another parent has a row
 /// that differs, and is left out together with everything the walk can only reach
 /// through it. That is what keeps the child of a recycled launcher PID from being
-/// filed under the old launcher. The root must be one of those rows, and when the
-/// caller named a start-time for it, that start-time. The root is listed with the
-/// start-time both reads gave it even when it changed parent between them, so the
-/// caller can still tell it from a process that takes its PID.
+/// filed under the old launcher. The root must be listed in both reads, and the
+/// start-times that can be read for it, in either read and from the caller, must
+/// all agree: two that differ are [`TreeRead::RootChanged`], and one that could
+/// not be read is not evidence of that. When the caller named a start-time and
+/// neither read could give one, the root cannot be told from a stranger and is
+/// [`TreeRead::RootUnlisted`]. The root is listed with the start-time the reads
+/// gave it even when it changed parent between them, so the caller can still tell
+/// it from a process that takes its PID.
 ///
 /// The result is [`TreeRead::Unsettled`] when a row that differs between the reads
 /// hangs off the tree in either of them: an empty tree read that way is not one
@@ -206,15 +249,20 @@ fn verified_snapshot(root: &ProcessIdentity, first: &[Row], second: &[Row]) -> T
     let earlier: HashMap<u32, Row> = first.iter().map(|row| (row.pid, *row)).collect();
     let later: HashMap<u32, Row> = second.iter().map(|row| (row.pid, *row)).collect();
     let Some(root_row) = first.iter().find(|row| row.pid == root.pid) else {
-        return TreeRead::RootGone;
+        return TreeRead::RootUnlisted;
     };
     let Some(root_later) = later.get(&root.pid) else {
-        return TreeRead::RootGone;
+        return TreeRead::RootUnlisted;
     };
-    if root_later.start != root_row.start
-        || (root.start_ticks.is_some() && root_row.start != root.start_ticks)
-    {
+    let mut readable = [root_row.start, root_later.start, root.start_ticks]
+        .into_iter()
+        .flatten();
+    let root_start = readable.next();
+    if readable.any(|start| Some(start) != root_start) {
         return TreeRead::RootChanged;
+    }
+    if root.start_ticks.is_some() && root_row.start.or(root_later.start).is_none() {
+        return TreeRead::RootUnlisted;
     }
 
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -227,7 +275,7 @@ fn verified_snapshot(root: &ProcessIdentity, first: &[Row], second: &[Row]) -> T
         .into_iter()
         .map(|pid| {
             let start = if pid == root.pid {
-                root_row.start
+                root_start
             } else {
                 starts.get(&pid).copied().flatten()
             };
@@ -543,7 +591,7 @@ mod tests {
     /// The root has to be the process that was named, in both reads: one with
     /// another start-time than the caller gave, or one that changed between the
     /// reads, is `RootChanged` and nothing under it is returned; a PID in neither
-    /// read is `RootGone`.
+    /// read is `RootUnlisted`.
     #[test]
     fn a_root_that_is_not_the_named_process_is_rejected() {
         let rows = [row(10, 1, 100), row(11, 10, 110)];
@@ -560,7 +608,7 @@ mod tests {
         );
         assert_eq!(
             verified_snapshot(&ProcessIdentity::new(77, Some(1)), &rows, &rows),
-            TreeRead::RootGone
+            TreeRead::RootUnlisted
         );
         assert_eq!(
             verified_snapshot(
@@ -568,7 +616,7 @@ mod tests {
                 &rows,
                 &[row(11, 10, 110)]
             ),
-            TreeRead::RootGone,
+            TreeRead::RootUnlisted,
             "the root exited between the reads"
         );
         let unnamed = verified_snapshot(&ProcessIdentity::new(10, None), &rows, &rows);
@@ -577,6 +625,93 @@ mod tests {
             [(10, Some(100)), (11, Some(110))],
             "a root named without a start-time is taken as the reads agree on it"
         );
+    }
+
+    const fn unreadable(pid: u32, ppid: u32) -> Row {
+        Row {
+            pid,
+            ppid,
+            start: None,
+        }
+    }
+
+    /// A start-time that one read could not give is no evidence that another
+    /// process holds the PID: the root that the other read and the caller agree on
+    /// is the named process, listed with that start-time, and is signalled. Reading
+    /// it as `RootChanged` would end the stop as a successful one with a running
+    /// process left alone.
+    #[test]
+    fn a_root_whose_start_time_was_unreadable_in_one_read_is_still_the_named_process() {
+        let named = ProcessIdentity::new(10, Some(100));
+        for (first, second) in [
+            ([unreadable(10, 1)], [row(10, 1, 100)]),
+            ([row(10, 1, 100)], [unreadable(10, 1)]),
+        ] {
+            let read = verified_snapshot(&named, &first, &second);
+            assert_eq!(members_of(&read), [(10, Some(100))], "{first:?} {second:?}");
+        }
+        let unnamed = ProcessIdentity::new(10, None);
+        let read = verified_snapshot(&unnamed, &[unreadable(10, 1)], &[row(10, 1, 100)]);
+        assert_eq!(
+            members_of(&read),
+            [(10, Some(100))],
+            "a root named without a start-time takes the one a read gave"
+        );
+        assert_eq!(
+            verified_snapshot(&named, &[unreadable(10, 1)], &[row(10, 1, 555)]),
+            TreeRead::RootChanged,
+            "a readable start-time that differs from the named one is still a different process"
+        );
+    }
+
+    /// A root whose start-time neither read could give cannot be told from a
+    /// stranger when the caller named one: it is left for the caller to ask the
+    /// process itself, not declared changed. A root named without a start-time has
+    /// nothing to be told from and is read as it is.
+    #[test]
+    fn a_root_with_no_readable_start_time_is_unlisted_only_when_one_was_named() {
+        let rows = [unreadable(10, 1), unreadable(11, 10)];
+        assert_eq!(
+            verified_snapshot(&ProcessIdentity::new(10, Some(100)), &rows, &rows),
+            TreeRead::RootUnlisted
+        );
+        let read = verified_snapshot(&ProcessIdentity::new(10, None), &rows, &rows);
+        assert_eq!(
+            members_of(&read),
+            [(10, None), (11, None)],
+            "the child is listed with no start-time, which `signal_members` will not trust"
+        );
+    }
+
+    /// A root that the reads did not list is signalled alone when its own identity
+    /// confirms it, and not otherwise: the signal goes to a process that is the
+    /// named one, a gone process is done, and a stranger or an unconfirmable one is
+    /// a failure with nothing signalled.
+    #[test]
+    fn an_unlisted_root_is_signalled_only_when_its_identity_matches() {
+        use crate::proc_lifecycle::IdentityState;
+
+        let root = ProcessIdentity::new(10, Some(100));
+        for (state, signalled, failed) in [
+            (IdentityState::Matches, vec![10], false),
+            (IdentityState::Gone, vec![], false),
+            (IdentityState::Recycled, vec![], true),
+            (IdentityState::Indeterminate, vec![], true),
+        ] {
+            let mut sent = Vec::new();
+            let result = signal_unlisted_root(&root, state, |pid| {
+                sent.push(pid);
+                Ok(())
+            });
+            assert_eq!(sent, signalled, "{state:?}");
+            assert_eq!(result.is_some(), failed, "{state:?}");
+        }
+        let (pid, error) = signal_unlisted_root(&root, IdentityState::Matches, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .expect("the delivery failed");
+        assert_eq!(pid, 10);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// A real tree is read with the start-time each process has: the identity
