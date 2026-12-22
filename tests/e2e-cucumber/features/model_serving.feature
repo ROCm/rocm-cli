@@ -15,16 +15,34 @@ Feature: Model serving
   # @expected-failure tags. Engine requirements are declared via @requires-engine
   # so the harness can skip a scenario whose engine can't start on this host.
 
-  @id:serve-short-name-expansion
+  # The vLLM half of short-name expansion: `rocm serve qwen2.5 --engine vllm` must
+  # print the full id of the build it will serve. That needs `a managed runtime is
+  # active` (the plan is printed only after the runtime is found) and a host vLLM
+  # can start on, which `@requires-gpu @requires-engine:vllm` selects; why, and
+  # which hosts skip, is in the doc comment of
+  # `the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does` in
+  # tests/e2e-cucumber/src/expectation.rs. serve-33 holds the native-Windows refusal.
+  @id:serve-short-name-expansion @requires-gpu @requires-engine:vllm
   Scenario: serve-01 - Short model names are expanded to their full name
+    Given a managed runtime is active
     When the user serves a model using its short name
     Then the output shows the full model name
 
   # A short name is a catalog entry, and an entry can publish a different build
   # of the same model per engine, so the names need not be identical -- what must
   # hold is that each engine names the build it will serve.
-  @id:serve-short-name-consistent-across-engines
+  #
+  # Both engines run on one host, so it is gated and set up like serve-01 for the
+  # vLLM half. The lemonade half needs no runtime (`engine_manages_own_runtime` in
+  # apps/rocm/src/engine_install_env.rs). Each half is checked by the plan it
+  # printed, so a serve that is refused before its plan names the engine and
+  # the refusal rather than a name that was not expanded. The catalog side of the
+  # per-engine refs is held by
+  # `serve_small_assistant_resolves_the_gguf_build_on_lemonade` in
+  # apps/rocm/src/serve_engine_select.rs.
+  @id:serve-short-name-consistent-across-engines @requires-gpu @requires-engine:vllm
   Scenario: serve-02 - Every engine expands a short name rather than serving it
+    Given a managed runtime is active
     When the user serves the same short name with different engines
     Then every engine expands it to the full name of the model it will serve
 

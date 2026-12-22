@@ -2004,33 +2004,49 @@ async fn setup_model_detected(world: &mut E2eWorld) {
 /// repeating the literal.
 const SHORT_NAME_UNDER_TEST: &str = "qwen2.5";
 
-#[when("the user serves a model using its short name")]
-async fn user_serves_short_name(world: &mut E2eWorld) {
-    let engine = "vllm";
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine]);
-    // stderr and the exit code ride along so a run that stopped on a refusal reads
-    // as one in the Then step, instead of as "the name was not expanded".
-    world.serve_runs = Some(vec![ServeRun {
+/// Run `rocm serve <SHORT_NAME_UNDER_TEST> --engine <engine>` and keep all of what
+/// it produced: stderr and the exit code ride along so a run that stopped on a
+/// refusal reads as one in the Then step (see `ServeRun::missing_plan_message`),
+/// instead of as "the name was not expanded".
+///
+/// Bounded rather than `run_rocm`: with a runtime in place the serve goes on to
+/// launch a real server after it has printed its plan and then waits for that
+/// server to answer (`start_managed_service` in
+/// apps/rocm/src/service_launch/start.rs, called from apps/rocm/src/serve_cmd.rs),
+/// which takes minutes on a cold start and never ends on a stuck serve, while
+/// `run_rocm` has no deadline. `run_rocm_bounded` (tests/e2e-cucumber/tests/e2e.rs)
+/// kills the child at the budget `serve_cli_budget` gives. The server it launched
+/// is stopped when the scenario ends (`stop_managed_services`, in that same file,
+/// called from `E2eWorld`'s `Drop`).
+fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
+    let (stdout, stderr, rc) = crate::run_rocm_bounded(
+        world,
+        &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine],
+        e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
+    );
+    ServeRun {
         engine: engine.to_owned(),
         stdout,
         stderr,
         rc,
-    }]);
+    }
+}
+
+#[when("the user serves a model using its short name")]
+async fn user_serves_short_name(world: &mut E2eWorld) {
+    ensure_serve_port_free().await;
+    world.serve_runs = Some(vec![serve_short_name(world, "vllm")]);
 }
 
 #[when("the user serves the same short name with different engines")]
 async fn user_serves_multiple_engines(world: &mut E2eWorld) {
+    // The first serve leaves a real server running, so clear it before the next
+    // launch, the way the other steps that start a server do (`ensure_serve_port_free`
+    // says what a server left on the port and the device does to the next serve).
     let mut runs = Vec::new();
     for engine in ["lemonade", "vllm"] {
-        let (stdout, stderr, rc) =
-            crate::run_rocm(world, &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine]);
-        runs.push(ServeRun {
-            engine: engine.to_owned(),
-            stdout,
-            stderr,
-            rc,
-        });
+        ensure_serve_port_free().await;
+        runs.push(serve_short_name(world, engine));
     }
     world.serve_runs = Some(runs);
 }

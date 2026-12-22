@@ -977,6 +977,69 @@ mod tests {
         }
     }
 
+    /// serve-01 and serve-02 were expected failures on every host (`when = {}`)
+    /// while their `rocm serve ... --engine vllm` ran with no runtime. The serve
+    /// stopped at "no active ROCm runtime is configured" (the bail-out in `serve`,
+    /// apps/rocm/src/serve_cmd.rs, that comes before the plan is printed) before it
+    /// printed a plan, and on native Windows at the designed vLLM refusal
+    /// (serve-33), so a row that named the short name hid both.
+    ///
+    /// They now set up a runtime and carry `@requires-gpu @requires-engine:vllm`:
+    /// `resolve` skips them where `engine_available` in `capability.rs` answers
+    /// false for vLLM (native Windows, and a GPU family `family_prefers_vllm` does
+    /// not list, Strix Halo among them) or the lane's pre-warm found no vLLM build,
+    /// and expects a pass elsewhere. That says which hosts run them, not what a
+    /// vLLM serve would do on the others.
+    ///
+    /// They are resolved from their REAL tag and step lines: each must set up a
+    /// runtime, run only where vLLM can start, and carry no row, so a missing
+    /// runtime or a refusal is a failure of its own and not an absorbed one.
+    #[test]
+    fn the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does() {
+        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
+        let serving = include_str!("../features/model_serving.feature");
+        let mut vllm_has_no_build = cap("mi300x");
+        vllm_has_no_build.engine_not_applicable = Some("vllm has no build for this SDK".to_owned());
+        for id in [
+            "serve-short-name-expansion",
+            "serve-short-name-consistent-across-engines",
+        ] {
+            let tags = feature_tags(serving, id);
+            assert!(
+                tags.contains(&"@requires-gpu") && tags.contains(&"@requires-engine:vllm"),
+                "{id}: must be gated on a GPU host where vLLM starts, got {tags:?}"
+            );
+            assert!(
+                scenario_lines(serving, id).contains(&"Given a managed runtime is active"),
+                "{id}: must set up the runtime the vLLM serve needs before its plan prints"
+            );
+            assert!(
+                matrix.entries_for(id).is_empty(),
+                "{id}: a row here would absorb a missing runtime again"
+            );
+            let scenario = ScenarioDecl::from_tags(&tags);
+            assert_eq!(
+                resolve(&scenario, &cap("mi300x"), &matrix, Included::default()),
+                Expectation::ExpectPass,
+                "{id} on mi300x"
+            );
+            for (host, capability) in [
+                ("strix-ubuntu", cap("strix-ubuntu")),
+                ("strix-windows", cap("strix-windows")),
+                ("mock", cap("mock")),
+                ("a lane with no vLLM build", vllm_has_no_build.clone()),
+            ] {
+                assert!(
+                    matches!(
+                        resolve(&scenario, &capability, &matrix, Included::default()),
+                        Expectation::Skip { .. }
+                    ),
+                    "{id} on {host}"
+                );
+            }
+        }
+    }
+
     /// A row that carries `therock_family` and `has_amd_gpu` describes a real
     /// GPU serve, so a Linux host without a usable GPU, where the same scenario
     /// runs against MockServer, must stay expect-pass. `cap("mock")` cannot
@@ -2833,8 +2896,11 @@ flaky = true
 
         // Their ids put them in the groups that start a model server, and the
         // host defaults to vLLM: only the missing `requires-gpu` keeps them out.
+        // The first id is a stand-in, not a real scenario tag: the scenario this
+        // slot used to name is now `@requires-gpu`, so it could no longer be
+        // "a scenario that runs against a mock".
         for id in [
-            "id:serve-short-name-expansion",
+            "id:serve-stand-in-for-a-mock-backed-scenario",
             "id:bench-load-reports-throughput",
             "id:chat-served-model-discoverable",
         ] {
