@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Aligning Lemonade's llama.cpp backend with the active ROCm SDK.
+
 use anyhow::{Context, Result};
 use rocm_core::{
     AppPaths, RocmCliConfig, active_managed_therock_version, runtime_is_linux, runtime_is_windows,
@@ -4057,7 +4059,7 @@ mod tests {
 
     /// The record is consulted only once an install could align. On every path
     /// that returns before that, an unreadable record is left as it is and
-    /// nothing is said about it, as docs/engine-plugins.md states.
+    /// nothing is said about it.
     #[test]
     fn an_unreadable_record_is_left_alone_and_unmentioned_by_every_install_that_cannot_align() {
         type SdkLookup = fn() -> Result<Option<String>>;

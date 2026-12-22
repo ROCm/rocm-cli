@@ -29,10 +29,28 @@
 //! default on Linux) when it is not, so a scenario can tell where the CLI had it go.
 //! Unset: no folder is made.
 //!
+//! `FAKE_UV_COMPILE_DOWNLOADS_PYTHON` — when set, `uv pip compile --python-version <v>`
+//! lays an interpreter folder down the way the real one does when it finds no
+//! interpreter for that version: it downloads one, unless `UV_PYTHON_DOWNLOADS` is
+//! `never`. It does not look for an interpreter first: it always lays one down, so a
+//! scenario sets it only on a host that has none. Where the folder goes is the same as
+//! for `FAKE_UV_INSTALLS_PYTHON`.
+//! Unset: a compile makes no folder.
+//!
+//! `FAKE_UV_UNTRUSTED_CERTIFICATE` — when set, `uv python install`, `uv pip
+//! install` and `uv pip compile`, the commands that reach the network, print the
+//! chain a real `uv` prints behind a proxy that re-signs HTTPS
+//! (`invalid peer certificate: UnknownIssuer`) and exit 1, unless the environment
+//! gives `uv` a way to trust that proxy: a non-empty `SSL_CERT_FILE`, or a true
+//! `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS`, as real `uv` accepts. The files and
+//! stores those name are not read. Every other command behaves as without it.
+//!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
-use e2e_cucumber::fake_uv_python::{INSTALL_DIR_ENV, default_install_dir, interpreter_path};
+use e2e_cucumber::fake_uv_python::{
+    DOWNLOADS_ENV, INSTALL_DIR_ENV, default_install_dir, interpreter_path,
+};
 
 fn main() {
     if std::env::var_os("FAKE_UV_DRAIN_STDIN").is_some() {
@@ -51,8 +69,20 @@ fn main() {
         writeln!(file, "{}", args.join(" "))
             .unwrap_or_else(|e| panic!("failed to write FAKE_UV_LOG {}: {e}", log.display()));
     }
+    if reaches_untrusted_certificate() {
+        eprintln!(
+            "error: Failed to fetch: `https://pypi.org/simple/rocm/`\n  \
+             Caused by: error sending request for url (https://pypi.org/simple/rocm/)\n  \
+             Caused by: client error (Connect)\n  \
+             Caused by: invalid peer certificate: UnknownIssuer"
+        );
+        std::process::exit(1);
+    }
     if std::env::var_os("FAKE_UV_INSTALLS_PYTHON").is_some() {
         install_python();
+    }
+    if std::env::var_os("FAKE_UV_COMPILE_DOWNLOADS_PYTHON").is_some() {
+        download_python_for_compile();
     }
     if let Ok(line) = std::env::var("FAKE_UV_STDOUT") {
         println!("{line}");
@@ -66,6 +96,32 @@ fn main() {
     std::process::exit(code);
 }
 
+/// Whether this run is one a real `uv` would fail on an untrusted certificate: the
+/// scenario asked for it, the command makes a network request, and nothing in the
+/// environment tells `uv` which certificates to trust.
+fn reaches_untrusted_certificate() -> bool {
+    let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    let truthy = |name: &str| {
+        std::env::var(name)
+            .is_ok_and(|value| ["true", "1", "yes"].contains(&value.to_lowercase().as_str()))
+    };
+    if !set("FAKE_UV_UNTRUSTED_CERTIFICATE")
+        || set("SSL_CERT_FILE")
+        || truthy("UV_SYSTEM_CERTS")
+        || truthy("UV_NATIVE_TLS")
+    {
+        return false;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    matches!(
+        args.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["python", "install", ..] | ["pip", "install" | "compile", ..]
+    )
+}
+
 /// Do what `uv python install <version>` does on disk: put the interpreter folder
 /// [`interpreter_path`] names under the install directory. Any other command is left alone.
 fn install_python() {
@@ -76,6 +132,35 @@ fn install_python() {
     if command != "python" || subcommand != "install" {
         return;
     }
+    lay_down_interpreter(version);
+}
+
+/// What `uv pip compile --python-version <v>` does when no interpreter for `<v>` is
+/// installed: download one, unless it was told not to. Any other command is left alone.
+fn download_python_for_compile() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [command, subcommand, ..] = args.as_slice() else {
+        return;
+    };
+    if command != "pip" || subcommand != "compile" {
+        return;
+    }
+    if std::env::var(DOWNLOADS_ENV).is_ok_and(|value| value == "never") {
+        return;
+    }
+    let Some(version) = args
+        .iter()
+        .position(|arg| arg == "--python-version")
+        .and_then(|index| args.get(index + 1))
+    else {
+        return;
+    };
+    lay_down_interpreter(version);
+}
+
+/// Put the interpreter folder [`interpreter_path`] names for `version` under the
+/// install directory, as an installed or downloaded interpreter would be.
+fn lay_down_interpreter(version: &str) {
     let dir = std::env::var_os(INSTALL_DIR_ENV).map_or_else(
         || {
             let home = std::env::var_os("HOME")

@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The foreground `rocmd run` loop (`run_daemon`) and `rocmd status` (`print_status`).
+//!
+//! The exit once no automation watcher is enabled is confirmed under the autostart
+//! lock, so a concurrent `automations enable` either keeps the loop up or finds it
+//! stopped and starts a fresh one.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{
     AppPaths, AutomationRuntimeState, RocmCliConfig, WatcherRuntimeSnapshot, builtin_watchers,

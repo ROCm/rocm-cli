@@ -5,9 +5,11 @@
 //! Linux GPU enumeration: the `lspci` scan, the `rocminfo` agents, the sysfs
 //! fallback and the kernel topology that reconciles them, plus the marketing-name
 //! and APU classification they share.
+//! An `lspci` or `rocminfo` run that timed out or came back short is reported as such.
 
 use super::{Examination, Gpu};
-use crate::probe_exec::{MEDIUM, reported_rc, run, which};
+use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::probe_exec::{MEDIUM, ended_phrase, reported_rc, run, which};
 use std::path::Path;
 use std::time::Duration;
 
@@ -143,18 +145,43 @@ pub(super) fn is_lspci_gpu_line(line: &str) -> bool {
 }
 
 pub(super) fn probe_gpus_lspci(e: &mut Examination) {
-    if !which("lspci") {
+    probe_gpus_lspci_with(e, "lspci", MEDIUM);
+}
+
+/// [`probe_gpus_lspci`] with the program and its limit passed in, so a test runs
+/// a stand-in program and a limit it can wait out.
+fn probe_gpus_lspci_with(e: &mut Examination, program: &str, timeout: Duration) {
+    if !which(program) {
         e.probe_failures
             .push("lspci not found; cannot enumerate PCI GPUs".to_owned());
         return;
     }
-    let capture = run("lspci", &["-nn", "-D"], MEDIUM);
+    let capture = run(program, &["-nn", "-D"], timeout);
     if !capture.succeeded() {
         e.probe_failures
-            .push("lspci returned non-zero; PCI enumeration incomplete".to_owned());
+            .push(lspci_failure_entry(capture.outcome, timeout));
         return;
     }
+    // A run that exited 0 can still hand back a short listing. The GPUs it did
+    // list are used, and the shortfall is a note, not a failure: an entry would
+    // grade the whole examination `degraded` on a host where the list was in
+    // fact complete, as when a descendant of `lspci` merely holds its pipe.
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "lspci output may be incomplete ({why}); a GPU may be missing from the PCI list"
+        ));
+    }
     apply_lspci_gpus(e, &capture.stdout);
+}
+
+/// The `probe_failures` entry for an `lspci` run that did not exit `0`, in words
+/// that say which way it ended: a timeout is a different fact from a non-zero
+/// exit, and the entry used to call both "returned non-zero".
+fn lspci_failure_entry(outcome: CommandOutcome, timeout: Duration) -> String {
+    format!(
+        "{}; PCI enumeration incomplete",
+        ended_phrase("lspci", outcome, timeout)
+    )
 }
 
 /// Fold an `lspci -nn -D` listing into the GPU list, against caller-supplied
@@ -344,13 +371,41 @@ fn gpu_name_is_unknown(name: &str) -> bool {
 }
 
 fn probe_gpus_rocminfo(e: &mut Examination) {
-    if !which("rocminfo") {
+    probe_gpus_rocminfo_with(e, "rocminfo", Duration::from_secs(15));
+}
+
+/// [`probe_gpus_rocminfo`] with the program and its limit passed in, for the
+/// reason [`probe_gpus_lspci_with`] is.
+fn probe_gpus_rocminfo_with(e: &mut Examination, program: &str, timeout: Duration) {
+    if !which(program) {
         e.rocminfo_present = false;
         e.rocminfo_status = "missing".to_owned();
         return;
     }
     e.rocminfo_present = true;
-    let capture = run("rocminfo", &[], Duration::from_secs(15));
+    apply_rocminfo_capture(e, &run(program, &[], timeout), timeout);
+}
+
+/// Fold one finished `rocminfo` run into the examination, split from the process
+/// launch so a test can hand it an ending the real executor cannot be made to
+/// produce on demand.
+fn apply_rocminfo_capture(e: &mut Examination, capture: &CommandCapture, timeout: Duration) {
+    if capture.outcome.ran_out_of_time() {
+        // Its own status and a failure, unlike the other endings below: reading
+        // it as `error rc=124` named an exit code the run never had. A failed
+        // wait counts as a timeout (`CommandOutcome::ran_out_of_time` says why).
+        // It is checked before the output text, so a run that printed "ROCk module is NOT
+        // loaded" and then hung reads `timed-out`, not `not-loaded`:
+        // `diagnose/linux.rs` adds its "rocminfo says 'ROCk module is NOT
+        // loaded'" evidence only for `not-loaded`, so that evidence is absent for
+        // such a run, and the entry says the probe hung.
+        e.rocminfo_status = "timed-out".to_owned();
+        e.probe_failures.push(format!(
+            "{}; GPU agents not listed",
+            ended_phrase("rocminfo", capture.outcome, timeout)
+        ));
+        return;
+    }
     if !capture.succeeded() {
         let merged = format!("{}\n{}", capture.stdout, capture.stderr).to_lowercase();
         e.rocminfo_status = if merged.contains("rock module is not loaded") {
@@ -364,6 +419,13 @@ fn probe_gpus_rocminfo(e: &mut Examination) {
         return;
     }
     e.rocminfo_status = "ok".to_owned();
+    // The agents it did list are used; the shortfall is a note and not a failure,
+    // for the reason `probe_gpus_lspci_with` gives.
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "rocminfo output may be incomplete ({why}); a GPU agent may be missing from the list"
+        ));
+    }
     apply_rocminfo_gpu_agents(e, &capture.stdout);
 }
 
@@ -3552,5 +3614,197 @@ mod tests {
             notes[0].contains("more rocminfo readings at this address than listed GPUs"),
             "{notes:?}"
         );
+    }
+}
+
+/// What the `lspci` and `rocminfo` probes make of each way their program can end,
+/// run through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+
+    const LSPCI_ROW: &str = "0000:c3:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX] [1002:744c] (rev c8)";
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn lspci(ending: &Ending) -> Examination {
+        let (_dir, program) = plant(ending, LSPCI_ROW);
+        let mut e = Examination::default();
+        probe_gpus_lspci_with(&mut e, &program, LIMIT);
+        e
+    }
+
+    fn rocminfo(ending: &Ending, text: &str) -> Examination {
+        let (_dir, program) = plant(ending, text);
+        let mut e = Examination::default();
+        probe_gpus_rocminfo_with(&mut e, &program, LIMIT);
+        e
+    }
+
+    #[test]
+    fn lspci_that_is_not_installed_is_a_probe_failure() {
+        let e = lspci(&Ending::Missing);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci not found; cannot enumerate PCI GPUs"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_that_exits_non_zero_is_a_probe_failure_that_lists_nothing() {
+        let e = lspci(&Ending::PrintsThenExits(3));
+        assert_eq!(
+            e.probe_failures,
+            ["lspci returned non-zero; PCI enumeration incomplete"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_that_times_out_says_so_and_does_not_say_it_returned_non_zero() {
+        let e = lspci(&Ending::PrintsThenHangs);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci timed out after 1 s; PCI enumeration incomplete"]
+        );
+        assert!(e.gpus.is_empty());
+    }
+
+    #[test]
+    fn lspci_killed_by_a_signal_says_so() {
+        let e = lspci(&Ending::Killed);
+        assert_eq!(
+            e.probe_failures,
+            ["lspci was killed by a signal; PCI enumeration incomplete"]
+        );
+    }
+
+    #[test]
+    fn every_way_lspci_can_fail_to_exit_zero_has_its_own_entry() {
+        let io = std::io::ErrorKind::PermissionDenied;
+        let entries: Vec<String> = [
+            CommandOutcome::TimedOut,
+            CommandOutcome::WaitFailed,
+            CommandOutcome::Signaled(Some(9)),
+            CommandOutcome::SpawnFailed(io),
+            CommandOutcome::Exited(2),
+        ]
+        .into_iter()
+        .map(|outcome| lspci_failure_entry(outcome, LIMIT))
+        .collect();
+        for (i, entry) in entries.iter().enumerate() {
+            assert!(entry.ends_with("; PCI enumeration incomplete"), "{entry}");
+            assert!(
+                entries.iter().skip(i + 1).all(|other| other != entry),
+                "two endings share the entry {entry:?}"
+            );
+        }
+        assert_eq!(
+            lspci_failure_entry(CommandOutcome::NotFound, LIMIT),
+            lspci_failure_entry(CommandOutcome::SpawnFailed(io), LIMIT)
+        );
+    }
+
+    #[test]
+    fn lspci_that_exits_zero_with_a_writer_left_behind_lists_the_gpu_and_notes_the_shortfall() {
+        let e = lspci(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.gpus.len(), 1, "{:#?}", e.gpus);
+        assert!(
+            e.probe_failures.is_empty(),
+            "a listing that holds the GPU is not a failure: {:?}",
+            e.probe_failures
+        );
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("lspci output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn lspci_that_exits_zero_with_a_whole_listing_has_no_note() {
+        let e = lspci(&Ending::PrintsThenExits(0));
+        assert_eq!(e.gpus.len(), 1, "{:#?}", e.gpus);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn rocminfo_that_is_not_installed_reads_as_missing() {
+        let e = rocminfo(&Ending::Missing, "");
+        assert!(!e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "missing");
+    }
+
+    #[test]
+    fn rocminfo_that_exits_non_zero_reports_its_code() {
+        let e = rocminfo(&Ending::PrintsThenExits(3), "boom");
+        assert!(e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "error rc=3");
+    }
+
+    #[test]
+    fn rocminfo_that_says_the_module_is_not_loaded_reads_as_not_loaded() {
+        let e = rocminfo(&Ending::PrintsThenExits(1), "ROCk module is NOT loaded");
+        assert_eq!(e.rocminfo_status, "not-loaded");
+    }
+
+    #[test]
+    fn rocminfo_that_times_out_says_so_in_its_status_and_as_a_failure() {
+        let e = rocminfo(&Ending::PrintsThenHangs, "");
+        assert!(e.rocminfo_present);
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 1 s; GPU agents not listed"]
+        );
+    }
+
+    #[test]
+    fn rocminfo_whose_wait_failed_reads_as_a_timeout_not_as_error_rc_124() {
+        let mut capture =
+            CommandCapture::from_text(vec!["rocminfo".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::WaitFailed;
+        let mut e = Examination::default();
+        apply_rocminfo_capture(&mut e, &capture, LIMIT);
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo could not be waited for; GPU agents not listed"]
+        );
+    }
+
+    #[test]
+    fn rocminfo_that_exits_non_zero_is_not_a_probe_failure() {
+        // Only a run that was cut off is one: `error rc=N` and its siblings stay
+        // a status.
+        let e = rocminfo(&Ending::PrintsThenExits(3), "boom");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn rocminfo_that_exits_zero_with_a_writer_left_behind_is_ok_with_a_note() {
+        let e = rocminfo(&Ending::PrintsThenExitsLeavingAWriter, "");
+        assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("rocminfo output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn rocminfo_that_exits_zero_with_a_whole_listing_has_no_note() {
+        let e = rocminfo(&Ending::PrintsThenExits(0), "");
+        assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
     }
 }

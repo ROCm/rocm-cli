@@ -1112,8 +1112,9 @@ async fn paced_comfyui_source_archive_fixture(world: &mut E2eWorld) {
     // This planted runtime would otherwise make the install's startup update
     // check run first, ahead of the download this scenario observes: on a slow
     // network the check's package-index requests can each take their full wait,
-    // and on the ROCm 10 layout it can fetch `uv`, before the install starts,
-    // which eats into `PTY_SCREEN_TIMEOUT`.
+    // and on the ROCm 10 layout it also runs a `uv` that is installed (it never
+    // fetches one), before the install starts, which eats into
+    // `PTY_SCREEN_TIMEOUT`.
     disable_startup_update_check(world);
 }
 
@@ -1225,9 +1226,9 @@ fn assert_user_files_intact(world: &E2eWorld) {
 /// `rocm` more than once (`comfyui-08`) needs the archive-URL override on
 /// every run, or a later run would fetch the real ComfyUI from the network.
 fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> (String, String, i32) {
-    let env = world.command_env.clone();
+    let saved = world.save_scenario_env();
     let result = crate::run_rocm_with_scenario_env(world, args);
-    world.command_env = env;
+    world.restore_scenario_env(saved);
     result
 }
 
@@ -1269,7 +1270,8 @@ async fn used_comfyui_install(world: &mut E2eWorld) {
 /// With a runtime installed, a scenario's first `rocm` call otherwise runs the
 /// check for the planted runtime: a search for a Python on `PATH` and
 /// package-index requests, each of which waits up to 2s on a slow network (on
-/// the ROCm 10 layout it can also fetch `uv`). While it runs
+/// the ROCm 10 layout it also runs a `uv` that is installed, but never fetches
+/// one). While it runs
 /// it blocks the thread cucumber polls every other scenario from (#661). A
 /// scenario that waits for the install's own output under a deadline
 /// (`comfyui-04`'s download spinner) would spend part of that deadline inside

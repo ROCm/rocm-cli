@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Stopping a managed service for the daemon.
+//!
+//! Terminating the recorded processes is `rocm_core`'s `terminate_recorded_service_pids`
+//! in `proc_lifecycle.rs`; this module keeps no copy of it or of its grace constant (the test
+//! `this_module_carries_no_private_copy_of_the_shared_stop_routine` checks this).
+
 use anyhow::{Context, Result};
 use rocm_core::{AppPaths, ManagedServiceRecord};
 use rocm_engine_protocol::{EngineMethod, StopRequest, StopResponse};

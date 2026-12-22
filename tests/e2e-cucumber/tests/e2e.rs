@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The cucumber test binary: the `E2eWorld` state, the runner `main`, and the reconciliation
+//! of results with expectations.
+//!
+//! The target is `harness = false` and `test = false` (see this crate's `Cargo.toml`), so a
+//! plain `cargo test` does not run it; `cargo xtask e2e` does.
+
 // Cucumber step functions share one uniform signature — `async fn(world: &mut
 // E2eWorld, ...)` — so the `#[given/when/then]` macros can register them the
 // same way. Many steps neither `.await` nor mutate the world; allow both rather
@@ -74,6 +80,10 @@ pub struct E2eWorld {
     /// Loopback file server used by artifact-prefetch scenarios. Kept on the
     /// World so it remains alive while the real `rocmd` subprocess downloads.
     pub artifact_server: Option<LoopbackServer>,
+    /// HTTPS file server whose certificate authority the machine does not
+    /// trust. Kept on the World so it keeps serving while the real `rocm`
+    /// subprocess downloads, and so its child process is killed with the World.
+    pub tls_fixture: Option<e2e_cucumber::tls_fixture::TlsFixtureServer>,
     /// Paced download server used by the download-progress-spinner PTY
     /// scenario. Kept on the World so it remains alive while the real `rocm`
     /// subprocess downloads.
@@ -482,6 +492,7 @@ impl Default for E2eWorld {
             mock: None,
             lemonade_protocol: None,
             artifact_server: None,
+            tls_fixture: None,
             paced_download_server: None,
             fake_lemond: None,
             comfyui_port_listener: None,
@@ -550,6 +561,39 @@ impl Default for E2eWorld {
             planted_tree_snapshot: None,
             shm_allowance_before: None,
         }
+    }
+}
+
+/// What [`E2eWorld::save_scenario_env`] set aside.
+pub struct SavedScenarioEnv {
+    set: Vec<(&'static str, std::ffi::OsString)>,
+    removed: Vec<&'static str>,
+}
+
+impl E2eWorld {
+    /// The last command's stdout, a newline, then its stderr; an output that was
+    /// not recorded reads as empty.
+    pub fn stdout_and_stderr(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.cli_output.as_deref().unwrap_or_default(),
+            self.cli_stderr.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// Sets aside `command_env` and `command_env_remove`, which a run consumes,
+    /// so [`Self::restore_scenario_env`] can give them back and the same command
+    /// can be tried again.
+    pub fn save_scenario_env(&self) -> SavedScenarioEnv {
+        SavedScenarioEnv {
+            set: self.command_env.clone(),
+            removed: self.command_env_remove.clone(),
+        }
+    }
+
+    pub fn restore_scenario_env(&mut self, saved: SavedScenarioEnv) {
+        self.command_env = saved.set;
+        self.command_env_remove = saved.removed;
     }
 }
 
@@ -1021,6 +1065,7 @@ impl Drop for E2eWorld {
         }
         self.lemonade_protocol.take();
         self.artifact_server.take();
+        self.tls_fixture.take();
         self.paced_download_server.take();
         self.fake_lemond.take();
         // A scenario that ran `rocm serve --managed` left a DETACHED supervisor +
@@ -1839,13 +1884,8 @@ fn positional_model(args: &[&str]) -> Option<String> {
 
 /// How long a single inference request may take before the harness gives up.
 ///
-/// This bounds the test's wall-clock, not the product: a genuinely hung backend
-/// (e.g. EAI-7052, lemonade falling back to Vulkan) would otherwise block the
-/// HTTP call forever and let a known-bug scenario run until the CI job limit.
-/// Capping it turns the hang into a prompt failure — exactly the expected
-/// outcome for an `@expected-failure` scenario. 10s is ample for a small model
-/// that is already loaded (serve readiness is waited for separately) to answer a
-/// one-word prompt; override with `E2E_INFERENCE_TIMEOUT_SECS` if needed.
+/// This bounds the test's wall-clock, not the product. Override the default with
+/// `E2E_INFERENCE_TIMEOUT_SECS`.
 fn inference_timeout_secs() -> u64 {
     std::env::var("E2E_INFERENCE_TIMEOUT_SECS")
         .ok()
@@ -1853,16 +1893,8 @@ fn inference_timeout_secs() -> u64 {
         .unwrap_or(10)
 }
 
-/// The inference client timeout for a specific scenario. A large model in eager
-/// mode (e.g. the 27B `@serve-timeout:2400` nightly scenario) can take far longer
-/// than the 10s default just to produce its FIRST token — the model is loaded,
-/// but prefill+generation for a cold BF16 27B exceeds 10s, so the flat cap aborts
-/// the POST with "error sending request" (a client timeout, not a server fault;
-/// this is why a manual `curl -m 60` passed while the suite failed). A scenario
-/// that declared a long serve-readiness budget via `@serve-timeout` clearly runs
-/// a heavy model, so give its inference the same headroom — floor the timeout at
-/// the serve override. Normal/known-bug scenarios have no override and keep the
-/// fast 10s fail-fast (which the EAI-7052 hang-detection relies on).
+/// The inference client timeout for a specific scenario: [`inference_timeout_secs`],
+/// floored at `serve_timeout_override` when the scenario has one.
 fn inference_timeout_for(world: &E2eWorld) -> u64 {
     inference_timeout_secs().max(world.serve_timeout_override.unwrap_or(0))
 }
@@ -1891,8 +1923,8 @@ fn inference_timeout_for(world: &E2eWorld) -> u64 {
 /// the steady-state request on the very same host takes ~1s: run 30614673685
 /// (Strix-Windows) failed this at exactly 10.000s while the next scenario's chat
 /// answered in 1.4s. The aborted attempt still leaves the model resident, so the
-/// retry runs warm. A known-bug scenario keeps its single attempt so hang
-/// detection stays as prompt as `inference_timeout_secs` documents.
+/// retry runs warm. A scenario with an expected-failure row
+/// (`world.expect_xfail`) keeps its single attempt.
 pub async fn request_chat_completion(
     world: &mut E2eWorld,
     prompt: &str,

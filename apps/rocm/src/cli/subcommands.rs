@@ -7,11 +7,8 @@
 //! `runtimes`, `storage`, `comfyui`, `services`, `automations`, `config` and
 //! `setup`.
 //!
-//! A pure relocation out of [`super`], which keeps `Cli` and the root
-//! `Command` these verbs hang off, and re-exports everything here so every
-//! caller still reaches them as `crate::ServicesCommand` and so on.
-//! Declaration order is unchanged, because it sets the order of each
-//! command's help list.
+//! Declaration order is load-bearing, because it sets the order of each command's
+//! help list. The root `Command` these verbs hang off is in [`super`].
 
 use super::SUPPORTED_ENGINES;
 use crate::cli_args::{
@@ -74,6 +71,7 @@ rocm install sdk --channel nightly --build-date 2026-08-19\n  \
 rocm install sdk --family gfx1100 --dry-run\n  \
 rocm install sdk --version 7.14.1 --family gfx110X-all\n  \
 rocm install sdk --devel\n  \
+rocm install sdk --verbose\n  \
 rocm install sdk --version 10.0.0 --python-version 3.12")]
     Sdk {
         /// TheRock ROCm SDK channel to install from.
@@ -146,6 +144,17 @@ rocm install sdk --version 10.0.0 --python-version 3.12")]
         /// made from them, as not resolved.
         #[arg(long)]
         dry_run: bool,
+        /// Also print the install's details: where the packages came from, the
+        /// resolved package list and the folders and manifest it wrote.
+        ///
+        /// Without it a finished install prints a short summary: the version
+        /// and GPU family installed, that it is now the active runtime, and
+        /// what to run next. It comes after the install's other output, such as
+        /// an engine install and any notice about something the install did to
+        /// your machine. `--dry-run` always prints the whole plan, with or
+        /// without this flag.
+        #[arg(long)]
+        verbose: bool,
         /// Approve replacing the current active default ROCm runtime (and
         /// required system-package installs such as OpenMPI for vLLM) without
         /// prompting; required outside an interactive terminal whenever a
@@ -474,7 +483,7 @@ pub(crate) enum ServicesCommand {
     /// shows each runtime's version and which one is active.
     ///
     /// `--json` prints the stored records. A field with no value is `null`,
-    /// except six keys that a record leaves out until it has a value for them:
+    /// except these keys, which a record leaves out until it has a value for them:
     /// `served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
     /// `anthropic_endpoint_mode`, `settled_stop_unix_ms` and
     /// `relaunch_started_unix_ms`. Read a missing one as unknown.

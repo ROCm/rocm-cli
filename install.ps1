@@ -222,6 +222,24 @@ function Test-HasPinnedReleaseKey {
         -or (-not [string]::IsNullOrWhiteSpace($PinnedReleasePublicKeyNext))
 }
 
+# Where the signing key comes from: path or pem when the user named one, else
+# pinned. Resolve-SigningPublicKey, the pull request channel's key check and the
+# signature line all decide from this, so none can disagree with the others.
+function Get-SigningKeyOrigin {
+    param(
+        [string] $KeyPath,
+        [string] $KeyPem
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+        return "path"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+        return "pem"
+    }
+    return "pinned"
+}
+
 # Return the candidate signing public keys as an array of file paths. An explicit
 # parameter/env-provided key wins (an escape hatch for private mirrors); otherwise
 # the pinned production trust roots are used.
@@ -232,11 +250,12 @@ function Resolve-SigningPublicKey {
         [string] $TempRoot
     )
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPath)) {
+    $origin = Get-SigningKeyOrigin $KeyPath $KeyPem
+    if ($origin -eq "path") {
         return @((Resolve-InstallerPath $KeyPath))
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($KeyPem)) {
+    if ($origin -eq "pem") {
         $path = Join-Path $TempRoot "rocm-cli-signing-public-key.pem"
         Set-Content -LiteralPath $path -Value $KeyPem -Encoding ascii
         return @($path)
@@ -731,6 +750,7 @@ function Add-InstallDirToUserPath {
     } else {
         Write-Ok "user PATH updated:"
         Write-Detail "added: $Path"
+        Write-Detail "install record of these edits: $recordPath"
         Write-Detail "new PowerShell windows can run: rocm"
     }
 
@@ -869,7 +889,7 @@ try {
         # not apply to them: a key is used only when one was named explicitly
         # or a signature was required, and then the missing .sig fails the
         # install.
-        if ([string]::IsNullOrWhiteSpace($SigningPublicKeyPath) -and [string]::IsNullOrWhiteSpace($SigningPublicKeyPem)) {
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
             $signingPublicKeys = @()
         }
         $prDir = Join-Path $tempRoot "pr-artifact"
@@ -911,7 +931,12 @@ try {
             Fail "required signature sidecar is missing from the pull request artifact: $assetBase.sig"
         }
         Confirm-ArchiveSignature $archivePath $sigPath $signingPublicKeys
-        Write-Ok "signature verified"
+        if ((Get-SigningKeyOrigin $SigningPublicKeyPath $SigningPublicKeyPem) -eq "pinned") {
+            $signingKeyWords = "the pinned release key"
+        } else {
+            $signingKeyWords = "the key you supplied"
+        }
+        Write-Ok "signature verified: $assetBase against $signingKeyWords"
     }
 
     Expand-RocmArchive $archivePath $extractDir
@@ -928,6 +953,7 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Write-MinimalConfigIfMissing
+    Write-Detail "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: %USERPROFILE%\.rocm); rocm examine --verbose shows them"
 
     if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
         Write-Step "removing previous rocm-cli install"
@@ -960,6 +986,7 @@ try {
     foreach ($entry in $manifestEntries) {
         Write-Detail $entry
     }
+    Write-Detail "install manifest: $manifestPath"
 
     $updateUserPath = -not $NoPathUpdate
     if (-not $envUpdateUserPath -or -not $envUpdateShellPath) {

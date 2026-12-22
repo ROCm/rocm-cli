@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The mock OpenAI-compatible server the scenarios and `rocm-demo-env` point the CLI at, and the
+//! writer for planted managed-service records.
+//!
+//! [`write_service_record_with`] writes a service record as plain JSON, not through the
+//! rocm-cli types, so a change to the on-disk schema is not hidden by a shared definition.
+
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

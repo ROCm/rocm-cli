@@ -5,11 +5,8 @@
 //! Acquisition and invocation helpers for the [`uv`](https://github.com/astral-sh/uv)
 //! package manager.
 //!
-//! `uv` replaces the previous `python -m venv` + `python -m ensurepip` +
-//! `python -m pip install` flow used to provision managed runtimes. This module owns
-//! downloading a standalone `uv` binary into the managed cache and the small set of
-//! argument/environment helpers shared by `apps/rocm` and the engine crates (both of
-//! which depend only on `rocm-core`).
+//! `uv` provisions the managed Python runtimes (virtual environments and their
+//! packages).
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -87,6 +84,13 @@ pub const UV_CACHE_DIR_OVERRIDE_ENV: &str = "ROCM_CLI_UV_CACHE_DIR";
 
 /// Environment variable `uv` reads to locate the interpreters `uv python install` fetches.
 pub const UV_PYTHON_INSTALL_DIR_ENV: &str = "UV_PYTHON_INSTALL_DIR";
+
+/// Environment variable `uv` reads to decide whether it may download a Python.
+///
+/// Set to `never`, `uv` uses only an interpreter it already finds and otherwise fails; left
+/// unset, a command that finds none for the version it was asked about (`uv pip compile
+/// --python-version`, for one) downloads one into [`UV_PYTHON_INSTALL_DIR_ENV`].
+pub const UV_PYTHON_DOWNLOADS_ENV: &str = "UV_PYTHON_DOWNLOADS";
 
 /// Where `uv python install` puts the interpreters rocm-cli provisions.
 ///

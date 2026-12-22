@@ -287,9 +287,11 @@ above.
 
 A binary that a Python package manager installed is left alone by
 `rocm uninstall`, which says to remove it with `pip uninstall rocm-cli`,
-`pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli` instead. See
-`docs/release-trust.md` for how this channel is secured, and for the one layout
-(a Windows `pipx` or `uv tool` launcher) the uninstall cannot recognise.
+`pipx uninstall rocm-cli` or `uv tool uninstall rocm-cli` instead. The one
+layout it cannot recognise is a Windows `pipx` or `uv tool` install run from the
+launcher those tools copy into `%USERPROFILE%\.local\bin`, a folder with no
+Python environment above it. Use the same `pipx` or `uv tool` command for that
+install. See `docs/release-trust.md` for how this channel is secured.
 
 ## Build from source
 
@@ -750,7 +752,7 @@ scope: treat them as unfinished and do not depend on their behavior yet.
 ### Examine
 
 ```
-rocm examine [--verbose | --json] [--check] [--framework auto|pytorch|llama-cpp|skip]
+rocm examine [--verbose | --json [--framework auto|pytorch|llama-cpp|skip]] [--check]
 ```
 
 Checks this computer's GPU, ROCm install, engines, and managed setup
@@ -777,8 +779,8 @@ The keys this README names, such as `active_runtime_status` and
 `effective_default_engine`, are in the full report. To check the same machine
 against the catalog of known failure modes,
 before anything has failed or after, run `rocm diagnose` (see
-[Diagnose and fix](#diagnose-and-fix)). `--framework` controls which ML
-framework the `--json` report probes
+[Diagnose and fix](#diagnose-and-fix)). `--framework` requires `--json` and
+controls which ML framework the JSON report probes
 for its ROCm build and compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.
@@ -786,7 +788,8 @@ for its ROCm build and compiled GPU architectures:
 - `skip` runs no framework probe at all, which is fastest and still enough to
   answer GPU and driver questions.
 
-`--framework` only affects the JSON report, not the human-readable one.
+The human-readable report does not probe a framework, so `--framework` without
+`--json` is refused.
 
 To test from a script whether this machine is ready to run a model, pass
 `--check`: the command prints the report as usual and exits with code 3 when the
@@ -1176,7 +1179,7 @@ variable it changes, it stops before changing anything, also with exit 4. Under
 rocm install sdk    [--channel release|nightly] [--format wheel|tarball]
                     [--version x.y.z | --build-date YYYY-MM-DD]
                     [--family gfx1100] [--prefix PATH] [--devel] [--dry-run]
-                    [--python-version X.Y]
+                    [--python-version X.Y] [--verbose]
                     [--approve-replacing-active-default] [--yes]
 
 rocm install driver [--dkms] [--yes] [--dry-run] [--reconcile]
@@ -1189,6 +1192,16 @@ rocm update         [--apply] [--runtime KEY] [--activate] [--dry-run]
 by ROCm CLI. Without `--version` it installs the newest stable release, ROCm 10
 or newer, and a pin installs an earlier one: a ROCm 7 release, for example. The
 steps under ROCm 10 and newer, below, say what that layout needs.
+
+When it finishes, `install sdk` ends with a short summary: the ROCm SDK version
+and GPU family it installed, that this is now the active runtime, and the next
+command to run. The summary comes last, after whatever else the install prints:
+the progress of an engine it installs for your GPU, and anything it did to your
+machine that the summary alone would not tell you, such as leaving in place a
+PyTorch because `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` is set, or linking a
+library for WSL. Pass `--verbose` to also print the install's details: where
+the packages came from, the resolved package list, and the folders and manifest
+it wrote. `--dry-run` prints the whole plan, with or without `--verbose`.
 
 To remove ROCm CLI and what it manages, see
 [Logs and cleanup](#logs-and-cleanup).
@@ -1440,6 +1453,47 @@ streams no longer publish new builds, so reinstall with `rocm install sdk` to
 move it. `install sdk` doesn't quietly retry against the other layout when a
 lookup finds nothing; it tells you what it couldn't find instead.
 
+#### Behind a corporate proxy
+
+Some networks re-sign HTTPS traffic with their own root certificate. There,
+`rocm install sdk` can fail with an untrusted-certificate error (`UnknownIssuer`)
+while it reads the package index or looks up the ROCm 10 package metadata, and
+the error then ends with advice for it. Which variable helps depends on what
+failed: the metadata lookup, which runs `uv`, can be fixed with either variable
+below, while a download that ROCm CLI makes itself, such as the package index
+lookup, is fixed only by `SSL_CERT_FILE` (or by adding the root certificate to
+the operating system's store). Set the variable, then run the command again.
+
+`SSL_CERT_FILE` names a PEM file. It replaces the certificates that are
+trusted, so the file must hold your system's CA bundle plus your organization's
+root certificate. It works for ROCm CLI's own downloads and for `uv`:
+
+```bash
+export SSL_CERT_FILE=/path/to/bundle.pem
+```
+
+```powershell
+$env:SSL_CERT_FILE = "C:\path\to\bundle.pem"
+```
+
+`UV_SYSTEM_CERTS` makes `uv` trust the operating system's certificate store,
+where your organization's root is usually already installed. It affects `uv`
+only and needs `uv` 0.11 or newer; older versions read `UV_NATIVE_TLS=true`
+instead:
+
+```bash
+export UV_SYSTEM_CERTS=true
+```
+
+```powershell
+$env:UV_SYSTEM_CERTS = "true"
+```
+
+The proxy variables (`HTTPS_PROXY` and the others) are covered in the
+installation guide's
+[Behind a proxy](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/install/installation.md#behind-a-proxy)
+section.
+
 #### Driver installation
 
 `install driver` previews or installs Linux AMD driver support. On bare metal,
@@ -1588,7 +1642,7 @@ without taking `--restart-services` themselves, so the note names the
 whatever was just run.
 
 On a WSL2 host, `activate`, `rollback`, `rocm update --apply --activate`,
-`rocm install sdk` and a Lemonade `rocm serve` end with a one-line `warning:` (on
+`rocm install sdk` and a Lemonade `rocm serve` print a one-line `warning:` (on
 stderr for `serve`) when the runtime is ROCm SDK 10.2.0, which loaded models far
 more slowly than 10.1.0 on the host it was measured on. It names
 `rocm install sdk --version 10.1.0` and `rocm runtimes activate <runtime-key>` as
@@ -1918,9 +1972,10 @@ find the file and its size), a `HEAD` request for a file the listing does not
 size, then a few megabytes fetched by HTTP range request. The weights are never
 downloaded.
 
-Set `HF_ENDPOINT` to use a mirror. A remote read has two minutes in all, so on
-a slow link it can take that long to fail. No token is sent, so a gated or
-private repository cannot be read.
+Set `HF_ENDPOINT` to use a mirror. A remote read has an overall time budget
+(`rocm diagnose --help` gives it under `--model`), so on a slow link it can
+take that long to fail. No token is sent, so a gated or private repository
+cannot be read.
 
 It then estimates weights, plus the KV cache at `--context-size` (default 4096)
 and `--kv-cache-type` (default `f16`), plus a compute buffer and a runtime
@@ -2041,11 +2096,12 @@ the parts and the list of what would make it fit.
 Each row is read from its own file's header: the weights are a file's size less
 *its* header, so one quantization's header is never reused to size another.
 That costs one request per quantization, so the read is bounded twice —
-the 12 smallest quantizations at most, and the same two-minute budget for the
-whole repository. Anything past either is listed as **not estimated**, with the
-reason, and never guessed; naming that quantization on its own reads and sizes
-it, because that asks for the one header this run skipped, on a fresh budget
-and outside the cap. A quantization that was *reached* and could not be read —
+the smallest quantizations only, up to a cap, and the same time budget for the
+whole repository (`rocm diagnose --help` gives both figures under `--model`).
+Anything past either is listed as **not estimated**, with the reason, and never
+guessed; naming that quantization on its own reads and sizes it, because that
+asks for the one header this run skipped, on a fresh budget and outside the
+cap. A quantization that was *reached* and could not be read —
 a gated or private repository, a file that is not there, a header that will not
 parse — is listed separately and is **not** offered that remedy: naming it asks
 for the same file again and fails the same way, so the reason on its row is
@@ -2704,15 +2760,9 @@ rocm services prune [--older-than-hours <n> | --any-age] [--dry-run] [--yes]
 ```
 
 `rocm services list --json` prints the stored records. A field with no value is
-`null`, except six keys that a record leaves out until it has a value for them:
-`served_model_id`, `backend_rocm_version`, `anthropic_endpoint_url`,
-`anthropic_endpoint_mode`, `settled_stop_unix_ms` and
-`relaunch_started_unix_ms`. Read a missing one as unknown.
-`relaunch_started_unix_ms` is written by `rocm services restart`, between
-stopping a server and recording its replacement. `settled_stop_unix_ms` is
-written once a requested stop is confirmed, and whichever of
-`rocm services stop`, a later `rocm services list`, `rocm dash` or the daemon
-sees the stopped processes first is the one that writes it.
+`null`, except a few keys that a record leaves out until it has a value for
+them; read a missing one as unknown. `rocm services list --help` names those
+keys.
 
 `stop` and `restart` ask `[y/N]` (default: no) in an interactive terminal,
 naming the server and its model, and `--yes` skips the question. Answering no
@@ -2764,8 +2814,9 @@ nothing, and leaves the stop request recorded.
 After the stop confirms, `restart` first gives a lingering socket time to
 clear. On the default `127.0.0.1` host, a port that nothing listens on but that
 still cannot be bound, because the stopped server's last connection is closing,
-is waited for, for up to 75 seconds, with a line on stderr saying so; a port
-something does listen on is refused at once. Then `restart` takes the same
+is waited for, for a bounded time (`rocm services restart --help` gives it),
+with a line on stderr saying so; a port something does listen on is refused at
+once. Then `restart` takes the same
 launch lock `rocm serve` uses and re-checks the port before it respawns: if
 another live managed service is now recorded on that port, or (on the default
 `127.0.0.1` host only) the port is bound by another process, it refuses and the
@@ -3238,7 +3289,10 @@ on it (the review names them), and with `--keep-binaries`. A `PATH` line you
 wrote yourself is never touched. The `PATH` change is undone first: if it can't
 be, nothing is removed, so you can fix the cause and run `rocm uninstall` again.
 Each step is reported as it finishes, so if a later step fails, the output
-still shows what was already removed.
+still shows what was already removed. A folder that a link removed earlier cut
+off from its path is the one exception: it is reported once the other steps
+have had their turn, because a later step can still remove the place it is in,
+and it is reported even if a later step fails.
 
 On Linux it also removes the fish completion script (`completions/rocm.fish`
 in fish's config folder) that the installer recorded writing, even when the
@@ -3256,6 +3310,31 @@ cache moved to a bigger disk), `rocm uninstall` removes the link and does not
 follow it, whether or not the setting ends in a `/`, so the folder it points
 to is left alone unless it is, or lies inside, another folder being removed (a
 cache link into the config folder, say).
+On Linux or WSL, when that link is itself being removed, a folder spelled through it, like the
+default cache at `~/.rocm/cache` when `~/.rocm` is the link, cannot be reached by
+that path once the link is gone (the link is removed first, because removals run
+in the order of the paths as written), so `rocm uninstall` does not remove it by
+that path: the review lists it under `Left alone:` with where it really is and says
+it can be deleted by hand, and the run does not report it as removed. It stays
+there unless another folder being removed holds it, for example a config or data folder set to the link's
+target, and then the review says under `Please review:` that it goes with that
+folder. This follows how the settings are written: the same cache written as its
+real location is removed, and so is a cache spelled through the link when no
+setting names the link (by default that takes `--keep-config` and `--keep-data`
+together). A spelling the review does not match to the link, such as one with a
+`..` before the link in the path (`x/../.rocm/cache`) or another link that points
+at the config link itself, is not set aside: if it sorts after the link, the run
+says it left that folder in place, and if it sorts before the link, it is
+removed through the link. Another link that points straight at the folder the
+config link points to is a different path that stays reachable, so what is
+spelled through it is removed.
+
+When `rocm uninstall` cannot tell what became of a folder cut off like this, it
+says so instead of calling it removed. If the place the review recorded for it
+cannot be read, it prints `warning: could not check whether … was removed`, with
+the error and where the folder is recorded. If the review recorded no place for
+it, it prints `warning: could not tell whether … was removed`. In both cases,
+look at the folder yourself.
 
 If `rocm uninstall` cannot check whether one of those folders is there (for
 example, a link on the way loops back on itself), it stops with an error naming
@@ -3413,7 +3492,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## More docs
 
-- [Architecture and module map](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
+- [Architecture overview](https://github.com/ROCm/rocm-cli/blob/main/docs/architecture.md)
 - [Testing and verification](https://github.com/ROCm/rocm-cli/blob/main/docs/testing.md)
 - [Developer manual QA](https://github.com/ROCm/rocm-cli/blob/main/docs/manual-testing.md)
 - [Engine plugin policy](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md)

@@ -4,11 +4,10 @@
 
 //! The pre-warm's check that the active runtime can `import torchvision.ops`.
 //!
-//! Split out of [`crate::e2e_prewarm`], which calls [`repair_torchvision_mismatch`]
-//! before it decides what to install and [`verify_runtime_imports`] after the
-//! engine check. A persisted runtime can pass every freshness check and still hold
-//! a torch and a torchvision that do not match; this finds that once, before the
-//! suite, instead of in every vLLM serve scenario after its readiness timeout.
+//! Split out of [`crate::e2e_prewarm`]. A persisted runtime can pass every
+//! freshness check and still hold a torch and a torchvision that do not match;
+//! this finds that once, before the suite, instead of in every vLLM serve
+//! scenario after its readiness timeout.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

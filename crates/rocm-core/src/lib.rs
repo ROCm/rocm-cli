@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The shared library of the workspace.
+
 use anyhow::{Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -94,6 +96,7 @@ mod test_env;
 pub mod test_scratch;
 #[cfg(test)]
 mod test_support;
+pub mod untrusted_certificate;
 pub mod uv;
 pub mod vllm_fatal;
 pub mod vllm_oom;
@@ -310,6 +313,10 @@ pub use tensorizer_override::{
     TENSORIZER_PYTHON314_FIX, tensorizer_override_requirement, vllm_tensorizer_override_installed,
 };
 pub use terminal::{quotable_in_single_quotes, strip_terminal_control_sequences};
+pub use untrusted_certificate::{
+    CertificateClient, carries_untrusted_certificate_guidance, reports_untrusted_certificate,
+    untrusted_certificate_guidance, with_untrusted_certificate_guidance,
+};
 pub use uv::{
     DEFAULT_UV_TIMEOUT_SECS, DEFAULT_UV_VERSION, DependencyViolation, UV_CACHE_DIR_ENV,
     UV_CACHE_DIR_OVERRIDE_ENV, UvCacheSource, ViolationSubject, check_dependencies,
@@ -341,7 +348,10 @@ pub const MANAGED_ENGINE_STARTUP_FAILURE_TEST_ENV: &str = "ROCM_E2E_MANAGED_ENGI
 /// pre-push-check test`, which points it at a fresh directory and fails when
 /// the tests leave anything in it. Defined here, outside the `test-support`
 /// gate, so the two sides name one constant and parse it with one function,
-/// [`test_work_dir_from`].
+/// [`test_work_dir_from`]. It sits outside the gate because `xtask/Cargo.toml` depends on
+/// `rocm-core` without `test-support`, and enabling that feature there would, by Cargo's
+/// feature unification, compile the test support into `rocm` and `rocmd` in a build that
+/// includes xtask.
 pub const TEST_WORK_DIR_ENV: &str = "ROCM_TEST_WORK_DIR";
 
 /// The directory test scratch roots go in, for a value of

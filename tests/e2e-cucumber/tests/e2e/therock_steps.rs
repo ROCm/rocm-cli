@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Steps for `therock_next_generation.feature`.
+//! Steps for `therock_next_generation.feature` and `download_progress_pty.feature`.
 //!
 //! Scenarios 01-05 serve both the canonical release layout and the ROCm 10
 //! ("next") layout from one loopback server, under `current/` and `next/`
@@ -20,6 +20,19 @@
 //! and refusal logic for a supplied exact arch; this one proves the exact arch
 //! can come from `resolve_family`'s host probe (`detect_host_gfx_target`) and that
 //! the resulting managed SDK/Torch stack executes a real GPU kernel.
+//!
+//! Also the steps of `runtime_setup.feature`'s runtime-40 and runtime-41, the
+//! failed-managed-Python and failed-package-lookup installs: a recording `uv`
+//! that fails every command, and assertions on the sentence naming the failed
+//! step (runtime-40) or on the first cause the error lists (runtime-41),
+//! together with the state the failure leaves behind.
+//!
+//! And those of runtime-45, runtime-46 and runtime-47, the previews that fail on
+//! an untrusted certificate: a recording `uv` that fails on one (runtime-45, and
+//! runtime-46 with the variable an older `uv` reads), and the CLI's own read of
+//! the package index from the loopback HTTPS fixture of `tls_fixture.rs`
+//! (runtime-47), each followed by a second preview run with the variable or file
+//! the failure named.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -31,6 +44,7 @@ use e2e_cucumber::loopback_http::LoopbackServer;
 use e2e_cucumber::paced_download::{
     PacedDownloadServer, build_gzip_tarball, deterministic_payload,
 };
+use e2e_cucumber::tls_fixture::{REJECTION_LOG_TIMEOUT, TlsFixtureServer};
 
 use crate::E2eWorld;
 use crate::e2e::tui_driver::TuiSession;
@@ -257,6 +271,13 @@ fn allow_base_overrides(world: &mut E2eWorld) {
 /// so never reaches the next layout.
 #[given("a canonical release pip index fixture")]
 async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
+    write_canonical_release_index(world);
+    serve_pip_fixtures(world);
+}
+
+/// Writes the canonical release index under `therock-pip-fixtures/current` and
+/// returns the folder that holds it.
+fn write_canonical_release_index(world: &E2eWorld) -> std::path::PathBuf {
     let served = root(world).join("therock-pip-fixtures");
     write_pip_index(
         &served.join("current"),
@@ -267,7 +288,7 @@ async fn canonical_pip_index_fixture(world: &mut E2eWorld) {
             ("torchaudio", CURRENT_TORCHAUDIO_VERSION),
         ],
     );
-    serve_pip_fixtures(world);
+    served
 }
 
 /// File the recording `uv` appends to, one line per invocation.
@@ -1097,6 +1118,38 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
     .await;
 }
 
+#[when(
+    "the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details"
+)]
+async fn preview_unpinned_wheel_install_asking_for_details(world: &mut E2eWorld) {
+    preview_ok(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            RAW_ARCH,
+            "--verbose",
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[then("the preview is marked as a dry run and claims nothing was installed")]
+async fn preview_claims_nothing_was_installed(world: &mut E2eWorld) {
+    assert_contains(world, "\n  mode: dry-run\n", "the dry-run marker");
+    assert!(
+        !stdout(world).contains("Installed ROCm SDK"),
+        "a preview claimed an install:\n{}",
+        stdout(world)
+    );
+}
+
 /// A release pin below ROCm 10 is the one request that still reads the earlier
 /// (canonical) release stream, so the scenarios whose subject is that stream
 /// say so with a pin instead of leaning on a default that now reads the newest
@@ -1746,29 +1799,90 @@ async fn command_lists_the_planted_runtime(world: &mut E2eWorld) {
     );
 }
 
-/// The record the check saved is the evidence that it ran at all: without it, the
-/// scenario would also pass if the check had stopped before it got to `uv`.
-#[then("the startup update check recorded that it needs uv instead of downloading it")]
-async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
+/// What the startup check saved, as the CLI wrote it. The record is the evidence
+/// that the check ran at all: without it, a scenario about what the check did not
+/// do would also pass if the check had stopped before it got that far.
+fn startup_check_record_text(world: &E2eWorld) -> String {
     let record = root(world)
         .join(SCRATCH_CACHE_DIR)
         .join("therock")
         .join("startup-update-check.json");
-    let text = std::fs::read_to_string(&record).unwrap_or_else(|error| {
+    std::fs::read_to_string(&record).unwrap_or_else(|error| {
         panic!(
             "the startup check left no record at {}: {error}",
             record.display()
         )
-    });
+    })
+}
+
+#[then("the startup update check recorded that it needs uv instead of downloading it")]
+async fn startup_check_recorded_it_needs_uv(world: &mut E2eWorld) {
+    let text = startup_check_record_text(world);
     assert!(
         text.contains("\"status\": \"error\"") && text.contains("needs uv"),
         "the startup check's record does not say it stopped for want of uv:\n{text}"
     );
 }
 
+/// A real `uv` that finds no interpreter for the version it is asked about downloads
+/// one, unless it was told not to; the stand-in does the same, so a scenario can
+/// tell whether the CLI told it not to.
+///
+/// Whether it was told not to must come from the CLI alone, so the two variables a
+/// runner may export about `uv`'s Pythons are removed: `UV_PYTHON_DOWNLOADS=never`
+/// would stop the stand-in's download whatever the CLI did, and a
+/// `UV_PYTHON_INSTALL_DIR` would send it to a folder [`no_python_was_downloaded`]
+/// does not read. With both gone the stand-in downloads into the CLI's own
+/// `<data>/python`.
+#[given("the recording uv downloads a Python of its own whenever it is allowed to")]
+async fn recording_uv_downloads_python_when_allowed(world: &mut E2eWorld) {
+    world.command_env_remove.extend([
+        rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV,
+        rocm_core::uv::UV_PYTHON_INSTALL_DIR_ENV,
+    ]);
+    world
+        .command_env
+        .push(("FAKE_UV_COMPILE_DOWNLOADS_PYTHON", "1".into()));
+}
+
+/// The folder `uv` keeps its Pythons in holds none: it is absent or empty. The log of
+/// the recording `uv` shows it was used, and the record shows the check reached a
+/// verdict, so an empty folder is not just a check that stopped early.
+#[then("no Python was downloaded")]
+async fn no_python_was_downloaded(world: &mut E2eWorld) {
+    let python_dir = world.app_paths().data_dir.join("python");
+    let entries: Vec<_> = std::fs::read_dir(&python_dir)
+        .map(|dir| dir.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        entries.is_empty(),
+        "uv downloaded a Python into {}: {entries:?}",
+        python_dir.display()
+    );
+}
+
 #[then("nothing was downloaded or prepared")]
 async fn nothing_was_downloaded_or_prepared(world: &mut E2eWorld) {
     assert_no_python_prepared(world);
+}
+
+/// The other polarity of the step above: with a `uv` there, the check ran it, once
+/// and for `uv pip compile` only, and recorded the verdict that the runtime is
+/// behind the index, not a stop for want of `uv`. The log shows `uv` was used and
+/// the record shows the check went on to a verdict, so neither alone could pass
+/// for a check that skipped the step or one that failed after it.
+#[then(
+    "the startup update check recorded that the runtime is behind the index, using the uv that was present"
+)]
+async fn startup_check_used_the_present_uv(world: &mut E2eWorld) {
+    assert_uv_ran_compile_once(world, "the startup update check");
+    let text = startup_check_record_text(world);
+    let record: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("the startup check's record is not JSON: {error}\n{text}"));
+    assert_eq!(
+        record["status"], "update_available",
+        "the check did not reach the verdict that the runtime is behind the index:\n{text}"
+    );
 }
 
 /// The state half of the claim: the recording `uv` was never run (the evidence
@@ -1822,11 +1936,15 @@ fn assert_no_python_prepared(world: &E2eWorld) {
 /// no file inside it.
 #[then("the preview installed no runtime")]
 async fn preview_installed_no_runtime(world: &mut E2eWorld) {
+    assert_no_runtime_files(world);
+}
+
+fn assert_no_runtime_files(world: &E2eWorld) {
     let runtimes = world.app_paths().data_dir.join("runtimes");
     let files = e2e_cucumber::tree_files::files_under(&runtimes);
     assert!(
         files.is_empty(),
-        "the preview added files to {}, which a runtime install would: {files:?}",
+        "the command added files to {}, which a runtime install would: {files:?}",
         runtimes.display()
     );
 }
@@ -1963,18 +2081,7 @@ async fn recording_uv_answers_compile(world: &mut E2eWorld) {
 /// guess.
 #[then("the preview resolved the versions with the uv that was present")]
 async fn preview_resolved_with_present_uv(world: &mut E2eWorld) {
-    let log_path = root(world).join(UV_INVOCATION_LOG);
-    let log = std::fs::read_to_string(&log_path).unwrap_or_else(|error| {
-        panic!(
-            "the recording uv has no log at {}, so the preview never ran it: {error}",
-            log_path.display()
-        )
-    });
-    let runs: Vec<&str> = log.lines().collect();
-    assert!(
-        matches!(runs.as_slice(), [run] if run.starts_with("pip compile ")),
-        "the preview should run uv once, for `uv pip compile`, and for nothing else:\n{log}"
-    );
+    assert_uv_ran_compile_once(world, "the preview");
     let out = stdout(world);
     for unresolved in ["resolution_note:", "not resolved by this preview"] {
         assert!(
@@ -1982,6 +2089,23 @@ async fn preview_resolved_with_present_uv(world: &mut E2eWorld) {
             "the preview ran uv but reported the step as skipped ({unresolved:?}):\n{out}"
         );
     }
+}
+
+/// The recording `uv` ran once, for `uv pip compile` and nothing else; `what` is
+/// the command that was expected to run it, for the failure message.
+fn assert_uv_ran_compile_once(world: &E2eWorld, what: &str) {
+    let log_path = root(world).join(UV_INVOCATION_LOG);
+    let log = std::fs::read_to_string(&log_path).unwrap_or_else(|error| {
+        panic!(
+            "the recording uv has no log at {}, so {what} never ran it: {error}",
+            log_path.display()
+        )
+    });
+    let runs: Vec<&str> = log.lines().collect();
+    assert!(
+        matches!(runs.as_slice(), [run] if run.starts_with("pip compile ")),
+        "{what} should run uv once, for `uv pip compile`, and for nothing else:\n{log}"
+    );
 }
 
 /// What a preview of the ROCm 10 layout says when no `uv` is there to run, and the
@@ -2466,6 +2590,9 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
         "wheel",
         "--version",
         &version,
+        // The Thens read what the install resolved (the source's layout generation,
+        // the device target, the interpreter), which only `--verbose` prints.
+        "--verbose",
     ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(
@@ -2536,10 +2663,12 @@ print(json.dumps({"rocm_sdk": rocm_sdk.__version__, "torch": torch.__version__, 
     let result = std::process::Command::new(python)
         .args(["-c", script])
         .output()
-        .unwrap_or_else(|error| panic!("failed to launch managed ROCm X Python {python}: {error}"));
+        .unwrap_or_else(|error| {
+            panic!("failed to launch managed ROCm 10 and newer Python {python}: {error}")
+        });
     assert!(
         result.status.success(),
-        "managed ROCm X SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
+        "managed ROCm 10 and newer SDK/Torch GPU probe failed (status {}):\nstdout:\n{}\nstderr:\n{}",
         result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
@@ -2912,5 +3041,377 @@ async fn preview_resolves_next_nightly_index_for_the_build_date(world: &mut E2eW
         !stdout(world).contains(&earlier) && !stdout(world).contains("multi-arch-v2"),
         "a pin to a newest-layout build date reached the earlier stream:\n{}",
         stdout(world)
+    );
+}
+
+/// A `uv` that exits 1 whatever it is asked. It reads standard input to the end first:
+/// the CLI writes the requirements to `uv pip compile -` before it reads anything
+/// back, so a stand-in that exited early could break that write instead of failing
+/// the way a real `uv` does. runtime-40 reuses the step where `uv python install`
+/// runs with null standard input (`ensure_managed_python` spawns it that way), so the
+/// drain meets the end of input at once and changes nothing there.
+#[given("the recording uv fails every command")]
+async fn recording_uv_fails_every_command(world: &mut E2eWorld) {
+    world.command_env.push(("FAKE_UV_EXIT_CODE", "1".into()));
+    world.command_env.push(("FAKE_UV_DRAIN_STDIN", "1".into()));
+}
+
+/// The outermost message of the error the CLI printed: `rocm` writes a failure as
+/// `Error: <message>` followed by a `Caused by:` section for what is beneath it.
+fn error_headline(world: &E2eWorld) -> String {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .unwrap_or_else(|| panic!("the CLI printed no `Error:` line:\n{stderr}"))
+        .to_owned()
+}
+
+#[then(
+    "the failure opens by saying the Python the SDK runs on could not be prepared, with the uv command beneath it"
+)]
+async fn failure_opens_with_the_python_step(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    let headline = error_headline(world);
+    assert!(
+        headline.starts_with("Preparing Python ")
+            && headline.ends_with(", which the SDK runs on, failed"),
+        "the error should open with the step that failed, not the command: {headline:?}\n{stderr}"
+    );
+    // The command line stays, as the cause under the sentence, for anyone searching for it.
+    let command = stderr
+        .find("uv python install ")
+        .unwrap_or_else(|| panic!("the uv command line is gone from the error:\n{stderr}"));
+    let headline_at = stderr
+        .find(&headline)
+        .unwrap_or_else(|| panic!("the headline {headline:?} is not in the error:\n{stderr}"));
+    assert!(
+        headline_at < command,
+        "the command line should come after the sentence:\n{stderr}"
+    );
+    assert!(
+        stderr[command..].contains("failed with exit status: 1"),
+        "the command line should still say how uv failed:\n{stderr}"
+    );
+}
+
+/// What the headline claims by saying the step failed: no record of a managed
+/// Python (the registry entry a successful step writes) and nothing in the runtimes
+/// folder.
+#[then("no managed Python was recorded and no runtime was installed")]
+async fn no_python_recorded_and_no_runtime_installed(world: &mut E2eWorld) {
+    let data = crate::e2e::uninstall_steps::data_dir(world);
+    let records: Vec<_> = e2e_cucumber::tree_files::files_under(&data)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "python.json"))
+        .collect();
+    assert!(
+        records.is_empty(),
+        "a managed Python was recorded although the step failed: {records:?}"
+    );
+    let runtimes = e2e_cucumber::tree_files::files_under(&data.join("runtimes"));
+    assert!(
+        runtimes.is_empty(),
+        "a runtime was installed although the step failed: {runtimes:?}"
+    );
+}
+
+/// The first line of the `Caused by:` section, the nearest cause beneath the
+/// headline, without its `0: ` index (a lone cause has none).
+fn first_cause(world: &E2eWorld) -> String {
+    let stderr = world.cli_stderr.as_deref().unwrap_or_default();
+    let mut lines = stderr.lines().skip_while(|line| *line != "Caused by:");
+    let cause = lines
+        .nth(1)
+        .unwrap_or_else(|| panic!("the CLI printed no `Caused by:` section:\n{stderr}"))
+        .trim();
+    cause.strip_prefix("0: ").unwrap_or(cause).to_owned()
+}
+
+#[then(
+    "the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up"
+)]
+async fn failure_lists_the_lookup_first(world: &mut E2eWorld) {
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(
+        first_cause(world),
+        "Looking up the package versions for ROCm 10 and newer failed",
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("is not jointly installable"),
+        "the cause should stay under the sentence:\n{stderr}"
+    );
+    // "ROCm X" was the code's word for ROCm 10 and newer; no user would type it.
+    let reported = format!("{}\n{stderr}", stdout(world));
+    assert!(!reported.contains("ROCm X "), "{reported}");
+}
+
+#[then("the recording uv was asked to compile the package versions")]
+async fn recording_uv_was_asked_to_compile(world: &mut E2eWorld) {
+    let log = std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default();
+    assert!(
+        log.lines().any(|line| line.starts_with("pip compile ")),
+        "uv never ran the compile, so it is not what failed:\nuv log:\n{log}\nstderr:\n{}",
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+}
+
+/// A `uv` the network gives no way to trust: the recording `uv` fails every
+/// request it makes the way a real one does behind a TLS-inspecting proxy. The
+/// three variables that would let it trust the proxy are cleared from the CLI's
+/// environment so a runner that sets one cannot change the outcome.
+#[given("the network re-signs HTTPS with a certificate uv does not trust")]
+async fn network_re_signs_https(world: &mut E2eWorld) {
+    world
+        .command_env
+        .push(("FAKE_UV_UNTRUSTED_CERTIFICATE", "1".into()));
+    world
+        .command_env_remove
+        .extend(["SSL_CERT_FILE", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS"]);
+}
+
+const ROCM_10_PREVIEW: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    NEXT_ROCM_VERSION,
+    "--dry-run",
+];
+
+/// Runs `args` and leaves the scenario's environment in place, which a run
+/// otherwise consumes, so the same command can be tried again.
+async fn run_keeping_scenario_env(world: &mut E2eWorld, args: &[&str]) -> i32 {
+    let saved = world.save_scenario_env();
+    let rc = preview(world, args).await;
+    world.restore_scenario_env(saved);
+    rc
+}
+
+fn uv_log(world: &E2eWorld) -> String {
+    std::fs::read_to_string(root(world).join(UV_INVOCATION_LOG)).unwrap_or_default()
+}
+
+#[when(
+    "the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0, keeping the environment for a second try"
+)]
+async fn try_preview_pinned_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
+}
+
+async fn preview_again_with(world: &mut E2eWorld, variable: &'static str) {
+    world.command_env.push((variable, "true".into()));
+    let rc = run_keeping_scenario_env(world, &ROCM_10_PREVIEW).await;
+    assert!(rc == 0, "{}", world.stdout_and_stderr());
+}
+
+#[when("the user previews again with UV_SYSTEM_CERTS set to true")]
+async fn preview_again_with_uv_system_certs(world: &mut E2eWorld) {
+    preview_again_with(world, "UV_SYSTEM_CERTS").await;
+}
+
+#[when("the user previews again with UV_NATIVE_TLS set to true")]
+async fn preview_again_with_uv_native_tls(world: &mut E2eWorld) {
+    preview_again_with(world, "UV_NATIVE_TLS").await;
+}
+
+#[then("the failure names UV_NATIVE_TLS as the variable for an older uv")]
+async fn failure_names_the_older_uv_variable(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        out.contains("older than 0.11: UV_NATIVE_TLS=true"),
+        "the failure does not name UV_NATIVE_TLS for an older uv:\n{out}"
+    );
+}
+
+#[then(
+    "the failure says the package metadata could not be read and names SSL_CERT_FILE, and does not call it a version conflict"
+)]
+async fn failure_is_a_certificate_failure_not_a_conflict(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        out.contains("could not read the package metadata"),
+        "the failure does not say the metadata could not be read:\n{out}"
+    );
+    assert!(out.contains("SSL_CERT_FILE"), "{out}");
+    assert!(
+        !out.contains("jointly installable"),
+        "a certificate failure was reported as a version conflict:\n{out}"
+    );
+}
+
+#[then("the failure does not suggest another channel or format")]
+async fn failure_does_not_suggest_another_channel_or_format(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        !out.contains("No complete compatible package stack") && !out.contains("--channel"),
+        "a certificate failure was answered with channel or format advice:\n{out}"
+    );
+}
+
+#[then("uv was asked to resolve the versions twice and the second try completed the preview")]
+async fn uv_resolved_on_the_second_try(world: &mut E2eWorld) {
+    let log = uv_log(world);
+    assert!(
+        matches!(
+            log.lines().collect::<Vec<_>>().as_slice(),
+            [first, second]
+                if first.starts_with("pip compile ") && second.starts_with("pip compile ")
+        ),
+        "uv should have been asked to compile twice and for nothing else:\n{log}"
+    );
+    assert!(
+        !world.stdout_and_stderr().contains("UnknownIssuer"),
+        "the second preview still reports the certificate failure:\n{}",
+        world.stdout_and_stderr()
+    );
+}
+
+const EARLIER_RELEASE_PREVIEW: [&str; 11] = [
+    "install",
+    "sdk",
+    "--channel",
+    "release",
+    "--format",
+    "wheel",
+    "--family",
+    RAW_ARCH,
+    "--version",
+    CURRENT_ROCM_VERSION,
+    "--dry-run",
+];
+
+/// The canonical release index over HTTPS, from a server whose certificate
+/// authority the machine does not know. The variables that name extra
+/// certificates are cleared from the CLI's environment so a runner that sets
+/// one cannot make the first preview pass.
+#[given(
+    "the canonical release pip index served over HTTPS by a certificate authority the CLI does not trust"
+)]
+async fn canonical_index_over_untrusted_https(world: &mut E2eWorld) {
+    let served = write_canonical_release_index(world);
+    let tls_dir = root(world).join("tls-fixture");
+    // Subprocesses and a readiness poll belong off the executor, which the default
+    // lane shares between many concurrent scenarios. The loops carry their own
+    // deadlines (`READY_TIMEOUT` in `tls_fixture.rs`), so no `timeout` wraps this
+    // and leaks the thread.
+    let server = tokio::task::spawn_blocking(move || {
+        let mut last_error = String::new();
+        for _ in 0..3 {
+            let port = rocm_core::net::free_loopback_port()
+                .unwrap_or_else(|e| panic!("no free loopback port for the HTTPS server: {e}"));
+            match TlsFixtureServer::start(&tls_dir, &served, port) {
+                Ok(server) => return Ok(server),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("the HTTPS test server task panicked: {error}"))
+    .unwrap_or_else(|last_error| panic!("the HTTPS test server did not start: {last_error}"));
+    let base = server.base_url();
+    world.tls_fixture = Some(server);
+    allow_base_overrides(world);
+    world.command_env.push((
+        "ROCM_CLI_THEROCK_RELEASE_PIP_BASE",
+        format!("{base}/current").into(),
+    ));
+    world
+        .command_env_remove
+        .extend(["SSL_CERT_FILE", "SSL_CERT_DIR"]);
+}
+
+#[when(
+    "the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try"
+)]
+async fn try_preview_earlier_release_keeping_env(world: &mut E2eWorld) {
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_PREVIEW).await;
+}
+
+#[when("the user previews again with SSL_CERT_FILE naming the certificate authority's file")]
+async fn preview_again_with_the_authority_file(world: &mut E2eWorld) {
+    let ca = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .ca_pem()
+        .as_os_str()
+        .to_owned();
+    world.command_env.push(("SSL_CERT_FILE", ca));
+    run_keeping_scenario_env(world, &EARLIER_RELEASE_PREVIEW).await;
+}
+
+/// The CLI's own download is what failed, so the guidance is the one for it: it
+/// follows the client's own error text, names `SSL_CERT_FILE` and the operating
+/// system's certificate store, and leaves out the `uv` variables.
+#[then("the failure ends with the CLI's guidance for a certificate authority it does not trust")]
+async fn failure_ends_with_the_cli_guidance(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    let client_error = out
+        .find("invalid peer certificate: UnknownIssuer")
+        .unwrap_or_else(|| panic!("the HTTP client's certificate error is not shown:\n{out}"));
+    let named = out
+        .rfind("SSL_CERT_FILE")
+        .unwrap_or_else(|| panic!("the failure does not name SSL_CERT_FILE:\n{out}"));
+    assert!(
+        named > client_error,
+        "SSL_CERT_FILE is named before the failure it answers:\n{out}"
+    );
+    assert!(
+        out.contains("operating system's certificate store"),
+        "the failure does not name the operating system's certificate store:\n{out}"
+    );
+    for uv_only in ["UV_SYSTEM_CERTS", "UV_NATIVE_TLS"] {
+        assert!(
+            !out.contains(uv_only),
+            "a failure of the CLI's own download names a variable only uv reads:\n{out}"
+        );
+    }
+}
+
+#[then("the server logged the CLI refusing its certificate")]
+async fn server_logged_the_refusal(world: &mut E2eWorld) {
+    let rejections = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT)
+        .await;
+    assert_eq!(
+        rejections, 1,
+        "the CLI's failure was not the CLI refusing the server's certificate"
+    );
+}
+
+/// The test server answers a folder URL with a line saying it is a folder, not
+/// with the folder's `index.html`, so a preview that got a response ends on the
+/// index's layout. That failure, with the server's record that the CLI refused
+/// its certificate only once, shows the second preview connected and was served.
+#[then("the second preview got past the certificate check and read the package index")]
+async fn second_preview_read_the_index(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        !out.contains("UnknownIssuer"),
+        "the second preview still reports the certificate failure:\n{out}"
+    );
+    assert!(
+        out.contains("aggregate index layout"),
+        "the second preview did not read the package index:\n{out}"
+    );
+    let rejections = world
+        .tls_fixture
+        .as_ref()
+        .expect("scenario started no HTTPS fixture server")
+        .certificate_rejections();
+    assert_eq!(
+        rejections, 1,
+        "the second preview was logged refusing the server's certificate again"
     );
 }

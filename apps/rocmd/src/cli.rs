@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The `rocmd` command tree (`Cli`, `Command`) and its dispatch (`run_cli`).
+
 use crate::sandbox_tool::{SandboxToolArg, SandboxToolPolicy};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};

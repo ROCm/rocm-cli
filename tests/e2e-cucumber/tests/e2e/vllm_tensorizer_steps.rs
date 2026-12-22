@@ -11,17 +11,15 @@
 //!
 //! - `tensorizer-version`: written by the stand-in `uv` when it installs
 //!   tensorizer (and reset to vLLM's pin when it installs vLLM), and seeded by
-//!   the scenario itself, as the already upgraded release, for the two scenarios
-//!   that plant a violation beside the upgraded tensorizer;
+//!   the scenario itself, as the already upgraded release, where it plants a
+//!   violation beside the upgraded tensorizer;
 //! - `uv.log`: every `uv` invocation;
 //! - `probe-ran`: written by the stand-in Python whenever the tensorizer import
 //!   probe runs;
 //! - `repaired`: written by the stand-in `uv` when a vLLM install clears the
 //!   planted violation;
 //! - marker files written when the scenario plants the runtime, which pick how
-//!   the stand-ins behave: `library-failure`, `library-failure-in-tensorizer`,
-//!   `key-error-in-torch`, `needs-pythonpath`, `needs-repair` and
-//!   `repair-needs-reinstall-flag`;
+//!   the stand-ins behave;
 //! - `bin/vllm`, which the stand-in `uv` writes on every vLLM install (creating
 //!   it in a runtime that did not have it).
 //!

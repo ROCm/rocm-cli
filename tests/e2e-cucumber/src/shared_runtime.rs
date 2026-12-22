@@ -6,16 +6,15 @@
 //! a scenario sharing it keeps `uv`'s interpreters.
 //!
 //! Scenarios that only need *a* runtime present point their `data/runtimes` at a
-//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). Serving out of
-//! that tree used to need no further wiring: the CLI auto-selects a runtime when
-//! exactly one is installed, and the tree held exactly one.
-//!
-//! That stopped being true once the pre-warm started adopting a newer runtime
-//! side by side with the old one. The CLI's auto-selection is deliberately
-//! all-or-nothing — with two installed it refuses to guess and serve fails with
-//! "no active ROCm runtime is configured" — so a tree holding more than one
-//! silently broke every GPU serve scenario. The count is not something the suite
-//! controls: it follows whatever the upstream channel index has published.
+//! shared, install-once tree (see `E2eWorld::use_shared_runtimes`). The CLI
+//! auto-selects a runtime only when exactly one is ready (`single_ready_runtime_key`
+//! in `apps/rocm/src/engine_runtime_select.rs`), but the pre-warm can
+//! adopt a newer runtime side by side with the old one, so the tree may hold more
+//! than one. The CLI's auto-selection is deliberately all-or-nothing — with several
+//! ready it refuses to guess and serve fails with "no active ROCm runtime is
+//! configured" — so relying on the count would make `rocm serve` fail.
+//! The count is not something the suite controls: it follows whatever the upstream
+//! channel index has published.
 //!
 //! So the scenario names its runtime explicitly instead of relying on the count.
 //! The pre-warm activates the runtime it installed and the CLI records that in
@@ -360,9 +359,13 @@ fn manifest_evidence(dir: &Path, key: &str) -> String {
     out
 }
 
-/// `python_executable` as the manifest of `key` records it. `Ok(None)` is a
-/// manifest that records none; `Err` says why the manifest could not be read.
-fn recorded_interpreter(dir: &Path, key: &str) -> Result<Option<std::path::PathBuf>, String> {
+/// `python_executable` as the manifest of `key` records it.
+///
+/// `dir` is the runtimes folder that holds `registry/`. `Ok(None)` is a manifest
+/// that records none; `Err` says why the manifest could not be read. The steps
+/// that probe an installed runtime's interpreter read it through here, so how a
+/// manifest is parsed and how a failure is worded stay in one place.
+pub fn recorded_interpreter(dir: &Path, key: &str) -> Result<Option<std::path::PathBuf>, String> {
     let path = dir.join("registry").join(format!("{key}.json"));
     let text = std::fs::read_to_string(&path).map_err(|why| format!("not readable ({why})"))?;
     let json = serde_json::from_str::<serde_json::Value>(&text)

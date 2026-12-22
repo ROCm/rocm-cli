@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 //! TOML config loaded from `~/.config/rocm-dash/config.toml`. Missing = defaults.
+//!
+//! Distinct from `rocm-core`'s `RocmCliConfig`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

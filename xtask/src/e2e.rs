@@ -7,8 +7,12 @@
 //! Builds the release `rocm` and `rocmd` binaries, points the test harness at
 //! `rocm` via `ROCM_CLI_BINARY`, then runs `cargo test -p e2e-cucumber --test e2e`,
 //! forwarding any extra arguments to the cucumber CLI (e.g. `-t`, `-n`,
-//! `--fail-fast`). Used by both CI and local dev so the build+run recipe lives
-//! in one cross-platform place instead of a bash wrapper.
+//! `--fail-fast`). The build+run recipe is cross-platform Rust rather than a bash
+//! wrapper.
+//!
+//! When `ROCM_CLI_BINARY` is already set, nothing is built: that prebuilt binary is
+//! tested as-is, and `configure_harness_env` tells the harness it carries no
+//! fault-injection hook.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

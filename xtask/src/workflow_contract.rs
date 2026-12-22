@@ -11052,6 +11052,218 @@ exit "$rc"
         block.lines().any(|line| strip_comment(line).contains(word))
     }
 
+    /// The hooks that only read the tree. Only these may share a `priority`, which
+    /// makes prek run them at the same time; a hook missing from this list is
+    /// treated as one that writes, so it needs a priority of its own.
+    const READ_ONLY_HOOKS: &[&str] = &[
+        "check-yaml",
+        "check-merge-conflict",
+        "shellcheck",
+        "commit-signing-configured",
+        "verify-commits",
+        "license-headers",
+        "lychee",
+        "cargo-fmt",
+        "powershell-script-analyzer",
+        "cargo-module-size",
+        "cargo-duplicate-helpers",
+    ];
+
+    /// The hooks that rewrite source files. Each runs before every read-only
+    /// hook, so a check sees the file as the fixer left it, as it did when the
+    /// hooks ran one after another in file order.
+    const SOURCE_REWRITING_HOOKS: &[&str] = &[
+        "trailing-whitespace",
+        "end-of-file-fixer",
+        "mixed-line-ending",
+        "ruff-check",
+        "ruff-format",
+    ];
+
+    /// Every hook id in `.pre-commit-config.yaml`, in file order.
+    fn hook_ids(config: &str) -> Vec<&str> {
+        config
+            .lines()
+            .filter_map(|line| strip_comment(line).trim().strip_prefix("- id:"))
+            .map(str::trim)
+            .collect()
+    }
+
+    /// The `priority:` a hook's block sets, or `None` when it sets none.
+    fn hook_priority(config: &str, id: &str) -> Option<u32> {
+        hook_block(config, id).lines().find_map(|line| {
+            let value = strip_comment(line).trim().strip_prefix("priority:")?;
+            Some(value.trim().parse().unwrap_or_else(|_| {
+                panic!("hook `{id}`'s `priority:` is not a non-negative integer: {value}")
+            }))
+        })
+    }
+
+    /// prek gives a hook with no `priority` its position in the file, which would
+    /// interleave with the numbers the others set, and it runs hooks that share a
+    /// priority at the same time. So every hook sets one, and a hook shares its
+    /// priority only with hooks that never write to the tree: a hook that
+    /// rewrites a file while another reads it makes the second one's answer
+    /// depend on timing, and prek cannot say which hook of a group changed a
+    /// file. Source-rewriting hooks also have to come before the read-only
+    /// ones, or a check would judge the file as it was before the fixer ran.
+    #[test]
+    fn every_hook_sets_a_priority_and_only_read_only_hooks_share_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let ids = hook_ids(&config);
+        assert!(!ids.is_empty(), "no hook ids were found in the config");
+        let hook_indent = config
+            .lines()
+            .find(|line| strip_comment(line).trim().starts_with("- id:"))
+            .map(indent_of)
+            .expect("a hook id was found above");
+        let items = config
+            .lines()
+            .filter(|line| {
+                indent_of(line) == hook_indent && strip_comment(line).trim().starts_with("- ")
+            })
+            .count();
+        assert_eq!(
+            items,
+            ids.len(),
+            "a hook item does not start with `- id:`, so this test cannot see its id or \
+             priority; write the id first"
+        );
+        for listed in READ_ONLY_HOOKS.iter().chain(SOURCE_REWRITING_HOOKS) {
+            assert!(
+                ids.contains(listed),
+                "`{listed}` is listed in this test but is not a hook in \
+                 .pre-commit-config.yaml; it was renamed or removed, so update the list"
+            );
+        }
+
+        let mut by_priority = std::collections::BTreeMap::<u32, Vec<&str>>::new();
+        for id in &ids {
+            let priority = hook_priority(&config, id).unwrap_or_else(|| {
+                panic!(
+                    "hook `{id}` sets no `priority:`; without one prek uses the hook's position \
+                     in the file, which interleaves with the explicit numbers"
+                )
+            });
+            by_priority.entry(priority).or_default().push(id);
+        }
+        for (priority, group) in &by_priority {
+            if group.len() < 2 {
+                continue;
+            }
+            for id in group {
+                assert!(
+                    READ_ONLY_HOOKS.contains(id),
+                    "hook `{id}` shares priority {priority} with {group:?}, so prek would run \
+                     it at the same time as them, but it is not in READ_ONLY_HOOKS. Give it a \
+                     priority of its own, or add it to the list if it never writes to the tree"
+                );
+            }
+        }
+
+        let first_read_only = READ_ONLY_HOOKS
+            .iter()
+            .map(|id| hook_priority(&config, id).expect("checked above"))
+            .min()
+            .expect("READ_ONLY_HOOKS is not empty");
+        for id in SOURCE_REWRITING_HOOKS {
+            let priority = hook_priority(&config, id).expect("checked above");
+            assert!(
+                priority < first_read_only,
+                "source-rewriting hook `{id}` has priority {priority}, which is not before \
+                 the first read-only hook ({first_read_only}), so a check could read a file \
+                 before the fixer has rewritten it"
+            );
+        }
+    }
+
+    /// The command a hook's `entry:` runs when it starts with `launcher` (for
+    /// example `cargo hooks`), and `None` when it uses another launcher.
+    fn hook_entry_command(block: &str, launcher: &str) -> Option<String> {
+        let entry = block
+            .lines()
+            .find_map(|line| strip_comment(line).trim().strip_prefix("entry:"))?
+            .trim();
+        let rest = entry.strip_prefix(launcher)?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(rest.split_whitespace().next()?.to_owned())
+    }
+
+    /// A hook that runs a command `xtask-hooks` offers runs it through `cargo
+    /// hooks`. `cargo xtask` would do the same work but links `rocm-core`, so a
+    /// change there, or to an `xtask` file the command never reads, rebuilds the
+    /// release `xtask` before the hook can start, which took minutes. A hook
+    /// whose command only the full binary has (`catalog`, `pre-push-check`)
+    /// keeps `cargo xtask`.
+    #[test]
+    fn hooks_run_the_commands_both_binaries_share_through_the_slim_one() {
+        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
+            .expect("reading .pre-commit-config.yaml")
+            .replace("\r\n", "\n");
+        let names = crate::hook_commands::command_names();
+        assert!(
+            names.iter().any(|name| name == "check-module-size"),
+            "the shared commands were not read from `HookCommand`: {names:?}"
+        );
+        let mut through_slim = 0;
+        for id in hook_ids(&config) {
+            let block = hook_block(&config, id);
+            if let Some(command) = hook_entry_command(block, "cargo xtask") {
+                assert!(
+                    !names.contains(&command),
+                    "hook `{id}` runs `cargo xtask {command}`, which `cargo hooks` also \
+                     offers: run it as `cargo hooks {command}`, so that a change to `rocm-core` \
+                     does not rebuild the release `xtask` before the hook can start"
+                );
+            }
+            if let Some(command) = hook_entry_command(block, "cargo hooks") {
+                assert!(
+                    names.contains(&command),
+                    "hook `{id}` runs `cargo hooks {command}`, which is not one of the \
+                     commands `xtask-hooks` has: {names:?}"
+                );
+                through_slim += 1;
+            }
+        }
+        assert!(
+            through_slim > 0,
+            "no hook runs `cargo hooks`, so every hook still builds the full `xtask`"
+        );
+    }
+
+    /// Not linking `rocm-core` is what the `xtask-hooks` binary is for: a change
+    /// there would otherwise rebuild the release binary before the first hook can
+    /// run. `rocm-core` is linked only when the `full` feature turns it on, so it
+    /// has to stay an optional dependency that `full` names.
+    #[test]
+    fn rocm_core_is_linked_into_xtask_only_by_the_full_feature() {
+        let manifest: toml::Table = std::fs::read_to_string(repo_root().join("xtask/Cargo.toml"))
+            .expect("reading xtask/Cargo.toml")
+            .parse()
+            .expect("xtask/Cargo.toml is TOML");
+        let optional = manifest["dependencies"]["rocm-core"]
+            .get("optional")
+            .and_then(toml::Value::as_bool);
+        assert_eq!(
+            optional,
+            Some(true),
+            "`rocm-core` must be `optional = true` in xtask/Cargo.toml, or every `cargo hooks` \
+             run rebuilds it"
+        );
+        let full = manifest["features"]["full"]
+            .as_array()
+            .expect("xtask/Cargo.toml defines a `full` feature");
+        assert!(
+            full.iter()
+                .any(|entry| entry.as_str() == Some("dep:rocm-core")),
+            "the `full` feature must turn `rocm-core` on, or `cargo xtask` cannot use it"
+        );
+    }
+
     /// Regression guard: the `license-headers` hook once had a `types_or`
     /// filter (`types_or: [rust, python, shell]`) that let a
     /// `licenserc.toml`- or Markdown-only commit skip it entirely, while
@@ -11143,69 +11355,6 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-architecture-doc` is only a gate if all three places
-    /// that can fail a change actually run it: the pre-commit hook, the pre-push
-    /// hook (which reads the working tree, so it catches a commit made with
-    /// `--no-verify` only when the tree is clean) and a `rust`-gated
-    /// step in the `clippy` CI job. The hook must also see every commit: the
-    /// answer depends on the whole tree, so a `files:` filter would let a
-    /// delete-only or doc-only commit skip it. CI's `rust` path filter must
-    /// include the doc itself, because deleting an entry changes the answer
-    /// though no `*.rs` file moved.
-    #[test]
-    fn architecture_doc_check_runs_in_hooks_and_ci() {
-        let config = std::fs::read_to_string(repo_root().join(".pre-commit-config.yaml"))
-            .expect("reading .pre-commit-config.yaml")
-            .replace("\r\n", "\n");
-        let block = hook_block(&config, "architecture-doc");
-        assert!(
-            hook_block_sets(block, "entry: cargo xtask check-architecture-doc"),
-            "architecture-doc hook must run `cargo xtask check-architecture-doc`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "stages: [pre-commit, pre-push]"),
-            "architecture-doc hook must run at both pre-commit and pre-push:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "always_run: true"),
-            "architecture-doc hook must set `always_run: true`:\n{block}"
-        );
-        assert!(
-            hook_block_sets(block, "pass_filenames: false"),
-            "architecture-doc hook must set `pass_filenames: false`:\n{block}"
-        );
-        for filter_key in ["types:", "types_or:", "files:", "exclude:"] {
-            assert!(
-                !block.contains(filter_key),
-                "architecture-doc hook must not have a file filter (`{filter_key}`): the check \
-                 reads the whole tree, so narrowing it would let a commit skip it:\n{block}"
-            );
-        }
-
-        let ci = read_workflow("ci.yml");
-        let command = "run: cargo xtask check-architecture-doc";
-        let at = ci
-            .find(command)
-            .unwrap_or_else(|| panic!("ci.yml must run `{command}`"));
-        let gate = ci[..at]
-            .lines()
-            .rev()
-            .take(2)
-            .any(|line| line.trim() == "if: needs.changes.outputs.rust == 'true'");
-        assert!(
-            gate,
-            "the `{command}` step must be gated on `needs.changes.outputs.rust == 'true'`, \
-             like the other xtask checks in the clippy job"
-        );
-
-        let filters = paths_filters(&read_classify_action());
-        assert!(
-            filter_matches(paths_filter(&filters, "rust"), "docs/architecture.md"),
-            "the `rust` path filter must include docs/architecture.md, so a doc-only edit \
-             re-runs `{command}`"
-        );
-    }
-
     /// The `cargo-module-size` hook is the local mirror of the module-size step in
     /// the `clippy` CI job, and it only stops a commit if it runs the strict
     /// command itself: the `check-module-size-advisory` wrapper it used to run
@@ -11221,8 +11370,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-module-size");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-module-size"),
-            "cargo-module-size hook must run exactly `cargo xtask check-module-size`, which \
+            hook_block_sets(block, "entry: cargo hooks check-module-size"),
+            "cargo-module-size hook must run exactly `cargo hooks check-module-size`, which \
              exits non-zero on an offender; a wrapper that always succeeds cannot stop a \
              commit:\n{block}"
         );
@@ -11259,8 +11408,8 @@ exit "$rc"
         );
     }
 
-    /// `cargo xtask check-duplicate-helpers` only stops a copy if the pre-commit
-    /// hook and the `clippy` job's step both run the strict command. The check
+    /// `check-duplicate-helpers` only stops a copy if the pre-commit hook and
+    /// the `clippy` job's step both run the strict command. The check
     /// takes no file arguments, so the hook sets `pass_filenames: false`, and
     /// `files:` alone decides when it fires: the Rust sources, and the baseline
     /// `duplicate-helpers.toml`, so a commit that edits only the baseline runs it
@@ -11273,8 +11422,8 @@ exit "$rc"
             .replace("\r\n", "\n");
         let block = hook_block(&config, "cargo-duplicate-helpers");
         assert!(
-            hook_block_sets(block, "entry: cargo xtask check-duplicate-helpers"),
-            "cargo-duplicate-helpers hook must run exactly `cargo xtask check-duplicate-helpers`, \
+            hook_block_sets(block, "entry: cargo hooks check-duplicate-helpers"),
+            "cargo-duplicate-helpers hook must run exactly `cargo hooks check-duplicate-helpers`, \
              which exits non-zero on a new or stale group:\n{block}"
         );
         for (flag, why) in [

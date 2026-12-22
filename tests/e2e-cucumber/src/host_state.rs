@@ -5,33 +5,33 @@
 //! A snapshot of the sockets on the serve ports and the engine processes that
 //! are alive, for failure reports and the teardown audit.
 //!
-//! A serve step that fails because a port or the device is still held shows the
-//! client side only. The holder is usually gone by the time the report is
+//! A serve step that fails because a port or the device is still held sees the
+//! client side of it. The holder is usually gone by the time the report is
 //! written, so the report needs a listing taken *before* the launch and another
 //! taken at the moment of failure; the difference between them is the evidence.
-//! A socket row names its state, addresses, uid and inode, not the process that
-//! holds it; the process list beside it names the engines. The helper
+//! A socket row names its state, addresses, uid and inode, and the process that
+//! holds it where the scan of `/proc/<pid>/fd` finds one (`owner=`): a lingering
+//! `TIME-WAIT` socket has none, and a row says so rather than leaving the reader
+//! to guess. The process list beside it names the engines. The helper
 //! [`port_holders`](crate::serve_log::port_holders) answers the narrower question
-//! of who holds one port that never became usable, with `ss` and `fuser`.
+//! of who holds one port that stayed unusable, with `ss` and `fuser` and then
+//! [`port_listing`], the same `/proc` reader for that one port.
 //!
 //! The parsing is separate from the probing so it is tested on fixed text:
-//! [`snapshot`] takes a file reader and a probe runner as arguments, reads the
-//! sockets from `/proc/net/tcp` and `/proc/net/tcp6` and the processes from
-//! `ps -eo pid,ppid,stat,etimes,args`, and [`capture`] runs it for real on Linux.
-//! The sockets come from the kernel's own files because `ss` is not installed on
-//! every lane: the MI325X queue lane's `host-state.log` reported `could not run
-//! ss: No such file or directory` for every entry. A probe that could not be
-//! read is a [`Reading::Unread`] with its reason, never an empty list, so a
-//! missing tool is not read as "nothing is running"; other platforms report both
-//! probes unread.
+//! [`snapshot`] takes its file reader and probe runner as arguments, and
+//! [`capture`] runs it for real on Linux. The sockets come from the kernel's own
+//! files because `ss` may not be installed (a lane's `host-state.log` reported
+//! `could not run ss: No such file or directory` for each entry). A probe that
+//! could not be read is a [`Reading::Unread`] with its reason rather than an
+//! empty list, so a missing tool is not read as "nothing is running"; other
+//! platforms report both probes unread.
 
 use crate::port_block::{DEFAULT_BASE, PortBlock, UNCLAIMED_SCAN_LAST};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The ports `rocm serve` scans when `--port` is omitted: `AUTO_PORT_FIRST`
 /// through `AUTO_PORT_LAST` in `apps/rocm/src/serve_port.rs`. Built from the
@@ -159,7 +159,7 @@ impl HostState {
             SERVE_PORTS.end(),
             claimed_block_note(),
             OTHER_ENGINE_PORTS.map(|port| port.to_string()).join(", "),
-            self.listeners.render(),
+            render_listeners(&self.listeners),
             self.processes.render(),
         )
     }
@@ -439,7 +439,15 @@ fn capture_with(run: &ProbeRunner, read: &FileReader) -> HostState {
 /// reported unread.
 #[must_use]
 fn capture() -> HostState {
-    capture_with(&run_probe, &read_proc_file)
+    let state = capture_with(&run_probe, &read_proc_file);
+    HostState {
+        listeners: annotate_listeners(
+            state.listeners,
+            Path::new(PROC_ROOT),
+            Instant::now() + OWNER_SCAN_BUDGET,
+        ),
+        ..state
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -461,6 +469,287 @@ pub async fn capture_async() -> HostState {
         Ok(state) => state,
         Err(error) => unread(&format!("the snapshot did not complete: {error}")),
     }
+}
+
+/// The kernel's process table.
+const PROC_ROOT: &str = "/proc";
+
+/// How long the owner scan may run. It lists every process's descriptor table,
+/// which takes milliseconds on a healthy host and must not hold up a failure
+/// report on a stalled one. [`scan_owners`] checks it between descriptors.
+const OWNER_SCAN_BUDGET: Duration = Duration::from_secs(2);
+
+/// The most processes quoted for one socket, so a listener that a pool of
+/// workers inherited cannot make one row unbounded.
+const MAX_OWNERS_PER_SOCKET: usize = 4;
+
+/// The inode a `/proc/<pid>/fd/<n>` link names when the descriptor is a socket:
+/// `socket:[12345]` is inode 12345.
+fn socket_inode(link: &str) -> Option<u64> {
+    link.strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+/// The inode a row of [`sockets_where`] ends with (`inode=<n>`).
+fn inode_of(row: &str) -> Option<u64> {
+    row.split_whitespace()
+        .find_map(|field| field.strip_prefix("inode="))?
+        .parse()
+        .ok()
+}
+
+/// Which processes have which of a set of sockets open.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SocketOwners {
+    /// `pid (command)` of the processes holding each inode, at most
+    /// [`MAX_OWNERS_PER_SOCKET`] of them and then a `…`.
+    holders: BTreeMap<u64, Vec<String>>,
+    /// Processes whose descriptor table could not be listed, or had a descriptor
+    /// that could not be read, so a socket they hold might not be found, and
+    /// process-table entries that could not be read. A process or descriptor that
+    /// vanished during the scan is not counted: it holds nothing now.
+    unreadable: usize,
+    /// Whether the scan stopped at its deadline before it had seen every
+    /// descriptor of every process.
+    cut_short: bool,
+}
+
+/// The command name in a process's directory of the process table, or `?`.
+fn command_name(process_dir: &Path) -> String {
+    std::fs::read_to_string(process_dir.join("comm"))
+        .map(|name| name.trim().to_owned())
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Find the processes that hold the sockets `wanted` (by inode), by listing
+/// `<proc_root>/<pid>/fd` for every process.
+///
+/// This is what `ss -p` and `fuser` do, without needing either installed: the
+/// MI325X queue lane has neither. `proc_root` is an argument so a test can plant
+/// a process table, and `deadline` bounds the scan.
+///
+/// The deadline is checked before each process and before each descriptor, so one
+/// process with a very large table cannot run past it; a single blocked system
+/// call is not interrupted. Every process is named once per socket however many
+/// descriptors it holds for it. An entry that cannot be read is counted as
+/// unreadable, except one that vanished (`NotFound`: the process or descriptor
+/// closed during the scan and holds nothing now). With `hidepid=2` on `/proc` the
+/// processes of other users are not listed at all, so a socket one of them holds
+/// is reported as having no owner without being counted as unreadable, as in
+/// `lemond_processes_in` in [`crate::lemonade_runtime_evidence`].
+///
+/// # Errors
+/// The reason `proc_root` itself could not be listed.
+fn socket_owners(
+    proc_root: &Path,
+    wanted: &BTreeSet<u64>,
+    deadline: Instant,
+) -> Result<SocketOwners, String> {
+    scan_owners(proc_root, wanted, deadline, &|link| {
+        std::fs::read_link(link)
+    })
+}
+
+/// [`socket_owners`] with the function that reads where a descriptor link points
+/// given, so a test can make one fail the way a denied or vanished descriptor
+/// does.
+fn scan_owners(
+    proc_root: &Path,
+    wanted: &BTreeSet<u64>,
+    deadline: Instant,
+    read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<SocketOwners, String> {
+    let processes = std::fs::read_dir(proc_root)
+        .map_err(|error| format!("could not read {}: {error}", proc_root.display()))?;
+    let mut owners = SocketOwners::default();
+    for entry in processes {
+        let Ok(process) = entry else {
+            // An entry that could not be read may have been a process that holds
+            // the socket, and its pid is not known.
+            owners.unreadable += 1;
+            continue;
+        };
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if Instant::now() >= deadline {
+            owners.cut_short = true;
+            break;
+        }
+        let descriptors = match std::fs::read_dir(process.path().join("fd")) {
+            Ok(descriptors) => descriptors,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                owners.unreadable += 1;
+                continue;
+            }
+        };
+        let mut held = BTreeSet::new();
+        let mut incomplete = false;
+        for descriptor in descriptors {
+            if Instant::now() >= deadline {
+                owners.cut_short = true;
+                break;
+            }
+            let link = match descriptor.and_then(|entry| read_link(&entry.path())) {
+                Ok(link) => link,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    incomplete = true;
+                    continue;
+                }
+            };
+            if let Some(inode) = link.to_str().and_then(socket_inode)
+                && wanted.contains(&inode)
+            {
+                held.insert(inode);
+            }
+        }
+        if incomplete {
+            owners.unreadable += 1;
+        }
+        if !held.is_empty() {
+            let label = format!("pid {pid} ({})", command_name(&process.path()));
+            for inode in held {
+                let holders = owners.holders.entry(inode).or_default();
+                if holders.len() < MAX_OWNERS_PER_SOCKET {
+                    holders.push(label.clone());
+                } else if holders.len() == MAX_OWNERS_PER_SOCKET {
+                    holders.push("…".to_owned());
+                }
+            }
+        }
+        if owners.cut_short {
+            break;
+        }
+    }
+    Ok(owners)
+}
+
+/// What to say about the owner of the socket with `inode`.
+///
+/// Every outcome says what was and was not established: a lingering socket has
+/// no owner at all, a socket nobody was found holding is different from one the
+/// scan could not have found, and a scan that could not run says so.
+fn owner_note(inode: u64, owners: &Result<SocketOwners, String>) -> String {
+    if inode == 0 {
+        return "none (lingering socket, no process behind it)".to_owned();
+    }
+    let owners = match owners {
+        Ok(owners) => owners,
+        Err(reason) => return format!("not read ({reason})"),
+    };
+    if let Some(holders) = owners.holders.get(&inode) {
+        return holders.join(", ");
+    }
+    if owners.unreadable == 0 && !owners.cut_short {
+        return "not found (no process has it open)".to_owned();
+    }
+    let mut why = Vec::new();
+    if owners.unreadable > 0 {
+        why.push(format!(
+            "{} processes' descriptor tables not fully readable",
+            owners.unreadable
+        ));
+    }
+    if owners.cut_short {
+        why.push("scan cut short at its deadline".to_owned());
+    }
+    format!("not found ({})", why.join(", "))
+}
+
+/// `listeners` with every socket row followed by `owner=<note>`.
+///
+/// The process table is scanned only when some row has a process behind it, and
+/// a reading that could not be taken is returned as it was.
+fn annotate_listeners(listeners: Reading, proc_root: &Path, deadline: Instant) -> Reading {
+    annotate_listeners_with(listeners, &|wanted| {
+        socket_owners(proc_root, wanted, deadline)
+    })
+}
+
+/// [`annotate_listeners`] with the process-table scan given, so a test can count
+/// the scans a listing causes.
+fn annotate_listeners_with(
+    listeners: Reading,
+    scan: &dyn Fn(&BTreeSet<u64>) -> Result<SocketOwners, String>,
+) -> Reading {
+    let Reading::Rows(rows) = listeners else {
+        return listeners;
+    };
+    let wanted: BTreeSet<u64> = rows
+        .iter()
+        .filter_map(|row| inode_of(row))
+        .filter(|inode| *inode != 0)
+        .collect();
+    let owners = if wanted.is_empty() {
+        Ok(SocketOwners::default())
+    } else {
+        scan(&wanted)
+    };
+    Reading::Rows(
+        rows.into_iter()
+            .map(|row| match inode_of(&row) {
+                Some(inode) => format!("{row} owner={}", owner_note(inode, &owners)),
+                None => row,
+            })
+            .collect(),
+    )
+}
+
+/// How many sockets are in each state, as `<STATE> <n>, ...` in name order.
+fn state_counts(rows: &[String]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in rows {
+        if let Some(state) = row.split_whitespace().next() {
+            *counts.entry(state).or_default() += 1;
+        }
+    }
+    counts
+        .iter()
+        .map(|(state, count)| format!("{state} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A socket reading as report text: the count of each state first, because a
+/// port can hold over a hundred lingering rows, then the rows.
+fn render_listeners(listeners: &Reading) -> String {
+    match listeners {
+        Reading::Rows(rows) if !rows.is_empty() => {
+            format!("    states: {}\n{}", state_counts(rows), listeners.render())
+        }
+        _ => listeners.render(),
+    }
+}
+
+/// Every TCP socket whose local port is `port`, in every state, with the process
+/// that holds it where one can be found, as report text.
+///
+/// For the failure report of a port that never became usable on a host without
+/// `ss` or `fuser`: it reads the same files as [`capture`] and attributes the
+/// sockets the same way, so there is one reader of them.
+#[must_use]
+pub fn port_listing(port: u16) -> String {
+    port_listing_with(&read_proc_file, Path::new(PROC_ROOT), port)
+}
+
+/// [`port_listing`] with the file reader and the process table given.
+fn port_listing_with(read: &FileReader, proc_root: &Path, port: u16) -> String {
+    let sockets = sockets_reading(read, &|local| local == port);
+    render_listeners(&annotate_listeners(
+        sockets,
+        proc_root,
+        Instant::now() + OWNER_SCAN_BUDGET,
+    ))
 }
 
 /// Start of the account `stop_managed_services` (in `tests/e2e.rs`) returns when
@@ -1337,5 +1626,408 @@ mod tests {
         let error = run_probe("sh", &["-c", "sleep 3 & echo partial"])
             .expect_err("an open pipe means the output may be incomplete");
         assert!(error.contains("still open"), "{error}");
+    }
+
+    /// A process table under `root` for the owner scan: `<pid>/comm` and one
+    /// `<pid>/fd/<n>` link per socket, named the way the kernel names them.
+    #[cfg(unix)]
+    fn plant_process(root: &Path, pid: u32, command: &str, sockets: &[u64]) {
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(dir.join("fd")).expect("plant the descriptor directory");
+        std::fs::write(dir.join("comm"), format!("{command}\n")).expect("plant the command name");
+        for (number, inode) in sockets.iter().enumerate() {
+            std::os::unix::fs::symlink(
+                format!("socket:[{inode}]"),
+                dir.join("fd").join(number.to_string()),
+            )
+            .expect("plant a socket descriptor");
+        }
+    }
+
+    const LISTEN_ROW: &str = "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=11111";
+
+    fn rows_of(reading: &Reading) -> Vec<String> {
+        reading.rows().to_vec()
+    }
+
+    fn annotated(row: &str, root: &Path, deadline: Instant) -> String {
+        let reading = annotate_listeners(Reading::Rows(vec![row.to_owned()]), root, deadline);
+        rows_of(&reading).remove(0)
+    }
+
+    fn in_a_while() -> Instant {
+        Instant::now() + Duration::from_mins(1)
+    }
+
+    /// The socket a process holds is attributed to that process and not to the
+    /// one next to it, and a link that is not a socket is not mistaken for one.
+    /// The process holds it through five descriptors (a duplicated or inherited
+    /// socket) and is still named once.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_attributed_to_the_process_that_holds_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 4242, "python3", &[11111; 5]);
+        plant_process(root.path(), 5, "sh", &[99]);
+        assert_eq!(socket_inode("pipe:[11111]"), None, "a pipe is not a socket");
+        assert_eq!(socket_inode("socket:[11111]"), Some(11111));
+
+        let wanted = BTreeSet::from([11111]);
+        let owners = socket_owners(root.path(), &wanted, in_a_while()).expect("readable");
+        assert_eq!(
+            owners.holders.get(&11111),
+            Some(&vec!["pid 4242 (python3)".to_owned()])
+        );
+        assert_eq!(
+            owners.holders.len(),
+            1,
+            "the other process's socket is unwanted"
+        );
+        assert_eq!(
+            annotated(LISTEN_ROW, root.path(), in_a_while()),
+            format!("{LISTEN_ROW} owner=pid 4242 (python3)")
+        );
+    }
+
+    /// A listener a pool of workers inherited names the first few and marks the
+    /// rest, so one row stays bounded.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_held_by_many_processes_names_a_few_and_marks_the_rest() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for pid in 100..106 {
+            plant_process(root.path(), pid, "worker", &[7]);
+        }
+        let owners =
+            socket_owners(root.path(), &BTreeSet::from([7]), in_a_while()).expect("readable");
+        let holders = &owners.holders[&7];
+        assert_eq!(holders.len(), MAX_OWNERS_PER_SOCKET + 1, "{holders:?}");
+        assert_eq!(holders.last().map(String::as_str), Some("…"));
+        assert!(
+            holders[..MAX_OWNERS_PER_SOCKET]
+                .iter()
+                .all(|label| label.starts_with("pid "))
+        );
+    }
+
+    /// Nobody was found holding the socket, and every table was read: that is
+    /// said as a finding, and entries that are not processes are not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_nobody_holds_is_not_found_when_every_table_was_read() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 7, "other", &[5]);
+        // `self` is not a process directory: a socket it names is not attributed.
+        plant_process(root.path(), 8, "x", &[]);
+        std::fs::rename(root.path().join("8"), root.path().join("self")).expect("rename");
+        std::os::unix::fs::symlink(
+            "socket:[11111]",
+            root.path().join("self").join("fd").join("0"),
+        )
+        .expect("plant");
+        assert_eq!(
+            annotated(LISTEN_ROW, root.path(), in_a_while()),
+            format!("{LISTEN_ROW} owner=not found (no process has it open)")
+        );
+    }
+
+    /// A process whose descriptor table cannot be listed is counted, because the
+    /// socket may be in it, and a process that exited mid-scan is not.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_process_is_counted_and_an_exited_one_is_not() {
+        let root = tempfile::tempdir().expect("tempdir");
+        // A file where the descriptor directory should be cannot be listed, and
+        // fails with an error other than "not found".
+        std::fs::create_dir_all(root.path().join("11")).expect("plant");
+        std::fs::write(root.path().join("11").join("fd"), "").expect("plant");
+        // A process directory with no descriptor directory: it exited.
+        std::fs::create_dir_all(root.path().join("12")).expect("plant");
+
+        let owners =
+            socket_owners(root.path(), &BTreeSet::from([11111]), in_a_while()).expect("readable");
+        assert_eq!(owners.unreadable, 1);
+        assert!(!owners.cut_short);
+        assert_eq!(
+            annotated(LISTEN_ROW, root.path(), in_a_while()),
+            format!(
+                "{LISTEN_ROW} owner=not found (1 processes' descriptor tables not fully readable)"
+            )
+        );
+    }
+
+    /// A link reader that fails with `kind` for the descriptor named `0` and
+    /// reads every other one for real.
+    #[cfg(unix)]
+    fn failing_first_descriptor(
+        kind: std::io::ErrorKind,
+    ) -> impl Fn(&Path) -> std::io::Result<PathBuf> {
+        move |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+            Some("0") => Err(std::io::Error::from(kind)),
+            _ => std::fs::read_link(path),
+        }
+    }
+
+    /// A descriptor whose link cannot be read (permission denied, say) makes the
+    /// scan incomplete, so the report cannot say that nobody holds the socket; a
+    /// descriptor that vanished mid-scan holds nothing now and does not. A
+    /// process still holds the socket through a descriptor that can be read.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_descriptor_makes_the_scan_incomplete_but_a_vanished_one_does_not() {
+        let wanted = BTreeSet::from([7]);
+
+        let denied = tempfile::tempdir().expect("tempdir");
+        plant_process(denied.path(), 32, "other", &[7]);
+        let owners = scan_owners(
+            denied.path(),
+            &wanted,
+            in_a_while(),
+            &failing_first_descriptor(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect("readable");
+        assert_eq!(owners.unreadable, 1);
+        assert_eq!(
+            owner_note(7, &Ok(owners)),
+            "not found (1 processes' descriptor tables not fully readable)"
+        );
+
+        let vanished = tempfile::tempdir().expect("tempdir");
+        plant_process(vanished.path(), 32, "other", &[7]);
+        let owners = scan_owners(
+            vanished.path(),
+            &wanted,
+            in_a_while(),
+            &failing_first_descriptor(std::io::ErrorKind::NotFound),
+        )
+        .expect("readable");
+        assert_eq!(owners.unreadable, 0);
+        assert_eq!(
+            owner_note(7, &Ok(owners)),
+            "not found (no process has it open)"
+        );
+
+        let partly = tempfile::tempdir().expect("tempdir");
+        plant_process(partly.path(), 33, "worker", &[5, 7]);
+        let owners = scan_owners(
+            partly.path(),
+            &wanted,
+            in_a_while(),
+            &failing_first_descriptor(std::io::ErrorKind::PermissionDenied),
+        )
+        .expect("readable");
+        assert_eq!(
+            owners.holders.get(&7),
+            Some(&vec!["pid 33 (worker)".to_owned()]),
+            "a readable descriptor still names the holder"
+        );
+        assert_eq!(owners.unreadable, 1);
+    }
+
+    /// A scan that ran out of time says so instead of reporting that nobody holds
+    /// the socket.
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_past_its_deadline_says_it_was_cut_short() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 4242, "python3", &[11111]);
+        let row = annotated(LISTEN_ROW, root.path(), Instant::now());
+        assert_eq!(
+            row,
+            format!("{LISTEN_ROW} owner=not found (scan cut short at its deadline)")
+        );
+    }
+
+    /// The deadline is also checked between the descriptors of one process, so a
+    /// process with a huge table cannot run the scan past it, and when that
+    /// process is the last one the scan still says it was cut short. What had
+    /// been found by then is returned.
+    #[cfg(unix)]
+    #[test]
+    fn a_deadline_that_passes_inside_one_descriptor_table_cuts_the_scan_short() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 100, "worker", &[7; 5]);
+        // The first read takes longer than the whole budget; the process itself
+        // was reached well inside it.
+        let reads = std::cell::Cell::new(0_u32);
+        let slow_first_read = |path: &Path| {
+            if reads.replace(reads.get() + 1) == 0 {
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            std::fs::read_link(path)
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+
+        let owners = scan_owners(
+            root.path(),
+            &BTreeSet::from([7]),
+            deadline,
+            &slow_first_read,
+        )
+        .expect("readable");
+
+        assert!(owners.cut_short);
+        assert_eq!(
+            owners.holders.get(&7),
+            Some(&vec!["pid 100 (worker)".to_owned()]),
+            "the descriptor read before the deadline is kept"
+        );
+        assert_eq!(reads.get(), 1, "no descriptor is read after the deadline");
+    }
+
+    /// A process that holds a socket through many descriptors is one holder, so it
+    /// cannot fill the cap and hide the other holders.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_holding_a_socket_through_many_descriptors_does_not_hide_other_holders() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 100, "worker", &[7; 5]);
+        plant_process(root.path(), 101, "a", &[7]);
+        plant_process(root.path(), 102, "b", &[7]);
+
+        let owners =
+            socket_owners(root.path(), &BTreeSet::from([7]), in_a_while()).expect("readable");
+
+        let mut holders = owners.holders[&7].clone();
+        holders.sort();
+        assert_eq!(
+            holders,
+            ["pid 100 (worker)", "pid 101 (a)", "pid 102 (b)"],
+            "each process once, and no ellipsis"
+        );
+    }
+
+    /// A process table that cannot be listed is a row that says so with the
+    /// reason, never a row that claims no owner.
+    #[test]
+    fn an_unreadable_process_table_is_reported_not_read() {
+        let missing = Path::new("/nonexistent-process-table-for-the-owner-scan");
+        let row = annotated(LISTEN_ROW, missing, in_a_while());
+        assert!(
+            row.starts_with(&format!("{LISTEN_ROW} owner=not read (could not read ")),
+            "{row}"
+        );
+    }
+
+    /// A lingering socket has no process behind it, which is stated, and the
+    /// process table is not scanned for it: the scan is never started while every
+    /// row is lingering. A row with a process behind it does start it, which is
+    /// what keeps the count from being vacuous.
+    #[cfg(unix)]
+    #[test]
+    fn a_lingering_socket_has_no_owner_and_needs_no_scan() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 4242, "python3", &[11111]);
+        let scans = std::cell::Cell::new(0_u32);
+        let counting = |wanted: &BTreeSet<u64>| {
+            scans.set(scans.get() + 1);
+            socket_owners(root.path(), wanted, in_a_while())
+        };
+        let lingering = "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:41532 uid=0 inode=0";
+
+        let annotated = rows_of(&annotate_listeners_with(
+            Reading::Rows(vec![lingering.to_owned()]),
+            &counting,
+        ));
+        assert_eq!(
+            annotated,
+            [format!(
+                "{lingering} owner=none (lingering socket, no process behind it)"
+            )]
+        );
+        assert_eq!(scans.get(), 0, "a lingering socket does not start a scan");
+
+        let held = "LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=11111";
+        let annotated = rows_of(&annotate_listeners_with(
+            Reading::Rows(vec![lingering.to_owned(), held.to_owned()]),
+            &counting,
+        ));
+        assert_eq!(
+            annotated[1],
+            format!("{held} owner=pid 4242 (python3)"),
+            "{annotated:?}"
+        );
+        assert_eq!(
+            scans.get(),
+            1,
+            "a socket with a process behind it is scanned"
+        );
+    }
+
+    /// A listing that could not be read stays unread, with its reason.
+    #[test]
+    fn an_unread_listing_is_left_as_it_was() {
+        let unread = Reading::Unread("could not read /proc/net/tcp".to_owned());
+        let missing = Path::new("/nonexistent-process-table-for-the-owner-scan");
+        assert_eq!(
+            annotate_listeners(unread.clone(), missing, in_a_while()),
+            unread
+        );
+    }
+
+    /// The report gives the count of each state before the rows, since a port can
+    /// hold over a hundred lingering sockets; an empty or unread listing has no
+    /// counts to give.
+    #[test]
+    fn the_report_counts_each_state_before_listing_the_rows() {
+        let rows = vec![
+            "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:1 uid=0 inode=0".to_owned(),
+            LISTEN_ROW.to_owned(),
+            "TIME-WAIT 127.0.0.1:11435 peer 127.0.0.1:2 uid=0 inode=0".to_owned(),
+        ];
+        let text = render_listeners(&Reading::Rows(rows));
+        assert!(
+            text.starts_with(
+                "    states: LISTEN 1, TIME-WAIT 2\n    TIME-WAIT 127.0.0.1:11435 peer"
+            ),
+            "{text}"
+        );
+        assert_eq!(render_listeners(&Reading::Rows(Vec::new())), "    none");
+        assert_eq!(
+            render_listeners(&Reading::Unread("why".to_owned())),
+            "    not read: why"
+        );
+    }
+
+    /// The listing of one port through the shared reader: a port with no sockets
+    /// says none, one with a listener names its owner and counts its states, and
+    /// a table that cannot be read says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_port_listing_reads_one_port_through_the_shared_reader() {
+        let root = tempfile::tempdir().expect("tempdir");
+        plant_process(root.path(), 4242, "python3", &[11111]);
+
+        let quiet = port_listing_with(&files(TCP, Some(TCP6)), root.path(), 9);
+        assert_eq!(quiet, "    none");
+
+        let held = port_listing_with(&files(TCP, Some(TCP6)), root.path(), 11_435);
+        assert_eq!(
+            held,
+            "    states: LISTEN 1\n    LISTEN 127.0.0.1:11435 peer 0.0.0.0:0 uid=0 inode=11111 \
+             owner=pid 4242 (python3)"
+        );
+
+        let unreadable = |_: &str| Err(std::io::Error::other("denied"));
+        let unread = port_listing_with(&unreadable, root.path(), 11_435);
+        assert_eq!(unread, "    not read: could not read /proc/net/tcp: denied");
+    }
+
+    /// Through the real `/proc` of this host: a listener this test owns is found
+    /// and attributed to this process, which is the case the lane needs where
+    /// `ss` and `fuser` are absent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_proc_attributes_a_listener_of_this_process_to_this_process() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+        let port = listener.local_addr().expect("address").port();
+        let text = port_listing(port);
+        let pid = std::process::id();
+        assert!(
+            text.contains(&format!("LISTEN 127.0.0.1:{port} "))
+                && text.contains(&format!("owner=pid {pid} (")),
+            "{text}"
+        );
+        drop(listener);
     }
 }

@@ -3,33 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Deterministic summaries of the read-only tool output the chat assistant
-//! reads back: `examine`, the model recipes, ComfyUI status, the managed
-//! services, a port check and the engine inventory. Each
-//! `deterministic_*_tool_summary` function recognises one tool's text, reads
-//! the values it needs out of it and returns a short plain-language summary,
-//! or `None` when the text is not that tool's. `deterministic_chat_tool_summary`
-//! is the entry point the turn loop calls; when it returns a summary the chat
-//! shows it instead of asking the local model to restate the output.
+//! reads back. `deterministic_chat_tool_summary` is the entry point; a summary it
+//! returns is meant to replace asking the local model to restate the output.
 //!
-//! The model summary is the exception to "reads the values it needs out of
-//! it": it recognises the `rocm model` listing from the text
-//! (`model_catalog_text::text_is_model_catalog_listing`) but takes every value
-//! it prints from `load_model_recipe_registry` and
-//! `model_catalog_text::model_recipe_engine_availability`. It used to parse the
-//! `--verbose` listing's `aliases=[…] min_gpu_mem=…` rows instead, so pointing
-//! the chat tool at the curated listing in #1041 silently removed the summary.
-//!
-//! The parsers that turn tool text back into rows (`DeterministicServiceRow`,
-//! `DeterministicEngineRow`) and `managed_service_running_state`, the mapping
-//! from a managed service's status to `running`, `starting`, `not_running` or
-//! `unknown`, live here too. The services tool text itself is rendered by
-//! `chat/mcp_bridge.rs` (`render_services_tool_result_text`), which reads
-//! `managed_service_running_state` from this module.
-//!
-//! A leaf of the `chat` module: nothing here calls back into `chat.rs`. The
-//! only edges out are `providers` (the assistant model ids),
-//! `managed_service_status::friendly_engine_label` and the two model-catalog
-//! helpers above.
+//! The services tool text itself is rendered by `chat/mcp_bridge.rs`
+//! (`render_services_tool_result_text`).
 
 use crate::managed_service_status::friendly_engine_label;
 use crate::model_catalog_text::{

@@ -2,36 +2,29 @@
 //
 // SPDX-License-Identifier: MIT
 
-//! Atomic file replacement, shared by the `rocm` and `rocmd` apps, `rocm-core`'s
-//! own config, automation and service-record writers, and the Lemonade engine.
+//! Atomic file replacement.
 //!
 //! [`write_file_atomically`] stages the bytes in a fresh sibling temp file and
 //! then publishes it over the destination in one step, so a reader sees either
 //! the previous complete file or the new complete file, never a partial one,
 //! and the destination is not removed before the new file takes its place.
 //!
-//! The temp file is named `{file name}.tmp-{pid}-{millis}-{attempt}` and
-//! reserved with `create_new`, so two writers — threads of one process or
-//! separate processes — can never write through the same temp file, even when
-//! their pid and millisecond collide; a collision just moves on to the next
+//! The temp file is reserved with `create_new`, so two writers — threads of one
+//! process or separate processes — cannot write through the same temp file, even
+//! when their pid and millisecond collide; a collision just moves on to the next
 //! attempt. A failed write or publish removes its temp file, with the one
 //! exception described below.
 //!
 //! On Windows the publish tries `rename` first. `std::fs::rename` replaces an
-//! existing file in one step, so a lock-free reader (`RocmCliConfig::load`, the
-//! automation stores) finds the old or the new file and never an absent one.
-//! Only when that rename fails and the destination exists, which is the case of
-//! another process holding it open without delete sharing, does the publish
-//! fall back to `ReplaceFileW`. The concurrency tests below run on every
-//! platform and publish by `rename`; two `ReplaceFileW` publishes of one file in
-//! flight at once are not exercised by any test.
+//! existing file in one step, so a lock-free reader finds the old or the new
+//! file and never an absent one. Only when that rename fails and the destination
+//! exists, which is the case of another process holding it open without delete
+//! sharing, does the publish fall back to `ReplaceFileW`.
 //!
 //! A publish by `rename` leaves the destination with the staged file's
 //! attributes and the ACL its directory hands down, where `ReplaceFileW` carries
-//! over those of the file it replaces. No caller of [`write_file_atomically`]
-//! sets a hidden or read-only flag or a custom ACL on a file it writes, so
-//! nothing is lost today. A file that must keep such settings across a rewrite
-//! should not rely on this writer to carry them over.
+//! over those of the file it replaces. A file that must keep such settings
+//! across a rewrite should not rely on this writer to carry them over.
 //!
 //! [`write_owner_only_file_atomically`] is the variant for secrets. It stages
 //! the bytes in a file only the current user can open (see
@@ -44,16 +37,19 @@
 //! replaces the link with the new file instead of writing the secret through
 //! it to wherever it points.
 //!
-//! The fallback is the one path that can leave the destination absent:
-//! Microsoft documents that `ReplaceFileW`, called without a backup name, can
-//! fail after it has already moved the old file off the destination name
+//! The fallback can leave the destination absent: Microsoft documents that
+//! `ReplaceFileW`, called without a backup name, can fail after it has already
+//! moved the old file off the destination name
 //! (`ERROR_UNABLE_TO_MOVE_REPLACEMENT` and `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2`).
 //! The publish then retries once as a plain rename. If that fails too, the
 //! temp file is kept rather than removed, since it holds the only copy of the
 //! new contents, and the error is a [`KeptReplacement`] naming it. The
 //! decision rests on the error code the replace returned, not on whether the
 //! destination existed beforehand, so a second writer that created the
-//! destination in between cannot turn it into a deletion.
+//! destination in between cannot turn it into a deletion. A caller that is
+//! rolling back, and so does not want those contents restored, uses
+//! [`discard_kept_replacement`] to remove the kept file and the advice to
+//! rename it into place.
 //!
 //! Durable as well as atomic: the temp file is flushed to disk before it is
 //! published, so the new name never points at data still in the cache. On
@@ -71,10 +67,9 @@
 //!   `config.json`, say — has its *target* replaced through
 //!   [`write_file_atomically`], so the link survives. A link loop is an error.
 //!
-//! A symbolic link is swapped by [`replace_symlink_atomically`] (Unix only)
-//! instead: it makes a temporary link beside the name and renames it over it, with
-//! a hook ([`replace_symlink_atomically_if`]) for a caller that must look at the
-//! name once more first.
+//! A symbolic link itself is swapped by [`replace_symlink_atomically`] (Unix
+//! only) instead, and [`replace_symlink_atomically_if`] adds a hook for a caller
+//! that must look at the name once more first.
 //!
 //! This makes each file individually atomic. It does not serialize a
 //! read-modify-write across processes: two writers that each read, change and
@@ -197,6 +192,43 @@ impl fmt::Display for KeptReplacement {
 impl std::error::Error for KeptReplacement {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.cause)
+    }
+}
+
+/// Drop the temp file a failed publish kept, and the advice to rename it into
+/// place, from `error`.
+///
+/// For a caller that is rolling back: the kept file holds contents the rollback
+/// has just disowned, so renaming it into place, as [`KeptReplacement`]'s own
+/// message advises, would undo the rollback. An error that is not a
+/// [`KeptReplacement`] comes back as it was. Otherwise the kept file is
+/// removed and the error rebuilt as `{failed} {destination}: {cause}`. A kept
+/// file that is already gone is the same outcome. One that cannot be removed
+/// is named, with `what_kept` saying what it holds and advice to delete it,
+/// never to rename it.
+pub fn discard_kept_replacement(
+    error: anyhow::Error,
+    failed: &str,
+    what_kept: &str,
+) -> anyhow::Error {
+    let Some(kept) = error.downcast_ref::<KeptReplacement>() else {
+        return error;
+    };
+    let failure = format!(
+        "{failed} {}: {}",
+        kept.destination().display(),
+        kept.cause()
+    );
+    match fs::remove_file(kept.kept()) {
+        Ok(()) => anyhow::anyhow!(failure),
+        Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {
+            anyhow::anyhow!(failure)
+        }
+        Err(remove_error) => anyhow::anyhow!(
+            "{failure}; {} holds {what_kept} and could not be removed ({remove_error}): \
+             delete it, do not rename it into place",
+            kept.kept().display()
+        ),
     }
 }
 
@@ -596,7 +628,7 @@ fn keep_existing_permissions(path: &Path, tmp: &Path) -> Result<()> {
 
 /// Nothing is copied on Windows: a publish by rename leaves the new file with
 /// the staged file's attributes and the ACL its directory hands down (see the
-/// module doc), and no caller sets a mode-like attribute it needs kept.
+/// module doc).
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 // Platform stub. The `cfg` sibling calls non-const code, so making only this
@@ -1356,6 +1388,131 @@ mod tests {
             io::Error::from_raw_os_error(PARTIAL_REPLACE_ERROR_CODES[0]),
             io::Error::from(io::ErrorKind::PermissionDenied),
         )
+    }
+
+    /// What a rollback is handed when a publish took the old file away and
+    /// kept the new contents: the writer's error and the kept file's path.
+    /// `before_return` runs on the kept file before the error is returned.
+    fn kept_replacement_error(
+        root: &Path,
+        before_return: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> (anyhow::Error, PathBuf) {
+        let destination = root.join("record.json");
+        fs::create_dir_all(root).unwrap();
+        fs::write(&destination, b"old").unwrap();
+        let error = write_file_atomically_with_publish(
+            &destination,
+            b"new",
+            |attempt| OsString::from(format!("discard-{attempt}")),
+            || {},
+            |tmp, path| {
+                fs::remove_file(path)?;
+                before_return(tmp)?;
+                Err(simulated_partial_replace())
+            },
+        )
+        .expect_err("the simulated partial replace fails the write");
+        let kept = temp_sibling_path(&destination, OsStr::new("discard-0")).unwrap();
+        assert!(
+            error.downcast_ref::<KeptReplacement>().is_some(),
+            "the writer did not report a kept replacement: {error:#}"
+        );
+        (error, kept)
+    }
+
+    /// The rollback case: the kept file holds contents nobody wants back, so it
+    /// goes, and the rebuilt error says what failed without telling the reader
+    /// to rename the file into place.
+    #[test]
+    fn discarding_a_kept_replacement_removes_the_file_and_the_advice() {
+        let root = scratch_dir("discard-kept");
+        let (error, kept) = kept_replacement_error(&root, |_| Ok(()));
+        assert!(kept.is_file(), "the writer did not keep the new contents");
+
+        let rendered = format!(
+            "{:#}",
+            discard_kept_replacement(error, "failed to write the record", "the record")
+        );
+        let still_there = kept.exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!still_there, "the kept file was left behind");
+        assert!(
+            rendered.starts_with("failed to write the record "),
+            "{rendered}"
+        );
+        assert!(rendered.contains("record.json"), "{rendered}");
+        assert!(
+            rendered.contains("retrying as a plain rename also failed"),
+            "the cause was dropped: {rendered}"
+        );
+        assert!(!rendered.contains("rename that file"), "{rendered}");
+        assert!(!rendered.contains("could not be removed"), "{rendered}");
+    }
+
+    /// A kept file somebody already removed is the outcome the rollback wants,
+    /// so it is not reported as a failure to remove it.
+    #[test]
+    fn discarding_a_kept_replacement_that_is_already_gone_reports_no_leftover() {
+        let root = scratch_dir("discard-gone");
+        let (error, kept) = kept_replacement_error(&root, |_| Ok(()));
+        fs::remove_file(&kept).unwrap();
+
+        let rendered = format!(
+            "{:#}",
+            discard_kept_replacement(error, "failed to write the record", "the record")
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!rendered.contains("could not be removed"), "{rendered}");
+        assert!(!rendered.contains("rename that file"), "{rendered}");
+    }
+
+    /// A kept file that cannot be removed is left where it is and named, with
+    /// advice to delete it and none to rename it. The kept path is made a
+    /// non-empty directory, which `remove_file` refuses on every platform.
+    #[test]
+    fn discarding_a_kept_replacement_that_cannot_be_removed_says_to_delete_it() {
+        let root = scratch_dir("discard-stuck");
+        let (error, kept) = kept_replacement_error(&root, |tmp| {
+            fs::remove_file(tmp)?;
+            fs::create_dir(tmp)?;
+            fs::write(tmp.join("occupied.txt"), "stuck")
+        });
+
+        let rendered = format!(
+            "{:#}",
+            discard_kept_replacement(error, "failed to write the record", "the old record")
+        );
+        let still_there = kept.is_dir();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(still_there, "the stuck path was removed");
+        assert!(
+            rendered.contains(&kept.display().to_string()),
+            "the stuck path is not named: {rendered}"
+        );
+        assert!(
+            rendered.contains("holds the old record and could not be removed"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("delete it, do not rename it into place"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("rename that file"), "{rendered}");
+    }
+
+    /// Only a kept replacement is rewritten: any other failure reaches the
+    /// user as it was.
+    #[test]
+    fn discarding_an_error_that_kept_nothing_leaves_it_alone() {
+        let error = anyhow::anyhow!("failed to publish /x: disk full");
+        let rendered = format!(
+            "{:#}",
+            discard_kept_replacement(error, "failed to write the record", "the record")
+        );
+        assert_eq!(rendered, "failed to publish /x: disk full");
     }
 
     /// A publish that fails after taking the old file away — what Windows'
