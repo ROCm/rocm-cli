@@ -1956,7 +1956,8 @@ rocm serve <model> --verbose
 
 Kill the engine from a second shell while the first is still streaming — on
 Windows, end the `rocm` child running `__engine-serve-http` in Task Manager; on
-Linux, `kill -9` that same pid (`rocm services list --all` names it).
+Linux, `kill -9` the `supervisor_pid` that `rocm services list --all --json`
+reports for the service (the text listing prints no pid).
 
 Expected result:
 
@@ -1964,11 +1965,22 @@ Expected result:
   not a bare `server process exited`;
 - it exits **non-zero** (`$LASTEXITCODE`, or `echo $?`);
 - `rocm services list --all` shows the record as `failed`, and `rocm services
-  logs <service-id>` ends with the engine's own error.
+  logs <service-id>` ends with the engine's own error. Killing that process
+  also kills the one that would write a `rocm:` note on how the server ended, so
+  there is none here.
+
+To see that note, serve with `--engine vllm` (Linux or WSL) and kill the vLLM
+server itself, the child of that process, after it has reported ready. On Linux
+that is the `engine_pid` that `rocm services list --all --json` reports for the
+service. The log then ends with a line like `rocm: vLLM server (pid <pid>) ended
+<n>s after it reported ready: signal: 9 (SIGKILL)`, and the record is `failed`.
+Only vLLM writes it.
 
 Then repeat, but stop it deliberately from the second shell with `rocm services
 stop <service-id>` instead of killing it. That is the control: the attached
-shell must exit **0** and report a stop rather than a crash.
+shell must exit **0** and report a stop rather than a crash. The log carries a
+`rocm: stop of service <service-id> requested by rocm (pid <pid>) at unix_ms=<n>`
+line, which is the stop being recorded and not a crash.
 
 On the record, expect the stop itself **not** to be what marks it `failed` — but
 do not read a `failed` record here as an automatic bug. The Lemonade and vLLM
