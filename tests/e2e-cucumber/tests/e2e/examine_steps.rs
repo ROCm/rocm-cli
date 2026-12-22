@@ -4549,6 +4549,19 @@ fn uname_that_stops_half_way_through_the_build_line() -> String {
     e2e_cucumber::stand_in_uname::hung_version_uname_script(&real)
 }
 
+/// The timed inspection of the scenarios that hang one probe (`examine-125` to
+/// `examine-127`). It waits off the executor, as `examine-123`'s step does, so a
+/// 3 to 9 s wait does not stop the scenarios running beside it, and the budgets
+/// of their Then steps are [`RPM_INSPECTION_BUDGET`], which a loaded runner has
+/// room in. The older scenarios that time an inspection keep the blocking step
+/// above, whose 15 s budgets assume an uncontended run. The wait itself is
+/// `examine-123`'s step function, called, not copied.
+#[when(
+    "the user inspects that machine in machine-readable form, without holding up the other scenarios, and the time it takes is measured"
+)]
+async fn user_times_an_inspection_that_hangs_one_probe(world: &mut E2eWorld) {
+    user_times_an_inspection_that_waits_out_the_package_query_limit(world).await;
+}
 /// A simulated Ubuntu-like host root with one GPU, and each `(name, script)` as
 /// a program first on `PATH`.
 fn plant_machine_with_a_gpu_and_programs(world: &mut E2eWorld, programs: &[(&str, &str)]) {
@@ -4585,8 +4598,9 @@ async fn machine_whose_uname_stops_half_way_through_the_build_line(world: &mut E
 
 #[then("the inspection succeeds without waiting for the group listing to answer")]
 async fn assert_the_inspection_did_not_wait_for_id(world: &mut E2eWorld) {
-    assert_inspection_succeeded_within_budget(
+    assert_inspection_succeeded_within(
         world,
+        RPM_INSPECTION_BUDGET,
         "it did not stop `id` at the probe's own limit, which is well inside the stand-in's \
          120s sleep",
     );
@@ -4605,8 +4619,9 @@ async fn assert_the_inspection_did_not_wait_for_dpkg(world: &mut E2eWorld) {
 
 #[then("the inspection succeeds without waiting for uname to finish")]
 async fn assert_the_inspection_did_not_wait_for_uname(world: &mut E2eWorld) {
-    assert_inspection_succeeded_within_budget(
+    assert_inspection_succeeded_within(
         world,
+        RPM_INSPECTION_BUDGET,
         "it did not stop `uname` at the probe's own limit, which is well inside the stand-in's \
          120s sleep",
     );

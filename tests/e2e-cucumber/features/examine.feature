@@ -1679,7 +1679,7 @@ Feature: GPU detection and system inspection
   @id:examine-group-listing-that-never-answers-is-not-reported-as-missing-the-render-group @requires-os:linux
   Scenario: examine-125 - A group lookup that never answers is not reported as the user being outside the render group
     Given a Linux machine with an AMD GPU whose group listing command never answers
-    When the user inspects that machine in machine-readable form and the time it takes is measured
+    When the user inspects that machine in machine-readable form, without holding up the other scenarios, and the time it takes is measured
     Then the inspection succeeds without waiting for the group listing to answer
     And the inspection says the group lookup timed out and does not say the user is outside the render or video group
 
@@ -1691,7 +1691,7 @@ Feature: GPU detection and system inspection
   @id:examine-package-manager-that-never-answers-about-the-runtime-package-is-reported-as-timed-out @requires-os:linux
   Scenario: examine-126 - A package manager that never answers about the ROCm runtime package is reported as having timed out
     Given a Linux machine with an AMD GPU whose dpkg never answers when asked about the ROCm runtime package
-    When the user inspects that machine in machine-readable form and the time it takes is measured
+    When the user inspects that machine in machine-readable form, without holding up the other scenarios, and the time it takes is measured
     Then the inspection succeeds without waiting for dpkg to answer
     And the inspection reports that the package query timed out and could not check whether the ROCm runtime package is installed
     And the inspection's verdict is degraded
@@ -1704,6 +1704,6 @@ Feature: GPU detection and system inspection
   @id:examine-kernel-build-line-that-never-arrives-is-not-reported-in-part @requires-os:linux
   Scenario: examine-127 - A kernel build line that never finishes arriving is not reported in part
     Given a Linux machine whose uname prints half the kernel build line and never finishes when asked for it
-    When the user inspects that machine in machine-readable form and the time it takes is measured
+    When the user inspects that machine in machine-readable form, without holding up the other scenarios, and the time it takes is measured
     Then the inspection succeeds without waiting for uname to finish
     And the inspection reports no kernel build line and says it was not read
