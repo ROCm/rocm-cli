@@ -229,9 +229,10 @@ fn render_snapshot(
     text
 }
 
-/// How long the walk of `/proc/<pid>/fd` that names holders may run. It runs
-/// while the launch lock is held, so a host with very many processes must not keep
-/// that lock for long.
+/// How long the walk of `/proc/<pid>/fd` that names holders may run. A snapshot is
+/// taken in the middle of a launch, by the CLI between releasing the port lease and
+/// spawning the engine and by the engine adapter just before it spawns the server,
+/// so a host with very many processes must not hold either back for long.
 #[cfg(any(target_os = "linux", test))]
 const HOLDER_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
