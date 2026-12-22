@@ -1865,15 +1865,18 @@ the SDK when its `major.minor` ROCm version matches the one the backend is
 built for (the pin above, which ROCm CLI sets to the SDK's version where it
 can). Then only the llama.cpp backend is downloaded; on a Linux gfx1151 host
 the whole Lemonade tree measured 1.4 GB, not the 25 GiB of one that carries its
-own ROCm runtime. On Linux the SDK's wheel layout has no
-unversioned `libamdhip64.so`, which is what Lemonade looks for, so ROCm CLI
-stages a small root of its own in `<data>/engines/lemonade/sdk-root` whose
-`lib/libamdhip64.so` links to the SDK's HIP library and whose `.info/version`
-copies the SDK's version; the libraries llama.cpp loads still come from the
-SDK. An SDK whose version differs, for example one newer than any Lemonade
-llama.cpp ROCm build, is not reused: Lemonade downloads its own ROCm runtime,
+own ROCm runtime.
+
+On Linux, the SDK's wheel layout has no unversioned `libamdhip64.so`, which is
+what Lemonade looks for, so ROCm CLI stages a small root of its own in
+`<data>/engines/lemonade/sdk-root` whose `lib/libamdhip64.so` links to the
+SDK's HIP library and whose `.info/version` copies the SDK's version; the
+libraries llama.cpp loads still come from the SDK.
+
+An SDK whose version differs (for example, one newer than any Lemonade
+llama.cpp ROCm build) is not reused: Lemonade downloads its own ROCm runtime,
 and `rocm storage report` lists it with the rest of the Lemonade tree. The
-install notice below says whether the SDK is offered. On Windows only the
+install notice below says whether the SDK is offered. On Windows, only the
 install is given the SDK; the `lemond` that `rocm serve` starts is not (see
 [Lemonade and the active ROCm SDK](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-and-the-active-rocm-sdk)).
 
@@ -1891,32 +1894,37 @@ prints:
 The backend figures are upper bounds: Lemonade picks the backend after the
 install starts, and a smaller one needs less. So it stops before downloading
 only when the drive cannot hold Lemonade itself (about 16 MiB). With less room
-than the ROCm backend or the finished install, it warns and continues. An
-install that replaces the existing one (`--reinstall`, or a new Lemonade
-version) deletes it before the backend is downloaded, so its space counts as free
-for that download and the notice says so. The new Lemonade is extracted beside
-the old one and swapped in only once that succeeds, so a failed extraction leaves
-the existing install in place.
-While the backend installs, `rocm` prints progress on stderr as Lemonade reports
-it: which file of how many, how much of it has arrived, a percentage when Lemonade
-knows the file's size, and the rate and time left once they can be told. A file
-gets a line at most every five seconds, apart from its first and, when Lemonade
-knows the file's size, its last. When Lemonade reports nothing, `rocm` prints a
-line every eight seconds saying the install is still running and for how long, so
-the output is not quiet for more than about ten seconds. The Lemonade engine's own
-download is reported the same way, and its extraction, which reports no bytes,
-prints the `still running` line. These lines go to the stderr of the process that
-runs the step: `rocm` itself when it installs the engine and its backend (so
-redirecting stderr to a file keeps them), and the server's own log when only the
-backend is missing as an installed engine starts serving, because that runs inside
-the detached engine process; read that log with `rocm services logs <service-id>`.
-Some steps print nothing of their own and are not covered by this: waiting for the
-server to start, checking the downloaded engine archive's checksum, and restoring
-the packaged backend pins, which extracts the archive again. A backend install that
-has heard nothing from Lemonade for fifteen minutes is given up on, and `rocm` does
-not send the request a second time when Lemonade may still be running the first or
-has already said the install was complete; a failure Lemonade reports before that
-is retried once.
+than the ROCm backend or the finished install, it warns and continues.
+
+An install that replaces the existing one (`--reinstall`, or a new Lemonade
+version) deletes it before the backend is downloaded, so its space counts as
+free for that download and the notice says so. The new Lemonade is extracted
+beside the old one and swapped in only once that succeeds, so a failed
+extraction leaves the existing install in place.
+
+While the backend installs, `rocm` prints progress on stderr as Lemonade
+reports it: which file of how many, how much of it has arrived, a percentage
+when Lemonade knows the file's size, and the rate and time left once they can
+be told. A file gets a line at most every five seconds, apart from its first
+and (when Lemonade knows the file's size) its last. When Lemonade reports
+nothing, `rocm` prints a line every eight seconds saying the install is still
+running and for how long, so the output is not quiet for more than about ten
+seconds. The Lemonade engine's own download is reported the same way, and its
+extraction, which reports no bytes, prints the `still running` line.
+
+Progress lines go to the stderr of the process that runs the step: `rocm`
+itself when it installs the engine and its backend (so redirecting stderr to a
+file keeps them), and the server's own log when only the backend is missing as
+an installed engine starts serving, because that runs inside the detached
+engine process (read that log with `rocm services logs <service-id>`). Some
+steps print nothing of their own and are not covered by this: waiting for the
+server to start, checking the downloaded engine archive's checksum, and
+restoring the packaged backend pins, which extracts the archive again.
+
+A backend install that has heard nothing from Lemonade for fifteen minutes is
+given up on, and `rocm` does not send the request a second time when Lemonade
+may still be running the first or has already said the install was complete; a
+failure Lemonade reports before that is retried once.
 
 `--yes` approves the system-package installs vLLM needs (OpenMPI, libatomic and
 libnuma), including a `sudo` password prompt. `engines install` never asks for
@@ -2119,22 +2127,26 @@ Each row is read from its own file's header: the weights are a file's size less
 That costs one request per quantization, so the read is bounded twice —
 the smallest quantizations only, up to a cap, and the same time budget for the
 whole repository (`rocm diagnose --help` gives both figures under `--model`).
-Anything past either is listed as **not estimated**, with the reason, and never
-guessed; naming that quantization on its own reads and sizes it, because that
-asks for the one header this run skipped, on a fresh budget and outside the
-cap. A quantization that was *reached* and could not be read —
-a gated or private repository, a file that is not there, a header that will not
-parse — is listed separately and is **not** offered that remedy: naming it asks
-for the same file again and fails the same way, so the reason on its row is
-what to act on. A row can also be *read* and still not sizeable — one shard of
-a split model carries the metadata and not the weights — and that row says so
-separately too, because naming it alone gives the same answer rather than a
-size. The header line counts only the quantizations this host's memory produced
-a verdict for, so it never reports as "does not fit" a file that was never
-read, or one whose layout the estimate declines to judge — each of those says
-so on its own row instead. A multimodal projector is not a language model and
-is left out, and a repository whose only GGUF files are projectors says so
-rather than showing an empty list.
+
+Rows that cannot be sized fall into three distinct cases:
+
+- **Not estimated (past the cap or time budget):** Listed with the reason and
+  never guessed. Naming that quantization on its own reads and sizes it on a
+  fresh budget outside the cap.
+- **Reached but unreadable** (a gated or private repository, a missing file, or
+  a header that will not parse): Listed separately and **not** offered the
+  name-it-alone remedy, because asking for the same file again fails the same
+  way; act on the reason shown on its row.
+- **Read but not sizeable** (for example, one shard of a split model that
+  carries metadata without weights): Listed separately too, because naming it
+  alone gives the same answer rather than a size.
+
+The header line counts only the quantizations this host's memory produced a
+verdict for, so it never reports as "does not fit" a file that was never read
+or one whose layout the estimate declines to judge — each says so on its own
+row instead. A multimodal projector is not a language model and is left out,
+and a repository whose only GGUF files are projectors says so rather than
+showing an empty list.
 
 The memory every row was weighed against is stated once under the table, with
 the same disclosure the single-file answer carries: on an integrated GPU the
@@ -2399,20 +2411,25 @@ instead of `ready`, and a note gives the reason and points at
 `rocm logs --service <id>`. ROCm CLI does not stop the server, and the command
 still exits 0.
 
-The smoke test is one small chat request. It fails on a refused connection, a
-timeout, an HTTP error status other than 200, a streamed `data:` line that is
-not valid JSON, an error reported inside the response stream, or a response
-that ends before its declared length or chunked framing is complete. It also
-fails on errors on ROCm CLI's own side: it finds no ready local service to send
-the request to, cannot read an entry in the services directory, or cannot write
-its audit-log entry after the stream. An answer with no text is not a failure,
-because a reasoning model can spend its small token budget before emitting any;
-the figures are then empty. It cannot detect a 200 response that carries no
-stream data (an HTML page or plain JSON) or a stream with no length or chunked
-framing that the server closes partway through, after any token, so the summary
-reads `ready` for those. The request is addressed by model name, so when the
-new server is dead but an older ready server serves the same model name, that
-server answers and the summary reads `ready` with its figures.
+The smoke test is one small chat request. It fails on:
+
+- a refused connection, a timeout, or an HTTP error status other than 200;
+- a streamed `data:` line that is not valid JSON, an error reported inside the
+  response stream, or a response that ends before its declared length or
+  chunked framing is complete; or
+- errors on ROCm CLI's own side (finding no ready local service to send the
+  request to, failing to read an entry in the services directory, or failing to
+  write its audit-log entry after the stream).
+
+An answer with no text is not a failure, because a reasoning model can spend its
+small token budget before emitting any; the figures are then empty.
+
+The smoke test cannot detect a 200 response that carries no stream data (an
+HTML page or plain JSON) or a stream with no length or chunked framing that the
+server closes partway through after any token, so the summary reads `ready` for
+those. Because the request is addressed by model name, if the new server is
+dead while an older ready server serves the same model name, that older server
+answers and the summary reads `ready` with its figures.
 
 A model that is still loading is not reported as a finished "not ready"
 summary. The wait fails, and `rocm serve` exits non-zero, when:
@@ -2499,36 +2516,39 @@ record's status: a reconciliation that merely notices the processes are gone
 writes `stopped` too, and that is not proof anyone asked for it.
 
 `--managed` is the explicit form of the default background behavior.
+`--no-smoke-test` skips the post-startup inference probe.
+
 `--wait` keeps `rocm serve` waiting until the server answers requests or its
 engine gives up (vLLM and AIM after 5 minutes by default; raise it with
 `ROCM_CLI_VLLM_READY_TIMEOUT_SECS` / `ROCM_CLI_AIM_READY_TIMEOUT_SECS`), with no
-CLI-side stall limit or deadline, instead of the default wait above; if the
-server exits first it ends non-zero rather than waiting forever, and says which
-of the two happened: a crash or a kill fails with an error pointing at the
-server's logs and leaves the record `failed`, while a deliberate `rocm services
-stop` reports that the server was stopped before it became ready and leaves it
-`stopped`. A vLLM engine that logs a fatal error while starting (the engine core
-failing to start, or a GPU fault: see
-[Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
-for the lines that count) gives up within seconds of that line rather than at
-the timeout, tears down its server and records the failure. `--wait` checks
-that the server is still running on every poll, so it reports that failure on
-its next poll rather than up to a further readiness pass, and the failure
-names the line. For a server an earlier
-`rocm serve` launched, which this invocation only waits on, it names no cause
-and keeps the readiness-timeout advice. Ctrl-C ends the wait and leaves the server starting
-in the background; a generated API key (public bind) is printed when the wait
-begins, so interrupting the wait does not lose it. It cannot be combined with `--foreground` or `--verbose`, and
-when the model is already being served and still starting, it waits on that
-server instead (an already-serving one is reported at once). Watch the download with
-`rocm logs --service <id> --follow` from another terminal.
-`--no-smoke-test` skips the post-startup inference probe.
-A Lemonade `llama-server` started directly is stopped once it exits (reported at
-once), after 5 minutes without new log output, or after 30 minutes, and the
-failure quotes the end of its log. A model Lemonade loads through its router (see
-[Choosing the model form](#choosing-the-model-form)) has no such stop in the
-engine; the interactive wait still gives up after 5 minutes of silence while
-loading, and leaves that server running.
+CLI-side stall limit or deadline, instead of the default wait above:
+
+- **Server exits during wait:** If the server exits before answering, `--wait`
+  ends non-zero rather than waiting forever. A crash or kill fails with an
+  error pointing at the server's logs and leaves the record `failed`; a
+  deliberate `rocm services stop` reports that the server was stopped before it
+  became ready and leaves it `stopped`.
+- **vLLM fatal startup errors:** A vLLM engine that logs a fatal error while
+  starting (the engine core failing to start, or a GPU fault; see
+  [Fatal engine errors during startup](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md#fatal-engine-errors-during-startup)
+  for the lines that count) gives up within seconds rather than at the timeout,
+  tears down its server, and records the failure. `--wait` checks that the
+  server is still running on every poll, so it reports that failure on its next
+  poll and names the line. When waiting on a server an earlier `rocm serve`
+  launched, it names no cause and keeps the readiness-timeout advice.
+- **Lemonade startup limits:** A Lemonade `llama-server` started directly stops
+  once it exits (reported at once), after 5 minutes without new log output, or
+  after 30 minutes, and the failure quotes the end of its log. A model Lemonade
+  loads through its router (see [Choosing the model form](#choosing-the-model-form))
+  has no such stop in the engine; the interactive wait still gives up after 5
+  minutes of silence while loading and leaves that server running.
+- **Interrupting and reusing:** Ctrl-C ends the wait and leaves the server
+  starting in the background; a generated API key (public bind) is printed when
+  the wait begins so interrupting does not lose it. `--wait` cannot be combined
+  with `--foreground` or `--verbose`. When the model is already being served
+  and still starting, it waits on that server instead (an already-serving one
+  is reported at once). Watch the download with
+  `rocm logs --service <id> --follow` from another terminal.
 
 #### Choosing the model form
 
@@ -2677,20 +2697,23 @@ than they are:
 #### When a serve runs out of GPU memory
 
 When a vLLM serve that **this command launched** fails to become ready and its
-engine log shows an out-of-memory (OOM) failure, the deployment summary adds a note
-confirming the attempt ran out of GPU memory, naming the two knobs that can fix
-it (`--gpu-memory-utilization <fraction greater than 0 and at most 1>` and
-`--gpu <index>`), warning that lowering the reservation will not help if the
-model does not fit, and printing a
+engine log shows an out-of-memory (OOM) failure, the deployment summary adds a
+note confirming the attempt ran out of GPU memory. The note names the two knobs
+that can fix it (`--gpu-memory-utilization <fraction greater than 0 and at most
+1>` and `--gpu <index>`), warns that lowering the reservation will not help if
+the model does not fit, and prints a
 `rocm diagnose --symptom '<your failing line>'` command for the full
-busy-GPU-versus-model-too-large breakdown. That advice follows what the launch
-ran with. It is written for vLLM's own default reservation (about 90% of the
-GPU's memory); for a launch that carried a `--gpu-memory-utilization`, including
-the 0.3 `rocm serve` applies on a GPU that shares system memory, the advice names
-that fraction and points below it instead (the summary also says when `rocm serve` chose
-it; the engine's own failure message cannot tell, so it only states the fraction). A failing line that cannot be placed
-in a shell-quoted argument intact (one containing an apostrophe, for instance)
-is replaced by a canonical vLLM OOM symptom, which reports the same cause.
+busy-GPU-versus-model-too-large breakdown.
+
+That advice follows what the launch ran with: it is written for vLLM's own
+default reservation (about 90% of the GPU's memory), and for a launch that
+carried `--gpu-memory-utilization` (including the 0.3 `rocm serve` applies on a
+GPU that shares system memory), it names that fraction and points below it
+instead. The summary also says when `rocm serve` chose it (the engine's own
+failure message cannot tell, so it only states the fraction). A failing line
+that cannot be placed in a shell-quoted argument intact (one containing an
+apostrophe, for instance) is replaced by a canonical vLLM OOM symptom, which
+reports the same cause.
 
 One case makes the deployment summary and the engine's own failure message print
 different commands for the same failure, and both commands are sound: a failing
@@ -2754,18 +2777,19 @@ the model-too-large caveat, and the `diagnose` command) still appears.
 A vLLM launch that fails to become ready with one of the fatal engine errors
 that end a `--wait` early (see above) in the tail of its log, and no allocator
 failure, gets a different note instead: it quotes the first such line, says the
-server cannot recover so waiting longer or raising the readiness timeout will not
-help, and points at `rocm examine` for the GPU and driver state. It is printed
-instead of the memory note, never next to it: a log that carries an allocator
-failure gets the memory note, even though the engine core also logs `EngineCore
-failed to start` after it. Apart from the allocator failure, the conditions
-above apply to it too, and a `--wait` that ends on the server's death appends it
-to its failure like the memory note, except when it was waiting on a server an
-earlier `rocm serve` launched: that death names no cause. A summary that carries
-this note, or the memory note, is headed `Deployment summary (failed to start)`
-with a `failed to start` status row instead of `not ready yet` and `starting`,
-and does not also say the server "may still be loading": a launch whose log says
-what it died of is not still loading. The
+server cannot recover so waiting longer or raising the readiness timeout will
+not help, and points at `rocm examine` for the GPU and driver state. It is
+printed instead of the memory note, never next to it: a log that carries an
+allocator failure gets the memory note, even though the engine core also logs
+`EngineCore failed to start` after it.
+
+Apart from the allocator failure, the conditions above apply to it too, and a
+`--wait` that ends on the server's death appends it to its failure like the
+memory note (except when waiting on a server an earlier `rocm serve` launched,
+which names no cause). A summary carrying either note is headed
+`Deployment summary (failed to start)` with a `failed to start` status row
+instead of `not ready yet` and `starting`, and omits the "may still be loading"
+explanation. The
 [vLLM adapter page](https://github.com/ROCm/rocm-cli/blob/main/docs/vllm.md)
 lists the lines.
 
@@ -2815,18 +2839,20 @@ runs.
 
 `list` asks each running server which backend and GPU it is actually on, so it
 can take a few seconds rather than returning instantly. With the built-in
-engines the query is capped in total — about 18 seconds worst case, however
-many servers are listed — and a server that does not answer in time simply has
-no `device` line rather than holding up the rest of the list. That cap is not
-universal: an external plugin engine is run as a child process and waited on
-without a deadline, so one that never exits can hold the listing indefinitely.
-Only the engines shipped here are bounded. The same applies to asking about servers in
-`rocm chat`, which prints the same list. `list --json` does not ask each server
-which backend and GPU it is on: it emits the stored service records, which have
-no `device` field. It still refreshes each record's status first, so for a ready
-or running service it can query the server's model list and, when no inference
-check has been recorded for that service yet, send one small inference request
-(capped at 8 seconds). It is not instant on a host with servers running.
+engines the query is capped in total (about 18 seconds worst case, however many
+servers are listed), and a server that does not answer in time simply omits its
+`device` line rather than holding up the rest of the list. That cap applies
+only to built-in engines: an external plugin engine is run as a child process
+and waited on without a deadline, so one that never exits can hold the listing
+indefinitely. Asking about servers in `rocm chat` prints the same list and
+shares the same behavior.
+
+`list --json` does not ask each server which backend and GPU it is on: it emits
+the stored service records, which have no `device` field. It still refreshes
+each record's status first, so for a ready or running service it can query the
+server's model list and, when no inference check has been recorded for that
+service yet, send one small inference request (capped at 8 seconds). It is not
+instant on a host with servers running.
 
 `restart` starts a server again only once its stop has confirmed that every
 recorded process is gone; if the stop cannot confirm that, it says so, starts
@@ -2939,26 +2965,33 @@ withdraws the endpoint and stops the model, and keeps the session listed if it
 cannot confirm both. Use `--force` to forget one whose machine is gone.
 
 Sessions are recorded under the data directory in `remote-sessions/`, which is
-created accessible to your user only on Linux; `serve` refuses to use one that
-another user owns, and says so before it prepares the machine. If
+created accessible to your user only on Linux. `serve` refuses to use a
+directory owned by another user and says so before preparing the machine. If
 `remote-sessions` is a link to a directory other users can access, it is
-refused rather than changed: restrict the directory it points at with
-`chmod 700`. A record is skipped with a warning rather than acted on if it
-names a remote command other than the ones `serve` writes, if its session id
-holds anything but lowercase letters, digits and `-`, if it is not named after
-its own session id, if it is not a regular file, or, on Linux, if it is owned
-by another user. That includes running `rocm remote`
-under `sudo` against your own records: run it as the user who created the
-session. `status` with no session named counts refused records instead of
-reporting no sessions, since the model a refused record describes may still be
-running. `stop` cannot reach a refused record, and a session name that matches
-a refused record's file name as well as a usable session is refused as
-ambiguous rather than resolved to the usable one. Only the record's file name,
-which holds the peer name, is compared: a name that is not part of the peer
-name, such as an ssh alias or an IP address, cannot match a refused record, so
-use the exact session id when one is refused. `serve` on the machine and
-port a refused record names refuses with that record's warning instead of
-offering `stop`.
+refused rather than changed; restrict the target directory with `chmod 700`.
+
+A session record is skipped with a warning rather than acted on if it:
+
+- names a remote command other than the ones `serve` writes;
+- has a session id containing anything other than lowercase letters, digits,
+  and `-`, or is not named after its own session id;
+- is not a regular file; or
+- on Linux, is owned by another user (including running `rocm remote` under
+  `sudo` against your own records — run it as the user who created the
+  session).
+
+Refused records affect `status`, `stop`, and `serve`:
+
+- `status` with no session named counts refused records instead of reporting no
+  sessions, since the model a refused record describes may still be running.
+- `stop` cannot reach a refused record, and a session name matching both a
+  refused record's file name and a usable session is refused as ambiguous. Only
+  the record's file name (which holds the peer name) is compared, so an ssh
+  alias or IP address cannot match a refused record; use the exact session id
+  when one is refused.
+- `serve` on the machine and port a refused record names refuses with that
+  record's warning instead of offering `stop`.
+
 Removing a record forgets the session but does not stop it on the machine.
 
 Communication with the machine uses your existing `ssh` setup. Set
