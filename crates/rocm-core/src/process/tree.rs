@@ -33,8 +33,9 @@ pub(crate) enum TreeRead {
     Tree(Vec<ProcessIdentity>),
     /// The same, but a process under the tree moved while it was read twice: it
     /// exited, started, or changed parent (its launcher exited and it was adopted).
-    /// What is listed is still verified, and more may be found by reading again,
-    /// so an empty one is not an empty tree.
+    /// What is listed is still verified, but the read did not settle, so it may
+    /// not be the whole tree. Callers act on it as they do on [`TreeRead::Tree`];
+    /// none reads again.
     Unsettled(Vec<ProcessIdentity>),
     /// The root is not there to read: it has exited.
     RootGone,
