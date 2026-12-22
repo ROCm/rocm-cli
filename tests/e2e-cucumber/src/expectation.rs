@@ -977,33 +977,27 @@ mod tests {
         }
     }
 
-    /// The step lines of a scenario in a real `.feature` file, by `@id:` slug:
-    /// every line after its `Scenario:` line up to the next blank line, trimmed.
-    fn feature_steps(feature_text: &'static str, id: &str) -> Vec<&'static str> {
-        let mut lines = feature_text.lines().map(str::trim);
-        let tagged = format!("@id:{id}");
-        lines
-            .find(|line| line.starts_with('@') && line.split_whitespace().any(|tag| tag == tagged))
-            .unwrap_or_else(|| panic!("no tag line for @id:{id}"));
-        lines.skip(1).take_while(|line| !line.is_empty()).collect()
-    }
-
     /// serve-01 and serve-02 were expected failures on every host (`when = {}`)
-    /// while their `rocm serve ... --engine vllm` ran with no runtime, so the
-    /// serve stopped at "no active ROCm runtime is configured" (the bail-out in
-    /// `serve`, apps/rocm/src/serve_cmd.rs) before it printed a plan and a row
-    /// that named the short name hid that. They are resolved
-    /// from their REAL tag and step lines: each must set up a runtime, run only
-    /// where vLLM can start, and carry no row, so a missing runtime or a
-    /// refusal is a failure of its own and not an absorbed one.
+    /// while their `rocm serve ... --engine vllm` ran with no runtime. The serve
+    /// stopped at "no active ROCm runtime is configured" (the bail-out in `serve`,
+    /// apps/rocm/src/serve_cmd.rs, that comes before the plan is printed) before it
+    /// printed a plan, and on native Windows at the designed vLLM refusal
+    /// (serve-33), so a row that named the short name hid both.
+    ///
+    /// They now set up a runtime and carry `@requires-gpu @requires-engine:vllm`:
+    /// `resolve` skips them where `engine_available` in `capability.rs` answers
+    /// false for vLLM (native Windows, and a GPU family `family_prefers_vllm` does
+    /// not list, Strix Halo among them) or the lane's pre-warm found no vLLM build,
+    /// and expects a pass elsewhere. That says which hosts run them, not what a
+    /// vLLM serve would do on the others.
+    ///
+    /// They are resolved from their REAL tag and step lines: each must set up a
+    /// runtime, run only where vLLM can start, and carry no row, so a missing
+    /// runtime or a refusal is a failure of its own and not an absorbed one.
     #[test]
     fn the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does() {
         let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
         let serving = include_str!("../features/model_serving.feature");
-        let linux_mock = HostCapability {
-            os_family: "linux".into(),
-            ..cap("mock")
-        };
         let mut vllm_has_no_build = cap("mi300x");
         vllm_has_no_build.engine_not_applicable = Some("vllm has no build for this SDK".to_owned());
         for id in [
@@ -1016,7 +1010,7 @@ mod tests {
                 "{id}: must be gated on a GPU host where vLLM starts, got {tags:?}"
             );
             assert!(
-                feature_steps(serving, id).contains(&"Given a managed runtime is active"),
+                scenario_lines(serving, id).contains(&"Given a managed runtime is active"),
                 "{id}: must set up the runtime the vLLM serve needs before its plan prints"
             );
             assert!(
@@ -1033,7 +1027,6 @@ mod tests {
                 ("strix-ubuntu", cap("strix-ubuntu")),
                 ("strix-windows", cap("strix-windows")),
                 ("mock", cap("mock")),
-                ("linux mock", linux_mock.clone()),
                 ("a lane with no vLLM build", vllm_has_no_build.clone()),
             ] {
                 assert!(

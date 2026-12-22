@@ -16,25 +16,12 @@ Feature: Model serving
   # so the harness can skip a scenario whose engine can't start on this host.
 
   # The vLLM half of short-name expansion: `rocm serve qwen2.5 --engine vllm` must
-  # print the full id of the build it will serve. `serve` prints that plan only
-  # after it has found a runtime for vLLM, and the launch behind it is real
-  # (`start_managed_service`, defined in apps/rocm/src/service_launch/start.rs and
-  # called from apps/rocm/src/serve_cmd.rs, stopped when the scenario ends by
-  # `stop_managed_services` in tests/e2e-cucumber/tests/e2e.rs),
-  # so the scenario needs `a managed runtime is active` and a host vLLM can start
-  # on. Without a runtime the serve stops with "no active ROCm runtime is
-  # configured" before any plan (the bail-out in `serve`, apps/rocm/src/serve_cmd.rs,
-  # that precedes the plan print and is skipped for an engine that
-  # `engine_manages_own_runtime` names), which says nothing about the name.
-  #
-  # `@requires-gpu @requires-engine:vllm` skips it, rather than expecting a failure,
-  # wherever `resolve` in tests/e2e-cucumber/src/expectation.rs finds no GPU or finds
-  # vLLM unavailable: `engine_available` in tests/e2e-cucumber/src/capability.rs
-  # answers false for vLLM on native Windows and on a GPU whose family
-  # `family_prefers_vllm` does not list (Strix Halo is one), and a lane whose
-  # pre-warm found no vLLM build for its SDK skips it too. That is a statement about
-  # which hosts run it, not about what a vLLM serve would do on the others. serve-33
-  # holds the native-Windows refusal.
+  # print the full id of the build it will serve. That needs `a managed runtime is
+  # active` (the plan is printed only after the runtime is found) and a host vLLM
+  # can start on, which `@requires-gpu @requires-engine:vllm` selects; why, and
+  # which hosts skip, is in the doc comment of
+  # `the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does` in
+  # tests/e2e-cucumber/src/expectation.rs. serve-33 holds the native-Windows refusal.
   @id:serve-short-name-expansion @requires-gpu @requires-engine:vllm
   Scenario: serve-01 - Short model names are expanded to their full name
     Given a managed runtime is active
@@ -45,12 +32,10 @@ Feature: Model serving
   # of the same model per engine, so the names need not be identical -- what must
   # hold is that each engine names the build it will serve.
   #
-  # Both engines run on one host, so the host must be one vLLM can start on
-  # (`@requires-engine:vllm`, which `resolve` in
-  # tests/e2e-cucumber/src/expectation.rs checks against the host capability) and
-  # the scenario needs the same managed runtime as serve-01 for the vLLM half. The
-  # lemonade half manages its own engine and needs none. Each half is checked by the
-  # plan it printed, so a serve that is refused before its plan names the engine and
+  # Both engines run on one host, so it is gated and set up like serve-01 for the
+  # vLLM half. The lemonade half needs no runtime (`engine_manages_own_runtime` in
+  # apps/rocm/src/engine_install_env.rs). Each half is checked by the plan it
+  # printed, so a serve that is refused before its plan names the engine and
   # the refusal rather than a name that was not expanded. The catalog side of the
   # per-engine refs is held by
   # `serve_small_assistant_resolves_the_gguf_build_on_lemonade` in

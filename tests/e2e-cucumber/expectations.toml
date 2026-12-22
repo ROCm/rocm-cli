@@ -39,17 +39,12 @@
 
 # --- EAI-7219 (no row): short-name expansion on vLLM ---
 # serve-01 and serve-02 (`serve-short-name-expansion` and
-# `serve-short-name-consistent-across-engines`) used to be listed here with
-# `when = {}`, so every host and every failure was expected. The failures the lane
-# logs showed were not a short name left unexpanded: with no runtime set up the
-# vLLM serve stopped at "no active ROCm runtime is configured" (the bail-out in
-# `serve`, apps/rocm/src/serve_cmd.rs, that comes before the plan is printed)
-# before it printed a plan, and on native Windows at the designed vLLM refusal
-# (serve-33). The
-# scenarios now set up a runtime and run only where vLLM can start, so they are
-# expected to pass, and a serve refused before its plan fails them under the
-# refusal's own message. A row for them should be added only for a failure seen
-# after the plan printed, and scoped to the host where it was seen.
+# `serve-short-name-consistent-across-engines`) have no row. They used to have one
+# with `when = {}`; why that hid unrelated stops is in the doc comment of
+# `the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does`
+# (tests/e2e-cucumber/src/expectation.rs), which also fails if a row is added back.
+# A row for them is justified only for a failure seen after the plan printed, and
+# scoped to the host where it was seen.
 
 # --- ROCMAI-898 (closed): Lemonade managed serve on Linux ---
 # ROCMAI-898 (a Lemonade serve on Linux exits 0 and the model is never served)

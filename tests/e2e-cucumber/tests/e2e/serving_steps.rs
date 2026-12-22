@@ -1994,13 +1994,14 @@ const SHORT_NAME_UNDER_TEST: &str = "qwen2.5";
 /// instead of as "the name was not expanded".
 ///
 /// Bounded rather than `run_rocm`: with a runtime in place the serve goes on to
-/// launch a real server after it has printed its plan (`start_managed_service`,
-/// defined in apps/rocm/src/service_launch/start.rs and called from
-/// apps/rocm/src/serve_cmd.rs), and `run_rocm` waits for the pipes to close, which
-/// a supervisor that inherited them keeps open. `run_rocm_bounded`
-/// (tests/e2e-cucumber/tests/e2e.rs) writes to files and kills the child at the
-/// deadline. The server it launched is stopped when the scenario ends
-/// (`stop_managed_services`, in that same file, called from `E2eWorld`'s `Drop`).
+/// launch a real server after it has printed its plan and then waits for that
+/// server to answer (`start_managed_service` in
+/// apps/rocm/src/service_launch/start.rs, called from apps/rocm/src/serve_cmd.rs),
+/// which takes minutes on a cold start and never ends on a stuck serve, while
+/// `run_rocm` has no deadline. `run_rocm_bounded` (tests/e2e-cucumber/tests/e2e.rs)
+/// kills the child at the budget `serve_cli_budget` gives. The server it launched
+/// is stopped when the scenario ends (`stop_managed_services`, in that same file,
+/// called from `E2eWorld`'s `Drop`).
 fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
         world,
@@ -2017,15 +2018,20 @@ fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
 
 #[when("the user serves a model using its short name")]
 async fn user_serves_short_name(world: &mut E2eWorld) {
+    ensure_serve_port_free().await;
     world.serve_runs = Some(vec![serve_short_name(world, "vllm")]);
 }
 
 #[when("the user serves the same short name with different engines")]
 async fn user_serves_multiple_engines(world: &mut E2eWorld) {
-    let runs = ["lemonade", "vllm"]
-        .into_iter()
-        .map(|engine| serve_short_name(world, engine))
-        .collect();
+    // The first serve leaves a real server running, so clear it before the next
+    // launch, the way the other steps that start a server do (`ensure_serve_port_free`
+    // says what a server left on the port and the device does to the next serve).
+    let mut runs = Vec::new();
+    for engine in ["lemonade", "vllm"] {
+        ensure_serve_port_free().await;
+        runs.push(serve_short_name(world, engine));
+    }
     world.serve_runs = Some(runs);
 }
 
