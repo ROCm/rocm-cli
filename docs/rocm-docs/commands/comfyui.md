@@ -37,7 +37,7 @@ launches nothing in that case.
 folder that contains the `models path:` it prints):
 
 - **Deleted and replaced:** the top-level files and folders the installed
-  ComfyUI release shipped, which rocm-cli records when it installs one, plus
+  ComfyUI release shipped, which ROCm CLI records when it installs one, plus
   `__pycache__/`.
 - **Kept:** `models/` (the folder `models-path` prints), `user/` (saved
   workflows and settings), `output/`, `input/`, `custom_nodes/`, `datasets/`
@@ -52,7 +52,7 @@ folder that contains the `models path:` it prints):
 - **Left in place:** anything else, such as `.git/`, a `venv/`, `styles.csv`,
   logs or `temp/`. The reinstall lists these.
 
-An install made before rocm-cli recorded what its release shipped has nothing
+An install made before ROCm CLI recorded what its release shipped has nothing
 to tell release code from your entries. There, the entries with the names the
 new release ships are deleted and replaced instead, including one of yours of
 the same name, and the reinstall lists them under `replaced:`. Everything else
@@ -94,7 +94,7 @@ A reinstall also behaves as follows:
   it.
 - **A record that cannot be read at all.** A `running.json` that cannot be read
   (permission denied, say), or something other than a file at its path, is
-  reported as an error rather than as no record.
+  reported as an error instead of as no record.
 - **Interrupted or stopped part-way.** If a reinstall is interrupted, or stops
   (because a file it must delete or move is in use, say), `start` refuses to
   launch the half-replaced folder. `start`, `status`, the answer to

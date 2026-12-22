@@ -231,7 +231,7 @@ Eleven tools only read:
 - `comfyui`, alone or with `status` or `logs`;
 - `storage`, alone or with `report`;
 - `setup`, alone or with `status`;
-- `remote`, only with `targets`, `doctor`, or `status`.
+- `remote`, only with `targets` or `status`.
 
 Only some of these have a subcommand named `status`: `comfyui`, `setup`, and
 `remote`. The others take the `list`, `logs`, `show`, or `report` form shown
