@@ -26,6 +26,13 @@
 //! that fails every command, and assertions on the sentence naming the failed
 //! step (runtime-40) or on the first cause the error lists (runtime-41),
 //! together with the state the failure leaves behind.
+//!
+//! And those of runtime-42, runtime-43 and runtime-44, the previews that fail on
+//! an untrusted certificate: a recording `uv` that fails on one (runtime-42, and
+//! runtime-43 with the variable an older `uv` reads), and the CLI's own read of
+//! the package index from the loopback HTTPS fixture of `tls_fixture.rs`
+//! (runtime-44), each followed by a second preview run with the variable or file
+//! the failure named.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -1900,15 +1907,6 @@ async fn preview_installed_no_runtime(world: &mut E2eWorld) {
     assert_no_runtime_files(world);
 }
 
-/// The same state claim for a real install that failed before it finished (the
-/// untrusted-certificate scenarios, which stop at the managed Python step): the
-/// install only writes into the runtimes folder once its steps have succeeded,
-/// so a failure at the first one leaves it empty.
-#[then("no runtime was installed")]
-async fn no_runtime_was_installed(world: &mut E2eWorld) {
-    assert_no_runtime_files(world);
-}
-
 fn assert_no_runtime_files(world: &E2eWorld) {
     let runtimes = world.app_paths().data_dir.join("runtimes");
     let files = e2e_cucumber::tree_files::files_under(&runtimes);
@@ -3264,23 +3262,27 @@ const EARLIER_RELEASE_PREVIEW: [&str; 11] = [
 async fn canonical_index_over_untrusted_https(world: &mut E2eWorld) {
     let served = write_canonical_release_index(world);
     let tls_dir = root(world).join("tls-fixture");
-    let mut last_error = String::new();
-    for _ in 0..3 {
-        let port = rocm_core::net::free_loopback_port()
-            .unwrap_or_else(|e| panic!("no free loopback port for the HTTPS server: {e}"));
-        match TlsFixtureServer::start(&tls_dir, &served, port) {
-            Ok(server) => {
-                world.tls_fixture = Some(server);
-                break;
+    // Subprocesses and a readiness poll belong off the executor, which the default
+    // lane shares between many concurrent scenarios. The loops carry their own
+    // deadlines (`READY_TIMEOUT` in `tls_fixture.rs`), so no `timeout` wraps this
+    // and leaks the thread.
+    let server = tokio::task::spawn_blocking(move || {
+        let mut last_error = String::new();
+        for _ in 0..3 {
+            let port = rocm_core::net::free_loopback_port()
+                .unwrap_or_else(|e| panic!("no free loopback port for the HTTPS server: {e}"));
+            match TlsFixtureServer::start(&tls_dir, &served, port) {
+                Ok(server) => return Ok(server),
+                Err(error) => last_error = error,
             }
-            Err(error) => last_error = error,
         }
-    }
-    let base = world
-        .tls_fixture
-        .as_ref()
-        .unwrap_or_else(|| panic!("the HTTPS test server did not start: {last_error}"))
-        .base_url();
+        Err(last_error)
+    })
+    .await
+    .unwrap_or_else(|error| panic!("the HTTPS test server task panicked: {error}"))
+    .unwrap_or_else(|last_error| panic!("the HTTPS test server did not start: {last_error}"));
+    let base = server.base_url();
+    world.tls_fixture = Some(server);
     allow_base_overrides(world);
     world.command_env.push((
         "ROCM_CLI_THEROCK_RELEASE_PIP_BASE",
@@ -3345,7 +3347,8 @@ async fn server_logged_the_refusal(world: &mut E2eWorld) {
         .tls_fixture
         .as_ref()
         .expect("scenario started no HTTPS fixture server")
-        .wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT);
+        .wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT)
+        .await;
     assert_eq!(
         rejections, 1,
         "the CLI's failure was not the CLI refusing the server's certificate"

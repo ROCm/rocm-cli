@@ -67,6 +67,10 @@ impl TlsFixtureServer {
     /// `port` is a candidate the caller found free a moment ago, so a failure to
     /// start can mean it was taken: the caller retries with another.
     ///
+    /// Blocks: it runs subprocesses and polls for readiness, so an async caller
+    /// runs it under `spawn_blocking`, as `build_gzip_tarball` in
+    /// `paced_download.rs` does for `tar`.
+    ///
     /// # Errors
     /// Names the step that failed: `openssl` missing or failing, the server not
     /// starting, or not accepting a connection within [`READY_TIMEOUT`].
@@ -138,14 +142,18 @@ impl TlsFixtureServer {
     /// passes: the server logs an alert a moment after the client that sent it
     /// has given up, so a reader that follows the client at once can be early.
     #[must_use]
-    pub fn wait_for_certificate_rejections(&self, at_least: usize, timeout: Duration) -> usize {
+    pub async fn wait_for_certificate_rejections(
+        &self,
+        at_least: usize,
+        timeout: Duration,
+    ) -> usize {
         let deadline = Instant::now() + timeout;
         loop {
             let seen = self.certificate_rejections();
             if seen >= at_least || Instant::now() >= deadline {
                 return seen;
             }
-            std::thread::sleep(READY_POLL);
+            tokio::time::sleep(READY_POLL).await;
         }
     }
 
@@ -507,7 +515,9 @@ mod tests {
             "a client with no extra certificate read the page"
         );
         assert_eq!(
-            server.wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT),
+            server
+                .wait_for_certificate_rejections(1, REJECTION_LOG_TIMEOUT)
+                .await,
             1,
             "the server never logged the client refusing its certificate"
         );
