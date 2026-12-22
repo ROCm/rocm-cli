@@ -7,9 +7,9 @@
 //! certificate failure (`canonical_wheel_resolution_hint`), and the guidance a
 //! certificate failure of the CLI's own download of `uv` ends with
 //! (`guided_cli_download_failure`). `wheel_resolution_error` wraps the error of
-//! the resolution proper and `headline_index_fetch_failure` the earlier fetch of
-//! the aggregate root, whose guidance `download_text_cached` in `fetch` added;
-//! `wheel` calls both for those two failures. The `uv pip compile` metadata
+//! the resolution proper; `wheel` also puts `wheel_resolution_headline` on the
+//! earlier fetch of the aggregate root with `fetch`'s
+//! `headline_index_fetch_failure`. The `uv pip compile` metadata
 //! failure words its own certificate case in `resolve_published_pip_package_versions`.
 
 use super::super::source::TheRockChannel;
@@ -74,25 +74,6 @@ pub(super) fn wheel_resolution_error(
                 &chain_text,
             ))
         })
-}
-
-/// The fetch made before the resolution above names the same headline for a
-/// certificate failure and is otherwise returned unchanged. The fetch has
-/// already put the guidance last, so the headline goes in front of the whole
-/// text.
-pub(super) fn headline_index_fetch_failure(
-    error: anyhow::Error,
-    channel: TheRockChannel,
-    index_url: &str,
-) -> anyhow::Error {
-    let chain_text = format!("{error:#}");
-    if !reports_untrusted_certificate(&chain_text) {
-        return error;
-    }
-    anyhow::anyhow!(
-        "{}: {chain_text}",
-        wheel_resolution_headline(channel, index_url)
-    )
 }
 
 /// Advice appended to a failed resolution that is not a certificate failure. It
@@ -162,8 +143,6 @@ mod tests {
     }
 
     const INDEX_URL: &str = "https://example.test/simple";
-    const UREQ_CERTIFICATE_TEXT: &str = "failed to GET https://example.test/simple/rocm/: \
-         tls connection init failed: invalid peer certificate: UnknownIssuer";
     const UV_DOWNLOAD_CERTIFICATE_TEXT: &str = "failed to download uv from \
          https://example.test/uv/uv.tar.gz: tls connection init failed: \
          invalid peer certificate: UnknownIssuer";
@@ -314,44 +293,6 @@ mod tests {
                     "No solution found when resolving dependencies"
                 )
             )
-        );
-    }
-
-    #[test]
-    fn the_earlier_index_fetch_gets_the_headline_for_a_certificate_failure_only() {
-        let fetched = format!("{UREQ_CERTIFICATE_TEXT}\n\n{}", rocm_cli_guidance());
-        let headlined = headline_index_fetch_failure(
-            anyhow::anyhow!("{fetched}"),
-            TheRockChannel::Release,
-            INDEX_URL,
-        );
-        let message = format!("{headlined:#}");
-        assert!(
-            message.starts_with("failed to resolve TheRock"),
-            "starts with the headline"
-        );
-        assert!(
-            message.ends_with(&rocm_cli_guidance()),
-            "ends with the CLI guidance"
-        );
-        assert_eq!(
-            message.matches("The ROCm CLI could not verify").count(),
-            1,
-            "the guidance appears once"
-        );
-        assert!(
-            message.contains(UREQ_CERTIFICATE_TEXT),
-            "keeps the fetch failure"
-        );
-
-        let plain = headline_index_fetch_failure(
-            anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/"),
-            TheRockChannel::Release,
-            INDEX_URL,
-        );
-        assert_eq!(
-            format!("{plain:#}"),
-            "HTTP 404 while fetching https://example.test/simple/"
         );
     }
 }

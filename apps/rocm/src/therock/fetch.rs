@@ -427,6 +427,16 @@ fn guide_certificate_failure(error: anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Puts the step an index fetch belongs to in front of its failure, whatever the
+/// failure was, as one message: the update check shows an error with `{error}`,
+/// which prints only the outermost context, and `rocm` prints `{error:?}`, which
+/// puts a context before its cause and indents the cause under it. Flattened,
+/// the cause and, for a certificate failure, the guidance that
+/// `download_text_cached` put last, are in the text every rendering shows.
+pub(super) fn headline_index_fetch_failure(error: anyhow::Error, headline: &str) -> anyhow::Error {
+    anyhow::anyhow!("{headline}: {error:#}")
+}
+
 pub(super) fn download_text_cached(
     paths: &AppPaths,
     cache_key: &str,
@@ -739,6 +749,65 @@ mod tests {
             .context("failed to fetch https://example.test/simple/");
         let before = format!("{error:?}");
         assert_eq!(format!("{:?}", guide_certificate_failure(error)), before);
+    }
+
+    const FETCH_HEADLINE: &str = "failed to read the example catalog";
+
+    /// Every way an error is shown: `{error}` prints the outermost context only,
+    /// `{error:#}` the whole chain on one line, `{error:?}` what `rocm` prints.
+    fn renderings(error: &anyhow::Error) -> [String; 3] {
+        [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ]
+    }
+
+    #[test]
+    fn an_index_fetch_certificate_failure_keeps_the_guidance_last_under_the_headline() {
+        let fetched = format!("{UREQ_CERTIFICATE_TEXT}\n\n{}", rocm_cli_guidance());
+        let error =
+            anyhow::anyhow!("{fetched}").context("failed to fetch https://example.test/simple/");
+        let expected =
+            format!("{FETCH_HEADLINE}: failed to fetch https://example.test/simple/: {fetched}");
+        let headlined = headline_index_fetch_failure(error, FETCH_HEADLINE);
+
+        for shown in renderings(&headlined) {
+            assert_eq!(shown, expected);
+            assert!(
+                shown.ends_with(&rocm_cli_guidance()),
+                "the guidance stays last"
+            );
+            assert_eq!(
+                shown.matches(&rocm_cli_guidance()).count(),
+                1,
+                "the guidance appears once"
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_fetch_failure_that_is_not_a_certificate_one_is_named_and_shows_its_cause_everywhere()
+     {
+        for cause in [
+            "HTTP 404 while fetching https://example.test/simple/",
+            "HTTP request failed for https://example.test/simple/: timed out reading response",
+            "HTTP request failed for https://example.test/simple/: dns error: failed to lookup address information",
+        ] {
+            let error =
+                anyhow::anyhow!(cause).context("failed to fetch https://example.test/simple/");
+            let expected =
+                format!("{FETCH_HEADLINE}: failed to fetch https://example.test/simple/: {cause}");
+            let headlined = headline_index_fetch_failure(error, FETCH_HEADLINE);
+
+            for shown in renderings(&headlined) {
+                assert_eq!(shown, expected);
+                assert!(
+                    !shown.contains("SSL_CERT_FILE"),
+                    "no certificate advice for {cause}"
+                );
+            }
+        }
     }
 
     #[test]

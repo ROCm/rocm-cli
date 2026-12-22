@@ -10,7 +10,7 @@
 //! `therock.rs`, which keeps it with the other keys and roots helpers.
 
 use super::super::family::{family_resolution_hint, resolve_family};
-use super::super::fetch::download_text_cached;
+use super::super::fetch::{download_text_cached, headline_index_fetch_failure};
 use super::super::platform_tarball_token;
 use super::super::source::{
     RuntimeVersionSelector, SourceLayout, TheRockChannel, gate_install_layout, resolve_source,
@@ -42,6 +42,13 @@ pub(in crate::therock) struct TarballArtifact {
 struct TarballIndexFile {
     name: String,
     mtime: f64,
+}
+
+fn tarball_catalog_headline(channel: TheRockChannel, catalog_url: &str) -> String {
+    format!(
+        "failed to read the TheRock {} tarball catalog at {catalog_url}",
+        channel.as_str()
+    )
 }
 
 pub(in crate::therock) fn resolve_tarball_artifact(
@@ -86,7 +93,13 @@ pub(in crate::therock) fn resolve_tarball_artifact_with_timeout(
         &catalog_cache_key,
         &source.tarball_catalog,
         download_timeout_secs,
-    )?
+    )
+    .map_err(|error| {
+        headline_index_fetch_failure(
+            error,
+            &tarball_catalog_headline(channel, &source.tarball_catalog),
+        )
+    })?
     .text;
     let files = parse_tarball_index_html(&html).with_context(|| {
         format!(

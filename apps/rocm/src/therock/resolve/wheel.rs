@@ -34,16 +34,18 @@
 //! filtering by the interpreter's wheel tags), and the PEP 440 order of the
 //! versions found there (`PackageReleaseKey`, `package_release_key`).
 //!
-//! A failed resolution is worded by `wheel_failure` (`wheel_resolution_error`,
-//! `headline_index_fetch_failure`), which this file calls on the fetch of the aggregate root and on the
-//! resolution that follows it.
+//! A failed resolution is worded by `wheel_failure` (`wheel_resolution_error`),
+//! which this file calls on the resolution that follows the fetch of the
+//! aggregate root; that fetch, and the `rocm` listing read ahead of interpreter
+//! selection (`canonical_auto_select_needs_next_python`), get the same headline
+//! from `fetch`'s `headline_index_fetch_failure`.
 //!
 //! Builds on `family`, `fetch`, `process`, `python`, `source` and `version`, and
 //! on `runtime_registry` for `WheelRuntimeComposition`; `slugify`, which keys
 //! the cached listing, stays in `therock.rs` with the other keys helpers.
 
 use super::super::family::resolve_family;
-use super::super::fetch::download_text_cached;
+use super::super::fetch::{download_text_cached, headline_index_fetch_failure};
 use super::super::process::wait_with_output_bounded;
 use super::super::python::WheelCompatibility;
 use super::super::slugify;
@@ -58,9 +60,7 @@ use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
     UvAccess, UvPolicy, VersionResolution, plan_version_resolution, uv_for_compile,
 };
-use super::wheel_failure::{
-    headline_index_fetch_failure, wheel_resolution_error, wheel_resolution_headline,
-};
+use super::wheel_failure::{wheel_resolution_error, wheel_resolution_headline};
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
@@ -820,7 +820,12 @@ fn resolve_pip_runtime_plan(
         SourceLayout::Next => format!("next-wheel-root-{}", channel.as_str()),
     };
     let root_html = download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)
-        .map_err(|error| headline_index_fetch_failure(error, channel, &source.wheel_index))?
+        .map_err(|error| {
+            headline_index_fetch_failure(
+                error,
+                &wheel_resolution_headline(channel, &source.wheel_index),
+            )
+        })?
         .text;
     validate_aggregate_index_layout(&root_html)
         .with_context(|| wheel_resolution_headline(channel, &source.wheel_index))?;
@@ -1424,7 +1429,13 @@ pub(in crate::therock) fn canonical_auto_select_needs_next_python(
     version_selector: Option<&RuntimeVersionSelector>,
 ) -> Result<bool> {
     let source = resolve_source(channel, SourceLayout::Canonical);
-    let rocm_versions = load_simple_index_versions(paths, &source.wheel_index, "rocm", None, None)?;
+    let rocm_versions = load_simple_index_versions(paths, &source.wheel_index, "rocm", None, None)
+        .map_err(|error| {
+            headline_index_fetch_failure(
+                error,
+                &wheel_resolution_headline(channel, &source.wheel_index),
+            )
+        })?;
     Ok(highest_candidate_needs_next_python(
         &rocm_versions,
         channel,

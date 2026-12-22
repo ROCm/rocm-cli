@@ -1063,3 +1063,49 @@ Feature: Runtime configuration
     And the server logged the CLI refusing its certificate
     When the user previews again with SSL_CERT_FILE naming the certificate authority's file
     Then the second preview got past the certificate check and read the package index
+
+  # A failed read of the package index that is not a certificate failure used to
+  # reach the user as the bare transport error, with nothing saying which step
+  # of the install was reading it. It now starts with the sentence every other
+  # failure of that resolution starts with, and keeps the cause after it. The
+  # index is a real loopback server that holds no listing, so the 404 is the
+  # server's own answer and not a string the test wrote.
+  #
+  # The host has no usable Python and a recording `uv`, as in runtime-47, so what
+  # the preview reports about Python does not depend on the machine it runs on;
+  # a preview never runs that `uv`, and `--family` is named, so no GPU is needed.
+  @id:runtime-install-preview-index-not-found-names-the-step
+  Scenario: runtime-48 - A preview whose package index has no listing says which step could not read it
+    Given a release package index that has no listing for any package
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 with no version pin
+    Then the install fails
+    And the failure names the step that read the package index and says the index answered not found
+    And the preview installed no runtime
+
+  # The same for the tarball catalog, whose failed read named no step either. The
+  # catalog's address is one nothing listens on, so the failure is a refused
+  # connection and not an HTTP status: the sentence has to name the step and the
+  # address whatever the cause was.
+  #
+  # Linux only: `--format tarball` is rejected outright on Windows.
+  @id:runtime-install-preview-catalog-unreachable-names-the-step @requires-os:linux
+  Scenario: runtime-49 - A preview whose tarball catalog cannot be reached says which step could not read it
+    Given a release tarball catalog at an address nothing listens on
+    When the user tries to preview a tarball SDK install for arch gfx1200 with no version pin
+    Then the install fails
+    And the failure names the step that read the tarball catalog and the catalog's address
+    And the preview installed no runtime
+
+  # A request pinned into the earlier release stream reads that stream's `rocm`
+  # listing first, ahead of choosing a Python, and that read named no step
+  # either. Same server and same sentence as runtime-48, reached by the other
+  # route.
+  @id:runtime-install-preview-pinned-index-not-found-names-the-step
+  Scenario: runtime-50 - A preview pinned to an earlier release whose package index has no listing says which step could not read it
+    Given a release package index that has no listing for any package
+    And a host with no usable Python and a recording uv
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to an earlier ROCm 7 release, keeping the environment for the next try
+    Then the install fails
+    And the failure names the step that read the package index and says the index answered not found
+    And the preview installed no runtime
