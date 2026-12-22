@@ -762,26 +762,35 @@ folders. Run this command first to see whether a system is ready and what
 By default it prints a short result that fits one screen: whether a GPU and a
 ROCm install were found, the driver state (with what is missing when the driver
 is not ready), and whether ROCm can use the GPU. `--verbose` prints the full
-report instead: every host detail, the runtime state and the engine inventory.
+report instead: every host detail, the runtime state, and the engine inventory.
+
 Both reports end with a `Next step:` line naming the command to run next for
-this machine: `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup
-is not complete; `rocm install sdk` when the GPU is supported by ROCm and no SDK
-is installed; `rocm install sdk --family <arch>` (your GPU's arch) when an SDK for a
-different GPU is installed, so that one is not picked again; `rocm serve <model>` once it is, or for a GPU this
-version does not recognize; and `rocm serve <model> --engine lemonade` for a GPU
-that only the Vulkan backend can use. A command with `<model>` says that it
-stands for a model name, and that `rocm model` lists recommended ones. The line
-is left out when no `rocm` command applies: when no Vulkan
-driver was found, or when the Vulkan driver could not be confirmed.
+this machine:
+
+- `rocm diagnose` when no GPU is detected or, on WSL, the GPU setup is not complete.
+- `rocm install sdk` when the GPU is supported by ROCm and no SDK is installed.
+- `rocm install sdk --family <arch>` (your GPU's arch) when an SDK for a
+  different GPU is installed, so that one is not picked again.
+- `rocm serve <model>` once the SDK is installed, or for a GPU this version does
+  not recognize.
+- `rocm serve <model> --engine lemonade` for a GPU that only the Vulkan backend
+  can use.
+
+A command with `<model>` explains that it stands for a model name and that
+`rocm model` lists recommended ones. The `Next step:` line is omitted when no
+`rocm` command applies (when no Vulkan driver was found, or when the Vulkan
+driver could not be confirmed).
+
 `--json` emits the machine-readable report for diagnosis tooling. `--verbose`
 and `--json` cannot be combined, since the JSON report is always the full one.
 The keys this README names, such as `active_runtime_status` and
-`effective_default_engine`, are in the full report. To check the same machine
-against the catalog of known failure modes,
-before anything has failed or after, run `rocm diagnose` (see
+`effective_default_engine`, are in the full report.
+
+To check the same machine against the catalog of known failure modes, before
+anything has failed or after, run `rocm diagnose` (see
 [Diagnose and fix](#diagnose-and-fix)). `--framework` requires `--json` and
-controls which ML framework the JSON report probes
-for its ROCm build and compiled GPU architectures:
+controls which ML framework the JSON report probes for its ROCm build and
+compiled GPU architectures:
 
 - `auto` (the default) tries PyTorch, then falls back to llama.cpp.
 - `pytorch` or `llama-cpp` probe only that framework.
@@ -916,26 +925,29 @@ closing line names the first cause listed.
   contributed to was cut off.
 
 - `--engine` names the engine the symptom came from (only `vllm` is
-  accepted; it needs `--symptom` or `--symptom-file`). An engine's own error
-  is often a line any program could print, such as a PyTorch out-of-memory
-  error, so the vLLM entries do not claim a bare one: the out-of-memory entry
-  (`fix-16-vllm-oom`) claims only lines that name vLLM, and the GPU memory
-  fault entry (`fix-24-vllm-gpu-memory-fault`) needs the paste to name vLLM
-  somewhere. With `--engine vllm`, the out-of-memory entry takes every
-  non-blank line of the symptom as vLLM's and the GPU memory fault entry stops
-  needing the paste to name vLLM, so the error is matched without editing it.
+  accepted; it needs `--symptom` or `--symptom-file`).
+
+  An engine's own error is often a line any program could print, such as a
+  PyTorch out-of-memory error, so the vLLM entries do not claim a bare one: the
+  out-of-memory entry (`fix-16-vllm-oom`) claims only lines that name vLLM, and
+  the GPU memory fault entry (`fix-24-vllm-gpu-memory-fault`) needs the paste to
+  name vLLM somewhere. With `--engine vllm`, `fix-16-vllm-oom` treats every
+  non-blank line of the symptom as vLLM's and `fix-24-vllm-gpu-memory-fault` no
+  longer requires the paste to name vLLM, so the error is matched without
+  editing it. Writing `vllm` into the symptom text still works too.
+
   The text report opens with a line naming the engine; where no entry on this
   OS reads it (native Windows has no vLLM entry), that line says the flag
-  changed nothing. The `--json`
-  diagnosis records the engine and the symptom, exactly as given once the
-  JSON is decoded (for `--symptom-file`, the text read, minus the one
-  trailing line break), under `provenance`. On the wire `--json` is ASCII:
-  any non-ASCII character in the paste is written as a `\uXXXX` escape, so a
+  changed nothing.
+
+  In `--json`, the diagnosis records the engine and the symptom under
+  `provenance`, exactly as given once decoded (for `--symptom-file`, the text
+  read minus one trailing line break). On the wire `--json` is ASCII: any
+  non-ASCII character in the paste is written as a `\uXXXX` escape, so a
   Windows console shows no mojibake and any JSON parser reads the paste back
-  unchanged. A `--report` never carries either: it names only the cause
-  the diagnosis established, so a pasted log's paths or host names stay out
-  of what you might mail. Writing `vllm` into the symptom text still works
-  too.
+  unchanged. A `--report` never carries either: it names only the cause the
+  diagnosis established, so paths or host names in a pasted log stay out of
+  what you might mail.
 - On Windows, `diagnose` also checks the age of the Visual C++ runtime, not
   only whether it is there. The runtime in `System32` must be 14.40 or newer
   (`fix-21-msvc-redist-outdated`). Programs built with a recent toolset, such
@@ -948,59 +960,66 @@ closing line names the first cause listed.
   and its share of system memory is capped by three settings: the
   `amdgpu.gttsize` kernel parameter, the `ttm.pages_limit` kernel parameter
   (`amdttm.pages_limit` where the out-of-tree `amdgpu-dkms` packages are
-  installed), and the BIOS carve-out. The two kernel parameters are in
-  different units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so
-  a `pages_limit` below `gttsize` x 256 caps the aperture however large
-  `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically and
-  offers both parameters sized to usable RAM (`MemTotal`, which is already net
-  of the carve-out, and is the same figure the kernel derives its own
-  host-memory ceiling from); the carve-out is a firmware setting, so it is
-  given as advice rather than as a command to run. Below about 8 GiB of usable
-  RAM no pair is offered at all, and the plan says which of two reasons
-  applies: below about 6.4 GiB the refusal is forced, because three quarters of
-  that much RAM is arithmetically above the kernel's own ceiling and would be
-  refused; between 6.4 and 8 GiB the share does fit, but by a fraction of a
-  GiB against a ceiling the kernel recomputes from whatever the carve-out and
-  everything else running leave, so declining is a margin judgement and is
-  described as one. The usable-RAM figure is printed to one decimal, because
-  an 8 GiB board commonly reports something like 7.6 GiB after the firmware
-  carve-out and rounding that to "8" would contradict the 8 GiB floor named in
-  the same sentence.
-  `rocm examine --json` shows the values it read as `amdgpu_gttsize_mib`,
-  `ttm_pages_limit` and `system_ram_gib`. The two parameters come from
-  `/proc/cmdline`, the command line this kernel booted with. Both are consumed
-  once at init — the aperture is sized in `amdgpu_ttm_init` and KFD snapshots
-  the page limit in `amdgpu_amdkfd_gpuvm_init_mem_limits` — so the command line
-  is the value in force for each. What it does not show is either parameter set
-  as a module option (`options ttm pages_limit=…`, `options amdgpu gttsize=…`
-  in `/etc/modprobe.d/`): those are in force from module load and never appear
-  there, so a parameter the report calls "not set" may still be in force.
-  `/sys/module/ttm/parameters/pages_limit` (or `/sys/module/amdttm/parameters/`
-  where the out-of-tree driver is installed, the same two spellings as above)
-  and `/sys/module/amdgpu/parameters/gttsize` show the values actually in
-  force, whichever way they were set. The diagnosis says so beside the pair it
-  reports, on every host rather than only where the command line carried one. The same entry reports the kernel's
-  own `SVM mapping failed, exceeds resident system memory limit` line when it
-  is in the recent kernel log; only a bounded window of that log is read, so
-  its absence is reported as "not in the log that was read", never as "this
-  machine has never failed". A log that could not be read at all is a third
-  answer and not the clean one: with `kernel.dmesg_restrict=1` (the default on
-  Debian, Ubuntu and Fedora) an unprivileged run is refused by both
-  `journalctl -k` and `dmesg`, and the report says the log was not read rather
-  than describing a window it never scanned. It names both ways back in,
-  because `sudo` answers only one of them — a container is refused the host's
-  kernel log even when it runs as root, so there the advice is to read the log
-  on the host. Being unable to read it is recorded on its own
-  `kernel_log_unreadable` field rather than as a probe failure, so it never
-  turns `rocm examine`'s `status` to `degraded`: the probe runs on every Linux
-  host, while only this entry reads what it found. It also keys on the driver's
-  other SVM line, `already allocated by SVM`, but weights it lower and words
-  it differently: that one is an address collision with an existing SVM range
-  rather than a refused reservation, so on its own it is corroboration and
-  does not carry the entry to a verdict. On a machine with a discrete AMD GPU
-  alongside the integrated one the report says so: the two kernel parameters
-  are host-wide and the kernel log is matched by text, so nothing it reads can
-  say which GPU the complaint came from.
+  installed), and the BIOS carve-out.
+
+  - **Memory ceilings and RAM floors:** The two kernel parameters use different
+    units — `gttsize` counts MiB, `pages_limit` counts 4 KiB pages — so a
+    `pages_limit` below `gttsize` x 256 caps the aperture however large
+    `gttsize` reads. `rocm diagnose` names that smaller ceiling specifically
+    and offers both parameters sized to usable RAM (`MemTotal`, which is
+    already net of the carve-out and is the same figure the kernel derives its
+    own host-memory ceiling from). Because the carve-out is a firmware setting,
+    it is given as advice rather than a command to run.
+
+    Below about 8 GiB of usable RAM no pair is offered at all, and the plan
+    says which of two reasons applies: below about 6.4 GiB the refusal is
+    forced because three quarters of that RAM is arithmetically above the
+    kernel's own ceiling; between 6.4 and 8 GiB the share fits only by a
+    fraction of a GiB against a ceiling the kernel recomputes from what the
+    carve-out and running workloads leave, so declining is described as a
+    margin judgement. The usable-RAM figure is printed to one decimal, because
+    an 8 GiB board commonly reports around 7.6 GiB after the firmware carve-out
+    and rounding that to "8" would contradict the 8 GiB floor named in the same
+    sentence.
+  - **Where parameter values come from:** `rocm examine --json` shows the values
+    it read as `amdgpu_gttsize_mib`, `ttm_pages_limit`, and `system_ram_gib`.
+    The two parameters come from `/proc/cmdline`, the command line this kernel
+    booted with. Both are consumed once at init — the aperture is sized in
+    `amdgpu_ttm_init` and KFD snapshots the page limit in
+    `amdgpu_amdkfd_gpuvm_init_mem_limits` — so the command line is the value in
+    force for each.
+
+    What `/proc/cmdline` does not show is either parameter set as a module
+    option (`options ttm pages_limit=…`, `options amdgpu gttsize=…` in
+    `/etc/modprobe.d/`): those are in force from module load and never appear
+    there, so a parameter the report calls "not set" may still be in force.
+    `/sys/module/ttm/parameters/pages_limit` (or
+    `/sys/module/amdttm/parameters/` where the out-of-tree driver is installed)
+    and `/sys/module/amdgpu/parameters/gttsize` show the values actually in
+    force, whichever way they were set. The diagnosis notes this beside the
+    pair it reports on every host, not only where the command line carried one.
+  - **Kernel log and SVM checks:** The same entry reports the kernel's
+    `SVM mapping failed, exceeds resident system memory limit` line when it
+    appears in the recent kernel log. Only a bounded window of that log is
+    read, so its absence is reported as "not in the log that was read", never
+    as "this machine has never failed". It also checks for the driver's other
+    SVM line, `already allocated by SVM`, but weights it lower and words it
+    differently: that line indicates an address collision with an existing SVM
+    range rather than a refused reservation, so on its own it is corroboration
+    and does not carry the entry to a verdict.
+
+    An unreadable log is reported separately rather than as a clean scan: with
+    `kernel.dmesg_restrict=1` (the default on Debian, Ubuntu, and Fedora), an
+    unprivileged run is refused by both `journalctl -k` and `dmesg`, and the
+    report says the log was not read. It names both recovery paths — running
+    with `sudo`, or reading the log on the host when running inside a container
+    (which is refused the host's kernel log even as root). Being unable to read
+    the log is recorded in `kernel_log_unreadable` rather than as a probe
+    failure, so it never turns `rocm examine`'s `status` to `degraded`.
+  - **Mixed integrated and discrete GPUs:** On a machine with a discrete AMD
+    GPU alongside the integrated one, the report notes this explicitly: the two
+    kernel parameters are host-wide and the kernel log is matched by text, so
+    nothing it reads can identify which GPU the complaint came from.
 - Where the text report prints a path or version read from the host (a
   finding's evidence, a fix's lines, the `--python` header) or names one in
   the `--python` refusal or the activated-environment note, each non-ASCII
@@ -1016,30 +1035,32 @@ closing line names the first cause listed.
   own, such as the one a ComfyUI install brings: pass its interpreter, or the
   folder holding it (as `bin/python`, `Scripts\python.exe` on Windows, or
   directly). Without it, the active managed runtime's interpreter is read, or
-  else the `python` on `PATH`. An activated environment of your own
-  (`VIRTUAL_ENV`) is never read as a project environment: a note on stderr
-  names the `--python` command for it. Where the path would not paste back
-  as written (outside plain ASCII, or on Windows holding `$`, a backtick, `%`
-  or `"`), the command names the variable instead: `"$VIRTUAL_ENV"`, or on
-  Windows one command with `$env:VIRTUAL_ENV` for PowerShell and one with
-  `"%VIRTUAL_ENV%\."` for `cmd.exe`. (With no managed runtime its
-  interpreter is still the `python` on `PATH`, which is read as such.) An
-  environment the CLI manages, such as the
-  one `rocm engines shell` activates, gets no note. The
-  report then opens with the interpreter it read, that torch's build, and the
-  HIP runtime library torch loaded (`python_environment` in `--json`). `fix-8-wheel-rocm` reports a torch there built for another ROCm
-  release than the system's, as it does for the `python` on `PATH` (not one
-  that loads its own HIP from its Python packages), and also a CPU-only,
-  DirectML or CUDA torch beside an AMD GPU whose detected target ROCm builds
-  for, when no NVIDIA GPU is present (and, with a device-visibility variable
-  set on a host with more than one AMD GPU target, when every one of them has a
-  build, since which GPU torch uses cannot be read). That second case needs the GPU to be
-  detected, which a diagnosis run inside WSL2 does not do. Its notes say to run the
-  reinstall with that environment's interpreter. Nothing in the environment is
-  changed. It cannot be combined with `--distro`, which examines another
-  machine, where this host's Python environment does not apply, or with
-  `--report`: a report records which cause was established, not which
-  environment it was read from.
+  else the `python` on `PATH`. Nothing in the environment is changed.
+
+  - **Activated environments (`VIRTUAL_ENV`):** An activated environment of your
+    own is never read as a project environment automatically; instead, a note on
+    stderr names the `--python` command for it. Where the path would not paste
+    back as written (outside plain ASCII, or on Windows holding `$`, a backtick,
+    `%`, or `"`), the command names the variable instead: `"$VIRTUAL_ENV"`, or
+    on Windows one command with `$env:VIRTUAL_ENV` for PowerShell and one with
+    `"%VIRTUAL_ENV%\."` for `cmd.exe`. (With no managed runtime, its interpreter
+    is still the `python` on `PATH`, which is read as such.) Environments the
+    CLI manages, such as the one `rocm engines shell` activates, get no note.
+  - **What is checked:** The report opens with the interpreter it read, that
+    torch's build, and the HIP runtime library torch loaded
+    (`python_environment` in `--json`). `fix-8-wheel-rocm` reports a torch
+    built for another ROCm release than the system's (unless it loads its own
+    HIP from its Python packages), and also a CPU-only, DirectML, or CUDA torch
+    beside an AMD GPU whose detected target ROCm builds for when no NVIDIA GPU
+    is present (with a device-visibility variable set on a host with multiple
+    AMD GPU targets, every visible target must have a build, since which GPU
+    torch uses cannot be read). That second case requires GPU detection, which a
+    diagnosis run inside WSL2 does not perform. Its notes instruct running the
+    reinstall with that environment's interpreter.
+  - **Flag conflicts:** `--python` cannot be combined with `--distro` (which
+    examines another machine, where this host's Python environment does not
+    apply) or with `--report` (which records the established cause, not which
+    environment it was read from).
 - `--distro` diagnoses a WSL distribution from the Windows host instead of
   this machine (nothing needs to be installed inside the distribution; name
   it only when more than one is installed). Inspecting remotely this way
