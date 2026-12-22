@@ -2628,7 +2628,7 @@ Expected result:
   (`Scripts` on Windows) and run
   `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
   A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
-  environment around it is not recognised ([release-trust.md](release-trust.md)).
+  environment around it is not recognised.
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
