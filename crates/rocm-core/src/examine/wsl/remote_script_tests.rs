@@ -112,8 +112,8 @@ fn a_rocminfo_that_ends_is_read_the_same_with_and_without_a_timeout_command() {
             "echo 'no agents'; exit 1",
             "0",
         ),
-        // `timeout` itself exits 124 when it kills a command, so a `rocminfo` that
-        // ends with that status of its own must not read as one that was killed.
+        // A pin of behaviour, not a guard of the design: the verdict is the line the
+        // inner shell prints, so no exit status of `rocminfo` reaches it, 124 included.
         (
             "exits 124 after a GPU",
             "echo 'Name: gfx1100'; exit 124",

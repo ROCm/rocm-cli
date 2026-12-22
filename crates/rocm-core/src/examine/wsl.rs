@@ -100,9 +100,11 @@ fn host_driver_fields(probe: crate::WslHostDriverProbe) -> (bool, Option<String>
 /// 15 s of its own, well inside that run's limit with room for a distribution that
 /// starts slowly, and `rocmgfx` says whether it finished: `1` or `0` when it did,
 /// `timeout:<seconds>` when it did not, which [`examination_from_remote_answer`]
-/// reads as a run that ran out of time. The verdict is printed by a shell that
-/// `timeout` runs, and never read from `timeout`'s exit status, which is `124` for
-/// a kill and also for a `rocminfo` that exits `124` itself. That shell's pipeline
+/// reads as a run that ran out of time. The verdict is the line printed by a shell
+/// that `timeout` runs, around the `rocminfo | grep` pipeline inside it, and
+/// `timeout`'s own exit status is never read: `rocminfo`'s status does not reach
+/// `timeout` (the shell's status is that of the line it prints), so a verdict
+/// that is missing is the only sign of a run that did not finish. That shell's pipeline
 /// sends `grep`'s output to `/dev/null`, so when `timeout` signals only the shell
 /// and leaves a `rocminfo` and its `grep` running, neither holds the capture open
 /// and the wait ends with the shell. No verdict printed means `rocminfo` did not
