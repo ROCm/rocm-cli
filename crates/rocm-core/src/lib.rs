@@ -325,8 +325,8 @@ pub use vllm_fatal::{
     vllm_fatal_startup_line,
 };
 pub use vllm_oom::{
-    VLLM_OOM_DETECTED_PREFIX, VLLM_OOM_DIAGNOSE_COMMAND, vllm_oom_diagnose_symptom,
-    vllm_oom_display_line,
+    VLLM_OOM_DETECTED_PREFIX, VLLM_OOM_DIAGNOSE_COMMAND, is_rocm_authored_log_line,
+    vllm_oom_diagnose_symptom, vllm_oom_display_line,
 };
 
 /// E2E-only switch that makes `rocm serve`'s managed engine die during startup.
