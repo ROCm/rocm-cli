@@ -8,7 +8,12 @@
 //! pure `*_from` core that takes the resolved override as a parameter, so the
 //! resolution logic is unit-testable without mutating process-global state
 //! (which is `unsafe` under edition 2024 and denied workspace-wide).
+//!
+//! The target-directory and binary-name helpers are gated on the `full` feature:
+//! `xtask-hooks` compiles this file without it (see `hook_commands.rs`), and
+//! there they would be dead code.
 
+#[cfg(feature = "full")]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,11 +46,13 @@ pub fn workspace_root() -> Result<PathBuf> {
 
 /// Active cargo target directory: `CARGO_TARGET_DIR` if set, otherwise
 /// `<root>/target`. A relative override is resolved against `root`.
+#[cfg(feature = "full")]
 pub fn target_dir(root: &Path) -> PathBuf {
     target_dir_from(root, std::env::var_os("CARGO_TARGET_DIR"))
 }
 
 /// Pure core of [`target_dir`]: resolve against an explicit override value.
+#[cfg(feature = "full")]
 fn target_dir_from(root: &Path, cargo_target_dir: Option<OsString>) -> PathBuf {
     match cargo_target_dir {
         Some(dir) => {
@@ -66,6 +73,7 @@ fn target_dir_from(root: &Path, cargo_target_dir: Option<OsString>) -> PathBuf {
 /// `root`). Otherwise it is `<target-dir>/release`, and when `target_triple` is
 /// supplied — as cross-platform release/nightly builds do — the triple segment
 /// is inserted (`<target-dir>/<triple>/release`) to match cargo's layout.
+#[cfg(feature = "full")]
 pub fn release_binary_dir(root: &Path, target_triple: Option<&str>) -> PathBuf {
     release_binary_dir_from(
         root,
@@ -76,6 +84,7 @@ pub fn release_binary_dir(root: &Path, target_triple: Option<&str>) -> PathBuf {
 }
 
 /// Pure core of [`release_binary_dir`]: resolve against explicit override values.
+#[cfg(feature = "full")]
 fn release_binary_dir_from(
     root: &Path,
     target_triple: Option<&str>,
@@ -98,6 +107,7 @@ fn release_binary_dir_from(
 }
 
 /// A binary's platform file name (`rocm` on Unix, `rocm.exe` on Windows).
+#[cfg(feature = "full")]
 pub fn binary_name(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
@@ -105,8 +115,7 @@ pub fn binary_name(name: &str) -> String {
 /// Run `cargo metadata --format-version 1 --locked <extra_args>` and return its
 /// raw stdout, or a descriptive error if the subprocess fails to run or exits
 /// non-zero. Shared by every command that reduces `cargo metadata` to its own
-/// subset of fields ([`crate::affected`], [`crate::crate_edges`],
-/// [`crate::manifest`]), so the subprocess invocation and error handling can't
+/// subset of fields, so the subprocess invocation and error handling can't
 /// drift between them.
 ///
 /// Always passes `--locked` so callers read the committed `Cargo.lock` exactly,

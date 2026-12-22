@@ -374,7 +374,6 @@ mod tests {
             )),
             "{fresh}"
         );
-        // The docs (docs/engine-plugins.md, docs/manual-testing.md) name 24 hours.
         assert_eq!(window_hours, 24, "update the docs that name the window");
 
         let later = failure.skip_notice(at(FAILED_AT + 5 * HOUR + 1));

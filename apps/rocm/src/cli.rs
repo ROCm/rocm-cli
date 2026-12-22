@@ -2934,6 +2934,27 @@ mod tests {
     }
 
     #[test]
+    fn install_sdk_verbose_flag_defaults_off_and_wires_through_when_passed() {
+        for (args, expected) in [
+            (vec!["rocm", "install", "sdk"], false),
+            (vec!["rocm", "install", "sdk", "--verbose"], true),
+            // A preview prints the whole plan either way, so the pair is accepted.
+            (
+                vec!["rocm", "install", "sdk", "--dry-run", "--verbose"],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("install sdk should parse");
+            match cli.command {
+                Some(Command::Install {
+                    target: InstallTarget::Sdk { verbose, .. },
+                }) => assert_eq!(verbose, expected, "{args:?}"),
+                other => panic!("expected an install sdk target, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn t5_bench_load_clap_parse_smoke() {
         // T5: verify BenchCommand::Load parses correctly including comma-separated concurrency.
         let cli = Cli::try_parse_from([

@@ -27,11 +27,11 @@
 //! step (runtime-40) or on the first cause the error lists (runtime-41),
 //! together with the state the failure leaves behind.
 //!
-//! And those of runtime-42, runtime-43 and runtime-44, the previews that fail on
-//! an untrusted certificate: a recording `uv` that fails on one (runtime-42, and
-//! runtime-43 with the variable an older `uv` reads), and the CLI's own read of
+//! And those of runtime-45, runtime-46 and runtime-47, the previews that fail on
+//! an untrusted certificate: a recording `uv` that fails on one (runtime-45, and
+//! runtime-46 with the variable an older `uv` reads), and the CLI's own read of
 //! the package index from the loopback HTTPS fixture of `tls_fixture.rs`
-//! (runtime-44), each followed by a second preview run with the variable or file
+//! (runtime-47), each followed by a second preview run with the variable or file
 //! the failure named.
 
 use std::fmt::Write as _;
@@ -1116,6 +1116,38 @@ async fn preview_unpinned_wheel_install(world: &mut E2eWorld) {
         ],
     )
     .await;
+}
+
+#[when(
+    "the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details"
+)]
+async fn preview_unpinned_wheel_install_asking_for_details(world: &mut E2eWorld) {
+    preview_ok(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            RAW_ARCH,
+            "--verbose",
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[then("the preview is marked as a dry run and claims nothing was installed")]
+async fn preview_claims_nothing_was_installed(world: &mut E2eWorld) {
+    assert_contains(world, "\n  mode: dry-run\n", "the dry-run marker");
+    assert!(
+        !stdout(world).contains("Installed ROCm SDK"),
+        "a preview claimed an install:\n{}",
+        stdout(world)
+    );
 }
 
 /// A release pin below ROCm 10 is the one request that still reads the earlier
@@ -2558,6 +2590,9 @@ async fn user_installs_sdk_from_next_source_auto_detected(world: &mut E2eWorld) 
         "wheel",
         "--version",
         &version,
+        // The Thens read what the install resolved (the source's layout generation,
+        // the device target, the interpreter), which only `--verbose` prints.
+        "--verbose",
     ];
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(world, &args).await;
     assert!(

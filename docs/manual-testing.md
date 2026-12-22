@@ -215,9 +215,16 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
+- A finished install ends with two lines: `Installed ROCm SDK <version> for
+  <family> (now the active runtime).` and an indented ``next step: run `rocm help` ...``.
+  The version and family match the active runtime's row in `rocm runtimes list`,
+  and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
+  printed. With `--verbose` it is printed, and the install still ends with those
+  two lines.
 - `rocm install sdk ... --dry-run` never prompts, whatever the active default
   is: the preview stops before the consent gate. It does refuse what the install
-  would refuse before that gate: see the no-GPU line below.
+  would refuse before that gate: see the no-GPU line below. It prints its whole
+  plan with or without `--verbose`.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -2621,7 +2628,7 @@ Expected result:
   (`Scripts` on Windows) and run
   `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
   A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
-  environment around it is not recognised ([release-trust.md](release-trust.md)).
+  environment around it is not recognised.
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run

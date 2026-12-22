@@ -9,8 +9,7 @@
 //! stale publishable files in the directory.
 //!
 //! Which signing key a run verifies against, and whether it verifies at all, is
-//! decided in [`crate::verify_dist_trust`]. `docs/release-trust.md` describes the
-//! flags and what each guarantees.
+//! decided in [`crate::verify_dist_trust`].
 //!
 //! This is not `cargo xtask release-readiness`, the nightly GO/NO-GO summary in
 //! [`crate::release_readiness`]; the two share only a word.
@@ -1222,9 +1221,9 @@ mod tests {
 
     #[test]
     fn the_key_line_is_written_even_when_verification_then_fails() {
-        // docs/release-trust.md promises the line names the key the run used, and a
-        // failed verification is when that matters most. Written with the messages
-        // that only appear on success, it would be missing from exactly that run.
+        // The line names the key the run used, and a failed verification is when
+        // that matters most. Written with the messages that only appear on success,
+        // it would be missing from exactly that run.
         let dir = gate_dist();
         let key_dir = tempfile::tempdir().expect("scratch");
         let key = key_dir.path().join("present-public-key.pem");
@@ -1385,7 +1384,7 @@ mod tests {
         // `ROCM_CLI_REQUIRE_SIGNATURE: "1"`, and both workflows set
         // `ROCM_CLI_REQUIRE_PRODUCTION_TRUST` for the whole workflow from a
         // repository variable. Dropping either would stop a run with that variable set
-        // from verifying: the consequence docs/release-trust.md spells out.
+        // from verifying.
         let dir = gate_dist();
         let key_dir = tempfile::tempdir().expect("scratch");
         let key = key_dir.path().join("present-public-key.pem");

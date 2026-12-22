@@ -443,8 +443,8 @@ mod tests {
     #[test]
     fn a_key_in_the_environment_alone_turns_nothing_on() {
         // A configured PEM used to trigger verification by itself. That trigger was
-        // removed, and docs/release-trust.md says a run that asks for neither flag
-        // checks neither, so only a run with the PEM set can tell the two apart.
+        // removed: a run that asks for neither flag checks neither, so only a run
+        // with the PEM set can tell the two apart.
         let env = env_of(&[(SIGNING_PUBLIC_KEY_ENV, INLINE_PEM)]);
         assert_eq!(
             resolve_verification(&env, false, false, None).unwrap(),

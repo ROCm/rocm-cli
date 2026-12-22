@@ -16,6 +16,7 @@
 
 use std::time::Duration;
 
+use rocm_dash_core::metrics::Snapshot;
 use rocm_dash_core::protocol::Event;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
@@ -350,6 +351,150 @@ async fn scrape_warning_persists_between_scrape_ticks() {
         );
         checked += 1;
     }
+
+    handle.abort();
+    let _ = handle.await;
+}
+
+/// A "running" managed vLLM service on a port nothing listens on: every scrape
+/// of it fails.
+const DEAD_VLLM_SERVICE: &str = r#"{"service_id":"svc-dead","engine":"vllm","model_ref":"m",
+    "canonical_model_id":"m","host":"127.0.0.1","port":1,"endpoint_url":"http://127.0.0.1:1/v1",
+    "mode":"managed","status":"running","created_at_unix_ms":1}"#;
+
+/// The first snapshot received for which `matches` holds, within
+/// [`FIRST_SNAPSHOT_BOUND`].
+async fn snapshot_where(
+    rx: &mut broadcast::Receiver<Event>,
+    matches: impl Fn(&Snapshot) -> bool + Send + Sync,
+) -> Snapshot {
+    timeout(FIRST_SNAPSHOT_BOUND, async {
+        loop {
+            match rx.recv().await {
+                Ok(Event::Snapshot(snap)) if matches(&snap) => return snap,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("broadcast channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("no matching snapshot within the bound")
+}
+
+/// A scrape warning is replaced when the scrape cadence runs again, not added
+/// to: however many scrapes have failed, the header carries one `vllm scrape:`
+/// line. Pins the reset that sits ahead of the scrape stages in the loop.
+#[tokio::test]
+async fn scrape_warning_is_replaced_by_each_scrape_not_accumulated() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("svc.json"), DEAD_VLLM_SERVICE).unwrap();
+
+    let (tx, mut rx) = broadcast::channel::<Event>(64);
+    let services_dir = dir.path().to_path_buf();
+    let handle = tokio::spawn(async move {
+        let opts = runner::RunnerOptions {
+            services_dir: Some(services_dir),
+            instance_tick: Duration::from_millis(200),
+            ..Default::default()
+        };
+        runner::run_loop(
+            Some(Duration::from_millis(100)),
+            tx,
+            Arc::new(Mutex::new(SnapshotRing::new(32))),
+            Arc::new(Mutex::new(BenchRing::new(4))),
+            None,
+            opts,
+        )
+        .await;
+    });
+
+    let scrape_warnings = |snap: &Snapshot| {
+        snap.warnings
+            .iter()
+            .filter(|w| w.starts_with("vllm scrape:"))
+            .count()
+    };
+    snapshot_where(&mut rx, |snap| scrape_warnings(snap) > 0).await;
+    // A scrape runs on every second tick, so these span several failed scrapes.
+    for _ in 0..12 {
+        let snap = snapshot_where(&mut rx, |_| true).await;
+        assert_eq!(
+            scrape_warnings(&snap),
+            1,
+            "one failing target, one warning line: {:?}",
+            snap.warnings
+        );
+    }
+
+    handle.abort();
+    let _ = handle.await;
+}
+
+/// The header lists warnings in a fixed order: the GPU's first, then the
+/// discovery sources' (Docker, the registry, Lemonade), then the scrapes'. This
+/// pins GPU, then registry, then scrape.
+#[tokio::test]
+async fn warnings_are_listed_gpu_then_registry_then_scrape() {
+    let dir = tempfile::tempdir().unwrap();
+    let services_dir = dir.path().join("services");
+    std::fs::create_dir(&services_dir).unwrap();
+    std::fs::write(services_dir.join("svc.json"), DEAD_VLLM_SERVICE).unwrap();
+
+    let (tx, mut rx) = broadcast::channel::<Event>(64);
+    let runner_dir = services_dir.clone();
+    let handle = tokio::spawn(async move {
+        let opts = runner::RunnerOptions {
+            services_dir: Some(runner_dir),
+            discovery_tick: Duration::from_millis(100),
+            instance_tick: Duration::from_millis(200),
+            // A binary that does not exist, run without the device pre-flight:
+            // detection fails the same way on every host.
+            amd_smi_binary: Some("/nonexistent/amd-smi".into()),
+            amd_smi_skip_device_preflight: true,
+            ..Default::default()
+        };
+        runner::run_loop(
+            Some(Duration::from_millis(100)),
+            tx,
+            Arc::new(Mutex::new(SnapshotRing::new(32))),
+            Arc::new(Mutex::new(BenchRing::new(4))),
+            None,
+            opts,
+        )
+        .await;
+    });
+
+    // The service is discovered and its scrape fails; only then break the
+    // registry, which keeps what is known and so keeps the scrape failing.
+    snapshot_where(&mut rx, |snap| {
+        snap.warnings.iter().any(|w| w.starts_with("vllm scrape:"))
+    })
+    .await;
+    std::fs::remove_dir_all(&services_dir).unwrap();
+    std::fs::write(&services_dir, b"not a directory").unwrap();
+
+    let snap = snapshot_where(&mut rx, |snap| {
+        snap.warnings
+            .iter()
+            .any(|w| w.starts_with("managed registry:"))
+    })
+    .await;
+    let position = |prefix: &str| {
+        snap.warnings
+            .iter()
+            .position(|w| w.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no `{prefix}` warning in {:?}", snap.warnings))
+    };
+    let (gpu, registry, scrape) = (
+        position("amd-smi unavailable"),
+        position("managed registry:"),
+        position("vllm scrape:"),
+    );
+    assert!(
+        gpu < registry && registry < scrape,
+        "expected GPU, registry, scrape in that order: {:?}",
+        snap.warnings
+    );
 
     handle.abort();
     let _ = handle.await;

@@ -175,7 +175,7 @@ mod tests {
     // Stands for `ensure_uv_binary`'s download failing: unlike the index fetches,
     // nothing before `wheel_resolution_error` adds guidance to it. `uv_download_url` in
     // `crates/rocm-core/src/uv.rs` takes no base override, so unlike the index fetch
-    // that scenario runtime-44 stages, only a proxy forwarder could stage this one.
+    // that scenario runtime-47 stages, only a proxy forwarder could stage this one.
     #[test]
     fn a_certificate_failure_of_the_uv_binary_download_ends_with_the_cli_guidance() {
         let error = wheel_resolution_error(
