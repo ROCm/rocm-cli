@@ -4244,10 +4244,15 @@ async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
 /// The inspection succeeded and took less than [`INSPECTION_BUDGET`]; `why` says
 /// what a longer run would mean.
 fn assert_inspection_succeeded_within_budget(world: &E2eWorld, why: &str) {
+    assert_inspection_succeeded_within(world, INSPECTION_BUDGET, why);
+}
+
+/// [`assert_inspection_succeeded_within_budget`] for a budget of its own.
+fn assert_inspection_succeeded_within(world: &E2eWorld, budget: std::time::Duration, why: &str) {
     assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
     let elapsed = world.cli_elapsed.expect("the inspection was not timed");
     assert!(
-        elapsed < INSPECTION_BUDGET,
+        elapsed < budget,
         "the inspection took {elapsed:?}, so {why}"
     );
 }
@@ -4386,6 +4391,125 @@ async fn assert_the_pci_list_shortfall_is_a_note_and_not_a_failure(world: &mut E
         failures.is_empty(),
         "a complete list was graded a failure: {failures:?}"
     );
+}
+
+// ── The package manager's answer about the distribution's ROCm Core package ──
+
+/// An `rpm` that hangs when asked about `rocm-core` and says "not installed" for
+/// any other package. Only that query hangs, so the run does not also wait out the
+/// probe's limit for the runtime package query the examination makes (it exits 1
+/// at once).
+const RPM_THAT_NEVER_ANSWERS_ABOUT_ROCM_CORE: &str = "#!/bin/sh\n\
+    for arg in \"$@\"; do\n\
+    if [ \"$arg\" = rocm-core ]; then exec sleep 120; fi\n\
+    done\n\
+    exit 1\n";
+
+/// An `rpm` that has no ROCm Core package, as `rpm -q` says it: the message on
+/// stdout and exit 1.
+const RPM_WITHOUT_ROCM_CORE: &str = "#!/bin/sh\nfor arg in \"$@\"; do last=$arg; done\necho \"package $last is not installed\"\nexit 1\n";
+
+/// An inspection whose `rpm` hangs asks it about `rocm-core` twice, once for the
+/// examination and once for the summary (`probe_rocm_install` and
+/// `detect_legacy_rocm_summary`), each for the probe's 8 s limit, and the two
+/// reads ran one after the other: it took 16.1 s when measured. That is well under
+/// the stand-in's 120 s sleep, which is what the budget has to tell apart, and over
+/// [`INSPECTION_BUDGET`], which is why this one is its own.
+const RPM_INSPECTION_BUDGET: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// A Fedora-like simulated host root (so no dpkg record answers first) with one
+/// GPU, and `rpm_script` as the `rpm` first on `PATH`.
+fn plant_rpm_machine_with_a_gpu(world: &mut E2eWorld, rpm_script: &str) {
+    plant_os_release(world, "ID=fedora\nVERSION_ID=\"41\"\n");
+    plant_gpu_fixtures(world);
+    put_fake_executables_on_path(world, &[("rpm", rpm_script)]);
+}
+
+#[given(
+    "a Linux machine with an AMD GPU whose rpm never answers when asked about the ROCm Core package"
+)]
+async fn machine_whose_rpm_never_answers_about_rocm_core(world: &mut E2eWorld) {
+    plant_rpm_machine_with_a_gpu(world, RPM_THAT_NEVER_ANSWERS_ABOUT_ROCM_CORE);
+}
+
+#[given("a Linux machine with an AMD GPU whose rpm says the ROCm Core package is not installed")]
+async fn machine_whose_rpm_has_no_rocm_core(world: &mut E2eWorld) {
+    plant_rpm_machine_with_a_gpu(world, RPM_WITHOUT_ROCM_CORE);
+}
+
+/// The `probe_failures` or `notes` entries of the report that start with `rpm`.
+fn rpm_entries(json: &serde_json::Value, key: &str) -> Vec<String> {
+    json.get(key)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|entry| entry.starts_with("rpm"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[then("the inspection succeeds without waiting for rpm to answer")]
+async fn assert_the_inspection_did_not_wait_for_rpm_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within(
+        world,
+        RPM_INSPECTION_BUDGET,
+        "it did not stop `rpm` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then(
+    "the inspection reports that the package query timed out and could not check the distribution's ROCm Core package"
+)]
+async fn assert_the_rpm_timeout_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures = rpm_entries(&json, "probe_failures");
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rpm failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("rpm timed out after ")
+            && failures[0].ends_with("; the distribution's ROCm Core package could not be checked"),
+        "{failures:?}"
+    );
+}
+
+#[then("the inspection's verdict is degraded")]
+async fn assert_the_verdict_is_degraded(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    // The GPU is what lets the verdict be `degraded` rather than `no-amd-gpu`.
+    assert_eq!(
+        json.get("has_amd_gpu").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the planted GPU was not found:\n{json:#}"
+    );
+    assert_eq!(
+        inspection_str(&json, &format!("/{VERDICT_FIELD}")),
+        "degraded",
+        "{json:#}"
+    );
+}
+
+#[then("the inspection reports no distribution package and says nothing about the package query")]
+async fn assert_no_package_and_nothing_said_about_the_query(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
+    let json = parsed_json(world);
+    assert_eq!(
+        json.get("distro_sdk_installed")
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "{json:#}"
+    );
+    for key in ["probe_failures", "notes"] {
+        let entries = rpm_entries(&json, key);
+        assert!(
+            entries.is_empty(),
+            "rpm said something in {key}: {entries:?}"
+        );
+    }
 }
 
 // ── Each GPU keeps the runtime's reading of itself, not another GPU's ──

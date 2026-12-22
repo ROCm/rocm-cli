@@ -355,8 +355,11 @@ pub fn detect_legacy_rocm_summary() -> LegacyRocmSummary {
     // the host.
     // The distribution's own packages leave no `/opt/rocm` for that search to
     // find. The same reading backs the examination, so both reports agree. It is
-    // read whether or not a root was found: the two can be on one machine.
-    summarize_legacy_rocm(discover_rocm_installs(), detect_distro_sdk())
+    // read whether or not a root was found: the two can be on one machine. The
+    // summary reads the SDK found and nothing of how an `rpm` question ended: it
+    // has no place to say that, and a host whose `rpm` hangs reads as having no
+    // package, as it did.
+    summarize_legacy_rocm(discover_rocm_installs(), detect_distro_sdk().sdk)
 }
 
 /// [`detect_legacy_rocm_summary`] given what was found, so the decision can be

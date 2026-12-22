@@ -1644,3 +1644,29 @@ Feature: GPU detection and system inspection
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection succeeds without waiting for rocminfo to answer
     And the inspection reports that rocminfo timed out and does not say that no GPU is visible
+
+  # A distribution's own ROCm Core package is read by asking `rpm`, and a hung
+  # `rpm` used to read as "no such package", so the machine was reported as having
+  # no SDK when it may have one. The stand-in hangs only when asked about
+  # `rocm-core` (it says "not installed" for the runtime package the examination
+  # also asks about). The probe's limit is 8 seconds and the examination and the
+  # summary each ask, so the scenario takes about 16 seconds; no harness hook
+  # shortens that limit, which is why `examine-121` and `examine-122` also run to
+  # it. The planted GPU is what lets the failure grade the verdict `degraded`
+  # rather than `no-amd-gpu`.
+  @id:examine-rpm-that-never-answers-about-rocm-core-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-123 - A package manager that never answers about the ROCm Core package is reported as having timed out
+    Given a Linux machine with an AMD GPU whose rpm never answers when asked about the ROCm Core package
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for rpm to answer
+    And the inspection reports that the package query timed out and could not check the distribution's ROCm Core package
+    And the inspection's verdict is degraded
+
+  # The same machine with an `rpm` that answers at once that it has no such
+  # package: the machine has no distribution SDK, which is an answer and not a
+  # failure, so the report says nothing about the query.
+  @id:examine-rpm-without-the-rocm-core-package-is-not-a-failure @requires-os:linux
+  Scenario: examine-124 - A package manager that has no ROCm Core package is not reported as a failure
+    Given a Linux machine with an AMD GPU whose rpm says the ROCm Core package is not installed
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports no distribution package and says nothing about the package query

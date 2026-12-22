@@ -6,7 +6,7 @@
 //! which live repository files configure it.
 
 use super::Examination;
-use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk};
+use crate::distro_sdk::{DISTRO_PACKAGE_METHOD, DistroSdk, DistroSdkSearch, RpmQueryProblem};
 use crate::probe_exec::{MEDIUM, run, which};
 use crate::rocm_install::RocmInstall;
 use std::path::Path;
@@ -123,16 +123,34 @@ pub(super) fn probe_rocm_install(e: &mut Examination) {
 
 /// The probe's decisions over what the host reported, so a test can supply every
 /// answer that would otherwise come from the machine running it: the root search,
-/// the distribution-SDK package query and the runtime-package query.
+/// the distribution-SDK search and the runtime-package query.
 fn probe_rocm_install_from(
     e: &mut Examination,
     install: Option<RocmInstall>,
-    distro_sdk: Option<DistroSdk>,
+    distro_sdk: DistroSdkSearch,
     runtime_package_method: impl FnOnce() -> Option<&'static str>,
 ) {
-    let distro_sdk = record_install(e, install, distro_sdk);
+    record_package_query_problem(e, distro_sdk.query_problem);
+    let distro_sdk = record_install(e, install, distro_sdk.sdk);
     e.distro_sdk_installed = distro_sdk;
     record_install_method(e, distro_sdk, runtime_package_method);
+}
+
+/// Says in the examination when the `rpm` question did not get a whole answer.
+///
+/// A run that ended without answering is a `probe_failures` entry: the SDK reads
+/// as absent (`distro_sdk_installed` false, and with no root and no repository
+/// marker `rocm_install_method` `none` and no ROCm release in the report) when it
+/// may be there, which is what an entry exists to say. It grades the examination
+/// `degraded` once an AMD GPU is found ([`Examination::compute_status`]), as the
+/// Linux `lspci` and `rocminfo` entries do. A short answer is a note: what `rpm`
+/// printed is used, so the host is not known to be misreported.
+fn record_package_query_problem(e: &mut Examination, problem: Option<RpmQueryProblem>) {
+    match problem {
+        Some(RpmQueryProblem::Unanswered(entry)) => e.probe_failures.push(entry),
+        Some(RpmQueryProblem::MayBeShort(note)) => e.notes.push(note),
+        None => {}
+    }
 }
 
 /// `apt` or `dnf` when the package manager reports `rocm-hip-runtime` installed.
@@ -439,15 +457,85 @@ mod tests {
     fn a_package_with_an_unreadable_version_is_still_recorded_as_installed() {
         let mut e = Examination::default();
 
-        probe_rocm_install_from(&mut e, None, Some(package(None)), || None);
+        probe_rocm_install_from(&mut e, None, found(package(None)), || None);
 
         assert!(e.distro_sdk_installed);
         assert_eq!(e.rocm_version, "");
         assert_eq!(e.rocm_path, "");
 
         let mut e = Examination::default();
-        probe_rocm_install_from(&mut e, None, None, || None);
+        probe_rocm_install_from(&mut e, None, DistroSdkSearch::default(), || None);
         assert!(!e.distro_sdk_installed);
+    }
+
+    fn found(sdk: DistroSdk) -> DistroSdkSearch {
+        DistroSdkSearch {
+            sdk: Some(sdk),
+            query_problem: None,
+        }
+    }
+
+    /// A Linux host with an AMD GPU, which is where a `probe_failures` entry
+    /// changes the status.
+    fn linux_host_with_an_amd_gpu() -> Examination {
+        Examination {
+            os_family: "linux".to_owned(),
+            has_amd_gpu: true,
+            ..Examination::default()
+        }
+    }
+
+    const TIMED_OUT: &str =
+        "rpm timed out after 8 s; the distribution's ROCm Core package could not be checked";
+    const MAY_BE_SHORT: &str = "rpm output may be incomplete (output was still arriving when the wait ended); the answer about the distribution's ROCm Core package may be incomplete";
+
+    /// The rows of the package-query state matrix as the examination records
+    /// them. Timed out: an entry, because the SDK reads as absent and may not be,
+    /// so an AMD host is `degraded`.
+    #[test]
+    fn a_package_query_that_did_not_answer_is_a_failure_and_degrades_an_amd_host() {
+        let mut e = linux_host_with_an_amd_gpu();
+        let search = DistroSdkSearch {
+            sdk: None,
+            query_problem: Some(RpmQueryProblem::Unanswered(TIMED_OUT.to_owned())),
+        };
+
+        probe_rocm_install_from(&mut e, None, search, || None);
+
+        assert_eq!(e.probe_failures, [TIMED_OUT]);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(!e.distro_sdk_installed);
+        assert_eq!(e.compute_status(), "degraded");
+    }
+
+    /// Short: a note, because what `rpm` printed is used and the host is not
+    /// known to be misreported, so the status stays `ok`.
+    #[test]
+    fn a_package_query_that_may_be_short_is_a_note_and_leaves_the_status_alone() {
+        let mut e = linux_host_with_an_amd_gpu();
+        let search = DistroSdkSearch {
+            sdk: Some(package(Some("7.1.1"))),
+            query_problem: Some(RpmQueryProblem::MayBeShort(MAY_BE_SHORT.to_owned())),
+        };
+
+        probe_rocm_install_from(&mut e, None, search, || None);
+
+        assert_eq!(e.notes, [MAY_BE_SHORT]);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.distro_sdk_installed, "the package it printed is used");
+        assert_eq!(e.compute_status(), "ok");
+    }
+
+    /// Not installed (no `rpm`, or a package it does not have): nothing is said.
+    #[test]
+    fn a_package_query_with_no_problem_records_nothing() {
+        let mut e = linux_host_with_an_amd_gpu();
+
+        probe_rocm_install_from(&mut e, None, DistroSdkSearch::default(), || None);
+
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(e.compute_status(), "ok");
     }
 
     #[test]
@@ -492,7 +580,7 @@ mod tests {
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
         // No rpm database either: a runner's own `rocm-core` is not the simulated
         // host's.
-        let sdk = crate::distro_sdk::detect_distro_sdk_with(|| None);
+        let sdk = crate::distro_sdk::detect_distro_sdk_with(crate::distro_sdk::RpmAnswer::default);
         probe_rocm_install_from(&mut e, None, sdk, || None);
         e
     }

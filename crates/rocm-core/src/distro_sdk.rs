@@ -31,8 +31,14 @@
 //! examination `rocm diagnose` reasons over, and by `rocm version`, so they cannot
 //! disagree about whether an SDK is there. It only reports; nothing here installs or changes a
 //! package.
+//!
+//! The detector also says when its `rpm` question did not get an answer, so a
+//! reader that has a place for that can use it: the examination records it, and the
+//! summary, which has none, reads only the SDK found. A package `rpm` does not have
+//! is not a problem of that kind; a run that ended without saying is.
 
-use crate::probe_exec::{MEDIUM, run, which};
+use crate::command_capture::{CommandCapture, CommandOutcome};
+use crate::probe_exec::{MEDIUM, ended_phrase, run, which};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -77,14 +83,66 @@ impl DistroSdk {
     }
 }
 
-/// The ROCm Core SDK this host's distribution installed, if any.
+/// What a search for the distribution's SDK found, and how the `rpm` question it
+/// may have asked ended.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DistroSdkSearch {
+    /// The SDK the distribution installed, if the search found one.
+    pub(crate) sdk: Option<DistroSdk>,
+    /// Set when `rpm` was asked and its run ended without an answer (a timeout, a
+    /// failed wait or a signal), or exited `0` with output that may be short
+    /// (`rpm_answer_from` decides). Not set for a host with no `rpm`, a package
+    /// `rpm` does not have, any other non-zero exit, or a program that could not be
+    /// started.
+    pub(crate) query_problem: Option<RpmQueryProblem>,
+}
+
+/// How an `rpm` run that was asked about the ROCm Core package fell short, in the
+/// words the examination records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RpmQueryProblem {
+    /// `rpm` ended without saying whether the package is installed: it timed out,
+    /// could not be waited for, or was killed by a signal. An SDK that is there
+    /// reads as absent.
+    Unanswered(String),
+    /// `rpm` exited `0` while output was still arriving or a pipe failed to read.
+    /// What it printed is used, and the answer may be short.
+    MayBeShort(String),
+}
+
+/// What asking `rpm` about the ROCm Core package came back with.
+#[derive(Debug, Default)]
+pub(crate) struct RpmAnswer {
+    /// What `rpm` printed, when it exited `0`. `None` where there is no `rpm`, and
+    /// where it does not have the package (it exits `1`).
+    output: Option<String>,
+    /// How the run fell short, `None` when it gave an answer or the host has no
+    /// `rpm`.
+    problem: Option<RpmQueryProblem>,
+}
+
+// Only the tests that plant a simulated host root build one by hand, and every one
+// of them is gated on this same feature, so this item needs no narrower gate.
+#[cfg(all(test, feature = "e2e-test-hooks"))]
+impl RpmAnswer {
+    /// An `rpm` that exited `0` having printed `text`.
+    pub(crate) fn printed(text: &str) -> Self {
+        Self {
+            output: Some(text.to_owned()),
+            problem: None,
+        }
+    }
+}
+
+/// The ROCm Core SDK this host's distribution installed, if any, with how the
+/// `rpm` question ended.
 ///
 /// The dpkg record is read through [`crate::host_path`], so a simulated host root
 /// carries it; `rpm` is asked, because its database is not a file to read, and it
 /// names the package's vendor, so AMD's own `rocm-core` is not taken for the
 /// distribution's. Debian family first: a host with both has `rpm` only as a
 /// tool, and `dpkg` is its package manager.
-pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
+pub(crate) fn detect_distro_sdk() -> DistroSdkSearch {
     detect_distro_sdk_on(cfg!(target_os = "linux"), query_rpm)
 }
 
@@ -93,45 +151,86 @@ pub(crate) fn detect_distro_sdk() -> Option<DistroSdk> {
 /// MSYS, is not a distribution's ROCm.
 pub(crate) fn detect_distro_sdk_on(
     is_linux: bool,
-    rpm_query: impl FnOnce() -> Option<String>,
-) -> Option<DistroSdk> {
+    rpm_query: impl FnOnce() -> RpmAnswer,
+) -> DistroSdkSearch {
     if !is_linux {
-        return None;
+        return DistroSdkSearch::default();
     }
     detect_distro_sdk_with(rpm_query)
 }
 
 /// [`detect_distro_sdk`] with the `rpm` answer supplied, so a test can say what the
 /// host's rpm database holds instead of asking the machine running it.
-pub(crate) fn detect_distro_sdk_with(
-    rpm_query: impl FnOnce() -> Option<String>,
-) -> Option<DistroSdk> {
+pub(crate) fn detect_distro_sdk_with(rpm_query: impl FnOnce() -> RpmAnswer) -> DistroSdkSearch {
     if let Ok(status) = std::fs::read_to_string(crate::host_path(DPKG_STATUS))
         && let Some(sdk) = from_dpkg_status(&status)
     {
-        return Some(sdk);
+        return DistroSdkSearch {
+            sdk: Some(sdk),
+            query_problem: None,
+        };
     }
-    from_rpm_query(&rpm_query()?)
+    let answer = rpm_query();
+    DistroSdkSearch {
+        sdk: answer.output.as_deref().and_then(from_rpm_query),
+        query_problem: answer.problem,
+    }
 }
 
-/// What `rpm` prints for the ROCm Core package, or `None` where there is no `rpm`
-/// or it does not have the package.
-fn query_rpm() -> Option<String> {
+/// What `rpm` says about the ROCm Core package.
+fn query_rpm() -> RpmAnswer {
     query_rpm_with("rpm", MEDIUM)
 }
 
 /// [`query_rpm`] with the program and its limit passed in, so a test runs a
 /// stand-in program and a limit it can wait out.
-fn query_rpm_with(program: &str, timeout: Duration) -> Option<String> {
+fn query_rpm_with(program: &str, timeout: Duration) -> RpmAnswer {
     if !which(program) {
-        return None;
+        return RpmAnswer::default();
     }
     let capture = run(
         program,
         &["-q", "--qf", RPM_QUERY_FORMAT, RPM_ROCM_CORE],
         timeout,
     );
-    capture.succeeded().then_some(capture.stdout)
+    rpm_answer_from(capture, timeout)
+}
+
+/// Fold one finished `rpm` run into an answer, split from the process launch so a
+/// test can hand it an ending the real executor cannot be made to produce on
+/// demand.
+///
+/// A run that ended without saying whether the package is installed (a timeout, a
+/// wait that failed, a signal) is a problem, because the host would otherwise read
+/// as having no SDK. A run that exited non-zero is not: `rpm -q` exits `1` for a
+/// package it does not have, and no other code is told apart from it here. A
+/// program that could not be started is not one either: it was found on `PATH` and
+/// is a file that cannot be run, which has always read as no `rpm`.
+fn rpm_answer_from(capture: CommandCapture, timeout: Duration) -> RpmAnswer {
+    if capture.succeeded() {
+        let problem = capture.incomplete_output_note().map(|why| {
+            RpmQueryProblem::MayBeShort(format!(
+                "rpm output may be incomplete ({why}); \
+                 the answer about the distribution's ROCm Core package may be incomplete"
+            ))
+        });
+        return RpmAnswer {
+            output: Some(capture.stdout),
+            problem,
+        };
+    }
+    let unanswered =
+        capture.outcome.ran_out_of_time() || matches!(capture.outcome, CommandOutcome::Signaled(_));
+    let problem = unanswered.then(|| {
+        RpmQueryProblem::Unanswered(format!(
+            "{}; the distribution's ROCm Core package could not be checked",
+            ended_phrase("rpm", capture.outcome, timeout)
+        ))
+    });
+    RpmAnswer {
+        output: None,
+        problem,
+    }
 }
 
 /// The SDK named by the text of a dpkg `status` file.
@@ -367,11 +466,15 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
 
-        let sdk = detect_distro_sdk_with(|| Some("rocm-core 7.1.1 Fedora Project\n".to_owned()))
+        let sdk = detect_distro_sdk_with(|| RpmAnswer::printed("rocm-core 7.1.1 Fedora Project\n"))
+            .sdk
             .expect("the rpm answer's SDK");
         assert_eq!(sdk.package_manager, "rpm");
         assert_eq!(sdk.version.as_deref(), Some("7.1.1"));
-        assert_eq!(detect_distro_sdk_with(|| None), None);
+        assert_eq!(
+            detect_distro_sdk_with(RpmAnswer::default),
+            DistroSdkSearch::default()
+        );
     }
 
     /// The detector reads the dpkg record under a simulated host root, not the
@@ -395,7 +498,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-        let sdk = detect_distro_sdk().expect("the simulated host's SDK");
+        let sdk = detect_distro_sdk().sdk.expect("the simulated host's SDK");
 
         assert_eq!(sdk.package, "librocm-core1");
         assert_eq!(sdk.version.as_deref(), Some("7.1.0"));
@@ -421,10 +524,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
-        let rpm = || Some("rocm-core 7.1.1 Fedora Project\n".to_owned());
+        let rpm = || RpmAnswer::printed("rocm-core 7.1.1 Fedora Project\n");
 
-        assert_eq!(detect_distro_sdk_on(false, rpm), None);
-        assert!(detect_distro_sdk_on(true, rpm).is_some());
+        assert_eq!(detect_distro_sdk_on(false, rpm), DistroSdkSearch::default());
+        assert!(detect_distro_sdk_on(true, rpm).sdk.is_some());
     }
 }
 
@@ -440,51 +543,169 @@ mod rpm_query_outcome_tests {
     const ANSWER: &str = "rocm-core 7.1.1 Fedora Project";
     const LIMIT: Duration = Duration::from_secs(1);
 
-    fn query(ending: &Ending, text: &str) -> Option<String> {
+    fn query(ending: &Ending, text: &str) -> RpmAnswer {
         let (_dir, program) = plant(ending, text);
         query_rpm_with(&program, LIMIT)
     }
 
-    #[test]
-    fn an_rpm_that_is_not_installed_answers_nothing() {
-        assert_eq!(query(&Ending::Missing, ""), None);
+    /// An answer that carries no output and no problem: where the SDK reads as
+    /// absent and nothing is said about it.
+    fn assert_quiet_and_empty(answer: &RpmAnswer) {
+        assert_eq!(answer.output, None);
+        assert_eq!(answer.problem, None);
     }
 
     #[test]
-    fn a_package_rpm_does_not_have_answers_nothing() {
+    fn an_rpm_that_is_not_installed_is_quiet() {
+        assert_quiet_and_empty(&query(&Ending::Missing, ""));
+    }
+
+    #[test]
+    fn a_package_rpm_does_not_have_is_quiet() {
         // `rpm -q` of a package that is absent prints this and exits 1.
         let text = "package rocm-core is not installed";
-        assert_eq!(query(&Ending::PrintsThenExits(1), text), None);
+        assert_quiet_and_empty(&query(&Ending::PrintsThenExits(1), text));
     }
 
     #[test]
-    fn an_rpm_that_exits_non_zero_answers_nothing() {
-        assert_eq!(query(&Ending::PrintsThenExits(3), ANSWER), None);
+    fn an_rpm_that_exits_non_zero_is_quiet() {
+        assert_quiet_and_empty(&query(&Ending::PrintsThenExits(3), ANSWER));
     }
 
     #[test]
-    fn an_rpm_that_times_out_answers_nothing_even_after_printing() {
-        assert_eq!(query(&Ending::PrintsThenHangs, ANSWER), None);
-    }
-
-    #[test]
-    fn an_rpm_killed_by_a_signal_answers_nothing() {
-        assert_eq!(query(&Ending::Killed, ANSWER), None);
-    }
-
-    #[test]
-    fn an_rpm_that_exits_zero_answers_what_it_printed() {
+    fn an_rpm_that_times_out_says_so_and_does_not_answer_even_after_printing() {
+        let answer = query(&Ending::PrintsThenHangs, ANSWER);
+        assert_eq!(answer.output, None);
         assert_eq!(
-            query(&Ending::PrintsThenExits(0), ANSWER).as_deref(),
-            Some("rocm-core 7.1.1 Fedora Project\n")
+            answer.problem,
+            Some(RpmQueryProblem::Unanswered(
+                "rpm timed out after 1 s; the distribution's ROCm Core package could not be checked"
+                    .to_owned()
+            ))
         );
     }
 
     #[test]
-    fn an_rpm_that_exits_zero_with_a_writer_left_behind_answers_what_arrived() {
+    fn an_rpm_killed_by_a_signal_says_so() {
+        let answer = query(&Ending::Killed, ANSWER);
+        assert_eq!(answer.output, None);
         assert_eq!(
-            query(&Ending::PrintsThenExitsLeavingAWriter, ANSWER).as_deref(),
+            answer.problem,
+            Some(RpmQueryProblem::Unanswered(
+                "rpm was killed by a signal; the distribution's ROCm Core package could not be checked"
+                    .to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_rpm_whose_wait_failed_says_so() {
+        let mut capture =
+            CommandCapture::from_text(vec!["rpm".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::WaitFailed;
+        let answer = rpm_answer_from(capture, LIMIT);
+        assert_eq!(answer.output, None);
+        assert_eq!(
+            answer.problem,
+            Some(RpmQueryProblem::Unanswered(
+                "rpm could not be waited for; the distribution's ROCm Core package could not be checked"
+                    .to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_rpm_that_could_not_be_started_is_quiet() {
+        // It was found on `PATH`, so this is a file that cannot be run: the same
+        // as no `rpm`, which it has always read as.
+        let mut capture =
+            CommandCapture::from_text(vec!["rpm".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::SpawnFailed(std::io::ErrorKind::PermissionDenied);
+        assert_quiet_and_empty(&rpm_answer_from(capture, LIMIT));
+    }
+
+    #[test]
+    fn an_rpm_that_exits_zero_answers_what_it_printed_with_no_problem() {
+        let answer = query(&Ending::PrintsThenExits(0), ANSWER);
+        assert_eq!(
+            answer.output.as_deref(),
             Some("rocm-core 7.1.1 Fedora Project\n")
         );
+        assert_eq!(answer.problem, None);
+    }
+
+    #[test]
+    fn an_rpm_that_exits_zero_with_a_writer_left_behind_answers_and_notes_the_shortfall() {
+        let answer = query(&Ending::PrintsThenExitsLeavingAWriter, ANSWER);
+        assert_eq!(
+            answer.output.as_deref(),
+            Some("rocm-core 7.1.1 Fedora Project\n")
+        );
+        let Some(RpmQueryProblem::MayBeShort(note)) = answer.problem else {
+            panic!("expected a note, got {:?}", answer.problem);
+        };
+        assert!(
+            note.starts_with("rpm output may be incomplete (")
+                && note.contains("still arriving")
+                && note.ends_with(
+                    "the answer about the distribution's ROCm Core package may be incomplete"
+                ),
+            "{note}"
+        );
+    }
+
+    /// The detector's two answers for a host with no dpkg record whose `rpm`
+    /// hangs: no SDK, and the reason that may be wrong. The summary reads the
+    /// first and the examination both.
+    #[cfg(feature = "e2e-test-hooks")]
+    #[test]
+    fn a_timed_out_rpm_gives_no_sdk_and_a_problem_where_dpkg_names_none() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        let (_dir, program) = plant(&Ending::PrintsThenHangs, ANSWER);
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+
+        let search = detect_distro_sdk_with(|| query_rpm_with(&program, LIMIT));
+
+        assert_eq!(search.sdk, None);
+        assert!(
+            matches!(&search.query_problem, Some(RpmQueryProblem::Unanswered(why)) if why.starts_with("rpm timed out after 1 s")),
+            "{:?}",
+            search.query_problem
+        );
+    }
+
+    /// A dpkg record settles it before `rpm` is asked, so a hung `rpm` is neither
+    /// waited for nor reported.
+    #[cfg(feature = "e2e-test-hooks")]
+    #[test]
+    fn a_dpkg_record_is_found_without_asking_rpm() {
+        use crate::hardware_root::{HOST_ROOT_TEST_LOCK, TEST_HOST_ROOT_ENV};
+        use crate::test_env::RestoredEnvVar;
+
+        let root = tempfile::tempdir().expect("create host root");
+        std::fs::create_dir_all(root.path().join("var/lib/dpkg")).expect("create dpkg dir");
+        std::fs::write(
+            root.path().join("var/lib/dpkg/status"),
+            "Package: librocm-core1\nStatus: install ok installed\nVersion: 7.1.0-0ubuntu1\n\n",
+        )
+        .expect("write dpkg status");
+        let _guard = HOST_ROOT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _root = RestoredEnvVar::set(TEST_HOST_ROOT_ENV, root.path());
+
+        let search = detect_distro_sdk_with(|| panic!("rpm was asked although dpkg named the SDK"));
+
+        assert_eq!(
+            search.sdk.map(|sdk| sdk.package),
+            Some("librocm-core1".to_owned())
+        );
+        assert_eq!(search.query_problem, None);
     }
 }
