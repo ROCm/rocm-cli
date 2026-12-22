@@ -365,4 +365,5 @@ Feature: Stopping a managed service
     Given a managed service that is running
     When the user stops it with --yes
     Then the CLI reports the service as stopped
+    And the service record on disk is marked stopped
     And the service's log notes that rocm requested the stop

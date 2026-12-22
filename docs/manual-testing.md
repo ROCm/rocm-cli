@@ -1933,7 +1933,8 @@ rocm serve <model> --verbose
 
 Kill the engine from a second shell while the first is still streaming — on
 Windows, end the `rocm` child running `__engine-serve-http` in Task Manager; on
-Linux, `kill -9` that same pid (`rocm services list --all` names it).
+Linux, `kill -9` the `supervisor_pid` that `rocm services list --all --json`
+reports for the service (the text listing prints no pid).
 
 Expected result:
 
@@ -1945,12 +1946,12 @@ Expected result:
   also kills the one that would write a `rocm:` note on how the server ended, so
   there is none here.
 
-To see that note, kill the vLLM server itself, the child of that process, after
-it has reported ready (on Linux `pgrep -P <pid>` lists the children of the pid
-`rocm services list --all` names; on Windows, Task Manager shows the process
-tree). The log then ends with a line like `rocm: vLLM server
-(pid <pid>) ended <n>s after it reported ready: signal: 9 (SIGKILL)`, and the
-record is `failed`. Only vLLM writes it.
+To see that note, serve with `--engine vllm` (Linux or WSL) and kill the vLLM
+server itself, the child of that process, after it has reported ready. On Linux
+that is the `engine_pid` that `rocm services list --all --json` reports for the
+service. The log then ends with a line like `rocm: vLLM server (pid <pid>) ended
+<n>s after it reported ready: signal: 9 (SIGKILL)`, and the record is `failed`.
+Only vLLM writes it.
 
 Then repeat, but stop it deliberately from the second shell with `rocm services
 stop <service-id>` instead of killing it. That is the control: the attached
