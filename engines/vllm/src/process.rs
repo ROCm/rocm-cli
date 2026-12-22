@@ -461,15 +461,7 @@ fn vllm_bind_options_evidence_within(runtime: &VllmRuntime, timeout: Duration) -
     let Some(python) = runtime.python_executable.as_ref() else {
         return "no python interpreter is recorded for this vLLM runtime".to_owned();
     };
-    let python = absolute_probe_python(python);
-    let mut command = ProcessCommand::new(&python);
-    command.arg("-c").arg(VLLM_BIND_OPTIONS_SCRIPT);
-    // As the extension probe does: not the working directory, which `-c` would
-    // put first on `sys.path`, and no `__pycache__` written.
-    if let Some(dir) = python.parent().filter(|dir| dir.is_dir()) {
-        command.current_dir(dir);
-    }
-    command.env("PYTHONDONTWRITEBYTECODE", "1");
+    let command = probe_command(python, VLLM_BIND_OPTIONS_SCRIPT);
     match rocm_core::process::run_with_timeout(command, timeout, "vLLM bind options probe") {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -859,18 +851,10 @@ fn extension_import_problem_within(
     timeout: Duration,
     env: ProbeEnv,
 ) -> Option<String> {
-    let python = absolute_probe_python(runtime.python_executable.as_ref()?);
-    let mut command = ProcessCommand::new(&python);
-    command.arg("-c").arg(VLLM_EXTENSION_PROBE_SCRIPT);
-    // `python -c` puts the working directory first on `sys.path`, which the
-    // `vllm serve` launcher does not: run from a vLLM source checkout, or any
-    // directory holding a `torch/` or `vllm/`, the probe would import that
-    // instead of the install. The interpreter's own directory holds no packages.
-    if let Some(dir) = python.parent().filter(|dir| dir.is_dir()) {
-        command.current_dir(dir);
-    }
-    // Python writes `__pycache__` for what it imports unless told not to.
-    command.env("PYTHONDONTWRITEBYTECODE", "1");
+    let mut command = probe_command(
+        runtime.python_executable.as_ref()?,
+        VLLM_EXTENSION_PROBE_SCRIPT,
+    );
     match env {
         ProbeEnv::ReadOnly => apply_therock_env_read_only(&mut command, runtime),
         ProbeEnv::Launch => apply_therock_env(&mut command, runtime),
@@ -880,6 +864,25 @@ fn extension_import_problem_within(
         .ok()
         .filter(|output| output.status.success())?;
     extension_import_problem_from_probe(&String::from_utf8_lossy(&output.stdout), runtime)
+}
+
+/// A command that runs `script` with the runtime's interpreter, as both probes of
+/// the installed vLLM need it.
+///
+/// `python -c` puts the working directory first on `sys.path`, which the
+/// `vllm serve` launcher does not: run from a vLLM source checkout, or any
+/// directory holding a `torch/` or `vllm/`, a probe would import that instead of
+/// the install. The interpreter's own directory holds no packages, so the command
+/// runs there. Python writes `__pycache__` for what it imports unless told not to.
+fn probe_command(python: &Path, script: &str) -> ProcessCommand {
+    let python = absolute_probe_python(python);
+    let mut command = ProcessCommand::new(&python);
+    command.arg("-c").arg(script);
+    if let Some(dir) = python.parent().filter(|dir| dir.is_dir()) {
+        command.current_dir(dir);
+    }
+    command.env("PYTHONDONTWRITEBYTECODE", "1");
+    command
 }
 
 /// The interpreter as an absolute path. The probe runs from the interpreter's
