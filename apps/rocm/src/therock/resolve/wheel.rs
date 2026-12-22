@@ -58,7 +58,9 @@ use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
     UvAccess, UvPolicy, VersionResolution, plan_version_resolution, uv_for_compile,
 };
-use super::wheel_failure::{headline_index_fetch_failure, wheel_resolution_error};
+use super::wheel_failure::{
+    headline_index_fetch_failure, wheel_resolution_error, wheel_resolution_headline,
+};
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
@@ -820,13 +822,8 @@ fn resolve_pip_runtime_plan(
     let root_html = download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)
         .map_err(|error| headline_index_fetch_failure(error, channel, &source.wheel_index))?
         .text;
-    validate_aggregate_index_layout(&root_html).with_context(|| {
-        format!(
-            "failed to resolve TheRock {} wheel runtime from canonical source {}",
-            channel.as_str(),
-            source.wheel_index
-        )
-    })?;
+    validate_aggregate_index_layout(&root_html)
+        .with_context(|| wheel_resolution_headline(channel, &source.wheel_index))?;
     let published_device_targets = parse_aggregate_device_targets(&root_html);
     // The canonical stream validates against what this host reports, exactly as
     // before. The next layout is reachable only through an explicit pin that

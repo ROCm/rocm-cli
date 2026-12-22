@@ -18,7 +18,7 @@ use rocm_core::{
     runtime_is_windows, with_untrusted_certificate_guidance,
 };
 
-fn wheel_resolution_headline(channel: TheRockChannel, index_url: &str) -> String {
+pub(super) fn wheel_resolution_headline(channel: TheRockChannel, index_url: &str) -> String {
     format!(
         "failed to resolve TheRock {} wheel runtime from canonical source {index_url}",
         channel.as_str()
@@ -244,6 +244,57 @@ mod tests {
             "the CLI guidance is not added"
         );
         assert!(message.contains("UV_SYSTEM_CERTS"), "keeps the uv guidance");
+    }
+
+    // A per-package listing (`load_simple_index_versions` in `wheel.rs`) is
+    // fetched by `download_text_cached`, which puts the CLI guidance last, and its
+    // error reaches `wheel_resolution_error` with no context added on the way, so
+    // the guidance is already there when this function words the failure.
+    #[test]
+    fn a_certificate_failure_of_a_package_listing_gets_the_cli_guidance_once() {
+        let listing_failure = "failed to GET https://example.test/simple/torch/: \
+             tls connection init failed: invalid peer certificate: UnknownIssuer";
+        let guided = rocm_core::with_untrusted_certificate_guidance(
+            listing_failure.to_owned(),
+            listing_failure,
+            CertificateClient::RocmCli,
+        );
+        let error = wheel_resolution_error(
+            anyhow::anyhow!("{guided}"),
+            TheRockChannel::Release,
+            INDEX_URL,
+        );
+        let message = format!("{error:#}");
+
+        assert!(
+            message.starts_with(&wheel_resolution_headline(
+                TheRockChannel::Release,
+                INDEX_URL
+            )),
+            "starts with the headline: {message}"
+        );
+        assert!(
+            message.contains(listing_failure),
+            "keeps the listing failure"
+        );
+        assert!(
+            message.ends_with(&rocm_cli_guidance()),
+            "the guidance must come last"
+        );
+        assert_eq!(
+            message.matches("The ROCm CLI could not verify").count(),
+            1,
+            "the CLI guidance appears once"
+        );
+        assert!(!message.contains("--channel"), "carries no channel advice");
+        assert!(
+            !message.contains("No complete compatible package stack"),
+            "carries no stack hint"
+        );
+        assert!(
+            !message.contains("UV_SYSTEM_CERTS"),
+            "does not name the uv variable"
+        );
     }
 
     #[test]
