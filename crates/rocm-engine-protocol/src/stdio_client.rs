@@ -79,6 +79,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use rocm_core::human_format::truncate_chars;
 use rocm_core::{AppPaths, ENGINE_ENVS_ROOT_ENV, with_sigpipe_ignored};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -666,11 +667,7 @@ fn stdout_excerpt(stdout: &[u8]) -> String {
 /// characters, such as Unicode format characters, are quoted as they are.
 fn bounded(text: &str) -> String {
     let mut excerpt = String::new();
-    for (index, ch) in text.chars().enumerate() {
-        if index == STDOUT_EXCERPT_CHARS {
-            excerpt.push_str("...");
-            break;
-        }
+    for ch in truncate_chars(text, STDOUT_EXCERPT_CHARS).chars() {
         if ch.is_control() {
             excerpt.extend(ch.escape_default());
         } else {

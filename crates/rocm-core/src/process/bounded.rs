@@ -19,6 +19,7 @@
 //! tooling can run its children through this executor rather than a copy of it.
 
 use crate::command_capture::{self, CommandCapture, CommandOutcome};
+use crate::human_format::truncate_chars_with;
 use anyhow::{Context, Result, bail};
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -113,15 +114,12 @@ pub(crate) const MAX_QUOTED_OUTPUT_CHARS: usize = 2000;
 /// `process` imports nothing from `probe_exec`: `probe_exec.rs` imports
 /// `process`, and `xtask`'s `module_import_contract.rs` fails the build if the
 /// reverse edge returns.
-/// (`host_gpu/diagnostics.rs`'s `truncate_diagnostic_line` is a different function with a
-/// different marker — plain `...` — not a third copy of this one.)
+///
+/// The marker is `...[truncated]`, not the plain [`crate::human_format::ELLIPSIS`]:
+/// in quoted child output a bare `...` could be the output's own text. The cut
+/// itself is [`truncate_chars_with`].
 pub(crate) fn truncate_to_chars(value: String, max_chars: usize) -> String {
-    if value.chars().count() > max_chars {
-        let truncated: String = value.chars().take(max_chars).collect();
-        format!("{truncated}...[truncated]")
-    } else {
-        value
-    }
+    truncate_chars_with(&value, max_chars, "...[truncated]")
 }
 
 /// One captured stream: the bytes so far, whether its reader saw EOF, and the

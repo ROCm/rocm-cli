@@ -34,6 +34,24 @@
 //! The kernel-ceiling and RAM-share figures in `diagnose/linux.rs` are derived
 //! estimates written inline as `{:.1} GiB`, which is the nearest rounding
 //! spelled by hand; that file is at its size limit, so they stay as they are.
+//!
+//! **Shortened text** is cut by characters, never inside one, and a cut ends in
+//! [`ELLIPSIS`] (`...`, which a console on a legacy code page can show):
+//!
+//! - [`truncate_chars`] keeps the first N characters and puts the marker after
+//!   them, so the result can be N plus the marker. It is for an excerpt, where
+//!   N says how much of the source is kept;
+//! - [`truncate_within`] never returns more than N characters, marker
+//!   included. It is for a slot of fixed size, such as a progress label;
+//! - [`truncate_chars_with`] takes the marker, for the one place that quotes
+//!   captured output with `...[truncated]` so the cut cannot be taken for the
+//!   output's own text.
+//!
+//! Two places keep their own cut. `truncate_to_width` in
+//! `apps/rocm/src/cli_progress.rs` counts terminal columns, which `rocm-core`
+//! has no table for, and ends in the one-column `…`. `echoed_answer` in
+//! `confirm.rs` puts the marker after the closing quote of a typed answer, but
+//! uses [`truncate_chars_with`] for the cut itself.
 
 /// The units [`format_bytes`] prints, smallest first.
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -99,6 +117,34 @@ pub fn format_gib_summary(value: f64) -> String {
         format!("{value:.0} GiB")
     } else {
         format!("{value:.1} GiB")
+    }
+}
+
+/// What a cut-short text ends in.
+pub const ELLIPSIS: &str = "...";
+
+/// The first `keep_chars` characters of `text` followed by `marker` where
+/// anything was cut, and `text` as it is where nothing was.
+pub fn truncate_chars_with(text: &str, keep_chars: usize, marker: &str) -> String {
+    match text.char_indices().nth(keep_chars) {
+        Some((cut, _)) => format!("{}{marker}", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// The first `keep_chars` characters of `text` followed by [`ELLIPSIS`] where
+/// anything was cut: an excerpt, which can be `keep_chars` plus the marker long.
+pub fn truncate_chars(text: &str, keep_chars: usize) -> String {
+    truncate_chars_with(text, keep_chars, ELLIPSIS)
+}
+
+/// `text` as it is if it fits in `max_chars`, else cut so that it and its
+/// [`ELLIPSIS`] together fit: for a slot of fixed size.
+pub fn truncate_within(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        truncate_chars(text, max_chars.saturating_sub(ELLIPSIS.len()))
     }
 }
 
@@ -178,6 +224,41 @@ mod tests {
         assert_eq!(format_gib_summary(9.96), "10.0 GiB");
     }
 
+    #[test]
+    fn an_excerpt_keeps_n_characters_with_the_marker_on_top() {
+        assert_eq!(truncate_chars("abcdef", 3), "abc...");
+        assert_eq!(truncate_chars("abcdef", 0), "...");
+        assert_eq!(truncate_chars("", 3), "");
+    }
+
+    /// A text that is exactly the limit was not cut, so it carries no marker;
+    /// one character more was cut, so it does.
+    #[test]
+    fn a_text_at_the_limit_is_left_alone() {
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc...");
+        assert_eq!(truncate_within("abcdefgh", 8), "abcdefgh");
+        assert_eq!(truncate_within("abcdefghi", 8), "abcde...");
+    }
+
+    #[test]
+    fn a_cut_never_lands_inside_a_character() {
+        assert_eq!(truncate_chars("héllo wörld", 2), "hé...");
+        assert_eq!(truncate_chars("😀😀😀", 2), "😀😀...");
+        assert_eq!(truncate_within("😀😀😀😀😀", 4), "😀...");
+    }
+
+    #[test]
+    fn a_slot_is_never_overfilled_and_a_chosen_marker_is_used_as_given() {
+        assert_eq!(truncate_within("abcdefghij", 8).chars().count(), 8);
+        assert_eq!(
+            truncate_chars_with("abcdef", 3, "...[truncated]"),
+            "abc...[truncated]"
+        );
+        assert_eq!(truncate_chars_with("abcdef", 3, ""), "abc");
+        assert_eq!(truncate_chars_with("abc", 3, "...[truncated]"), "abc");
+    }
+
     // The examples above pin the values somebody thought to write down. The
     // property below states the contract that must hold for EVERY input, and
     // lets proptest look for the inputs that break it. Pure and in-process.
@@ -195,6 +276,34 @@ mod tests {
     }
 
     proptest::proptest! {
+        /// A cut keeps a prefix of the text, is unchanged exactly when the text
+        /// fits, and has the length its kind promises: an excerpt at most
+        /// `keep` plus the marker, a slot at most `max` (or the marker alone,
+        /// where `max` is smaller than that).
+        #[test]
+        fn a_cut_keeps_a_prefix_and_the_length_its_kind_promises(
+            text in "\\PC{0,40}",
+            limit in 0usize..50,
+        ) {
+            let chars = text.chars().count();
+            let excerpt = truncate_chars(&text, limit);
+            let slot = truncate_within(&text, limit);
+            if chars <= limit {
+                proptest::prop_assert_eq!(&excerpt, &text);
+                proptest::prop_assert_eq!(&slot, &text);
+            } else {
+                proptest::prop_assert!(excerpt.ends_with(ELLIPSIS));
+                proptest::prop_assert!(slot.ends_with(ELLIPSIS));
+                proptest::prop_assert_eq!(excerpt.chars().count(), limit + ELLIPSIS.len());
+                proptest::prop_assert!(
+                    slot.chars().count() <= limit.max(ELLIPSIS.len()),
+                    "{slot:?} overfills a slot of {limit}",
+                );
+                let kept = &excerpt[..excerpt.len() - ELLIPSIS.len()];
+                proptest::prop_assert!(text.starts_with(kept));
+            }
+        }
+
         /// Each rounding stays on its side of the value and within a tenth of
         /// it, and the three order as floor <= nearest <= ceil. The bounds stop
         /// just short of a tenth: a floor that lands a whole tenth low (a
