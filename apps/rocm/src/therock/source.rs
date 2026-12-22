@@ -166,9 +166,16 @@ impl RuntimeVersionSelector {
     ///   nothing else, so an exact pin can never drift onto `10.1.2`. This is
     ///   checked first, and on its own decides every pin that names a patch.
     /// * A whole release line, when the pin is a bare `major.minor` and nothing
-    ///   else: `10.1` takes any final release of the 10.1 line, newest first
-    ///   once the caller sorts. That is the ordinary way to ask for "the
-    ///   current 10.1", and a user who meant one build writes it out.
+    ///   else: `10.1` admits *every* final release of the 10.1 line. That is the
+    ///   ordinary way to ask for "the current 10.1", and a user who meant one
+    ///   build writes it out.
+    ///
+    /// This decides only which published versions a pin admits; which of them
+    /// wins is the caller's ordering. An exact pin admits one, so any ordering
+    /// serves it, but a line pin admits several and only the caller can promise
+    /// the newest — so a caller that orders a pinned listing by anything other
+    /// than the version (an archive's upload time, say) installs an older
+    /// release of the line than the one the pin names, and does it silently.
     ///
     /// Which of the two a pin is comes from the literal string, never from its
     /// parsed order key — trailing-zero normalisation makes `10.1.0` and `10.1`

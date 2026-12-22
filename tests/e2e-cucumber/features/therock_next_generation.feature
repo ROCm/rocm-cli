@@ -445,11 +445,14 @@ Feature: TheRock "next" ROCm 10 install layout
   # it. Reuses the two-build fixture from therock-next-11, where 10.0.0 and
   # 10.1.0 sit side by side, so the pin has to pick the one on the line it
   # names; like therock-next-11 it prints resolved package versions, so it
-  # starts from an installed `uv`.
+  # starts from an installed `uv`. The fixture publishes one build per line, so
+  # what this scenario holds is that the pin reaches the right index and the
+  # right line; that a line with several releases resolves to its newest is
+  # held by the resolvers' own unit tests, which can list several.
   @id:therock-next-27-release-line-pin-reads-the-newest-layout
   Scenario: therock-next-27 - A release install pinned to a ROCm 10 release line reads the newest layout
     Given a ROCm 10 pip index fixture that also publishes a newer ROCm 10 build
     And a uv is already installed
     When the user previews a wheel SDK install for arch gfx1200 pinned to the ROCm 10.1 release line
-    Then the preview resolves the newest ROCm 10.1 release from the ROCm 10 pip index
+    Then the preview resolves the ROCm 10.1 release from the ROCm 10 pip index
     And the preview reports the next source layout generation

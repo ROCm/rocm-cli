@@ -101,7 +101,11 @@ pub(super) enum VersionStage {
 /// Total order over published version strings — the total order used for
 /// sorting candidates in the `therock` module's "which build does the user get?"
 /// decisions. It is not always the first key: `select_tarball_candidate` (in
-/// `resolve/tarball.rs`) orders by upload time first and uses this only to break ties.
+/// `resolve/tarball.rs`) orders by upload time first, and uses this only to
+/// break ties, when the request names no version. A request that pins one is
+/// ordered the other way about — this first, upload time only to break its
+/// ties — so a release-line pin takes the line's newest release rather than
+/// whichever archive of the line was uploaded last.
 ///
 /// Ordering is PEP 440's, because these strings come from a Python simple
 /// index: within one release `7.0.0.dev1` < `7.0.0a1` < `7.0.0b1` <

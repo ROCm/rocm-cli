@@ -2270,15 +2270,21 @@ async fn preview_resolves_next_pip_index(world: &mut E2eWorld) {
 /// decides, and the version is what matching it against the listing decides. A
 /// pin read as unreadable missed the index, and one matched by exact string
 /// equality missed every build on the line.
-#[then("the preview resolves the newest ROCm 10.1 release from the ROCm 10 pip index")]
-async fn preview_resolves_newest_release_of_the_pinned_line(world: &mut E2eWorld) {
+///
+/// This index publishes one build per line, so what it decides is *which line*
+/// the pin resolved on and nothing finer. Which release wins on a line that has
+/// several is held where a listing can carry several —
+/// `a_release_line_pin_resolves_the_newest_release_of_that_line` in
+/// `resolve/wheel.rs` and its tarball counterpart.
+#[then("the preview resolves the ROCm 10.1 release from the ROCm 10 pip index")]
+async fn preview_resolves_the_release_on_the_pinned_line(world: &mut E2eWorld) {
     let base = next_pip_base(world);
     assert_contains(world, &format!("canonical_source: {base}"), "next source");
     assert_contains(world, &format!("index_url: {base}"), "resolved index");
     assert_contains(
         world,
         &format!("latest_compatible_version: {NEWER_NEXT_ROCM_VERSION}"),
-        "newest release of the pinned line",
+        "the release on the pinned line",
     );
     // The older build sits on the same index and is the one a line pin must not
     // drift onto.
