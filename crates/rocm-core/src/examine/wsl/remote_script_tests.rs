@@ -277,10 +277,11 @@ fn the_rocminfo_limit_is_inside_the_inspection_limit() {
 
 /// What `rocm diagnose --distro` does up to the examination, with a stand-in
 /// `wsl.exe` that lists one distribution and runs the script it is given for real
-/// (its `rocminfo` limit shortened to one second), on a stand-in distribution.
+/// (its `rocminfo` limit set to `limit_seconds`), on a stand-in distribution.
 fn inspect_through_stand_in_wsl(
     rocminfo: Option<&str>,
     with_timeout: bool,
+    limit_seconds: u64,
 ) -> Result<Examination, String> {
     // "Ubuntu\r\n" as UTF-16LE, which is what `wsl.exe -l -q` prints.
     const LISTING: &str =
@@ -290,24 +291,27 @@ fn inspect_through_stand_in_wsl(
     let wsl = dir.path().join("wsl-stand-in");
     // `wsl.exe -d NAME --exec /bin/sh -c SCRIPT`: the script is the sixth argument.
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n-l) {LISTING} ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed 's/rocminfo_limit=15$/rocminfo_limit=1/')\n  PATH='{}' exec /bin/sh -c \"$script\" ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n-l) {LISTING} ;;\n-d)\n  script=$(printf '%s' \"$6\" | sed 's/rocminfo_limit=15$/rocminfo_limit={limit_seconds}/')\n  PATH='{}' exec /bin/sh -c \"$script\" ;;\nesac\n",
         stand_in.bin.display()
     );
     write_fake_executable(&wsl, script).expect("plant wsl");
     probe_wsl_distro_with(
         None,
         &wsl.display().to_string(),
-        Duration::from_secs(10),
-        Duration::from_secs(10),
+        Duration::from_secs(20),
+        Duration::from_secs(20),
     )
 }
 
 /// The state matrix of what `rocm diagnose --distro` can see, row by row, through
-/// the real `probe_wsl_distro_with`, the real script and the real parser: only a
-/// distribution whose `rocminfo` hangs differs from before.
+/// the real `probe_wsl_distro_with`, the real script and the real parser. The row
+/// that hangs gets a one-second limit; the rows that finish at once get a generous
+/// one, so a slow runner cannot read one of them as a hang.
 #[test]
 fn the_inspection_of_a_distribution_reads_each_way_rocminfo_can_end() {
     const HUNG_FAILURE: &str = "rocminfo timed out after 1 s; GPU visibility not determined";
+    const HANG_LIMIT: u64 = 1;
+    const GENEROUS_LIMIT: u64 = 10;
     for (row, rocminfo, with_timeout, sees_gpu, status, failures) in [
         ("missing", None, true, None, "missing", vec![]),
         (
@@ -359,7 +363,12 @@ fn the_inspection_of_a_distribution_reads_each_way_rocminfo_can_end() {
             vec![],
         ),
     ] {
-        let e = inspect_through_stand_in_wsl(rocminfo, with_timeout)
+        let limit = if failures.is_empty() {
+            GENEROUS_LIMIT
+        } else {
+            HANG_LIMIT
+        };
+        let e = inspect_through_stand_in_wsl(rocminfo, with_timeout, limit)
             .unwrap_or_else(|why| panic!("{row}: refused: {why}"));
         let wsl = e.wsl.as_ref().expect("wsl facts");
         assert_eq!(wsl.rocm_sees_gpu, sees_gpu, "{row}");
