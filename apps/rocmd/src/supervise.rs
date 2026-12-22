@@ -166,14 +166,8 @@ fn supervise_service_on(
     let rocm_binary = daemon_host.rocm_binary()?;
     record.write()?;
 
-    // Emptied for this run, then reopened for append: a handle with its own
-    // offset would write over anything appended to the log meanwhile.
-    fs::File::create(&record.log_path)
-        .with_context(|| format!("failed to create {}", record.log_path.display()))?;
-    let log_file = fs::OpenOptions::new()
-        .append(true)
-        .open(&record.log_path)
-        .with_context(|| format!("failed to open {}", record.log_path.display()))?;
+    let log_file = rocm_core::start_service_log(&record.log_path)
+        .with_context(|| format!("failed to start {}", record.log_path.display()))?;
     let log_file_err = log_file
         .try_clone()
         .context("failed to clone service log file handle")?;
@@ -1430,13 +1424,13 @@ mod tests {
             Ok(Err(rendered)) if rendered.contains("without authentication") => false,
             // Anything else means it got past the guard. The caller's own
             // escape hatch (see this function's doc comment) must be what
-            // stopped it, at `fs::File::create` — not a silent change in
+            // stopped it, in `rocm_core::start_service_log` — not a silent change in
             // scope that leaves this assertion passing over nothing, the way
             // `supervise_service_persists_the_supervisor_identity_token`
             // guards its own use of the same trick.
             Ok(Err(rendered)) => {
                 assert!(
-                    rendered.contains("failed to create"),
+                    rendered.contains("failed to start"),
                     "admitted past the guard, but stopped somewhere other than the caller's \
                      log-path escape hatch: {rendered}"
                 );
@@ -2026,7 +2020,7 @@ mod tests {
         let error =
             outcome.expect_err("the log path is a directory, so the engine spawn is unreachable");
         assert!(
-            format!("{error:#}").contains("failed to create"),
+            format!("{error:#}").contains("failed to start"),
             "stopped somewhere other than the log file: {error:#}"
         );
         assert!(

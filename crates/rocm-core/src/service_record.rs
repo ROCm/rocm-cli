@@ -265,9 +265,10 @@ impl std::error::Error for ManagedServiceNotFound {}
 ///
 /// Append mode is what lets [`append_to_service_log`] share the file with a live
 /// child: a handle without `O_APPEND` keeps its own offset, so the child's next
-/// write lands on top of whatever was appended meanwhile. The vLLM adapter opens
-/// its log through this; `rocmd`'s supervisor (`supervise_service`) and the
-/// lemonade adapter (`open_service_log`) do the same with code of their own.
+/// write lands on top of whatever was appended meanwhile. The vLLM adapter and
+/// `rocmd`'s supervisor (`supervise_service`) open their logs through this; the
+/// lemonade adapter (`open_service_log`) keeps code of its own, which also has an
+/// append mode that does not start the log over and creates a missing one.
 ///
 /// The log's parent directory must already exist: nothing here creates it, and a
 /// caller that has not made it gets the plain `NotFound` of the failed create.
