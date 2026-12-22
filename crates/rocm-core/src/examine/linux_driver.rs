@@ -6,6 +6,7 @@
 //! them, and Secure Boot.
 
 use super::{Device, Examination};
+use crate::command_capture::CommandCapture;
 use crate::probe_exec::{SHORT, read_host_text, read_text, run, which};
 use std::time::Duration;
 
@@ -174,6 +175,19 @@ pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -
     }
     let format = crate::fix::DEVICE_STAT_FORMAT;
     let capture = run("stat", &["-c", format, &host.to_string_lossy()], SHORT);
+    record_device_stat(&mut device, &capture, user_name, user_groups);
+    device
+}
+
+/// Fill `device`'s mode, owners and the user's access from one finished `stat`
+/// run. A run that did not exit `0`, or printed another shape, leaves them
+/// unknown.
+fn record_device_stat(
+    device: &mut Device,
+    capture: &CommandCapture,
+    user_name: &str,
+    user_groups: &[String],
+) {
     if capture.succeeded()
         && let Some((mode, owner_user, owner_group)) =
             crate::fix::parse_device_stat(&capture.stdout)
@@ -191,7 +205,6 @@ pub(super) fn stat_device(path: &str, user_name: &str, user_groups: &[String]) -
         device.user_can_read = can_read;
         device.user_can_write = can_write;
     }
-    device
 }
 
 /// Derive read/write access from a `stat`-style mode string and group
@@ -220,10 +233,16 @@ pub(super) fn mode_access(
 }
 
 pub(super) fn probe_user(e: &mut Examination) {
+    probe_user_with(e, "id", Duration::from_secs(3));
+}
+
+/// [`probe_user`] with the program and its limit passed in, so a test runs a
+/// stand-in program and a limit it can wait out.
+fn probe_user_with(e: &mut Examination, program: &str, timeout: Duration) {
     e.user_name = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
-    let capture = run("id", &["-Gn"], Duration::from_secs(3));
+    let capture = run(program, &["-Gn"], timeout);
     if capture.succeeded() {
         e.user_groups = capture
             .stdout
@@ -637,5 +656,121 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(amdkfd_loaded, Some(true));
         assert_eq!(amdgpu_loaded, Some(true), "kfd implies amdgpu");
+    }
+}
+
+/// What the user's group list makes of each way `id` can end, run through the
+/// real executor against a stand-in program.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn id(ending: &Ending) -> Examination {
+        let (_dir, program) = plant(ending, "alice render video");
+        let mut e = Examination::default();
+        probe_user_with(&mut e, &program, LIMIT);
+        e
+    }
+
+    fn assert_no_group_is_listed_and_the_user_reads_as_in_neither(e: &Examination) {
+        assert!(e.user_groups.is_empty(), "{:?}", e.user_groups);
+        assert_eq!(e.in_render_group, Some(false));
+        assert_eq!(e.in_video_group, Some(false));
+    }
+
+    #[test]
+    fn an_id_that_is_not_installed_reads_as_in_neither_group() {
+        let e = id(&Ending::Missing);
+        assert_no_group_is_listed_and_the_user_reads_as_in_neither(&e);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn an_id_that_exits_non_zero_reads_as_in_neither_group() {
+        let e = id(&Ending::PrintsThenExits(1));
+        assert_no_group_is_listed_and_the_user_reads_as_in_neither(&e);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    /// The untrue row: nothing was learnt about the user's groups, and the
+    /// examination says the user is in neither.
+    #[test]
+    fn an_id_that_times_out_reads_as_in_neither_group() {
+        let e = id(&Ending::PrintsThenHangs);
+        assert_no_group_is_listed_and_the_user_reads_as_in_neither(&e);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn an_id_killed_by_a_signal_reads_as_in_neither_group() {
+        let e = id(&Ending::Killed);
+        assert_no_group_is_listed_and_the_user_reads_as_in_neither(&e);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn an_id_that_exits_zero_lists_the_groups_it_printed() {
+        let e = id(&Ending::PrintsThenExits(0));
+        assert_eq!(e.user_groups, ["alice", "render", "video"]);
+        assert_eq!(e.in_render_group, Some(true));
+        assert_eq!(e.in_video_group, Some(true));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    /// Exited `0` with output still arriving: what arrived is used and nothing is
+    /// said about the shortfall.
+    #[test]
+    fn an_id_that_exits_zero_with_a_writer_left_behind_lists_what_arrived_and_says_nothing() {
+        let e = id(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(e.user_groups, ["alice", "render", "video"]);
+        assert_eq!(e.in_render_group, Some(true));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    fn stat_of(line: &str) -> CommandCapture {
+        CommandCapture::from_text(vec!["stat".to_owned()], 0, line.to_owned(), String::new())
+    }
+
+    /// `/dev/kfd` owned by `render`, the user not its owner: the user's access is
+    /// whatever the group list makes of the `render` group.
+    #[test]
+    fn a_device_owned_by_a_group_is_read_by_the_group_list_it_is_given() {
+        let mut member = Device::default();
+        record_device_stat(
+            &mut member,
+            &stat_of("crw-rw----|root|render\n"),
+            "alice",
+            &["render".to_owned()],
+        );
+        assert_eq!(member.user_can_write, Some(true));
+
+        let mut not_listed = Device::default();
+        record_device_stat(
+            &mut not_listed,
+            &stat_of("crw-rw----|root|render\n"),
+            "alice",
+            &[],
+        );
+        assert_eq!(
+            (not_listed.user_can_read, not_listed.user_can_write),
+            (Some(false), Some(false))
+        );
+    }
+
+    #[test]
+    fn a_stat_that_did_not_exit_zero_leaves_the_device_unknown() {
+        let mut capture = stat_of("crw-rw----|root|render\n");
+        capture.outcome = CommandOutcome::TimedOut;
+        let mut device = Device::default();
+        record_device_stat(&mut device, &capture, "alice", &["render".to_owned()]);
+        assert_eq!(device.mode, "");
+        assert_eq!(device.user_can_read, None);
+        assert_eq!(device.user_can_write, None);
     }
 }

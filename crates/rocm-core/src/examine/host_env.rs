@@ -86,6 +86,12 @@ fn windows_os_version_from(
     capture.stdout.trim().to_owned()
 }
 
+/// The kernel build line `uname -v` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in.
+fn linux_os_version_with(program: &str, timeout: std::time::Duration) -> String {
+    run(program, &["-v"], timeout).stdout.trim().to_owned()
+}
+
 pub(super) fn probe_os(e: &mut Examination) {
     // The OS *version*, mirroring examine.py's `platform.version()`. This used
     // to hold `std::env::consts::OS`, which is the OS *name* and so merely
@@ -95,7 +101,7 @@ pub(super) fn probe_os(e: &mut Examination) {
     // an empty field reads as "not collected", while a wrong one would be
     // reasoned over by the diagnosis catalog.
     e.os_version = if runtime_is_linux() {
-        run("uname", &["-v"], SHORT).stdout.trim().to_owned()
+        linux_os_version_with("uname", SHORT)
     } else if runtime_is_windows() {
         windows_os_version_with(e, "cmd", SHORT)
     } else {
@@ -2204,5 +2210,51 @@ mod windows_os_version_ending_tests {
                 "cmd output may be incomplete (output was still arriving when the wait ended); the Windows version may be cut short"
             ]
         );
+    }
+}
+
+/// What the Linux version read makes of each ending of `uname -v`, run through
+/// the real executor against a stand-in program.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod linux_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const BUILD: &str = "#1 SMP PREEMPT_DYNAMIC Thu Jun 18 21:54:43 UTC 2026";
+
+    fn version(ending: &Ending) -> String {
+        let (_dir, program) = plant_stand_in(ending, BUILD);
+        linux_os_version_with(&program, LIMIT)
+    }
+
+    #[test]
+    fn a_uname_that_is_not_there_leaves_the_version_empty() {
+        assert_eq!(version(&Ending::Missing), "");
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_gives_the_line() {
+        assert_eq!(version(&Ending::PrintsThenExits(0)), BUILD);
+    }
+
+    #[test]
+    fn a_uname_that_exits_non_zero_or_is_killed_still_gives_what_it_printed() {
+        assert_eq!(version(&Ending::PrintsThenExits(3)), BUILD);
+        assert_eq!(version(&Ending::Killed), BUILD);
+    }
+
+    /// The row that keeps what arrived of a run that never finished.
+    #[test]
+    fn a_uname_that_times_out_still_gives_what_it_printed() {
+        assert_eq!(version(&Ending::PrintsThenHangs), BUILD);
+    }
+
+    #[test]
+    fn a_uname_that_exits_zero_with_a_writer_left_behind_gives_the_line() {
+        assert_eq!(version(&Ending::PrintsThenExitsLeavingAWriter), BUILD);
     }
 }

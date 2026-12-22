@@ -155,14 +155,24 @@ fn record_package_query_problem(e: &mut Examination, problem: Option<RpmQueryPro
 
 /// `apt` or `dnf` when the package manager reports `rocm-hip-runtime` installed.
 fn installed_runtime_package_method() -> Option<&'static str> {
-    if which("dpkg") {
-        let capture = run("dpkg", &["-l", "rocm-hip-runtime"], MEDIUM);
+    installed_runtime_package_method_with("dpkg", "rpm", MEDIUM)
+}
+
+/// [`installed_runtime_package_method`] with the two programs and their limit
+/// passed in, so a test runs stand-in programs and a limit it can wait out.
+fn installed_runtime_package_method_with(
+    dpkg: &str,
+    rpm: &str,
+    timeout: std::time::Duration,
+) -> Option<&'static str> {
+    if which(dpkg) {
+        let capture = run(dpkg, &["-l", "rocm-hip-runtime"], timeout);
         if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
             return Some("apt");
         }
     }
-    if which("rpm") {
-        let capture = run("rpm", &["-q", "rocm-hip-runtime"], MEDIUM);
+    if which(rpm) {
+        let capture = run(rpm, &["-q", "rocm-hip-runtime"], timeout);
         if capture.succeeded() && capture.stdout.contains("rocm-hip-runtime") {
             return Some("dnf");
         }
@@ -706,6 +716,110 @@ mod tests {
     fn unrelated_paths_do_not_match_any_marker() {
         assert!(
             repo_native_method_from_markers(&["/etc/apt/sources.list.d/some-other.list"]).is_none()
+        );
+    }
+}
+
+/// What the runtime-package query makes of each way `dpkg -l` and `rpm -q` can
+/// end, run through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod runtime_package_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const DPKG_ROW: &str = "ii  rocm-hip-runtime  7.1.1-1  amd64  ROCm HIP runtime";
+    const RPM_ROW: &str = "rocm-hip-runtime-7.1.1-1.x86_64";
+
+    /// What `dpkg` ending as `ending` having printed `text` gives, with no `rpm`.
+    fn through_dpkg(ending: &Ending, text: &str) -> Option<&'static str> {
+        let (_dpkg_dir, dpkg) = plant(ending, text);
+        let (_rpm_dir, rpm) = plant(&Ending::Missing, "");
+        installed_runtime_package_method_with(&dpkg, &rpm, LIMIT)
+    }
+
+    /// What `rpm` ending as `ending` having printed `text` gives, with no `dpkg`.
+    fn through_rpm(ending: &Ending, text: &str) -> Option<&'static str> {
+        let (_dpkg_dir, dpkg) = plant(&Ending::Missing, "");
+        let (_rpm_dir, rpm) = plant(ending, text);
+        installed_runtime_package_method_with(&dpkg, &rpm, LIMIT)
+    }
+
+    #[test]
+    fn neither_package_manager_being_there_reads_as_not_installed_through_a_package() {
+        let (_dpkg_dir, dpkg) = plant(&Ending::Missing, "");
+        let (_rpm_dir, rpm) = plant(&Ending::Missing, "");
+        assert_eq!(
+            installed_runtime_package_method_with(&dpkg, &rpm, LIMIT),
+            None
+        );
+    }
+
+    #[test]
+    fn a_package_manager_that_lists_the_package_gives_its_method() {
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenExits(0), DPKG_ROW),
+            Some("apt")
+        );
+        assert_eq!(
+            through_rpm(&Ending::PrintsThenExits(0), RPM_ROW),
+            Some("dnf")
+        );
+    }
+
+    #[test]
+    fn a_package_manager_that_does_not_have_the_package_reads_as_not_installed() {
+        // `rpm -q` of an absent package prints this and exits 1; `dpkg -l` of one
+        // it has never heard of exits 1 too.
+        assert_eq!(
+            through_rpm(
+                &Ending::PrintsThenExits(1),
+                "package rocm-hip-runtime is not installed"
+            ),
+            None
+        );
+        assert_eq!(through_dpkg(&Ending::PrintsThenExits(1), ""), None);
+        assert_eq!(through_dpkg(&Ending::PrintsThenExits(3), DPKG_ROW), None);
+    }
+
+    /// The untrue row: a package manager that never answered reads the same as one
+    /// that has no such package.
+    #[test]
+    fn a_package_manager_that_times_out_reads_as_not_installed() {
+        assert_eq!(through_dpkg(&Ending::PrintsThenHangs, DPKG_ROW), None);
+        assert_eq!(through_rpm(&Ending::PrintsThenHangs, RPM_ROW), None);
+    }
+
+    #[test]
+    fn a_package_manager_killed_by_a_signal_reads_as_not_installed() {
+        assert_eq!(through_dpkg(&Ending::Killed, DPKG_ROW), None);
+    }
+
+    #[test]
+    fn a_package_manager_that_exits_zero_with_a_writer_left_behind_gives_what_arrived() {
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenExitsLeavingAWriter, DPKG_ROW),
+            Some("apt")
+        );
+        // Nothing of the row arrived: not installed, with nothing said.
+        assert_eq!(
+            through_dpkg(&Ending::PrintsThenExitsLeavingAWriter, ""),
+            None
+        );
+    }
+
+    /// `dpkg` is asked first and `rpm` only when it did not find the package, so a
+    /// hung `dpkg` does not stop an `rpm` that has it from answering.
+    #[test]
+    fn rpm_is_asked_after_a_dpkg_that_did_not_find_the_package() {
+        let (_dpkg_dir, dpkg) = plant(&Ending::PrintsThenHangs, DPKG_ROW);
+        let (_rpm_dir, rpm) = plant(&Ending::PrintsThenExits(0), RPM_ROW);
+        assert_eq!(
+            installed_runtime_package_method_with(&dpkg, &rpm, LIMIT),
+            Some("dnf")
         );
     }
 }
