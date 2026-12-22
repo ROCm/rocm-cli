@@ -1453,6 +1453,47 @@ streams no longer publish new builds, so reinstall with `rocm install sdk` to
 move it. `install sdk` doesn't quietly retry against the other layout when a
 lookup finds nothing; it tells you what it couldn't find instead.
 
+#### Behind a corporate proxy
+
+Some networks re-sign HTTPS traffic with their own root certificate. There,
+`rocm install sdk` can fail with an untrusted-certificate error (`UnknownIssuer`)
+while it reads the package index or looks up the ROCm 10 package metadata, and
+the error then ends with advice for it. Which variable helps depends on what
+failed: the metadata lookup, which runs `uv`, can be fixed with either variable
+below, while a download that ROCm CLI makes itself, such as the package index
+lookup, is fixed only by `SSL_CERT_FILE` (or by adding the root certificate to
+the operating system's store). Set the variable, then run the command again.
+
+`SSL_CERT_FILE` names a PEM file. It replaces the certificates that are
+trusted, so the file must hold your system's CA bundle plus your organization's
+root certificate. It works for ROCm CLI's own downloads and for `uv`:
+
+```bash
+export SSL_CERT_FILE=/path/to/bundle.pem
+```
+
+```powershell
+$env:SSL_CERT_FILE = "C:\path\to\bundle.pem"
+```
+
+`UV_SYSTEM_CERTS` makes `uv` trust the operating system's certificate store,
+where your organization's root is usually already installed. It affects `uv`
+only and needs `uv` 0.11 or newer; older versions read `UV_NATIVE_TLS=true`
+instead:
+
+```bash
+export UV_SYSTEM_CERTS=true
+```
+
+```powershell
+$env:UV_SYSTEM_CERTS = "true"
+```
+
+The proxy variables (`HTTPS_PROXY` and the others) are covered in the
+installation guide's
+[Behind a proxy](https://github.com/ROCm/rocm-cli/blob/main/docs/rocm-docs/install/installation.md#behind-a-proxy)
+section.
+
 #### Driver installation
 
 `install driver` previews or installs Linux AMD driver support. On bare metal,

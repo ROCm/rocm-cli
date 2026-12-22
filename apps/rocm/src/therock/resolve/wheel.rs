@@ -34,6 +34,10 @@
 //! filtering by the interpreter's wheel tags), and the PEP 440 order of the
 //! versions found there (`PackageReleaseKey`, `package_release_key`).
 //!
+//! A failed resolution is worded by `wheel_failure` (`wheel_resolution_error`,
+//! `headline_index_fetch_failure`), which this file calls on the fetch of the aggregate root and on the
+//! resolution that follows it.
+//!
 //! Builds on `family`, `fetch`, `process`, `python`, `source` and `version`, and
 //! on `runtime_registry` for `WheelRuntimeComposition`; `slugify`, which keys
 //! the cached listing, stays in `therock.rs` with the other keys helpers.
@@ -54,11 +58,15 @@ use super::torchaudio::{TorchaudioPin, torchaudio_pin};
 use super::uv_access::{
     UvAccess, UvPolicy, VersionResolution, plan_version_resolution, uv_for_compile,
 };
+use super::wheel_failure::{
+    headline_index_fetch_failure, wheel_resolution_error, wheel_resolution_headline,
+};
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token, find_uv_binary,
-    normalize_therock_family, runtime_is_windows, uv_command_env,
+    AppPaths, CertificateClient, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token,
+    find_uv_binary, normalize_therock_family, reports_untrusted_certificate, uv_command_env,
+    with_untrusted_certificate_guidance,
 };
 use std::io::Write;
 use std::path::Path;
@@ -811,15 +819,11 @@ fn resolve_pip_runtime_plan(
         SourceLayout::Canonical => format!("canonical-wheel-root-{}", channel.as_str()),
         SourceLayout::Next => format!("next-wheel-root-{}", channel.as_str()),
     };
-    let root_html =
-        download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)?.text;
-    validate_aggregate_index_layout(&root_html).with_context(|| {
-        format!(
-            "failed to resolve TheRock {} wheel runtime from canonical source {}",
-            channel.as_str(),
-            source.wheel_index
-        )
-    })?;
+    let root_html = download_text_cached(paths, &root_cache_key, &root_url, download_timeout_secs)
+        .map_err(|error| headline_index_fetch_failure(error, channel, &source.wheel_index))?
+        .text;
+    validate_aggregate_index_layout(&root_html)
+        .with_context(|| wheel_resolution_headline(channel, &source.wheel_index))?;
     let published_device_targets = parse_aggregate_device_targets(&root_html);
     // The canonical stream validates against what this host reports, exactly as
     // before. The next layout is reachable only through an explicit pin that
@@ -851,14 +855,7 @@ fn resolve_pip_runtime_plan(
         download_timeout_secs,
         &uv,
     )
-    .with_context(|| {
-        format!(
-            "failed to resolve TheRock {} wheel runtime from canonical source {}\n\n{}",
-            channel.as_str(),
-            source.index_url,
-            canonical_wheel_resolution_hint(channel)
-        )
-    })
+    .map_err(|error| wheel_resolution_error(error, channel, &source.index_url))
 }
 
 /// `include_devel` reaches this far because version resolution, not only install
@@ -1247,6 +1244,18 @@ fn resolve_published_pip_package_versions(
         .context("failed to wait for the package metadata lookup")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if reports_untrusted_certificate(&detail) {
+            bail!(
+                "{}",
+                with_untrusted_certificate_guidance(
+                    format!(
+                        "could not read the package metadata from the package index {index_url}: {detail}"
+                    ),
+                    &detail,
+                    CertificateClient::Uv,
+                )
+            );
+        }
         bail!("the published package metadata is not jointly installable: {detail}");
     }
     parse_uv_compiled_package_versions(&String::from_utf8_lossy(&output.stdout))
@@ -1438,31 +1447,6 @@ fn highest_candidate_needs_next_python(
         .last()
         .and_then(|version| parse_version(version))
         .is_some_and(|parsed| parsed.major >= THEROCK_NEXT_MIN_MAJOR)
-}
-
-/// Recovery guidance appended to family/index resolution failures so a clean
-/// first run can recover without the user having to guess a `--family`.
-///
-/// `source` is the [`FamilyResolution::source`] that produced `family`:
-/// auto-detected (`host`, `managed-runtime`) versus user-supplied (`manifest`
-/// from `--family`, `env` from `ROCM_CLI_THEROCK_FAMILY`). The wording differs
-/// so an auto-detected miss points the user at `--family`, while a user-supplied
-/// miss confirms the family they already named. Both point at the other channel
-/// and, where valid for the platform, the other install format.
-fn canonical_wheel_resolution_hint(channel: TheRockChannel) -> String {
-    let other_channel = match channel {
-        TheRockChannel::Release => "nightly",
-        TheRockChannel::Nightly => "release",
-    };
-    let mut hint = format!(
-        "No complete compatible package stack was found in the canonical {} aggregate stream. Try `--channel {other_channel}`",
-        channel.as_str()
-    );
-    if !runtime_is_windows() {
-        hint.push_str(" or `--format tarball`");
-    }
-    hint.push('.');
-    hint
 }
 
 #[cfg(test)]
@@ -2180,16 +2164,6 @@ mod tests {
             .is_none()
         );
         Ok(())
-    }
-
-    #[test]
-    fn aggregate_wheel_resolution_hint_does_not_recommend_family_override() {
-        let hint = canonical_wheel_resolution_hint(TheRockChannel::Release);
-        assert!(!hint.contains("--family"));
-        assert!(hint.contains("--channel nightly"));
-        if !runtime_is_windows() {
-            assert!(hint.contains("--format tarball"));
-        }
     }
 
     // ---- who may fetch `uv`: the real resolution ---------------------------
@@ -3042,5 +3016,78 @@ sdk install
                 "{name} resolves a device target by hand; use AggregateDeviceTarget::prefer_recorded"
             );
         }
+    }
+
+    /// What `resolve_published_pip_package_versions` reports when a `uv` that
+    /// reads the requirements exits 1 after printing `stderr`.
+    #[cfg(unix)]
+    fn resolve_with_failing_uv(label: &str, stderr: &str) -> String {
+        let (root, paths) = super::super::super::test_support::test_paths(label);
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{stderr}' >&2\nexit 1\n"),
+        )
+        .expect("plant the stand-in uv");
+        let compatibility = WheelCompatibility {
+            python_tag: "cp312".to_owned(),
+            platform_tags: vec!["linux_x86_64".to_owned(), "any".to_owned()],
+        };
+        let error = resolve_published_pip_package_versions(
+            &paths,
+            &uv,
+            "https://index.example/current",
+            &["rocm".to_owned()],
+            &compatibility,
+            None,
+            false,
+        )
+        .expect_err("a uv that exits 1 must fail the resolution");
+        let _ = std::fs::remove_dir_all(&root);
+        format!("{error:#}")
+    }
+
+    /// A TLS failure is not a dependency conflict: it must say the metadata
+    /// could not be read, and carry the guidance for trusting the proxy's root.
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_certificate_is_not_reported_as_a_dependency_conflict() {
+        let message = resolve_with_failing_uv(
+            "metadata-untrusted-certificate",
+            "Caused by: invalid peer certificate: UnknownIssuer",
+        );
+        assert!(
+            !message.contains("jointly installable"),
+            "a TLS failure was reported as a dependency conflict"
+        );
+        assert!(
+            message.contains(
+                "could not read the package metadata from the package index \
+                 https://index.example/current"
+            ),
+            "names the metadata that could not be read"
+        );
+        assert!(
+            message.contains("SSL_CERT_FILE"),
+            "carries the certificate guidance"
+        );
+        assert!(
+            message.contains("UV_SYSTEM_CERTS"),
+            "carries the uv variable guidance"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dependency_conflict_keeps_the_jointly_installable_message() {
+        let message = resolve_with_failing_uv(
+            "metadata-dependency-conflict",
+            "No solution found when resolving dependencies",
+        );
+        assert_eq!(
+            message,
+            "the published package metadata is not jointly installable: \
+             No solution found when resolving dependencies"
+        );
     }
 }
