@@ -4538,11 +4538,19 @@ async fn assert_no_package_and_nothing_said_about_the_query(world: &mut E2eWorld
 const HANGS: &str = "#!/bin/sh\nexec sleep 120\n";
 
 /// A `uname` that prints half a build line and hangs when asked for the version
-/// (`-v`), and is the real one otherwise: the machine's release is read by a
-/// separate `uname -r`, which must still be answered.
-const UNAME_THAT_STOPS_HALF_WAY_THROUGH_THE_BUILD_LINE: &str = "#!/bin/sh\n\
-    if [ \"$1\" = -v ]; then printf '#1 SMP PRE'; exec sleep 120; fi\n\
-    PATH=/usr/bin:/bin exec uname \"$@\"\n";
+/// (`-v`), and is the runner's own `uname`, at the absolute path found on its
+/// `PATH`, otherwise: the machine's release is read by a separate `uname -r`, which
+/// must still be answered.
+fn uname_that_stops_half_way_through_the_build_line() -> String {
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("uname"))
+        .find(|candidate| candidate.is_file())
+        .expect("the runner has a `uname` on its PATH");
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = -v ]; then printf '#1 SMP PRE'; exec sleep 120; fi\nexec '{}' \"$@\"\n",
+        real.display()
+    )
+}
 
 /// A simulated Ubuntu-like host root with one GPU, and each `(name, script)` as
 /// a program first on `PATH`.
@@ -4561,7 +4569,12 @@ async fn machine_whose_id_never_answers(world: &mut E2eWorld) {
     "a Linux machine with an AMD GPU whose dpkg never answers when asked about the ROCm runtime package"
 )]
 async fn machine_whose_dpkg_never_answers(world: &mut E2eWorld) {
-    plant_machine_with_a_gpu_and_programs(world, &[("dpkg", HANGS)]);
+    // The `rpm` is stubbed too: the query asks it after `dpkg`, and a runner whose
+    // own `rpm` has the package would answer `dnf` and clear the `dpkg` timeout.
+    plant_machine_with_a_gpu_and_programs(
+        world,
+        &[("dpkg", HANGS), ("rpm", RPM_WITHOUT_ROCM_CORE)],
+    );
 }
 
 #[given(
@@ -4569,10 +4582,8 @@ async fn machine_whose_dpkg_never_answers(world: &mut E2eWorld) {
 )]
 async fn machine_whose_uname_stops_half_way_through_the_build_line(world: &mut E2eWorld) {
     plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
-    put_fake_executables_on_path(
-        world,
-        &[("uname", UNAME_THAT_STOPS_HALF_WAY_THROUGH_THE_BUILD_LINE)],
-    );
+    let uname = uname_that_stops_half_way_through_the_build_line();
+    put_fake_executables_on_path(world, &[("uname", &uname)]);
 }
 
 #[then("the inspection succeeds without waiting for the group listing to answer")]
