@@ -41,7 +41,7 @@ ROCm version, environment, `/dev/shm` or library selection do not run, so
 `has_match` false there is weaker than it reads; for a full diagnosis run
 `rocm diagnose` inside the distribution.
 
-`rocm diagnose --json` emits:
+The `rocm diagnose --json` fields this skill reads:
 
 - `matched[]` — ranked `{ id, title, score, evidence[], symptom_matched, fix }`; scores run 0 to 100.
   The `fix` fields SKILL.md acts on are named in its step 1. `class`
