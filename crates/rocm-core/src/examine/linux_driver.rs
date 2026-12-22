@@ -313,12 +313,15 @@ fn user_groups_from(e: &mut Examination, capture: &CommandCapture, timeout: Dura
         ));
         return GroupList::Untrusted;
     }
-    e.user_groups = capture
-        .stdout
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
     let short = capture.incomplete_output_note();
+    let mut names: Vec<&str> = capture.stdout.split_whitespace().collect();
+    // A capture cut short may end inside a name: `alice video-editors` captured as
+    // `alice video` would name the group `video`. A name is whole only if
+    // whitespace follows it in what arrived, or the capture is known whole.
+    if short.is_some() && !capture.stdout.ends_with(char::is_whitespace) {
+        names.pop();
+    }
+    e.user_groups = names.into_iter().map(str::to_owned).collect();
     if let Some(why) = short {
         e.notes.push(format!(
             "id output may be incomplete ({why}); the user's groups may be cut short"
@@ -896,6 +899,49 @@ mod fact_probe_outcome_tests {
                 "id timed out after 1 s; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
             ]
         );
+    }
+
+    /// A capture that stops inside a name does not name the group the part spells:
+    /// `video-editors` cut to `video` is not the `video` group, nor `render-nodes`
+    /// cut to `render` the `render` group.
+    #[test]
+    fn a_short_list_cut_inside_a_group_name_does_not_name_that_group() {
+        let short = Some("output was still arriving when the wait ended");
+        for (text, render, video) in [
+            ("alice video", None, None),
+            ("alice render", None, None),
+            ("alice render video", Some(true), None),
+            ("alice video render", None, Some(true)),
+            ("alice render video\n", Some(true), Some(true)),
+        ] {
+            let capture = crate::test_support::scripted_capture(
+                &["id"],
+                CommandOutcome::Exited(0),
+                text,
+                "",
+                short,
+            );
+            let mut e = Examination::default();
+            user_groups_from(&mut e, &capture, LIMIT);
+            assert_eq!(e.in_render_group, render, "render from {text:?}");
+            assert_eq!(e.in_video_group, video, "video from {text:?}");
+        }
+    }
+
+    /// A capture known to be whole names its last group, newline or not.
+    #[test]
+    fn a_whole_list_without_a_final_newline_names_its_last_group() {
+        let capture = crate::test_support::scripted_capture(
+            &["id"],
+            CommandOutcome::Exited(0),
+            "alice video",
+            "",
+            None,
+        );
+        let mut e = Examination::default();
+        user_groups_from(&mut e, &capture, LIMIT);
+        assert_eq!(e.in_video_group, Some(true));
+        assert_eq!(e.in_render_group, Some(false));
     }
 
     /// The failed wait the executor cannot be made to produce on demand.
