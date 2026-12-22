@@ -33,18 +33,18 @@ the source by a test.
   `ROCM_CLI_DOWNLOAD_ONLY`, `ROCM_CLI_UPDATE_SHELL_PATH` and
   `ROCM_CLI_UPDATE_USER_PATH`) follow the next rule instead.
 - **Installer switch:** `install.sh` and `install.ps1` read these the same way.
-  `1`, `true`, `yes` or `on` turns the switch on and `0`, `false`, `no` or `off`
-  turns it off, without regard to case and ignoring spaces, tabs and line breaks around the value. An
-  unset, empty or blank variable keeps the switch's default. Any other value
+  `1`, `true`, `yes`, or `on` turns the switch on and `0`, `false`, `no`, or `off`
+  turns it off, without regard to case and ignoring spaces, tabs, and line breaks around the value. An
+  unset, empty, or blank variable keeps the switch's default. Any other value
   stops the installer with an error that names the variable, before it
-  downloads or changes anything, rather than being read as on or off.
+  downloads or changes anything, instead of being read as on or off.
 - **Number of seconds:** a whole number greater than zero. A value that is blank,
-  zero or not a number is ignored and the default applies.
+  zero, or not a number is ignored and the default applies.
 - **Paths:** an empty value counts as unset, with two exceptions. An empty
   `ROCM_CLI_PYTHON` is not searched past: the install stops with an error that
   names the variable. An empty `ROCM_CLI_VLLM_COMMAND` does not fall back to
   `VLLM_COMMAND` or the other ways of finding vLLM: it is an error. Unset these
-  two, rather than setting them to nothing, to get the default.
+  two, instead of setting them to nothing, to get the default.
 
 Where a command-line flag sets the same thing as a variable, the entry says which
 one wins.
@@ -88,7 +88,7 @@ See [ROCm installation](commands.md#rocm-installation) and
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ROCM_CLI_THEROCK_FAMILY` | not set | The GPU architecture or family that `rocm install sdk` installs for. `--family` wins over it. After both, ROCm CLI uses the family of the active managed runtime, then the one it detects on this machine. A value it does not recognise is ignored. A target that has no ROCm build, such as `gfx90c`, is refused with an error. |
+| `ROCM_CLI_THEROCK_FAMILY` | not set | The GPU architecture or family that `rocm install sdk` installs for. `--family` wins over it. After both, ROCm CLI uses the family of the active managed runtime, then the one it detects on this machine. A value it does not recognize is ignored. A target that has no ROCm build, such as `gfx90c`, is refused with an error. |
 | `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` | off | With any value, ROCm CLI does not check for a newer ROCm package for the active runtime when it starts, and the dashboard skips its own update check. Without it the startup check runs at most every 12 hours and waits at most 2 seconds for the network. It never prints progress to stdout, so `--json` output stays parseable with the check on. |
 | `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` | off | With any value, ROCm CLI does not choose or replace the torch build in a runtime. When `rocm install sdk` runs over an environment that already holds a torch it can read, `torch`, `torchvision` and `torchaudio` are left out of the install, and `triton` stays with them. An environment with no readable torch still gets the full stack. The step that aligns torch after the install is skipped, and a torch that differs from the one vLLM pins is not treated as damage for `rocm engines install vllm` to repair. This does not stop `rocm engines install vllm` from installing the torch build that vLLM pins when it installs or reinstalls vLLM. The runtime is still checked and problems are still reported. |
 | `ROCM_PATH` | not set | Names an existing ROCm install. When `rocm examine` looks for ROCm installs that ROCm CLI does not manage, the one named here ranks first. |
@@ -179,7 +179,7 @@ These are read by `install.sh` and `install.ps1`, not by `rocm`. See
 | `ROCM_CLI_GITHUB_REPO` | `ROCm/rocm-cli` | The GitHub repository the installer reads releases from, for example a fork. |
 | `XDG_CONFIG_HOME` | `~/.config` | Read by `install.sh`: when it is an absolute path, fish's configuration folder is `$XDG_CONFIG_HOME/fish`. |
 | `GH_TOKEN` | not set | Not read by the installers themselves. A `pr-<number>` channel downloads a CI artifact through the GitHub CLI, which uses `GH_TOKEN` when it is set. The GitHub CLI can instead be signed in with `gh auth login`. |
-| `NO_COLOR` | not set | With a non-empty value, the installers print no colour. |
+| `NO_COLOR` | not set | With a non-empty value, the installers print no color. |
 
 ## Advanced operator overrides
 
