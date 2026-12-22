@@ -18,9 +18,7 @@ use anyhow::{Context, Result, bail};
 use rocm_core::atomic_write::{publish_temp_file, write_file_atomically_with_publish};
 use rocm_core::atomic_write::{stage_file_for_atomic_publish, write_file_atomically};
 use rocm_core::{
-    AppPaths, CertificateClient, carries_untrusted_certificate_guidance, disk_space,
-    reports_untrusted_certificate, unix_time_millis, verify_rsa_pkcs1_sha256_signature,
-    with_untrusted_certificate_guidance,
+    AppPaths, CertificateClient, disk_space, unix_time_millis, verify_rsa_pkcs1_sha256_signature,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -406,25 +404,10 @@ where
     )
 }
 
-/// A certificate failure of one of the CLI's own downloads, flattened so the
-/// guidance comes last: the error is returned unchanged for any other failure
-/// and for one that already carries guidance, as a `uv` failure does. Every
-/// download here goes through it, so no caller opts in.
+/// The CLI's own text reads end here with the guidance for an untrusted
+/// certificate; its file downloads get it from `rocm_core`'s downloader.
 fn guide_certificate_failure(error: anyhow::Error) -> anyhow::Error {
-    let chain_text = format!("{error:#}");
-    if !reports_untrusted_certificate(&chain_text)
-        || carries_untrusted_certificate_guidance(&chain_text)
-    {
-        return error;
-    }
-    anyhow::anyhow!(
-        "{}",
-        with_untrusted_certificate_guidance(
-            chain_text.clone(),
-            &chain_text,
-            CertificateClient::RocmCli,
-        )
-    )
+    rocm_core::guide_untrusted_certificate_failure(error, CertificateClient::RocmCli)
 }
 
 /// Puts the step an index fetch belongs to in front of its failure, whatever the
@@ -569,8 +552,7 @@ pub(super) fn download_file(
         ..rocm_core::DownloadRequest::new(url, destination, THEROCK_DOWNLOAD_TIMEOUT)
     };
     rocm_core::download_file_streaming_with_progress(&request, on_progress)
-        .with_context(|| format!("failed to fetch {url}"))
-        .map_err(guide_certificate_failure)?;
+        .with_context(|| format!("failed to fetch {url}"))?;
     Ok(())
 }
 
@@ -721,36 +703,6 @@ mod tests {
         rocm_core::untrusted_certificate_guidance(CertificateClient::RocmCli, cfg!(windows))
     }
 
-    #[test]
-    fn a_certificate_failure_of_a_cli_download_ends_with_the_cli_guidance_once() {
-        let guided = guide_certificate_failure(anyhow::anyhow!(UREQ_CERTIFICATE_TEXT));
-        let message = format!("{guided:#}");
-
-        assert!(
-            message == format!("{UREQ_CERTIFICATE_TEXT}\n\n{}", rocm_cli_guidance()),
-            "the fetch failure, a blank line, then the CLI guidance"
-        );
-        assert!(message.contains("SSL_CERT_FILE"), "names the CLI variable");
-        assert!(
-            !message.contains("UV_SYSTEM_CERTS"),
-            "does not name the uv variable"
-        );
-
-        let twice = guide_certificate_failure(guided);
-        assert!(
-            format!("{twice:#}") == message,
-            "guidance already present is not repeated"
-        );
-    }
-
-    #[test]
-    fn a_failure_that_is_not_a_certificate_one_is_returned_unchanged() {
-        let error = anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/")
-            .context("failed to fetch https://example.test/simple/");
-        let before = format!("{error:?}");
-        assert_eq!(format!("{:?}", guide_certificate_failure(error)), before);
-    }
-
     const FETCH_HEADLINE: &str = "failed to read the example catalog";
 
     /// Every way an error is shown: `{error}` prints the outermost context only,
@@ -808,20 +760,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_failure_that_already_carries_uv_guidance_is_returned_unchanged() {
-        let uv_failure = with_untrusted_certificate_guidance(
-            "uv failed: invalid peer certificate: UnknownIssuer".to_owned(),
-            "invalid peer certificate: UnknownIssuer",
-            CertificateClient::Uv,
-        );
-        let guided = guide_certificate_failure(anyhow::anyhow!("{uv_failure}"));
-        assert!(
-            format!("{guided:#}") == uv_failure,
-            "the uv guidance is left as it was"
-        );
     }
 
     #[test]

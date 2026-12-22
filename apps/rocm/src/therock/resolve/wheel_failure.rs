@@ -4,19 +4,15 @@
 
 //! How a failed wheel resolution is worded: the headline every failure starts
 //! with, the channel and format advice a failure gets unless it is a
-//! certificate failure (`canonical_wheel_resolution_hint`), and the guidance a
-//! certificate failure of the CLI's own download of `uv` ends with
-//! (`guided_cli_download_failure`). `wheel_resolution_error` wraps the error of
-//! the resolution proper; `wheel` also puts `wheel_resolution_headline` on the
-//! earlier fetch of the aggregate root with `fetch`'s
-//! `headline_index_fetch_failure`. The `uv pip compile` metadata
+//! certificate failure (`canonical_wheel_resolution_hint`). `wheel_resolution_error`
+//! wraps the error of the resolution proper; `wheel` also puts
+//! `wheel_resolution_headline` on the earlier fetch of the aggregate root with
+//! `fetch`'s `headline_index_fetch_failure`. The `uv pip compile` metadata
 //! failure words its own certificate case in `resolve_published_pip_package_versions`.
 
+use super::super::fetch::headline_index_fetch_failure;
 use super::super::source::TheRockChannel;
-use rocm_core::{
-    CertificateClient, carries_untrusted_certificate_guidance, reports_untrusted_certificate,
-    runtime_is_windows, with_untrusted_certificate_guidance,
-};
+use rocm_core::{reports_untrusted_certificate, runtime_is_windows};
 
 pub(super) fn wheel_resolution_headline(channel: TheRockChannel, index_url: &str) -> String {
     format!(
@@ -38,42 +34,23 @@ fn wheel_resolution_failure_message(
     format!("{headline}\n\n{}", canonical_wheel_resolution_hint(channel))
 }
 
-/// A certificate failure of the CLI's own download of `uv`, flattened so the
-/// guidance comes last. That download is `ensure_uv_binary` in rocm-core's
-/// `uv.rs`, reached through `uv_for_compile`; it goes through
-/// `download_file_to_path`, which adds no guidance, unlike the index fetches
-/// `download_text_cached` guides. `None` for any other failure, and for one that
-/// already carries guidance, as a `uv` failure does.
-fn guided_cli_download_failure(chain_text: &str, headline: &str) -> Option<anyhow::Error> {
-    if !reports_untrusted_certificate(chain_text)
-        || carries_untrusted_certificate_guidance(chain_text)
-    {
-        return None;
-    }
-    Some(anyhow::anyhow!(
-        "{}",
-        with_untrusted_certificate_guidance(
-            format!("{headline}: {chain_text}"),
-            chain_text,
-            CertificateClient::RocmCli,
-        )
-    ))
-}
-
+/// The error of the resolution proper, under the headline. A certificate
+/// failure already ends with its guidance whichever download raised it: the
+/// index fetches and `rocm_core`'s downloader, which fetches `uv`, both add it.
+/// It is flattened under the headline, as an index fetch's is, so the guidance
+/// stays flush left in what `rocm` prints; the message of a certificate failure
+/// is the headline alone.
 pub(super) fn wheel_resolution_error(
     error: anyhow::Error,
     channel: TheRockChannel,
     index_url: &str,
 ) -> anyhow::Error {
     let chain_text = format!("{error:#}");
-    guided_cli_download_failure(&chain_text, &wheel_resolution_headline(channel, index_url))
-        .unwrap_or_else(|| {
-            error.context(wheel_resolution_failure_message(
-                channel,
-                index_url,
-                &chain_text,
-            ))
-        })
+    let message = wheel_resolution_failure_message(channel, index_url, &chain_text);
+    if reports_untrusted_certificate(&chain_text) {
+        return headline_index_fetch_failure(error, &message);
+    }
+    error.context(message)
 }
 
 /// Advice appended to a failed resolution that is not a certificate failure. It
@@ -98,6 +75,7 @@ fn canonical_wheel_resolution_hint(channel: TheRockChannel) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocm_core::CertificateClient;
 
     #[test]
     fn aggregate_wheel_resolution_hint_does_not_recommend_family_override() {
@@ -143,38 +121,56 @@ mod tests {
     }
 
     const INDEX_URL: &str = "https://example.test/simple";
-    const UV_DOWNLOAD_CERTIFICATE_TEXT: &str = "failed to download uv from \
-         https://example.test/uv/uv.tar.gz: tls connection init failed: \
-         invalid peer certificate: UnknownIssuer";
 
     fn rocm_cli_guidance() -> String {
         rocm_core::untrusted_certificate_guidance(CertificateClient::RocmCli, cfg!(windows))
     }
 
-    // Stands for `ensure_uv_binary`'s download failing: unlike the index fetches,
-    // nothing before `wheel_resolution_error` adds guidance to it. `uv_download_url` in
-    // `crates/rocm-core/src/uv.rs` takes no base override, so unlike the index fetch
-    // that scenario runtime-47 stages, only a proxy forwarder could stage this one.
+    // Stands for `ensure_uv_binary`'s download failing, as `rocm_core`'s downloader
+    // hands it over: with the guidance already on it, which is what the first
+    // statement below does. `uv_download_url` in `crates/rocm-core/src/uv.rs`
+    // takes no base override, so unlike the index fetch that scenario runtime-47
+    // stages, only a proxy forwarder could stage this one; the downloader's own
+    // test `a_certificate_failure_that_ends_a_download_carries_the_guidance_once`
+    // proves it adds the guidance.
     #[test]
     fn a_certificate_failure_of_the_uv_binary_download_ends_with_the_cli_guidance() {
-        let error = wheel_resolution_error(
-            anyhow::anyhow!(UV_DOWNLOAD_CERTIFICATE_TEXT),
-            TheRockChannel::Release,
-            INDEX_URL,
-        );
-        let message = format!("{error:#}");
+        // The layers the real failure has: the downloader's own error, guided, and
+        // the context `ensure_uv_binary` puts on it.
+        let downloaded = rocm_core::guide_untrusted_certificate_failure(
+            anyhow::anyhow!(
+                "failed to download https://example.test/uv/uv.tar.gz: tls connection init \
+                 failed: invalid peer certificate: UnknownIssuer"
+            ),
+            CertificateClient::RocmCli,
+        )
+        .context("failed to download uv from https://example.test/uv/uv.tar.gz");
+        let error = wheel_resolution_error(downloaded, TheRockChannel::Release, INDEX_URL);
 
+        // `rocm` prints `{error:?}`, which would indent a layered error's cause.
+        for shown in [
+            format!("{error}"),
+            format!("{error:#}"),
+            format!("{error:?}"),
+        ] {
+            assert!(
+                shown.ends_with(&rocm_cli_guidance()),
+                "the guidance must come last: {shown}"
+            );
+            assert_eq!(
+                shown.matches(&rocm_cli_guidance()).count(),
+                1,
+                "the guidance appears once"
+            );
+        }
+        let message = format!("{error:#}");
         assert!(
             message.starts_with("failed to resolve TheRock"),
             "starts with the headline"
         );
         assert!(
-            message.contains(UV_DOWNLOAD_CERTIFICATE_TEXT),
+            message.contains("failed to download uv from"),
             "keeps the download failure"
-        );
-        assert!(
-            message.ends_with(&rocm_cli_guidance()),
-            "the guidance must come last"
         );
         assert!(
             message.contains("SSL_CERT_FILE"),

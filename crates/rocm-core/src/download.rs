@@ -8,7 +8,9 @@
 //! chunks (so peak memory does not depend on the artifact size), resumes an
 //! interrupted transfer with a `Range` request, retries transient failures
 //! with exponential backoff, and enforces the caller's size limit, expected
-//! length and SHA-256 digest before publishing the destination file. The
+//! length and SHA-256 digest before publishing the destination file. A failure
+//! caused by an untrusted certificate ends with the guidance for it
+//! (`retry_download`), so every caller of the downloader reports it the same way. The
 //! loopback HTTP/TCP client the readiness probes use lives in `net.rs`; this
 //! module uses `ureq`.
 
@@ -171,8 +173,6 @@ pub fn download_file_streaming_with_progress(
     // contents cannot be attributed to this URL and appending to it would
     // silently produce a corrupt artifact.
     let _ = fs::remove_file(&partial_path);
-    let mut backoff = Backoff::default();
-    let mut attempt = 1;
     // `download_attempt` reports whatever it has on disk for *this* attempt,
     // which resets to 0 on a from-scratch restart even though earlier
     // attempts already progressed further. Clamp to a high-water mark here
@@ -183,20 +183,11 @@ pub fn download_file_streaming_with_progress(
         high_water = high_water.max(written);
         on_progress(high_water, total);
     };
-    let outcome = loop {
-        match download_attempt(request, &partial_path, &mut monotonic_progress) {
-            Ok(outcome) => break outcome,
-            Err(error) => {
-                let retryable = error.retryable && attempt < DOWNLOAD_MAX_ATTEMPTS;
-                if !retryable {
-                    let _ = fs::remove_file(&partial_path);
-                    return Err(error.error);
-                }
-                thread::sleep(backoff.next_delay());
-                attempt += 1;
-            }
-        }
-    };
+    let outcome = retry_download(
+        || download_attempt(request, &partial_path, &mut monotonic_progress),
+        &partial_path,
+        Backoff::default(),
+    )?;
     fs::rename(&partial_path, request.destination).map_err(|error| {
         let _ = fs::remove_file(&partial_path);
         anyhow::Error::new(error).context(format!(
@@ -205,6 +196,36 @@ pub fn download_file_streaming_with_progress(
         ))
     })?;
     Ok(outcome)
+}
+
+/// Runs `attempt` until it succeeds, fails for good, or the attempts are spent.
+/// The error it returns is the last attempt's, with the guidance for an
+/// untrusted certificate added: every download made through this module ends
+/// here, so no caller of it has to ask. Reads that do not go through it, such
+/// as the ranged reads of `gguf_source`, are not covered.
+fn retry_download(
+    mut attempt: impl FnMut() -> Result<DownloadOutcome, DownloadAttemptError>,
+    partial_path: &Path,
+    mut backoff: Backoff,
+) -> Result<DownloadOutcome> {
+    let mut attempts = 1;
+    loop {
+        match attempt() {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => {
+                let retryable = error.retryable && attempts < DOWNLOAD_MAX_ATTEMPTS;
+                if !retryable {
+                    let _ = fs::remove_file(partial_path);
+                    return Err(crate::guide_untrusted_certificate_failure(
+                        error.error,
+                        crate::CertificateClient::RocmCli,
+                    ));
+                }
+                thread::sleep(backoff.next_delay());
+                attempts += 1;
+            }
+        }
+    }
 }
 
 /// Where the in-progress bytes live. Keyed by process id so two processes
@@ -491,6 +512,63 @@ mod tests {
     use crate::crypto::sha256_hex;
     use crate::test_support::TestRoot;
     use std::io::{Read, Write};
+
+    fn quick_backoff() -> Backoff {
+        Backoff::new(Duration::from_millis(1), Duration::from_millis(1), 1)
+    }
+
+    #[test]
+    fn a_certificate_failure_that_ends_a_download_carries_the_guidance_once() {
+        let mut attempts = 0;
+        let error = retry_download(
+            || {
+                attempts += 1;
+                Err(transient(anyhow::anyhow!(
+                    "failed to download https://example.test/uv.tar.gz: \
+                     tls connection init failed: invalid peer certificate: UnknownIssuer"
+                )))
+            },
+            Path::new("unused.part"),
+            quick_backoff(),
+        )
+        .expect_err("the download fails");
+        let message = format!("{error:#}");
+
+        assert_eq!(attempts, DOWNLOAD_MAX_ATTEMPTS, "retried as before");
+        assert!(
+            message.ends_with(&crate::untrusted_certificate_guidance(
+                crate::CertificateClient::RocmCli,
+                cfg!(windows)
+            )),
+            "the guidance comes last: {message}"
+        );
+        let guidance =
+            crate::untrusted_certificate_guidance(crate::CertificateClient::RocmCli, cfg!(windows));
+        assert_eq!(
+            message.matches(&guidance).count(),
+            1,
+            "the guidance appears once"
+        );
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_certificate_one_ends_a_download_unchanged() {
+        let error = retry_download(
+            || {
+                Err(permanent(anyhow::anyhow!(
+                    "HTTP 404 while downloading https://example.test/uv.tar.gz"
+                )))
+            },
+            Path::new("unused.part"),
+            quick_backoff(),
+        )
+        .expect_err("the download fails");
+
+        assert_eq!(
+            format!("{error:#}"),
+            "HTTP 404 while downloading https://example.test/uv.tar.gz"
+        );
+    }
 
     /// How a scripted download server answers one request.
     #[derive(Clone, Copy)]
