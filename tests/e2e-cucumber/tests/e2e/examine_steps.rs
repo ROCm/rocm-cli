@@ -4629,9 +4629,9 @@ async fn assert_the_group_lookup_timeout_is_said_and_no_group_is_denied(world: &
     }
     let notes = entries_from(&json, "notes", "id ");
     assert_eq!(notes.len(), 1, "the notes about `id`: {notes:?}\n{json:#}");
-    assert!(
-        notes[0].starts_with("id timed out after 3 s; the user's groups were not read"),
-        "{notes:?}"
+    assert_eq!(
+        notes[0],
+        "id timed out after 3 s; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
     );
 }
 

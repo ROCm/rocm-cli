@@ -307,8 +307,8 @@ fn probe_user_with(e: &mut Examination, program: &str, timeout: Duration) -> Gro
 fn user_groups_from(e: &mut Examination, capture: &CommandCapture, timeout: Duration) -> GroupList {
     if !capture.succeeded() {
         e.notes.push(format!(
-            "{}; the user's groups were not read, so group membership and access to the \
-             device nodes are not known",
+            "{}; the user's groups were not read, so group membership and access to device \
+             nodes the user does not own are not known",
             ended_phrase("id", capture.outcome, timeout)
         ));
         return GroupList::Untrusted;
@@ -773,7 +773,7 @@ mod fact_probe_outcome_tests {
         assert_eq!(
             e.notes,
             [format!(
-                "{ended}; the user's groups were not read, so group membership and access to the device nodes are not known"
+                "{ended}; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
             )]
         );
         assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
@@ -854,6 +854,48 @@ mod fact_probe_outcome_tests {
         let (e, _) = id_printing(&Ending::PrintsThenExitsLeavingAWriter, "alice video");
         assert_eq!(e.in_render_group, None);
         assert_eq!(e.in_video_group, Some(true));
+    }
+
+    /// A user who owns the node keeps the access its owner bits give, whatever `id`
+    /// did, and the note does not claim the access of that node is unknown.
+    #[test]
+    fn a_node_the_user_owns_keeps_its_access_when_id_failed() {
+        let mut e = Examination::default();
+        let mut capture =
+            CommandCapture::from_text(vec!["id".to_owned()], 1, String::new(), String::new());
+        capture.outcome = CommandOutcome::TimedOut;
+        let list = user_groups_from(&mut e, &capture, LIMIT);
+        assert_eq!(list, GroupList::Untrusted);
+
+        let mut owned = Device::default();
+        record_device_stat(
+            &mut owned,
+            &stat_of("crw-rw----|root|render\n"),
+            "root",
+            list.listed(&e.user_groups),
+        );
+        let mut not_owned = Device::default();
+        record_device_stat(
+            &mut not_owned,
+            &stat_of("crw-rw----|root|render\n"),
+            "alice",
+            list.listed(&e.user_groups),
+        );
+
+        assert_eq!(
+            (owned.user_can_read, owned.user_can_write),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            (not_owned.user_can_read, not_owned.user_can_write),
+            (None, None)
+        );
+        assert_eq!(
+            e.notes,
+            [
+                "id timed out after 1 s; the user's groups were not read, so group membership and access to device nodes the user does not own are not known"
+            ]
+        );
     }
 
     /// The failed wait the executor cannot be made to produce on demand.
