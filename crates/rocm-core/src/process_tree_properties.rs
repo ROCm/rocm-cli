@@ -10,7 +10,7 @@
 //! Tables are generated over a deliberately tiny PID alphabet so that shared
 //! parents, cycles and self-parents come up in a large share of cases instead
 //! of being a measure-zero corner a uniform generator never samples. A
-//! consistent process tree has no cycle, but `collect_process_tree` assembles
+//! consistent process tree has no cycle, but `process_tree_identities` assembles
 //! its table from one `/proc/<pid>/stat` read per PID, each at a different
 //! moment, so a cycle from a PID reused during the scan is rare but cannot be
 //! ruled out; the walk has to terminate on it rather than spin. A self-parent
@@ -76,7 +76,7 @@ fn walk_bounded(root: u32, children: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
     std::process::exit(101);
 }
 
-/// Mirror of the `children` map `collect_process_tree` builds from `/proc`.
+/// Mirror of the `children` map `process_tree_identities` builds from `/proc`.
 fn children_of(table: &[(u32, u32)]) -> HashMap<u32, Vec<u32>> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, ppid) in table {

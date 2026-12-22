@@ -285,4 +285,4 @@ locations = [
   "apps/rocm/src/comfyui/process.rs",
   "crates/rocm-core/src/process.rs",
 ]
-reason = "Separate implementations of one job that differ per platform in opposite directions. On Windows the ComfyUI version runs taskkill /T /F on the whole tree, while rocm-core's terminate_process terminates one process; on Linux rocm-core signals every process it collects with collect_process_tree, while the ComfyUI version runs kill on the root only. They are not interchangeable until their behavior is compared."
+reason = "Separate implementations of one job that differ per platform in opposite directions. On Windows the ComfyUI version runs taskkill /T /F on the whole tree, while rocm-core's terminate_process terminates one process; on Linux rocm-core reads the tree with process_tree_identities and signals the root plus every member whose start-time a live re-check still confirms, while the ComfyUI version runs kill on the root only. They are not interchangeable until their behavior is compared."

@@ -173,6 +173,77 @@ const fn refusal_before_signalling(state: IdentityState) -> Option<TerminationOu
     }
 }
 
+/// How many times a tree-scope stop reads the tree while the root is confirmed
+/// alive but the reads do not list it, before it goes on with the root alone.
+const TREE_READ_ATTEMPTS: u32 = 3;
+
+/// What a tree-scope stop accounts for: the processes to signal and wait on, and
+/// whether the tree under the root could be read at all.
+struct StopMembers {
+    members: Vec<ProcessIdentity>,
+    /// `false` when the reads never listed a root that its own identity confirms
+    /// is running, so `members` is the root alone and what is under it is unknown.
+    tree_read: bool,
+}
+
+/// The processes a tree-scope stop of `id` accounts for, or the verdict that ends
+/// the stop before anything is signalled. `read` is one read of the tree and
+/// `state` the identity of `id` now, supplied by the caller so a test gives every
+/// answer either can give.
+///
+/// A root the reads did not list is not taken for gone on that evidence: `state`
+/// decides. Gone, recycled and unconfirmable end the stop as
+/// [`refusal_before_signalling`] says. A root that still matches is running and
+/// is the named process, and the reads failed to show it (a `/proc` that could
+/// not be listed, a start-time that could not be read), so the tree is read again,
+/// [`TREE_READ_ATTEMPTS`] times in all. When none lists it the stop goes on with
+/// the root alone, which `state` has just confirmed, rather than leaving a
+/// running process unsignalled; `tree_read` records that what is under it was not
+/// seen.
+fn stop_members(
+    id: &ProcessIdentity,
+    mut read: impl FnMut() -> crate::process::TreeRead,
+    state: impl Fn() -> IdentityState,
+) -> Result<StopMembers, TerminationOutcome> {
+    for _ in 0..TREE_READ_ATTEMPTS {
+        match read() {
+            crate::process::TreeRead::Tree(members)
+            | crate::process::TreeRead::Unsettled(members) => {
+                return Ok(StopMembers {
+                    members,
+                    tree_read: true,
+                });
+            }
+            crate::process::TreeRead::RootChanged => {
+                return Err(TerminationOutcome::IdentityMismatch);
+            }
+            crate::process::TreeRead::RootUnlisted => {
+                if let Some(verdict) = refusal_before_signalling(state()) {
+                    return Err(verdict);
+                }
+            }
+        }
+    }
+    Ok(StopMembers {
+        members: vec![*id],
+        tree_read: false,
+    })
+}
+
+/// The verdict for a stop whose tree was never read: a root that went away is
+/// still not a confirmed stop of what was under it, so it is
+/// [`TerminationOutcome::DescendantsUnconfirmed`] and not `Graceful` or `Forced`.
+/// Every other verdict already denies the stop or says nothing was signalled, and
+/// stays as it is.
+const fn after_unread_tree(tree_read: bool, outcome: TerminationOutcome) -> TerminationOutcome {
+    match outcome {
+        TerminationOutcome::Graceful | TerminationOutcome::Forced if !tree_read => {
+            TerminationOutcome::DescendantsUnconfirmed
+        }
+        outcome => outcome,
+    }
+}
+
 /// Whether `state` means the recorded process is definitively no longer running.
 ///
 /// [`IdentityState::Indeterminate`] is intentionally excluded: a process we can
@@ -332,13 +403,24 @@ pub fn terminate_verified(
     // Snapshot the exact processes to account for while the root is still alive.
     // For a tree this binds each descendant PID to its own start-time, so a PID
     // recycled during the wait is never mistaken for a survivor.
-    let members: Vec<ProcessIdentity> = if tree {
-        crate::process::process_tree_pids(id.pid)
-            .into_iter()
-            .map(ProcessIdentity::capture)
-            .collect()
+    //
+    // The root is compared with `id` in the same read, so a root that exited and
+    // whose PID was taken after the check above is not mistaken for it, and neither
+    // are the processes under the process that took it.
+    let StopMembers { members, tree_read } = if tree {
+        match stop_members(
+            id,
+            || crate::process::process_tree_identities(id),
+            || identity_state(id),
+        ) {
+            Ok(found) => found,
+            Err(verdict) => return verdict,
+        }
     } else {
-        vec![*id]
+        StopMembers {
+            members: vec![*id],
+            tree_read: true,
+        }
     };
 
     // Unix can request a graceful shutdown before escalating. Windows has no
@@ -347,9 +429,9 @@ pub fn terminate_verified(
     // to the verified kill path below.
     #[cfg(not(windows))]
     {
-        send_signal(id.pid, Signal::Term, tree);
+        send_signal(id, Signal::Term, tree);
         if wait_for_all_exit(&members, grace) {
-            return TerminationOutcome::Graceful;
+            return after_unread_tree(tree_read, TerminationOutcome::Graceful);
         }
 
         if !force {
@@ -370,18 +452,18 @@ pub fn terminate_verified(
     // that recycled its PID during the wait, so its PID is never targeted
     // directly (it is left to time out rather than risk signalling a stranger).
     if matches!(identity_state(id), IdentityState::Matches) {
-        send_signal(id.pid, Signal::Kill, tree);
+        send_signal(id, Signal::Kill, tree);
     }
     for member in &members {
         if member.pid == id.pid || member.start_ticks.is_none() {
             continue;
         }
         if matches!(identity_state(member), IdentityState::Matches) {
-            send_signal(member.pid, Signal::Kill, false);
+            send_signal(member, Signal::Kill, false);
         }
     }
     if wait_for_all_exit(&members, grace) {
-        TerminationOutcome::Forced
+        after_unread_tree(tree_read, TerminationOutcome::Forced)
     } else {
         TerminationOutcome::TimedOut
     }
@@ -626,7 +708,7 @@ fn settle_roots_that_exited_alone(stops: &mut [RecordedPidStop]) {
 /// recorded identity is confirmed is ever reached by it.
 ///
 /// On Windows the descendants are taken separately, first. [`terminate_verified`]
-/// cannot walk a process tree there (`process_tree_pids` returns just the root),
+/// cannot walk a process tree there (`process_tree_identities` returns just the root),
 /// and the engine runs one level below the recorded PID, because the daemon
 /// launches it through an `__engine-serve-http` process: a root-only kill would
 /// leave the engine running and still holding the device.
@@ -970,18 +1052,18 @@ fn wait_for_all_exit(members: &[ProcessIdentity], grace: Duration) -> bool {
 }
 
 #[cfg(not(windows))]
-fn send_signal(pid: u32, signal: Signal, tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal, tree: bool) -> bool {
     let raw = match signal {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
     };
-    crate::process::signal_process_scope(pid, raw, tree)
+    crate::process::signal_process_scope(id, raw, tree)
 }
 
 #[cfg(windows)]
-fn send_signal(pid: u32, signal: Signal, _tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal, _tree: bool) -> bool {
     debug_assert!(matches!(signal, Signal::Kill));
-    crate::terminate_process(pid).is_ok()
+    crate::terminate_process(id.pid).is_ok()
 }
 
 /// Read the kernel start-time (field 22 of `/proc/<pid>/stat`) for `pid`.
@@ -992,7 +1074,7 @@ fn send_signal(pid: u32, signal: Signal, _tree: bool) -> bool {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_start_ticks(&stat)
 }
 
@@ -1063,7 +1145,7 @@ pub fn process_start_ticks(_pid: u32) -> Option<u64> {
 /// reaped promptly, so this mainly guards the reaped-by-us and slow-init cases.
 #[cfg(target_os = "linux")]
 fn process_has_exited(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_state_char(&stat) == Some('Z'),
         // No stat file: the process is gone; `process_is_running` handles the
         // authoritative check, so report "not a zombie" here.
@@ -1080,23 +1162,44 @@ fn process_has_exited(_pid: u32) -> bool {
     false
 }
 
+/// The text of one `/proc/<pid>/stat` after its `comm` field, where the process
+/// state is the first field, the parent PID the second and the start-time the
+/// twentieth.
+///
+/// The stat file is read as bytes and `comm` is skipped by its last `)`: a process
+/// name is whatever bytes the process gave itself, and can hold spaces,
+/// parentheses and bytes that are not UTF-8, so reading the file as a string would
+/// lose every process with such a name. Everything after `comm` is ASCII. The one
+/// place `/proc/<pid>/stat` is cut apart, shared by the start-time, state and
+/// process-tree reads.
+#[cfg(any(not(windows), test))]
+pub(crate) fn stat_after_comm(stat: &[u8]) -> Option<&str> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[close + 1..]).ok()
+}
+
 /// Parse the process state character (field 3) from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
-fn parse_state_char(stat: &str) -> Option<char> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().next()?.chars().next()
+fn parse_state_char(stat: &[u8]) -> Option<char> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
 }
 
 /// Parse the `starttime` field (field 22) from the contents of
 /// `/proc/<pid>/stat`.
 ///
-/// The `comm` field (field 2) can contain spaces and parentheses, so parsing
-/// begins after the final `)`. From there, field 3 (`state`) is index 0, making
-/// `starttime` index 19.
+/// Parsing begins after `comm` ([`stat_after_comm`]). From there, field 3
+/// (`state`) is index 0, making `starttime` index 19.
 #[cfg(any(target_os = "linux", test))]
-fn parse_start_ticks(stat: &str) -> Option<u64> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+fn parse_start_ticks(stat: &[u8]) -> Option<u64> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -1130,20 +1233,159 @@ mod tests {
         // Fields 3..=22 after "(comm)"; field 22 (starttime) is the value 9988.
         let stat = "1234 (server) S 1 1234 1234 0 -1 4194304 100 0 0 0 5 6 0 0 20 0 1 0 9988 \
                     123456789 42 18446744073709551615 1 1 0 0 0 0 0 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(9988));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(9988));
     }
 
     #[test]
     fn parse_start_ticks_handles_comm_with_spaces_and_parens() {
         // A comm containing spaces and a ')' must not fool the parser.
         let stat = "42 (weird ) name) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7777 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(7777));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(7777));
     }
 
     #[test]
     fn parse_start_ticks_rejects_malformed() {
-        assert_eq!(parse_start_ticks("no parens here"), None);
-        assert_eq!(parse_start_ticks("123 (short) S 1 2 3"), None);
+        assert_eq!(parse_start_ticks(b"no parens here"), None);
+        assert_eq!(parse_start_ticks(b"123 (short) S 1 2 3"), None);
+    }
+
+    /// A process name is raw bytes, so a `comm` that is not UTF-8 must not hide
+    /// the process: the start-time is still read, as it is past a `comm` with
+    /// spaces and parentheses.
+    #[test]
+    fn parse_start_ticks_reads_past_a_comm_that_is_not_utf8() {
+        let stat = b"42 (sl\xffe) p) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 6161 0 0";
+        assert_eq!(parse_start_ticks(stat), Some(6161));
+    }
+
+    /// The same read on a real process whose `comm` is not UTF-8: the kernel takes
+    /// a process's name from the file it was started from, so a `sleep` linked
+    /// under such a name has one. Its start-time and state are read; a string read
+    /// of its stat file returns nothing for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_with_a_comm_that_is_not_utf8_has_a_start_time() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(sleep) = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rocm-comm-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let link = dir.join(std::ffi::OsStr::from_bytes(b"sl\xffeep"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(sleep, &link).expect("link sleep under the odd name");
+        let mut child = Command::new(&link).arg("30").spawn().expect("spawn it");
+        let pid = child.id();
+
+        // Until the child has exec'd it still carries its parent's name.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let is_utf8 = loop {
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("a live process has stat");
+            let is_utf8 = std::str::from_utf8(&stat).is_ok();
+            if !is_utf8 || std::time::Instant::now() >= deadline {
+                break is_utf8;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let ticks = process_start_ticks(pid);
+        let exited = process_has_exited(pid);
+        child.kill().expect("kill it");
+        child.wait().expect("reap it");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !is_utf8,
+            "the process name is not UTF-8, which is what this test is about"
+        );
+        assert!(ticks.is_some(), "a start-time was read past the odd name");
+        assert!(!exited, "a running process is not a zombie");
+    }
+
+    fn unlisted_run(state: IdentityState) -> (Result<StopMembers, TerminationOutcome>, u32) {
+        let reads = std::cell::Cell::new(0);
+        let found = stop_members(
+            &ProcessIdentity::new(10, Some(100)),
+            || {
+                reads.set(reads.get() + 1);
+                crate::process::TreeRead::RootUnlisted
+            },
+            || state,
+        );
+        (found, reads.get())
+    }
+
+    /// A root the tree read did not list is "already gone" only when its own
+    /// identity confirms it, and is never signalled or called stopped on a guess:
+    /// gone, recycled and unconfirmable end the stop at the first read.
+    #[test]
+    fn a_root_missing_from_the_tree_read_is_gone_only_when_confirmed() {
+        for (state, verdict) in [
+            (IdentityState::Gone, TerminationOutcome::AlreadyGone),
+            (
+                IdentityState::Recycled,
+                TerminationOutcome::IdentityMismatch,
+            ),
+            (IdentityState::Indeterminate, TerminationOutcome::Unverified),
+        ] {
+            let (found, reads) = unlisted_run(state);
+            assert_eq!(found.err(), Some(verdict), "{state:?}");
+            assert_eq!(reads, 1, "{state:?}: the answer does not need another read");
+        }
+    }
+
+    /// A root that is running and is the named process but that no read listed is
+    /// read again and then stopped on its own: the stop is not ended `Unverified`
+    /// with a confirmed process left running, and it says the tree was not seen.
+    #[test]
+    fn a_confirmed_root_the_reads_never_list_is_stopped_alone() {
+        let (found, reads) = unlisted_run(IdentityState::Matches);
+        let found = found.expect("the root is confirmed, so the stop goes on");
+        assert_eq!(reads, TREE_READ_ATTEMPTS);
+        assert_eq!(found.members, [ProcessIdentity::new(10, Some(100))]);
+        assert!(!found.tree_read, "what is under the root was not seen");
+    }
+
+    /// A read that lists the root after one that did not is used, with the tree
+    /// it found, and a read that finds another process on the PID ends the stop.
+    #[test]
+    fn a_later_read_that_lists_the_root_is_the_tree_the_stop_uses() {
+        use crate::process::TreeRead;
+
+        let root = ProcessIdentity::new(10, Some(100));
+        let child = ProcessIdentity::new(11, Some(110));
+        let mut answers = vec![TreeRead::Tree(vec![root, child]), TreeRead::RootUnlisted];
+        let found = stop_members(
+            &root,
+            || answers.pop().expect("a read"),
+            || IdentityState::Matches,
+        )
+        .expect("the second read lists the root");
+        assert_eq!(found.members, [root, child]);
+        assert!(found.tree_read);
+
+        let changed = stop_members(&root, || TreeRead::RootChanged, || IdentityState::Matches);
+        assert_eq!(changed.err(), Some(TerminationOutcome::IdentityMismatch));
+    }
+
+    /// A stop that never saw the tree does not claim to have stopped it: a root
+    /// that went away is `descendants_unconfirmed`, and every other verdict stands.
+    #[test]
+    fn a_stop_that_never_saw_the_tree_is_not_a_confirmed_stop() {
+        for outcome in [TerminationOutcome::Graceful, TerminationOutcome::Forced] {
+            assert_eq!(
+                after_unread_tree(false, outcome),
+                TerminationOutcome::DescendantsUnconfirmed
+            );
+            assert_eq!(after_unread_tree(true, outcome), outcome);
+        }
+        assert_eq!(
+            after_unread_tree(false, TerminationOutcome::TimedOut),
+            TerminationOutcome::TimedOut
+        );
     }
 
     #[test]
