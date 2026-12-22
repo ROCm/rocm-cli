@@ -173,18 +173,74 @@ const fn refusal_before_signalling(state: IdentityState) -> Option<TerminationOu
     }
 }
 
-/// The verdict for a root that the process-tree read did not list, given what a
-/// second look at its identity says.
+/// How many times a tree-scope stop reads the tree while the root is confirmed
+/// alive but the reads do not list it, before it goes on with the root alone.
+const TREE_READ_ATTEMPTS: u32 = 3;
+
+/// What a tree-scope stop accounts for: the processes to signal and wait on, and
+/// whether the tree under the root could be read at all.
+struct StopMembers {
+    members: Vec<ProcessIdentity>,
+    /// `false` when the reads never listed a root that its own identity confirms
+    /// is running, so `members` is the root alone and what is under it is unknown.
+    tree_read: bool,
+}
+
+/// The processes a tree-scope stop of `id` accounts for, or the verdict that ends
+/// the stop before anything is signalled. `read` is one read of the tree and
+/// `state` the identity of `id` now, supplied by the caller so a test gives every
+/// answer either can give.
 ///
-/// Only a root that is confirmed gone is `AlreadyGone`. One that is still running,
-/// or that cannot be told apart from a stranger, has no row to read but has not
-/// exited, so nothing is signalled on a guess and the result says it was not
-/// verified.
-const fn outcome_for_unlisted_root(state: IdentityState) -> TerminationOutcome {
-    match state {
-        IdentityState::Gone => TerminationOutcome::AlreadyGone,
-        IdentityState::Recycled => TerminationOutcome::IdentityMismatch,
-        IdentityState::Matches | IdentityState::Indeterminate => TerminationOutcome::Unverified,
+/// A root the reads did not list is not taken for gone on that evidence: `state`
+/// decides. Gone, recycled and unconfirmable end the stop as
+/// [`refusal_before_signalling`] says. A root that still matches is running and
+/// is the named process, and the reads failed to show it (a `/proc` that could
+/// not be listed, a start-time that could not be read), so the tree is read again,
+/// [`TREE_READ_ATTEMPTS`] times in all. When none lists it the stop goes on with
+/// the root alone, which `state` has just confirmed, rather than leaving a
+/// running process unsignalled; `tree_read` records that what is under it was not
+/// seen.
+fn stop_members(
+    id: &ProcessIdentity,
+    mut read: impl FnMut() -> crate::process::TreeRead,
+    state: impl Fn() -> IdentityState,
+) -> Result<StopMembers, TerminationOutcome> {
+    for _ in 0..TREE_READ_ATTEMPTS {
+        match read() {
+            crate::process::TreeRead::Tree(members)
+            | crate::process::TreeRead::Unsettled(members) => {
+                return Ok(StopMembers {
+                    members,
+                    tree_read: true,
+                });
+            }
+            crate::process::TreeRead::RootChanged => {
+                return Err(TerminationOutcome::IdentityMismatch);
+            }
+            crate::process::TreeRead::RootUnlisted => {
+                if let Some(verdict) = refusal_before_signalling(state()) {
+                    return Err(verdict);
+                }
+            }
+        }
+    }
+    Ok(StopMembers {
+        members: vec![*id],
+        tree_read: false,
+    })
+}
+
+/// The verdict for a stop whose tree was never read: a root that went away is
+/// still not a confirmed stop of what was under it, so it is
+/// [`TerminationOutcome::DescendantsUnconfirmed`] and not `Graceful` or `Forced`.
+/// Every other verdict already denies the stop or says nothing was signalled, and
+/// stays as it is.
+const fn after_unread_tree(tree_read: bool, outcome: TerminationOutcome) -> TerminationOutcome {
+    match outcome {
+        TerminationOutcome::Graceful | TerminationOutcome::Forced if !tree_read => {
+            TerminationOutcome::DescendantsUnconfirmed
+        }
+        outcome => outcome,
     }
 }
 
@@ -351,17 +407,20 @@ pub fn terminate_verified(
     // The root is compared with `id` in the same read, so a root that exited and
     // whose PID was taken after the check above is not mistaken for it, and neither
     // are the processes under the process that took it.
-    let members: Vec<ProcessIdentity> = if tree {
-        match crate::process::process_tree_identities(id) {
-            crate::process::TreeRead::Tree(members)
-            | crate::process::TreeRead::Unsettled(members) => members,
-            crate::process::TreeRead::RootGone => {
-                return outcome_for_unlisted_root(identity_state(id));
-            }
-            crate::process::TreeRead::RootChanged => return TerminationOutcome::IdentityMismatch,
+    let StopMembers { members, tree_read } = if tree {
+        match stop_members(
+            id,
+            || crate::process::process_tree_identities(id),
+            || identity_state(id),
+        ) {
+            Ok(found) => found,
+            Err(verdict) => return verdict,
         }
     } else {
-        vec![*id]
+        StopMembers {
+            members: vec![*id],
+            tree_read: true,
+        }
     };
 
     // Unix can request a graceful shutdown before escalating. Windows has no
@@ -372,7 +431,7 @@ pub fn terminate_verified(
     {
         send_signal(id, Signal::Term, tree);
         if wait_for_all_exit(&members, grace) {
-            return TerminationOutcome::Graceful;
+            return after_unread_tree(tree_read, TerminationOutcome::Graceful);
         }
 
         if !force {
@@ -404,7 +463,7 @@ pub fn terminate_verified(
         }
     }
     if wait_for_all_exit(&members, grace) {
-        TerminationOutcome::Forced
+        after_unread_tree(tree_read, TerminationOutcome::Forced)
     } else {
         TerminationOutcome::TimedOut
     }
@@ -1246,27 +1305,86 @@ mod tests {
         assert!(!exited, "a running process is not a zombie");
     }
 
-    /// A root the tree read did not list is "already gone" only when a second look
-    /// confirms it: one that is still running (its row could not be read) or cannot
-    /// be told from a stranger is reported unverified, and nothing is signalled or
-    /// claimed stopped on a guess.
+    fn unlisted_run(state: IdentityState) -> (Result<StopMembers, TerminationOutcome>, u32) {
+        let reads = std::cell::Cell::new(0);
+        let found = stop_members(
+            &ProcessIdentity::new(10, Some(100)),
+            || {
+                reads.set(reads.get() + 1);
+                crate::process::TreeRead::RootUnlisted
+            },
+            || state,
+        );
+        (found, reads.get())
+    }
+
+    /// A root the tree read did not list is "already gone" only when its own
+    /// identity confirms it, and is never signalled or called stopped on a guess:
+    /// gone, recycled and unconfirmable end the stop at the first read.
     #[test]
     fn a_root_missing_from_the_tree_read_is_gone_only_when_confirmed() {
+        for (state, verdict) in [
+            (IdentityState::Gone, TerminationOutcome::AlreadyGone),
+            (
+                IdentityState::Recycled,
+                TerminationOutcome::IdentityMismatch,
+            ),
+            (IdentityState::Indeterminate, TerminationOutcome::Unverified),
+        ] {
+            let (found, reads) = unlisted_run(state);
+            assert_eq!(found.err(), Some(verdict), "{state:?}");
+            assert_eq!(reads, 1, "{state:?}: the answer does not need another read");
+        }
+    }
+
+    /// A root that is running and is the named process but that no read listed is
+    /// read again and then stopped on its own: the stop is not ended `Unverified`
+    /// with a confirmed process left running, and it says the tree was not seen.
+    #[test]
+    fn a_confirmed_root_the_reads_never_list_is_stopped_alone() {
+        let (found, reads) = unlisted_run(IdentityState::Matches);
+        let found = found.expect("the root is confirmed, so the stop goes on");
+        assert_eq!(reads, TREE_READ_ATTEMPTS);
+        assert_eq!(found.members, [ProcessIdentity::new(10, Some(100))]);
+        assert!(!found.tree_read, "what is under the root was not seen");
+    }
+
+    /// A read that lists the root after one that did not is used, with the tree
+    /// it found, and a read that finds another process on the PID ends the stop.
+    #[test]
+    fn a_later_read_that_lists_the_root_is_the_tree_the_stop_uses() {
+        use crate::process::TreeRead;
+
+        let root = ProcessIdentity::new(10, Some(100));
+        let child = ProcessIdentity::new(11, Some(110));
+        let mut answers = vec![TreeRead::Tree(vec![root, child]), TreeRead::RootUnlisted];
+        let found = stop_members(
+            &root,
+            || answers.pop().expect("a read"),
+            || IdentityState::Matches,
+        )
+        .expect("the second read lists the root");
+        assert_eq!(found.members, [root, child]);
+        assert!(found.tree_read);
+
+        let changed = stop_members(&root, || TreeRead::RootChanged, || IdentityState::Matches);
+        assert_eq!(changed.err(), Some(TerminationOutcome::IdentityMismatch));
+    }
+
+    /// A stop that never saw the tree does not claim to have stopped it: a root
+    /// that went away is `descendants_unconfirmed`, and every other verdict stands.
+    #[test]
+    fn a_stop_that_never_saw_the_tree_is_not_a_confirmed_stop() {
+        for outcome in [TerminationOutcome::Graceful, TerminationOutcome::Forced] {
+            assert_eq!(
+                after_unread_tree(false, outcome),
+                TerminationOutcome::DescendantsUnconfirmed
+            );
+            assert_eq!(after_unread_tree(true, outcome), outcome);
+        }
         assert_eq!(
-            outcome_for_unlisted_root(IdentityState::Gone),
-            TerminationOutcome::AlreadyGone
-        );
-        assert_eq!(
-            outcome_for_unlisted_root(IdentityState::Recycled),
-            TerminationOutcome::IdentityMismatch
-        );
-        assert_eq!(
-            outcome_for_unlisted_root(IdentityState::Matches),
-            TerminationOutcome::Unverified
-        );
-        assert_eq!(
-            outcome_for_unlisted_root(IdentityState::Indeterminate),
-            TerminationOutcome::Unverified
+            after_unread_tree(false, TerminationOutcome::TimedOut),
+            TerminationOutcome::TimedOut
         );
     }
 
