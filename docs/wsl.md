@@ -392,8 +392,11 @@ Resolve that error first, then run `rocm diagnose --distro` again.
 If it reports `could not inspect '<name>'; wsl.exe timed out after <n> s, so the
 probe inside the distribution did not finish`, the distribution did not stop:
 it was slow to start, or a command in the probe did not finish in time. The probe
-runs `rocminfo`, which has no limit of its own inside the probe. To see whether
-it hangs, run it inside the distro:
+runs `rocminfo` with a limit of 15 seconds where the distribution has a `timeout`
+command, and a `rocminfo` that hangs then does not cost the rest of the
+inspection: it is reported as not having answered. Where the distribution has no
+`timeout` command, `rocminfo` has no limit inside the probe, so it is the first
+thing to check. To see whether it hangs, run it inside the distro:
 
 ```powershell
 wsl -d <name> --exec rocminfo
