@@ -121,11 +121,10 @@ pub use binary_paths::{
 pub use codex_bridge::{CodexBridgeEngine, CodexBridgeGpuSnapshot, CodexBridgeSnapshot};
 pub use command_capture::{CommandCapture, CommandOutcome, command_capture_text};
 pub use config::{
-    AutomationsConfig, BuiltinWatcherSpec, CONFIG_LOCK_TIMEOUT, ConfigLock, DashboardConfig,
-    DashboardDaemonConfig, DashboardTuiConfig, EngineUserConfig, ManagedToolConfig,
-    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, PermissionsConfig, ProviderUserConfig,
-    RocmCliConfig, SetupConfig, TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig,
-    WatcherMode, WatcherUserConfig, builtin_watcher, builtin_watchers,
+    BuiltinWatcherSpec, ConfigLock, DashboardDaemonConfig, EngineUserConfig, ManagedToolConfig,
+    PERMISSIONS_MODE_ASK, PERMISSIONS_MODE_FULL_ACCESS, RocmCliConfig, SetupConfig,
+    TELEMETRY_MODE_LOCAL, TELEMETRY_MODE_OFF, TelemetryConfig, WatcherMode, builtin_watcher,
+    builtin_watchers,
 };
 pub use confirm::{
     interactive_terminal, require_yes_or_interactive, require_yes_or_interactive_with,
@@ -220,17 +219,14 @@ pub use managed_runtime::{
 };
 use managed_runtime::{collect_sdk_library_paths, managed_therock_sdk_probe_candidates};
 pub use model_catalog::{
-    GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelCatalogPlatform,
-    ModelRecipeArtifactRecord, ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord,
-    ModelRecipeEngineRecord, ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry,
-    ModelRecipeRegistrySource, ModelRecipeUnsupportedCombinationRecord,
-    builtin_model_recipe_registry, builtin_model_recipes, engine_recipe_gfx_support,
-    load_model_recipe_index, load_model_recipe_registry, load_signed_model_recipe_index,
-    model_artifact_cache_marker_path, model_artifact_cache_status, model_catalog_platforms,
-    model_recipe_featured, model_recipe_index_signature_path, model_recipe_staleness_warning,
-    model_recipe_target_platform_label, model_recipe_targets_platform, normalize_model_ref,
-    platform_matches_gfx_family, resolve_builtin_model_recipe, resolve_model_recipe,
-    resolve_model_recipe_artifact, verify_model_recipe_index_signature,
+    GfxSupport, MODEL_RECIPE_STALE_AFTER_MS, ModelArtifactCacheStatus, ModelRecipeArtifactRecord,
+    ModelRecipeArtifactSourcePolicyRecord, ModelRecipeEndpointRecord, ModelRecipeEngineRecord,
+    ModelRecipeIndexDocument, ModelRecipeRecord, ModelRecipeRegistry, ModelRecipeRegistrySource,
+    ModelRecipeUnsupportedCombinationRecord, builtin_model_recipe_registry, builtin_model_recipes,
+    engine_recipe_gfx_support, load_model_recipe_registry, model_artifact_cache_status,
+    model_catalog_platforms, model_recipe_featured, model_recipe_staleness_warning,
+    model_recipe_target_platform_label, model_recipe_targets_platform, platform_matches_gfx_family,
+    resolve_builtin_model_recipe, resolve_model_recipe, resolve_model_recipe_artifact,
 };
 pub use net::{
     AUTO_SERVE_PORT_SPAN, DEFAULT_LOCAL_HOST, DEFAULT_LOCAL_PORT, HttpResponseParts,
