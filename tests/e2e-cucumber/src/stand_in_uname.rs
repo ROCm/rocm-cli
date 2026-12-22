@@ -25,10 +25,12 @@ pub fn stand_in_uname_script(release_body: &str, log: &Path) -> String {
     )
 }
 
-/// The text of a stand-in `uname` that prints half a build line and never finishes
-/// when asked for the version (`-v`), and runs `real`, the runner's own `uname`, for
-/// every other call. `real` is quoted for the shell, because the runner's `PATH`
-/// may run through a directory whose name holds a single quote.
+/// The text of a stand-in `uname` that hangs on `-v`.
+///
+/// It prints half a build line and never finishes when asked for the version
+/// (`-v`), and runs `real`, the runner's own `uname`, for every other call. `real`
+/// is quoted for the shell, because the runner's `PATH` may run through a
+/// directory whose name holds a single quote.
 #[must_use]
 pub fn hung_version_uname_script(real: &Path) -> String {
     let real = single_quoted(&real.to_string_lossy());
