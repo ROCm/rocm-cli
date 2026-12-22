@@ -1623,8 +1623,8 @@ Feature: GPU detection and system inspection
   # never answers, so the run lasts the probe's own limit (a few seconds), the
   # inspection must finish well inside the stand-in's 120 s sleep, and it must
   # name the timeout. A slow `lspci` that exits 0 is
-  # `examine-48`'s; the other probes (rocminfo, the framework probes) are covered
-  # by unit tests, because a scenario for each would wait out its limit again.
+  # `examine-48`'s, and a hung `rocminfo` on WSL is `examine-122`'s; the native
+  # Linux `rocminfo` and the framework probes have unit tests and no scenario yet.
   @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
   Scenario: examine-121 - A PCI listing tool that never answers is reported as having timed out
     Given a machine whose lspci never answers
