@@ -8129,8 +8129,7 @@ exit "$rc"
         }
     }
 
-    /// Stops a path dropping out of a category, which would skip its job on a
-    /// pull request. Owner: `.github/actions/classify-changes/action.yml`.
+    /// The categories are owned by `.github/actions/classify-changes/action.yml`.
     #[test]
     fn path_categories_hold_the_paths_a_glob_edit_could_drop() {
         let filters = paths_filters(&read_classify_action());
@@ -12730,7 +12729,7 @@ permissions:
         );
         assert!(
             gate.contains("if: failure() || cancelled()"),
-            "the gate must cancel the queue step it started when it fails or is cancelled"
+            "the gate job block must hold a step with `if: failure() || cancelled()`"
         );
         // A push's run is never superseded, so its gates go one at a time per
         // ref, every waiting one kept (`queue: max`: none is cancelled unstarted,
@@ -12855,15 +12854,8 @@ permissions:
         }
     }
 
-    /// The queue side's half of the gate's contract, as the gate reads it: the
-    /// lane's release report sits at `<model>/release/results/report.json` of
-    /// the finish step's `queue-pr-run-results` artifact, the model being the
-    /// one that took the lane's claim by GPU family; this is one such path. The queue side is not in this
-    /// repository: these are the gate's half, shared by the runs built from
-    /// `Gate::default`; other runs write their own paths, some for a model or
-    /// channel of their own. Only the runs built from `Gate::default` use it,
-    /// and `Gate`, its `Default` impl and the test that names it are
-    /// `cfg(unix)`, so it is too.
+    /// The report path in the results `Gate::default` writes. `cfg(unix)` because
+    /// `Gate` is.
     #[cfg(unix)]
     const QUEUE_REPORT_PATH: &str = "mi325x/release/results/report.json";
 
