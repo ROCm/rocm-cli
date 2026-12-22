@@ -3694,8 +3694,13 @@ async fn assert_rocdxg_detail_names_the_cache(world: &mut E2eWorld) {
 /// not claim the GPU works: the scenarios turn on whether it is found, not on
 /// what it says.
 fn plant_stand_in_rocminfo(dir: &std::path::Path) {
+    plant_rocminfo_script(dir, "#!/bin/sh\nexit 0\n");
+}
+
+/// Plant a stand-in `rocminfo` in `dir` that runs `script`, a shell script.
+fn plant_rocminfo_script(dir: &std::path::Path, script: &str) {
     std::fs::create_dir_all(dir).expect("failed to create the stand-in rocminfo directory");
-    rocm_core::fake_executable::write_fake_executable(&dir.join("rocminfo"), "#!/bin/sh\nexit 0\n")
+    rocm_core::fake_executable::write_fake_executable(&dir.join("rocminfo"), script)
         .expect("failed to write the stand-in rocminfo");
 }
 
@@ -3739,6 +3744,26 @@ async fn wsl_machine_with_rocminfo_on_path(world: &mut E2eWorld) {
         .to_owned();
     let tools = root.join("rocminfo-bin");
     plant_stand_in_rocminfo(&tools);
+    set_planted_wsl_path(world, &[tools]);
+}
+
+#[given("a WSL machine whose rocminfo never answers")]
+async fn wsl_machine_whose_rocminfo_never_answers(world: &mut E2eWorld) {
+    plant_wsl_machine_with_unregistered_rocdxg(world, "");
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let tools = root.join("rocminfo-bin");
+    // `exec` makes the sleep the process the CLI started, so the CLI's deadline
+    // kills it and no process is left holding the pipes. The sleep is named by
+    // path because the planted `PATH` leaves out every runner directory that
+    // holds a `rocminfo`, which on the Instinct lane's runner left neither
+    // `/usr/bin` nor `/bin` in it. A bare `sleep` is then not found, the stand-in
+    // exits 127 at once and the probe reads that as "no GPU seen".
+    plant_rocminfo_script(&tools, "#!/bin/sh\nexec /bin/sleep 120\n");
     set_planted_wsl_path(world, &[tools]);
 }
 
@@ -4265,6 +4290,50 @@ async fn assert_the_inspection_reports_the_lspci_timeout(world: &mut E2eWorld) {
     );
     assert!(
         failures[0].starts_with("lspci timed out after ") && !failures[0].contains("non-zero"),
+        "{failures:?}"
+    );
+}
+
+#[then("the inspection succeeds without waiting for rocminfo to answer")]
+async fn assert_the_inspection_did_not_wait_for_rocminfo_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        "it did not stop `rocminfo` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection reports that rocminfo timed out and does not say that no GPU is visible")]
+async fn assert_the_wsl_rocminfo_timeout_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    assert_eq!(
+        json.pointer("/rocminfo_status")
+            .and_then(serde_json::Value::as_str),
+        Some("timed-out"),
+        "{json:#}"
+    );
+    // `null` is "not determined"; `false` is the report that no GPU is visible,
+    // which the WSL diagnosis reads as evidence against the host driver.
+    assert!(
+        json.pointer("/wsl/rocm_sees_gpu")
+            .is_some_and(serde_json::Value::is_null),
+        "rocm_sees_gpu must be null after a hang, not false:\n{json:#}"
+    );
+    let failures: Vec<&str> = json
+        .pointer("/probe_failures")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `probe_failures` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|failure| failure.starts_with("rocminfo"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rocminfo failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("rocminfo timed out after "),
         "{failures:?}"
     );
 }

@@ -72,8 +72,32 @@ pub(crate) const fn reported_rc(outcome: CommandOutcome) -> i32 {
     }
 }
 
-/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is, and return how it
-/// ended with its decoded stdout.
+/// Words for how a run that did not exit `0` ended, led by `program`'s name: a
+/// timeout is a different fact from a non-zero exit, a failed wait or a program
+/// that could not be started, and a probe that records any of them says which.
+///
+/// `timeout` is the limit the run was given, named only for a timeout.
+///
+/// The words are the ones the Linux fact probes' entries already used. `rocm fix`
+/// words the same outcomes for a step that may have changed something
+/// (`outcome_phrase` in `fix/consent.rs`: "timed out after 60s and was stopped",
+/// "exited 3"), and its tests and the messages users see pin those, so the two do
+/// not share one function.
+#[must_use]
+pub(crate) fn ended_phrase(program: &str, outcome: CommandOutcome, timeout: Duration) -> String {
+    match outcome {
+        CommandOutcome::TimedOut => format!("{program} timed out after {} s", timeout.as_secs()),
+        CommandOutcome::WaitFailed => format!("{program} could not be waited for"),
+        CommandOutcome::Signaled(_) => format!("{program} was killed by a signal"),
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
+            format!("{program} could not be started")
+        }
+        CommandOutcome::Exited(_) => format!("{program} returned non-zero"),
+    }
+}
+
+/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is, and return its
+/// capture with the decoded stdout.
 ///
 /// Decoding is by declaration, not detection. Sniffing the encoding cannot work
 /// here: UTF-16LE text in a Latin or Cyrillic script is made entirely of bytes
@@ -81,15 +105,18 @@ pub(crate) const fn reported_rc(outcome: CommandOutcome) -> i32 {
 /// mojibake — no NUL-density or validity test can tell the two apart. The one
 /// reliable fact is which program produced the bytes.
 ///
-/// The text is the only part of the capture the decoding changes, so it is the
-/// only part returned; the outcome is [`run`]'s.
+/// The text is the only part of the capture the decoding changes, so it is
+/// returned beside it. The capture's own `stdout` is those bytes read as UTF-8,
+/// which for this program is not text: read the decoded string, and the capture
+/// for [`CommandCapture::outcome`] and [`CommandCapture::incomplete_output_note`].
 pub(crate) fn run_utf16le(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> (CommandOutcome, String) {
+) -> (CommandCapture, String) {
     let capture = run(program, args, timeout);
-    (capture.outcome, decode_utf16le(&capture.stdout_raw))
+    let text = decode_utf16le(&capture.stdout_raw);
+    (capture, text)
 }
 
 pub(crate) fn decode_utf16le(bytes: &[u8]) -> String {
@@ -325,6 +352,33 @@ mod tests {
                 b"out",
                 "{outcome:?}"
             );
+        }
+    }
+
+    #[test]
+    fn every_ending_has_its_own_words_led_by_the_program() {
+        let limit = Duration::from_secs(7);
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let cases = [
+            (CommandOutcome::TimedOut, "tool timed out after 7 s"),
+            (CommandOutcome::WaitFailed, "tool could not be waited for"),
+            (
+                CommandOutcome::Signaled(Some(9)),
+                "tool was killed by a signal",
+            ),
+            (
+                CommandOutcome::Signaled(None),
+                "tool was killed by a signal",
+            ),
+            (CommandOutcome::NotFound, "tool could not be started"),
+            (
+                CommandOutcome::SpawnFailed(denied),
+                "tool could not be started",
+            ),
+            (CommandOutcome::Exited(3), "tool returned non-zero"),
+        ];
+        for (outcome, words) in cases {
+            assert_eq!(ended_phrase("tool", outcome, limit), words, "{outcome:?}");
         }
     }
 

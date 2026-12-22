@@ -7,10 +7,11 @@
 
 use super::Examination;
 use super::library_copies::libraries_on_ld_path;
+use crate::command_capture::CommandCapture;
 use crate::host_gpu::{
     CpuFacts, read_linux_cpu_facts, run_windows_system_query, windows_cpu_facts_with,
 };
-use crate::probe_exec::{MEDIUM, SHORT, read_host_text, run};
+use crate::probe_exec::{MEDIUM, SHORT, ended_phrase, read_host_text, run};
 use crate::process::truncate_to_chars;
 use crate::{runtime_is_linux, runtime_is_windows};
 
@@ -41,6 +42,50 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "PATH",
 ];
 
+/// The Windows version line `cmd /C ver` prints, with `program` and its limit as
+/// parameters so a test can run a stand-in on any host (`probe_os` reaches this
+/// only where `runtime_is_windows()` holds, which is fixed at compile time).
+///
+/// A run that timed out leaves the version empty, which reads as "not collected",
+/// rather than keep the half a line that arrived; the note says so. It is a note
+/// and not a `probe_failures` entry because the version is informational, and an
+/// entry would grade the whole examination `degraded` for it. A run that exited
+/// `0` with output still arriving keeps its line and adds a note.
+fn windows_os_version_with(
+    e: &mut Examination,
+    program: &str,
+    timeout: std::time::Duration,
+) -> String {
+    windows_os_version_from(e, &run(program, &["/C", "ver"], timeout), timeout)
+}
+
+/// [`windows_os_version_with`] on a finished run, so a test on any host can hand
+/// it an ending of its choosing.
+///
+/// Unlike the `hipInfo.exe` and PowerShell reads, which use their output only
+/// from a run that exited `0`, this keeps what `cmd` printed after any ending but
+/// a timeout or a failed wait: it did so before the timeout was told apart, and
+/// the tests pin it.
+fn windows_os_version_from(
+    e: &mut Examination,
+    capture: &CommandCapture,
+    timeout: std::time::Duration,
+) -> String {
+    if capture.outcome.ran_out_of_time() {
+        e.notes.push(format!(
+            "{}; the Windows version was not read",
+            ended_phrase("cmd", capture.outcome, timeout)
+        ));
+        return String::new();
+    }
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "cmd output may be incomplete ({why}); the Windows version may be cut short"
+        ));
+    }
+    capture.stdout.trim().to_owned()
+}
+
 pub(super) fn probe_os(e: &mut Examination) {
     // The OS *version*, mirroring examine.py's `platform.version()`. This used
     // to hold `std::env::consts::OS`, which is the OS *name* and so merely
@@ -52,7 +97,7 @@ pub(super) fn probe_os(e: &mut Examination) {
     e.os_version = if runtime_is_linux() {
         run("uname", &["-v"], SHORT).stdout.trim().to_owned()
     } else if runtime_is_windows() {
-        run("cmd", &["/C", "ver"], SHORT).stdout.trim().to_owned()
+        windows_os_version_with(e, "cmd", SHORT)
     } else {
         String::new()
     };
@@ -1986,5 +2031,178 @@ mod tests {
                 "the reads outlived the timeout: {elapsed:?}"
             );
         }
+    }
+}
+
+/// What the Windows version read makes of each way `cmd /C ver` can end, run
+/// through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod windows_os_version_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    /// The version the read gave and the examination it wrote its notes into.
+    fn version(ending: &Ending) -> (String, Examination) {
+        let (_dir, program) = plant_stand_in(ending, VER);
+        let mut e = Examination::default();
+        let version = windows_os_version_with(&mut e, &program, LIMIT);
+        (version, e)
+    }
+
+    #[test]
+    fn a_cmd_that_is_not_there_leaves_the_version_empty_and_says_nothing() {
+        let (version, e) = version(&Ending::Missing);
+        assert_eq!(version, "");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_gives_the_version_line() {
+        let (version, e) = version(&Ending::PrintsThenExits(0));
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cmd_that_exits_non_zero_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::PrintsThenExits(3));
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cmd_killed_by_a_signal_still_gives_what_it_printed() {
+        let (version, e) = version(&Ending::Killed);
+        assert_eq!(version, VER);
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_cmd_that_times_out_leaves_the_version_empty_and_says_so_in_a_note() {
+        let (version, e) = version(&Ending::PrintsThenHangs);
+        assert_eq!(
+            version, "",
+            "half a version line is not a version: it would be reasoned over"
+        );
+        assert_eq!(
+            e.notes,
+            ["cmd timed out after 1 s; the Windows version was not read"]
+        );
+        assert!(
+            e.probe_failures.is_empty(),
+            "an unread version is not a failure: {:?}",
+            e.probe_failures
+        );
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_a_writer_left_behind_gives_the_line_with_a_note() {
+        let (version, e) = version(&Ending::PrintsThenExitsLeavingAWriter);
+        assert_eq!(version, VER);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("cmd output may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+}
+
+/// What the Windows version read makes of each ending of `cmd /C ver`, on a
+/// hand-built run, so the Windows CI job runs the matrix too: the sibling module
+/// above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod windows_os_version_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const VER: &str = "Microsoft Windows [Version 10.0.19045.5555]";
+
+    /// The version the read gave for a run that ended as `outcome` having printed
+    /// `stdout`, and the examination it wrote its notes into.
+    fn version(
+        outcome: CommandOutcome,
+        stdout: &str,
+        detail: Option<&str>,
+    ) -> (String, Examination) {
+        let mut e = Examination::default();
+        let version = windows_os_version_from(
+            &mut e,
+            &scripted_capture(&["probe"], outcome, stdout, "", detail),
+            LIMIT,
+        );
+        (version, e)
+    }
+
+    #[test]
+    fn a_cmd_that_could_not_be_started_leaves_the_version_empty_and_says_nothing() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+        ] {
+            let (version, e) = version(outcome, "", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_or_is_killed_gives_what_it_printed_without_a_note() {
+        for outcome in [
+            CommandOutcome::Exited(0),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            let (version, e) = version(outcome, VER, None);
+            assert_eq!(version, VER, "{outcome:?}");
+            assert!(e.notes.is_empty(), "{outcome:?}: {:?}", e.notes);
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_runs_out_of_time_leaves_the_version_empty_and_says_which_way_in_a_note() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "cmd timed out after 1 s"),
+            (CommandOutcome::WaitFailed, "cmd could not be waited for"),
+        ] {
+            // Half a line had arrived, which is not a version.
+            let (version, e) = version(outcome, "Microsoft Windows [Vers", None);
+            assert_eq!(version, "", "{outcome:?}");
+            assert_eq!(
+                e.notes,
+                [format!("{words}; the Windows version was not read")],
+                "{outcome:?}"
+            );
+            assert!(e.probe_failures.is_empty(), "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_that_exits_zero_with_output_still_arriving_gives_the_line_with_a_note() {
+        let (version, e) = version(
+            CommandOutcome::Exited(0),
+            VER,
+            Some("output was still arriving when the wait ended"),
+        );
+        assert_eq!(version, VER);
+        assert_eq!(
+            e.notes,
+            [
+                "cmd output may be incomplete (output was still arriving when the wait ended); the Windows version may be cut short"
+            ]
+        );
     }
 }

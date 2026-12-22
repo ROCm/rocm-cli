@@ -160,10 +160,13 @@ pub struct WslFacts {
     pub rocminfo: bool,
     /// Whether ROCm can actually enumerate a GPU here.
     ///
-    /// `None` when `rocminfo` is absent, so the question could not be asked. This
-    /// is the only WSL-collected evidence that the plumbing is complete yet no
-    /// device is reachable, which is what distinguishes an out-of-date Windows
-    /// host driver from a distro-side fault. The probe's own `has_amd_gpu` cannot
+    /// `None` when `rocminfo` is absent, so the question could not be asked, and
+    /// when it was asked and could not be answered: the run hit its limit
+    /// (`rocminfo_status` is then `timed-out`), or its list may be short and shows
+    /// no GPU. This is the only WSL-collected evidence that the plumbing is
+    /// complete yet no device is reachable, which is what distinguishes an
+    /// out-of-date Windows host driver from a distro-side fault. The probe's own
+    /// `has_amd_gpu` cannot
     /// stand in: the probes that populate it are skipped here, so it is `false`
     /// straight out of the probe. It only becomes meaningful once
     /// [`Examination::adopt_wsl_host_gpu`] has set it from the Windows-side
