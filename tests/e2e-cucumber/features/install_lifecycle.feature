@@ -158,6 +158,7 @@ Feature: Release install lifecycle
     And an installer fixture has a malformed current key and the generated public key next
     And the signed bundle is installed through the pinned-key fixture
     Then the installer reports the signature verified
+    And the installer says the bundle archive was checked against the pinned release key
     And the installed rocm binary is present
 
   @id:lifecycle-windows-all-pinned-keys-malformed @lifecycle @requires-os:windows
@@ -793,3 +794,178 @@ Feature: Release install lifecycle
     And the signed bundle is installed with a zero-padded COLUMNS and no way to measure
     Then every download progress frame stays within the terminal
     And the installed rocm binary is present
+
+  # A reinstall deletes the files the previous install recorded. The record is a
+  # plain file a user can edit or a crash can corrupt, so an entry that climbs out
+  # of the install directory must not take a file outside it along. install.ps1
+  # refuses the same entry, but no Windows scenario feeds it one (lifecycle-16
+  # only purges an ordinary stale entry). The other entry shapes are covered by
+  # tests/install-sh/run.sh; lifecycle-07 is this scenario's Linux sibling.
+  @id:lifecycle-linux-reinstall-refuses-record-entry-outside-install-dir @lifecycle @requires-os:linux
+  Scenario: lifecycle-64 - Linux - a reinstall does not delete a file outside the install directory named by a recorded entry with ..
+    Given a freshly built release tree
+    And a generated signing keypair
+    And a signed bundle installed with the shell profile updated
+    When a recorded entry climbs out of the install directory with .. to a file beside it
+    And a stale engine entry is recorded in the prior install
+    And the signed bundle is reinstalled with the shell profile updated
+    Then the installer reports skipping the recorded entry outside the install directory
+    And the file outside the install directory is still there
+    And the stale engine entry is gone
+    And the installed rocm binary is present
+
+  # ── Boolean environment switches ─────────────────────────────────────────
+  # Both installers read ROCM_CLI_REQUIRE_SIGNATURE (and the PATH switches)
+  # through one rule: 1, true, yes or on turns a switch on and 0, false, no or
+  # off turns it off, whatever the case, and any other value is refused by name
+  # before anything is downloaded. install.sh once matched `true` and `TRUE`
+  # only, so `True` silently meant off and a pull request bundle with no
+  # signature installed although one was asked for. The pull request channel is
+  # where that shows, because it is the one path that has no signature to find.
+  # `tests/install-sh/pr_channel.sh` runs the same spellings through install.sh
+  # one by one, whitespace padding included; these scenarios put a mixed-case
+  # spelling and an unrecognised value through both installers, and
+  # `ROCM_CLI_UPDATE_USER_PATH` through install.ps1, which is the one that reads
+  # it. `ROCM_CLI_DOWNLOAD_ONLY` is install.sh's alone, so only Linux has a
+  # scenario for it.
+
+  @id:lifecycle-linux-switch-mixed-case-requires-signature @lifecycle @requires-os:linux
+  Scenario: lifecycle-65 - Linux - a signature required as ROCM_CLI_REQUIRE_SIGNATURE=True is refused for a pull request build, as =1 is, and installs nothing
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "True"
+    Then the install fails because a signature cannot be required for a pull request build
+    And no binaries are activated in the target directory
+
+  # A spelled-out off for the shell PATH switch, which install.ps1 also reads. The
+  # installer once read only a literal 0 as off, so `Off` left the user PATH edited.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path-shell @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-66 - Windows - ROCM_CLI_UPDATE_SHELL_PATH=Off leaves the user PATH alone
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_SHELL_PATH set to "Off"
+    Then the installer does not touch the user PATH
+    And the installed rocm and rocmd binaries are present
+
+  @id:lifecycle-linux-switch-unrecognised-signature-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-67 - Linux - an unrecognised ROCM_CLI_REQUIRE_SIGNATURE value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "ture"
+    Then the install fails naming ROCM_CLI_REQUIRE_SIGNATURE and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-windows-switch-unrecognised-signature-value @lifecycle @requires-os:windows
+  Scenario: lifecycle-68 - Windows - an unrecognised ROCM_CLI_REQUIRE_SIGNATURE value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_REQUIRE_SIGNATURE set to "ture"
+    Then the install fails naming ROCM_CLI_REQUIRE_SIGNATURE and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-linux-switch-unrecognised-path-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-69 - Linux - an unrecognised ROCM_CLI_UPDATE_SHELL_PATH value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_SHELL_PATH set to "maybe"
+    Then the install fails naming ROCM_CLI_UPDATE_SHELL_PATH and the value "maybe" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-windows-switch-unrecognised-path-value @lifecycle @requires-os:windows
+  Scenario: lifecycle-70 - Windows - an unrecognised ROCM_CLI_UPDATE_USER_PATH value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "maybe"
+    Then the install fails naming ROCM_CLI_UPDATE_USER_PATH and the value "maybe" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  @id:lifecycle-linux-switch-unrecognised-download-only-value @lifecycle @requires-os:linux
+  Scenario: lifecycle-71 - Linux - an unrecognised ROCM_CLI_DOWNLOAD_ONLY value is refused by name before gh is called, and installs nothing
+    Given a freshly built release tree
+    And a GitHub CLI stand-in that knows no pull requests
+    When the pull request channel pr-1048 is installed with ROCM_CLI_DOWNLOAD_ONLY set to "ture"
+    Then the install fails naming ROCM_CLI_DOWNLOAD_ONLY and the value "ture" as not a recognised switch value
+    And gh was never called
+    And no binaries are activated in the target directory
+
+  # A spelled-out off for the user PATH switch. The scenario captures the user
+  # PATH first so that a regression that did edit it is restored afterwards.
+  @id:lifecycle-windows-switch-spelled-off-keeps-user-path @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-72 - Windows - ROCM_CLI_UPDATE_USER_PATH=False leaves the user PATH alone
+    Given a freshly built release tree
+    And CI built a bundle for pull request 1048 whose newest run has expired
+    And the user PATH is captured for restoration
+    When the pull request channel pr-1048 is installed with ROCM_CLI_UPDATE_USER_PATH set to "False"
+    Then the installer does not touch the user PATH
+    And the installed rocm and rocmd binaries are present
+
+  # ── What the installer says it wrote, and what it verified ───────────
+  #
+  # The wording is the installers' to own; these scenarios hold each statement
+  # to the state it describes: a listed file exists, the archive named is the
+  # one that was installed, and the folder named is the one the installed tool
+  # reports (lifecycle-75; lifecycle-77 repeats only the wording, which is the
+  # same on Windows). The line naming the pinned release key is not reachable
+  # with a key the user supplies: lifecycle-11 reaches it through the
+  # PowerShell installer's pinned-key fixture, and tests/install-sh/run.sh does
+  # the same for install.sh with a copy that pins its own test key.
+
+  @id:lifecycle-linux-install-lists-its-records @lifecycle @requires-os:linux
+  Scenario: lifecycle-73 - Linux - a finished install lists the install manifest beside the programs, and names no record of edits when it made none
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    Then the installer lists the install manifest beside the installed programs
+    And the installer names no record of edits because it made none
+
+  @id:lifecycle-linux-signature-line-names-archive-and-key @lifecycle @requires-os:linux
+  Scenario: lifecycle-74 - Linux - the signature line says which archive was checked and that the user's own key was used
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key PEM
+    And the signed bundle is installed with the public key PEM
+    Then the installer says the bundle archive was checked against the key the user supplied
+
+  @id:lifecycle-linux-install-says-where-files-live @lifecycle @requires-os:linux
+  Scenario: lifecycle-75 - Linux - the installer says where ROCm CLI keeps its files, and the installed tool keeps them there
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    And the installed rocm examine runs with the default folders
+    Then the installer says where ROCm CLI keeps its files
+    And the installed rocm keeps its data and cache in the folder the installer named
+
+  @id:lifecycle-linux-install-names-its-edit-record @lifecycle @requires-os:linux
+  Scenario: lifecycle-76 - Linux - an install that edits the shell profile names the record of that edit
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file updating the shell profile
+    Then the installer names the record of the edits it made
+
+  @id:lifecycle-windows-install-states-records-key-and-folder @lifecycle @requires-os:windows
+  Scenario: lifecycle-77 - Windows - the installer lists its install manifest, names the archive and key it verified, and says where ROCm CLI keeps its files
+    Given a freshly built release tree
+    And a generated signing keypair
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file
+    Then the installer lists the install manifest beside the installed programs
+    And the installer says the bundle archive was checked against the key the user supplied
+    And the installer says where ROCm CLI keeps its files
+
+  @id:lifecycle-windows-install-names-its-edit-record @lifecycle @requires-os:windows @serial
+  Scenario: lifecycle-78 - Windows - an install that adds the install folder to the user PATH names the record of that edit
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the user PATH is captured for restoration
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed updating the user PATH
+    Then the installer names the record of the edits it made

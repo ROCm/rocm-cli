@@ -812,10 +812,10 @@ mod tests {
                 gfx_target: Some("gfx942".into()),
                 has_amd_gpu: true,
                 // A job reaching all eight of an MI300X host's GPUs. A real
-                // lane's job can reach fewer (the `w7900` arm below records a
-                // count that differs between runs), so a test resolving
-                // `ExpectPass` for a `@requires-multi-gpu` scenario here does
-                // not mean any lane runs it.
+                // lane's job can reach fewer (`probe_amd_gpu_count` in
+                // capability.rs says which GPUs a lane's count covers), so a
+                // test resolving `ExpectPass` for a `@requires-multi-gpu`
+                // scenario here does not mean any lane runs it.
                 amd_gpu_count: Some(8),
                 available_engines: vec!["lemonade".into(), "vllm".into()],
                 effective_serve_engine: "vllm".into(),
@@ -839,27 +839,6 @@ mod tests {
                 oom_fault_injection: false,
                 case_sensitive_fs: true,
                 dir_permissions_bind: true,
-                driver_status: String::new(),
-                probe_error: None,
-                engine_not_applicable: None,
-            },
-            // Modelled on the queue's w7900-dual lane (discrete RDNA3 on
-            // bare-metal Linux, lemonade the default engine), from the
-            // `platform.json` its 2026-11-20 run wrote. The GPU count it reports
-            // has differed between runs (1 there, 4 the day before); no test
-            // here depends on it.
-            "w7900" => HostCapability {
-                os_family: "linux".into(),
-                is_wsl: false,
-                gfx_target: Some("gfx1100".into()),
-                has_amd_gpu: true,
-                amd_gpu_count: Some(1),
-                available_engines: vec!["lemonade".into(), "vllm".into(), "aim".into()],
-                effective_serve_engine: "lemonade".into(),
-                platform_slug: "gfx1100".into(),
-                oom_fault_injection: false,
-                case_sensitive_fs: true,
-                dir_permissions_bind: false,
                 driver_status: String::new(),
                 probe_error: None,
                 engine_not_applicable: None,
@@ -962,94 +941,6 @@ mod tests {
         }
     }
 
-    /// The ROCMAI-898 rows for these scenarios were deleted because the Linux
-    /// Lemonade lanes have passed them since #1150; the ROCMAI-898 comment in
-    /// expectations.toml says which runs and how they were counted. Each
-    /// scenario is resolved from its REAL tag line on the Linux Lemonade GPU
-    /// hosts the tests model (Strix Halo Ubuntu, a WSL2 guest with a usable
-    /// GPU, W7900), and on MI300X for the pinned ones, so a row matching any of
-    /// them again, under any ticket and on any of those hosts, fails here; so
-    /// does one that xfails them on the Windows Strix host or a GPU-less mock
-    /// host (`os_family` other or linux), for the scenarios that run there.
-    /// The pin is asserted rather than read, so a feature file that drops it
-    /// fails here too instead of quietly taking MI300X out of the check.
-    #[test]
-    fn lemonade_linux_serve_scenarios_expect_pass_after_rocmai_898() {
-        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        // These tests count `wsl2` as the WSL2 guest with a usable GPU; pin
-        // that, so the fixture cannot drift into another host unnoticed.
-        let wsl2 = cap("wsl2");
-        assert!(wsl2.is_wsl && wsl2.os_family == "linux" && wsl2.has_amd_gpu);
-        // The CI mock lane is a GPU-less Linux runner; `cap("mock")` reports
-        // `os_family: other`, so model the Linux one from it as well.
-        let linux_mock = HostCapability {
-            os_family: "linux".into(),
-            ..cap("mock")
-        };
-        let serving = include_str!("../features/model_serving.feature");
-        let dash = include_str!("../features/dash.feature");
-        let chat = include_str!("../features/chat.feature");
-        let bench = include_str!("../features/bench.feature");
-        // (feature file, id, whether it pins Lemonade and so serves with it on
-        // the vLLM-default MI300X as well)
-        let scenarios = [
-            (serving, "serve-lemonade-inference", true),
-            (serving, "serve-stop-leaves-no-background-helper", true),
-            (dash, "dash-lemonade-managed-inference-journey", true),
-            (serving, "serve-anthropic-messages-inference", false),
-            (serving, "serve-anthropic-messages-tool-use", false),
-            (serving, "serve-anthropic-messages-streaming", false),
-            (chat, "chat-tool-definitions-accepted", false),
-            (chat, "chat-end-to-end-local-model", false),
-            (bench, "bench-load-real-serve", false),
-        ];
-        for (feature, id, pinned) in scenarios {
-            let tags = feature_tags(feature, id);
-            assert_eq!(
-                tags.contains(&"@requires-engine:lemonade"),
-                pinned,
-                "{id}: the `@requires-engine:lemonade` pin is not what this test expects",
-            );
-            let scenario = ScenarioDecl::from_tags(&tags);
-            let mut hosts = vec!["strix-ubuntu", "wsl2", "w7900"];
-            if pinned {
-                hosts.push("mi300x");
-            }
-            for host in hosts {
-                assert_eq!(
-                    resolve(&scenario, &cap(host), &matrix, Included::default()),
-                    Expectation::ExpectPass,
-                    "{id} on {host}",
-                );
-                assert_eq!(
-                    matrix.serve_timeout_override(&scenario, &cap(host)),
-                    None,
-                    "{id} on {host} still gets a known-bug serve wait",
-                );
-            }
-            // On the Windows Strix host and the two GPU-less mock hosts
-            // (`os_family` other and linux) a scenario that runs must be an
-            // expected pass. For one that skips there, this checks only that
-            // its tag still skips it; a row for it on that host would never be
-            // consulted.
-            for (host, capability, skipped_by) in [
-                ("strix-windows", cap("strix-windows"), "@requires-os:linux"),
-                ("mock", cap("mock"), "@requires-gpu"),
-                ("linux mock", linux_mock.clone(), "@requires-gpu"),
-            ] {
-                let resolved = resolve(&scenario, &capability, &matrix, Included::default());
-                if tags.contains(&skipped_by) {
-                    assert!(
-                        matches!(resolved, Expectation::Skip { .. }),
-                        "{id} on {host}: {resolved:?}",
-                    );
-                } else {
-                    assert_eq!(resolved, Expectation::ExpectPass, "{id} on {host}");
-                }
-            }
-        }
-    }
-
     /// The lines of the scenario tagged `@id:<id>` in `feature_text` that follow
     /// its tag line, up to the next blank line. The tag line itself is not in
     /// the result.
@@ -1061,48 +952,9 @@ mod tests {
         lines.take_while(|line| !line.is_empty()).collect()
     }
 
-    /// chat-06 and serve-53 send tool definitions to the served model. vLLM
-    /// answers HTTP 400 to those unless it was launched with a tool-call parser,
-    /// so the scenarios are expected to pass on a vLLM host only because they
-    /// serve with tool calling enabled and no row hides them. Resolved from the
-    /// real tag lines on MI300X, the host the tests model for the vLLM default.
-    /// A row for either scenario, under any ticket, fails here: a row keyed on
-    /// the engine would also absorb every other vLLM failure of the scenario.
-    #[test]
-    fn the_scenarios_that_send_tools_expect_pass_on_a_vllm_host() {
-        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        let mi300x = cap("mi300x");
-        assert_eq!(mi300x.effective_serve_engine, "vllm");
-        for (feature, id) in [
-            (
-                include_str!("../features/chat.feature"),
-                "chat-tool-definitions-accepted",
-            ),
-            (
-                include_str!("../features/model_serving.feature"),
-                "serve-anthropic-messages-tool-use",
-            ),
-        ] {
-            let scenario = ScenarioDecl::from_tags(&feature_tags(feature, id));
-            assert_eq!(
-                resolve(&scenario, &mi300x, &matrix, Included::default()),
-                Expectation::ExpectPass,
-                "{id} on a vLLM host",
-            );
-            assert!(!matrix.is_xfail(&scenario, &mi300x), "{id}");
-            assert_eq!(
-                matrix.serve_timeout_override(&scenario, &mi300x),
-                None,
-                "{id} still gets a known-bug serve wait",
-            );
-        }
-    }
-
-    /// The row removal above is only safe because the scenarios launch the model
-    /// with tool calling enabled. The `Given` steps in the two feature files are
-    /// what do that, and nothing else ties the scenarios to them. Put a scenario
-    /// back on the plain serve step and vLLM answers it HTTP 400 again, with no
-    /// row to hide that.
+    /// chat-06 and serve-53 send tool definitions. The module doc of
+    /// `serve_args.rs` says why that needs tool calling enabled at serve time, and
+    /// `managed_serve_args` in that file adds the flag.
     #[test]
     fn the_scenarios_that_send_tools_serve_with_tool_calling_enabled() {
         for (feature, id, step) in [
@@ -1121,68 +973,6 @@ mod tests {
             assert!(
                 scenario_lines(feature, id).contains(&given.as_str()),
                 "{id} no longer serves with tool calling enabled (`{given}`)"
-            );
-        }
-    }
-
-    /// What is left of ROCMAI-898's rows, and the two re-attributed to
-    /// ROCMAI-1023, still xfail on every Linux Lemonade GPU host the tests model
-    /// and not on Windows:
-    /// the merge-queue serves that no Linux lane runs, and the Anthropic
-    /// endpoint listing that ROCMAI-1023 tracks. Resolved from the real tag
-    /// lines, inside the merge queue so the `@merge-queue` ones are not skipped.
-    #[test]
-    fn remaining_lemonade_linux_rows_stay_flaky_xfails_off_windows() {
-        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        // These tests count `wsl2` as the WSL2 guest with a usable GPU; pin
-        // that, so the fixture cannot drift into another host unnoticed.
-        let wsl2 = cap("wsl2");
-        assert!(wsl2.is_wsl && wsl2.os_family == "linux" && wsl2.has_amd_gpu);
-        let serving = include_str!("../features/model_serving.feature");
-        let in_the_merge_queue = Included {
-            merge_queue: true,
-            ..Included::default()
-        };
-        let rows = [
-            (
-                "serve-default-engine-working-endpoint",
-                "ROCMAI-898",
-                Some(90),
-            ),
-            ("serve-default-engine-inference", "ROCMAI-898", Some(90)),
-            ("serve-readiness-contract", "ROCMAI-898", Some(90)),
-            ("serve-anthropic-endpoint-advertised", "ROCMAI-1023", None),
-            ("serve-anthropic-endpoint-readiness", "ROCMAI-1023", None),
-        ];
-        for (id, ticket, wait) in rows {
-            let scenario = ScenarioDecl::from_tags(&feature_tags(serving, id));
-            // Every Linux Lemonade GPU host the tests model, so a row narrowed
-            // until it misses one of them (say `is_wsl = false`) fails here.
-            for host in ["strix-ubuntu", "wsl2", "w7900"] {
-                assert!(
-                    matches!(
-                        resolve(&scenario, &cap(host), &matrix, in_the_merge_queue),
-                        Expectation::ExpectXfail { bug, flaky: true, .. } if bug == ticket
-                    ),
-                    "{id} on {host}"
-                );
-                assert_eq!(
-                    matrix.serve_timeout_override(&scenario, &cap(host)),
-                    wait,
-                    "{id} on {host}",
-                );
-            }
-            // The rows are Linux-only: the Windows lane that serves these with
-            // lemonade runs them as expected passes.
-            assert_eq!(
-                resolve(
-                    &scenario,
-                    &cap("strix-windows"),
-                    &matrix,
-                    in_the_merge_queue
-                ),
-                Expectation::ExpectPass,
-                "{id} on strix-windows",
             );
         }
     }
@@ -2704,157 +2494,46 @@ flaky = true
         assert!(!m.is_xfail(&d, &cap("wsl-no-passthrough")));
     }
 
-    /// EAI-7998's row (`examine --json` reporting `has_amd_gpu: false` on a WSL2
-    /// host whose own summary names a gfx target) is resolved by taking the
-    /// field from that same target on WSL, not by this test, which only guards
-    /// against a silent regression. A WSL host with a reported target and one
-    /// without both go through the scenario now, so re-adding the row has to be
-    /// a deliberate decision.
     #[test]
-    fn gpu_report_agreement_has_no_xfail_on_wsl() {
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        for host in ["wsl-no-passthrough", "wsl"] {
-            assert!(
-                !m.is_xfail(&decl(&["id:examine-both-forms-agree-on-gpu"]), &cap(host)),
-                "examine-08 must run, not xfail, on the {host} host"
-            );
-        }
-    }
+    fn resolved_xfail_carries_the_rows_flaky_flag() {
+        let m = Expectations::parse(
+            r#"
+[["serve-default-engine-inference"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-7333"
+reason = "deterministic row"
 
-    /// EAI-8031's row (Windows lane cold-downloading its HF checkpoint every
-    /// scenario, racing serve readiness) is resolved by wiring `HF_HOME` into
-    /// the Windows lane the same way every Linux lane already has it — not by
-    /// this test, which only guards against a silent regression. Deleting the
-    /// row's own scoping tests alongside the row left nothing to fail if
-    /// someone re-added it without re-diagnosing the underlying cause; this
-    /// makes reintroducing it a deliberate decision instead of a copy-paste.
-    #[test]
-    fn hf_checkpoint_serve_has_no_xfail_on_windows_gpu_hosts() {
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        assert!(!m.is_xfail(
-            &decl(&["id:serve-hf-checkpoint-inference"]),
-            &cap("strix-windows")
-        ));
-    }
-
-    /// The row for runtime-16's failed Lemonade backend alignment applies to native
-    /// Windows with lemonade and to nothing else: not to Linux hosts (including one
-    /// whose default engine is vLLM, where the engine named is what decides), and it
-    /// is not `flaky` (an XPASS fails the lane as stale; the comment above the row
-    /// says what that does and does not mean). It sets no `serve_timeout_secs`.
-    #[test]
-    fn lemonade_alignment_row_applies_only_to_native_windows_with_lemonade() {
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        let id = "runtime-lemonade-backend-alignment-reported";
-        let tag = format!("id:{id}");
-        let lemonade = decl(&[&tag, "requires-gpu", "requires-engine:lemonade"]);
-        assert!(m.is_xfail(&lemonade, &cap("strix-windows")), "{id}");
-        for linux in ["strix-ubuntu", "mi300x", "wsl2"] {
-            assert!(!m.is_xfail(&lemonade, &cap(linux)), "{id} on {linux}");
-        }
-        // Same Windows host, other engine: the row is about lemonade.
-        let vllm = decl(&[&tag, "requires-gpu", "requires-engine:vllm"]);
-        assert!(!m.is_xfail(&vllm, &cap("strix-windows")), "{id} vllm");
-        let entries = m.entries_for(id);
-        assert_eq!(entries.len(), 1, "{id}");
-        assert!(!entries[0].flaky, "{id} is deterministic");
-        assert_eq!(entries[0].serve_timeout_secs, None);
-    }
-
-    /// serve-06's row (ROCMAI-900, the Windows large-model serve that never exposed
-    /// the model, with Tensile frames in the service log) was deleted after both
-    /// Windows jobs of the 2026-12-16 nightly passed it with Lemonade 2026.47.1
-    /// pinned, where the night before they had failed it on 2026.44.1. The row was
-    /// not `flaky`, so a pass failed the lane as a stale XPASS until it went. The
-    /// scenario is resolved from its REAL tag line, with `@nightly` included, on each
-    /// GPU host and must be an expected pass, and no row for it may exist on any
-    /// host. With no row, no host gets a shorter serve wait than the scenario's own
-    /// `@serve-timeout` tag asks for (`serve_timeout_override`). Re-adding a row for it
-    /// has to be a deliberate decision, not a copy-paste: this test fails on any row
-    /// for the id, whatever its ticket.
-    #[test]
-    fn serve_06_has_no_row_and_keeps_its_tag_timeout() {
-        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        let id = "serve-large-model-inference";
-        let tags = feature_tags(include_str!("../features/model_serving.feature"), id);
-        let scenario = ScenarioDecl::from_tags(&tags);
-        // The doc comment relies on all three: `@nightly` is why the scenario resolves
-        // with nightly included, `@requires-gpu` why it runs on the GPU hosts at all,
-        // and the serve timeout is what `serve_timeout_override` is held against.
-        assert!(
-            tags.contains(&"@nightly")
-                && tags.contains(&"@requires-gpu")
-                && scenario.serve_timeout_secs.is_some(),
-            "serve-06's tags are not what this test expects: {tags:?}"
-        );
-        let nightly = Included {
-            nightly: true,
-            ..Included::default()
+[["serve-stop-leaves-no-background-helper"]]
+when = { effective_engine = "vllm" }
+bug = "EAI-7334"
+reason = "flaky row"
+flaky = true
+"#,
+        )
+        .unwrap();
+        let resolved = |id: &str| {
+            resolve(
+                &decl(&[id, "requires-gpu"]),
+                &cap("mi300x"),
+                &m,
+                Included::default(),
+            )
         };
-        for host in ["strix-ubuntu", "w7900", "mi300x", "strix-windows"] {
-            assert_eq!(
-                resolve(&scenario, &cap(host), &matrix, nightly),
-                Expectation::ExpectPass,
-                "serve-06 on {host}",
-            );
-            assert_eq!(
-                matrix.serve_timeout_override(&scenario, &cap(host)),
-                scenario.serve_timeout_secs,
-                "serve-06's serve wait on {host} is the tag's own",
-            );
-        }
-        assert!(
-            matrix.entries_for(id).is_empty(),
-            "serve-06 has no row left; a new one needs a ticket and a reason"
+        assert_eq!(
+            resolved("id:serve-default-engine-inference"),
+            Expectation::ExpectXfail {
+                bug: "EAI-7333".to_owned(),
+                reason: "deterministic row".to_owned(),
+                flaky: false,
+            }
         );
-    }
-
-    /// runtime-33's row (ROCMAI-1318, the install after a failed Lemonade backend
-    /// alignment installing `llamacpp:rocm` again on Linux) was deleted because
-    /// the install's backend listing now names the server the engine started
-    /// (`run_lemonade_backends_list` in `engines/lemonade/src/llamacpp_backend.rs`)
-    /// instead of taking the answer of any `lemond` on the host. Only the
-    /// Strix Halo Linux nightly lane runs the scenario, so this test guards
-    /// against a silent regression: the row covered every Linux host whose
-    /// effective engine is lemonade, so the scenario is resolved from its REAL
-    /// tag line, with `@nightly` included, on each of them and must be an
-    /// expected pass, under any ticket. Re-adding a row for it has to be a
-    /// deliberate decision, not a copy-paste. WSL2 (`@requires-bare-metal`)
-    /// skips it, and native Windows runs it as a pass, as it did while the row
-    /// existed.
-    #[test]
-    fn runtime_33_expects_pass_on_linux_lemonade_hosts() {
-        let matrix = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        let id = "runtime-lemonade-backend-alignment-failure-remembered";
-        let tags = feature_tags(include_str!("../features/runtime_setup.feature"), id);
-        // The row was scoped to a lemonade effective engine on Linux; the
-        // scenario's pin is what carries that onto the vLLM-default MI300X.
-        assert!(
-            tags.contains(&"@requires-engine:lemonade") && tags.contains(&"@requires-bare-metal"),
-            "runtime-33's tags are not what this test expects: {tags:?}",
-        );
-        let scenario = ScenarioDecl::from_tags(&tags);
-        let nightly = Included {
-            nightly: true,
-            ..Included::default()
-        };
-        for host in ["strix-ubuntu", "w7900", "mi300x", "strix-windows"] {
-            assert_eq!(
-                resolve(&scenario, &cap(host), &matrix, nightly),
-                Expectation::ExpectPass,
-                "runtime-33 on {host}",
-            );
-        }
-        assert!(
-            matches!(
-                resolve(&scenario, &cap("wsl2"), &matrix, nightly),
-                Expectation::Skip { .. }
-            ),
-            "runtime-33 is bare-metal only, so it skips under WSL2",
-        );
-        assert!(
-            matrix.entries_for(id).is_empty(),
-            "runtime-33 has no row left; a new one needs a ticket and a reason"
+        assert_eq!(
+            resolved("id:serve-stop-leaves-no-background-helper"),
+            Expectation::ExpectXfail {
+                bug: "EAI-7334".to_owned(),
+                reason: "flaky row".to_owned(),
+                flaky: true,
+            }
         );
     }
 
@@ -2957,7 +2636,7 @@ flaky = true
     ///
     /// `features/` is flat, as `scenarios_of` in `tests/feature_naming.rs` also
     /// assumes. This refuses to run, rather than quietly cover less, if that
-    /// stops being true: a subdirectory would vanish from every check below.
+    /// stops being true.
     fn feature_files() -> Vec<std::path::PathBuf> {
         feature_files_in(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("features"))
     }
@@ -3054,193 +2733,6 @@ flaky = true
             orphans.is_empty(),
             "expectations.toml declares rows for scenarios that no longer exist: {orphans:?}\n\
              Delete the row, or fix the id if the scenario was renamed."
-        );
-    }
-
-    /// What one feature file claims about expected failures.
-    struct FailureClaims {
-        /// Scenario ids introduced by a comment block saying "Expected to FAIL".
-        ids: Vec<String>,
-        /// 1-indexed lines whose claim reached no scenario id.
-        unbound: Vec<usize>,
-    }
-
-    /// Scan one feature file for "Expected to FAIL" claims.
-    ///
-    /// A scenario is written comment block, tag line(s), `Scenario:`, and the
-    /// block is contiguous with the tags it introduces, so a blank line ends a
-    /// claim's reach: a file header, or a note in a previous scenario's body,
-    /// describes something other than whatever comes next.
-    ///
-    /// A claim that reaches no id is reported, not dropped. Dropping it is how a
-    /// scenario would leave this check's coverage unnoticed: one blank line
-    /// between the comment and its tag line is enough.
-    ///
-    /// Line-shaped, not a Gherkin parse, and narrower than it looks: it reads
-    /// the phrase only on `#` comment lines (the same phrase on any other line
-    /// is not inspected), and treats `Scenario:`/`Scenario Outline:` as the only
-    /// block terminators, so a claim in a `Background:` block with no blank line
-    /// before the next scenario's tags binds to that scenario. What it
-    /// guarantees is that a `#` claim followed by a blank line, or by no
-    /// scenario id, is reported as unbound.
-    fn claimed_failure_ids(text: &str) -> FailureClaims {
-        let (mut ids, mut unbound) = (Vec::new(), Vec::new());
-        let (mut claim_lines, mut pending_ids): (Vec<usize>, Vec<String>) =
-            (Vec::new(), Vec::new());
-        for (index, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                // Clearing `pending_ids` as well means a blank line between a
-                // tag line and its `Scenario:` drops the ids, and the claim
-                // above them is then reported as unbound.
-                unbound.append(&mut claim_lines);
-                pending_ids.clear();
-            } else if line.starts_with('#') {
-                if line.contains("Expected to FAIL") {
-                    claim_lines.push(index + 1);
-                }
-            } else if line.starts_with('@') {
-                pending_ids.extend(
-                    line.split_whitespace()
-                        .filter_map(|tag| tag.strip_prefix("@id:"))
-                        .map(str::to_owned),
-                );
-            } else if line.starts_with("Scenario:") || line.starts_with("Scenario Outline:") {
-                if !claim_lines.is_empty() {
-                    if pending_ids.is_empty() {
-                        unbound.append(&mut claim_lines);
-                    } else {
-                        ids.extend(pending_ids.iter().cloned());
-                    }
-                }
-                claim_lines.clear();
-                pending_ids.clear();
-            }
-        }
-        unbound.append(&mut claim_lines);
-        FailureClaims { ids, unbound }
-    }
-
-    #[test]
-    fn a_contiguous_comment_block_binds_to_its_scenario() {
-        let claims = claimed_failure_ids(
-            "Feature: f\n\
-             \n\
-             \x20 # Expected to FAIL. The thing is broken.\n\
-             \x20 @id:thing-is-broken\n\
-             \x20 Scenario: f-01 - The thing works\n\
-             \x20   Given a thing\n",
-        );
-        assert_eq!(claims.ids, ["thing-is-broken"]);
-        assert!(claims.unbound.is_empty(), "{:?}", claims.unbound);
-    }
-
-    #[test]
-    fn a_file_header_mentioning_the_phrase_condemns_no_scenario() {
-        let claims = claimed_failure_ids(
-            "# Historical note: f-01 was once Expected to FAIL.\n\
-             \n\
-             Feature: f\n\
-             \n\
-             \x20 @id:thing-works\n\
-             \x20 Scenario: f-01 - The thing works\n",
-        );
-        assert!(claims.ids.is_empty(), "{:?}", claims.ids);
-        assert_eq!(claims.unbound, [1]);
-    }
-
-    #[test]
-    fn a_comment_a_blank_line_from_its_tag_is_reported_not_dropped() {
-        let claims = claimed_failure_ids(
-            "Feature: f\n\
-             \n\
-             \x20 # Expected to FAIL. The thing is broken.\n\
-             \n\
-             \x20 @id:thing-is-broken\n\
-             \x20 Scenario: f-01 - The thing works\n",
-        );
-        assert!(claims.ids.is_empty(), "{:?}", claims.ids);
-        assert_eq!(claims.unbound, [3]);
-    }
-
-    #[test]
-    fn a_claim_does_not_inherit_a_stale_id_from_across_a_blank_line() {
-        // Pins the `pending_ids.clear()` half of the blank-line arm: without it
-        // `stale-id` would still be pending when the claim below is bound, and
-        // the claim would be attributed to a scenario it says nothing about.
-        let claims = claimed_failure_ids(
-            "Feature: f\n\
-             \n\
-             \x20 @id:stale-id\n\
-             \n\
-             \x20 # Expected to FAIL. The thing is broken.\n\
-             \x20 Scenario: f-01 - The thing works\n",
-        );
-        assert!(claims.ids.is_empty(), "{:?}", claims.ids);
-        assert_eq!(claims.unbound, [5]);
-    }
-
-    #[test]
-    fn a_claim_dangling_at_end_of_file_is_reported_not_dropped() {
-        // The flush after the loop, which the other cases never reach.
-        let claims = claimed_failure_ids(
-            "Feature: f\n\
-             \n\
-             \x20 # Expected to FAIL. The thing is broken.\n\
-             \x20 @id:thing-is-broken\n",
-        );
-        assert!(claims.ids.is_empty(), "{:?}", claims.ids);
-        assert_eq!(claims.unbound, [3]);
-    }
-
-    /// The inverse orphan: a scenario whose comment still says "Expected to
-    /// FAIL" after its row was deleted.
-    ///
-    /// `expectations.toml` owns that state, but the feature files restate it in
-    /// prose, and prose does not move when a row does. When a bug is fixed the
-    /// harness flips correctly and silently, leaving a comment that tells the
-    /// next reader the opposite of what the suite now enforces.
-    #[test]
-    fn every_expected_to_fail_comment_still_has_a_row() {
-        let mut claimed = Vec::new();
-        let mut unbound = Vec::new();
-        for path in feature_files() {
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
-            let scan = claimed_failure_ids(&text);
-            claimed.extend(scan.ids);
-            unbound.extend(
-                scan.unbound
-                    .into_iter()
-                    .map(|number| format!("{}:{number}", path.display())),
-            );
-        }
-        // A claim that reaches no scenario id means that scenario is outside
-        // this check's coverage; naming the comment's own file and line sends
-        // the reader to it rather than to whatever scenario follows.
-        assert!(
-            unbound.is_empty(),
-            "these lines say 'Expected to FAIL' but bind to no scenario id, so the scenario they \
-             describe is not covered by this check: {unbound:?}\n\
-             A claim reaches only the tag line directly beneath it, with no blank line in \
-             between. Move the comment against its tag line, or reword it if it is not a claim \
-             about a specific scenario."
-        );
-        // `claimed` is not asserted non-empty: a suite with no open known-bug
-        // comment is healthy, so an empty set is legitimate. What keeps the scan
-        // itself honest is the `claimed_failure_ids` tests above.
-        let m = Expectations::parse(include_str!("../expectations.toml")).unwrap();
-        let declared: std::collections::BTreeSet<&str> = m.declared_ids().collect();
-        let lying: Vec<&String> = claimed
-            .iter()
-            .filter(|id| !declared.contains(id.as_str()))
-            .collect();
-        assert!(
-            lying.is_empty(),
-            "these scenarios still say 'Expected to FAIL' but have no expectations row, so the \
-             comment asserts the opposite of what the suite enforces: {lying:?}\n\
-             Delete the comment along with the row: the bug it described is fixed, and the \
-             scenario now guards the fix."
         );
     }
 

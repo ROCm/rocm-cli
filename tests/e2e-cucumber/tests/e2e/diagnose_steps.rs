@@ -2,6 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `diagnose.feature`: `rocm diagnose` matches (a pasted symptom, `--model`,
+//! `--distro`) and `rocm fix` listings, previews, printed verify commands and failing fixes.
+//!
+//! Most steps run the CLI piped. The one that must reach the `[y/N]` prompt of
+//! `rocm fix` runs under a pseudo-terminal, since piped stdin is never a terminal.
+//! Hardware and distro scenarios plant a simulated host under `host-root` in the
+//! isolated directory and point the CLI at it with `ROCM_CLI_TEST_HOST_ROOT`.
+
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;
@@ -184,6 +192,11 @@ const CATALOG_FIX_IDS: &[&str] = &[
     "fix-24-vllm-gpu-memory-fault",
     "fix-25-apu-unified-memory",
     "fix-26-mixed-vendor-gpus",
+    // No checker produces this one: the Lemonade engine's backend test run
+    // raises it, with the binary and the exit code in hand. `rocm fix` still
+    // has to resolve it, because the engine prints `apply with: rocm fix
+    // fix-27-llamacpp-backend-crash` for it (ROCMAI-545).
+    "fix-27-llamacpp-backend-crash",
 ];
 
 /// The fixes the CLI carries out itself **on the host running the suite**.
@@ -9557,4 +9570,42 @@ fn assert_wheel_cause_names(world: &E2eWorld, evidence: &str) {
     );
     // Established on the examination alone: no symptom was given.
     assert!(!block[0].contains("WEAK"), "{text}");
+}
+
+// ── A ROCm Core SDK installed from the distribution's packages ─────
+
+#[then("the report says a ROCm release is installed without naming it, rather than none")]
+async fn assert_report_says_sdk_present_but_unknown(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some("unknown"),
+        "an installed SDK of unreadable version is `unknown`, not `none`:\n{report:#}"
+    );
+}
+
+#[then("the report names the distribution's ROCm release and does not say none")]
+async fn assert_report_names_the_distribution_sdk_release(world: &mut E2eWorld) {
+    let out = world.cli_output.clone().expect("no CLI output");
+    let stderr = world.cli_stderr.clone().unwrap_or_default();
+    assert_eq!(world.cli_rc, Some(0), "{out}\n{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|err| {
+        panic!("the planted GPU did not produce a JSON report ({err}):\n{out}\n{stderr}")
+    });
+    let version = world
+        .in_box_sdk_version
+        .as_deref()
+        .expect("no distribution SDK was planted");
+    // The report carries the release as major.minor.
+    let release = version.split('.').take(2).collect::<Vec<_>>().join(".");
+    assert_eq!(
+        report["rocm"].as_str(),
+        Some(release.as_str()),
+        "the report must name the installed SDK's release, not `none`:\n{report:#}"
+    );
 }

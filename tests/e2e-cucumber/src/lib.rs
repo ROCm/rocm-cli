@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Library root of the e2e-cucumber crate. Logic lives here, not in the `harness = false`
+//! `e2e` test target, so its unit tests run under `cargo test -p e2e-cucumber --lib`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,6 +14,7 @@
 pub mod binary_path;
 pub mod capability;
 pub mod chat_request;
+pub mod comfyui_gpu;
 pub mod dash_screen;
 pub mod device_memory;
 pub mod expectation;

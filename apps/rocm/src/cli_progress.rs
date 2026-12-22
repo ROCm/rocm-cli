@@ -7,9 +7,12 @@
 //! so piped/redirected output — and stdout, which callers may still be
 //! printing a final summary to — never sees control characters.
 //!
-//! This module is deliberately exempt from ROCMAI-543's "user-facing output
-//! must be ASCII" rule, and the exemption is structural rather than an
-//! oversight. The mojibake that ticket reports ("ΓÇö") is the UTF-8 bytes
+//! [`Spinner`] and [`AnimatedSpinner`] are not the dash-TUI's spinner, which is
+//! in `rocm-dash-tui`'s `ui/spinner.rs`; the two are not interchangeable.
+//!
+//! This module is deliberately exempt from the "user-facing output must be
+//! ASCII" rule, and the exemption is structural rather than an oversight. The
+//! mojibake that rule guards against ("ΓÇö") is the UTF-8 bytes
 //! `E2 80 94` decoded as code page 437 — a byte-level misdecode that can only
 //! happen once raw bytes leave the process, i.e. on a redirected stream. A
 //! write to a real Windows console never takes that path: the handle is a

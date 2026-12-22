@@ -918,9 +918,8 @@ Feature: Interactive dashboard
     Then the dashboard exits successfully
 
   # Real engine acceptance: the protocol fixtures of dash-53/54 prove neither
-  # GPU inference nor an engine install. It has no expectations row, so any
-  # failed check fails whichever Linux GPU lane runs it. The "managed runtime
-  # installed" wording is also pinned before merge by the unit tests in
+  # GPU inference nor an engine install. The "managed runtime installed"
+  # wording is also pinned before merge by the unit tests in
   # crates/rocm-dash-tui/src/ui/tabs/pane.rs that check that string, such as
   # `lemonade_line_glyph_is_check_only_when_installed`.
   @id:dash-lemonade-managed-inference-journey @requires-os:linux @requires-gpu @requires-engine:lemonade
@@ -1324,5 +1323,35 @@ Feature: Interactive dashboard
     Then the serve wizard approval closes and the wizard stays open
     When the user presses Escape
     Then the serve wizard is closed
+    When the user quits the dashboard
+    Then the dashboard exits successfully
+
+  # ROCMAI-405: `m` must change the terminal's REAL mouse-tracking mode, not
+  # merely the footer's claim about it. The direction of the write (does `m`
+  # enable when it should disable) is already pinned by a unit test
+  # (`apply_mouse_capture_dispatch_writes_the_direction_it_reports`); what
+  # only a real PTY can check is the rest of the wiring that test cannot
+  # reach — the keystroke actually being read by the real event loop, its
+  # drain actually running, and the bytes actually landing on a real stdout
+  # that a real terminal parses — using `vt100` (the PTY emulator this suite
+  # already drives), which tracks the three mode-setting DEC private modes
+  # `rocm dash` writes into its own `Screen`.
+  #
+  # The footer label is asserted alongside the tracking mode at each step, so
+  # the two are checked against each other on a real terminal rather than only
+  # in separate in-process tests: a footer that said "mouse" over a released
+  # terminal, or the reverse, fails here.
+  @id:dash-mouse-capture-toggle-changes-the-real-terminal-mode @requires-os:linux
+  Scenario: dash-70 - Releasing and restoring mouse capture changes the terminal's real tracking mode
+    When the user opens the dashboard with demo data
+    Then the dashboard home view is displayed
+    And the terminal's mouse-tracking mode is on
+    And the footer says mouse capture is on
+    When the user toggles mouse capture
+    Then the terminal's mouse-tracking mode is off
+    And the footer says mouse capture is off
+    When the user toggles mouse capture
+    Then the terminal's mouse-tracking mode is on
+    And the footer says mouse capture is on
     When the user quits the dashboard
     Then the dashboard exits successfully

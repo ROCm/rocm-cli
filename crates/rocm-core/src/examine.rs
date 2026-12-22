@@ -7,17 +7,8 @@
 //! Rust port of the `rocm-doctor` skill's `examine.py`. It gathers the host
 //! signals the diagnosis catalog reasons over and serializes them as the
 //! **Examination** JSON document (`rocm examine --json`). The field names and
-//! shapes mirror `examine.py` field-for-field so the catalog consumes the CLI's
-//! output unchanged.
-//!
-//! This file holds the document types and `Examination::probe`, which runs the
-//! probes in order. The probes live in child modules: `linux_gpus` (Linux GPU
-//! enumeration), `linux_driver` (kernel modules, device nodes, Secure Boot),
-//! `rocm_install_probe` (how ROCm was installed, and the repository files),
-//! `library_copies` (the loader library-copy search), `framework` (PyTorch and
-//! llama.cpp), `host_env` (OS, CPU, environment, shared memory, container and
-//! kernel log), `wsl` (the WSL probe and the probe of a named distribution) and
-//! `windows` (the native Windows probes).
+//! shapes mirror `examine.py`'s, plus a few CLI-only additions such as `status` and
+//! `wsl`.
 
 use crate::FrameworkInterpreter;
 use serde::{Deserialize, Serialize};
@@ -169,10 +160,13 @@ pub struct WslFacts {
     pub rocminfo: bool,
     /// Whether ROCm can actually enumerate a GPU here.
     ///
-    /// `None` when `rocminfo` is absent, so the question could not be asked. This
-    /// is the only WSL-collected evidence that the plumbing is complete yet no
-    /// device is reachable, which is what distinguishes an out-of-date Windows
-    /// host driver from a distro-side fault. The probe's own `has_amd_gpu` cannot
+    /// `None` when `rocminfo` is absent, so the question could not be asked, and
+    /// when it was asked and could not be answered: the run hit its limit
+    /// (`rocminfo_status` is then `timed-out`), or its list may be short and shows
+    /// no GPU. This is the only WSL-collected evidence that the plumbing is
+    /// complete yet no device is reachable, which is what distinguishes an
+    /// out-of-date Windows host driver from a distro-side fault. The probe's own
+    /// `has_amd_gpu` cannot
     /// stand in: the probes that populate it are skipped here, so it is `false`
     /// straight out of the probe. It only becomes meaningful once
     /// [`Examination::adopt_wsl_host_gpu`] has set it from the Windows-side
@@ -419,6 +413,12 @@ pub struct Examination {
     pub rocminfo_status: String,
     pub hip_libs_on_ld_path: Option<bool>,
     pub rocm_repos_seen: Vec<String>,
+    /// A ROCm Core SDK package a distribution installed is present, whatever
+    /// `rocm_install_method` says: an AMD repository marker decides that label
+    /// first, so it cannot carry this. `#[serde(default)]` keeps an examination
+    /// from a CLI that predates the field readable for `rocm remote doctor`.
+    #[serde(default)]
+    pub distro_sdk_installed: bool,
 
     // Code object manager (Linux). HIP compiles device code at run time through
     // `libamd_comgr`, and a machine can hold more than one copy -- a system ROCm
@@ -585,7 +585,8 @@ pub struct Examination {
     pub probe_failures: Vec<String>,
 
     // CLI addition (not in examine.py): a coarse machine-readable verdict so
-    // callers branch on this field instead of the process exit code.
+    // callers branch on this field instead of the process exit code. Whether a
+    // model can be served here is `summary.readiness` in `rocm examine --json`.
     // One of: "ok" | "no-amd-gpu" | "wsl" | "unsupported-os" | "degraded".
     pub status: String,
 }
@@ -631,6 +632,7 @@ impl Default for Examination {
             rocminfo_status: String::new(),
             hip_libs_on_ld_path: None,
             rocm_repos_seen: Vec::new(),
+            distro_sdk_installed: false,
             comgr_paths: Vec::new(),
             comgr_selected: None,
             comgr_version: String::new(),
@@ -874,8 +876,11 @@ impl Examination {
     }
 
     /// Coarse machine-readable verdict reported via the `status` field. The
-    /// process exit code does NOT encode this — `rocm examine` always exits 0
-    /// when it ran; callers branch on `status` instead.
+    /// process exit code does NOT encode this — `rocm examine` exits 0 when it ran.
+    /// `rocm examine --check` exits non-zero on `summary.readiness` instead, a
+    /// different question (can a model be served here) that also reads the managed
+    /// ROCm runtime and, on WSL, the driver path, which this verdict never does:
+    /// it answers `wsl` before it asks about a GPU.
     ///
     /// Public so that a tool which edits a recorded examination (the skill-eval
     /// recordings do) can recompute the verdict from the same rule the probe uses,
@@ -1002,6 +1007,10 @@ mod tests {
             "rocminfo_status",
             "hip_libs_on_ld_path",
             "rocm_repos_seen",
+            // CLI addition beyond examine.py, added deliberately: a distribution's
+            // SDK package is there, which `rocm_install_method` cannot say beside
+            // an AMD repository marker.
+            "distro_sdk_installed",
             // CLI additions beyond examine.py, added deliberately: which copies
             // of the code object manager library the machine holds, and which
             // one would load. examine.py never looked, which is why a second
@@ -1110,6 +1119,20 @@ mod tests {
         let back: Examination = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.os_family, e.os_family);
         assert_eq!(back.framework, e.framework);
+    }
+
+    /// A plain `bool` has no absent state, so without `#[serde(default)]` an
+    /// examination from a CLI that predates `distro_sdk_installed` would not load.
+    #[test]
+    fn an_examination_without_distro_sdk_installed_still_loads_as_false() {
+        let mut value = serde_json::to_value(Examination::default()).expect("serialize");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("distro_sdk_installed")
+            .expect("the field is serialized");
+        let back: Examination = serde_json::from_value(value).expect("an older examination loads");
+        assert!(!back.distro_sdk_installed);
     }
 
     #[test]

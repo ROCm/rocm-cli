@@ -27,9 +27,17 @@ the source by a test.
 - **Affirmative value:** `1`, `true`, `yes` or `on`. Anything else, including `0`
   and `false`, leaves the switch off. Most
   switches match these without regard to case. The exceptions are
-  `ROCM_CLI_REQUIRE_METADATA_SIGNATURE`, `ROCM_CLI_ROCDXG_ALLOW_UNVERIFIED` and,
-  in `install.sh`, `ROCM_CLI_REQUIRE_SIGNATURE` and `ROCM_CLI_DOWNLOAD_ONLY`: they
-  accept each word in lower case or all upper case only (`TRUE`, but not `True`).
+  `ROCM_CLI_REQUIRE_METADATA_SIGNATURE` and `ROCM_CLI_ROCDXG_ALLOW_UNVERIFIED`:
+  they accept each word in lower case or all upper case only (`TRUE`, but not
+  `True`). The installers' switches (`ROCM_CLI_REQUIRE_SIGNATURE`,
+  `ROCM_CLI_DOWNLOAD_ONLY`, `ROCM_CLI_UPDATE_SHELL_PATH` and
+  `ROCM_CLI_UPDATE_USER_PATH`) follow the next rule instead.
+- **Installer switch:** `install.sh` and `install.ps1` read these the same way.
+  `1`, `true`, `yes` or `on` turns the switch on and `0`, `false`, `no` or `off`
+  turns it off, without regard to case and ignoring spaces, tabs and line breaks around the value. An
+  unset, empty or blank variable keeps the switch's default. Any other value
+  stops the installer with an error that names the variable, before it
+  downloads or changes anything, rather than being read as on or off.
 - **Number of seconds:** a whole number greater than zero. A value that is blank,
   zero or not a number is ignored and the default applies.
 - **Paths:** an empty value counts as unset, with two exceptions. An empty
@@ -66,7 +74,7 @@ environments and to install Python when the machine has no suitable interpreter.
 | `ROCM_CLI_MANAGED_PYTHON_VERSION` | the version the install requires | The Python version ROCm CLI prepares when it needs a managed Python. A blank value is ignored. An install refuses a version whose wheels do not match what it needs. |
 | `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP` | off | With an affirmative value, a machine with no usable interpreter is refused instead of getting a managed Python. |
 | `ROCM_CLI_UV_BINARY` | not set | Path of a `uv` you already have. ROCm CLI uses it as it is and never downloads, locks or replaces it. A value that is empty or does not name an existing file is ignored. |
-| `ROCM_CLI_UV_VERSION` | `latest` | The `uv` release ROCm CLI downloads. A blank value counts as unset. |
+| `ROCM_CLI_UV_VERSION` | the release this ROCm CLI pins | The `uv` release ROCm CLI downloads: an exact release number such as `0.8.4`, or `latest` for the newest one. `latest` is fetched once and the copy is reused until you delete `tools/uv/latest` in the data folder. The default is a pinned release so that a new `uv` cannot break `rocm install sdk` before it has been checked. `uv` 0.14 and newer, whether chosen here or named with `ROCM_CLI_UV_BINARY`, refuses wheels that declare a script named `amdclang++`, which the 10.2.0 ROCm SDK wheels do. A blank value counts as unset. |
 | `ROCM_CLI_UV_TIMEOUT_SECS` | `600` | Network timeout for `uv`, in seconds. ROCm CLI passes it to `uv` as `UV_HTTP_TIMEOUT`. |
 | `ROCM_CLI_PIP_TIMEOUT_SECS` | `600` | The older name for `ROCM_CLI_UV_TIMEOUT_SECS`, used only when that one is not set. |
 | `ROCM_CLI_UV_CACHE_DIR` | `<data folder>/uv-cache` | Folder for the `uv` package cache. It wins over `UV_CACHE_DIR`. A blank value is ignored. |
@@ -81,7 +89,7 @@ See [ROCm installation](commands.md#rocm-installation) and
 | Variable | Default | What it does |
 |---|---|---|
 | `ROCM_CLI_THEROCK_FAMILY` | not set | The GPU architecture or family that `rocm install sdk` installs for. `--family` wins over it. After both, ROCm CLI uses the family of the active managed runtime, then the one it detects on this machine. A value it does not recognise is ignored. A target that has no ROCm build, such as `gfx90c`, is refused with an error. |
-| `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` | off | With any value, ROCm CLI does not check for a newer ROCm package for the active runtime when it starts, and the dashboard skips its own update check. Without it the startup check runs at most every 12 hours and waits at most 2 seconds for the network. It never prints progress to stdout, so `--json` output stays parseable with the check on. |
+| `ROCM_CLI_DISABLE_STARTUP_UPDATE_CHECK` | off | With any value, ROCm CLI does not check for a newer ROCm package for the active runtime when it starts, and the dashboard skips its own update check. Without it the startup check runs at most every 12 hours. Each request it makes to a package index waits at most 2 seconds, and it makes several in a row; with a ROCm 10 or newer runtime and a `uv` installed it also runs `uv pip compile`, which is given 8 seconds in all. It downloads no `uv` or Python, not even through an installed `uv`, so with a ROCm 10 or newer runtime and no `uv` installed it does not check that runtime (`rocm update` does). It never prints anything, so `--json` output stays parseable with the check on. |
 | `ROCM_CLI_DISABLE_TORCH_ALIGNMENT` | off | With any value, ROCm CLI does not choose or replace the torch build in a runtime. When `rocm install sdk` runs over an environment that already holds a torch it can read, `torch`, `torchvision` and `torchaudio` are left out of the install, and `triton` stays with them. An environment with no readable torch still gets the full stack. The step that aligns torch after the install is skipped, and a torch that differs from the one vLLM pins is not treated as damage for `rocm engines install vllm` to repair. This does not stop `rocm engines install vllm` from installing the torch build that vLLM pins when it installs or reinstalls vLLM. The runtime is still checked and problems are still reported. |
 | `ROCM_PATH` | not set | Names an existing ROCm install. When `rocm examine` looks for ROCm installs that ROCm CLI does not manage, the one named here ranks first. |
 
@@ -98,6 +106,7 @@ See [Inference engines](commands.md#inference-engines) and [vLLM adapter](engine
 | `ROCM_CLI_AIM_READY_TIMEOUT_SECS` | `300` | The same wait for an AIM container. A number of seconds. |
 | `ROCM_CLI_DISABLE_LEMONADE_BACKEND_ALIGNMENT` | off | With any value, `rocm engines install lemonade` does not align Lemonade's llama.cpp ROCm backend with the active ROCm SDK, and Lemonade keeps the backend it pins. See [Lemonade backend alignment](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-alignment-on-engine-install). |
 | `ROCM_CLI_DISABLE_LEMONADE_HOST_LIBRARY_CHECK` | off | With any value, a host whose glibc or OpenSSL is too old for Lemonade gets a warning and Lemonade goes ahead, instead of being refused. Linux only. The check reads the `ldconfig` cache, so this is for hosts that provide the libraries another way. |
+| `ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN` | off | With any value, `rocm engines install lemonade` and `rocm serve` do not test-run the installed llama.cpp backend (`llama-server --version` and `--list-devices`) before trusting it. Without it, a backend that will not start, or that starts and lists no GPU device, is refused there instead of failing minutes later at a readiness wait. See [Lemonade backend test run](https://github.com/ROCm/rocm-cli/blob/main/docs/engine-plugins.md#lemonade-backend-test-run). |
 
 ## Serving, GPUs and downloads
 
@@ -111,7 +120,7 @@ See [Model serving](commands.md#model-serving).
 | `CUDA_VISIBLE_DEVICES` | not set | When this or either variable above is set, `rocm diagnose --model` says that the GPU memory it compared with may be for a different card on a host whose GPUs differ in memory. |
 | `HF_TOKEN` | not set | A Hugging Face token. A gated AIM image needs it forwarded with `rocm serve --engine aim --engine-env HF_TOKEN`; without it `rocm serve` refuses before pulling the image. `rocmd sandbox-run` also reads it; see the last row of this table. |
 | `HF_ENDPOINT` | `https://huggingface.co` | The Hugging Face base URL, for example a mirror. `rocm diagnose --model` and the context-window sizing that `rocm serve` does for Lemonade use it to read a GGUF file's header. A trailing `/` is dropped and a blank value is ignored. |
-| `HF_HOME` | `~/.cache/huggingface` | Where `rocm storage report` and `rocm uninstall` look for the shared Hugging Face model cache. With it set, both use `$HF_HOME/hub`. When it is not set, `rocm uninstall` uses `HUGGINGFACE_HUB_CACHE` if that is set, and otherwise `~/.cache/huggingface/hub`, while `rocm storage report` measures `~/.cache/huggingface`, the folder above `hub`. |
+| `HF_HOME` | `~/.cache/huggingface` | Where `rocm storage report` and `rocm uninstall` look for the shared Hugging Face model cache. With it set, both use `$HF_HOME/hub`. When it is not set, both use `~/.cache/huggingface/hub`, except that `rocm uninstall` uses `HUGGINGFACE_HUB_CACHE` first if that is set, which `rocm storage report` does not read. |
 | `ROCM_CLI_HUGGINGFACE_TOKEN`, `HUGGING_FACE_HUB_TOKEN` | not set | Read only by `rocmd sandbox-run --allow-huggingface-download`, which uses the first of `ROCM_CLI_HUGGINGFACE_TOKEN`, `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` that is not blank, for authenticated Hugging Face downloads. The token is sent only to HTTPS Hugging Face URLs. |
 
 ## Chat and dashboard
@@ -163,8 +172,8 @@ These are read by `install.sh` and `install.ps1`, not by `rocm`. See
 |---|---|---|
 | `ROCM_CLI_CHANNEL` | `release` | The release channel, `nightly`, or `pr-<number>`. Read by `install.ps1` only; `install.sh` takes the channel as its first argument. |
 | `ROCM_CLI_INSTALL_DIR` | `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) | Where the `rocm` and `rocmd` binaries are installed. |
-| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | `install.sh` adds the install folder to your shell's `PATH` when this is `1`, unset or empty; any other value skips every shell profile. `install.ps1` skips the user `PATH` change when it is `0`. |
-| `ROCM_CLI_UPDATE_USER_PATH` | not set | Read by `install.ps1` only: `0` skips the user `PATH` change. |
+| `ROCM_CLI_UPDATE_SHELL_PATH` | `1` | An installer switch. `install.sh` adds the install folder to your shell's `PATH` unless this is off (`0`, `false`, `no` or `off`), which skips every shell profile. `install.ps1` skips the user `PATH` change when it is off. |
+| `ROCM_CLI_UPDATE_USER_PATH` | `1` | An installer switch, read by `install.ps1` only: off skips the user `PATH` change. |
 | `ROCM_CLI_SHELL_NAME` | the name of the shell in `SHELL`, or `sh` when it is not set | Read by `install.sh`: the shell whose profile receives the `PATH` change, for a run where `SHELL` does not name your shell, such as a container. A blank value counts as unset. |
 | `ROCM_CLI_SHELL_PROFILE` | the profile of that shell: `~/.bashrc` for bash, `~/.zshrc` for zsh, `~/.kshrc` for ksh, fish's `config.fish`, and `~/.profile` for any other | Read by `install.sh`: the profile file that receives the `PATH` change. A blank value counts as unset. It replaces only the login shell's profile; fish's configuration is still updated when fish is installed. |
 | `ROCM_CLI_GITHUB_REPO` | `ROCm/rocm-cli` | The GitHub repository the installer reads releases from, for example a fork. |
@@ -201,7 +210,7 @@ A blank value for one of the eight means its default applies.
 | `ROCM_CLI_DOWNLOAD_BASE` | the release assets of `ROCM_CLI_GITHUB_REPO` on GitHub | Read by the installers: the base URL they download the bundle, its checksum and its signature from. It cannot be combined with a `pr-<number>` channel. |
 | `ROCM_CLI_ARCHIVE` | not set | Read by `install.sh`: install from this local archive instead of downloading one. It cannot be combined with `ROCM_CLI_DOWNLOAD_ONLY` or a `pr-<number>` channel. |
 | `ROCM_CLI_ARCHIVE_EXTENSION` | `zip` | Read by `install.ps1`: the file extension of the release bundle to download. A `pr-<number>` channel always downloads a `.zip`, whatever this says. |
-| `ROCM_CLI_DOWNLOAD_ONLY` | off | Read by `install.sh`: with an affirmative value, the installer verifies the bundle and saves it, with its checksum and signature files, to `ROCM_CLI_DOWNLOAD_DIR` instead of installing it. `rocm remote` uses this. It cannot be combined with `ROCM_CLI_ARCHIVE` or a `pr-<number>` channel. |
+| `ROCM_CLI_DOWNLOAD_ONLY` | off | An installer switch, read by `install.sh`: when on, the installer verifies the bundle and saves it, with its checksum and signature files, to `ROCM_CLI_DOWNLOAD_DIR` instead of installing it. `rocm remote` uses this. It cannot be combined with `ROCM_CLI_ARCHIVE` or a `pr-<number>` channel. |
 | `ROCM_CLI_DOWNLOAD_DIR` | the current folder | Read by `install.sh` in download-only mode: where the bundle is saved. |
 | `ROCM_CLI_TARGET_OS`, `ROCM_CLI_TARGET_ARCH` | what `uname -s` and `uname -m` report | Read by `install.sh`: the platform to fetch a bundle for, so a download-only run can fetch for another machine. |
 
@@ -209,7 +218,7 @@ A blank value for one of the eight means its default applies.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ROCM_CLI_REQUIRE_SIGNATURE` | off | Read by the installers: with an affirmative value, the install fails unless the bundle's signature verifies. While a release key is pinned in the installer, release installs verify the signature whether or not this is set. A `pr-<number>` build is unsigned, so a signature cannot be required for it. |
+| `ROCM_CLI_REQUIRE_SIGNATURE` | off | An installer switch, read by both installers: when on, the install fails unless the bundle's signature verifies. While a release key is pinned in the installer, release installs verify the signature whether or not this is set. A `pr-<number>` build is unsigned, so a signature cannot be required for it. |
 | `ROCM_CLI_SIGNING_PUBLIC_KEY_PATH`, `ROCM_CLI_SIGNING_PUBLIC_KEY_PEM` | the release key pinned in the installer | Read by the installers: a public key, as a file or as inline PEM text, that replaces the pinned release keys instead of adding to them. |
 | `ROCM_CLI_REQUIRE_METADATA_SIGNATURE` | off | With an affirmative value, `rocm` requires a verified signature on the ROCm package metadata it downloads. It needs a key from the next two variables. |
 | `ROCM_CLI_METADATA_PUBLIC_KEY_PATH`, `ROCM_CLI_METADATA_PUBLIC_KEY_PEM` | not set | The key, as a file or inline PEM text, used to verify that metadata. Setting either turns verification on. The path wins when both are set. The file must exist. |

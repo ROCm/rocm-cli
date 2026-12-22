@@ -4,6 +4,9 @@
 
 //! Property-based tests for the retention policy in [`super`].
 //!
+//! This file is the `properties` test module of `storage.rs`, attached there with
+//! `#[path]`; it is not a module of its own.
+//!
 //! The policy decides which multi-gigabyte install folders get deleted, so the
 //! interesting failures are the ones a hand-written example misses: pointers
 //! spelled in a different case, two installs whose keys differ only in case,
@@ -11,7 +14,7 @@
 //! something that is not installed, and `--keep 0`.
 //!
 //! The generators therefore draw from deliberately tiny alphabets. A uniform
-//! generator over fresh random strings never collides, so it would sample none
+//! generator over fresh random strings rarely collides, so it would sample none
 //! of that and pass against a defect that is plainly there.
 //! `generator_reach_report` measures how often those cases come up and fails
 //! if the generator stops reaching them.

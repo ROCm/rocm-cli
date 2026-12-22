@@ -6,22 +6,8 @@
 //! selection and the `apply_event` entry point that folds daemon events into
 //! state.
 //!
-//! The rest of `AppState`'s behaviour lives in child modules, each a further
-//! `impl AppState` block: `app/overlays.rs` (which overlay owns the keyboard,
-//! and the gating predicates), `app/scroll.rs` (scroll offsets),
-//! `app/chat_state.rs` (chat consent, detection and turns),
-//! `app/quit_confirm.rs` and `app/tool_approval.rs` (the two confirmation
-//! prompts), `app/slash.rs` (slash-command routing) and `app/chat.rs`
-//! (`set_chat_config`, plus the chat-agent and endpoint helpers). The other
-//! child modules hold no `AppState` methods: `app/types.rs` (shared type/enum
-//! defs and the menu data), `app/actions.rs` (`KeyAction` dispatch:
-//! `handle_key`, `apply_action`), `app/scrollbar.rs` (mouse hit-testing),
-//! `app/event_loop.rs` (the tick loop), `app/chat_runtime.rs` (the live chat
-//! backend the loop owns), `app/terminal.rs` (terminal restore, shutdown latch,
-//! signal watcher), `app/focus.rs` (focused-host policy), `app/update_check.rs`
-//! (the Updates-tile check) and `app/summary.rs`.
-//! `crate::app::*` paths for the public surface moved out are unchanged via
-//! the re-exports below.
+//! The rest of `AppState`'s behaviour lives in the child modules declared below,
+//! mostly as further `impl AppState` blocks.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -311,6 +297,15 @@ pub struct AppState {
     /// about can drift from the backend the live agent is still on. Keeps
     /// `apply_action` I/O-free.
     pub(crate) chat_endpoint_rebuild: Option<ChatEndpointRebuild>,
+    /// Whether the TUI currently holds terminal mouse capture. `true` is the
+    /// default/current behavior (mouse-driven scrollbar drag, tab/footer chip
+    /// clicks); `false` releases it so the terminal's own native text
+    /// selection works, for copying logs/output out of the window (ROCMAI-405).
+    pub mouse_capture_enabled: bool,
+    /// Edge flag: set whenever `mouse_capture_enabled` is flipped, consumed
+    /// once by `event_loop` to emit the matching `EnableMouseCapture` /
+    /// `DisableMouseCapture` escape sequence. Keeps `apply_action` I/O-free.
+    pub mouse_capture_dispatch: bool,
     /// Replay scrubber state. `None` when running against a live daemon.
     pub replay: Option<ReplayState>,
     /// Data-honesty flag: `true` when the displayed telemetry is NOT from a live
@@ -355,6 +350,8 @@ pub struct AppState {
     pub last_footer_chips: Vec<FooterChip>,
     /// Background-job model for operational screens (Phase 3 Wave 1). The
     /// job-bridge runtime streams `StateEvent`s into this from the event loop.
+    /// One `State` holds the jobs of all overlays, so `close_overlays` (which clears the overlay
+    /// states) leaves a closed overlay's jobs in the table.
     pub jobs: rocm_dash_core::state::State,
     /// Services manager overlay (Phase 3 Wave 1). `None` = closed.
     pub services: Option<crate::ui::services_manager::ServicesManagerState>,
@@ -533,6 +530,8 @@ impl AppState {
             chat_detect_msg: None,
             chat_persist_dispatch: false,
             chat_endpoint_rebuild: None,
+            mouse_capture_enabled: true,
+            mouse_capture_dispatch: false,
             replay: None,
             simulated: false,
             services_past_attempts: 0,

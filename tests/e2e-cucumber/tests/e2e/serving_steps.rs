@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Steps for `model_serving.feature`.
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -695,15 +697,7 @@ fn serve_target_tuple(engine: &str) -> (&'static str, &'static str, &'static str
 
 /// The model the default-engine (no `--engine`) serve step should request.
 ///
-/// This is deliberately NOT `host_serve_target` — that step passes no `--engine`,
-/// so the CLI resolves the engine from the model's own `preferred_engines`, and
-/// the model choice therefore determines WHICH engine runs. The default-engine
-/// xfail matrix depends on that resolution: on an Instinct host the request must
-/// resolve to a GGUF recipe on lemonade (EAI-7052 — see expectations.toml), NOT
-/// to vLLM. So this stays lemonade-preferred on every host; the smaller model
-/// used by vLLM applies only to the explicit-engine path. The model hangs at load
-/// on Instinct (EAI-7052, xfail) so its size is irrelevant to
-/// wall-clock here — behaviour preservation is what matters.
+/// This is deliberately NOT `host_serve_target`.
 fn default_engine_serve_target() -> &'static str {
     if e2e_cucumber::capability::host_capability().effective_serve_engine == "lemonade" {
         "Qwen3-0.6B-GGUF"
@@ -1915,7 +1909,7 @@ async fn assert_list_names_no_backend_rocm_version(world: &mut E2eWorld) {
     );
 }
 
-/// The two helps `serve-91` reads, kept in `cli_output` under one header line each so a
+/// The two helps `serve-93` reads, kept in `cli_output` under one header line each so a
 /// check can read one command's help without the other's.
 const SERVE_HELP_HEADER: &str = "==== rocm serve --help ====";
 const SERVICES_LIST_HELP_HEADER: &str = "==== rocm services list --help ====";
@@ -2039,23 +2033,11 @@ async fn user_lists_recommended_models(world: &mut E2eWorld) {
 
 #[when("the user serves a model without specifying an engine")]
 async fn user_serves_default_engine(world: &mut E2eWorld) {
-    // This scenario tests automatic *engine selection* — a platform-agnostic
-    // behaviour. Omit `--engine` so the CLI picks the engine itself (the behaviour
-    // under test), and serve by canonical ID (not the `qwen2.5` alias, which would
-    // also depend on EAI-7219).
+    // Omit `--engine` so the CLI picks the engine itself (the behaviour under
+    // test), and serve by canonical ID (not the `qwen2.5` alias, which would also
+    // depend on EAI-7219).
     //
-    // Selection is RECIPE-driven, not platform-driven: `rocm serve <model>` with
-    // no `--engine` resolves the request to the recipe's preferred model+engine,
-    // which may differ from what was requested (e.g. Qwen2.5-1.5B → a GGUF recipe
-    // on lemonade). So the readiness wait must key on the model the CLI ACTUALLY
-    // resolved (parsed from the serve plan), not the requested one — hardcoding the
-    // requested model made this time out on hosts where the recipe resolved to a
-    // different model, for reasons unrelated to engine selection.
-    //
-    // Uses `default_engine_serve_target` (a lemonade-preferred model), NOT
-    // `host_serve_target`: the model here drives engine resolution, and the xfail
-    // matrix requires this to resolve to lemonade on Instinct (EAI-7052). See that
-    // fn's doc comment.
+    // Uses `default_engine_serve_target`, NOT `host_serve_target`.
     let model = default_engine_serve_target();
     let device_state = ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
@@ -2143,6 +2125,10 @@ async fn lemonade_preparation_cannot_complete(world: &mut E2eWorld) {
 
 #[when("the user serves a model with Lemonade")]
 async fn user_serves_with_failing_lemonade_preparation(world: &mut E2eWorld) {
+    // Timed, because serve-88 is about *when* the refusal arrives: a backend
+    // that will not run has to be reported by the test run rather than waited
+    // out by a readiness poll. Scenarios that do not care ignore the reading.
+    let started = Instant::now();
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
@@ -2153,6 +2139,7 @@ async fn user_serves_with_failing_lemonade_preparation(world: &mut E2eWorld) {
             "--managed",
         ],
     );
+    world.cli_elapsed = Some(started.elapsed());
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
@@ -2194,6 +2181,24 @@ async fn user_serves_hf_repo_without_variant(world: &mut E2eWorld) {
          quantization variant this scenario exists to see refused; pick an id \
          the catalog has no recipe for"
     );
+    // The engine install this serve performs first now test-runs the llama.cpp
+    // backend it picked, and refuses when that backend lists no GPU device
+    // (ROCMAI-545). On the Strix Halo Windows runner the ROCm llama.cpp build
+    // that `lemond` reports as best supported prints `Available devices:` and
+    // then `(none)`, so that refusal fires and this scenario's own refusal --
+    // the one about a missing GGUF variant -- never gets to. That is the same
+    // class of pre-emption the `@requires-gpu` tag was added for ("a host with
+    // no usable GPU is turned away earlier, for that reason instead"), except
+    // the harness's capability probe sees the iGPU that llama.cpp does not.
+    //
+    // Turning the backend test run off here is therefore not hiding its
+    // finding: this scenario asserts a refusal raised while planning the serve,
+    // and nothing it checks depends on the backend being able to serve. The
+    // check keeps its own scenarios (`backend_crashes_when_run` and
+    // `backend_reports_no_gpu` below), which assert it on a planted stand-in.
+    world
+        .command_env
+        .push(("ROCM_CLI_DISABLE_LEMONADE_BACKEND_TEST_RUN", "1".into()));
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(
         world,
         &[
@@ -3483,12 +3488,46 @@ async fn when_cli_reports_ready(world: &mut E2eWorld) {
     // Read readiness from the CLI's own view (`services list`), not a direct
     // endpoint poll — this is the signal a user/automation waits on before
     // sending traffic (EAI-7333 concerns exactly this signal being trustworthy).
-    let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+    //
+    // Listed until a row says `status: ready`, not once. `rocm serve` returns
+    // when the endpoint answers, but the listing reads the status the engine
+    // wrapper writes to its state file, and Lemonade writes `ready` there only
+    // after its own chat smoke test (`serve_router` in `router_serve.rs`,
+    // `record_ready` in `direct_llama.rs`). A listing taken before that showed
+    // `status: starting` on the Windows Strix Halo lane, with the Anthropic
+    // endpoint already published. The row text, not the bare word: the header
+    // line counts a `running` record as ready (`Status: 1 ready`) and reads
+    // `Status: none ready` with nothing live, and neither means a ready row.
+    let ready = list_services_until(world, |listing| listing.contains("status: ready")).await;
     assert!(
-        stdout.contains("ready"),
-        "CLI does not report any service ready:\n{stdout}"
+        ready,
+        "CLI does not report any service ready after {}s:\n{}",
+        SERVICES_LISTING_WAIT.as_secs(),
+        world.cli_output.as_deref().unwrap_or_default()
     );
-    world.cli_output = Some(stdout);
+}
+
+/// How long a step waits for `rocm services list` to show what the serving
+/// process publishes after `rocm serve` has returned.
+const SERVICES_LISTING_WAIT: Duration = Duration::from_secs(30);
+
+/// List services until `done` accepts the listing or [`SERVICES_LISTING_WAIT`]
+/// passes, keeping the last listing in `world.cli_output`. Returns whether
+/// `done` accepted it.
+async fn list_services_until(world: &mut E2eWorld, done: impl Fn(&str) -> bool) -> bool {
+    let deadline = Instant::now() + SERVICES_LISTING_WAIT;
+    loop {
+        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
+        let accepted = done(&stdout);
+        world.cli_output = Some(stdout);
+        if accepted {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 // ── Then ───────────────────────────────────────────────────────────
@@ -3540,20 +3579,17 @@ async fn assert_lemonade_recovery_guidance(world: &mut E2eWorld) {
 /// model, so a service the CLI already calls ready may not show it on the first
 /// listing.
 async fn listed_anthropic_endpoint(world: &mut E2eWorld) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let (stdout, _, _) = crate::run_rocm(world, &["services", "list"]);
-        let found = stdout.lines().find_map(|line| {
-            line.trim_start()
-                .strip_prefix("anthropic endpoint: ")
-                .map(str::to_owned)
-        });
-        world.cli_output = Some(stdout);
-        if found.is_some() || Instant::now() >= deadline {
-            return found;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    list_services_until(world, |listing| anthropic_endpoint_row(listing).is_some()).await;
+    anthropic_endpoint_row(world.cli_output.as_deref().unwrap_or_default())
+}
+
+/// The URL on the first `anthropic endpoint:` row of a `services list` listing.
+fn anthropic_endpoint_row(listing: &str) -> Option<String> {
+    listing.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix("anthropic endpoint: ")
+            .map(str::to_owned)
+    })
 }
 
 /// What a missing `anthropic endpoint:` row has to be explained by: the
@@ -4465,9 +4501,11 @@ async fn wait_failure_offers_no_longer_timeout(world: &mut E2eWorld) {
 
 /// How long the process planted for a reused server stays alive. The serve under
 /// test must find it live when it starts (it decides whether to reuse), and it
-/// must be gone by the time the `--wait` pass it is in ends (45 s, `READINESS_WAIT`
-/// in `apps/rocm/src/service_launch/readiness.rs`), which is when the death is
-/// noticed. 20 s leaves room on a loaded host at either end.
+/// must be gone well before the `--wait` pass it is in could run out its 45 s
+/// budget (`READINESS_WAIT` in `apps/rocm/src/service_launch/readiness.rs`) —
+/// the death itself is noticed within about one poll interval of it happening
+/// (ROCMAI-482), not at the end of that budget. 20 s leaves room on a loaded
+/// host at either end.
 const REUSED_SERVER_LIFETIME_SECS: u32 = 20;
 
 /// Start `sleep` detached from this test process and return its pid.
@@ -4527,8 +4565,10 @@ async fn serve_wait_on_the_running_server(world: &mut E2eWorld) {
     // The same arguments as the reuse scenarios, plus `--wait`. The planted
     // service is reused rather than launched, so the GPU-required pre-flight is
     // bypassed and the run reaches `wait_on_existing_service`. Off the executor
-    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait takes
-    // most of a readiness pass.
+    // for the same reason as `serve_wait_on_gpu_fault_stand_in`: the wait runs
+    // for roughly `REUSED_SERVER_LIFETIME_SECS` before the planted process
+    // exits and ROCMAI-482's liveness check notices within the next poll, not
+    // an instant return like the scenarios above.
     let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
         world,
         &[
@@ -5470,10 +5510,8 @@ async fn assert_services_list_reports_device(world: &mut E2eWorld) {
     //   waited - has one.
     //
     // An earlier revision asserted that a `ready` summary must carry the row.
-    // That is the exact false failure this note describes, and it was invisible
-    // only because serve-07 is xfail'd on lemonade+linux (see the comment on
-    // that scenario in model_serving.feature). What remains asserted is the
-    // half that is a real invariant: the two surfaces read one engine over one
+    // That is the exact false failure this note describes. What remains asserted
+    // is the half that is a real invariant: the two surfaces read one engine over one
     // RPC, so where both speak they must say the same thing.
     //
     // **State plainly what this cannot do today.** On every current lane the
@@ -6256,10 +6294,13 @@ async fn user_serves_model_requiring_api_key(world: &mut E2eWorld) {
 // without any GPU. Both attach with `--verbose` under piped (non-TTY) stdio,
 // so both exercise `stream_attached_logs_no_tty` and
 // `run_attached_service`'s `AttachOutcome::ServerExited` arm specifically —
-// the ROCMAI-541 code path, not the background-launch readiness wait
-// (covered by unit tests instead: a real HTTP readiness wait never completes
-// early against an engine that never binds a port, so driving that path here
-// would cost the full 45s timeout for no extra coverage).
+// the ROCMAI-541 code path, not the background-launch readiness wait. Unit
+// tests cover that path instead:
+// `wait_for_record_ready_ends_promptly_for_a_record_already_dead_on_disk`
+// (`service_launch/readiness.rs`) for a dead engine, which ROCMAI-482 made
+// fast; for one that stays alive without ever binding a port, a real HTTP
+// readiness wait still runs out the full 45s timeout, which is why driving
+// that case here would cost it for no extra coverage.
 
 /// Engine the scripted-engine scenarios launch under. Lemonade because it
 /// manages its own runtime, so `serve_cmd.rs`'s "no active ROCm runtime
@@ -6779,4 +6820,197 @@ async fn assert_no_policy_refused(world: &mut E2eWorld) {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// The directory the stand-in GPU backend is planted in, inside the scenario's
+/// isolated root so nothing survives it.
+///
+/// Gated with its one caller below: the stand-in is a shell script, so only a
+/// Unix lane plants one, and an ungated helper is dead code on Windows.
+#[cfg(unix)]
+fn planted_backend_dir(world: &E2eWorld) -> PathBuf {
+    world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .join("planted-backend")
+}
+
+/// Plant a stand-in GPU backend whose `--version` and `--list-devices` answer
+/// the way `script` says, and point the backend test run at it.
+///
+/// The run this reaches is the install-time one: `rocm serve --managed` on the
+/// scenario's fresh root installs the Lemonade engine first, and that install
+/// test-runs the backend. The serve-time run needs a real `llama-server` under
+/// the runtime tree, which no mock lane has, so it is unit-tested instead. What
+/// these scenarios hold is the half that is the same either way -- a `rocm
+/// serve` refused in seconds, with the exit code and a fix.
+///
+/// A shell script rather than a built fixture binary: what matters is how it
+/// ends, and `sh` can be made to end any way at all -- including with the signal
+/// a crashing program dies of, which no Rust fixture can produce reliably.
+///
+/// Written through [`rocm_core::fake_executable::write_fake_executable`] rather
+/// than `std::fs::write`, like every other stand-in this suite plants: up to 64
+/// scenarios run as threads of this one process, so a plain write leaves a write
+/// fd that a sibling thread's spawn can inherit, and the first run of the script
+/// fails with `ETXTBSY`. That helper writes from a short-lived child instead, so
+/// this process never holds the fd at all.
+#[cfg(unix)]
+fn plant_backend_behaving_like(world: &mut E2eWorld, script: &str) {
+    let dir = planted_backend_dir(world);
+    std::fs::create_dir_all(&dir).expect("create the planted backend directory");
+    let binary = dir.join("llama-server");
+    rocm_core::fake_executable::write_fake_executable(&binary, script)
+        .expect("write the planted backend");
+    world.command_env.push((
+        "ROCM_E2E_LEMONADE_BACKEND_TEST_RUN_BINARY",
+        binary.into_os_string(),
+    ));
+}
+
+/// The exit code the stand-in crashing backend dies with.
+///
+/// 134 is what a program killed by `SIGABRT` reports through a shell, so this
+/// is a plausible crash rather than an invented number. Which code it is does
+/// not matter to the behaviour; that it reaches the user, in both bases, does.
+const PLANTED_CRASH_EXIT_CODE: i32 = 134;
+
+#[cfg(unix)]
+#[given("the GPU backend Lemonade would serve with crashes as soon as it is run")]
+async fn backend_crashes_when_run(world: &mut E2eWorld) {
+    plant_backend_behaving_like(
+        world,
+        &format!("#!/bin/sh\nexit {PLANTED_CRASH_EXIT_CODE}\n"),
+    );
+}
+
+#[cfg(unix)]
+#[given("the GPU backend Lemonade would serve with starts but reports no GPU device")]
+async fn backend_reports_no_gpu(world: &mut E2eWorld) {
+    // It runs, answers both questions, and its device list is empty -- which is
+    // exactly what a Vulkan build whose loader finds no driver prints.
+    plant_backend_behaving_like(
+        world,
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+         --version) echo 'version: 0 (planted)'; exit 0 ;;\n\
+         --list-devices) echo 'Available devices:'; exit 0 ;;\n\
+         esac\n\
+         exit 0\n",
+    );
+}
+
+/// The whole-run budget a refusal has to land inside.
+///
+/// The readiness wait this replaces is two minutes, and the point of the
+/// change is that a backend that will not run is reported long before that.
+/// Thirty seconds leaves room for the CLI's own startup on a contended runner
+/// while still failing loudly if the refusal ever moves back behind a wait.
+const REFUSAL_BUDGET: Duration = Duration::from_secs(30);
+
+#[then("serving is refused in seconds rather than after a readiness timeout")]
+async fn serving_refused_quickly(world: &mut E2eWorld) {
+    let output = lemonade_backend_refusal(world);
+    let elapsed = world
+        .cli_elapsed
+        .expect("no command duration recorded - did the When step run?");
+    assert!(
+        elapsed < REFUSAL_BUDGET,
+        "the refusal took {elapsed:?}, which is a wait, not a test run:\n{output}"
+    );
+    assert!(
+        output.contains("will not run"),
+        "the refusal must say the backend would not run:\n{output}"
+    );
+}
+
+#[then("the refusal reports the exit code the backend crashed with, in hexadecimal")]
+async fn refusal_reports_the_exit_code(world: &mut E2eWorld) {
+    let output = lemonade_backend_refusal(world);
+    assert!(
+        output.contains(&PLANTED_CRASH_EXIT_CODE.to_string()),
+        "the exit code is missing from the refusal:\n{output}"
+    );
+    assert!(
+        output.contains(&format!("0x{PLANTED_CRASH_EXIT_CODE:08X}")),
+        "the exit code must also be shown in hex, which is how a Windows crash code is \
+         published:\n{output}"
+    );
+}
+
+#[then("the refusal names a fix, and the CLI explains that fix when it is asked for")]
+async fn refusal_names_a_fix_the_cli_explains(world: &mut E2eWorld) {
+    let output = lemonade_backend_refusal(world);
+    let fix_id = output
+        .split("apply with: rocm fix ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the refusal names no fix to apply:\n{output}"))
+        .to_owned();
+    // Run exactly what the user was told to run. An id the catalog does not
+    // have exits 2 with "unknown fix id", so this is what proves the line is
+    // live rather than well-formed.
+    let plan = crate::run_rocm_ok(world, &["fix", &fix_id]);
+    assert!(
+        plan.contains(&fix_id),
+        "`rocm fix {fix_id}` does not answer for the id it was given:\n{plan}"
+    );
+    // The remedy that clears this condition is replacing the backend, so the
+    // plan has to name it. Without this the fix could resolve and still tell
+    // the user nothing that helps.
+    assert!(
+        plan.contains("rocm engines install lemonade --reinstall"),
+        "the fix does not name the step that puts a working backend back:\n{plan}"
+    );
+}
+
+#[then("serving is refused rather than run on the CPU")]
+async fn serving_refused_rather_than_cpu(world: &mut E2eWorld) {
+    let output = lemonade_backend_refusal(world);
+    assert!(
+        output.contains("listed no GPU device"),
+        "the refusal must say the backend saw no GPU:\n{output}"
+    );
+    assert!(
+        output.contains("run the model on the CPU"),
+        "the refusal must say what it is refusing to do:\n{output}"
+    );
+}
+
+#[then("the user is told to look at the GPU rather than at the backend")]
+async fn told_to_look_at_the_gpu(world: &mut E2eWorld) {
+    let output = lemonade_backend_refusal(world);
+    assert!(
+        output.contains("rocm examine"),
+        "the refusal must say where to look:\n{output}"
+    );
+    assert!(
+        !output.contains("apply with: rocm fix"),
+        "a backend that runs is not the crashing-backend entry's problem, so the refusal must \
+         not send the user there:\n{output}"
+    );
+}
+
+/// The failed serve's output, with the harness note every assertion above would
+/// otherwise repeat: without the `rocm/e2e-test-hooks` build there is no hook,
+/// the serve takes its ordinary no-GPU path, and none of these Thens can pass.
+fn lemonade_backend_refusal(world: &E2eWorld) -> String {
+    let output = format!(
+        "{}\n{}",
+        world.cli_output.as_deref().unwrap_or_default(),
+        world.cli_stderr.as_deref().unwrap_or_default()
+    );
+    assert_ne!(
+        world.cli_rc,
+        Some(0),
+        "serving with a backend that cannot serve must fail:\n{output}"
+    );
+    assert!(
+        output.contains("llama.cpp backend"),
+        "no backend test run in the output: was `rocm` built with `rocm/e2e-test-hooks`, which \
+         `cargo xtask e2e` enables?\n{output}"
+    );
+    output
 }

@@ -6,14 +6,12 @@
 //! package that bridges the Windows host driver into the distro, and refusing to
 //! build a plan when the package cannot be authenticated.
 //!
-//! Relocated from `driver_install.rs`; the move itself changed no behavior.
 //! `ROCDXG_PINNED_DIGESTS` is the trust anchor: the digests an unattended root
-//! install is checked against. It moved byte for byte.
+//! install is checked against.
 //!
 //! A child of `driver_plan.rs`: it builds the plan with the model, the command
-//! helper and the version-template resolver that stay in the parent, and the
-//! parent re-exports `wsl_rocdxg_driver_plan` for the builders in
-//! `driver_install.rs`. It also reads `truthy_env` from `therock.rs`.
+//! helper and the version-template resolver that stay in the parent. It also
+//! reads `truthy_env` from `therock.rs`.
 
 use super::{
     DriverCommandPhase, DriverInstallPlan, PrivilegeEscalation, driver_command,

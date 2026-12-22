@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Contract tests for `.github/scripts/host-baseline.sh`, the glibc/libstdc++
-//! floor the shared GPU preflight asserts on every native Linux GPU lane that
-//! runs it.
+//! floor the shared GPU preflight asserts.
 //!
 //! Two things are held here:
 //!

@@ -71,7 +71,10 @@ fn python_strip_is_empty(text: &str) -> bool {
     text.chars().all(is_python_space)
 }
 
-/// The script's `truthy`: `value.strip().lower()` is `1`, `true`, `yes` or `on`.
+/// Whether `value.strip().lower()` is `1`, `true`, `yes` or `on`, the way the
+/// CI helper script this mirrors reads it. Like [`crate::package::is_truthy`],
+/// this is a fixed allow-list that reads every other value as off; it is not the
+/// installers' switch parser, which refuses a value it does not know.
 /// ASCII lowercasing is enough: no character outside ASCII lowercases to one of
 /// those letters or digits. This is the parsing for the two triggers; the
 /// `package` command's own [`crate::package::is_truthy`] trims with Rust's
@@ -440,8 +443,8 @@ mod tests {
     #[test]
     fn a_key_in_the_environment_alone_turns_nothing_on() {
         // A configured PEM used to trigger verification by itself. That trigger was
-        // removed, and docs/release-trust.md says a run that asks for neither flag
-        // checks neither, so only a run with the PEM set can tell the two apart.
+        // removed: a run that asks for neither flag checks neither, so only a run
+        // with the PEM set can tell the two apart.
         let env = env_of(&[(SIGNING_PUBLIC_KEY_ENV, INLINE_PEM)]);
         assert_eq!(
             resolve_verification(&env, false, false, None).unwrap(),

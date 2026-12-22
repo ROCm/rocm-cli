@@ -8,9 +8,15 @@
 //! resolves a program on `PATH` without executing it (`which_in` is the same
 //! lookup over a `PATH` the caller gives, and the one item here that the crate
 //! root re-exports), and [`read_text`]/[`read_host_text`] read a file as a
-//! possibly-empty string. They sit apart from
-//! [`crate::examine`] so `fix`, `process` and `host_gpu` can reach them without
-//! importing the module that owns the `Examination` document.
+//! possibly-empty string. They sit apart from [`crate::examine`] so `fix` and
+//! `host_gpu` can reach them without importing the module that owns the
+//! `Examination` document.
+//!
+//! The subprocess modules import in one direction: [`crate::command_capture`]
+//! (the carrier) imports neither of the others, [`crate::process`] imports the
+//! carrier, and this module imports both. Nothing in `process` or
+//! `command_capture` imports this module; `xtask`'s `module_import_contract.rs`
+//! keeps it so.
 
 use crate::command_capture::{CommandCapture, CommandOutcome};
 use crate::process::run_bounded;
@@ -20,10 +26,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Run a command with a timeout. Returns `(rc, stdout, stderr)`. `rc` is the
-/// exit code, `-1` for a child killed by a signal, `127` when the program can't
-/// be spawned and `124` on timeout or when the child could not be waited for.
-pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> (i32, String, String) {
+/// Run a command with a timeout and say how it ended.
+///
+/// A thin wrapper over [`run_bounded`]: the executor drains both pipes as bytes
+/// (so one stray byte cannot empty a capture, which would read downstream as
+/// "the command printed nothing") and bounds the wait. What comes back is its
+/// [`CommandCapture`]: [`CommandCapture::outcome`] is how the run ended (a
+/// program that is not there, a timeout and a failure to wait are each their own
+/// [`CommandOutcome`]), [`CommandCapture::succeeded`] asks whether it exited `0`,
+/// and the streams hold what arrived, a timeout's partial output included.
+pub(crate) fn run(program: &str, args: &[&str], timeout: Duration) -> CommandCapture {
     run_with_env(program, args, &[], timeout)
 }
 
@@ -33,58 +45,78 @@ pub(crate) fn run_with_env(
     args: &[&str],
     envs: &[(String, OsString)],
     timeout: Duration,
-) -> (i32, String, String) {
-    let (rc, stdout, stderr) = run_raw(program, args, envs, timeout);
-    (
-        rc,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
-}
-
-/// [`run`] without the UTF-8 assumption, for output that is not UTF-8.
-///
-/// A thin adapter over [`run_bounded`]: the executor drains both pipes as bytes
-/// (so one stray byte cannot empty a capture, which would read downstream as
-/// "the command printed nothing") and bounds the wait, and [`run_result`] turns
-/// how the run ended into the `rc` this module has always returned.
-fn run_raw(
-    program: &str,
-    args: &[&str],
-    envs: &[(String, OsString)],
-    timeout: Duration,
-) -> (i32, Vec<u8>, Vec<u8>) {
+) -> CommandCapture {
     let mut command = Command::new(program);
     command
         .args(args)
         .envs(envs.iter().map(|(key, value)| (key, value)));
-    run_result(run_bounded(command, timeout, "process"))
+    run_bounded(command, timeout, "process")
 }
 
-/// `(rc, stdout, stderr)` of a finished run: the exit code when there is one,
-/// `-1` for a child killed by a signal, `124` for a timeout or a failure to
-/// wait, and `127` for a program that could not be started. The bytes are what
-/// arrived, a timeout and a pipe that failed to read included.
-fn run_result(capture: CommandCapture) -> (i32, Vec<u8>, Vec<u8>) {
-    let rc = match capture.outcome {
+/// The exit status the examination's `exited rc=N` and `error rc=N` notes have
+/// always spelled for a finished run: the exit code when there is one, `-1` for
+/// a child killed by a signal, `124` for a timeout or a failure to wait, and
+/// `127` for a program that could not be started.
+///
+/// Only for the notes that print the number, so their text stays what it was; a
+/// caller that decides on how a run ended reads [`CommandCapture::outcome`],
+/// which tells a failure to wait from a timeout and a program that could not be
+/// started from one that exited `127`.
+#[must_use]
+pub(crate) const fn reported_rc(outcome: CommandOutcome) -> i32 {
+    match outcome {
         CommandOutcome::Exited(code) => code,
         CommandOutcome::Signaled(_) => -1,
         CommandOutcome::TimedOut | CommandOutcome::WaitFailed => 124,
         CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => 127,
-    };
-    (rc, capture.stdout_raw, capture.stderr_raw)
+    }
 }
 
-/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is.
+/// Words for how a run that did not exit `0` ended, led by `program`'s name: a
+/// timeout is a different fact from a non-zero exit, a failed wait or a program
+/// that could not be started, and a probe that records any of them says which.
+///
+/// `timeout` is the limit the run was given, named only for a timeout.
+///
+/// The words are the ones the Linux fact probes' entries already used. `rocm fix`
+/// words the same outcomes for a step that may have changed something
+/// (`outcome_phrase` in `fix/consent.rs`: "timed out after 60s and was stopped",
+/// "exited 3"), and its tests and the messages users see pin those, so the two do
+/// not share one function.
+#[must_use]
+pub(crate) fn ended_phrase(program: &str, outcome: CommandOutcome, timeout: Duration) -> String {
+    match outcome {
+        CommandOutcome::TimedOut => format!("{program} timed out after {} s", timeout.as_secs()),
+        CommandOutcome::WaitFailed => format!("{program} could not be waited for"),
+        CommandOutcome::Signaled(_) => format!("{program} was killed by a signal"),
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
+            format!("{program} could not be started")
+        }
+        CommandOutcome::Exited(_) => format!("{program} returned non-zero"),
+    }
+}
+
+/// Run a command whose output is UTF-16LE, as `wsl.exe`'s is, and return its
+/// capture with the decoded stdout.
 ///
 /// Decoding is by declaration, not detection. Sniffing the encoding cannot work
 /// here: UTF-16LE text in a Latin or Cyrillic script is made entirely of bytes
 /// below 0x80, so it is *valid UTF-8* and decodes without error straight into
 /// mojibake — no NUL-density or validity test can tell the two apart. The one
 /// reliable fact is which program produced the bytes.
-pub(crate) fn run_utf16le(program: &str, args: &[&str], timeout: Duration) -> (i32, String) {
-    let (rc, stdout, _) = run_raw(program, args, &[], timeout);
-    (rc, decode_utf16le(&stdout))
+///
+/// The text is the only part of the capture the decoding changes, so it is
+/// returned beside it. The capture's own `stdout` is those bytes read as UTF-8,
+/// which for this program is not text: read the decoded string, and the capture
+/// for [`CommandCapture::outcome`] and [`CommandCapture::incomplete_output_note`].
+pub(crate) fn run_utf16le(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> (CommandCapture, String) {
+    let capture = run(program, args, timeout);
+    let text = decode_utf16le(&capture.stdout_raw);
+    (capture, text)
 }
 
 pub(crate) fn decode_utf16le(bytes: &[u8]) -> String {
@@ -262,27 +294,6 @@ fn windows_absolute_tool_candidates(program: &str, system_root: &str) -> Vec<Str
 pub(crate) const SHORT: Duration = Duration::from_secs(5);
 pub(crate) const MEDIUM: Duration = Duration::from_secs(8);
 
-/// Truncate `value` to at most `max_chars` characters, appending a marker when
-/// truncated. Slices on char boundaries (matching Python's `value[:n]`); a byte
-/// slice would panic when the cut lands inside a multibyte character.
-///
-/// `pub(crate)` because two other places bound a quote with the same marker and
-/// a second copy here would be free to drift from them: [`crate::process`] for
-/// its timeout quote, and [`crate::amd_smi`] for the `amd-smi` failure quote,
-/// which bounds raw child output for the same reason the examination bounds
-/// captured text. Those two also share one character budget, declared once in
-/// [`crate::process`].
-/// (`host_gpu/diagnostics.rs`'s `truncate_diagnostic_line` is a different function with a
-/// different marker — plain `...` — not a third copy of this one.)
-pub(crate) fn truncate_to_chars(value: String, max_chars: usize) -> String {
-    if value.chars().count() > max_chars {
-        let truncated: String = value.chars().take(max_chars).collect();
-        format!("{truncated}...[truncated]")
-    } else {
-        value
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,10 +303,14 @@ mod tests {
         // `read_to_string` fails on invalid UTF-8, and the error was discarded --
         // so one stray byte emptied a whole capture, which every caller then read
         // as "the command printed nothing".
-        let (rc, out, _) = run("printf", &["ok\\xffdone"], SHORT);
-        if rc == 127 {
+        let capture = run("printf", &["ok\\xffdone"], SHORT);
+        if matches!(
+            capture.outcome,
+            CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_)
+        ) {
             return; // no `printf` binary on this host
         }
+        let out = &capture.stdout;
         assert!(
             out.starts_with("ok") && out.ends_with("done"),
             "the undecodable byte must not take the rest of the output with it: {out:?}"
@@ -314,10 +329,9 @@ mod tests {
     }
 
     #[test]
-    fn a_run_reads_as_the_rc_run_raw_has_always_returned() {
-        // Each outcome with the bytes it carries: the rc is the whole translation,
-        // and the bytes arrive whatever the outcome (a timeout's partial output
-        // included), as `run_raw` returned them after joining its readers.
+    fn a_finished_run_reports_the_rc_its_notes_have_always_spelled() {
+        // Each outcome with the number the `rc=N` notes print for it. The number
+        // is the whole translation; the bytes of the capture are not touched by it.
         let cases = [
             (CommandOutcome::Exited(0), 0),
             (CommandOutcome::Exited(3), 3),
@@ -332,41 +346,78 @@ mod tests {
             ),
         ];
         for (outcome, rc) in cases {
+            assert_eq!(reported_rc(outcome), rc, "{outcome:?}");
             assert_eq!(
-                run_result(capture_that(outcome, None)),
-                (rc, b"out".to_vec(), b"err".to_vec()),
+                capture_that(outcome, None).stdout_raw,
+                b"out",
                 "{outcome:?}"
             );
         }
     }
 
     #[test]
+    fn every_ending_has_its_own_words_led_by_the_program() {
+        let limit = Duration::from_secs(7);
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let cases = [
+            (CommandOutcome::TimedOut, "tool timed out after 7 s"),
+            (CommandOutcome::WaitFailed, "tool could not be waited for"),
+            (
+                CommandOutcome::Signaled(Some(9)),
+                "tool was killed by a signal",
+            ),
+            (
+                CommandOutcome::Signaled(None),
+                "tool was killed by a signal",
+            ),
+            (CommandOutcome::NotFound, "tool could not be started"),
+            (
+                CommandOutcome::SpawnFailed(denied),
+                "tool could not be started",
+            ),
+            (CommandOutcome::Exited(3), "tool returned non-zero"),
+        ];
+        for (outcome, words) in cases {
+            assert_eq!(ended_phrase("tool", outcome, limit), words, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_to_wait_is_not_a_timeout_though_both_report_124() {
+        // A real failure to wait cannot be provoked, so the captures are scripted.
+        // The number the notes spell is the same for both, as it always was; the
+        // outcome is what tells them apart, and only an exit with code 0 succeeded.
+        let waited = capture_that(CommandOutcome::WaitFailed, None);
+        let timed_out = capture_that(CommandOutcome::TimedOut, None);
+
+        assert_ne!(waited.outcome, timed_out.outcome);
+        assert_eq!(
+            reported_rc(waited.outcome),
+            reported_rc(timed_out.outcome),
+            "the rc a note prints is unchanged"
+        );
+        assert!(!waited.succeeded() && !timed_out.succeeded());
+        assert!(capture_that(CommandOutcome::Exited(0), None).succeeded());
+    }
+
+    #[test]
     fn a_pipe_that_failed_to_read_does_not_change_what_run_returns() {
         // The executor reports a read error in `detail` and keeps the bytes that
-        // arrived with the child's real status; `run_with_timeout` turns that into
-        // an error, and `run` has always discarded it (`let _ = read_to_end`).
+        // arrived with the child's real status, and `run` has always discarded the
+        // error (`let _ = read_to_end`): the run still succeeded and has its bytes.
+        let capture = capture_that(
+            CommandOutcome::Exited(0),
+            Some("failed to read the output: broken pipe"),
+        );
+        assert!(capture.succeeded());
         assert_eq!(
-            run_result(capture_that(
-                CommandOutcome::Exited(0),
-                Some("failed to read the output: broken pipe")
-            )),
+            (
+                reported_rc(capture.outcome),
+                capture.stdout_raw,
+                capture.stderr_raw
+            ),
             (0, b"out".to_vec(), b"err".to_vec())
         );
-    }
-
-    #[test]
-    fn env_truncation_is_char_safe_across_multibyte_boundary() {
-        // 5000 'é' chars = 10000 bytes; byte 4000 lands inside a char, which a
-        // byte slice would panic on. Must truncate cleanly to 4000 chars.
-        let value = "é".repeat(5000);
-        let out = truncate_to_chars(value, 4000);
-        assert!(out.ends_with("...[truncated]"));
-        assert_eq!(out.chars().filter(|&c| c == 'é').count(), 4000);
-    }
-
-    #[test]
-    fn env_truncation_leaves_short_values_untouched() {
-        assert_eq!(truncate_to_chars("short".to_owned(), 4000), "short");
     }
 }
 

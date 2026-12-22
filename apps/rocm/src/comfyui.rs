@@ -2,14 +2,17 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! `rocm comfyui`: the dispatch function `run`, and the types, paths and files that
+//! its child modules (`install`, `process`, `runtime_env`, `source_swap`) share.
+
 use crate::cli::ComfyuiCommand;
 use crate::cli_audit::record_cli_audit_event;
 use crate::therock;
 use anyhow::{Context, Result, bail};
 use process::{comfyui_run_state_cli_label, endpoint_is_reachable, evaluate_running_state};
 use rocm_core::{
-    AppPaths, RocmCliConfig, format_http_base_url, runtime_is_windows,
-    runtime_path_for_windows_child, unix_time_millis,
+    AppPaths, CommandCapture, CommandOutcome, RocmCliConfig, format_http_base_url,
+    runtime_is_windows, runtime_path_for_windows_child, unix_time_millis,
 };
 use runtime_env::apply_runtime_environment;
 use serde::{Deserialize, Serialize};
@@ -17,8 +20,8 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::SystemTime;
+use std::process::{Command, ExitStatus};
+use std::time::{Duration, SystemTime};
 
 mod install;
 mod process;
@@ -1016,10 +1019,114 @@ fn save_state(paths: &AppPaths, state: &ComfyUiState) -> Result<()> {
         .with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// How long the AMD GPU check may run: it starts the runtime's Python, imports
+/// PyTorch and lists the AMD GPUs. The torch probe of `rocm examine` allows 20 s
+/// (`examine/framework.rs`) and the end-to-end lanes allow a managed runtime's
+/// interpreter two minutes for a cold import (`E2E_PROBE_TIMEOUT_SECS`); five
+/// minutes is more than twice that, because a timeout on a slow but healthy
+/// first import would stop a working ComfyUI from starting.
+const GPU_CHECK_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// How long the read of the runtime's torch versions may run: a metadata read
+/// with no native import, so a minute is generous.
+const TORCH_STACK_PROBE_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long the Windows launcher may run: it starts PowerShell, which starts
+/// ComfyUI hidden and writes its process id.
+const LAUNCHER_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// How long one `tasklist` listing may run, asked once per read of the state.
+const PROCESS_LISTING_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+const GPU_CHECK_TIMEOUT_OVERRIDE: &str = "ROCM_CLI_COMFYUI_GPU_CHECK_TIMEOUT_SECS_OVERRIDE";
+
+/// The deadline an override value names, in whole seconds: [`GPU_CHECK_TIMEOUT`]
+/// when it is unset, an error when it is set to anything but a number of seconds
+/// of at least one (empty, garbage, zero, or not Unicode).
+#[cfg(any(test, feature = "e2e-test-hooks"))]
+fn parse_gpu_check_timeout_override(
+    value: Option<&std::ffi::OsStr>,
+) -> std::result::Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(GPU_CHECK_TIMEOUT);
+    };
+    let text = value.to_str().ok_or_else(|| {
+        format!(
+            "{GPU_CHECK_TIMEOUT_OVERRIDE}={} is not a number of seconds: not Unicode",
+            value.display()
+        )
+    })?;
+    match text.parse::<u64>() {
+        Ok(seconds) if seconds >= 1 => Ok(Duration::from_secs(seconds)),
+        _ => Err(format!(
+            "{GPU_CHECK_TIMEOUT_OVERRIDE}={text:?} is not a number of seconds of at least 1"
+        )),
+    }
+}
+
+/// The deadline of the AMD GPU check, overridable only in `e2e-test-hooks`
+/// builds so a scenario need not wait minutes for a check that never returns. A
+/// value that is set but is not a number of seconds is a broken fixture, so it
+/// panics rather than running with the real deadline.
+#[cfg(feature = "e2e-test-hooks")]
+fn gpu_check_timeout() -> Duration {
+    parse_gpu_check_timeout_override(std::env::var_os(GPU_CHECK_TIMEOUT_OVERRIDE).as_deref())
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+#[cfg(not(feature = "e2e-test-hooks"))]
+const fn gpu_check_timeout() -> Duration {
+    GPU_CHECK_TIMEOUT
+}
+
+/// A command that was still running at its deadline and was stopped.
+#[derive(Debug)]
+struct CommandTimedOut {
+    label: String,
+    timeout: Duration,
+}
+
+impl std::fmt::Display for CommandTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: did not finish within {} seconds and was stopped",
+            self.label,
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for CommandTimedOut {}
+
+/// What the user is told when the AMD GPU check does not finish. The deadline in
+/// it is the one the check ran with. It never says a CPU was used, and the
+/// command it names is the one that shows whether the GPU is detected.
+fn gpu_check_timed_out(python: &Path, timeout: Duration) -> String {
+    format!(
+        "ComfyUI's AMD GPU check did not finish within {} seconds and was stopped. It runs {} to \
+         import PyTorch and list the AMD GPUs. No CPU mode was used. Run `rocm examine` to see \
+         whether the AMD GPU is detected, then run this command again.",
+        timeout.as_secs(),
+        python.display()
+    )
+}
+
 fn probe_comfyui(
     python: &Path,
     source_path: &Path,
     runtime_env: Option<&ComfyUiRuntimeEnvironment>,
+) -> Result<ComfyUiProbe> {
+    probe_comfyui_within(python, source_path, runtime_env, gpu_check_timeout())
+}
+
+/// [`probe_comfyui`] with the deadline passed in, so tests choose it. A check
+/// that does not finish by then is an error, never a probe that reports no GPU.
+fn probe_comfyui_within(
+    python: &Path,
+    source_path: &Path,
+    runtime_env: Option<&ComfyUiRuntimeEnvironment>,
+    timeout: Duration,
 ) -> Result<ComfyUiProbe> {
     let probe_dir = create_temp_dir_under(source_path, "probe")?;
     let probe_path = probe_dir.join("probe.py");
@@ -1049,10 +1156,20 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     if let Some(runtime_env) = runtime_env {
         apply_runtime_environment(&mut command, runtime_env)?;
     }
-    let output = capture_configured_command(
+    let output = match capture_configured_command(
         command,
         &format!("run ComfyUI GPU check with {}", python.display()),
-    )?;
+        timeout,
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&probe_dir);
+            return Err(match error.downcast_ref::<CommandTimedOut>() {
+                Some(timed_out) => anyhow::anyhow!(gpu_check_timed_out(python, timed_out.timeout)),
+                None => error,
+            });
+        }
+    };
     let result_text = fs::read_to_string(&result_path).unwrap_or_default();
     let parsed_result = serde_json::from_str::<ComfyUiProbe>(result_text.trim());
     if !output.status.success() {
@@ -1085,39 +1202,61 @@ struct CapturedCommandOutput {
     stderr: Vec<u8>,
 }
 
+/// Runs `command` to the end with both streams captured, stopping it at
+/// `timeout`. A command still running at it is an error ([`CommandTimedOut`]),
+/// never an output that reads like success.
+///
+/// A timeout stops the child this started, not a process that child started in
+/// turn: on Windows a virtual environment's `python.exe` can be a launcher that
+/// runs the real interpreter as a child, which a timeout would not reach.
+///
+/// A command that exited keeps what it wrote, but the capture's `detail` on that
+/// branch, which says a descendant was still writing when the executor's drain
+/// grace ended, is not surfaced here: the same gap `run_with_timeout` has, listed
+/// in `docs/host-probing.md` as "Late descendant output". The GPU check is not
+/// affected, since `probe_comfyui_within` reads its answer from a result file
+/// rather than from this output.
 fn capture_configured_command(
-    mut command: Command,
+    command: Command,
     context_label: &str,
+    timeout: Duration,
 ) -> Result<CapturedCommandOutput> {
-    let temp_dir = create_capture_temp_dir()?;
-    let stdout_path = temp_dir.join("stdout.txt");
-    let stderr_path = temp_dir.join("stderr.txt");
-    let stdout_file = fs::File::create(&stdout_path)
-        .with_context(|| format!("failed to create {}", stdout_path.display()))?;
-    let stderr_file = fs::File::create(&stderr_path)
-        .with_context(|| format!("failed to create {}", stderr_path.display()))?;
-    let status_result = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .status()
-        .with_context(|| format!("{context_label}: failed to start command"));
-    let stdout = fs::read(&stdout_path).unwrap_or_default();
-    let stderr = fs::read(&stderr_path).unwrap_or_default();
-    let _ = fs::remove_dir_all(&temp_dir);
-    Ok(CapturedCommandOutput {
-        status: status_result?,
-        stdout,
-        stderr,
-    })
+    let capture = rocm_core::process::run_bounded(command, timeout, context_label);
+    captured_output_of(capture, context_label, timeout)
 }
 
-fn create_capture_temp_dir() -> Result<PathBuf> {
-    create_temp_dir("capture")
-}
-
-fn create_temp_dir(label: &str) -> Result<PathBuf> {
-    create_temp_dir_under(&std::env::temp_dir(), label)
+/// What a finished [`CommandCapture`] means for the caller: the output of a
+/// command that ran to its end, or an error that says which way it did not.
+/// Split from [`capture_configured_command`] so a test can hand it any outcome.
+fn captured_output_of(
+    capture: CommandCapture,
+    context_label: &str,
+    timeout: Duration,
+) -> Result<CapturedCommandOutput> {
+    match capture.outcome {
+        CommandOutcome::TimedOut => Err(CommandTimedOut {
+            label: context_label.to_owned(),
+            timeout,
+        }
+        .into()),
+        CommandOutcome::NotFound | CommandOutcome::SpawnFailed(_) => {
+            Err(anyhow::anyhow!(capture.detail.unwrap_or_default())
+                .context(format!("{context_label}: failed to start command")))
+        }
+        // The command did start: the executor could not poll or reap it.
+        CommandOutcome::WaitFailed => Err(anyhow::anyhow!(capture.detail.unwrap_or_default())
+            .context(format!("{context_label}: could not wait for the command"))),
+        CommandOutcome::Exited(_) | CommandOutcome::Signaled(_) => {
+            let status = capture
+                .status
+                .with_context(|| format!("{context_label}: the command left no exit status"))?;
+            Ok(CapturedCommandOutput {
+                status,
+                stdout: capture.stdout_raw,
+                stderr: capture.stderr_raw,
+            })
+        }
+    }
 }
 
 fn create_temp_dir_under(root: &Path, label: &str) -> Result<PathBuf> {
@@ -1171,6 +1310,7 @@ mod tests {
     use crate::chat;
     use rocm_core::{runtime_python_executable_in_env, runtime_rocm_library_filename};
     use std::net::TcpListener;
+    use std::process::Stdio;
 
     pub(super) fn unused_local_port() -> Result<u16> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -2842,5 +2982,416 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// What a bounded check did, as the test sees it from outside: how it ended
+    /// and how long that took. The check runs on its own thread so one that is not
+    /// bounded fails the test at `limit` instead of holding the whole run.
+    #[cfg(unix)]
+    fn run_within_watchdog<T: Send + 'static>(
+        limit: std::time::Duration,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<(T, std::time::Duration)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = sender.send(run());
+        });
+        receiver
+            .recv_timeout(limit)
+            .ok()
+            .map(|done| (done, started.elapsed()))
+    }
+
+    /// A Python that records its process id and never returns, the way an
+    /// `import torch` that hangs on the GPU does. It is the process, not a shell
+    /// around one: the script `exec`s the sleep, so ending the child ends it.
+    #[cfg(unix)]
+    fn plant_python_that_never_returns(root: &Path) -> Result<(PathBuf, PathBuf)> {
+        let pid_file = root.join("hung-python.pid");
+        let python = root.join("python3");
+        rocm_core::fake_executable::write_fake_executable(
+            &python,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 600\n",
+                pid_file.display()
+            ),
+        )?;
+        Ok((python, pid_file))
+    }
+
+    #[cfg(unix)]
+    fn process_is_alive(pid: &str) -> bool {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// The reproduction of the hang: a Python that never returns held the check,
+    /// and so `start` and `install`, with no limit at all. Now the check ends at
+    /// its deadline with an error that says so, ends the Python it started, and
+    /// leaves no probe folder behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_check_that_never_returns_is_an_error_at_its_deadline() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-gpu-check-hang");
+        let root = paths.data_dir.join("hung-check");
+        fs::create_dir_all(&root)?;
+        let (python, pid_file) = plant_python_that_never_returns(&root)?;
+        let source = root.join("source");
+        fs::create_dir_all(&source)?;
+
+        // The liveness probe has to be able to say "alive" before its "not alive"
+        // below means anything (a host with no `kill` would answer "not alive").
+        assert!(
+            process_is_alive(&std::process::id().to_string()),
+            "the liveness probe cannot see this very process"
+        );
+
+        let timeout = std::time::Duration::from_secs(1);
+        let checked_python = python.clone();
+        let checked_source = source.clone();
+        let result = run_within_watchdog(std::time::Duration::from_secs(30), move || {
+            probe_comfyui_within(&checked_python, &checked_source, None, timeout)
+        });
+        // Whatever happens, do not leave the stand-in sleeping for ten minutes.
+        let pid = fs::read_to_string(&pid_file).unwrap_or_default();
+        let alive_after = process_is_alive(&pid);
+        if alive_after {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+
+        let (probed, took) = result.context("the GPU check was still running after 30 s")?;
+        eprintln!("a GPU check that never returned ended after {took:?} at a 1 s deadline");
+        let error = probed.expect_err("a check that never returned must be an error");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("did not finish within 1 seconds and was stopped"),
+            "{text}"
+        );
+        assert!(text.contains("No CPU mode was used"), "{text}");
+        assert!(text.contains("`rocm examine`"), "{text}");
+        assert!(text.contains(&python.display().to_string()), "{text}");
+        for fallback in ["falling back", "CPU fallback", "Running on CPU"] {
+            assert!(!text.contains(fallback), "{text}");
+        }
+        assert!(
+            took < std::time::Duration::from_secs(15),
+            "the check took {took:?} to end at a 1 s deadline"
+        );
+        assert!(
+            !pid.trim().is_empty() && !alive_after,
+            "the Python the check started (pid {:?}) was left running",
+            pid.trim()
+        );
+        let leftovers: Vec<_> = fs::read_dir(&source)?
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "the probe left {leftovers:?} behind");
+        Ok(())
+    }
+
+    #[test]
+    fn the_message_for_a_check_that_did_not_finish_names_its_own_deadline() {
+        let text = gpu_check_timed_out(
+            Path::new("/runtime/bin/python3"),
+            std::time::Duration::from_mins(5),
+        );
+        assert!(text.contains("within 300 seconds"), "{text}");
+        assert!(text.contains("/runtime/bin/python3"), "{text}");
+        assert!(text.contains("No CPU mode was used"), "{text}");
+        assert!(text.contains("`rocm examine`"), "{text}");
+    }
+
+    #[test]
+    fn every_deadline_is_bounded_and_the_gpu_check_has_the_most_room() {
+        for deadline in [
+            GPU_CHECK_TIMEOUT,
+            TORCH_STACK_PROBE_TIMEOUT,
+            LAUNCHER_TIMEOUT,
+            PROCESS_LISTING_TIMEOUT,
+        ] {
+            assert!(!deadline.is_zero() && deadline <= std::time::Duration::from_mins(10));
+        }
+        // It imports torch: a deadline below the two minutes the end-to-end lanes
+        // give a cold import would time out healthy hosts.
+        assert!(GPU_CHECK_TIMEOUT >= std::time::Duration::from_mins(2));
+        assert!(GPU_CHECK_TIMEOUT > TORCH_STACK_PROBE_TIMEOUT);
+        assert!(GPU_CHECK_TIMEOUT > PROCESS_LISTING_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_still_running_at_its_deadline_is_a_timeout_error_not_an_output() -> Result<()> {
+        let mut command = Command::new("sleep");
+        command.arg("600");
+        let (result, took) = run_within_watchdog(std::time::Duration::from_secs(30), move || {
+            capture_configured_command(command, "wait for sleep", std::time::Duration::from_secs(1))
+        })
+        .context("the command was still running after 30 s")?;
+        let error = result
+            .err()
+            .context("a command past its deadline must fail")?;
+        let timed_out = error
+            .downcast_ref::<CommandTimedOut>()
+            .context("the error must be recognisable as a timeout")?;
+        assert_eq!(
+            timed_out.to_string(),
+            "wait for sleep: did not finish within 1 seconds and was stopped"
+        );
+        assert!(took < std::time::Duration::from_secs(15), "{took:?}");
+        Ok(())
+    }
+
+    fn capture_ending_as(outcome: CommandOutcome, detail: &str) -> CommandCapture {
+        CommandCapture {
+            argv: vec!["python".to_owned()],
+            exit_status: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_raw: Vec::new(),
+            stderr_raw: Vec::new(),
+            outcome,
+            status: None,
+            detail: Some(detail.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_command_the_executor_could_not_wait_for_is_not_called_one_that_failed_to_start() {
+        let error = captured_output_of(
+            capture_ending_as(CommandOutcome::WaitFailed, "the wait failed"),
+            "run the check",
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("a command that could not be waited for must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("run the check: could not wait for the command"),
+            "{text}"
+        );
+        assert!(text.contains("the wait failed"), "{text}");
+        assert!(!text.contains("failed to start command"), "{text}");
+
+        let error = captured_output_of(
+            capture_ending_as(CommandOutcome::NotFound, "no such file"),
+            "run the check",
+            Duration::from_secs(5),
+        )
+        .err()
+        .expect("a missing program must fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("run the check: failed to start command"),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_cannot_start_keeps_the_message_it_always_had() {
+        let error = capture_configured_command(
+            Command::new("/nonexistent/rocm-cli-comfyui-python"),
+            "run the check",
+            std::time::Duration::from_secs(5),
+        )
+        .err()
+        .expect("a missing program must fail");
+        assert!(error.downcast_ref::<CommandTimedOut>().is_none());
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("run the check: failed to start command"),
+            "{text}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn plant_python(root: &Path, body: &str) -> Result<PathBuf> {
+        let python = root.join("python3");
+        rocm_core::fake_executable::write_fake_executable(&python, body)?;
+        Ok(python)
+    }
+
+    /// Every way the check can end in time is what it was before the deadline: a
+    /// result file read as the probe, a non-zero exit that still left a result,
+    /// and one that left none, which names the status and both streams.
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_check_that_ends_in_time_reports_what_it_always_reported() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-gpu-check-in-time");
+        let root = paths.data_dir.join("in-time");
+        fs::create_dir_all(&root)?;
+        let source = root.join("source");
+        fs::create_dir_all(&source)?;
+        let timeout = std::time::Duration::from_mins(1);
+        let json = r#"{"torch_version": "2.4.0", "torch_cuda_available": true, "device_count": 1, "devices": ["Fake GPU"]}"#;
+
+        let python = plant_python(
+            &root,
+            &format!("#!/bin/sh\nprintf '%s' '{json}' > \"$2\"\n"),
+        )?;
+        let probe = probe_comfyui_within(&python, &source, None, timeout)?;
+        assert!(probe.torch_cuda_available);
+        assert_eq!(probe.devices, ["Fake GPU"]);
+
+        let python = plant_python(
+            &root,
+            &format!("#!/bin/sh\nprintf '%s' '{json}' > \"$2\"\nexit 3\n"),
+        )?;
+        let probe = probe_comfyui_within(&python, &source, None, timeout)?;
+        assert_eq!(probe.device_count, 1);
+
+        let python = plant_python(
+            &root,
+            "#!/bin/sh\necho 'out line'\necho 'err line' >&2\nexit 3\n",
+        )?;
+        let error = probe_comfyui_within(&python, &source, None, timeout)
+            .expect_err("a failed check with no result must be an error");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("ComfyUI GPU check failed with status"),
+            "{text}"
+        );
+        assert!(text.contains("stdout: out line"), "{text}");
+        assert!(text.contains("stderr: err line"), "{text}");
+        let leftovers: Vec<_> = fs::read_dir(&source)?.collect();
+        assert!(leftovers.is_empty(), "the probe left files behind");
+        Ok(())
+    }
+
+    /// The streams are pipes now, drained while the check runs: a check that
+    /// writes far more than a pipe holds must still finish, not stall into its
+    /// own deadline.
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_check_that_writes_a_lot_is_not_held_by_its_own_output() -> Result<()> {
+        let (_root, paths) = test_paths("comfyui-gpu-check-noisy");
+        let root = paths.data_dir.join("noisy");
+        fs::create_dir_all(&root)?;
+        let source = root.join("source");
+        fs::create_dir_all(&source)?;
+        let json = r#"{"torch_version": "2.4.0", "torch_cuda_available": true, "device_count": 1, "devices": ["Fake GPU"]}"#;
+        let python = plant_python(
+            &root,
+            &format!(
+                "#!/bin/sh\nhead -c 2097152 /dev/zero | tr '\\0' x\nhead -c 2097152 /dev/zero | tr '\\0' y >&2\nprintf '%s' '{json}' > \"$2\"\n"
+            ),
+        )?;
+        let (probe, took) = run_within_watchdog(std::time::Duration::from_mins(1), move || {
+            probe_comfyui_within(&python, &source, None, std::time::Duration::from_secs(30))
+        })
+        .context("a noisy check did not finish")?;
+        assert!(probe?.torch_cuda_available);
+        assert!(took < std::time::Duration::from_secs(25), "{took:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_gpu_check_deadline_override_is_whole_seconds_or_an_error() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            parse_gpu_check_timeout_override(None),
+            Ok(GPU_CHECK_TIMEOUT)
+        );
+        assert_eq!(
+            parse_gpu_check_timeout_override(Some(OsStr::new("3"))),
+            Ok(Duration::from_secs(3))
+        );
+        for bad in ["", "0", "-1", "1.5", "soon", " 3"] {
+            let error = parse_gpu_check_timeout_override(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                error.contains(GPU_CHECK_TIMEOUT_OVERRIDE),
+                "{bad:?}: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gpu_check_deadline_override_that_is_not_unicode_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let error = parse_gpu_check_timeout_override(Some(std::ffi::OsStr::from_bytes(b"\xff")))
+            .unwrap_err();
+        assert!(error.contains("not Unicode"), "{error}");
+    }
+
+    /// A GPU check that finishes and reports no GPU stops `start` before
+    /// anything is launched, and says no CPU mode was used. This is the
+    /// check's other way to refuse, beside one that never returns.
+    #[cfg(unix)]
+    #[test]
+    fn start_refuses_when_the_gpu_check_reports_no_gpu_and_starts_nothing() -> Result<()> {
+        let (_root, paths, config, app_root) = reinstall_fixture("comfyui-start-no-gpu")?;
+        plant_installable_release(&paths, &app_root)?;
+        install(&paths, &config, reinstall_options(false))?;
+        let manifest = load_manifest(&paths)?.context("manifest")?;
+        // From now on the runtime's Python says torch sees no GPU.
+        rocm_core::fake_executable::write_fake_executable(
+            &manifest.python_executable,
+            "#!/bin/sh\nprintf '%s' '{\"torch_version\": \"2.4.0\", \"torch_cuda_available\": false, \"device_count\": 0, \"devices\": []}' > \"$2\"\n",
+        )?;
+
+        let refused = start(
+            &paths,
+            ComfyUiStartOptions {
+                host: "127.0.0.1".to_owned(),
+                port: unused_local_port()?,
+                no_open_browser: true,
+            },
+        )
+        .expect_err("start must refuse when the GPU check reports no GPU");
+
+        assert_eq!(
+            format!("{refused:#}"),
+            "ComfyUI cannot start because the AMD GPU check failed. No CPU mode was used."
+        );
+        assert!(!state_path(&paths).exists(), "start saved a run record");
+        let logs = start_logs_folder_for_manifest(&manifest);
+        let run_logs: Vec<_> = match fs::read_dir(&logs) {
+            Ok(entries) => entries
+                .filter_map(std::result::Result::ok)
+                .map(|entry| entry.file_name())
+                .filter(|name| name.to_string_lossy().starts_with("start-"))
+                .collect(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error).context("the start logs folder could not be read"),
+        };
+        assert!(run_logs.is_empty(), "start began a run log: {run_logs:?}");
+        Ok(())
+    }
+
+    /// The end-to-end harness looks for the run log `start` writes in the `logs`
+    /// folder beside the install's `source` folder, as `start-<number>.log`
+    /// (`comfyui_run_log_path` in `comfyui_steps.rs` and `run_logs_in` in
+    /// `comfyui_gpu.rs`). This holds the product to that rule, so a change to
+    /// where the log goes fails here and not only in a scenario that looks in
+    /// the wrong place.
+    #[test]
+    fn the_run_log_is_a_start_log_in_the_logs_folder_beside_the_source_folder() {
+        let (_root, paths) = test_paths("comfyui-run-log-folder");
+        let manifest = test_manifest_with_source_url(&paths, "https://example.invalid/c.tar.gz");
+        let logs = manifest
+            .source_path
+            .parent()
+            .expect("the source folder has a parent")
+            .join("logs");
+        assert_eq!(start_logs_folder_for_manifest(&manifest), logs);
+        let log = start_log_path_for_manifest(&manifest);
+        assert_eq!(log.parent(), Some(logs.as_path()));
+        let name = log.file_name().expect("a file name").to_string_lossy();
+        assert!(
+            name.starts_with("start-")
+                && Path::new(name.as_ref())
+                    .extension()
+                    .is_some_and(|extension| extension == "log"),
+            "{name}"
+        );
     }
 }

@@ -2,6 +2,9 @@ name: Nightly
 
 on:
   schedule:
+    # The report job below imports the shared GPU queue's nightly, which
+    # queue-run.yml starts on its own schedule; the comment above that schedule
+    # says what a run still going when the report job fetches costs.
     - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
@@ -491,8 +494,6 @@ jobs:
     # (each container downloads its checkpoint afresh: none is cached between
     # scenarios); on a host without Docker they skip and cost nothing. The
     # "Report whether Docker is reachable" step logs the answer each run.
-    # serve-27 once failed here (rocm-cli#1058) and now runs expect-pass, with
-    # no row in expectations.toml.
     timeout-minutes: 140
     # The DevLab Dispatch pool, identical to the e2e-gpu-strix-ubuntu lane in
     # e2e-selfhosted.yml, which runs on push and dispatch but not on pull_request

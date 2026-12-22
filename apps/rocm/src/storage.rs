@@ -4,19 +4,18 @@
 
 //! `rocm storage` command handlers.
 //!
-//! Every SDK install that resolves a new version gets its own multi-gigabyte
-//! runtime folder (`runtime_key()` folds the version into the key), and nothing
-//! ever removed the old ones. This module adds the two missing halves: a
-//! read-only report of what is on disk, and a bounded, heavily guarded way to
-//! reclaim the space.
+//! An SDK install that resolves a new version gets its own multi-gigabyte
+//! runtime folder (`runtime_key()` folds the version into the key), so old ones
+//! accumulate. This module provides a read-only report of what is on disk and a
+//! bounded, heavily guarded way to reclaim the space.
 //!
-//! The removal path deliberately owns no deletion logic of its own. Runtime
-//! removal delegates to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
+//! Runtime removal deliberately owns no deletion logic of its own: it delegates
+//! to [`crate::runtimes_cmd::uninstall_runtime`] per selected key so
 //! config/marker cleanup stays in one place, and the guard that decides whether
 //! a folder may be touched at all is the existing
-//! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives here is only the
-//! *selection* policy — which is exactly the part that needs to be conservative,
-//! because prune acts on a set the user never enumerated.
+//! [`crate::runtime_uninstall::should_remove_runtime_install_root`]. What lives
+//! here for runtimes is the *selection* policy, the part that needs to be
+//! conservative because prune acts on a set the user never enumerated.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -437,11 +436,21 @@ fn shared_uv_cache_dir() -> Option<PathBuf> {
 /// Best guess at the shared Hugging Face cache. Model weights are large, slow
 /// to refetch, sometimes gated, and often the user's own — reported only.
 fn shared_model_cache_dir() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("HF_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(value).join("hub"));
-    }
-    let home = rocm_core::runtime_home_dir()?;
-    Some(home.join(".cache").join("huggingface"))
+    model_cache_dir_from(std::env::var_os("HF_HOME"), rocm_core::runtime_home_dir)
+}
+
+/// Hugging Face keeps downloaded models in the `hub` folder of its home, whether
+/// that home is `HF_HOME` or the default `~/.cache/huggingface`. The same layout
+/// as `rocm uninstall`'s cache lookup in `uninstall_plan.rs`.
+fn model_cache_dir_from(
+    hf_home: Option<std::ffi::OsString>,
+    home_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let hf_home = match hf_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home_dir()?.join(".cache").join("huggingface"),
+    };
+    Some(hf_home.join("hub"))
 }
 
 /// Every Lemonade tree ROCm CLI could have installed: the data folder's, and
@@ -628,7 +637,10 @@ pub(crate) fn build_report(paths: &AppPaths, config: &RocmCliConfig) -> Result<S
         shared_with_other_tools.push(PathUsage::measure(
             "Hugging Face model cache",
             path,
-            Some("shared with other tools; ROCm CLI never removes it".to_owned()),
+            Some(
+                "the hub folder of Hugging Face's home (HF_HOME if set, otherwise ~/.cache/huggingface); shared with other tools; ROCm CLI never removes it"
+                    .to_owned(),
+            ),
         ));
     }
 
@@ -1880,6 +1892,29 @@ mod tests {
             crate::exit_code_reporting_to(Err(error), &mut stderr),
             std::process::ExitCode::from(5)
         );
+    }
+
+    /// The report once measured `~/.cache/huggingface`, the folder above the one
+    /// Hugging Face downloads into, when `HF_HOME` was unset, while it measured
+    /// `$HF_HOME/hub` when it was set.
+    #[test]
+    fn model_cache_is_the_hub_folder_whether_or_not_hf_home_is_set() {
+        let home = || Some(PathBuf::from("/home/user"));
+        assert_eq!(
+            model_cache_dir_from(None, home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        assert_eq!(
+            model_cache_dir_from(Some("/data/hf".into()), home),
+            Some(PathBuf::from("/data/hf/hub"))
+        );
+        // An empty `HF_HOME` is the unset case, not a folder named by nothing.
+        assert_eq!(
+            model_cache_dir_from(Some(std::ffi::OsString::new()), home),
+            Some(PathBuf::from("/home/user/.cache/huggingface/hub"))
+        );
+        // No home folder and no `HF_HOME`: there is no cache to name.
+        assert_eq!(model_cache_dir_from(None, || None), None);
     }
 
     #[test]

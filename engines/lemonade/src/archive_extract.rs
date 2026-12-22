@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The in-process extractor for the embeddable Lemonade archive, and the copy into the runtime.
+
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::Read;

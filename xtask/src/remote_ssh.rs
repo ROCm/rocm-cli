@@ -14,12 +14,15 @@
 //! the same container image is checked by the `@requires-docker` scenarios in
 //! `tests/e2e-cucumber/features/remote.feature`.
 //!
+//! The container is built and started from `tests/remote-ssh/`, which holds the
+//! stand-in `rocm` and `tailscale` scripts the checks run against.
+//!
 //! Requires `docker`, `ssh`, `scp`, `ssh-keygen` and a POSIX `sh`; `script` is
 //! used for one check that is skipped without it. No GPU, no ROCm, no tailnet.
 //!
 //! The checks take a [`Machine`], so their pass and fail wiring is unit-tested
 //! against an in-memory stand-in (`tests::StandIn`); [`SshMachine`] is the real
-//! one, which only a run against the container exercises (CI's `remote-ssh` job).
+//! one, exercised by a run against the container.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;

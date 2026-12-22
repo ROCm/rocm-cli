@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 //! What a running vLLM server took from the managed TheRock runtime: the judging
-//! half of `serve-88`.
+//! half of `serve-90`.
 //!
 //! The scenario reads the server's `/proc/<pid>/environ` and `/proc/<pid>/maps`
 //! and the runtime the engine recorded for the service in its state file; this

@@ -52,7 +52,7 @@ No reboot is needed: ROCDXG is userspace.
 
 Confirm afterwards with `rocm examine --verbose`, which should report
 `driver_status: wsl_rocdxg_ready`. Plain `rocm examine` says the same in its
-`Driver:` line (`wsl rocdxg ready`).
+`Driver:` line (`WSL GPU setup complete`).
 
 The download is verified before it is installed. `rocm install driver` carries a
 SHA-256 digest for each published ROCDXG release and checks the `.deb` against
@@ -388,6 +388,18 @@ wsl -d <name> --exec /bin/sh -c "echo ok"
 ```
 
 Resolve that error first, then run `rocm diagnose --distro` again.
+
+If it reports `could not inspect '<name>'; wsl.exe timed out after <n> s, so the
+probe inside the distribution did not finish`, the distribution did not stop:
+it was slow to start, or a command in the probe did not finish in time. The probe
+runs `rocminfo`, which has no limit of its own inside the probe. To see whether
+it hangs, run it inside the distro:
+
+```powershell
+wsl -d <name> --exec rocminfo
+```
+
+Fix what hangs, then run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 

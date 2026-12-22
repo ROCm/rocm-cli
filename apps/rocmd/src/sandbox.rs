@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Running a sandbox tool, isolated or natively, and shaping its result.
+
 use crate::artifact_prefetch::prefetch_artifact_value_with_policy;
 use crate::common;
 use crate::persistence::load_managed_services;

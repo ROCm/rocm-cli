@@ -2,6 +2,12 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! The cucumber test binary: the `E2eWorld` state, the runner `main`, and the reconciliation
+//! of results with expectations.
+//!
+//! The target is `harness = false` and `test = false` (see this crate's `Cargo.toml`), so a
+//! plain `cargo test` does not run it; `cargo xtask e2e` does.
+
 // Cucumber step functions share one uniform signature — `async fn(world: &mut
 // E2eWorld, ...)` — so the `#[given/when/then]` macros can register them the
 // same way. Many steps neither `.await` nor mutate the world; allow both rather
@@ -28,6 +34,7 @@ mod e2e {
     pub mod bench_steps;
     pub mod bootstrap_steps;
     pub mod chat_steps;
+    pub mod comfyui_gpu_steps;
     pub mod comfyui_steps;
     pub mod config_steps;
     pub mod dash_steps;
@@ -197,6 +204,9 @@ pub struct E2eWorld {
     /// holds its path; `isolate_cmd` then exports it as `ROCM_PATH` so `rocm
     /// examine` detects unmanaged ROCm on any platform (see `plant_unmanaged_rocm`).
     pub legacy_rocm_path: Option<PathBuf>,
+    /// The ROCm release a scenario's simulated distribution package carries, so
+    /// the `Then` steps can look for it in the output (see `setup_in_box_sdk` and `plant_package_record`).
+    pub in_box_sdk_version: Option<String>,
     /// Per-scenario serve-readiness timeout override (seconds), set by the
     /// `before` hook from `expectations.toml` when this scenario is a known bug
     /// with a `serve_timeout_secs` (which wins over a `@serve-timeout` tag), else
@@ -265,6 +275,12 @@ pub struct E2eWorld {
     /// whole `uv` step on an empty requirement list and still exits 0 — would pass
     /// every runtime-preservation assertion having exercised nothing.
     pub comfyui_baseline_distributions: Option<Vec<String>>,
+    /// The loopback port `rocm comfyui start` was asked to serve on in
+    /// `comfyui-24` and `comfyui-25`, so their later steps ask the same address.
+    pub comfyui_gpu_port: Option<u16>,
+    /// The picture ComfyUI drew in `comfyui-24`, saved under the results
+    /// folder, for the step that checks it is an image.
+    pub comfyui_generated_image: Option<PathBuf>,
     /// Per-scenario release-lifecycle state (packaging dirs, signing keys, install
     /// dir, captured logs). `Some` only for `@lifecycle` scenarios; all its paths
     /// are rooted in `isolated_root` so teardown removes them with the temp dir.
@@ -503,6 +519,7 @@ impl Default for E2eWorld {
             current_scenario: None,
             isolated_root: Some(root),
             legacy_rocm_path: None,
+            in_box_sdk_version: None,
             serve_timeout_override: None,
             expect_xfail: false,
             serve_engine: e2e_cucumber::capability::host_capability()
@@ -519,6 +536,8 @@ impl Default for E2eWorld {
             chat_use_mock: false,
             comfyui_baseline_torch_stack: None,
             comfyui_baseline_distributions: None,
+            comfyui_gpu_port: None,
+            comfyui_generated_image: None,
             lifecycle: None,
             side_by_side: None,
             skill_reference: None,
@@ -705,7 +724,11 @@ impl E2eWorld {
     ///
     /// Self-hosted Windows runners commonly lack `SeCreateSymbolicLinkPrivilege`,
     /// so a failed symlink falls back to a directory junction, which needs neither
-    /// developer mode nor an elevated token and looks the same to the CLI.
+    /// developer mode nor an elevated token and looks the same to the CLI. The
+    /// Windows branch is `rocm_core::directory_link::plant_directory_symlink_or_junction`,
+    /// the same fixture helper `apps/rocm`'s `uninstall_plan.rs` tests plant
+    /// their own symlink/junction fixtures with, so the fallback is defined
+    /// once rather than drifting between two copies.
     #[allow(unused_variables)]
     fn link_directory(target: &Path, link: &Path) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -714,20 +737,7 @@ impl E2eWorld {
         }
         #[cfg(windows)]
         {
-            std::os::windows::fs::symlink_dir(target, link).or_else(|_| {
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .status()?;
-                if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(format!(
-                        "mklink /J exited with {status}"
-                    )))
-                }
-            })
+            rocm_core::directory_link::plant_directory_symlink_or_junction(target, link)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -773,7 +783,12 @@ impl E2eWorld {
         }
         let link = data.join("runtimes");
         let _ = std::fs::remove_dir_all(&link);
-        if Self::link_directory(&shared, &link).is_err() {
+        if let Err(error) = Self::link_directory(&shared, &link) {
+            eprintln!(
+                "use_shared_runtimes: falling back to an isolated install, linking {} to {} failed: {error}",
+                link.display(),
+                shared.display()
+            );
             let _ = std::fs::create_dir_all(&link);
         }
     }
@@ -1830,13 +1845,8 @@ fn positional_model(args: &[&str]) -> Option<String> {
 
 /// How long a single inference request may take before the harness gives up.
 ///
-/// This bounds the test's wall-clock, not the product: a genuinely hung backend
-/// (e.g. EAI-7052, lemonade falling back to Vulkan) would otherwise block the
-/// HTTP call forever and let a known-bug scenario run until the CI job limit.
-/// Capping it turns the hang into a prompt failure — exactly the expected
-/// outcome for an `@expected-failure` scenario. 10s is ample for a small model
-/// that is already loaded (serve readiness is waited for separately) to answer a
-/// one-word prompt; override with `E2E_INFERENCE_TIMEOUT_SECS` if needed.
+/// This bounds the test's wall-clock, not the product. Override the default with
+/// `E2E_INFERENCE_TIMEOUT_SECS`.
 fn inference_timeout_secs() -> u64 {
     std::env::var("E2E_INFERENCE_TIMEOUT_SECS")
         .ok()
@@ -1844,16 +1854,8 @@ fn inference_timeout_secs() -> u64 {
         .unwrap_or(10)
 }
 
-/// The inference client timeout for a specific scenario. A large model in eager
-/// mode (e.g. the 27B `@serve-timeout:2400` nightly scenario) can take far longer
-/// than the 10s default just to produce its FIRST token — the model is loaded,
-/// but prefill+generation for a cold BF16 27B exceeds 10s, so the flat cap aborts
-/// the POST with "error sending request" (a client timeout, not a server fault;
-/// this is why a manual `curl -m 60` passed while the suite failed). A scenario
-/// that declared a long serve-readiness budget via `@serve-timeout` clearly runs
-/// a heavy model, so give its inference the same headroom — floor the timeout at
-/// the serve override. Normal/known-bug scenarios have no override and keep the
-/// fast 10s fail-fast (which the EAI-7052 hang-detection relies on).
+/// The inference client timeout for a specific scenario: [`inference_timeout_secs`],
+/// floored at `serve_timeout_override` when the scenario has one.
 fn inference_timeout_for(world: &E2eWorld) -> u64 {
     inference_timeout_secs().max(world.serve_timeout_override.unwrap_or(0))
 }
@@ -1882,8 +1884,8 @@ fn inference_timeout_for(world: &E2eWorld) -> u64 {
 /// the steady-state request on the very same host takes ~1s: run 30614673685
 /// (Strix-Windows) failed this at exactly 10.000s while the next scenario's chat
 /// answered in 1.4s. The aborted attempt still leaves the model resident, so the
-/// retry runs warm. A known-bug scenario keeps its single attempt so hang
-/// detection stays as prompt as `inference_timeout_secs` documents.
+/// retry runs warm. A scenario with an expected-failure row
+/// (`world.expect_xfail`) keeps its single attempt.
 pub async fn request_chat_completion(
     world: &mut E2eWorld,
     prompt: &str,

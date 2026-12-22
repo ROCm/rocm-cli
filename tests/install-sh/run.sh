@@ -12,6 +12,10 @@
 # print completions, or a fish config that cannot be written, must not stop the
 # install or be reported as done.
 #
+# A reinstall must also delete only what lies inside the install folder: a
+# record entry with `..`, or one reaching out through a symlinked folder, is
+# skipped with a warning and its target is left alone.
+#
 # Usage: tests/install-sh/run.sh
 # Set INSTALL_SH to test another copy of the installer (mutation checks).
 # Requires: openssl, tar, sha256sum, and a POSIX sh. No network and no GPU.
@@ -258,6 +262,66 @@ if [ "${FAILURES}" -eq 0 ]; then
   pass "bash login shell also configures fish"
 fi
 
+# What the installer says it wrote, said together with what is on disk.
+bash_manifest="${bash_home}/.local/bin/.rocm-cli-manifest"
+assert_log_contains "${WORK}/bash-fish.log" "install manifest: ${bash_manifest}" "installer did not list the install manifest"
+[ -f "${bash_manifest}" ] || fail "the listed install manifest is not on disk"
+assert_log_contains "${WORK}/bash-fish.log" "install record of these edits: ${record}" "installer did not name the record of its shell edits"
+assert_log_contains "${WORK}/bash-fish.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the key you supplied" "installer did not name the archive it verified"
+assert_log_contains "${WORK}/bash-fish.log" "against the key you supplied" "installer did not say a supplied key was used"
+assert_log_lacks "${WORK}/bash-fish.log" "pinned release key" "a supplied key was reported as the pinned release key"
+assert_log_contains "${WORK}/bash-fish.log" "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: ~/.rocm)" "installer did not say where ROCm CLI keeps its files"
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "installer lists its records and says what was verified"
+fi
+
+# A key given inline is still a key the user supplied.
+pem_home="${WORK}/homes/bash-pem"
+install_case "${WORK}/bash-pem.log" "${pem_home}" /bin/bash "${BASE_PATH}" 1 \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PATH= \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PEM="$(cat "${WORK}/public.pem")"
+assert_log_contains "${WORK}/bash-pem.log" "against the key you supplied" "an inline key was not reported as supplied"
+assert_log_lacks "${WORK}/bash-pem.log" "pinned release key" "an inline key was reported as the pinned release key"
+
+# The line names the archive that was given, not the one the installer would
+# have downloaded.
+CUSTOM_ARCHIVE="${WORK}/my-custom-build.tar.gz"
+cp "${ARCHIVE}" "${CUSTOM_ARCHIVE}"
+cp "${ARCHIVE}.sha256" "${CUSTOM_ARCHIVE}.sha256"
+cp "${ARCHIVE}.sig" "${CUSTOM_ARCHIVE}.sig"
+custom_home="${WORK}/homes/custom-archive"
+install_case "${WORK}/custom-archive.log" "${custom_home}" /bin/bash "${BASE_PATH}" 0 \
+  ROCM_CLI_ARCHIVE="${CUSTOM_ARCHIVE}"
+assert_log_contains "${WORK}/custom-archive.log" "signature verified: my-custom-build.tar.gz against the key you supplied" "the signature line did not name the archive that was given"
+
+# A copy of the installer that pins this test's key as the release key: the
+# one branch a real release install takes, and the only one a key the user
+# supplied cannot reach. The pinned slots are readonly in the real installer,
+# so the copy replaces the assignment, as install.ps1's fixture does.
+PINNED_INSTALLER="${WORK}/install-pinned.sh"
+awk -v keyfile="${WORK}/public.pem" '
+  /^PINNED_RELEASE_PUBLIC_KEY_CURRENT="-----BEGIN/ {
+    printf "PINNED_RELEASE_PUBLIC_KEY_CURRENT=\""
+    sep = ""
+    while ((getline line < keyfile) > 0) { printf "%s%s", sep, line; sep = "\n" }
+    print "\""
+    skipping = 1
+    next
+  }
+  skipping { if ($0 ~ /-----END PUBLIC KEY-----"$/) { skipping = 0 } ; next }
+  { print }
+' "${INSTALLER}" > "${PINNED_INSTALLER}"
+if ! grep -F -q -- "$(sed -n 2p "${WORK}/public.pem")" "${PINNED_INSTALLER}"; then
+  fail "the pinned-key copy of the installer does not hold the test key"
+fi
+saved_installer="${INSTALLER}"
+INSTALLER="${PINNED_INSTALLER}"
+install_case "${WORK}/pinned.log" "${WORK}/homes/pinned" /bin/bash "${BASE_PATH}" 0 \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PATH=
+INSTALLER="${saved_installer}"
+assert_log_contains "${WORK}/pinned.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the pinned release key" "an install with no key supplied did not report the pinned release key"
+assert_log_lacks "${WORK}/pinned.log" "the key you supplied" "a pinned install was reported as a supplied key"
+
 # A second install must not append another marked block or another record line.
 install_case "${WORK}/bash-fish-again.log" "${bash_home}" /bin/bash "${FISH_PATH}" 1
 assert_eq "bash marker count after reinstall" "$(marker_count "${bash_profile}")" 1
@@ -267,6 +331,9 @@ assert_eq "recorded fish profile lines" "$(grep -F -c "profile ${fish_profile}" 
 assert_eq "recorded completions lines" "$(grep -F -c "completions ${fish_completions}" "${record}" || true)" 1
 assert_eq "completions file after reinstall" "$(cat "${fish_completions}")" "$(installed_completions "${bash_home}")"
 assert_log_contains "${WORK}/bash-fish-again.log" "fish shell profile already configured:" "reinstall did not report the existing fish profile"
+# The record is still there from the first install, but this run added to it
+# nothing, so it is not named as this run's edit.
+assert_log_lacks "${WORK}/bash-fish-again.log" "install record of these edits" "a reinstall that made no edit named the record of edits"
 if [ "${FAILURES}" -eq 0 ]; then
   pass "reinstall does not duplicate the fish block"
 fi
@@ -365,6 +432,9 @@ install_case "${WORK}/skip.log" "${skip_home}" /bin/bash "${FISH_PATH}" 0
 assert_absent_file "${skip_home}/.bashrc" "shell update opt-out still wrote bashrc"
 assert_absent_file "${skip_home}/.config/fish/config.fish" "shell update opt-out still wrote fish config"
 assert_absent_file "${skip_home}/.config/fish/completions/rocm.fish" "shell update opt-out still wrote fish completions"
+# No edit, no record to name.
+assert_absent_file "${skip_home}/.local/bin/.rocm-cli-path-edit" "shell update opt-out still wrote an edit record"
+assert_log_lacks "${WORK}/skip.log" "install record of these edits" "opt-out named a record of shell edits that was never written"
 assert_log_contains "${WORK}/skip.log" "shell profile update skipped" "opt-out did not report the skip"
 if [ "${FAILURES}" -eq 0 ]; then
   pass "shell profile opt-out leaves fish unconfigured"
@@ -581,8 +651,107 @@ else
   echo "skip: read-only fish config case needs a non-root user"
 fi
 
+# A reinstall deletes what the previous install recorded, and only inside the
+# install folder. An entry that climbs out with `..`, or reaches outside through
+# a symlinked folder, is skipped with a warning and its target is left alone,
+# while an ordinary stale entry is still removed.
+rec_home="${WORK}/homes/record"
+rec_bin="${rec_home}/.local/bin"
+install_case "${WORK}/record-first.log" "${rec_home}" /bin/bash "${BASE_PATH}" 0
+rec_outside="${rec_home}/outside"
+mkdir -p "${rec_outside}" "${rec_bin}/sub"
+for victim in dotdot.txt dotdot-deep.txt nested.txt linked.txt; do
+  printf '%s\n' "keep ${victim}" > "${rec_outside}/${victim}"
+done
+printf '%s\n' 'keep sibling' > "${rec_home}/.local/sibling.txt"
+ln -s "${rec_outside}" "${rec_bin}/escape"
+# A folder named like the install folder plus a newline resolves to the same
+# text as the install folder once command substitution strips the newline.
+rec_nl_outside="$(printf '%s\nx' "${rec_bin}")"
+rec_nl_outside="${rec_nl_outside%x}"
+mkdir -p "${rec_nl_outside}"
+printf '%s\n' 'keep newline' > "${rec_nl_outside}/newline.txt"
+ln -s "${rec_nl_outside}" "${rec_bin}/escape-newline"
+printf '%s\n' stale > "${rec_bin}/rocm-engine-stale"
+# Resolves to a file inside the install folder, so only the refusal by name
+# keeps it.
+printf '%s\n' 'keep by name' > "${rec_bin}/rocm-engine-kept"
+# A symlink recorded as an entry is removed as a link, never followed.
+printf '%s\n' 'keep link target' > "${rec_outside}/link-target.txt"
+mkdir -p "${rec_outside}/link-target-dir"
+printf '%s\n' 'keep dir target' > "${rec_outside}/link-target-dir/inner.txt"
+ln -s "${rec_outside}/link-target.txt" "${rec_bin}/link-to-file"
+ln -s "${rec_outside}/link-target-dir" "${rec_bin}/link-to-dir"
+{
+  printf '%s\n' "${rec_bin}/../sibling.txt"
+  printf '%s\n' "${rec_bin}/../../outside/dotdot-deep.txt"
+  printf '%s\n' "${rec_bin}/sub/../../../outside/nested.txt"
+  printf '%s\n' "${rec_bin}/escape/linked.txt"
+  printf '%s\n' "${rec_bin}/escape-newline/newline.txt"
+  printf '%s\n' "${rec_bin}/.."
+  printf '%s\n' "${rec_bin}/."
+  printf '%s\n' "${rec_bin}/sub/"
+  printf '%s\n' "${rec_bin}/sub"
+  printf '%s\n' "${rec_bin}/sub/../rocm-engine-kept"
+  printf '%s\n' "${rec_bin}/gone/"
+  printf '%s\n' "${rec_bin}/link-to-file"
+  printf '%s\n' "${rec_bin}/link-to-dir"
+  printf '%s\n' relative/path.txt
+  printf '%s\n' "${rec_bin}/rocm-engine-stale"
+} >> "${rec_bin}/.rocm-cli-manifest"
+install_case "${WORK}/record-second.log" "${rec_home}" /bin/bash "${BASE_PATH}" 0
+assert_file_eq "entry with .. left alone" "${rec_home}/.local/sibling.txt" 'keep sibling'
+assert_file_eq "entry with .. several levels up left alone" "${rec_outside}/dotdot-deep.txt" 'keep dotdot-deep.txt'
+assert_file_eq "entry that dips into a folder before .. left alone" "${rec_outside}/nested.txt" 'keep nested.txt'
+assert_file_eq "entry through a symlinked folder left alone" "${rec_outside}/linked.txt" 'keep linked.txt'
+assert_file_eq "entry through a symlink to a folder named like the install folder plus a newline left alone" "${rec_nl_outside}/newline.txt" 'keep newline'
+assert_absent_file "${rec_bin}/rocm-engine-stale" "a stale entry inside the install folder was not removed"
+assert_file_eq "entry that resolves inside the folder but names .. left alone" "${rec_bin}/rocm-engine-kept" 'keep by name'
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/sub/../rocm-engine-kept" "an entry with .. that resolves inside the folder was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/gone/" "an entry with a trailing slash was not reported as skipped"
+assert_absent_file "${rec_bin}/link-to-file" "a symlink recorded as an entry was not removed"
+assert_absent_file "${rec_bin}/link-to-dir" "a symlink to a folder recorded as an entry was not removed"
+assert_file_eq "target of a recorded symlink to a file left alone" "${rec_outside}/link-target.txt" 'keep link target'
+assert_file_eq "target of a recorded symlink to a folder left alone" "${rec_outside}/link-target-dir/inner.txt" 'keep dir target'
+if [ ! -d "${rec_bin}/sub" ]; then
+  fail "an entry naming a folder was removed"
+fi
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/sub" "an entry naming a folder without a trailing slash was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/../sibling.txt" "an entry with .. was not reported as skipped"
+assert_log_contains "${WORK}/record-second.log" "skipping manifest entry that is not a file inside install dir: ${rec_bin}/escape/linked.txt" "an entry through a symlinked folder was not reported as skipped"
+if [ ! -d "${rec_home}/.local" ] || [ ! -x "${rec_bin}/rocm" ]; then
+  fail "the reinstall after a refused entry did not finish"
+fi
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "a reinstall removes nothing outside the install folder"
+fi
+
+# The install folder itself may be a symlink (a dotfiles setup, a bin folder
+# kept on another disk). Entries are then recorded under the link, and a
+# reinstall must still remove the stale ones there while refusing an escape.
+lnk_home="${WORK}/homes/linked-install-dir"
+lnk_real="${lnk_home}/real-bin"
+lnk_dir="${lnk_home}/link-bin"
+mkdir -p "${lnk_real}"
+ln -s "${lnk_real}" "${lnk_dir}"
+install_case "${WORK}/linked-first.log" "${lnk_home}" /bin/bash "${BASE_PATH}" 0 ROCM_CLI_INSTALL_DIR="${lnk_dir}"
+printf '%s\n' keep > "${lnk_home}/outside.txt"
+printf '%s\n' stale > "${lnk_real}/rocm-engine-stale"
+{
+  printf '%s\n' "${lnk_dir}/../outside.txt"
+  printf '%s\n' "${lnk_dir}/rocm-engine-stale"
+} >> "${lnk_dir}/.rocm-cli-manifest"
+install_case "${WORK}/linked-second.log" "${lnk_home}" /bin/bash "${BASE_PATH}" 0 ROCM_CLI_INSTALL_DIR="${lnk_dir}"
+assert_absent_file "${lnk_real}/rocm-engine-stale" "a stale entry was not removed when the install folder is a symlink"
+assert_file_eq "entry with .. left alone when the install folder is a symlink" "${lnk_home}/outside.txt" keep
+assert_log_lacks "${WORK}/linked-second.log" "inside install dir: ${lnk_dir}/rocm-engine-stale" "an ordinary entry was refused when the install folder is a symlink"
+assert_log_contains "${WORK}/linked-second.log" "inside install dir: ${lnk_dir}/../outside.txt" "an entry with .. was not refused when the install folder is a symlink"
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "a reinstall works when the install folder is a symlink"
+fi
+
 if [ "${FAILURES}" -ne 0 ]; then
   echo "${FAILURES} failed" >&2
   exit 1
 fi
-echo "all install.sh fish checks passed"
+echo "all install.sh checks passed"

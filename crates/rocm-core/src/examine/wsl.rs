@@ -7,7 +7,8 @@
 //! host.
 
 use super::{Examination, WSL_MIN_UBUNTU, WSL_PLATFORM_NOTE, WslFacts};
-use crate::probe_exec::{MEDIUM, run, run_utf16le, which};
+use crate::command_capture::CommandCapture;
+use crate::probe_exec::{MEDIUM, ended_phrase, run, run_utf16le, which};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ pub(super) fn probe_wsl(e: &mut Examination) {
     let summary = crate::detect_wsl_summary();
     let (host_reachable, host_driver_version) = host_driver_fields(crate::detect_wsl_host_driver());
     let rocminfo = which("rocminfo");
+    let sight = rocminfo.then(probe_rocminfo_sight);
     e.wsl = Some(WslFacts {
         version: if crate::is_wsl1_kernel(&e.kernel_release) {
             1
@@ -40,14 +42,27 @@ pub(super) fn probe_wsl(e: &mut Examination) {
             .is_some_and(|s| s.librocdxg_on_ld_library_path),
         librocdxg_beside_runtime: summary.as_ref().is_some_and(|s| s.librocdxg_beside_runtime),
         rocminfo,
-        rocm_sees_gpu: rocminfo.then(probe_rocminfo_sees_gpu),
+        rocm_sees_gpu: sight.as_ref().and_then(|sight| sight.sees_gpu),
         distro_supported: distro_clears_wsl_floor(&e.distro_id, &e.distro_version),
         host_driver_version,
         host_reachable,
         locally_probed: true,
     });
-    sync_shared_fields_from_wsl(e);
+    sync_wsl_facts_and_record_sight(e, sight);
     e.notes.push(WSL_PLATFORM_NOTE.to_owned());
+}
+
+/// Mirror the WSL facts onto the shared fields, then record what the `rocminfo`
+/// run could not say.
+///
+/// One function so the order is held in one place: [`RocminfoSight::record_in`]
+/// overrides the status [`sync_shared_fields_from_wsl`] writes, and run first it
+/// would be overwritten with `unknown`.
+fn sync_wsl_facts_and_record_sight(e: &mut Examination, sight: Option<RocminfoSight>) {
+    sync_shared_fields_from_wsl(e);
+    if let Some(sight) = sight {
+        sight.record_in(e);
+    }
 }
 
 /// Flatten a host-driver probe into the two [`WslFacts`] fields that carry it.
@@ -176,7 +191,24 @@ fn parse_remote_tristate(fields: &BTreeMap<String, String>, key: &str) -> Option
 /// When `wsl.exe` is unavailable, no distribution matches, or the probe cannot
 /// be run inside the selected distribution.
 pub fn probe_wsl_distro_from_host(distro: Option<&str>) -> Result<Examination, String> {
-    if !which("wsl.exe") {
+    probe_wsl_distro_with(distro, "wsl.exe", MEDIUM, WSL_INSPECT_TIMEOUT)
+}
+
+/// The name the refusals and notes give `wsl.exe`, whatever path it was run by.
+const WSL_EXE: &str = "wsl.exe";
+
+/// How long the remote probe gets inside the selected distribution.
+const WSL_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`probe_wsl_distro_from_host`] with the program and the two limits passed in,
+/// so a test runs a stand-in program and limits it can wait out.
+fn probe_wsl_distro_with(
+    distro: Option<&str>,
+    program: &str,
+    list_timeout: Duration,
+    inspect_timeout: Duration,
+) -> Result<Examination, String> {
+    if !which(program) {
         return Err(
             "wsl.exe was not found; inspecting a distribution this way only works from the Windows host"
                 .to_owned(),
@@ -185,30 +217,93 @@ pub fn probe_wsl_distro_from_host(distro: Option<&str>) -> Result<Examination, S
     // `-q` prints names only. `-l -v` adds a header row that is localised, and a
     // header the parser fails to recognise is not skipped -- it is taken for a
     // distribution name.
-    let (rc, listed) = run_utf16le("wsl.exe", &["-l", "-q"], MEDIUM);
-    if rc != 0 {
-        return Err("could not list WSL distributions".to_owned());
-    }
-    let distros = parse_wsl_distro_list(&listed);
-    let selected = select_wsl_distro(distro, &distros)?;
+    let (listing, listed) = run_utf16le(program, &["-l", "-q"], list_timeout);
+    let (selected, list_note) =
+        choose_distro_from_listing(distro, &listing, &listed, list_timeout)?;
 
-    let (rc, out, _) = run(
-        "wsl.exe",
+    let capture = run(
+        program,
         &["-d", &selected, "--exec", "/bin/sh", "-c", WSL_REMOTE_PROBE],
-        Duration::from_secs(30),
+        inspect_timeout,
     );
-    if rc != 0 {
-        return Err(format!(
-            "could not inspect '{selected}'; the distribution may be stopped or unreachable"
-        ));
+    examination_from_remote_answer(
+        distro,
+        &selected,
+        list_note.as_deref(),
+        &capture,
+        inspect_timeout,
+        || host_driver_fields(crate::detect_local_windows_host_driver()),
+    )
+}
+
+/// Fold a finished `wsl.exe -l -q` run into the distribution to inspect and, where
+/// the listing may be short, the note about it.
+///
+/// A list cut short can lack the distribution asked for, or the other one that
+/// makes the only one listed not the only one installed, so the shortfall goes
+/// into the refusal and, where a distribution was chosen for the user, beside
+/// the facts.
+fn choose_distro_from_listing(
+    distro: Option<&str>,
+    listing: &CommandCapture,
+    listed: &str,
+    timeout: Duration,
+) -> Result<(String, Option<String>), String> {
+    if !listing.succeeded() {
+        return Err(if listing.outcome.ran_out_of_time() {
+            format!(
+                "could not list WSL distributions; {}",
+                ended_phrase(WSL_EXE, listing.outcome, timeout)
+            )
+        } else {
+            "could not list WSL distributions".to_owned()
+        });
     }
-    let fields: BTreeMap<String, String> = out
+    let list_note = listing.incomplete_output_note();
+    let distros = parse_wsl_distro_list(listed);
+    let selected = select_wsl_distro(distro, &distros).map_err(|why| match list_note {
+        Some(note) => format!("{why}; the WSL distribution list may be incomplete ({note})"),
+        None => why,
+    })?;
+    Ok((selected, list_note.map(str::to_owned)))
+}
+
+/// Fold a finished `wsl.exe -d <distro> --exec /bin/sh -c <probe>` run into the
+/// examination, or into the refusal when it did not exit `0`.
+///
+/// `host_driver` is asked only once the answer is accepted, because it queries
+/// the Windows host and a refused run has no use for the result.
+fn examination_from_remote_answer(
+    distro: Option<&str>,
+    selected: &str,
+    list_note: Option<&str>,
+    capture: &CommandCapture,
+    inspect_timeout: Duration,
+    host_driver: impl FnOnce() -> (bool, Option<String>),
+) -> Result<Examination, String> {
+    if !capture.succeeded() {
+        // A run that hit its limit does not say the distribution is stopped: it may
+        // have started slowly, or a command in the script may not have finished
+        // (`WSL_REMOTE_PROBE` runs `rocminfo` with no limit of its own), so the
+        // refusal says only that the probe did not finish in time.
+        return Err(if capture.outcome.ran_out_of_time() {
+            format!(
+                "could not inspect '{selected}'; {}, so the probe inside the distribution did not finish",
+                ended_phrase(WSL_EXE, capture.outcome, inspect_timeout)
+            )
+        } else {
+            format!(
+                "could not inspect '{selected}'; the distribution may be stopped or unreachable"
+            )
+        });
+    }
+    let fields: BTreeMap<String, String> = capture
+        .stdout
         .lines()
         .filter_map(|line| line.split_once('='))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect();
-    let (host_reachable, host_driver_version) =
-        host_driver_fields(crate::detect_local_windows_host_driver());
+    let (host_reachable, host_driver_version) = host_driver();
 
     let mut e = Examination {
         os_family: "linux".to_owned(),
@@ -218,6 +313,16 @@ pub fn probe_wsl_distro_from_host(distro: Option<&str>) -> Result<Examination, S
         distro_version: fields.get("version").cloned().unwrap_or_default(),
         ..Examination::default()
     };
+    if let Some(note) = list_note.filter(|_| distro.is_none()) {
+        e.notes.push(format!(
+            "the WSL distribution list may be incomplete ({note}); '{selected}' may not be the only distribution installed"
+        ));
+    }
+    if let Some(why) = capture.incomplete_output_note() {
+        e.notes.push(format!(
+            "the answer from '{selected}' may be incomplete ({why}); a fact missing from it reads as absent or unknown"
+        ));
+    }
     let rocminfo = parse_remote_flag(&fields, "rocminfo");
     e.wsl = Some(WslFacts {
         version: if crate::is_wsl1_kernel(&e.kernel_release) {
@@ -237,7 +342,12 @@ pub fn probe_wsl_distro_from_host(distro: Option<&str>) -> Result<Examination, S
         // Files, not environment, so the remote script can answer this one.
         librocdxg_beside_runtime: parse_remote_flag(&fields, "librocdxg_beside_runtime"),
         rocminfo,
-        rocm_sees_gpu: rocminfo.then(|| parse_remote_flag(&fields, "rocmgfx")),
+        // `None` when the answer ended before the `rocmgfx` line: a missing line is
+        // not "rocminfo listed no GPU", which `check_wsl_6_host_driver_too_old`
+        // reads as evidence of an old Windows driver.
+        rocm_sees_gpu: rocminfo
+            .then(|| parse_remote_tristate(&fields, "rocmgfx"))
+            .flatten(),
         distro_supported: distro_clears_wsl_floor(&e.distro_id, &e.distro_version),
         // Running on the host, the driver is a local question rather than one
         // that has to cross the interop boundary. It can still go unanswered —
@@ -289,9 +399,84 @@ fn select_wsl_distro(distro: Option<&str>, distros: &[String]) -> Result<String,
 /// catalog can tell "the plumbing is complete but no device is reachable" from
 /// "the plumbing is incomplete", which is the difference between blaming the
 /// Windows host driver and blaming the distro.
-fn probe_rocminfo_sees_gpu() -> bool {
-    let (rc, out, _) = run("rocminfo", &[], MEDIUM);
-    rc == 0 && out.to_lowercase().contains("gfx")
+fn probe_rocminfo_sight() -> RocminfoSight {
+    probe_rocminfo_sight_with("rocminfo", MEDIUM)
+}
+
+/// What one `rocminfo` run said about whether the runtime sees a GPU.
+struct RocminfoSight {
+    /// `None` when the run cannot answer the question: it ran out of its limit, or
+    /// its list may be short and shows no GPU. Absence from a list that was cut off
+    /// is not evidence that no GPU is there, and the checks that blame the host
+    /// driver read only `Some(false)` (`check_wsl_6_host_driver_too_old` in
+    /// `diagnose/wsl.rs`).
+    sees_gpu: Option<bool>,
+    /// The `probe_failures` entry of a run that ran out of its limit. Its presence
+    /// makes `rocminfo_status` read `timed-out`, as it does on native Linux.
+    timed_out: Option<String>,
+    /// Why a run that exited `0` may have lost output.
+    short_note: Option<String>,
+}
+
+impl RocminfoSight {
+    /// Record what the run could not say in the examination: the status and the
+    /// failure of a run that was cut off, and the note of a short one. Called after
+    /// [`sync_shared_fields_from_wsl`], whose status it overrides, by
+    /// [`sync_wsl_facts_and_record_sight`].
+    fn record_in(self, e: &mut Examination) {
+        if let Some(failure) = self.timed_out {
+            e.rocminfo_status = "timed-out".to_owned();
+            e.probe_failures.push(failure);
+        }
+        if let Some(note) = self.short_note {
+            e.notes.push(note);
+        }
+    }
+}
+
+/// [`probe_rocminfo_sight`] with the program and its limit passed in, so a test
+/// runs a stand-in program and a limit it can wait out.
+fn probe_rocminfo_sight_with(program: &str, timeout: Duration) -> RocminfoSight {
+    rocminfo_sight_from(&run(program, &[], timeout), timeout)
+}
+
+/// [`probe_rocminfo_sight_with`] on a finished run, so a test on any host can hand
+/// it an ending of its choosing.
+fn rocminfo_sight_from(capture: &CommandCapture, timeout: Duration) -> RocminfoSight {
+    if capture.outcome.ran_out_of_time() {
+        return RocminfoSight {
+            sees_gpu: None,
+            timed_out: Some(format!(
+                "{}; GPU visibility not determined",
+                ended_phrase("rocminfo", capture.outcome, timeout)
+            )),
+            short_note: None,
+        };
+    }
+    if !capture.succeeded() {
+        return RocminfoSight {
+            sees_gpu: Some(false),
+            timed_out: None,
+            short_note: None,
+        };
+    }
+    let lists_a_gpu = capture.stdout.to_lowercase().contains("gfx");
+    let short_note = capture.incomplete_output_note().map(|why| {
+        format!(
+            "rocminfo output may be incomplete ({why}); a GPU agent may be missing from the list"
+        )
+    });
+    RocminfoSight {
+        sees_gpu: if lists_a_gpu {
+            Some(true)
+        } else if short_note.is_some() {
+            None
+        } else {
+            Some(false)
+        },
+        timed_out: None,
+        short_note,
+    }
 }
 
 /// Mirror the WSL facts onto the shared fields the cross-platform checks read.
@@ -773,5 +958,619 @@ mod tests {
             assert!(parse_remote_flag(&fields, "librocdxg_beside_runtime"));
             std::fs::remove_file(lib.join(runtime)).expect("remove runtime");
         }
+    }
+}
+
+/// What the WSL reads make of each way their program can end, run through the
+/// real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod fact_probe_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in};
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    // Longer than `LIMIT`, so a call that swaps the two limits names the wrong one.
+    const INSPECT_LIMIT: Duration = Duration::from_secs(2);
+    const ROCMINFO_TEXT: &str = "Name: gfx1100";
+    const REMOTE_ANSWER: &str = "kernel=5.15.153.1-microsoft-standard-WSL2\ndxg=1\ndxcore=1\nwsllib=1\nlibrocdxg=1\ndids=1\nlibrocdxg_beside_runtime=1\nldconfig=1\nrocminfo=1\nrocmgfx=1\nid=ubuntu\nversion=24.04\n";
+
+    /// How one run of the stand-in `wsl.exe` ends after printing its answer.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Whole,
+        NonZero,
+        Hangs,
+        WriterLeftBehind,
+    }
+
+    fn printf_of(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let escaped = bytes.iter().fold(String::new(), |mut out, b| {
+            write!(out, "\\{b:03o}").expect("write to a String");
+            out
+        });
+        format!("printf '{escaped}'")
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn ending_of(reply: Reply, answer: &[u8]) -> String {
+        let print = printf_of(answer);
+        match reply {
+            Reply::Whole => format!("{print}\nexit 0"),
+            Reply::NonZero => format!("{print}\nexit 3"),
+            Reply::Hangs => format!("{print}\nexec sleep 30"),
+            Reply::WriterLeftBehind => format!("{print}\n(sleep 2; printf late) &\nexit 0"),
+        }
+    }
+
+    /// A `wsl.exe` that answers `-l -q` as `list` says and `-d` as `inspect` says.
+    fn plant_wsl(list: Reply, inspect: Reply) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("wsl-stand-in");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\n-l)\n{}\n;;\n-d)\n{}\n;;\nesac\n",
+            ending_of(list, &utf16le("Ubuntu\r\n")),
+            ending_of(inspect, REMOTE_ANSWER.as_bytes()),
+        );
+        crate::fake_executable::write_fake_executable(&path, script).expect("plant stand-in");
+        let program = path.display().to_string();
+        (dir, program)
+    }
+
+    fn inspect(list: Reply, inspect: Reply) -> Result<Examination, String> {
+        let (_dir, program) = plant_wsl(list, inspect);
+        probe_wsl_distro_with(None, &program, LIMIT, INSPECT_LIMIT)
+    }
+
+    fn inspect_named(list: Reply, inspect: Reply, name: &str) -> Result<Examination, String> {
+        let (_dir, program) = plant_wsl(list, inspect);
+        probe_wsl_distro_with(Some(name), &program, LIMIT, INSPECT_LIMIT)
+    }
+
+    fn sight(ending: &Ending, text: &str) -> RocminfoSight {
+        let (_dir, program) = plant_stand_in(ending, text);
+        probe_rocminfo_sight_with(&program, LIMIT)
+    }
+
+    #[test]
+    fn a_wsl_that_is_not_there_is_refused_by_name() {
+        let refused = probe_wsl_distro_with(None, "/nonexistent/wsl-stand-in", LIMIT, LIMIT);
+        assert!(
+            refused.is_err_and(|why| why.starts_with("wsl.exe was not found")),
+            "a missing wsl.exe is refused first"
+        );
+    }
+
+    #[test]
+    fn a_whole_listing_and_a_whole_answer_give_the_examination() {
+        let e = inspect(Reply::Whole, Reply::Whole).expect("examination");
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.wsl.as_ref().map(|w| w.rocm_sees_gpu), Some(Some(true)));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_listing_that_exits_non_zero_cannot_list_the_distributions() {
+        let refused = inspect(Reply::NonZero, Reply::Whole).expect_err("refused");
+        assert_eq!(refused, "could not list WSL distributions");
+    }
+
+    #[test]
+    fn a_listing_that_times_out_says_so() {
+        let refused = inspect(Reply::Hangs, Reply::Whole).expect_err("refused");
+        assert_eq!(
+            refused,
+            "could not list WSL distributions; wsl.exe timed out after 1 s"
+        );
+    }
+
+    #[test]
+    fn a_listing_with_a_writer_left_behind_is_used_and_the_choice_is_noted() {
+        let e = inspect(Reply::WriterLeftBehind, Reply::Whole).expect("examination");
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("the WSL distribution list may be incomplete")
+                && e.notes[0].contains("still arriving")
+                && e.notes[0].contains("'Ubuntu' may not be the only distribution"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn a_short_listing_is_not_noted_when_the_user_named_the_distribution_it_holds() {
+        let e =
+            inspect_named(Reply::WriterLeftBehind, Reply::Whole, "Ubuntu").expect("examination");
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+    }
+
+    #[test]
+    fn a_short_listing_that_lacks_the_named_distribution_says_it_may_be_incomplete() {
+        let refused =
+            inspect_named(Reply::WriterLeftBehind, Reply::Whole, "Debian").expect_err("refused");
+        assert!(
+            refused.starts_with("no WSL distribution named 'Debian'; found: Ubuntu; ")
+                && refused.contains("the WSL distribution list may be incomplete")
+                && refused.contains("still arriving"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_whole_listing_that_lacks_the_named_distribution_is_refused_as_before() {
+        let refused = inspect_named(Reply::Whole, Reply::Whole, "Debian").expect_err("refused");
+        assert_eq!(refused, "no WSL distribution named 'Debian'; found: Ubuntu");
+    }
+
+    #[test]
+    fn an_answer_that_exits_non_zero_reads_as_a_distribution_that_may_be_stopped() {
+        let refused = inspect(Reply::Whole, Reply::NonZero).expect_err("refused");
+        assert_eq!(
+            refused,
+            "could not inspect 'Ubuntu'; the distribution may be stopped or unreachable"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_times_out_says_the_probe_did_not_finish_and_not_that_the_distribution_is_stopped()
+     {
+        let refused = inspect(Reply::Whole, Reply::Hangs).expect_err("refused");
+        assert_eq!(
+            refused,
+            "could not inspect 'Ubuntu'; wsl.exe timed out after 2 s, so the probe inside the distribution did not finish"
+        );
+        assert!(!refused.contains("stopped"), "{refused}");
+    }
+
+    #[test]
+    fn an_answer_with_a_writer_left_behind_is_used_with_a_note() {
+        let e = inspect(Reply::Whole, Reply::WriterLeftBehind).expect("examination");
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("the answer from 'Ubuntu' may be incomplete")
+                && e.notes[0].contains("still arriving"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn rocminfo_that_is_not_there_sees_no_gpu_and_says_nothing() {
+        let s = sight(&Ending::Missing, ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(false));
+        assert!(s.timed_out.is_none() && s.short_note.is_none());
+    }
+
+    #[test]
+    fn rocminfo_that_lists_a_gpu_and_exits_zero_sees_one() {
+        let s = sight(&Ending::PrintsThenExits(0), ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(true));
+        assert!(s.timed_out.is_none() && s.short_note.is_none());
+    }
+
+    #[test]
+    fn rocminfo_that_lists_no_gpu_and_exits_zero_sees_no_gpu() {
+        let s = sight(&Ending::PrintsThenExits(0), "no agents");
+        assert_eq!(s.sees_gpu, Some(false));
+        assert!(s.short_note.is_none());
+    }
+
+    #[test]
+    fn rocminfo_that_exits_non_zero_sees_no_gpu() {
+        let s = sight(&Ending::PrintsThenExits(3), ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(false));
+        assert!(s.timed_out.is_none());
+    }
+
+    #[test]
+    fn rocminfo_that_times_out_leaves_the_question_unanswered_and_says_so() {
+        // After listing a GPU, so a reading that only looked at the text would
+        // answer yes, and one that only looked at the ending would answer no.
+        let s = sight(&Ending::PrintsThenHangs, ROCMINFO_TEXT);
+        assert_eq!(
+            s.sees_gpu, None,
+            "a hang is not evidence that no GPU is there"
+        );
+        assert_eq!(
+            s.timed_out.as_deref(),
+            Some("rocminfo timed out after 1 s; GPU visibility not determined")
+        );
+    }
+
+    #[test]
+    fn rocminfo_with_a_writer_left_behind_sees_the_gpu_it_listed_with_a_note() {
+        let s = sight(&Ending::PrintsThenExitsLeavingAWriter, ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(true));
+        assert!(s.timed_out.is_none());
+        let note = s.short_note.expect("a note");
+        assert!(
+            note.starts_with("rocminfo output may be incomplete")
+                && note.contains("still arriving"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_short_rocminfo_that_lists_no_gpu_leaves_the_question_unanswered() {
+        let s = sight(&Ending::PrintsThenExitsLeavingAWriter, "no agents");
+        assert_eq!(
+            s.sees_gpu, None,
+            "a list that may be short cannot show that a GPU is absent"
+        );
+        assert!(s.short_note.is_some());
+    }
+
+    #[test]
+    fn a_timed_out_rocminfo_reads_as_timed_out_and_not_as_unknown_or_no_agents() {
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: true,
+                rocm_sees_gpu: None,
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_shared_fields_from_wsl(&mut e);
+        assert_eq!(e.rocminfo_status, "unknown");
+        sync_wsl_facts_and_record_sight(
+            &mut e,
+            Some(sight(&Ending::PrintsThenHangs, ROCMINFO_TEXT)),
+        );
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 1 s; GPU visibility not determined"]
+        );
+    }
+
+    #[test]
+    fn a_rocminfo_that_answered_leaves_the_synced_status_and_adds_no_failure() {
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: true,
+                rocm_sees_gpu: Some(true),
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_wsl_facts_and_record_sight(
+            &mut e,
+            Some(sight(&Ending::PrintsThenExits(0), ROCMINFO_TEXT)),
+        );
+        assert_eq!(e.rocminfo_status, "ok");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+
+    #[test]
+    fn rocminfo_killed_by_a_signal_sees_no_gpu_and_says_nothing() {
+        let s = sight(&Ending::Killed, ROCMINFO_TEXT);
+        assert_eq!(s.sees_gpu, Some(false));
+        assert!(s.timed_out.is_none() && s.short_note.is_none());
+    }
+}
+
+/// What the `rocminfo` read makes of each ending, and how its answer reaches the
+/// examination, on a hand-built run, so the Windows CI job runs the matrix too:
+/// the sibling module above needs a shell script and runs on Unix only.
+#[cfg(test)]
+mod rocminfo_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::io::ErrorKind;
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    const AGENTS: &str = "Name: gfx1100";
+
+    fn sight(outcome: CommandOutcome, stdout: &str, detail: Option<&str>) -> RocminfoSight {
+        rocminfo_sight_from(
+            &scripted_capture(&["probe"], outcome, stdout, "", detail),
+            LIMIT,
+        )
+    }
+
+    #[test]
+    fn a_run_that_ran_out_of_time_leaves_the_question_open_and_says_which_way() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "rocminfo timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "rocminfo could not be waited for",
+            ),
+        ] {
+            // A GPU listed before the cut-off, so a reading of the text alone
+            // would say yes.
+            let s = sight(outcome, AGENTS, None);
+            assert_eq!(s.sees_gpu, None, "{outcome:?}");
+            assert_eq!(
+                s.timed_out,
+                Some(format!("{words}; GPU visibility not determined")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_ended_without_answering_sees_no_gpu_and_says_nothing() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(11)),
+        ] {
+            let s = sight(outcome, "", None);
+            assert_eq!(s.sees_gpu, Some(false), "{outcome:?}");
+            assert!(
+                s.timed_out.is_none() && s.short_note.is_none(),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_exited_zero_answers_by_what_it_listed() {
+        assert_eq!(
+            sight(CommandOutcome::Exited(0), AGENTS, None).sees_gpu,
+            Some(true)
+        );
+        assert_eq!(
+            sight(CommandOutcome::Exited(0), "no agents", None).sees_gpu,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_run_that_exited_zero_with_output_still_arriving_cannot_show_a_gpu_absent() {
+        let why = Some("output still arriving");
+        let listed = sight(CommandOutcome::Exited(0), AGENTS, why);
+        assert_eq!(listed.sees_gpu, Some(true));
+        let unlisted = sight(CommandOutcome::Exited(0), "no agents", why);
+        assert_eq!(unlisted.sees_gpu, None);
+        assert_eq!(
+            unlisted.short_note.as_deref(),
+            Some(
+                "rocminfo output may be incomplete (output still arriving); a GPU agent may be missing from the list"
+            )
+        );
+    }
+
+    #[test]
+    fn a_cut_off_run_reads_as_timed_out_after_the_facts_are_synced() {
+        // The call `probe_wsl` makes: the status the sync writes for an unanswered
+        // question is `unknown`, and the sight must come after it.
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: true,
+                rocm_sees_gpu: None,
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_wsl_facts_and_record_sight(&mut e, Some(sight(CommandOutcome::TimedOut, "", None)));
+        assert_eq!(e.rocminfo_status, "timed-out");
+        assert_eq!(
+            e.probe_failures,
+            ["rocminfo timed out after 1 s; GPU visibility not determined"]
+        );
+    }
+
+    #[test]
+    fn a_host_with_no_rocminfo_run_leaves_the_synced_status_alone() {
+        let mut e = Examination {
+            wsl: Some(WslFacts {
+                rocminfo: false,
+                ..WslFacts::default()
+            }),
+            ..Examination::default()
+        };
+        sync_wsl_facts_and_record_sight(&mut e, None);
+        assert_eq!(e.rocminfo_status, "missing");
+        assert!(e.probe_failures.is_empty(), "{:?}", e.probe_failures);
+    }
+}
+
+/// What the two `wsl.exe` reads make of each ending, on hand-built runs, so the
+/// Windows CI job runs them: `wsl.exe` exists only on a Windows host, and the
+/// stand-in tests above need a shell script and run on Unix only.
+#[cfg(test)]
+mod wsl_exe_ending_tests {
+    use super::*;
+    use crate::command_capture::CommandOutcome;
+    use crate::test_support::scripted_capture;
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+
+    const LIST_LIMIT: Duration = Duration::from_secs(1);
+    const INSPECT_LIMIT: Duration = Duration::from_secs(2);
+    const ANSWER: &str = "kernel=5.15.153.1-microsoft-standard-WSL2\ndxg=1\ndxcore=1\nwsllib=1\nlibrocdxg=1\ndids=1\nlibrocdxg_beside_runtime=1\nldconfig=1\nrocminfo=1\nrocmgfx=1\nid=ubuntu\nversion=24.04\n";
+    const STILL_ARRIVING: &str = "output still arriving";
+
+    fn listing(
+        distro: Option<&str>,
+        outcome: CommandOutcome,
+        detail: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        let listed = if distro.is_some() {
+            "Ubuntu\r\nDebian\r\n"
+        } else {
+            "Ubuntu\r\n"
+        };
+        let capture = scripted_capture(&["wsl.exe"], outcome, "", "", detail);
+        choose_distro_from_listing(distro, &capture, listed, LIST_LIMIT)
+    }
+
+    /// The examination after one `-d` run, and how often the host driver was asked.
+    fn inspection(
+        outcome: CommandOutcome,
+        answer: &str,
+        detail: Option<&str>,
+    ) -> (Result<Examination, String>, usize) {
+        let asked = Cell::new(0);
+        let result = examination_from_remote_answer(
+            None,
+            "Ubuntu",
+            None,
+            &scripted_capture(&["wsl.exe"], outcome, answer, "", detail),
+            INSPECT_LIMIT,
+            || {
+                asked.set(asked.get() + 1);
+                (true, Some("31.0.101".to_owned()))
+            },
+        );
+        (result, asked.get())
+    }
+
+    #[test]
+    fn a_listing_that_ran_out_of_time_is_refused_with_the_limit_it_had() {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "wsl.exe timed out after 1 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "wsl.exe could not be waited for",
+            ),
+        ] {
+            assert_eq!(
+                listing(None, outcome, None),
+                Err(format!("could not list WSL distributions; {words}")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listing_that_ended_any_other_way_is_refused_without_a_reason() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            assert_eq!(
+                listing(None, outcome, None),
+                Err("could not list WSL distributions".to_owned()),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_listing_gives_the_first_distribution_and_no_note() {
+        assert_eq!(
+            listing(None, CommandOutcome::Exited(0), None),
+            Ok(("Ubuntu".to_owned(), None))
+        );
+    }
+
+    #[test]
+    fn a_listing_with_output_still_arriving_is_used_and_carries_its_note() {
+        assert_eq!(
+            listing(None, CommandOutcome::Exited(0), Some(STILL_ARRIVING)),
+            Ok(("Ubuntu".to_owned(), Some(STILL_ARRIVING.to_owned())))
+        );
+    }
+
+    #[test]
+    fn a_short_listing_that_lacks_the_named_distribution_says_it_may_be_incomplete() {
+        let refused = listing(
+            Some("Fedora"),
+            CommandOutcome::Exited(0),
+            Some(STILL_ARRIVING),
+        )
+        .expect_err("refused");
+        assert_eq!(
+            refused,
+            format!(
+                "no WSL distribution named 'Fedora'; found: Ubuntu, Debian; the WSL distribution list may be incomplete ({STILL_ARRIVING})"
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_that_ran_out_of_time_says_the_probe_did_not_finish_and_not_that_the_distribution_is_stopped()
+     {
+        for (outcome, words) in [
+            (CommandOutcome::TimedOut, "wsl.exe timed out after 2 s"),
+            (
+                CommandOutcome::WaitFailed,
+                "wsl.exe could not be waited for",
+            ),
+        ] {
+            let (refused, asked) = inspection(outcome, ANSWER, None);
+            assert_eq!(
+                refused.expect_err("refused"),
+                format!(
+                    "could not inspect 'Ubuntu'; {words}, so the probe inside the distribution did not finish"
+                ),
+                "{outcome:?}"
+            );
+            assert_eq!(asked, 0, "{outcome:?}: a refused run does not ask the host");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_ended_any_other_way_reads_as_a_distribution_that_may_be_stopped() {
+        for outcome in [
+            CommandOutcome::NotFound,
+            CommandOutcome::SpawnFailed(ErrorKind::PermissionDenied),
+            CommandOutcome::Exited(3),
+            CommandOutcome::Signaled(Some(9)),
+        ] {
+            let (refused, asked) = inspection(outcome, ANSWER, None);
+            assert_eq!(
+                refused.expect_err("refused"),
+                "could not inspect 'Ubuntu'; the distribution may be stopped or unreachable",
+                "{outcome:?}"
+            );
+            assert_eq!(asked, 0, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_whole_answer_gives_the_examination_and_asks_the_host_once() {
+        let (result, asked) = inspection(CommandOutcome::Exited(0), ANSWER, None);
+        let e = result.expect("examination");
+        assert_eq!(e.distro_id, "ubuntu");
+        assert_eq!(e.wsl.as_ref().map(|w| w.rocm_sees_gpu), Some(Some(true)));
+        assert!(e.notes.is_empty(), "{:?}", e.notes);
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn an_answer_cut_short_before_the_gpu_line_leaves_gpu_visibility_open() {
+        // `rocminfo=1` arrived and `rocmgfx=` did not: reading the missing line as
+        // 0 would make `check_wsl_6_host_driver_too_old` blame the Windows driver.
+        let cut = "kernel=5.15.153.1-microsoft-standard-WSL2\nrocminfo=1\n";
+        let (result, _) = inspection(CommandOutcome::Exited(0), cut, Some(STILL_ARRIVING));
+        let e = result.expect("examination");
+        let wsl = e.wsl.expect("wsl facts");
+        assert!(wsl.rocminfo);
+        assert_eq!(wsl.rocm_sees_gpu, None);
+        assert_eq!(e.notes.len(), 1, "{:?}", e.notes);
+        assert!(
+            e.notes[0].starts_with("the answer from 'Ubuntu' may be incomplete")
+                && e.notes[0].ends_with("a fact missing from it reads as absent or unknown"),
+            "{:?}",
+            e.notes
+        );
+    }
+
+    #[test]
+    fn a_whole_answer_reads_what_rocminfo_listed() {
+        for (line, sees) in [("rocmgfx=1", Some(true)), ("rocmgfx=0", Some(false))] {
+            let answer = format!("rocminfo=1\n{line}\n");
+            let (result, _) = inspection(CommandOutcome::Exited(0), &answer, None);
+            let wsl = result.expect("examination").wsl.expect("wsl facts");
+            assert_eq!(wsl.rocm_sees_gpu, sees, "{line}");
+        }
+        let (result, _) = inspection(CommandOutcome::Exited(0), "rocminfo=0\nrocmgfx=0\n", None);
+        let wsl = result.expect("examination").wsl.expect("wsl facts");
+        assert_eq!(wsl.rocm_sees_gpu, None, "no rocminfo asks no question");
     }
 }

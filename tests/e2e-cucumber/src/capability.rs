@@ -4,7 +4,7 @@
 
 //! Host capability probe for the E2E suite.
 //!
-//! The suite is black-box (it never imports rocm-cli crates), but its
+//! This probe is black-box (it does not import rocm-cli crates), but the suite's
 //! per-scenario expectations must still follow the product's real behaviour —
 //! chiefly *which serve engine the CLI would pick on this host*. We learn that
 //! by spawning the real binary (`rocm examine --verbose` + `rocm engines list`) once at
@@ -15,19 +15,14 @@
 //! `preferred_serve_engine_for_therock_family` logic. It will drift if the product
 //! changes engine support, so the unit tests below guard it.
 //!
-//! The AMD GPU *count* is re-implemented for the same reason (see
-//! `probe_amd_gpu_count`): no `rocm` command reports the count `--gpu`
-//! validation is built on. `rocm examine --json`'s `gpus[]` matches it only
-//! while KFD reports a GPU node; otherwise it holds whatever the PCI scan,
-//! `rocminfo` or the sysfs fallback found, so a scenario whose premise is a
-//! multi-GPU host cannot gate on it.
+//! The AMD GPU *count* is re-implemented for the same reason.
 //!
-//! `examine`'s `default_engine` now reports the host's real engine rather than the
-//! old hardcoded `"lemonade"` constant, so this could in principle be replaced by
-//! reading the product's own answer. Deliberately KEEP the re-implementation: the
-//! `examine-reports-host-default-engine` scenario asserts the product's value
-//! against this one, and that check is only meaningful while the two are derived
-//! independently. Reading the product value here would turn it into a tautology.
+//! `examine`'s `default_engine` reports the host's real engine, so this could in
+//! principle be replaced by reading the product's own answer. Deliberately KEEP the
+//! re-implementation: the `examine-reports-host-default-engine` scenario asserts the
+//! product's value against this one, and that check is only meaningful while the two
+//! are derived independently. Reading the product value here would turn it into a
+//! tautology.
 
 use std::sync::OnceLock;
 
@@ -1328,15 +1323,17 @@ fn host_has_usable_gpu_with_mask(
 /// How many AMD GPUs the kernel exposes to this job, independent of any
 /// visibility mask. `None` when the count could not be determined.
 ///
-/// This is the file's second deliberate re-implementation (see the module
-/// header). Off WSL it mirrors the product's
+/// This is the file's second deliberate re-implementation. Off WSL it mirrors the product's
 /// `combine_amd_gpu_counts(linux_kfd_gpu_node_count(), linux_drm_amdgpu_card_count())`
 /// in rocm-core. On WSL the product answers from the `/dev/dxg` passthrough
 /// instead (one device when it is ready, none otherwise), while this probe
 /// finds no KFD topology and no amdgpu DRM card and counts 0. The two differ
 /// there, but neither exceeds one, so `@requires-multi-gpu` skips either way.
-/// It is re-implemented because no `rocm` command reports that count (see the
-/// module header) and the suite is black-box — it cannot ask the crate.
+/// It is re-implemented because no `rocm` command reports that count and the
+/// suite is black-box — it cannot ask the crate. `rocm examine --json`'s `gpus[]`
+/// matches it only while KFD reports a GPU node; otherwise it holds what the PCI
+/// scan, `rocminfo` or the sysfs fallback found (`probe_gpus_after_lspci` in
+/// rocm-core's `examine/linux_gpus.rs`).
 ///
 /// It must answer the same "how many devices does the kernel EXPOSE"
 /// question the product's `--gpu` validation is built on, which is why it
@@ -2860,20 +2857,26 @@ Local model engines
     /// before it. `cmd` is killed but the `ping` it started holds the pipe, so
     /// the bytes reach the caller only through the shared buffer. The reaping
     /// check needs `kill -0` and runs on Unix only.
+    ///
+    /// The deadline is 3 s, as in the Unix test above, not 1 s: `output_within`
+    /// counts it from the spawn, so on a runner busy with the rest of this crate's
+    /// tests `cmd` can still be starting at 1 s, before it has run the `echo`, and
+    /// the kill then finds no stderr to keep. `ping -n 30` runs for about 29 s, so
+    /// a probe that waited for it instead of killing `cmd` overruns the bound below.
     #[cfg(windows)]
     #[test]
     fn a_probe_still_running_at_its_deadline_is_reported_with_its_stderr() {
         let tmp = tempfile::TempDir::with_prefix("rocm-e2e-probe-test-").expect("temp dir");
-        let (binary, args) = shell_line("echo early-err 1>&2 & ping -n 10 127.0.0.1 >nul");
+        let (binary, args) = shell_line("echo early-err 1>&2 & ping -n 30 127.0.0.1 >nul");
         let started = std::time::Instant::now();
         let result = run_probe_bounded(
             &binary,
             tmp.path(),
             &arg_refs(&args),
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             std::time::Duration::from_secs(1),
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
         let Err(ProbeError::Timeout { stderr_tail, .. }) = &result else {
             panic!("a probe past its deadline must be ProbeError::Timeout, got {result:?}");
         };

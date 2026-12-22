@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Root of the built-in watchers.
+
 use anyhow::Result;
 use rocm_core::{
     AppPaths, AutomationRuntimeState, AutomationTriggerEvent, CodexBridgeGpuSnapshot,

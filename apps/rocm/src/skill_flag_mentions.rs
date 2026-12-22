@@ -9,7 +9,7 @@
 //! backticked span that starts with `rocm`, so `rocm diagnose --top 3` is held
 //! to the clap tree. The skill also names flags without a command: "`--top N`
 //! limits the text report", "refuse `--json` with an id". Those spans start with
-//! the flag, so that check never sees them, and a flag the CLI renamed or
+//! the flag, not `rocm`, so a flag the CLI renamed or
 //! removed stays in the prose, telling an agent to pass an argument that exits 2.
 //!
 //! This reads `skills/rocm-doctor/reference.md` and `SKILL.md`. In
@@ -28,7 +28,13 @@ use super::cli_command;
 /// Flags the skill names that belong to a tool other than `rocm`, with whose
 /// they are. The skill tells an agent about that tool's own option, so it is not
 /// held to the clap tree.
-const FOREIGN_FLAGS: &[(&str, &str)] = &[("n-gpu-layers", "llama.cpp")];
+const FOREIGN_FLAGS: &[(&str, &str)] = &[
+    ("n-gpu-layers", "llama.cpp"),
+    // `fix-27-llamacpp-backend-crash` names the two arguments the backend test
+    // run gives llama.cpp's own server when it runs it. `--version` happens to
+    // be a `rocm` flag too, so only this one needs the exemption.
+    ("list-devices", "llama.cpp"),
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+//! Model resolution and the direct serve route: a packaged `llama-server` run on a GGUF file.
+
 use anyhow::{Context, Result, bail};
 use rocm_core::{AppPaths, format_http_base_url, http_get_text_with_auth, runtime_home_dir};
 use serde_json::{Value, json};
@@ -14,9 +16,10 @@ use std::time::Duration;
 use crate::install::{LemonadeInstallManifest, LemonadeRuntime};
 use crate::llamacpp_backend::{backend_server_dirs, find_llama_server_binary_for_backend};
 use crate::process::{
-    LemonadeProcessEnvironment, LogMode, apply_environment_vars, hide_child_console_window,
-    lemonade_process_environment_vars, query_chat_smoke_endpoint, run_lemonade_pull_with_parent,
-    spawn_lemond_with_parent, summarize_startup_log_tail, wait_for_lemonade_cli_status_with_parent,
+    LemonadeProcessEnvironment, LogMode, ServerProcess, apply_environment_vars,
+    describe_exit_status, hide_child_console_window, lemonade_process_environment_vars,
+    query_chat_smoke_endpoint, quoted_startup_log_tail, run_lemonade_pull_with_parent,
+    spawn_lemond_with_parent, wait_for_lemonade_cli_status_with_parent,
 };
 use crate::runtime_dir::ParentRuntimeEnvironment;
 use crate::state::{
@@ -284,6 +287,7 @@ pub(crate) fn ensure_model_in(
                 log_path,
                 process_env,
                 parent,
+                &mut || child.state(),
             )?;
             // Pull downloads without a model load, so this path neither guesses a
             // backend nor masks load errors.
@@ -389,14 +393,6 @@ const DIRECT_SERVER_READY_POLICY: DirectReadyPolicy = DirectReadyPolicy {
 
 /// Log lines quoted in a readiness failure.
 const READY_FAILURE_LOG_TAIL_LINES: usize = 20;
-
-/// What the readiness wait can see of the server process it is waiting on.
-#[derive(Debug, PartialEq, Eq)]
-enum ServerProcess {
-    Running,
-    /// The process ended; holds its exit status as text.
-    Exited(String),
-}
 
 #[allow(clippy::too_many_arguments)]
 fn serve_direct_llama_server_within(
@@ -607,7 +603,7 @@ fn supervise_direct_server<S: DirectServerSteps>(
     let started = (|| -> Result<()> {
         steps.record_running(server_pid)?;
         steps.wait_ready(&mut || match child.try_wait() {
-            Ok(Some(status)) => ServerProcess::Exited(status.to_string()),
+            Ok(Some(status)) => ServerProcess::Exited(describe_exit_status(&status)),
             // A failed look is not an exit: keep waiting, and let the readiness
             // probe and the deadline decide.
             Ok(None) | Err(_) => ServerProcess::Running,
@@ -639,7 +635,10 @@ fn supervise_direct_server<S: DirectServerSteps>(
     if status.success() {
         Ok(())
     } else {
-        bail!("Lemonade packaged llama-server exited with status {status}")
+        bail!(
+            "Lemonade packaged llama-server exited with {}",
+            describe_exit_status(&status)
+        )
     }
 }
 
@@ -708,10 +707,21 @@ fn wait_for_openai_models_ready(
             Ok(false) => "model was not reported by /v1/models".to_owned(),
             Err(error) => error.to_string(),
         };
+        // No fix id here, deliberately. This server is the binary
+        // `record_backend_test_run` ran `--version` and `--list-devices`
+        // against moments ago, so it is not the backend the crash entry
+        // describes: a server that answered both and then exited while loading
+        // a model died of something that entry cannot explain -- running out of
+        // memory on the model being the case the test below pins. What this
+        // failure has to carry is the exit status and the server's own log,
+        // which say what actually happened. The router-route wait
+        // (`wait_for_lemonade_cli_status_with_parent`) leaves it out for the
+        // same reason.
         if let ServerProcess::Exited(status) = server() {
             bail!(
                 "Lemonade packaged llama-server did not become ready: the server exited \
-                 ({status}) before it listed the model (last readiness check: {last_check})\n{}",
+                 ({status}) before it listed the model (last readiness check: \
+                 {last_check})\n{}",
                 quoted_log_tail(log_path)
             );
         }
@@ -747,32 +757,16 @@ fn wait_for_openai_models_ready(
     }
 }
 
-/// Longest log line quoted in a readiness failure, in characters.
-const READY_FAILURE_LOG_LINE_CHARS: usize = 300;
-
-/// The server log's tail for a readiness failure. The log is untrusted (a server
-/// prints model-file metadata at load), so each line is reduced to its last
-/// non-blank `\r`-delimited frame (a progress bar redraws one line that way),
-/// stripped of whole terminal escape sequences by
-/// `rocm_core::terminal::strip_terminal_control_sequences`, and capped, before it
-/// reaches a terminal or the service log. Credential redaction (`redact_log_line`
-/// in `apps/rocm/src/serve_progress.rs`) is done where the CLI shows a log, not
-/// here.
-fn quoted_log_tail(log_path: Option<&Path>) -> String {
-    summarize_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
-        .lines()
-        .map(|line| {
-            let frame = line
-                .rsplit('\r')
-                .find(|part| !part.trim().is_empty())
-                .unwrap_or(line);
-            rocm_core::terminal::strip_terminal_control_sequences(frame)
-                .chars()
-                .take(READY_FAILURE_LOG_LINE_CHARS)
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The server log's tail for a readiness failure: [`quoted_startup_log_tail`]
+/// at this wait's own line limit. The sanitizing itself -- stripping whole
+/// terminal escape sequences, collapsing `\r`-redrawn progress frames, capping
+/// line length -- lives there now, alongside `summarize_startup_log_tail`, so
+/// the `lemonade status` poll's own readiness failure in [`crate::process`]
+/// gets the same untrusted-log treatment rather than reimplementing it.
+/// Credential redaction (`redact_log_line` in `apps/rocm/src/serve_progress.rs`)
+/// is done where the CLI shows a log, not here.
+pub(crate) fn quoted_log_tail(log_path: Option<&Path>) -> String {
+    quoted_startup_log_tail(log_path, READY_FAILURE_LOG_TAIL_LINES)
 }
 
 /// Size of the file at `path`: the only progress signal a server writing to a log
@@ -813,7 +807,7 @@ fn models_payload_has_loaded_model(value: &Value, model_ref: &str) -> bool {
         })
 }
 
-fn push_existing_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+pub(crate) fn push_existing_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !path.exists() || paths.iter().any(|existing| existing == &path) {
         return;
     }
@@ -1320,7 +1314,7 @@ fn filter_ggufs_by_variant(mut ggufs: Vec<PathBuf>, variant: Option<&str>) -> Ve
 mod tests {
     use super::*;
     use crate::install::platform_binary_name;
-    use crate::process::models_payload_has_ready_model;
+    use crate::process::{QUOTED_CHILD_OUTPUT_LINE_CHARS, models_payload_has_ready_model};
     use crate::test_support::scratch_dir;
     use crate::{DEFAULT_MODEL, LLAMACPP_RECIPE};
     use rocm_engine_protocol::EngineRecipeHint;
@@ -2356,6 +2350,61 @@ mod tests {
         assert!(!pulls[0].contains("qwen-smoke"), "{pulls:?}");
     }
 
+    /// The download path spawns its own `lemond` and waits for it, and the
+    /// wiring that ends that wait early is this call site's own
+    /// `&mut || child.state()`. The pull test above never exercises it -- its
+    /// `lemond` idles until it is killed -- and a test of the shared wait
+    /// function with a hand-fed closure cannot catch a mistake here (a closure
+    /// that always says `Running`, or one capturing the wrong child). So this
+    /// drives the real call site with a real `lemond` that dies at its first
+    /// instruction: the download fails at once with that exit code, rather than
+    /// idling out the 30-second timeout (ROCMAI-545).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_download_readiness_wait_ends_at_once_when_the_lemond_it_spawned_has_exited() {
+        use crate::test_http::fake_runtime;
+        let temporary = tempfile::tempdir().unwrap();
+        let dir = temporary.path();
+        let manifest = fake_runtime::manifest(dir, 0, None);
+        // Over the idling `lemond` and the argv-recording `lemonade` the shared
+        // fixture plants: this one exits at once, and `status` never succeeds,
+        // so only the child's own exit can end the wait.
+        fake_runtime::write_executable(&dir.join("lemond"), "#!/bin/sh\nexit 7\n");
+        fake_runtime::write_executable(&dir.join("lemonade"), "#!/bin/sh\nexit 1\n");
+        let runtime = LemonadeRuntime { manifest };
+        let paths = AppPaths {
+            config_dir: dir.join("config"),
+            data_dir: dir.join("data"),
+            cache_dir: dir.join("cache"),
+        };
+        // A checkpoint name nothing else can have cached, so the download the
+        // wait guards is actually attempted.
+        let request = serve_request("exited-lemond-owner/exited-lemond-repo:Q4_0");
+        let model = DirectLlamaModel::Checkpoint(
+            parse_hf_checkpoint("exited-lemond-owner/exited-lemond-repo:Q4_0").unwrap(),
+        );
+
+        let started = std::time::Instant::now();
+        let error = ensure_model_in(
+            &paths,
+            &request,
+            &runtime,
+            &LemonadeProcessEnvironment::default(),
+            None,
+            &model,
+            &ParentRuntimeEnvironment::rooted_at(dir),
+        )
+        .expect_err("a `lemond` that exited cannot download the model");
+        let rendered = format!("{error:#}");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the download sat out its readiness timeout against a server that had already exited"
+        );
+        assert!(rendered.contains("the server exited"), "{rendered}");
+        assert!(rendered.contains("exit code 7 (0x00000007)"), "{rendered}");
+    }
+
     // Split (sharded) GGUF resolution has no Gherkin scenario: it needs a real
     // multi-shard checkpoint of several GiB, or a staged Lemonade runtime the
     // e2e harness cannot fabricate.
@@ -3164,7 +3213,7 @@ mod tests {
     fn a_readiness_failure_quotes_the_log_without_control_sequences() {
         let dir = scratch_dir("direct-quote");
         let log_path = dir.join("serve.log");
-        let long = "x".repeat(READY_FAILURE_LOG_LINE_CHARS * 3);
+        let long = "x".repeat(QUOTED_CHILD_OUTPUT_LINE_CHARS * 3);
         fs::write(
             &log_path,
             format!(
@@ -3181,7 +3230,7 @@ mod tests {
             [
                 "evil",
                 "Downloading: 100%",
-                &long[..READY_FAILURE_LOG_LINE_CHARS]
+                &long[..QUOTED_CHILD_OUTPUT_LINE_CHARS]
             ],
             "{quoted:?}"
         );
@@ -3268,8 +3317,25 @@ mod tests {
             started.elapsed() < Duration::from_secs(30),
             "waited on a dead server"
         );
-        assert!(error.contains("exited (exit status: 3)"), "{error}");
+        // The exit code in hex as well as in decimal: 0xC0000005 is what
+        // names a Windows crash, and the decimal form of it names nothing
+        // (ROCMAI-545).
+        assert!(
+            error.contains("exited (exit code 3 (0x00000003))"),
+            "{error}"
+        );
         assert!(error.contains("error: out of memory"), "{error}");
+        // And no crash fix id. This server answered `--version` and
+        // `--list-devices` for the backend test run before it was ever started
+        // with a model, so it is not a backend that will not run -- it ran out
+        // of memory loading this one, which is what its log says and what the
+        // fix-27 recipe (reinstall the backend, update the Visual C++ runtime)
+        // cannot do anything about.
+        assert!(
+            !error.contains(rocm_core::LLAMACPP_BACKEND_CRASH_FIX_ID),
+            "a backend the probe already proved runnable must not be sent to the \
+             crashing-backend entry: {error}"
+        );
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
         fs::remove_dir_all(dir).unwrap();
@@ -3324,7 +3390,10 @@ mod tests {
         let error = supervise_direct_server(&mut guard.0, &state_path, &mut WaitsForExit)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("server exited: exit status: 3"), "{error}");
+        assert!(
+            error.contains("server exited: exit code 3 (0x00000003)"),
+            "{error}"
+        );
         let state = fs::read_to_string(&state_path).unwrap();
         assert!(state.contains("failed"), "{state}");
         fs::remove_dir_all(dir).unwrap();
@@ -3489,7 +3558,10 @@ mod tests {
                 outcome.unwrap();
             } else {
                 let error = outcome.unwrap_err().to_string();
-                assert!(error.contains("exited with status"), "{error}");
+                assert!(
+                    error.contains("exited with exit code 1 (0x00000001)"),
+                    "{error}"
+                );
             }
             let state: Value =
                 serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();

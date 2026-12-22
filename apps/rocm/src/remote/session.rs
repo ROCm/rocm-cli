@@ -15,6 +15,10 @@
 //! liveness: `status` re-probes the remote rather than trusting what was
 //! written here, because both halves can disappear without anyone updating a
 //! local file.
+//!
+//! A record names commands this tool runs on another machine, so the directory is
+//! private to its owner on unix (`ensure_sessions_dir`) and `read_one` vets each
+//! record it reads.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -165,27 +169,62 @@ impl RemoteSessionRecord {
     }
 
     pub(crate) fn write(&self, paths: &AppPaths) -> Result<()> {
+        self.write_with(paths, rocm_core::atomic_write::write_file_atomically)
+    }
+
+    /// [`Self::write`] with the step that puts the bytes on disk injected, so a
+    /// test can make the publish fail where it cannot be made to fail for real
+    /// (a test running as root is not stopped by a read-only directory).
+    /// Production passes `rocm_core::atomic_write::write_file_atomically`.
+    ///
+    /// A plain write is not atomic, so two serves racing on the same machine and
+    /// port, or a crash part-way through, could leave a half-written record that
+    /// `load_all` refuses to act on, so `status` and `stop` could not reach a
+    /// session whose model is running and whose endpoint is published.
+    ///
+    /// The shared writer, `rocm_core::atomic_write::write_file_atomically`,
+    /// narrows that. It reserves a staging file beside the record that no other
+    /// writer shares (`stage_file_for_atomic_publish_with_writer`), flushes it
+    /// before the rename (`write_then_flush`) and renames it over the record, so
+    /// a reader sees the old record or the new one, bar the Windows case below.
+    /// After the rename it flushes the directory on Unix only, and ignores a
+    /// failure to do so (`sync_parent_dir`), so a power loss is not guaranteed
+    /// to leave the new record. When the publish fails it removes the staging
+    /// file, except where a partial replacement on Windows took the record away
+    /// and the retry failed too: it then keeps the staging file and returns
+    /// `KeptReplacement` (`publish_staged_file_with_dir_sync`).
+    fn write_with(
+        &self,
+        paths: &AppPaths,
+        publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         ensure_sessions_dir(paths)?;
         let path = self.path(paths);
         let bytes =
             serde_json::to_vec_pretty(self).context("failed to serialize the remote session")?;
+        publish(&path, &bytes)
+    }
 
-        // Write beside the record and rename over it. A plain write is not
-        // atomic, so two serves racing on the same machine and port could leave
-        // a half-written file — which `load_all` then skips, hiding a session
-        // whose model is running and whose endpoint is published. Rename is
-        // atomic on both platforms we target, so a reader sees either the old
-        // record or the new one.
-        // Unique per writer. A single shared `<id>.json.tmp` just moves the
-        // race: two serves for the same machine and port would write the same
-        // staging file and rename each other's half-written bytes into place.
-        let staging = staging_path_for(&path);
-        fs::write(&staging, &bytes)
-            .with_context(|| format!("failed to write {}", staging.display()))?;
-        fs::rename(&staging, &path).with_context(|| {
-            let _ = fs::remove_file(&staging);
-            format!("failed to replace {}", path.display())
-        })
+    /// Drop the record a failed write left behind, and the advice to use it.
+    ///
+    /// On Windows a publish can fail after taking the old record away, and the
+    /// shared writer then keeps the new record in its staging file and advises
+    /// renaming it into place. For a `serve` whose rollback left nothing running
+    /// (`unwind_partial_serve` returned no leftovers) that file would bring back
+    /// a record of a session that no longer exists, so it is removed with the
+    /// advice. A rollback that left something running keeps the file, which is
+    /// then the only copy of the record `rocm remote stop` needs, and does not
+    /// call this. `serve` reaches a kept record only when another process creates
+    /// the record between its collision guard and its write, because the writer
+    /// keeps a staging file only when it replaces a record that exists.
+    /// `rocm_core::atomic_write::discard_kept_replacement` does the removal; this
+    /// gives it the session record's wording.
+    pub(crate) fn discard_failed_write(error: anyhow::Error) -> anyhow::Error {
+        rocm_core::atomic_write::discard_kept_replacement(
+            error,
+            "failed to write the session record",
+            "the record of the session that was rolled back",
+        )
     }
 
     /// Forget this session locally. Best-effort and idempotent, so a teardown
@@ -428,24 +467,6 @@ pub(crate) fn current_uid_for_tests() -> u32 {
     current_uid()
 }
 
-/// A staging path no other writer will pick, for the write-then-rename above.
-///
-/// The pid separates processes and the timestamp separates most writes, but two
-/// threads in one process can reach the same millisecond — and a shared staging
-/// file means each renames the other's half-written bytes into place, which is
-/// the very race the rename exists to prevent. The counter closes that: it is
-/// per-process and monotonic, so no two calls here can agree.
-fn staging_path_for(path: &std::path::Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "{}.{}.{}.tmp",
-        std::process::id(),
-        unix_time_millis(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
 /// Where a session's endpoint credential is kept.
 ///
 /// Beside the session record, not in the managed-service registry. The endpoint
@@ -605,8 +626,9 @@ fn load_all_owned_by(paths: &AppPaths, owner: Option<u32>) -> Result<LoadedSessi
         .with_context(|| format!("failed to read {}", directory.display()))?
     {
         let path = entry?.path();
-        // A staging file from an interrupted write is not a record; its
-        // extension is `tmp`, so this already skips it, but say why.
+        // A staging file from an interrupted write is not a record. The shared
+        // writer names it `<id>.json.tmp-<pid>-<millis>-<attempt>`, whose
+        // extension is not `json`, so this skips it.
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
@@ -1016,29 +1038,187 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// A publish that fails part-way must leave the session as it was: the
+    /// previous record still loads, and nothing is left beside it for the loader
+    /// to trip over. The failure is injected into the shared writer's publish
+    /// step through `write_with`, because a read-only directory does not stop a
+    /// test that runs as root.
     #[test]
-    fn two_writers_in_one_process_do_not_share_a_staging_path() {
-        // The staging name carries the pid and a millisecond timestamp. Two
-        // threads writing the same session id inside one millisecond would
-        // otherwise pick the same staging file and rename each other's
-        // half-written bytes into place — the exact race the unique name exists
-        // to prevent.
-        let (root, paths) = temp_paths("atomic-staging-unique");
-        let record = sample("gpu-box.example-tailnet.ts.net", 11434);
-        let names: std::collections::HashSet<String> = (0..64)
-            .map(|_| {
-                staging_path_for(&record.path(&paths))
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+    fn a_failed_publish_leaves_the_previous_record_and_no_staging_file() {
+        let (root, paths) = temp_paths("failed-publish");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+
+        let mut second = first.clone();
+        second.model = "a-different-model".to_owned();
+        let error = second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| std::ffi::OsString::from(format!("failed-{attempt}")),
+                    || {},
+                    |_, _| Err(std::io::Error::other("injected publish failure")),
+                )
             })
+            .expect_err("the injected publish failure must fail the write");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("injected publish failure"),
+            "the cause was dropped: {rendered}"
+        );
+
+        let loaded = load_all(&paths).unwrap();
+        assert_eq!(loaded.records, vec![first.clone()]);
+        assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
+        let names: Vec<String> = fs::read_dir(paths.remote_sessions_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            names.len(),
-            64,
-            "staging names collided within a millisecond: {names:?}"
+            names,
+            vec![format!("{}.json", first.session_id)],
+            "a staging file was left beside the record"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// While `write` is between staging the record and renaming it over, a
+    /// reader (another `rocm` running `status`, or `stop`) lists the sessions
+    /// directory and finds the shared writer's staging file next to the old
+    /// record. That file holds a complete record, so a loader that took it for
+    /// one would list a second session, and one that refused it would tell the
+    /// user about a session that does not exist. The load happens inside the
+    /// shared writer's own publish sequence, at the point it calls
+    /// `before_publish`, with a staging name of the shape the writer produces, so
+    /// this fails if the loader stops skipping such a file. That `write` publishes
+    /// by rename rather than in place is the inode test's to pin, not this one's.
+    #[test]
+    fn a_record_being_written_is_not_read_as_a_second_session() {
+        let (root, paths) = temp_paths("write-in-flight");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+
+        let mut second = first.clone();
+        second.model = "a-different-model".to_owned();
+        let mut in_flight = None;
+        second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| {
+                        std::ffi::OsString::from(format!("{}-1-{attempt}", std::process::id()))
+                    },
+                    || {
+                        in_flight = Some((
+                            rocm_core::atomic_write::staged_siblings(path),
+                            load_all(&paths),
+                        ));
+                    },
+                    rocm_core::atomic_write::publish_temp_file,
+                )
+            })
+            .unwrap();
+
+        let (staged, loaded) = in_flight.expect("the write never reached its publish step");
+        assert_eq!(
+            staged.len(),
+            1,
+            "the write did not stage beside the record: {staged:?}"
+        );
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.records, vec![first], "{:?}", loaded.records);
+        assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
+
+        let after = load_all(&paths).unwrap();
+        assert_eq!(after.records, vec![second]);
+        assert!(!staged[0].exists(), "the staging file outlived the write");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A write that takes the old record away and cannot put the new one back
+    /// (Windows' partial replace) keeps the new record in its staging file and
+    /// advises renaming it into place. `serve` rolls back when its write fails,
+    /// so that advice would bring back a session it just tore down; the rollback
+    /// removes the file and drops the advice. The publish failure is injected
+    /// with the shared writer's own seam for this case, so it runs everywhere.
+    #[test]
+    fn a_rolled_back_write_drops_the_kept_record_and_the_advice_to_restore_it() {
+        let (root, paths) = temp_paths("kept-record");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+
+        let mut second = first;
+        second.model = "a-different-model".to_owned();
+        let error = second
+            .write_with(&paths, |path, bytes| {
+                rocm_core::atomic_write::write_file_atomically_with_publish(
+                    path,
+                    bytes,
+                    |attempt| std::ffi::OsString::from(format!("kept-{attempt}")),
+                    || {},
+                    |_, _| {
+                        Err(rocm_core::atomic_write::destination_removed_error(
+                            std::io::Error::other("replace failed"),
+                            std::io::Error::other("retry failed"),
+                        ))
+                    },
+                )
+            })
+            .expect_err("the injected failure must fail the write");
+        let kept = error
+            .downcast_ref::<rocm_core::atomic_write::KeptReplacement>()
+            .expect("the write must report the kept replacement")
+            .kept()
+            .to_path_buf();
+        assert!(kept.is_file(), "the staging file was not kept");
+
+        let rendered = format!("{:#}", RemoteSessionRecord::discard_failed_write(error));
+        assert!(!kept.exists(), "the kept record was left behind");
+        assert!(
+            !rendered.contains("rename that file"),
+            "the advice to restore the record survived: {rendered}"
+        );
+        assert!(
+            rendered.contains("retry failed"),
+            "the cause was dropped: {rendered}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `write` replaces a record with the permission bits the file had, which the
+    /// shared writer does and the plain write-then-rename did not. `serve` does not
+    /// replace an existing record, so this pins the writer's behaviour at this call
+    /// site rather than a `serve` scenario; `rocm-core`'s
+    /// `write_file_atomically_keeps_the_existing_permissions` owns the behaviour.
+    /// `0o750` has execute bits, which a new file never gets whatever the umask, so
+    /// a writer that forgot the old file's mode shows under every umask.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_record_keeps_the_mode_it_had() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (root, paths) = temp_paths("keep-mode");
+        let first = sample("gpu-box.example-tailnet.ts.net", 11434);
+        first.write(&paths).unwrap();
+        fs::set_permissions(first.path(&paths), fs::Permissions::from_mode(0o750)).unwrap();
+
+        let mut second = first;
+        second.model = "a-different-model".to_owned();
+        second.write(&paths).unwrap();
+
+        let mode = fs::metadata(second.path(&paths))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o750);
+        assert_eq!(load_all(&paths).unwrap().records, vec![second]);
 
         let _ = fs::remove_dir_all(root);
     }

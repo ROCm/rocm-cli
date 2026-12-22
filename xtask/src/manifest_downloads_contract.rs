@@ -5,23 +5,18 @@
 //! Static contract test: `MANIFEST.md` names every host the shipped code
 //! fetches from.
 //!
-//! Structural guard for ROCMAI-1709. The manifest's "Runtime-Downloaded Assets"
-//! section is hand-written, and nothing tied it to the code: ComfyUI's source
-//! archive and the AIM engine's container registry were downloaded at runtime
-//! and recorded nowhere, so their integrity was invisible to anyone reading the
-//! manifest. The generated Cargo table is checked by `cargo xtask manifest
-//! --check`; this is the same kind of check for the prose section.
+//! The manifest's "Runtime-Downloaded Assets" section is hand-written, so
+//! this test ties it to the code: a host the code fetches from but
+//! the manifest omits would leave that download's integrity invisible to anyone
+//! reading the manifest. The generated Cargo table is checked by `cargo xtask
+//! manifest --check`; this is the same kind of check for the prose section.
 //!
-//! The check reads production source as syntax (the tree
-//! [`crate::module_size::visit_production_files`] walks, so `#[cfg(test)]` items
-//! and doc comments are not read) and collects every string literal that holds
-//! an `http://` or `https://` URL. A `{NAME}` placeholder is replaced by the
-//! `&str` constant of that name in the same file. Each URL is reduced to a
-//! [`source_key`] (its host, and for the code-hosting hosts the repository too,
-//! because `github.com` alone would excuse any repository), and each key must
-//! either appear in the manifest's "Runtime-Downloaded Assets" section or be
-//! listed in [`NOT_A_DOWNLOAD`], for the files that name it, with the reason it
-//! is not a download. `xtask/` is development tooling and is not read.
+//! Each URL literal in production source is reduced to a [`source_key`] (its
+//! host, and for the code-hosting hosts the repository too, because
+//! `github.com` alone would excuse any repository), and each key must either
+//! appear in the manifest's "Runtime-Downloaded Assets" section or be listed in
+//! [`NOT_A_DOWNLOAD`], for the files that name it, with the reason it is not a
+//! download.
 //!
 //! What this does **not** claim: it reads literals, so it cannot see a URL
 //! assembled at runtime, a host held in another file's constant, a host that is
@@ -33,7 +28,7 @@
 //!
 //! It also holds the manifest's version line to the one thing that stays true:
 //! `[workspace.package] version` is a shared placeholder that no release bumps
-//! (`docs/release-trust.md`, "Version mapping"), so a hand-written number there
+//! (see `resolve_version` in [`crate::wheel`]), so a hand-written number there
 //! goes stale at the first release.
 //!
 //! Bidirectional: a [`NOT_A_DOWNLOAD`] entry for a file that no longer names its

@@ -100,8 +100,8 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
   # runtime would otherwise make the check run first, before the install
   # reaches its download: it searches for a Python on the PATH and queries the
   # package index (each request waits up to 2s, and on the ROCm 10 layout it
-  # can also fetch `uv`), and on a slow network that eats into the 30s wait for
-  # the intermediate frame.
+  # also runs a `uv` that is installed, though it never fetches one), and on a
+  # slow network that eats into the 30s wait for the intermediate frame.
   # Linux-only: this scenario drives `rocm` under a real PTY, the same
   # suite-wide limitation `dash.feature`'s header comment documents
   # (portable-pty compiles on Windows via ConPTY, but that path isn't yet
@@ -520,3 +520,87 @@ Feature: ComfyUI install reports progress, makes failures actionable and preserv
     Then the CLI succeeds
     And uv was told to hold the runtime's torch stack and take its installed triton as torch's requirement
     And the install log records the requirement the override replaced
+
+  # What the manual ComfyUI GPU acceptance script checked, run for real: a
+  # ComfyUI installed into the machine's managed ROCm runtime starts through
+  # `rocm comfyui start`, runs on the AMD GPU and never on the CPU, and draws a
+  # picture. In order, it checks that the install, start, status and log text
+  # say the AMD GPU is ready and never speak of a CPU fallback, that ComfyUI's
+  # own `/system_stats` lists an AMD GPU and not only a CPU, that its
+  # `/object_info` lists the checkpoint, and that `/prompt` turns a
+  # text-to-image workflow into a PNG or JPEG file (saved under the results
+  # folder), then that `rocm comfyui stop` leaves nothing answering.
+  # comfyui-14 checks the install alone; the stand-in scenarios above cannot
+  # show what a real ComfyUI reports about its device.
+  #
+  # Genuinely expensive: a real managed runtime (the SDK install the Given step
+  # runs), ComfyUI's dependencies, a download of the small Stable Diffusion
+  # checkpoint of about 2 GiB into this scenario's own ComfyUI folder, and a
+  # real start that loads torch on the GPU. It runs ONLY on a GPU host, behind
+  # @nightly, against this scenario's own isolated runtime prefix, because the
+  # install writes into the runtime (comfyui-14 is why that matters). Like
+  # comfyui-14 it spends the SDK install once for all its checks, so the picture
+  # and the device checks are one scenario and not two.
+  #
+  # State is isolated the way every scenario's is: its own config and data
+  # folders, with the runtime installed into them by the Given step. The manual
+  # script's `--copy-runtime-state-from` (copy the machine's runtime registry
+  # into the isolated state) has no equivalent on purpose: the scenario spends
+  # an install of its own instead, so it never reads or writes the machine's
+  # real runtimes. Only the download caches are shared between scenarios.
+  #
+  # Not pinned to an operating system: the manual script handled Linux, WSL and
+  # Windows, so the lanes of all three take it. It has not run on any lane yet;
+  # a host where it fails for a reason of its own gets a row in
+  # `expectations.toml`, not a tag that hides it.
+  #
+  # Select it by name or tag only on a GPU host. `-n`/`--name`, `--tags` and the
+  # self-hosted dispatch's `name_filter` each bypass the gates above, so
+  # elsewhere it fails at the SDK install (there is no GPU to choose a package
+  # family for) instead of skipping, and on a GPU host outside the nightly lanes
+  # it runs the whole install and download. Run it through the nightly opt-in
+  # (`E2E_INCLUDE_NIGHTLY=1 cargo xtask e2e -- -n comfyui-24`) on a GPU host.
+  @id:comfyui-runs-on-the-amd-gpu-and-draws-a-picture @requires-gpu @nightly
+  Scenario: comfyui-24 - ComfyUI started on the managed ROCm runtime runs on the AMD GPU and draws a picture
+    Given a machine with a managed ROCm runtime
+    When the user installs ComfyUI without choosing a runtime
+    Then the ComfyUI install succeeds
+    And the install output reports a ready AMD GPU and names rocm comfyui start as the next step
+    When the checkpoint for the picture workflow is placed in ComfyUI's models folder
+    And the user starts ComfyUI on a free local port without opening a browser
+    Then the start output reports a ready AMD GPU, the address asked for and no browser opened
+    And ComfyUI's HTTP endpoint answers and reports an AMD GPU rather than only a CPU
+    And ComfyUI status says it is running at that address
+    And ComfyUI's logs show a saved app log
+    And ComfyUI lists the checkpoint the picture workflow loads
+    When the user has ComfyUI draw the picture through its HTTP API
+    Then ComfyUI returned a picture
+    When the user stops ComfyUI
+    Then ComfyUI no longer answers and rocm-cli reports it stopped
+
+  # `rocm comfyui start` and `install` first check the AMD GPU with a Python that
+  # imports PyTorch and lists the GPUs, and `start` waits for ComfyUI to answer
+  # only after that check returns. The check used to have no deadline, so a Python
+  # that never returned held the command forever, and a serialized GPU lane with
+  # it. It now has one (five minutes), and a check that does not finish is an
+  # error, never a probe that reports no GPU: it says so, says no CPU mode was
+  # used, and names `rocm examine`. The scenario's Python never returns and the
+  # check is given three seconds, through a hook that only a build with the e2e
+  # hooks carries (the real deadline is not waited for). It proves the message, that
+  # the command the message names runs, and the state `start` leaves: the Python it
+  # started is ended, no record or run log was written, and nothing answers on the
+  # port. No GPU is needed, so it runs wherever the other offline ComfyUI
+  # scenarios do; a `rocm` built without the hooks (the lifecycle lane's, which
+  # runs only its own scenarios) would wait the full five minutes, which the
+  # scenario's own bound turns into a failure.
+  @id:comfyui-gpu-check-that-never-finishes-ends-start
+  Scenario: comfyui-25 - A GPU check that never finishes ends `rocm comfyui start` with an error and leaves nothing running
+    Given ComfyUI is installed into a ROCm runtime rocm-cli manages
+    And the Python ComfyUI runs on never finishes the GPU check
+    And the GPU check is given 3 seconds to finish
+    When the user starts ComfyUI on a free local port and waits for the command to end
+    Then start ends with an error saying the GPU check did not finish within 3 seconds
+    And the Python that was checking the GPU was ended
+    And rocm-cli saved no record of a started ComfyUI and nothing answers on that port
+    When the user runs the command the error named
+    Then that command succeeds and says whether the AMD GPU is detected

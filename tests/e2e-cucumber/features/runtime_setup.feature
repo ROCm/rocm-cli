@@ -10,12 +10,24 @@ Feature: Runtime configuration
   # disagree: what the install recorded, and what the diagnostic tells the user
   # it recorded. The toolchain is now something a user can end up without, so
   # `rocm examine` staying silent about it is its own defect.
+  #
+  # ROCMAI-780. This is also the one real install that runs with no flag, so it
+  # is where a plain `rocm install sdk` is held to ending with a summary that
+  # says which version and target is now active, and to leaving the package plan
+  # out: a first-run user could not tell from 30-odd lines of metadata that the
+  # install had worked. The summary's version and target are compared with what
+  # `rocm runtimes list` shows for the active runtime, so a summary of the right
+  # shape over a runtime that was never activated fails. Scenario
+  # `runtime-install-sdk-verbose-ends-with-the-summary` holds `--verbose` to the
+  # same ending with the plan present.
   @id:runtime-install-sdk-active @requires-gpu @nightly
   Scenario: runtime-01 - Installing the SDK makes it the active runtime
     Given a machine with no CLI-managed runtimes
     When the user installs the SDK
     Then a runtime is registered
     And the runtime is set as active
+    And the install ends by naming what was installed as the active runtime and what to run next
+    And the install output leaves out the package plan
     And the runtime includes an inference engine
     And the runtime excludes the compiler toolchain
     And the inspection reports the active runtime has no compiler toolchain
@@ -340,25 +352,14 @@ Feature: Runtime configuration
   #
   # Which route a lane takes depends on its SDK. A release SDK other than
   # Lemonade's packaged pin (2026.47.1's TheRock 10.1.0) is meant to be aligned,
-  # with the CLI saying so. On Windows, the only OS this scenario runs on, that
-  # route has been seen to fail: on the 2026-11-27 nightly's 10.2.0 SDK the
-  # pinned llama.cpp build had no ROCm 10.2 archive, the newest build with one
-  # did not resolve against the SDK, and the install reverted to the packaged
-  # pin. An SDK that already is the packaged pin (ROCm 10.1) needs no
-  # alignment and gets none; a nightly SDK is never aligned and keeps the
-  # packaged pin. The Then accepts each route and fails a revert, or an
-  # alignment the install does not report:
-  # it reads the pin the installed runtime tree holds and compares it with the
-  # active runtime's version. `--reinstall` re-extracts the packaged embeddable,
-  # resetting `backend_versions.json` to its pinned defaults, so this does not
-  # depend on what an earlier scenario left in a shared runtime tree.
-  # `expectations.toml` carries a Windows xfail row for this scenario
-  # (ROCMAI-899), first written for Lemonade 11.5.1, which could not fetch a
-  # 7.14.x TheRock tarball. It XPASSed on the 2026-11-18 nightly, when the
-  # Windows jobs ran on a 10.1.0 release SDK and a dated nightly SDK, neither of
-  # which is aligned, and failed as expected again on the 2026-11-27 nightly's
-  # 10.2.0 SDK; the comment above the row says why it stays and when to delete
-  # it.
+  # with the CLI saying so. An SDK that already is the packaged pin (ROCm 10.1)
+  # needs no alignment and gets none; a nightly SDK is never aligned and keeps
+  # the packaged pin. The Then accepts each route and fails a revert, or an
+  # alignment the install does not report: it reads the pin the installed
+  # runtime tree holds and compares it with the active runtime's version.
+  # `--reinstall` re-extracts the packaged embeddable, resetting
+  # `backend_versions.json` to its pinned defaults, so this does not depend on
+  # what an earlier scenario left in a shared runtime tree.
   #
   # `@requires-engine:lemonade` because vLLM shares the SDK's own runtime
   # environment and has no llama.cpp backend to align; `@nightly` for the same
@@ -892,3 +893,90 @@ Feature: Runtime configuration
     And the runtime's SDK resolves the HIP and hipBLAS libraries to files on disk
     And the runtime's manifest records a working SDK probe and the SDK distributions it installed
     And the runtime holds torch, torchvision, torchaudio and the SDK distributions
+
+  # `rocm install sdk` runs its own Python through `uv`, and when that step failed the
+  # error opened with the command line (`uv python install 3.12 failed with exit
+  # status: 1`), which says what ran and not what the install was doing. The error now
+  # opens with a sentence naming the step, the Python the SDK runs on, and keeps the
+  # command line beneath it for anyone searching for it. The Then steps check the words
+  # and the state together: the sentence is the first line of the error, the command
+  # follows it, and the failed step left no managed Python record and no runtime behind,
+  # which is what saying the step failed claims.
+  #
+  # `fake-uv` fails every command here, so the Python step is the first thing the
+  # install asks of it; the pip index fixture lets the install get that far. Linux only,
+  # for the same empty-`PATH` host as uninstall-28. The wording is also unit-tested in
+  # `apps/rocm/src/therock/python.rs`, on Unix hosts only: that test is `cfg(unix)`
+  # because its stand-in `uv` is a shell script, so no test of this message runs on
+  # Windows.
+  @id:runtime-install-sdk-python-failure-names-the-step @requires-os:linux
+  Scenario: runtime-40 - An SDK install whose managed Python cannot be prepared says which step failed and leaves nothing behind
+    Given a canonical release pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv fails every command
+    When the user installs a wheel SDK for arch gfx1200 pinned to an earlier ROCm 7 release
+    Then the install fails
+    And uv was asked to install a managed Python
+    And the failure opens by saying the Python the SDK runs on could not be prepared, with the uv command beneath it
+    And no managed Python was recorded and no runtime was installed
+
+  # The package lookup for ROCm 10 and newer failed with "published ROCm X package
+  # metadata is not jointly installable", and nothing on the screen said what "ROCm X"
+  # is: X is the Roman numeral, not a version anyone types. The messages now say "ROCm
+  # 10 and newer", the words the documentation uses, and the first cause the error lists
+  # is a sentence naming the lookup (the headline above it is the resolver's own "failed
+  # to resolve ... runtime", which this change leaves as it is). The Then steps check the
+  # words and the state together: that first cause names the lookup, "ROCm X" is in
+  # neither stream, the recording uv's log shows `uv pip compile` is what failed, and the
+  # preview installed nothing. A preview is used because it runs the same lookup as an install and needs
+  # no Python, as runtime-27 shows with a uv that answers.
+  #
+  # Linux only, for the same empty-`PATH` host as runtime-27. The wording is also
+  # unit-tested in `apps/rocm/src/therock/resolve/wheel.rs`, on Unix hosts only: that
+  # test is `cfg(unix)` because its stand-in `uv` is a shell script, so no test of
+  # this message runs on Windows.
+  @id:runtime-install-rocm-10-lookup-failure-names-the-lookup @requires-os:linux
+  Scenario: runtime-41 - A failed package lookup for ROCm 10 and newer says what it was looking up in words
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    And a host with no usable Python and a recording uv
+    And the recording uv fails every command
+    When the user tries to preview a wheel SDK install for arch gfx1200 pinned to ROCm 10.0.0
+    Then the install fails
+    And the first cause the failure lists says the package versions for ROCm 10 and newer could not be looked up
+    And the recording uv was asked to compile the package versions
+    And the preview installed no runtime
+
+  # ROCMAI-780. A finished install now prints a short summary unless `--verbose`
+  # asks for the metadata, so the flag has to be findable where a user looks for
+  # it. The help also says a preview always shows its plan, which is a claim
+  # about behavior: `runtime-install-preview-verbose-prints-the-plan` proves it.
+  # No runtime state is needed, so this runs on the mock lane.
+  @id:runtime-install-sdk-help-offers-verbose
+  Scenario: runtime-42 - Stating in --help what --verbose adds to an SDK install
+    When the user asks for SDK install help
+    Then the help offers a flag that adds the install's details and says a preview always shows its plan
+
+  # ROCMAI-780. The plan is what a preview exists to show, so asking for details
+  # changes nothing about it: the same source, index and layout lines print, and
+  # nothing claims an install happened. The preview of therock-next-01 is the
+  # same request without the flag. No uv is installed on purpose: the plan is
+  # then partly unresolved, which still prints every line asserted here and
+  # needs no download.
+  @id:runtime-install-preview-verbose-prints-the-plan
+  Scenario: runtime-43 - Previewing an SDK install with --verbose still prints the whole plan
+    Given a canonical release pip index fixture and a ROCm 10 pip index fixture
+    When the user previews a wheel SDK install for arch gfx1200 with no version pin, asking for its details
+    Then the preview resolves the ROCm 10 pip index
+    And the preview reports the next source layout generation
+    And the preview is marked as a dry run and claims nothing was installed
+
+  # ROCMAI-780. The ending is the same with the flag as without it: a user who
+  # asks for the details still gets told, last, what was installed and what to do
+  # next. Reinstalls over an active runtime like runtime-12, and is on its lane
+  # for the same reason: a real second SDK install.
+  @id:runtime-install-sdk-verbose-ends-with-the-summary @requires-gpu @nightly
+  Scenario: runtime-44 - An SDK install run with --verbose prints its details and still ends with the summary
+    Given a managed runtime is active
+    When the user reinstalls the SDK with --yes and asks for its details
+    Then the install output carries the package plan and the folders it wrote
+    And the install ends by naming what was installed as the active runtime and what to run next

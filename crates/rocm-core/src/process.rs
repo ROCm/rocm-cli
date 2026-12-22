@@ -13,8 +13,7 @@
 //! The bounded subprocess executor — [`run_with_timeout`], which runs a command
 //! to completion with both streams captured and a real time bound, and
 //! [`run_bounded`], the same executor returning a typed capture — lives in the
-//! private `bounded` submodule, split out to keep this file under the module
-//! size limit, and is re-exported from here under its original paths.
+//! private `bounded` submodule and is re-exported from here.
 
 use crate::DEFAULT_LOCAL_HOST;
 use anyhow::{Context, Result, bail};
@@ -41,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod bounded;
-pub(crate) use bounded::MAX_QUOTED_OUTPUT_CHARS;
+pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
 pub use bounded::{run_bounded, run_with_timeout};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.

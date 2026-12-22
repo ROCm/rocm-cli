@@ -1364,7 +1364,7 @@ dependencies = [
  "libc",
  "portable-pty",
  "rand 0.10.4",
- "reqwest 0.13.4",
+ "reqwest",
  "rocm-core",
  "rocm-engine-protocol",
  "serde",
@@ -3635,38 +3635,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tower",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
@@ -3730,7 +3698,7 @@ dependencies = [
  "nanoid",
  "ordered-float 5.3.0",
  "pin-project-lite",
- "reqwest 0.13.4",
+ "reqwest",
  "schemars",
  "serde",
  "serde_json",
@@ -3833,7 +3801,7 @@ dependencies = [
  "bollard",
  "chrono",
  "csv",
- "reqwest 0.12.28",
+ "reqwest",
  "rocm-core",
  "rocm-dash-core",
  "serde",
@@ -3897,7 +3865,7 @@ dependencies = [
  "libc",
  "proptest",
  "ratatui",
- "reqwest 0.13.4",
+ "reqwest",
  "rig-core",
  "rocm-core",
  "rocm-dash-collectors",

@@ -8,17 +8,16 @@
 //! last line is a passing step, then `cargo`'s `error: test failed` with no
 //! `Caused by:` — which narrows it to exit code 101, an unwinding panic — and no
 //! panic message anywhere in the job log. `report.json` and `junit.xml` are left at
-//! zero bytes and `report.html` is never written, so the artifact says nothing
-//! either. Every guess at the cause costs a full CI round trip on a scarce runner.
+//! zero bytes and `report.html` is not written, so the artifact says nothing
+//! either. A guess at the cause costs a full CI round trip on a scarce runner.
 //!
 //! **Why the message is missing.** cucumber's runner replaces the panic hook with
 //! an empty one for the whole run and restores it afterwards
-//! (`cucumber-0.23.0/src/runner/basic.rs:929`, restored at `:1070`) — deliberately,
+//! (`cucumber-0.23.0/src/runner/basic.rs`, where it is set and restored) — deliberately,
 //! so a step's panic is reported by the writer rather than printed twice. A panic
 //! *raised by the writer itself* escapes that path: it unwinds out of `run()` past
 //! the restore, with the silencing hook still installed. Nothing prints, and the
-//! exit code is all that is left. That is not specific to any lane; it is why every
-//! failure of this shape has been unreadable.
+//! exit code is all that is left. That is not specific to any lane.
 //!
 //! So this does not install a hook — one would be taken away again on the next
 //! line. [`run_or_record`] catches the panic where it escapes, at the `run()`
@@ -30,7 +29,7 @@
 //!
 //! The same log records the state of the standard streams at start-up and again at
 //! the panic, so a descriptor that changed underneath the process is visible rather
-//! than inferred. This only observes the streams; it does not modify them.
+//! than inferred.
 //!
 //! **What this does not recover.** Only the panic *message* survives: the
 //! `file:line` and any backtrace are handed to the panic hook, not carried in the

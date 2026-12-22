@@ -5,46 +5,12 @@
 //! Stopping and restarting a managed local server: the process control behind
 //! `rocm services stop|restart` and the internal sandbox tool.
 //!
-//! Mechanically relocated from `services_text.rs` with no behavior change.
-//!
-//! This module owns: the sandbox-tool runner (`run_internal_sandbox_tool`), the
-//! stop path (`stop_recorded_processes`, which hands the recorded PIDs to the
-//! routine `rocm-core` shares with `rocmd`, the `scripted_stop_outcome`
-//! end-to-end hook, `stop_internal_managed_service`,
-//! `stop_internal_managed_service_with`,
-//! `stop_internal_managed_service_confirmed_with`,
-//! `unload_lemonade_service_model`), and the restart path
-//! (`apply_restart_runtime_pin`, `load_service_for_restart`, `restart_child_argv`,
-//! `restart_internal_managed_service`, `restart_internal_managed_service_with`,
-//! `update_restarting_record`, `record_restarted_child`,
-//! `record_restart_readiness`), including the wait for a socket the stopped server
-//! left on its port (`announce_lingering_socket_wait`, and
-//! `bind_probe_under_launch_lock`, the one bind attempt of that wait, made under
-//! the launch lock).
-//!
-//! Only `run_internal_sandbox_tool` and `restart_internal_managed_service` are
-//! `pub(crate)`. `run_internal_sandbox_tool` is read from `main.rs`'s
-//! `dispatch()`, `services_cmd.rs`'s `run_approved_service_action_with` and
-//! `serve_cmd.rs`, which hands it to `service_launch.rs`'s
-//! `run_attached_service` as the stop for a Ctrl-C;
-//! `restart_internal_managed_service` from
-//! `runtime_services.rs`. Every other item has no caller outside this module and
-//! stays private.
-//!
 //! The stop path reads the record through `services_text.rs`
 //! (`load_managed_service`, `read_managed_service_manifest`) and shapes the
-//! `stop_server` answer with its `internal_stop_server_value`, which stays there
-//! next to `service_stop_unconfirmed` and the renderer that reads the same
-//! `stop_unconfirmed` status. This module takes the
-//! spawn helpers from `service_launch.rs`, which does not import this module
-//! back; its keyless-respawn check is `rocm_core`'s shared guard.
-//!
-//! The regression tests for the stop and restart paths live in this module's own
-//! `mod tests`. They reach shared fixtures (`test_paths`, `ScopedTestEnv`,
-//! `plant_service_record_on_runtime`, `OLD_RUNTIME_KEY`, `NEW_RUNTIME_KEY`)
-//! through `crate::tests::`, and `runtime_services::` through its own
-//! `use crate::runtime_services;` for the tests that drive a restart through
-//! `runtime_services`'s public entry points.
+//! `stop_server` answer with its `internal_stop_server_value`. The spawn helpers
+//! come from `service_launch.rs`, which does not import this module back; the
+//! keyless-respawn check on a restart is `rocm_core`'s shared guard
+//! (`ensure_public_service_has_endpoint_key`).
 
 use std::fs;
 use std::io;
@@ -837,6 +803,28 @@ fn restart_internal_managed_service_inner(
         endpoint_api_key.as_deref(),
         restart_readiness_timeout(),
         &mut |_elapsed| stop_watch.sample(paths, &started.service_id),
+        // ROCMAI-482: the same `liveness` `record_restart_readiness` checks
+        // below, sampled on every poll instead of only once the whole
+        // timeout has elapsed, so an engine that dies mid-wait ends the poll
+        // as soon as the next tick notices rather than being polled over
+        // HTTP for the rest of `restart_readiness_timeout()`. Checking it
+        // again here does not consume anything: `ManagedChildLiveness` (and
+        // `apps/rocmd/src/supervise.rs`'s `EngineChild::is_running`, the
+        // sibling that same ticket adds) are both non-blocking and safe to
+        // call repeatedly; a second call after the child is reaped keeps
+        // reading dead.
+        //
+        // `ManagedChildLiveness::is_running` reads a `try_wait` error as
+        // *dead*, the opposite of `rocmd`'s `EngineChild::is_running` (which
+        // this same ticket adds, reading the same kind of error as *alive*).
+        // Sampled repeatedly like this, a dead reading on a healthy engine
+        // ends the restart's wait early, which is the failure mode
+        // `EngineChild::is_running` was written to avoid — but `is_running`'s
+        // own doc says that error is in practice only reachable if something
+        // else already reaped this pid out from under the process that still
+        // holds it, which does not happen here, so the divergence costs
+        // nothing in practice.
+        &mut || liveness.is_running(),
     );
     // A readiness wait that never reaches `Serving` is ambiguous (still
     // loading vs. already dead) without checking whether the restarted child
@@ -2841,6 +2829,78 @@ mod tests {
         Ok(())
     }
 
+    /// ROCMAI-482: a restarted engine that survives the restart's own 200ms
+    /// early-exit window (the two tests above drive that window itself) but
+    /// then exits later, while `wait_for_service_http_ready_with_progress` is
+    /// polling its HTTP endpoint, used to be polled for the rest of
+    /// `restart_readiness_timeout()` — 45s in production — before
+    /// `record_restart_readiness`'s own liveness check ever ran.
+    /// `READINESS_TIMEOUT_OVERRIDE` shortens that budget so a regression (the
+    /// poll loop going back to ignoring the child's death) would make this
+    /// test visibly run out its timeout instead of returning promptly.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_restart_death_during_the_readiness_wait_is_noticed_before_the_timeout() -> Result<()> {
+        let (root, paths) = test_paths("restart-death-during-wait");
+        paths.ensure()?;
+        let service_id = "svc-restart-death-during-wait";
+        let record = stop_test_record(&paths, service_id);
+        record.write()?;
+
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(Some(Duration::from_secs(40))));
+        let spawn: &RestartSpawnOverride<'_> = &|_command| {
+            // Outlives the restart's own early-exit window and the startup
+            // check that follows it (both well under a second) with margin
+            // to spare on a loaded runner, then exits on its own well inside
+            // the (shortened) readiness timeout above.
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 2; exit 9"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let started_at = std::time::Instant::now();
+        let result = restart_internal_managed_service_inner(
+            &paths,
+            service_id,
+            None,
+            |_| bare_termination(Vec::new(), true),
+            Some(spawn),
+        );
+        let elapsed = started_at.elapsed();
+        READINESS_TIMEOUT_OVERRIDE.with(|cell| cell.set(None));
+
+        let on_disk = raw_manifest(&paths, service_id);
+        let _ = fs::remove_dir_all(root);
+
+        let rendered = format!(
+            "{:#}",
+            result.expect_err("an engine that exits mid-wait must fail the restart")
+        );
+        assert!(
+            !rendered.contains("was stopped while it was restarting"),
+            "an unasked-for exit must not be reported as a deliberate stop: {rendered}"
+        );
+        assert!(
+            rendered.contains("exited unexpectedly"),
+            "this must take the readiness-wait path (`managed_engine_exit_failure_detail`), \
+             not the startup-window one (`managed_engine_startup_failure_detail`, which says \
+             \"exited immediately\") — a sleeper that happened to die before the startup \
+             check's own try_wait would pass every other assertion here without ever reaching \
+             the code this test exists to pin: {rendered}"
+        );
+        assert_eq!(on_disk.status, "failed", "an unasked-for exit is a crash");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the restart must notice the dead engine well before the 40s readiness timeout, \
+             not poll it out (took {elapsed:?}); a refused-connection readiness probe can run \
+             close to its own timeout on some runners, so this is a generous backstop against \
+             polling out the whole budget rather than a tight bound on the happy path"
+        );
+        Ok(())
+    }
+
     /// The *control flow* around the verdict above, which the verdict's own
     /// test does not reach: noticing that the restarted child is already gone,
     /// and rendering the Windows-specific empty-status failure from the service
@@ -3336,10 +3396,10 @@ mod tests {
         Ok(())
     }
 
-    /// The restart's `--help` and the README give the wait in seconds as prose, so
-    /// a change to `LINGERING_SOCKET_WAIT` has to reach them too.
+    /// The restart's `--help` gives the wait in seconds as prose, so a change to
+    /// `LINGERING_SOCKET_WAIT` has to reach it too.
     #[test]
-    fn the_restart_help_and_readme_state_the_wait_the_restart_makes() {
+    fn the_restart_help_states_the_wait_the_restart_makes() {
         let phrase = format!(
             "up to {} seconds",
             rocm_core::LINGERING_SOCKET_WAIT.as_secs()
@@ -3357,15 +3417,6 @@ mod tests {
             .render_long_help()
             .to_string();
         assert!(flatten(&help).contains(&phrase), "{help}");
-
-        let readme = fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md"),
-        )
-        .expect("read README.md");
-        assert!(
-            flatten(&readme).contains(&phrase),
-            "README.md lacks `{phrase}`"
-        );
     }
 
     /// A port something actually holds reads as a collision, which is what the

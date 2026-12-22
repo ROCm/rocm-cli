@@ -4,95 +4,14 @@
 
 //! Engine/runtime selection and HTTP readiness polling: deciding which
 //! runtime (or TheRock env) a `serve`/`engines install` invocation resolves
-//! to (`EngineSelection`, `resolve_engine_selection`,
-//! `validate_engine_selection_runtime`, `single_ready_runtime_key`,
-//! `resolve_runtime_selector_to_exact_key`), small argv-building helpers used
-//! when relaunching a managed engine (`engine_recipe_json_arg`,
-//! `parse_engine_recipe_json_arg`,
-//! `daemon_run_argv`, `managed_service_launcher_path`), the `ROCM_CLI_*`
-//! environment variables every managed child inherits
-//! (`app_path_env_var_values`/`app_path_env_var_refs`, over
-//! [`AppPaths::env_vars`]; a command gets them from `AppPaths::apply_env`, and a `rocm`
-//! child also gets the folders' sources from `rocm_child_app_path_env`), and polling a freshly launched service until it can
-//! actually answer inference requests
-//! (`wait_for_service_http_ready_with_progress`,
-//! `service_http_readiness_paths`, `http_get_local_service`,
-//! `http_post_local_service_json`, `service_http_readiness_response_ready`,
-//! `lemonade_health_ready_for_model`, `model_list_ready_for_model`,
-//! `service_model_gpu_ready`, `service_model_reports_gpu_backend`,
-//! `service_model_names_match`).
+//! to, the `ROCM_CLI_*` environment variables a managed child inherits, and
+//! polling a freshly launched service until it can actually answer inference
+//! requests.
 //!
-//! Mechanically relocated from `main.rs` with no behavior change (the
-//! `relocation` class in `docs/architecture.md`). The cluster ended where the
-//! file's single shared `#[cfg(test)] mod tests` block starts: the function
-//! immediately after it in the original file, `treat_as_natural_language`, is
-//! dispatch-adjacent natural-language-invocation routing that stays in
-//! `main.rs` on purpose — it is not part of this module and is not touched by
-//! this change. Behavior here has changed since the move: a Lemonade router
-//! entry served on Vulkan now counts as ready (`service_model_gpu_ready`), not
-//! only one served on ROCm.
-//!
-//! One item physically interleaved in this span in `main.rs` stayed there
-//! instead of moving: `const fn status_for_readiness` sits between
-//! `wait_for_service_http_ready_with_progress` and
-//! `service_http_readiness_paths`, but it already had callers outside this
-//! cluster — `service_control.rs`'s `record_restart_readiness` (which
-//! `restart_internal_managed_service_with` calls) and `service_launch.rs`,
-//! which reaches it unqualified via `use crate::{...};` — so it stays a shared
-//! crate-root function. Within this module only the retained tests below call
-//! it, via `use crate::status_for_readiness;`.
-//!
-//! `EngineSelection` is not named in isolation anywhere in `main.rs`'s
-//! dispatch/call-site re-import contract, but it is this cluster's own type —
-//! returned by `resolve_engine_selection`/`validate_engine_selection_runtime`
-//! and read nowhere else — so it moves with the functions that produce it,
-//! the same way `ServeEngineSelection` stayed with `select_serve_engine`
-//! when both moved to `serve_engine_select.rs`.
-//!
-//! `resolve_engine_selection` and `validate_engine_selection_runtime` are
-//! `pub(crate)`, read from `engines_cmd.rs` and `serve_cmd.rs` (neither is
-//! called from `main.rs` itself outside its own now-relocated tests);
-//! `EngineSelection`, and its fields, are `pub(crate)` too, since those two
-//! callers read `.runtime_id`/`.env_id`/`.source` directly off the value
-//! `resolve_engine_selection`/`validate_engine_selection_runtime` return.
-//! `resolve_runtime_selector_to_exact_key` is also `pub(crate)`: `engines_cmd.rs`
-//! calls it in production, and `runtimes_cmd.rs`'s own test module calls it
-//! directly too. `single_ready_runtime_key` is called only from
-//! `validate_engine_selection_runtime` in this same module and stays private;
-//! it does not decide which runtime counts as "the one ready runtime" itself,
-//! it asks `runtime_adopt::select_single_ready_runtime`, the rule
-//! `rocm comfyui install` shares.
-//! `engine_recipe_json_arg` is `pub(crate)`, read from `engine_ipc.rs`'s
-//! `engine_request`; `parse_engine_recipe_json_arg` is `pub(crate)`, read
-//! from `main.rs`'s `dispatch()` and `service_control.rs`'s `restart_child_argv`.
-//! `rocm_child_app_path_env` is `pub(crate)`, read from `chat/mcp_bridge.rs`;
-//! `app_path_env_var_values`/
-//! `app_path_env_var_refs` are `pub(crate)`, read from `service_launch.rs`
-//! and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `daemon_run_argv` is `pub(crate)`, read from `main.rs`'s `dispatch()`;
-//! `managed_service_launcher_path` is `pub(crate)`, read from
-//! `service_launch.rs` and `service_control.rs`'s `restart_internal_managed_service_with`.
-//! `wait_for_service_http_ready_with_progress` is `pub(crate)`, read from
-//! `service_launch.rs` and from `service_control.rs`'s
-//! `restart_internal_managed_service_with` — the latter for its per-tick hook
-//! rather than for progress, so a stop landing inside the readiness wait is
-//! seen (ROCMAI-541). `service_http_lists_model` and
-//! `service_http_inference_answers`, the two halves of its readiness probe, are
-//! `pub(crate)`, read from `serve_progress.rs`'s `wait_for_serve_startup`. `http_post_local_service_json`
-//! is `pub(crate)`, read from `service_control.rs`'s `unload_lemonade_service_model`.
-//! `service_model_names_match` is `pub(crate)`, read from `chat/turn.rs`.
-//! `service_http_readiness_paths`, `http_get_local_service`,
-//! `service_http_readiness_response_ready`, `lemonade_health_ready_for_model`,
-//! `model_list_ready_for_model`, `service_model_gpu_ready`, and
-//! `service_model_reports_gpu_backend` have no callers outside this module
-//! and stay private.
-//!
-//! The cluster's regression tests live in this module's own `mod tests`,
-//! reaching the shared `test_app_paths` fixture (needed by the
-//! `app_path_env_*` tests) through `crate::tests::test_app_paths` the same
-//! way other mechanically relocated modules reach shared fixtures, and
-//! `status_for_readiness` (needed by the readiness-wait tests) through
-//! `crate::status_for_readiness`, since it stays at the crate root per above.
+//! `single_ready_runtime_key` asks `runtime_adopt.rs`'s
+//! `select_single_ready_runtime`, which owns the rule for which runtime counts as
+//! "the one ready runtime". `status_for_readiness`, which turns the wait's result
+//! into a status word, lives in `main.rs`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -340,11 +259,50 @@ pub(crate) fn rocm_child_app_path_env(paths: &AppPaths) -> Vec<(&'static str, Os
 /// model without answering one is [`EndpointReadiness::Listing`], and the best
 /// result seen before `timeout` is what gets returned.
 ///
-/// Polls until `timeout` elapses, invoking `on_tick(elapsed)` once per iteration
-/// so a caller can animate a spinner. Engine-neutral: `service_http_readiness_paths`
-/// maps each engine to the right listing path. `endpoint_api_key` is sent as a
-/// bearer token so both the listing check and the inference probe still succeed
-/// against a public endpoint that requires authentication.
+/// Polls until `timeout` elapses or `still_alive` reports the engine gone,
+/// invoking `on_tick(elapsed)` once per iteration that keeps polling — the
+/// iteration that ends the wait early because `still_alive` turned false
+/// returns before calling `on_tick` for it, so a caller does not get a tick
+/// for an iteration it never animates past. Engine-neutral:
+/// `service_http_readiness_paths` maps each engine to the right listing path.
+/// `endpoint_api_key` is sent as a bearer token so both the listing check and
+/// the inference probe still succeed against a public endpoint that requires
+/// authentication.
+///
+/// `still_alive` is sampled once per poll, after the HTTP probe and before the
+/// 250ms sleep (ROCMAI-482). Without it, an engine that exited after its
+/// caller's own post-spawn startup check — 200ms on Unix, the Windows
+/// startup-window watch `ROCMAI-675` added — was still polled over HTTP for
+/// whatever was left of `timeout`, up to the full 45s readiness budget on both
+/// the initial launch and a restart: `on_tick` fires, the socket just refuses
+/// the connection, and nothing says *why*. Ending the poll here as soon as
+/// `still_alive` turns false hands that back to the caller a timeout sooner;
+/// it decides nothing about why the engine died, and deliberately returns
+/// `best` rather than a dedicated "dead" variant, because every caller already
+/// re-checks liveness itself once this returns (`service_still_live` on the
+/// launch path, `ManagedChildLiveness::is_running` on the restart path) to
+/// settle the crash-vs-stop verdict, the same way it does when this returns at
+/// `timeout` instead.
+///
+/// Skipping `on_tick` on that same exiting iteration also skips one sample of
+/// the restart path's `StopWatch` (`service_control.rs`'s
+/// `restart_internal_managed_service_with`) and of the launch path's own
+/// per-tick stop watch. The sample that is skipped was only ever a narrowing
+/// of an already-narrow window, never a closure of it (see `StopWatch`'s own
+/// doc comment): the restart path's `record_restart_readiness` makes a final,
+/// independent check after this returns, through
+/// `managed_service_stop_was_requested`, and the launch (`--wait`) path's
+/// `died_during_wait` reaches the same evidence through
+/// `settle_exited_service`'s `record_shows_stop_was_requested` before
+/// `finalize_managed_launch_readiness` is ever reached — that function backs
+/// the *non*-`--wait` background launch instead, which polls through
+/// `serve_progress::wait_for_serve_startup`, not this function, so it has no
+/// tick of this function's to lose in the first place. Either way the read is
+/// `ManagedServiceRecord::settled_stop_unix_ms` straight from disk — a durable
+/// field a confirmed stop *moves* its evidence into rather than dropping. So a
+/// stop confirmed on exactly the skipped tick is still caught by that final
+/// check, not lost.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_for_service_http_ready_with_progress(
     engine: &str,
     host: &str,
@@ -353,6 +311,7 @@ pub(crate) fn wait_for_service_http_ready_with_progress(
     endpoint_api_key: Option<&str>,
     timeout: Duration,
     on_tick: &mut dyn FnMut(Duration),
+    still_alive: &mut dyn FnMut() -> bool,
 ) -> EndpointReadiness {
     let start = std::time::Instant::now();
     let mut best = EndpointReadiness::Unreachable;
@@ -363,6 +322,10 @@ pub(crate) fn wait_for_service_http_ready_with_progress(
             EndpointReadiness::Serving => return EndpointReadiness::Serving,
             EndpointReadiness::Listing => best = EndpointReadiness::Listing,
             EndpointReadiness::Unreachable => {}
+        }
+        if !still_alive() {
+            // ROCMAI-482: do not poll a dead engine for the rest of `timeout`.
+            return best;
         }
         on_tick(start.elapsed());
         thread::sleep(Duration::from_millis(250));
@@ -859,6 +822,7 @@ mod tests {
             None,
             Duration::from_millis(600),
             &mut |_elapsed| {},
+            &mut || true,
         );
 
         assert_eq!(
@@ -914,6 +878,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             &mut |_elapsed| {},
+            &mut || true,
         );
 
         assert_eq!(readiness, EndpointReadiness::Serving);
@@ -975,6 +940,7 @@ mod tests {
             None,
             Duration::from_secs(5),
             &mut |_elapsed| {},
+            &mut || true,
         );
 
         assert_eq!(readiness, EndpointReadiness::Serving);
@@ -984,6 +950,145 @@ mod tests {
         );
         // `server`'s accept loop runs forever; dropping the JoinHandle detaches
         // it rather than joining, and the thread dies with the test process.
+        drop(server);
+        Ok(())
+    }
+
+    /// ROCMAI-482: the wait used to have no way to learn the engine was gone,
+    /// so a dead engine was polled over HTTP for the rest of `timeout` — up to
+    /// the full 45s readiness budget both `service_launch::readiness`'s
+    /// `--wait` path and `service_control`'s restart path use in production.
+    /// Nothing listens on the port below, so with the old behavior this test
+    /// would have to sleep out the whole timeout to finish.
+    #[test]
+    fn serve_readiness_wait_ends_as_soon_as_the_engine_is_reported_dead() {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind a throwaway port");
+        let port = listener.local_addr().expect("local_addr").port();
+        // Nothing ever accepts on it: every probe below fails to connect.
+        drop(listener);
+
+        let mut checks = 0_u32;
+        let mut ticks = 0_u32;
+        let started = std::time::Instant::now();
+        let readiness = wait_for_service_http_ready_with_progress(
+            "vllm",
+            "127.0.0.1",
+            port,
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
+            None,
+            Duration::from_secs(45),
+            &mut |_elapsed| ticks += 1,
+            &mut || {
+                checks += 1;
+                // A fixed count, not derived from the wait's own internals:
+                // alive for the first check, reported dead from the second
+                // on, so a regression that stops calling `still_alive` at all
+                // is caught too.
+                checks < 2
+            },
+        );
+
+        assert_eq!(
+            readiness,
+            EndpointReadiness::Unreachable,
+            "an endpoint nothing ever answers reports no readiness"
+        );
+        assert!(
+            checks >= 2,
+            "the liveness check must run at least until it reports the engine dead"
+        );
+        assert_eq!(
+            ticks,
+            checks - 1,
+            "still_alive must be checked before on_tick fires, so the iteration \
+             that reports the engine dead must not tick for it — a regression \
+             moving the check below on_tick would leave ticks == checks"
+        );
+        // The `checks`/`ticks` assertions above already pin the dead-engine
+        // exit deterministically, independent of how long each poll round
+        // happens to take. This is only a backstop against the regression
+        // this test exists to catch in the first place (polling out the
+        // whole budget instead of exiting after the second liveness check):
+        // a refused-connection readiness probe is known to run close to its
+        // own per-path timeout on some runners rather than failing near
+        // instantly, so a tight bound here measures the OS, not the fix.
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a dead engine must end the wait well before the 45s timeout runs \
+             out, not poll it out in full (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    /// ROCMAI-482: combines the two prior regressions. The model is listed
+    /// (readiness reaches `Listing`) before the engine is reported dead, so
+    /// the dead-engine early exit must carry that `Listing` forward as `best`
+    /// rather than collapsing to `Unreachable` — the value `best` happens to
+    /// be initialized to, and the value every dead-engine test above also
+    /// happens to end on, so none of them would notice the early-exit branch
+    /// returning a hardcoded `Unreachable` instead of `best`.
+    #[test]
+    fn serve_readiness_wait_carries_listing_forward_when_a_listing_engine_dies_mid_poll()
+    -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = thread::spawn(move || -> Result<()> {
+            while let Ok((mut stream, _)) = listener.accept() {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buffer = [0_u8; 1024];
+                let Ok(read) = stream.read(&mut buffer) else {
+                    continue;
+                };
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let (status_line, body) = if request.starts_with("POST /v1/chat/completions ") {
+                    ("HTTP/1.1 503 Service Unavailable", r#"{"error":"loading"}"#)
+                } else {
+                    ("HTTP/1.1 200 OK", r#"{"data":[{"id":"Qwen3-0.6B-GGUF"}]}"#)
+                };
+                let _ = write!(
+                    stream,
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            Ok(())
+        });
+
+        let mut checks = 0_u32;
+        let started = std::time::Instant::now();
+        let readiness = wait_for_service_http_ready_with_progress(
+            "vllm",
+            "127.0.0.1",
+            port,
+            &|| "Qwen3-0.6B-GGUF".to_owned(),
+            None,
+            Duration::from_secs(45),
+            &mut |_elapsed| {},
+            &mut || {
+                checks += 1;
+                // Alive long enough for a `Listing` probe to land at least
+                // once before the engine is reported dead.
+                checks < 3
+            },
+        );
+
+        assert_eq!(
+            readiness,
+            EndpointReadiness::Listing,
+            "a model already listed when the engine dies must not be reported \
+             as `Unreachable`"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a dead engine must end the wait almost immediately, not poll out the \
+             45s timeout (took {:?})",
+            started.elapsed()
+        );
         drop(server);
         Ok(())
     }

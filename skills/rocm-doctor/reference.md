@@ -12,6 +12,8 @@ belong to one field.
   object), `rocm fix`
 - Closed catalog — every failure mode, the platforms it applies to, and what
   `rocm fix` does with it
+- A fix the CLI already named — entries no checker scores, because the engine
+  that met the failure prints the id itself
 - Framework routing — what `route_when_no_match` returns
 
 ## CLI commands
@@ -182,7 +184,7 @@ every machine the id applies to:
 `fix.auto_applicable` flag in a diagnosis. An entry whose class is `print-only`
 prints its plan for the user to run.
 
-## Closed catalog (33 failure modes)
+## Closed catalog (34 failure modes)
 
 The OS column is the platform family the CLI scopes an entry to, and WSL2 is a
 family of its own — not a flavour of `linux`. An entry reaches a WSL host only
@@ -229,6 +231,7 @@ when it fires: the CLI's score and the entry's `evidence` decide, so read
 | `fix-24-vllm-gpu-memory-fault` | linux/wsl | vLLM faulted on the GPU while filling its KV cache, as reported for the large default reservation on a unified-memory APU under WSL2. A smaller `--gpu-memory-utilization` is offered as a workaround, which on that APU means below the 0.3 `rocm serve` already applies when no value was chosen; the fault itself lies below vLLM, in the GPU runtime, driver stack or torch build | `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` — enough on its own, but only when the pasted text also identifies vLLM (the word `vllm`, the `EngineCore` process prefix, or `create_kv_cache_views`), since any ROCm program prints it when it faults, or when `rocm diagnose --engine vllm` names the engine, which stands in for that text on this entry as it does on `fix-16-vllm-oom`; `possible device memory fault` and `illegal memory access` are weaker and count together | print-only |
 | `fix-25-apu-unified-memory` | linux | An integrated GPU's share of system memory is capped below what the host meant to give it, by `amdgpu.gttsize` (MiB), by `ttm.pages_limit` (4 KiB pages) or by the BIOS carve-out. The two kernel parameters are in different units, so a `pages_limit` below `gttsize x 256` caps the aperture however large `gttsize` reads | the two parameters on `/proc/cmdline` disagree, or only one is set, or neither is on a machine with an integrated GPU; `amdgpu: SVM mapping failed, exceeds resident system memory limit` in the recent kernel log — the driver's other SVM line, `already allocated by SVM`, is read too but weighted lower, because an address collision with an existing SVM range is a different fault from a refused reservation, so it corroborates and cannot reach a verdict alone. Two qualifications the evidence states rather than hides: a kernel log that could not be read at all (both `journalctl -k` and `dmesg` refused, as under `kernel.dmesg_restrict=1`) is reported as unread, not as clean, so absence there is not evidence; and on a host carrying a discrete AMD GPU as well as the integrated one the evidence says the complaint may have come from the discrete card, because the two parameters are host-wide and the log is matched by text | print-only |
 | `fix-26-mixed-vendor-gpus` | linux/windows | On a machine with an AMD GPU and an NVIDIA GPU, a `CUDA_VISIBLE_DEVICES` list reaches ROCm programs. HIP reads it as its own list of AMD GPUs whenever `HIP_VISIBLE_DEVICES` is unset, so a list written for the NVIDIA GPU picks AMD GPUs by index and an empty one hides them all; vLLM refuses to start when the two variables are both non-empty and differ, which `rocm serve` meets by setting `HIP_VISIBLE_DEVICES` for its vLLM engine. Advice only, unless the pasted error is the failure the setting produces on any machine: vLLM's `Inconsistent GPU visibility env vars` on Linux, or a no-device error under an empty CUDA list. The plan keeps `CUDA_VISIBLE_DEVICES` out of the shell ROCm programs start from | `rocm examine --json` lists an AMD and an NVIDIA GPU (`has_nvidia_gpu`) and `env` holds `CUDA_VISIBLE_DEVICES` (even empty) with no `HIP_VISIBLE_DEVICES`, or, on Linux, both non-empty and different | print-only |
+| `fix-27-llamacpp-backend-crash` | linux/windows/wsl | Lemonade's installed llama.cpp server exits as soon as it is run, so nothing can be served with it. rocm-cli runs the backend with `--version` and `--list-devices` after an install and before a serve, and refuses here rather than letting the failure surface as a readiness timeout minutes later. On Windows an access violation points at `fix-21-msvc-redist-outdated` | a non-zero exit (reported in hex as well as decimal, e.g. `0xC0000005`, or, when a signal killed the backend and left no exit code, as that signal — `signal: 11 (SIGSEGV)`), a hang, or a binary that cannot be started at all, from the backend test run `rocm serve` and `rocm engines install lemonade` print | print-only |
 | `fix-wsl-1-gpu-not-exposed` | wsl | `/dev/dxg` absent, so the distro cannot reach the GPU at all | no `/dev/dxg`; in a container, the device was never passed through | print-only |
 | `fix-wsl-2-dxcore-missing` | wsl | `/usr/lib/wsl/lib` DXCore shims missing, so the runtime cannot reach the host driver | `/usr/lib/wsl/lib/libdxcore.so` missing (or the directory absent entirely) | print-only |
 | `fix-wsl-3-rocdxg-missing` | wsl | ROCDXG, the ROCm-to-DXCore shim the WSL path runs on, is not installed | `librocdxg.so` not found under any ROCm install | print-only |
@@ -240,11 +243,62 @@ when it fires: the CLI's score and the entry's `evidence` decide, so read
 One thing the numbering does not tell you: the `fix-wsl-N` entries are a parallel
 series, not a continuation of the numeric one, because they answer for a
 different platform family. The numeric series itself runs `fix-1` through
-`fix-19`, then `fix-21` through `fix-26`. The ids are stable handles rather than positions, so
+`fix-19`, then `fix-21` through `fix-27`. The ids are stable handles rather than positions, so
 the number `fix-20` is simply not used here: slot 20 belongs to
 `info-20-gpu-no-rocm-support`, which is in the table above but under an `info-`
 prefix because it has no fix to offer. A gap is not an error, and a retired
 entry would leave a hole rather than renumber the ones after it.
+
+## A fix the CLI already named
+
+Not every catalog entry is reached through `rocm diagnose`. Some are raised by
+the engine that met the failure, which ends its message with the entry to apply:
+
+No release note gates this section on a version, unlike most text tied to a
+brand-new fix id: the mechanism below only ever activates on a paste that
+already carries an `apply with: rocm fix <fix-id>` line the CLI itself
+produced, which can only exist if the user's own installed CLI already has
+that id in its catalog. The self-gating closes the risk a version note exists
+to prevent -- a user on an older CLI cannot paste a line it never printed.
+
+```
+apply with: rocm fix fix-27-llamacpp-backend-crash
+```
+
+`fix-27-llamacpp-backend-crash` is the one that works this way today. The
+Lemonade backend test run raises it when `rocm serve` or
+`rocm engines install lemonade` finds that the installed llama.cpp server exits
+as soon as it is run. **No `rocm diagnose` checker scores it**, so it never
+appears in `matched[]`, however exactly the refusal is pasted. Usually that
+leaves `has_match` false; where some other entry scores from the host's state,
+`has_match` is true and the match is about something else, which is
+[SKILL.md](SKILL.md) step 2's "no match that plausibly explains it" case. Either
+way the diagnosis is not where this cause comes from: it is already in the text
+the user is holding.
+
+When a paste carries an `apply with: rocm fix <fix-id>` line the CLI printed:
+
+- **Do not route it upstream, and do not ask for an issue.** In particular it is
+  not "a failure of `rocm serve` itself" for this project's tracker: `rocm serve`
+  is reporting a broken backend, which is the job it was given. Filing it sends
+  the user away from a remedy they already have.
+- **Take the `fix_id` from that line** and relay the entry as step 3 relays any
+  other: `rocm fix <fix-id> --dry-run` prints the plan and changes nothing.
+  Consent still gates applying, and the catalog table above still says which
+  platforms the id applies to and what its class is.
+- **Still run `rocm diagnose`** with the pasted text, and relay anything it did
+  establish about the host as step 2's last case does — worth doing anyway, never
+  as the remedy. It is also what tells you the host's platform, which decides
+  whether the Windows-only follow-on below applies.
+- For `fix-27` the plan is print-only on every platform: say so at the start of
+  the reply, as the vLLM section asks for its entries. On Windows an access
+  violation (`0xC0000005`) in the exit code points on to
+  `fix-21-msvc-redist-outdated`, which the entry names and which is print-only
+  too. Do not offer that second step on Linux or WSL, where there is no MSVC
+  runtime to update.
+- A backend that *started* and listed no GPU device is a different refusal, with
+  no fix id in it and nothing here to apply: it points at `rocm examine` and
+  `rocm diagnose`, which is step 1 as written.
 
 ## Framework routing
 

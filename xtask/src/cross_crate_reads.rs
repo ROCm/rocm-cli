@@ -12,12 +12,7 @@
 //! to that rule, so an edit to the file alone would never run the test.
 //! [`widen`] adds the reader crates of every changed file in
 //! [`CROSS_CRATE_READS`], and their dependents, to a selection.
-//! [`affected::select_with_readers`] applies it, and both CI's
-//! `cargo xtask affected` and the pre-push hook ([`crate::prepush`]) select
-//! through that one function, so they share every rule: given the same
-//! changed files, they select the same crates. Their changed files can
-//! differ: CI diffs the pull request against its base, while the hook diffs
-//! the pushed range and runs only for a push that changes a Rust file.
+//! [`affected::select_with_readers`] applies it to a set of changed files.
 
 use std::collections::BTreeSet;
 
@@ -52,11 +47,7 @@ use crate::affected::{self, Graph, Selection};
 /// - `README.md`, `docs/`, `skills/`: `rocm`'s `advised_commands` test checks
 ///   every `rocm ...` command shown there, `rocm` compiles in the assistant
 ///   skill, and xtask's tests read the pinned release key under `docs/keys` and
-///   other docs (`docs/nightly-on-the-queue.md`, `docs/testing.md`, ...).
-///   `rocm-core` reads `README.md` too: `the_readme_spells_the_probe_cap_as_the_constant_sets_it`
-///   holds the quantization cap the README prints to `MAX_PROBED_QUANTIZATIONS`,
-///   so editing that sentence alone has to run this crate's tests or the pin is
-///   a figure nothing checks.
+///   other docs (`docs/testing.md`, ...).
 /// - `skills/rocm-doctor/`: the e2e crate's `skill_reference` test (a plain
 ///   test target) parses the skill's catalog table. CI runs it in the `test`
 ///   job's `cargo nextest` over this selection and in the `windows-debug`
@@ -82,7 +73,7 @@ use crate::affected::{self, Graph, Selection};
 ///   e2e crate's rows carry.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
-    ("README.md", &["rocm", "rocm-core", "xtask"]),
+    ("README.md", &["rocm", "xtask"]),
     ("docs/", &["rocm", "xtask"]),
     ("skills/", &["rocm", "xtask"]),
     ("skills/rocm-doctor/", &["e2e-cucumber"]),
@@ -219,12 +210,14 @@ mod tests {
             assert!(names.contains("rocm"), "{path}: {names:?}");
             assert!(names.contains("xtask"), "{path}: {names:?}");
         }
-        // Only the README reaches `rocm-core`, and only because one of its
-        // tests holds a figure the README prints. `docs/` and `skills/` have no
-        // such reader, and must not pull the crate in with them -- that is the
-        // difference between a selection and a catch-all.
-        assert!(selected_names(&["README.md"]).contains("rocm-core"));
-        for path in ["docs/testing.md", "skills/rocm-cli-assistant/SKILL.md"] {
+        // No `rocm-core` test reads any of these, so none of them may pull the
+        // crate in -- that is the difference between a selection and a
+        // catch-all.
+        for path in [
+            "README.md",
+            "docs/testing.md",
+            "skills/rocm-cli-assistant/SKILL.md",
+        ] {
             let names = selected_names(&[path]);
             assert!(!names.contains("rocm-core"), "{path}: {names:?}");
         }
@@ -396,6 +389,9 @@ mod tests {
     /// the first byte of what it matched, so a call shown in a doc comment
     /// (`repo_root().join("...")`) or held in a test fixture string is not
     /// taken for a read.
+    ///
+    /// It lexes the whole file, so a scanner builds it only after finding its
+    /// needle in the text: most files hold none of them.
     fn code_mask(text: &str) -> Vec<bool> {
         let stripped = crate::rust_source::strip_literals_and_comments(text);
         // The stripper writes one character for every character it reads.
@@ -410,12 +406,15 @@ mod tests {
     /// Repo-relative targets of the `include_str!`/`include_bytes!` literals in
     /// the file `file_rel`.
     fn include_targets(file_rel: &str, text: &str) -> Vec<String> {
+        let needles = ["include_str!(", "include_bytes!("];
+        if !needles.iter().any(|needle| text.contains(needle)) {
+            return Vec::new();
+        }
         let dir = file_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
         let code = code_mask(text);
         let mut targets = Vec::new();
-        for macro_name in ["include_str", "include_bytes"] {
-            let needle = format!("{macro_name}!(");
-            for (at, _) in text.match_indices(&needle) {
+        for needle in needles {
+            for (at, _) in text.match_indices(needle) {
                 if !code[at] {
                     continue;
                 }
@@ -438,6 +437,9 @@ mod tests {
     /// which [`checkout_scratch_problem`] rejects.
     fn manifest_reads(text: &str) -> Vec<Read> {
         let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        if !text.contains(&needle) {
+            return Vec::new();
+        }
         let bytes = text.as_bytes();
         let code = code_mask(text);
         let mut reads = Vec::new();
@@ -499,6 +501,9 @@ mod tests {
     /// call. A path joined later, or built at run time, is not seen.
     fn root_join_targets(text: &str) -> Vec<String> {
         let needle = "repo_root()";
+        if !text.contains(needle) {
+            return Vec::new();
+        }
         let code = code_mask(text);
         let mut targets = Vec::new();
         for (at, _) in text.match_indices(needle) {
