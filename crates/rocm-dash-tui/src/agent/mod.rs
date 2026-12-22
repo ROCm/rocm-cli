@@ -38,21 +38,12 @@ mod snapshot;
 mod tools;
 
 pub use clients::{
-    AnthropicAgentClient, ChatGptAgentClient, MockAgentClient, RigAgentClient, annotate_reply,
-    build_messages,
+    AnthropicAgentClient, ChatGptAgentClient, MockAgentClient, RigAgentClient, build_messages,
 };
 pub use snapshot::{
     bench_summary_json, gpu_status_json, list_instances_json, tokens_per_watt_json,
 };
-pub use tools::{
-    AutomationsRocmTool, BenchSummaryTool, BridgeSnapshotRocmTool, DoctorRocmTool, EnginesRocmTool,
-    ExamineRocmTool, GpuSnapshotRocmTool, GpuStatusArgs, GpuStatusTool, InstallEngineRocmTool,
-    InstallSdkDryRunRocmTool, InstallSdkRocmTool, LaunchServerRocmTool, ListInstancesTool,
-    NaturalLanguagePlanRocmTool, NoArgs, PathExistsRocmTool, PortStatusRocmTool,
-    ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES, RocmCommandRocmTool, ServiceLogsRocmTool,
-    ServicesRocmTool, StopServerRocmTool, TELEMETRY_TOOL_NAMES, TokensPerWattTool, ToolError,
-    UpdateCheckRocmTool, WatcherDisableRocmTool, WatcherEnableRocmTool,
-};
+pub use tools::{ROCM_MUTATING_TOOL_NAMES, ROCM_READ_TOOL_NAMES, TELEMETRY_TOOL_NAMES};
 
 /// Default one-shot request budget. A hung backend becomes a timeout error
 /// turn, never a frozen pane.
