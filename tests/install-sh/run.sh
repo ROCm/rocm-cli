@@ -262,6 +262,66 @@ if [ "${FAILURES}" -eq 0 ]; then
   pass "bash login shell also configures fish"
 fi
 
+# What the installer says it wrote, said together with what is on disk.
+bash_manifest="${bash_home}/.local/bin/.rocm-cli-manifest"
+assert_log_contains "${WORK}/bash-fish.log" "install manifest: ${bash_manifest}" "installer did not list the install manifest"
+[ -f "${bash_manifest}" ] || fail "the listed install manifest is not on disk"
+assert_log_contains "${WORK}/bash-fish.log" "install record of these edits: ${record}" "installer did not name the record of its shell edits"
+assert_log_contains "${WORK}/bash-fish.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the key you supplied" "installer did not name the archive it verified"
+assert_log_contains "${WORK}/bash-fish.log" "against the key you supplied" "installer did not say a supplied key was used"
+assert_log_lacks "${WORK}/bash-fish.log" "pinned release key" "a supplied key was reported as the pinned release key"
+assert_log_contains "${WORK}/bash-fish.log" "ROCm CLI keeps runtimes, engines, logs and caches in its data and cache folders (default: ~/.rocm)" "installer did not say where ROCm CLI keeps its files"
+if [ "${FAILURES}" -eq 0 ]; then
+  pass "installer lists its records and says what was verified"
+fi
+
+# A key given inline is still a key the user supplied.
+pem_home="${WORK}/homes/bash-pem"
+install_case "${WORK}/bash-pem.log" "${pem_home}" /bin/bash "${BASE_PATH}" 1 \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PATH= \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PEM="$(cat "${WORK}/public.pem")"
+assert_log_contains "${WORK}/bash-pem.log" "against the key you supplied" "an inline key was not reported as supplied"
+assert_log_lacks "${WORK}/bash-pem.log" "pinned release key" "an inline key was reported as the pinned release key"
+
+# The line names the archive that was given, not the one the installer would
+# have downloaded.
+CUSTOM_ARCHIVE="${WORK}/my-custom-build.tar.gz"
+cp "${ARCHIVE}" "${CUSTOM_ARCHIVE}"
+cp "${ARCHIVE}.sha256" "${CUSTOM_ARCHIVE}.sha256"
+cp "${ARCHIVE}.sig" "${CUSTOM_ARCHIVE}.sig"
+custom_home="${WORK}/homes/custom-archive"
+install_case "${WORK}/custom-archive.log" "${custom_home}" /bin/bash "${BASE_PATH}" 0 \
+  ROCM_CLI_ARCHIVE="${CUSTOM_ARCHIVE}"
+assert_log_contains "${WORK}/custom-archive.log" "signature verified: my-custom-build.tar.gz against the key you supplied" "the signature line did not name the archive that was given"
+
+# A copy of the installer that pins this test's key as the release key: the
+# one branch a real release install takes, and the only one a key the user
+# supplied cannot reach. The pinned slots are readonly in the real installer,
+# so the copy replaces the assignment, as install.ps1's fixture does.
+PINNED_INSTALLER="${WORK}/install-pinned.sh"
+awk -v keyfile="${WORK}/public.pem" '
+  /^PINNED_RELEASE_PUBLIC_KEY_CURRENT="-----BEGIN/ {
+    printf "PINNED_RELEASE_PUBLIC_KEY_CURRENT=\""
+    sep = ""
+    while ((getline line < keyfile) > 0) { printf "%s%s", sep, line; sep = "\n" }
+    print "\""
+    skipping = 1
+    next
+  }
+  skipping { if ($0 ~ /-----END PUBLIC KEY-----"$/) { skipping = 0 } ; next }
+  { print }
+' "${INSTALLER}" > "${PINNED_INSTALLER}"
+if ! grep -F -q -- "$(sed -n 2p "${WORK}/public.pem")" "${PINNED_INSTALLER}"; then
+  fail "the pinned-key copy of the installer does not hold the test key"
+fi
+saved_installer="${INSTALLER}"
+INSTALLER="${PINNED_INSTALLER}"
+install_case "${WORK}/pinned.log" "${WORK}/homes/pinned" /bin/bash "${BASE_PATH}" 0 \
+  ROCM_CLI_SIGNING_PUBLIC_KEY_PATH=
+INSTALLER="${saved_installer}"
+assert_log_contains "${WORK}/pinned.log" "signature verified: rocm-cli-linux-amd64.tar.gz against the pinned release key" "an install with no key supplied did not report the pinned release key"
+assert_log_lacks "${WORK}/pinned.log" "the key you supplied" "a pinned install was reported as a supplied key"
+
 # A second install must not append another marked block or another record line.
 install_case "${WORK}/bash-fish-again.log" "${bash_home}" /bin/bash "${FISH_PATH}" 1
 assert_eq "bash marker count after reinstall" "$(marker_count "${bash_profile}")" 1
@@ -271,6 +331,9 @@ assert_eq "recorded fish profile lines" "$(grep -F -c "profile ${fish_profile}" 
 assert_eq "recorded completions lines" "$(grep -F -c "completions ${fish_completions}" "${record}" || true)" 1
 assert_eq "completions file after reinstall" "$(cat "${fish_completions}")" "$(installed_completions "${bash_home}")"
 assert_log_contains "${WORK}/bash-fish-again.log" "fish shell profile already configured:" "reinstall did not report the existing fish profile"
+# The record is still there from the first install, but this run added to it
+# nothing, so it is not named as this run's edit.
+assert_log_lacks "${WORK}/bash-fish-again.log" "install record of these edits" "a reinstall that made no edit named the record of edits"
 if [ "${FAILURES}" -eq 0 ]; then
   pass "reinstall does not duplicate the fish block"
 fi
@@ -369,6 +432,9 @@ install_case "${WORK}/skip.log" "${skip_home}" /bin/bash "${FISH_PATH}" 0
 assert_absent_file "${skip_home}/.bashrc" "shell update opt-out still wrote bashrc"
 assert_absent_file "${skip_home}/.config/fish/config.fish" "shell update opt-out still wrote fish config"
 assert_absent_file "${skip_home}/.config/fish/completions/rocm.fish" "shell update opt-out still wrote fish completions"
+# No edit, no record to name.
+assert_absent_file "${skip_home}/.local/bin/.rocm-cli-path-edit" "shell update opt-out still wrote an edit record"
+assert_log_lacks "${WORK}/skip.log" "install record of these edits" "opt-out named a record of shell edits that was never written"
 assert_log_contains "${WORK}/skip.log" "shell profile update skipped" "opt-out did not report the skip"
 if [ "${FAILURES}" -eq 0 ]; then
   pass "shell profile opt-out leaves fish unconfigured"
