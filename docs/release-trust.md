@@ -329,11 +329,16 @@ ROCM_CLI_METADATA_PUBLIC_KEY_PEM
 ROCM_CLI_REQUIRE_METADATA_SIGNATURE
 ```
 
-When verification is active, rocm-cli fetches `<metadata-url>.sig`, verifies the
-cached body with `openssl dgst -sha256 -verify`, and records verification
-details in the cache metadata. If `ROCM_CLI_REQUIRE_METADATA_SIGNATURE=1` is set
-without a public key, or if the sidecar signature is missing or invalid, the
-metadata fetch fails and does not use unsigned data.
+When verification is active, rocm-cli fetches `<metadata-url>.sig` and checks
+the downloaded body against it before caching it, re-checks the cached body and
+signature when the server answers `304 Not Modified`, and records verification
+details in the cache metadata. The check is RSASSA-PKCS#1 v1.5 over SHA-256 done
+in Rust by [crypto.rs](../crates/rocm-core/src/crypto.rs)'s
+`verify_rsa_pkcs1_sha256_signature`, with no `openssl` process: it accepts the
+signatures `openssl dgst -sha256 -sign` produces, but rocm-cli does not need
+`openssl` installed to verify them. If `ROCM_CLI_REQUIRE_METADATA_SIGNATURE=1`
+is set without a public key, or if the sidecar signature is missing or invalid,
+the metadata fetch fails and does not use unsigned data.
 
 Developer tests cover this path with generated local RSA keys and tampered
 payload rejection:
@@ -352,10 +357,13 @@ ROCM_CLI_MODEL_RECIPE_INDEX_PUBLIC_KEY_PATH
 ROCM_CLI_REQUIRE_MODEL_RECIPE_SIGNATURE
 ```
 
-If `ROCM_CLI_MODEL_RECIPE_INDEX_PATH` is set, rocm-cli verifies the index with
-`openssl dgst -sha256 -verify` before using it. The default signature path is
-`<index>.sig`. If verification fails, model recipe loading fails loudly instead
-of using the built-in registry for a configured-but-invalid external index.
+If `ROCM_CLI_MODEL_RECIPE_INDEX_PATH` is set, rocm-cli verifies the index before
+using it, with the same in-process verifier
+([model_catalog.rs](../crates/rocm-core/src/model_catalog.rs)'s
+`verify_model_recipe_index_signature`) and no `openssl` process. The default
+signature path is `<index>.sig`. If verification fails, model recipe loading
+fails loudly instead of using the built-in registry for a configured-but-invalid
+external index.
 Without an external index, rocm-cli uses the built-in offline recipe registry.
 
 Developer tests cover signed-index loading with generated local RSA keys and
