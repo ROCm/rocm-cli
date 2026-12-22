@@ -4444,6 +4444,7 @@ jobs:
     const HOST_BASELINE: &str = ".github/scripts/host-baseline.sh";
 
     /// That script's source.
+    #[cfg(unix)]
     fn shared_preflight_script() -> String {
         let p = repo_root().join(SHARED_PREFLIGHT);
         std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
@@ -12758,8 +12759,9 @@ permissions:
                 "the gate must only run when {needed}"
             );
         }
-        // A push or a dispatch from a branch of this repository runs it too, never
-        // from a tag, and a dispatch only when it selects the lane.
+        // The job block names a push, a dispatch, a branch ref type and the
+        // dispatch's platform choice. This checks that each is present anywhere in
+        // the block, not which arm of the `if` it sits in.
         for needed in [
             "github.event_name == 'push'",
             "github.event_name == 'workflow_dispatch'",
@@ -12768,7 +12770,7 @@ permissions:
         ] {
             assert!(
                 gate.contains(needed),
-                "the gate must also run when {needed}"
+                "the gate's job block must name {needed}"
             );
         }
         assert!(
