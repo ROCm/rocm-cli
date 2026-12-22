@@ -315,7 +315,6 @@ fn recipe_engine_gfx_unsupported(
         })
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_model_registry_text_with_context_and_host(
     _paths: Option<&AppPaths>,
     gpu_memory: Option<ListingGpuMemory>,
@@ -610,7 +609,6 @@ fn model_catalog_header(registry: &ModelRecipeRegistry) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn append_model_recipe_registry_source(output: &mut String, registry: &ModelRecipeRegistry) {
     match &registry.source {
         ModelRecipeRegistrySource::BuiltIn => {
@@ -635,7 +633,6 @@ fn append_model_recipe_registry_source(output: &mut String, registry: &ModelReci
     }
 }
 
-#[allow(dead_code)]
 fn append_model_recipe_metadata_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -657,7 +654,6 @@ fn append_model_recipe_metadata_lines(
     append_model_artifact_lines(output, recipe, paths);
 }
 
-#[allow(dead_code)]
 fn append_model_engine_recipe_settings_lines(output: &mut String, recipe: &ModelRecipeRecord) {
     if recipe.engine_recipes.is_empty() {
         let _ = writeln!(output, "      engine_recipes: <none>");
@@ -721,7 +717,6 @@ fn append_model_engine_recipe_settings_lines(output: &mut String, recipe: &Model
     }
 }
 
-#[allow(dead_code)]
 fn format_list_or_none(values: &[String]) -> String {
     if values.is_empty() {
         "<none>".to_owned()
@@ -730,7 +725,6 @@ fn format_list_or_none(values: &[String]) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn format_string_map_or_none(values: &BTreeMap<String, String>) -> String {
     if values.is_empty() {
         "<none>".to_owned()
@@ -743,7 +737,6 @@ fn format_string_map_or_none(values: &BTreeMap<String, String>) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn append_model_artifact_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -856,7 +849,6 @@ fn artifact_source_policy_label(policy: &str) -> &str {
     }
 }
 
-#[allow(dead_code)]
 fn append_model_host_ram_fit_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -910,7 +902,6 @@ fn append_model_host_ram_fit_lines(
     }
 }
 
-#[allow(dead_code)]
 fn append_model_fit_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -1052,7 +1043,6 @@ fn append_model_fit_lines(
     }
 }
 
-#[allow(dead_code)]
 fn append_manual_alternative_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -1083,7 +1073,6 @@ fn append_manual_alternative_lines(
 /// predicate and the wording: `/model` asks only whether the VRAM minimum is
 /// met, while `diagnose --model` asks the whole readiness question, and each is
 /// right for its own report.
-#[allow(dead_code)]
 fn manual_alternative_recommendations(
     recipe: &ModelRecipeRecord,
     gpu_memory_gib: Option<f64>,
@@ -1122,7 +1111,6 @@ fn manual_alternative_recommendations(
     .collect()
 }
 
-#[allow(dead_code)]
 fn recipe_is_manual_fit(recipe: &ModelRecipeRecord, gpu_memory_gib: Option<f64>) -> bool {
     match recipe.min_gpu_mem_gb {
         None => true,
@@ -1137,7 +1125,6 @@ fn once_per_call(probe: impl Fn() -> bool) -> impl Fn() -> bool {
     move || *cached.get_or_init(&probe)
 }
 
-#[allow(dead_code)]
 fn append_model_engine_support_lines(
     output: &mut String,
     recipe: &ModelRecipeRecord,
@@ -1195,7 +1182,6 @@ fn append_model_engine_support_lines(
     );
 }
 
-#[allow(dead_code)]
 const fn model_registry_adapter_availability_note(
     ruled_out: PlatformRuleOut,
 ) -> Option<&'static str> {
@@ -1216,12 +1202,10 @@ const fn model_registry_adapter_availability_note(
 /// One definition, shared with `rocm diagnose --model`: a model named in a
 /// suggestion has to be a string the user can paste back into `rocm serve`, and
 /// two answers to "what do I call this recipe" is one too many.
-#[allow(dead_code)]
 fn recipe_display_ref(recipe: &ModelRecipeRecord) -> &str {
     rocm_core::model_readiness::recipe_display_ref(recipe)
 }
 
-#[allow(dead_code)]
 fn preferred_engine_action_target(
     recipe: &ModelRecipeRecord,
     host_gpu: &std::cell::OnceCell<rocm_core::HostGpuSummary>,
@@ -1240,7 +1224,6 @@ fn preferred_engine_action_target(
     crate::serve_engine_select::select_serve_engine(None, None, Some(recipe), Some(host)).engine
 }
 
-#[allow(dead_code)]
 fn model_registry_reason(reason: String) -> String {
     reason
         .replace(
