@@ -4232,9 +4232,16 @@ async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
 
 #[when("the user inspects that machine in machine-readable form and the time it takes is measured")]
 async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
+    // Off the executor: the scenarios using this step wait out a probe's limit
+    // (8 s each, 16 s for `examine-123`), and a synchronous wait would stop every
+    // other concurrent scenario for that long (see
+    // `run_rocm_with_scenario_env_off_executor`). The clock runs across the await.
     let started = std::time::Instant::now();
-    let (stdout, stderr, rc) =
-        crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &["examine", "--framework", "skip", "--json"],
+    )
+    .await;
     world.cli_elapsed = Some(started.elapsed());
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
