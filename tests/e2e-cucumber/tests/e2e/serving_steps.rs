@@ -266,6 +266,22 @@ async fn service_evidence(
     }
 }
 
+/// Fail the step with `what`, followed by [`service_evidence`] (the service log,
+/// its archive, the router's health and the host state), for a request to the
+/// served model that failed in a way the step itself could not explain.
+///
+/// Takes the world's two inputs by value for the reason
+/// [`crate::chat_failure_report`] does: the world is not `Sync`, so it cannot be
+/// held across the await.
+async fn fail_with_service_evidence(
+    endpoint: Option<String>,
+    inputs: (std::path::PathBuf, String),
+    what: String,
+) -> ! {
+    let service = service_evidence(endpoint, inputs).await;
+    panic!("{what}\n{service}");
+}
+
 /// Launch a managed serve and wait until the endpoint really serves it, failing
 /// with the full evidence bundle if it does not.
 ///
@@ -697,15 +713,7 @@ fn serve_target_tuple(engine: &str) -> (&'static str, &'static str, &'static str
 
 /// The model the default-engine (no `--engine`) serve step should request.
 ///
-/// This is deliberately NOT `host_serve_target` — that step passes no `--engine`,
-/// so the CLI resolves the engine from the model's own `preferred_engines`, and
-/// the model choice therefore determines WHICH engine runs. The default-engine
-/// xfail matrix depends on that resolution: on an Instinct host the request must
-/// resolve to a GGUF recipe on lemonade (EAI-7052 — see expectations.toml), NOT
-/// to vLLM. So this stays lemonade-preferred on every host; the smaller model
-/// used by vLLM applies only to the explicit-engine path. The model hangs at load
-/// on Instinct (EAI-7052, xfail) so its size is irrelevant to
-/// wall-clock here — behaviour preservation is what matters.
+/// This is deliberately NOT `host_serve_target`.
 fn default_engine_serve_target() -> &'static str {
     if e2e_cucumber::capability::host_capability().effective_serve_engine == "lemonade" {
         "Qwen3-0.6B-GGUF"
@@ -1996,33 +2004,49 @@ async fn setup_model_detected(world: &mut E2eWorld) {
 /// repeating the literal.
 const SHORT_NAME_UNDER_TEST: &str = "qwen2.5";
 
-#[when("the user serves a model using its short name")]
-async fn user_serves_short_name(world: &mut E2eWorld) {
-    let engine = "vllm";
-    let (stdout, stderr, rc) =
-        crate::run_rocm(world, &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine]);
-    // stderr and the exit code ride along so a run that stopped on a refusal reads
-    // as one in the Then step, instead of as "the name was not expanded".
-    world.serve_runs = Some(vec![ServeRun {
+/// Run `rocm serve <SHORT_NAME_UNDER_TEST> --engine <engine>` and keep all of what
+/// it produced: stderr and the exit code ride along so a run that stopped on a
+/// refusal reads as one in the Then step (see `ServeRun::missing_plan_message`),
+/// instead of as "the name was not expanded".
+///
+/// Bounded rather than `run_rocm`: with a runtime in place the serve goes on to
+/// launch a real server after it has printed its plan and then waits for that
+/// server to answer (`start_managed_service` in
+/// apps/rocm/src/service_launch/start.rs, called from apps/rocm/src/serve_cmd.rs),
+/// which takes minutes on a cold start and never ends on a stuck serve, while
+/// `run_rocm` has no deadline. `run_rocm_bounded` (tests/e2e-cucumber/tests/e2e.rs)
+/// kills the child at the budget `serve_cli_budget` gives. The server it launched
+/// is stopped when the scenario ends (`stop_managed_services`, in that same file,
+/// called from `E2eWorld`'s `Drop`).
+fn serve_short_name(world: &E2eWorld, engine: &str) -> ServeRun {
+    let (stdout, stderr, rc) = crate::run_rocm_bounded(
+        world,
+        &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine],
+        e2e_cucumber::serve_log::serve_cli_budget(serve_timeout_for(world)),
+    );
+    ServeRun {
         engine: engine.to_owned(),
         stdout,
         stderr,
         rc,
-    }]);
+    }
+}
+
+#[when("the user serves a model using its short name")]
+async fn user_serves_short_name(world: &mut E2eWorld) {
+    ensure_serve_port_free().await;
+    world.serve_runs = Some(vec![serve_short_name(world, "vllm")]);
 }
 
 #[when("the user serves the same short name with different engines")]
 async fn user_serves_multiple_engines(world: &mut E2eWorld) {
+    // The first serve leaves a real server running, so clear it before the next
+    // launch, the way the other steps that start a server do (`ensure_serve_port_free`
+    // says what a server left on the port and the device does to the next serve).
     let mut runs = Vec::new();
     for engine in ["lemonade", "vllm"] {
-        let (stdout, stderr, rc) =
-            crate::run_rocm(world, &["serve", SHORT_NAME_UNDER_TEST, "--engine", engine]);
-        runs.push(ServeRun {
-            engine: engine.to_owned(),
-            stdout,
-            stderr,
-            rc,
-        });
+        ensure_serve_port_free().await;
+        runs.push(serve_short_name(world, engine));
     }
     world.serve_runs = Some(runs);
 }
@@ -2041,23 +2065,11 @@ async fn user_lists_recommended_models(world: &mut E2eWorld) {
 
 #[when("the user serves a model without specifying an engine")]
 async fn user_serves_default_engine(world: &mut E2eWorld) {
-    // This scenario tests automatic *engine selection* — a platform-agnostic
-    // behaviour. Omit `--engine` so the CLI picks the engine itself (the behaviour
-    // under test), and serve by canonical ID (not the `qwen2.5` alias, which would
-    // also depend on EAI-7219).
+    // Omit `--engine` so the CLI picks the engine itself (the behaviour under
+    // test), and serve by canonical ID (not the `qwen2.5` alias, which would also
+    // depend on EAI-7219).
     //
-    // Selection is RECIPE-driven, not platform-driven: `rocm serve <model>` with
-    // no `--engine` resolves the request to the recipe's preferred model+engine,
-    // which may differ from what was requested (e.g. Qwen2.5-1.5B → a GGUF recipe
-    // on lemonade). So the readiness wait must key on the model the CLI ACTUALLY
-    // resolved (parsed from the serve plan), not the requested one — hardcoding the
-    // requested model made this time out on hosts where the recipe resolved to a
-    // different model, for reasons unrelated to engine selection.
-    //
-    // Uses `default_engine_serve_target` (a lemonade-preferred model), NOT
-    // `host_serve_target`: the model here drives engine resolution, and the xfail
-    // matrix requires this to resolve to lemonade on Instinct (EAI-7052). See that
-    // fn's doc comment.
+    // Uses `default_engine_serve_target`, NOT `host_serve_target`.
     let model = default_engine_serve_target();
     let device_state = ensure_serve_port_free().await;
     let (stdout, stderr, rc) = crate::run_rocm_bounded(
@@ -3648,8 +3660,12 @@ async fn assert_service_lists_anthropic_endpoint(world: &mut E2eWorld) {
         let evidence = missing_anthropic_endpoint_evidence(world);
         // The service log, router health and host state say whether the engine was
         // still there when the listing was read.
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no `anthropic endpoint:` row in `services list`:\n{evidence}"),
+        )
+        .await
     };
     assert!(
         endpoint.starts_with("http://") && !endpoint.contains("/v1"),
@@ -3668,33 +3684,57 @@ async fn assert_service_still_lists_openai_endpoint(world: &mut E2eWorld) {
     );
 }
 
-/// POST `body` to the served model's Anthropic endpoint and return the JSON
-/// reply, whatever its status.
+/// POST `body` to the served model's Anthropic endpoint and record the JSON
+/// reply in the world. A failed exchange or an error envelope fails the step
+/// here, with the service's evidence (see [`fail_with_service_evidence`]).
 async fn post_anthropic_messages(world: &mut E2eWorld, body: serde_json::Value) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no Anthropic endpoint is listed for the served model:\n{evidence}"),
+        )
+        .await
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
-    let reply = tokio::spawn(async move {
-        reqwest::Client::builder()
+    let sent = tokio::spawn(async move {
+        let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
-            .expect("failed to build HTTP client")
+            .map_err(|error| format!("failed to build HTTP client: {error}"))?
             .post(format!("{base}/v1/messages"))
             .header("anthropic-version", "2023-06-01")
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages failed: {error}"))
-            .json::<serde_json::Value>()
-            .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages returned non-JSON: {error}"))
+            .map_err(|error| format!("POST {base}/v1/messages failed: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| {
+            format!("reading the reply from {base}/v1/messages failed: {error}")
+        })?;
+        e2e_cucumber::serve_log::anthropic_reply(status.is_success(), status, &text)
     })
     .await
     .expect("the Anthropic request task panicked");
+    // A failed exchange, or an error envelope for a request every scenario here
+    // expects to succeed, fails the step with the service's own evidence: the
+    // engine's log says whether it was still there, and the assertions further
+    // down only ever saw the reply.
+    let failure = match &sent {
+        Ok(reply) => e2e_cucumber::serve_log::anthropic_error_reply(reply),
+        Err(message) => Some(message.clone()),
+    };
+    if let Some(failure) = failure {
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            failure,
+        )
+        .await;
+    }
+    let reply = sent.expect("a failed exchange was reported above");
     world.anthropic_response = Some(reply);
 }
 
@@ -3826,8 +3866,12 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     let Some(base) = listed else {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no Anthropic endpoint is listed for the served model:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no Anthropic endpoint is listed for the served model:\n{evidence}"),
+        )
+        .await
     };
     let budget = Duration::from_secs(crate::inference_timeout_for(world));
     // Same budget and model name as the non-streaming request above.
@@ -3837,22 +3881,18 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
         "stream": true,
         "messages": [{"role": "user", "content": "Hello"}],
     });
-    let (content_type, events) = tokio::spawn(async move {
+    let sent = tokio::spawn(async move {
         let response = reqwest::Client::builder()
             .timeout(budget)
             .build()
-            .expect("failed to build HTTP client")
+            .map_err(|error| format!("failed to build HTTP client: {error}"))?
             .post(format!("{base}/v1/messages"))
             .header("anthropic-version", "2023-06-01")
             .json(&body)
             .send()
             .await
-            .unwrap_or_else(|error| panic!("POST {base}/v1/messages failed: {error}"));
-        assert!(
-            response.status().is_success(),
-            "streaming request answered HTTP {}",
-            response.status()
-        );
+            .map_err(|error| format!("POST {base}/v1/messages failed: {error}"))?;
+        let status = response.status();
         let content_type = response
             .headers()
             .get("content-type")
@@ -3862,11 +3902,31 @@ async fn user_sends_streaming_anthropic_messages_request(world: &mut E2eWorld) {
         let events = response
             .text()
             .await
-            .unwrap_or_else(|error| panic!("reading the event stream failed: {error}"));
-        (content_type, events)
+            .map_err(|error| format!("reading the event stream failed: {error}"))?;
+        if status.is_success() {
+            Ok((content_type, events))
+        } else {
+            // The body is where the engine says why it refused.
+            Err(e2e_cucumber::serve_log::http_status_failure(
+                "streaming request",
+                status,
+                &events,
+            ))
+        }
     })
     .await
     .expect("the Anthropic streaming request task panicked");
+    let (content_type, events) = match sent {
+        Ok(streamed) => streamed,
+        Err(failure) => {
+            fail_with_service_evidence(
+                world.endpoint.clone(),
+                world.chat_evidence_inputs(),
+                failure,
+            )
+            .await
+        }
+    };
     world.anthropic_stream = Some(format!("content-type: {content_type}\n\n{events}"));
 }
 
@@ -3966,8 +4026,12 @@ async fn assert_both_endpoints_healthy(world: &mut E2eWorld) {
     let listed = listed_anthropic_endpoint(world).await;
     if listed.is_none() {
         let evidence = missing_anthropic_endpoint_evidence(world);
-        let service = service_evidence(world.endpoint.clone(), world.chat_evidence_inputs()).await;
-        panic!("no `anthropic endpoint:` row in `services list`:\n{evidence}\n{service}");
+        fail_with_service_evidence(
+            world.endpoint.clone(),
+            world.chat_evidence_inputs(),
+            format!("no `anthropic endpoint:` row in `services list`:\n{evidence}"),
+        )
+        .await;
     }
     let output = world.cli_output.clone().unwrap_or_default();
     assert!(
@@ -5530,10 +5594,8 @@ async fn assert_services_list_reports_device(world: &mut E2eWorld) {
     //   waited - has one.
     //
     // An earlier revision asserted that a `ready` summary must carry the row.
-    // That is the exact false failure this note describes, and it was invisible
-    // only because serve-07 is xfail'd on lemonade+linux (see the comment on
-    // that scenario in model_serving.feature). What remains asserted is the
-    // half that is a real invariant: the two surfaces read one engine over one
+    // That is the exact false failure this note describes. What remains asserted
+    // is the half that is a real invariant: the two surfaces read one engine over one
     // RPC, so where both speak they must say the same thing.
     //
     // **State plainly what this cannot do today.** On every current lane the

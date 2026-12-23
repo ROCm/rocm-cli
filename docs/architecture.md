@@ -48,7 +48,7 @@ Dashboard crates:
 
 Tooling and tests:
 
-- **`xtask`.** Repository tooling, run as `cargo xtask <command>`; each command has its own module, and [main.rs](../xtask/src/main.rs) holds the command tree and dispatch. A module named `*_contract.rs` holds static contract tests over repository files, which `cargo test -p xtask` runs.
+- **`xtask`.** Repository tooling, run as `cargo xtask <command>`; each command has its own module, and [main.rs](../xtask/src/main.rs) holds the command tree and dispatch. The hook commands that do not need `rocm-core` are also built into a second binary, `xtask-hooks`, that does not link it; `cargo hooks <command>` runs it. A module named `*_contract.rs` holds static contract tests over repository files, which `cargo test -p xtask` runs.
 - **`tests/e2e-cucumber`.** The black-box suite: Gherkin features under `features/` with Rust step definitions that drive `rocm` (and `rocmd` where a scenario needs it) against a mock server or real GPU serving. `cargo xtask e2e` runs it; its [README](../tests/e2e-cucumber/README.md) and [testing.md](testing.md) say how.
 - **`crates/e2e-report`.** The HTML and markdown reporting for the suite. It is a separate crate so that `xtask` can use it without the harness's dependency tree.
 

@@ -60,6 +60,7 @@ pub mod stand_in_uname;
 pub mod stray_process;
 pub mod tasklist;
 pub mod terminal_size;
+pub mod tls_fixture;
 pub mod torch_alignment_outcome;
 pub mod tree_files;
 pub mod usermod_groups;

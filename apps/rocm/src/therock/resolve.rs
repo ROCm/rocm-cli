@@ -6,13 +6,15 @@
 //! declarations and re-exports live here, no logic: `tarball` resolves the SDK
 //! tarball from the catalog's index, `wheel` resolves the wheel stack from the
 //! wheel indexes (with `uv_access` deciding who may fetch `uv` while it does,
-//! and `torchaudio` choosing the torchaudio build a ROCm 10 or newer install
-//! pins), and the rest of `therock` reads the names below.
+//! `torchaudio` choosing the torchaudio build a ROCm 10 or newer install
+//! pins, and `wheel_failure` wording a failed resolution), and the rest of
+//! `therock` reads the names below.
 
 mod tarball;
 mod torchaudio;
 mod uv_access;
 mod wheel;
+mod wheel_failure;
 
 pub(super) use self::tarball::{resolve_tarball_artifact, resolve_tarball_artifact_with_timeout};
 pub(super) use self::torchaudio::{TorchaudioPin, unverified_torchaudio_note};

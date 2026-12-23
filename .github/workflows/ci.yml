@@ -472,7 +472,7 @@ jobs:
 
       - name: Install cargo-nextest
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: nextest
 
@@ -1407,6 +1407,14 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: cargo xtask check-duplicate-helpers
 
+      # The git hooks run `cargo hooks`, the `xtask-hooks` binary built without the
+      # `full` feature, so it does not link `rocm-core`. Nothing else builds it that
+      # way, so a use of `rocm-core` (or of another dependency `full` gates) in one
+      # of its modules fails here rather than on a contributor's next commit.
+      - name: The hook binary builds without the full feature
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked -p xtask --no-default-features --bin xtask-hooks -- -D warnings
+
       # Surface the cache hit rate for the clippy compile so the effect is visible
       # in the logs, on the local-only path too — see build-and-test for why this
       # is gated on sccache being present rather than on the remote backend being
@@ -1495,7 +1503,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: needs.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-llvm-cov
 

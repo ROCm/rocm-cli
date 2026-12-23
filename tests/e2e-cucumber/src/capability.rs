@@ -2857,20 +2857,26 @@ Local model engines
     /// before it. `cmd` is killed but the `ping` it started holds the pipe, so
     /// the bytes reach the caller only through the shared buffer. The reaping
     /// check needs `kill -0` and runs on Unix only.
+    ///
+    /// The deadline is 3 s, as in the Unix test above, not 1 s: `output_within`
+    /// counts it from the spawn, so on a runner busy with the rest of this crate's
+    /// tests `cmd` can still be starting at 1 s, before it has run the `echo`, and
+    /// the kill then finds no stderr to keep. `ping -n 30` runs for about 29 s, so
+    /// a probe that waited for it instead of killing `cmd` overruns the bound below.
     #[cfg(windows)]
     #[test]
     fn a_probe_still_running_at_its_deadline_is_reported_with_its_stderr() {
         let tmp = tempfile::TempDir::with_prefix("rocm-e2e-probe-test-").expect("temp dir");
-        let (binary, args) = shell_line("echo early-err 1>&2 & ping -n 10 127.0.0.1 >nul");
+        let (binary, args) = shell_line("echo early-err 1>&2 & ping -n 30 127.0.0.1 >nul");
         let started = std::time::Instant::now();
         let result = run_probe_bounded(
             &binary,
             tmp.path(),
             &arg_refs(&args),
-            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(3),
             std::time::Duration::from_secs(1),
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
         let Err(ProbeError::Timeout { stderr_tail, .. }) = &result else {
             panic!("a probe past its deadline must be ProbeError::Timeout, got {result:?}");
         };

@@ -18,49 +18,30 @@ belong to one field.
 
 ## CLI commands
 
-### `rocm examine [--verbose | --json]`
+Each command's flags and defaults are in `rocm <command> --help`; the sections
+below carry what the skill reads from the output.
 
-Inspect the host. Plain `rocm examine` prints a short result: whether a GPU and a
-ROCm install were found, the driver state, and whether ROCm supports the GPU.
-`--verbose` prints the full text report instead. `--json` emits the
-**Examination** document, which is what this skill reads: it carries the GPU +
-gfx target, driver, ROCm install, render/video groups, `/dev/kfd` + render
-devices, kernel modules, framework introspection and recent amdgpu kernel-log
-evidence, and the groups and the framework are in it only. `--verbose` and
-`--json` cannot be combined.
+### `rocm examine`
 
-- It reports the host and does not judge it, so a finding such as no GPU still
-  exits 0. The verdict is the `status` field: `ok` · `no-amd-gpu` · `wsl` · `unsupported-os` · `degraded`.
-  A non-zero exit means the command could not examine the host at all.
+`rocm examine --json` emits the **Examination** document, which is what this skill
+reads: it carries the GPU + gfx target, driver, ROCm install, render/video groups,
+`/dev/kfd` + render devices, kernel modules, framework introspection and recent
+amdgpu kernel-log evidence.
 
-### `rocm diagnose [--symptom TEXT] [--top N] [--json] [--distro [NAME] | --report [--send]]`
+- The verdict is the `status` field: `ok` · `no-amd-gpu` · `wsl` · `unsupported-os` · `degraded`.
 
-Match the host + symptom against the closed catalog. It exits 0 whether it
-matched, found nothing or is out of scope, so read the result from `--json`. A
-non-zero exit is an error from the command itself, such as a usage error, or
-`--model` together with `--distro`, which is refused because the model verdict is
-about the machine running the command and not the one `--distro` names.
+### `rocm diagnose`
 
-`rocm diagnose --model REF [--context-size N] [--kv-cache-type f16|q8_0|q4_0] [--json]`
-adds the `model` object below.
+`rocm diagnose --model REF [--kv-cache-type f16|q8_0|q4_0]` adds the `model`
+object below.
 
-`--top N` limits the text report to N matches; the JSON is not limited by it.
-`--python PATH` (an interpreter, or the environment folder holding one) points
-the framework checks at a Python environment an app brings with it rather than
-the managed runtime's or the one on `PATH`. An activated environment
-(`VIRTUAL_ENV`) is never read that way: a note on stderr names the `--python`
-command for it. `--python` cannot be combined with `--distro` or `--report`.
-`--distro [NAME]` diagnoses a WSL distribution from the Windows host: its result
-describes the distribution, and its fixes are not run from the host
-([SKILL.md](SKILL.md), step 3). It examines the distribution's WSL facts only:
-checks that read its own framework, ROCm version, environment, `/dev/shm` or
-library selection do not run, so `has_match` false there is weaker than it reads;
-for a full diagnosis run `rocm diagnose` inside the distribution. `--report`
-prints the report this machine would contribute and sends nothing, and `--send`
-(which needs `--report` and cannot be combined with `--json`) adds a prefilled
-mail the user sends from their own account. With `--report` the model is not
-assessed at all and nothing is fetched; a note on stderr names the model flags
-that were ignored.
+With `--distro`, which diagnoses a WSL distribution from the Windows host, only
+that distribution's WSL facts are examined: checks that read its own framework,
+ROCm version, environment, `/dev/shm` or library selection do not run, so
+`has_match` false there is weaker than it reads; for a full diagnosis run
+`rocm diagnose` inside the distribution.
+
+The `rocm diagnose --json` fields this skill reads:
 
 - `matched[]` — ranked `{ id, title, score, evidence[], symptom_matched, fix }`; scores run 0 to 100.
   The `fix` fields SKILL.md acts on are named in its step 1. `class`
@@ -162,15 +143,7 @@ that were ignored.
   at `owner/repo:QUANT` for a reader of that table, not because the JSON is
   missing anything.
 
-### `rocm fix [<id>] [--yes] [--dry-run] [--device-index N] [--json]`
-
-Apply a fix by id (run with no id to list). `rocm fix --json` with no id prints
-the catalog manifest instead: `contract_version`, one entry per fix, and the
-`exit_codes` map from each exit's name to its number, and, when present,
-`exit_code_descriptions`, what each exit means. It applies no fix and exits 0.
-The skill reads `contract_version` before it diagnoses (Phase 0 in
-[SKILL.md](SKILL.md)). `--json` with an id is refused. What to do with an outcome
-is in SKILL.md, step 3.
+### `rocm fix`
 
 Three ids are ever `auto`, and which of the three depends on the **host**, because
 `rocm fix`'s listing marks each entry for the machine you run it on, never for

@@ -92,20 +92,26 @@ unverified.
 ### Doing it by hand
 
 The equivalent manual steps, for reference or for a host where the CLI is not
-installed yet. Do not skip the `sha256sum -c` check, because `apt install`
-runs the package's maintainer scripts as root, and run it on the root-owned
-copy rather than on a file in `/tmp` that another user could swap after it is
-checked. Each command in the chain runs only if the one before it succeeded,
-so a failed download stops the block before the check rather than letting it
-check and reinstall a copy an earlier run left staged. The chain runs in a
-subshell whose exit removes the private download directory either way, and the
-block's exit status is the chain's, so a failed download, check or install
-does not report success. `rocm install driver` checks the root-owned copy against a digest pinned in the ROCm CLI source
-(`ROCDXG_PINNED_DIGESTS` in `apps/rocm/src/driver_plan/rocdxg.rs`), which also
-catches a replaced release asset. A digest read from the release page at
-install time catches only a corrupted download. For a version listed in
-`ROCDXG_PINNED_DIGESTS`, use the pinned digest. Set `ROCDXG_VERSION` to the
-release you want and `ROCDXG_SHA256` to its digest:
+installed yet.
+
+- **Verify on the root-owned copy:** Do not skip the `sha256sum -c` check,
+  because `apt install` runs the package's maintainer scripts as root, and run
+  it on the root-owned copy instead of on a file in `/tmp` that another user
+  could swap after it is checked.
+- **Stop on first failure and clean up:** Each command in the chain runs only
+  if the previous one succeeded, so a failed download stops before the check
+  instead of reinstalling an earlier staged copy. The chain runs in a subshell
+  whose exit removes the private download directory either way, and its exit
+  status is the chain's, so a failed download, check, or install does not
+  report success.
+- **Use a pinned digest when available:** `rocm install driver` checks the
+  root-owned copy against a digest pinned in the ROCm CLI source
+  (`ROCDXG_PINNED_DIGESTS` in `apps/rocm/src/driver_plan/rocdxg.rs`), which
+  also catches a replaced release asset; a digest read from the release page at
+  install time catches only a corrupted download. For a version listed in
+  `ROCDXG_PINNED_DIGESTS`, use the pinned digest.
+
+Set `ROCDXG_VERSION` to the release you want and `ROCDXG_SHA256` to its digest:
 
 ```bash
 ROCDXG_VERSION=<version>
@@ -192,7 +198,7 @@ the GPU at about 20 MiB/s, where 10.1.0 on the same host managed at least severa
 hundred MiB/s.
 Loading a large model, which is mostly such copies, can then take far longer than
 usual, and `rocm serve` stays not-ready while its server is still loading. The
-slowdown is in the runtime rather than in `rocm-cli`; it is tracked in
+slowdown is in the runtime instead of in ROCm CLI; it is tracked in
 [issue 1143](https://github.com/ROCm/rocm-cli/issues/1143). Other GPUs and newer
 10.2.x builds have not been measured.
 
@@ -388,6 +394,18 @@ wsl -d <name> --exec /bin/sh -c "echo ok"
 ```
 
 Resolve that error first, then run `rocm diagnose --distro` again.
+
+If it reports `could not inspect '<name>'; wsl.exe timed out after <n> s, so the
+probe inside the distribution did not finish`, the distribution did not stop:
+it was slow to start, or a command in the probe did not finish in time. The probe
+runs `rocminfo`, which has no limit of its own inside the probe. To see whether
+it hangs, run it inside the distro:
+
+```powershell
+wsl -d <name> --exec rocminfo
+```
+
+Fix what hangs, then run `rocm diagnose --distro` again.
 
 ## What `rocm examine` Reports On WSL
 

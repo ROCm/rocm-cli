@@ -6,34 +6,69 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# `cargo run -p xtask` (the workspace alias) runs `xtask`, not `xtask-hooks`.
+default-run = "xtask"
 
 [lints]
 workspace = true
 
+# `xtask` is every repository command and links `rocm-core`, so a change to
+# `rocm-core` rebuilds its slow release build before the first git hook can run.
+# `xtask-hooks` is the hook commands that do not need `rocm-core` (see
+# `src/hook_commands.rs`), built with `--no-default-features` so that none of the
+# dependencies below that `full` turns on is compiled for it: `cargo hooks` runs it.
+# `cargo xtask` is unchanged and still offers those commands too.
+[features]
+default = ["full"]
+full = [
+    "dep:base64",
+    "dep:chrono",
+    "dep:e2e-report",
+    "dep:flate2",
+    "dep:regex",
+    "dep:rocm-core",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:zip",
+]
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+required-features = ["full"]
+
+# `test = false` keeps plain `cargo test` from building a second test harness whose
+# tests would be the ones `xtask` already runs. `--all-targets` builds it anyway, so
+# `hooks_main.rs` is empty under `cfg(test)`.
+[[bin]]
+name = "xtask-hooks"
+path = "src/hooks_main.rs"
+test = false
+
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
-chrono.workspace = true
+base64 = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
 clap.workspace = true
-e2e-report = { path = "../crates/e2e-report" }
+e2e-report = { path = "../crates/e2e-report", optional = true }
 # `cargo xtask package` writes `.tar.gz` on Unix and `.zip` on Windows, but
 # `cargo xtask verify-dist` reads both formats on every host: a Linux job verifies
 # the Windows archive it downloaded.
-flate2 = "1.1"
+flate2 = { version = "1.1", optional = true }
 proc-macro2.workspace = true
 quote = "1"
-regex = "1"
-rocm-core = { path = "../crates/rocm-core" }
+regex = { version = "1", optional = true }
+rocm-core = { path = "../crates/rocm-core", optional = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 syn.workspace = true
-tar = "0.4"
+tar = { version = "0.4", optional = true }
 # `cargo xtask remote-ssh` needs a private scratch directory for its test key.
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 toml = "1.1"
 # `cargo xtask wheel` writes a wheel, which is a zip, on every platform, and
 # `cargo xtask package` writes its archive as a zip on Windows. Narrow to the
 # deflate backend only; the default `zip` features pull in several extra
 # compression codecs neither needs.
-zip = { version = "9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.0", default-features = false, features = ["deflate"], optional = true }

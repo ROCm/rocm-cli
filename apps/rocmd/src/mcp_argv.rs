@@ -187,6 +187,13 @@ pub(crate) fn build_install_sdk_args(
         // approval UI. Mirrors the chat/MCP arm in `apps/rocm`. The dry-run
         // branch never reaches the gate (it returns earlier), so it stays bare.
         argv.push("--approve-replacing-active-default".to_owned());
+        // The tool hands the command's stdout to its caller as the result, and
+        // without `--verbose` a finished install prints only a short summary:
+        // the package list, the install folder and the manifest path would be
+        // gone from what the caller receives. A dry run always prints its whole
+        // plan, so only this branch needs the flag. The `examine` tool in
+        // `mcp.rs` (`EXAMINE_TOOL_ARGV`) does the same.
+        argv.push("--verbose".to_owned());
     }
     Ok(argv)
 }
@@ -623,12 +630,20 @@ mod tests {
             !real.contains(&"--dry-run".to_owned()),
             "real install argv must not be a dry run: {real:?}"
         );
+        assert!(
+            real.contains(&"--verbose".to_owned()),
+            "the tool returns the command's stdout, so a real install must ask for the full report: {real:?}"
+        );
 
         let dry = build_install_sdk_args(&arguments, true)?;
         assert!(
             !dry.contains(&"--approve-replacing-active-default".to_owned())
                 && !dry.contains(&"--yes".to_owned()),
             "dry-run argv must not carry a consent flag: {dry:?}"
+        );
+        assert!(
+            !dry.contains(&"--verbose".to_owned()),
+            "a dry run always prints its whole plan, so its argv stays as it was: {dry:?}"
         );
         assert!(
             dry.contains(&"--dry-run".to_owned()),

@@ -694,7 +694,7 @@ fn launch_managed_engine_child_locked(
     // Evidence for a vLLM engine that then fails to bind this port (#1419): what
     // holds the port at the moment the CLI lets go of it. It travels to the vLLM
     // adapter in the environment because that adapter starts the service log afresh
-    // and writes it as the log's first lines (`start_service_log` in
+    // and writes it as the log's first lines (`write_bind_evidence` in
     // `engines/vllm/src/process.rs`), and it takes a second snapshot just before it
     // starts the server. No other engine reads the variable, so no other engine is
     // handed it. Reading the socket tables sits between the release and the spawn,

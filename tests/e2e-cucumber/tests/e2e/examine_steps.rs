@@ -3694,8 +3694,13 @@ async fn assert_rocdxg_detail_names_the_cache(world: &mut E2eWorld) {
 /// not claim the GPU works: the scenarios turn on whether it is found, not on
 /// what it says.
 fn plant_stand_in_rocminfo(dir: &std::path::Path) {
+    plant_rocminfo_script(dir, "#!/bin/sh\nexit 0\n");
+}
+
+/// Plant a stand-in `rocminfo` in `dir` that runs `script`, a shell script.
+fn plant_rocminfo_script(dir: &std::path::Path, script: &str) {
     std::fs::create_dir_all(dir).expect("failed to create the stand-in rocminfo directory");
-    rocm_core::fake_executable::write_fake_executable(&dir.join("rocminfo"), "#!/bin/sh\nexit 0\n")
+    rocm_core::fake_executable::write_fake_executable(&dir.join("rocminfo"), script)
         .expect("failed to write the stand-in rocminfo");
 }
 
@@ -3739,6 +3744,26 @@ async fn wsl_machine_with_rocminfo_on_path(world: &mut E2eWorld) {
         .to_owned();
     let tools = root.join("rocminfo-bin");
     plant_stand_in_rocminfo(&tools);
+    set_planted_wsl_path(world, &[tools]);
+}
+
+#[given("a WSL machine whose rocminfo never answers")]
+async fn wsl_machine_whose_rocminfo_never_answers(world: &mut E2eWorld) {
+    plant_wsl_machine_with_unregistered_rocdxg(world, "");
+    let root = world
+        .isolated_root
+        .as_ref()
+        .expect("no isolated root")
+        .path()
+        .to_owned();
+    let tools = root.join("rocminfo-bin");
+    // `exec` makes the sleep the process the CLI started, so the CLI's deadline
+    // kills it and no process is left holding the pipes. The sleep is named by
+    // path because the planted `PATH` leaves out every runner directory that
+    // holds a `rocminfo`, which on the Instinct lane's runner left neither
+    // `/usr/bin` nor `/bin` in it. A bare `sleep` is then not found, the stand-in
+    // exits 127 at once and the probe reads that as "no GPU seen".
+    plant_rocminfo_script(&tools, "#!/bin/sh\nexec /bin/sleep 120\n");
     set_planted_wsl_path(world, &[tools]);
 }
 
@@ -4159,36 +4184,50 @@ const INSPECTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(15
 const LEFTOVER_LSPCI_ADDRESS: &str = "0000:fe:00.0";
 const LEFTOVER_LSPCI_LINE: &str = "0000:fe:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX] [1002:744c] (rev c8)";
 
-#[given(
-    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
-)]
-async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
-    // A simulated native Linux root: the PCI probe is skipped on WSL, so a runner
-    // that is a WSL host would otherwise never reach the stand-in.
+/// Plant a simulated native Linux root whose `lspci` is `script`, a shell script,
+/// and put its directory first on the `PATH` the CLI runs with.
+///
+/// Native Linux because the PCI probe is skipped on WSL, so a runner that is a
+/// WSL host would otherwise never reach the stand-in.
+fn plant_standin_lspci(world: &mut E2eWorld, script: String) {
     plant_os_release(world, "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
     let bin = world
         .isolated_root
         .as_ref()
         .expect("no isolated root")
         .path()
-        .join("leftover-bin");
+        .join("standin-lspci-bin");
     std::fs::create_dir_all(&bin).expect("failed to create the stand-in lspci's directory");
-    // The `sleep` starts in the background of the script, so it inherits the
-    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
-    // outlives the script, which exits 0 straight after printing.
-    rocm_core::fake_executable::write_fake_executable(
-        &bin.join("lspci"),
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
-        ),
-    )
-    .expect("failed to write the stand-in lspci");
+    rocm_core::fake_executable::write_fake_executable(&bin.join("lspci"), script)
+        .expect("failed to write the stand-in lspci");
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     )))
     .expect("PATH entries cannot hold a separator");
     world.command_env.retain(|(key, _)| *key != "PATH");
     world.command_env.push(("PATH", path));
+}
+
+#[given(
+    "a machine whose lspci prints a GPU and leaves a background process holding its output open"
+)]
+async fn machine_whose_lspci_leaves_a_background_process(world: &mut E2eWorld) {
+    // The `sleep` starts in the background of the script, so it inherits the
+    // script's stdout and stderr, the pipes `rocm` reads the listing from, and
+    // outlives the script, which exits 0 straight after printing.
+    plant_standin_lspci(
+        world,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{LEFTOVER_LSPCI_LINE}'\nsleep {LEFTOVER_PROCESS_SECONDS} &\n"
+        ),
+    );
+}
+
+#[given("a machine whose lspci never answers")]
+async fn machine_whose_lspci_never_answers(world: &mut E2eWorld) {
+    // `exec` makes the sleep the process the CLI started, so the CLI's deadline
+    // kills it and no process is left holding the pipes.
+    plant_standin_lspci(world, "#!/bin/sh\nexec sleep 120\n".to_owned());
 }
 
 #[when("the user inspects that machine in machine-readable form and the time it takes is measured")]
@@ -4202,14 +4241,105 @@ async fn user_times_an_inspection_of_the_planted_machine(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
-#[then("the inspection finishes long before the background process does")]
-async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+/// The inspection succeeded and took less than [`INSPECTION_BUDGET`]; `why` says
+/// what a longer run would mean.
+fn assert_inspection_succeeded_within_budget(world: &E2eWorld, why: &str) {
+    assert_inspection_succeeded_within(world, INSPECTION_BUDGET, why);
+}
+
+/// [`assert_inspection_succeeded_within_budget`] for a budget of its own.
+fn assert_inspection_succeeded_within(world: &E2eWorld, budget: std::time::Duration, why: &str) {
     assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
     let elapsed = world.cli_elapsed.expect("the inspection was not timed");
     assert!(
-        elapsed < INSPECTION_BUDGET,
-        "the inspection took {elapsed:?}, so it waited for the {LEFTOVER_PROCESS_SECONDS}s \
-         background process that held `lspci`'s output open"
+        elapsed < budget,
+        "the inspection took {elapsed:?}, so {why}"
+    );
+}
+
+#[then("the inspection finishes long before the background process does")]
+async fn assert_the_inspection_did_not_wait_for_the_background_process(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        &format!(
+            "it waited for the {LEFTOVER_PROCESS_SECONDS}s background process that held \
+             `lspci`'s output open"
+        ),
+    );
+}
+
+#[then("the inspection succeeds without waiting for lspci to answer")]
+async fn assert_the_inspection_did_not_wait_for_lspci_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        "it did not stop `lspci` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection reports that lspci timed out and not that it returned non-zero")]
+async fn assert_the_inspection_reports_the_lspci_timeout(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures: Vec<&str> = json
+        .pointer("/probe_failures")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `probe_failures` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the lspci failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("lspci timed out after ") && !failures[0].contains("non-zero"),
+        "{failures:?}"
+    );
+}
+
+#[then("the inspection succeeds without waiting for rocminfo to answer")]
+async fn assert_the_inspection_did_not_wait_for_rocminfo_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within_budget(
+        world,
+        "it did not stop `rocminfo` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then("the inspection reports that rocminfo timed out and does not say that no GPU is visible")]
+async fn assert_the_wsl_rocminfo_timeout_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    assert_eq!(
+        json.pointer("/rocminfo_status")
+            .and_then(serde_json::Value::as_str),
+        Some("timed-out"),
+        "{json:#}"
+    );
+    // `null` is "not determined"; `false` is the report that no GPU is visible,
+    // which the WSL diagnosis reads as evidence against the host driver.
+    assert!(
+        json.pointer("/wsl/rocm_sees_gpu")
+            .is_some_and(serde_json::Value::is_null),
+        "rocm_sees_gpu must be null after a hang, not false:\n{json:#}"
+    );
+    let failures: Vec<&str> = json
+        .pointer("/probe_failures")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `probe_failures` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|failure| failure.starts_with("rocminfo"))
+        .collect();
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rocminfo failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("rocminfo timed out after "),
+        "{failures:?}"
     );
 }
 
@@ -4235,6 +4365,173 @@ async fn assert_the_gpu_lspci_printed_is_listed(world: &mut E2eWorld) {
         Some(true),
         "{listed:#}"
     );
+}
+
+#[then("the inspection notes that the PCI list may be incomplete without reporting a failure")]
+async fn assert_the_pci_list_shortfall_is_a_note_and_not_a_failure(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let strings = |key: &str| -> Vec<String> {
+        json.get(key)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let notes: Vec<String> = strings("notes")
+        .into_iter()
+        .filter(|note| note.starts_with("lspci output may be incomplete"))
+        .collect();
+    assert_eq!(notes.len(), 1, "the lspci notes: {notes:?}\n{json:#}");
+    let failures: Vec<String> = strings("probe_failures")
+        .into_iter()
+        .filter(|failure| failure.starts_with("lspci"))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "a complete list was graded a failure: {failures:?}"
+    );
+}
+
+// ── The package manager's answer about the distribution's ROCm Core package ──
+
+/// An `rpm` that hangs when asked about `rocm-core` and, for any other package,
+/// exits 1 silently, printing nothing, like a package manager that does not have
+/// that package. Only the `rocm-core` query hangs, so the run does not also wait
+/// out the probe's limit for the runtime package query the examination makes.
+const RPM_THAT_NEVER_ANSWERS_ABOUT_ROCM_CORE: &str = "#!/bin/sh\n\
+    for arg in \"$@\"; do\n\
+    if [ \"$arg\" = rocm-core ]; then exec sleep 120; fi\n\
+    done\n\
+    exit 1\n";
+
+/// An `rpm` that has no ROCm Core package, as `rpm -q` says it: the message on
+/// stdout and exit 1.
+const RPM_WITHOUT_ROCM_CORE: &str = "#!/bin/sh\nfor arg in \"$@\"; do last=$arg; done\necho \"package $last is not installed\"\nexit 1\n";
+
+/// An inspection whose `rpm` hangs asks it about `rocm-core` twice, once for the
+/// examination and once for the summary (`probe_rocm_install` and
+/// `detect_legacy_rocm_summary`), each for the probe's 8 s limit, and the two
+/// reads ran one after the other: it took 16.1 s when measured. That is well under
+/// the stand-in's 120 s sleep, which is what the budget has to tell apart, and over
+/// [`INSPECTION_BUDGET`], which is why this one is its own.
+const RPM_INSPECTION_BUDGET: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// A Fedora-like simulated host root (so no dpkg record answers first) with one
+/// GPU, and `rpm_script` as the `rpm` first on `PATH`.
+fn plant_rpm_machine_with_a_gpu(world: &mut E2eWorld, rpm_script: &str) {
+    plant_os_release(world, "ID=fedora\nVERSION_ID=\"41\"\n");
+    plant_gpu_fixtures(world);
+    put_fake_executables_on_path(world, &[("rpm", rpm_script)]);
+}
+
+#[given(
+    "a Linux machine with an AMD GPU whose rpm never answers when asked about the ROCm Core package"
+)]
+async fn machine_whose_rpm_never_answers_about_rocm_core(world: &mut E2eWorld) {
+    plant_rpm_machine_with_a_gpu(world, RPM_THAT_NEVER_ANSWERS_ABOUT_ROCM_CORE);
+}
+
+#[given("a Linux machine with an AMD GPU whose rpm says the ROCm Core package is not installed")]
+async fn machine_whose_rpm_has_no_rocm_core(world: &mut E2eWorld) {
+    plant_rpm_machine_with_a_gpu(world, RPM_WITHOUT_ROCM_CORE);
+}
+
+/// The `probe_failures` or `notes` entries of the report that start with `rpm`.
+fn rpm_entries(json: &serde_json::Value, key: &str) -> Vec<String> {
+    json.get(key)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or_else(|| panic!("`examine --json` has no `{key}` array:\n{json:#}"))
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|entry| entry.starts_with("rpm"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `examine-123` only. The inspection waits out the probe's limit twice (about 16 s),
+/// and a synchronous wait would stop every other concurrent scenario for that
+/// long (see `run_rocm_with_scenario_env_off_executor`), so it waits off the
+/// executor; the clock runs across that await. The older scenarios that time an
+/// inspection keep the blocking step above, whose budgets assume an uncontended
+/// run, and their budget is 15 s where this one's is 60 s.
+#[when(
+    "the user inspects that machine in machine-readable form, waiting out the package query's limit, and the time it takes is measured"
+)]
+async fn user_times_an_inspection_that_waits_out_the_package_query_limit(world: &mut E2eWorld) {
+    let started = std::time::Instant::now();
+    let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env_off_executor(
+        world,
+        &["examine", "--framework", "skip", "--json"],
+    )
+    .await;
+    world.cli_elapsed = Some(started.elapsed());
+    world.cli_output = Some(stdout);
+    world.cli_stderr = Some(stderr);
+    world.cli_rc = Some(rc);
+}
+
+#[then("the inspection succeeds without waiting for rpm to answer")]
+async fn assert_the_inspection_did_not_wait_for_rpm_to_answer(world: &mut E2eWorld) {
+    assert_inspection_succeeded_within(
+        world,
+        RPM_INSPECTION_BUDGET,
+        "it did not stop `rpm` at the probe's own limit, which is well inside the stand-in's \
+         120s sleep",
+    );
+}
+
+#[then(
+    "the inspection reports that the package query timed out and could not check the distribution's ROCm Core package"
+)]
+async fn assert_the_rpm_timeout_is_reported(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    let failures = rpm_entries(&json, "probe_failures");
+    assert_eq!(
+        failures.len(),
+        1,
+        "the rpm failures: {failures:?}\n{json:#}"
+    );
+    assert!(
+        failures[0].starts_with("rpm timed out after ")
+            && failures[0].ends_with("; the distribution's ROCm Core package could not be checked"),
+        "{failures:?}"
+    );
+}
+
+#[then("the inspection's verdict is degraded")]
+async fn assert_the_verdict_is_degraded(world: &mut E2eWorld) {
+    let json = parsed_json(world);
+    // The GPU is what lets the verdict be `degraded` rather than `no-amd-gpu`.
+    assert_eq!(
+        json.get("has_amd_gpu").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the planted GPU was not found:\n{json:#}"
+    );
+    assert_eq!(
+        inspection_str(&json, &format!("/{VERDICT_FIELD}")),
+        "degraded",
+        "{json:#}"
+    );
+}
+
+#[then("the inspection reports no distribution package and says nothing about the package query")]
+async fn assert_no_package_and_nothing_said_about_the_query(world: &mut E2eWorld) {
+    assert_eq!(world.cli_rc, Some(0), "`rocm examine --json` failed");
+    let json = parsed_json(world);
+    assert_eq!(
+        json.get("distro_sdk_installed")
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "{json:#}"
+    );
+    for key in ["probe_failures", "notes"] {
+        let entries = rpm_entries(&json, key);
+        assert!(
+            entries.is_empty(),
+            "rpm said something in {key}: {entries:?}"
+        );
+    }
 }
 
 // ── Each GPU keeps the runtime's reading of itself, not another GPU's ──

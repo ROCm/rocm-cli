@@ -84,7 +84,7 @@ Feature: GPU detection and system inspection
   # the guard that keeps it fixed. On WSL2 the same disagreement came from the
   # skipped hardware probes (the machine-readable form said no GPU beside a
   # human report naming a gfx target); `has_amd_gpu` now follows that target
-  # there, so this runs on WSL2 hosts too and is no longer an expected failure.
+  # there, so this runs on WSL2 hosts too.
   @id:examine-both-forms-agree-on-gpu
   Scenario: examine-08 - Both forms of the inspection agree about the GPU
     When the user inspects the system both in full detail and for scripting
@@ -729,12 +729,15 @@ Feature: GPU detection and system inspection
   # inspection must finish well inside that and still list the GPU, so what the
   # tool printed before it exited is still collected. It does not pin the length
   # of the grace: that is the unit tests' (`subprocess_runners_pair`).
+  # The short listing is also a note and not a failure: the inspection says the
+  # PCI list may be incomplete and records no `lspci` failure.
   @id:examine-lspci-leaving-a-background-process-does-not-hold-up-the-inspection @requires-os:linux
   Scenario: examine-48 - A PCI listing tool that leaves a background process behind does not hold up the inspection
     Given a machine whose lspci prints a GPU and leaves a background process holding its output open
     When the user inspects that machine in machine-readable form and the time it takes is measured
     Then the inspection finishes long before the background process does
     And the inspection lists the GPU that lspci printed
+    And the inspection notes that the PCI list may be incomplete without reporting a failure
 
   # A ROCm wheel ships `librocdxg.so.1` beside `libhsa-runtime64`, but the HSA
   # runtime opens `librocdxg.so`, a name the wheel does not ship, so on WSL2 it
@@ -1614,3 +1617,56 @@ Feature: GPU detection and system inspection
     When the user names a framework without asking for the machine-readable report
     Then the command is refused and asking for the machine-readable report as well gives it
     And naming a framework together with the full report is refused too
+
+  # `lspci` is the one probe that lists a machine's GPUs, and a hung one used to
+  # be recorded as "returned non-zero", an exit it never made. The stand-in
+  # never answers, so the run lasts the probe's own limit (a few seconds), the
+  # inspection must finish well inside the stand-in's 120 s sleep, and it must
+  # name the timeout. A slow `lspci` that exits 0 is
+  # `examine-48`'s, and a hung `rocminfo` on WSL is `examine-122`'s; the native
+  # Linux `rocminfo` and the framework probes have unit tests and no scenario yet.
+  @id:examine-lspci-that-never-answers-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-121 - A PCI listing tool that never answers is reported as having timed out
+    Given a machine whose lspci never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for lspci to answer
+    And the inspection reports that lspci timed out and not that it returned non-zero
+
+  # On WSL the examination runs `rocminfo` itself to learn whether the runtime
+  # sees a GPU. A run that hit its limit used to read as "no GPU seen", which the
+  # WSL diagnosis then blames on the Windows host driver, so the stand-in never
+  # answers and the report must leave the question open and say why. The planted
+  # WSL machine is the one `examine-35` uses, and the run lasts the probe's own
+  # limit, which is the same few seconds as `examine-121`'s.
+  @id:examine-wsl-rocminfo-that-never-answers-leaves-gpu-visibility-open @requires-os:linux
+  Scenario: examine-122 - On WSL a rocminfo that never answers leaves the question of GPU visibility open
+    Given a WSL machine whose rocminfo never answers
+    When the user inspects that machine in machine-readable form and the time it takes is measured
+    Then the inspection succeeds without waiting for rocminfo to answer
+    And the inspection reports that rocminfo timed out and does not say that no GPU is visible
+
+  # A distribution's own ROCm Core package is read by asking `rpm`, and a hung
+  # `rpm` used to read as "no such package", so the machine was reported as having
+  # no SDK when it may have one. The stand-in hangs only when asked about
+  # `rocm-core` (it exits 1 at once, printing nothing, for the runtime package the
+  # examination also asks about). The probe's limit is 8 seconds and the examination and the
+  # summary each ask, so the scenario takes about 16 seconds; no harness hook
+  # shortens that limit, which is why `examine-121` and `examine-122` also run to
+  # it. The planted GPU is what lets the failure grade the verdict `degraded`
+  # rather than `no-amd-gpu`.
+  @id:examine-rpm-that-never-answers-about-rocm-core-is-reported-as-timed-out @requires-os:linux
+  Scenario: examine-123 - A package manager that never answers about the ROCm Core package is reported as having timed out
+    Given a Linux machine with an AMD GPU whose rpm never answers when asked about the ROCm Core package
+    When the user inspects that machine in machine-readable form, waiting out the package query's limit, and the time it takes is measured
+    Then the inspection succeeds without waiting for rpm to answer
+    And the inspection reports that the package query timed out and could not check the distribution's ROCm Core package
+    And the inspection's verdict is degraded
+
+  # The same machine with an `rpm` that answers at once that it has no such
+  # package: the machine has no distribution SDK, which is an answer and not a
+  # failure, so the report says nothing about the query.
+  @id:examine-rpm-without-the-rocm-core-package-is-not-a-failure @requires-os:linux
+  Scenario: examine-124 - A package manager that has no ROCm Core package is not reported as a failure
+    Given a Linux machine with an AMD GPU whose rpm says the ROCm Core package is not installed
+    When the user inspects that machine in machine-readable form
+    Then the inspection reports no distribution package and says nothing about the package query

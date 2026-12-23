@@ -542,32 +542,17 @@ fn restore_after_failed_activation(
 ///
 /// On Windows a marker publish can fail after taking the old marker away, and
 /// the shared writer then keeps the new marker in its temp file and advises
-/// renaming it into place (`rocm_core::atomic_write::KeptReplacement`). The
-/// activation is being rolled back, so that file holds the marker of an
-/// activation that failed, and renaming it would install that marker over
-/// whatever the rollback restored. So the file is removed, and the error is
-/// rebuilt without the advice. If the file cannot be removed, the error names
-/// it and says to delete it instead.
+/// renaming it into place. The activation is being rolled back, so that file
+/// holds the marker of an activation that failed, and renaming it would install
+/// that marker over whatever the rollback restored. The shared
+/// `rocm_core::atomic_write::discard_kept_replacement` removes it and drops the
+/// advice; this gives it the marker's wording.
 fn discard_failed_marker_replacement(error: anyhow::Error) -> anyhow::Error {
-    let Some(kept) = error.downcast_ref::<rocm_core::atomic_write::KeptReplacement>() else {
-        return error;
-    };
-    let failure = format!(
-        "failed to write active runtime marker {}: {}",
-        kept.destination().display(),
-        kept.cause()
-    );
-    match fs::remove_file(kept.kept()) {
-        Ok(()) => anyhow::anyhow!(failure),
-        Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
-            anyhow::anyhow!(failure)
-        }
-        Err(remove_error) => anyhow::anyhow!(
-            "{failure}; {} holds the marker of the activation that failed and could not be \
-             removed ({remove_error}): delete it, do not rename it into place",
-            kept.kept().display()
-        ),
-    }
+    rocm_core::atomic_write::discard_kept_replacement(
+        error,
+        "failed to write active runtime marker",
+        "the marker of the activation that failed",
+    )
 }
 
 /// Marker shown beside the active runtime in `rocm runtimes list`. Every
@@ -1433,9 +1418,21 @@ pub(crate) mod tests {
         assert!(active_runtime_marker_path(&rebased_paths).is_file());
 
         let success = render_sdk_install_success(&finalized);
-        assert!(success.contains("ROCm SDK installed successfully."));
-        assert!(success.contains("next step: run `rocm help`"));
-        assert!(success.contains(&manifest.install_root.display().to_string()));
+        // The summary names what was installed and that it is active, then the
+        // next step, and nothing follows it. The same install left that runtime
+        // active (asserted above), which is what the first line claims.
+        // The version goes through the same display the install uses, which adds
+        // a build date to a dated version, so a dated fixture would not break this.
+        let summary = format!(
+            "Installed ROCm SDK {} for {} (now the active runtime).\n\
+             \x20 next step: run `rocm help` to see how to use rocm-cli.\n",
+            therock::runtime_version_display(&manifest.version),
+            manifest.family
+        );
+        assert!(
+            success.ends_with(&summary),
+            "the summary must be the last thing printed:\n{success}"
+        );
         assert!(!success.contains("config:"));
         assert!(!success.contains("marker:"));
         assert!(

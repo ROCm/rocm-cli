@@ -62,7 +62,7 @@ change with environment variables instead are listed, with their defaults, in
 [Environment variables](environment-variables.md).
 
 ```{include} ../../README.md
-:start-after: "blob/main/docs/rocm-docs/environment-variables.md)."
+:start-after: "environment-variables.md)."
 :end-before: "## Contributing"
 ```
 

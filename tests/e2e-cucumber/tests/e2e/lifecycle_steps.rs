@@ -22,6 +22,7 @@ use std::process::Command;
 use cucumber::{given, then, when};
 
 use crate::E2eWorld;
+use crate::e2e::runtime_steps::canonical_without_verbatim;
 use crate::e2e::tui_driver::{TuiSession, default_timeout};
 
 /// Per-scenario release-lifecycle state. All paths are rooted in the scenario's
@@ -89,6 +90,10 @@ pub struct LifecycleState {
     /// Set by the scenario where the machine has no GitHub CLI, so the
     /// installer's `PATH` is built without one instead of with `fake-gh`.
     gh_missing: bool,
+    /// What the installed `rocm examine --verbose` printed with no folder
+    /// override set. Kept apart from `last_output` so a scenario can hold it
+    /// against what the installer printed.
+    default_folders_report: String,
 }
 
 /// What a scenario's installer runs are told about `ROCM_CLI_REQUIRE_SIGNATURE`.
@@ -629,6 +634,7 @@ async fn given_release_tree(world: &mut E2eWorld) {
         signature_requirement: SignatureRequirement::Required,
         gh_stub_dir: None,
         gh_missing: false,
+        default_folders_report: String::new(),
     });
 }
 
@@ -1528,6 +1534,189 @@ async fn then_rocm_present(world: &mut E2eWorld) {
 async fn then_manifest_present(world: &mut E2eWorld) {
     let st = state(world);
     assert_exists(&st.install_dir.join(".rocm-cli-manifest"));
+}
+
+/// What follows `prefix` on the first output line that starts with it, once
+/// leading blanks are dropped: the installer indents its detail lines.
+fn text_after<'a>(out: &'a str, prefix: &str) -> Option<&'a str> {
+    out.lines()
+        .find_map(|line| line.trim_start().strip_prefix(prefix))
+        .map(str::trim)
+}
+
+/// Assert that `printed`, a path the installer wrote into its output, names the
+/// same file as `expected`.
+fn assert_names_file(printed: &str, expected: &Path) {
+    let printed = Path::new(printed);
+    assert!(
+        printed.is_file(),
+        "the installer printed {} but no such file exists",
+        printed.display()
+    );
+    assert_eq!(
+        canonical_without_verbatim(printed),
+        canonical_without_verbatim(expected),
+        "the installer printed {} where {} was expected",
+        printed.display(),
+        expected.display()
+    );
+}
+
+#[then("the installer lists the install manifest beside the installed programs")]
+async fn then_lists_install_manifest(world: &mut E2eWorld) {
+    let st = state(world);
+    let out = &st.last_output;
+    let manifest = text_after(out, "install manifest: ")
+        .unwrap_or_else(|| panic!("the installer did not list the install manifest:\n{out}"));
+    assert_names_file(manifest, &st.install_dir.join(".rocm-cli-manifest"));
+
+    let listed: Vec<&str> = out
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("==> installed:"))
+        .skip(1)
+        .map(str::trim)
+        .take_while(|line| !line.starts_with("install manifest: "))
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert!(
+        listed.len() >= 2,
+        "the installed: block did not list the programs:\n{out}"
+    );
+    for path in listed {
+        assert!(
+            Path::new(path).is_file(),
+            "the installer listed {path} but no such file exists:\n{out}"
+        );
+    }
+}
+
+#[then("the installer names the record of the edits it made")]
+async fn then_names_edit_record(world: &mut E2eWorld) {
+    let st = state(world);
+    let out = &st.last_output;
+    let record = text_after(out, "install record of these edits: ")
+        .unwrap_or_else(|| panic!("the installer did not name its edit record:\n{out}"));
+    assert_names_file(record, &st.install_dir.join(".rocm-cli-path-edit"));
+}
+
+#[then("the installer names no record of edits because it made none")]
+async fn then_names_no_edit_record(world: &mut E2eWorld) {
+    let st = state(world);
+    let out = &st.last_output;
+    assert!(
+        !out.contains("install record of these edits"),
+        "the installer named an edit record although it made no edit:\n{out}"
+    );
+    assert!(
+        !st.install_dir.join(".rocm-cli-path-edit").exists(),
+        "an edit record was written although the installer made no edit"
+    );
+}
+
+/// Assert that the signature line names the bundle archive the scenario
+/// packaged and says the check used `key_words`, and does not claim the other.
+fn assert_signature_line(world: &E2eWorld, key_words: &str) {
+    let st = state(world);
+    let out = &st.last_output;
+    let said = text_after(out, ":: signature verified: ")
+        .unwrap_or_else(|| panic!("the installer did not say what it verified:\n{out}"));
+    let (archive, key) = said
+        .split_once(" against ")
+        .unwrap_or_else(|| panic!("the signature line names no key: {said}"));
+    assert_eq!(
+        archive,
+        archive_name(&st.dist_name),
+        "the signature line: {said}"
+    );
+    assert_eq!(key, key_words, "the signature line: {said}");
+    let other = if key_words == "the pinned release key" {
+        "the key you supplied"
+    } else {
+        "the pinned release key"
+    };
+    assert!(
+        !out.contains(other),
+        "the installer also claimed {other}:\n{out}"
+    );
+}
+
+#[then("the installer says the bundle archive was checked against the key the user supplied")]
+async fn then_signature_names_archive_and_supplied_key(world: &mut E2eWorld) {
+    assert_signature_line(world, "the key you supplied");
+}
+
+#[then("the installer says the bundle archive was checked against the pinned release key")]
+async fn then_signature_names_archive_and_pinned_key(world: &mut E2eWorld) {
+    assert_signature_line(world, "the pinned release key");
+}
+
+/// How the installer spells the default folder for ROCm CLI's files.
+const DEFAULT_FOLDER_SPELLING: &str = if cfg!(windows) {
+    "%USERPROFILE%\\.rocm"
+} else {
+    "~/.rocm"
+};
+
+// This pins the installer's words. The behaviour they describe is held by
+// `then_default_folder_is_where_files_live` (lifecycle-75, which runs the
+// installed tool); lifecycle-77 reaches this step on Windows without it, and
+// the wording is true there because `rocm-core`'s `default_data_dir` is the
+// home folder's `.rocm` on both platforms.
+#[then("the installer says where ROCm CLI keeps its files")]
+async fn then_says_where_files_live(world: &mut E2eWorld) {
+    let out = &state(world).last_output;
+    let said = text_after(out, "ROCm CLI keeps runtimes, engines, logs and caches")
+        .unwrap_or_else(|| panic!("the installer did not say where it keeps its files:\n{out}"));
+    assert!(
+        said.contains(&format!("(default: {DEFAULT_FOLDER_SPELLING})")),
+        "the installer named no default folder: {said}"
+    );
+}
+
+#[when("the installed rocm examine runs with the default folders")]
+async fn when_examine_default_folders(world: &mut E2eWorld) {
+    let st = state(world);
+    let rocm = installed_binary(&st.install_dir, "rocm");
+    let output = Command::new(&rocm)
+        .args(["examine", "--verbose"])
+        .env("HOME", &st.home_dir)
+        .env("USERPROFILE", &st.home_dir)
+        .env_remove("ROCM_CLI_CONFIG_DIR")
+        .env_remove("ROCM_CLI_DATA_DIR")
+        .env_remove("ROCM_CLI_CACHE_DIR")
+        .output()
+        .expect("failed to run installed rocm examine");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    state_mut(world).default_folders_report = combined;
+}
+
+#[then("the installed rocm keeps its data and cache in the folder the installer named")]
+async fn then_default_folder_is_where_files_live(world: &mut E2eWorld) {
+    let st = state(world);
+    // The installer named the default folder in words; what it names is the
+    // user's home folder plus `.rocm`, so that is what the installed tool must
+    // report.
+    let folder = st.home_dir.join(".rocm");
+    let report = &st.default_folders_report;
+    let data = super::examine_steps::field_value(report, "data_dir")
+        .unwrap_or_else(|| panic!("examine reported no data_dir:\n{report}"));
+    let cache = super::examine_steps::field_value(report, "cache_dir")
+        .unwrap_or_else(|| panic!("examine reported no cache_dir:\n{report}"));
+    assert_eq!(
+        canonical_without_verbatim(Path::new(data)),
+        canonical_without_verbatim(&folder),
+        "data dir"
+    );
+    assert!(
+        canonical_without_verbatim(Path::new(cache))
+            .starts_with(canonical_without_verbatim(&folder)),
+        "the cache dir {cache} is not inside {}",
+        folder.display()
+    );
 }
 
 #[then("the seeded config does not pin a serving engine")]

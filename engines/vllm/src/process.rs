@@ -238,19 +238,95 @@ pub(crate) fn serve_http(mut request: ServeHttpRequest) -> Result<()> {
         return Err(e);
     }
 
+    let status =
+        wait_for_ready_server_to_end(&mut child, &request.state_path, request.log_path.as_deref())?;
+    if status.success() {
+        Ok(())
+    } else {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// Sends the server's output to the service log, starting the log over and
+/// through an append-mode handle (`rocm_core::start_service_log`).
+///
+/// The handle the server writes through has to append: the CLI and the daemon
+/// append a line to this log when they stop the service, while the server is
+/// still writing, and a handle with its own offset would write over that line.
+fn attach_service_log(command: &mut ProcessCommand, log_path: &Path) -> Result<()> {
+    let log = rocm_core::start_service_log(log_path)
+        .with_context(|| format!("failed to start {}", log_path.display()))?;
+    command.stdout(Stdio::from(
+        log.try_clone().context("failed to clone log handle")?,
+    ));
+    command.stderr(Stdio::from(log));
+    Ok(())
+}
+
+/// What `serve_http` does once the server has reported ready: wait for it to
+/// end, write how it ended to the service log ([`note_ready_server_exit`]), and
+/// record the terminal state, `stopped` for a clean exit and `failed` otherwise.
+fn wait_for_ready_server_to_end(
+    child: &mut std::process::Child,
+    state_path: &Path,
+    log_path: Option<&Path>,
+) -> Result<std::process::ExitStatus> {
+    let ready_at = Instant::now();
+    let server_pid = child.id();
     let status = child.wait().context("failed waiting for vLLM server")?;
+    note_ready_server_exit(log_path, server_pid, ready_at.elapsed(), status);
     crate::state::write_terminal_state(
-        &request.state_path,
+        state_path,
         if status.success() {
             "stopped"
         } else {
             "failed"
         },
     )?;
-    if status.success() {
-        Ok(())
-    } else {
-        std::process::exit(status.code().unwrap_or(1));
+    Ok(status)
+}
+
+/// The line the service log gets when the server this process spawned ends
+/// after it reported ready: its PID, how long after ready it ended, and how,
+/// as the platform words it (`signal: 9 (SIGKILL)`, `exit status: 1`).
+///
+/// The service state records only `stopped` or `failed`, and the log held only
+/// what vLLM itself printed before it went. A server killed from outside (the
+/// out-of-memory killer sends `SIGKILL`) prints nothing, so without this line
+/// it cannot be told from one that crashed or was stopped.
+fn ready_server_exit_note(
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) -> String {
+    format!(
+        "rocm: vLLM server (pid {pid}) ended {}s after it reported ready: {status}",
+        after_ready.as_secs()
+    )
+}
+
+/// Appends [`ready_server_exit_note`] to the service log, when there is one.
+///
+/// Written through the log path, not to this process's stderr: the stderr
+/// attach is what `record_engine_serve_http_failure` in `apps/rocm`'s
+/// `engine_ipc.rs` calls "exactly what can be missing". There is a log path only
+/// for a launch that passes `--log-path`, as `rocm serve` and `rocm services
+/// restart` do; a server `rocmd` supervises has none, and writes no note. The
+/// note is also written by the process that supervises the server, so a
+/// supervisor that is itself killed writes nothing. Best-effort, through
+/// [`rocm_core::append_to_service_log`]: a log that cannot be written to must not
+/// change how the server's exit is recorded.
+fn note_ready_server_exit(
+    log_path: Option<&Path>,
+    pid: u32,
+    after_ready: Duration,
+    status: std::process::ExitStatus,
+) {
+    if let Some(log_path) = log_path {
+        rocm_core::append_to_service_log(
+            log_path,
+            &ready_server_exit_note(pid, after_ready, status),
+        );
     }
 }
 
@@ -345,12 +421,9 @@ the ROCm SDK's bundled numa uses renamed symbol versions and cannot satisfy it, 
         vllm_enforce_eager_enabled(),
     )?;
     if let Some(log_path) = log_path {
+        attach_service_log(&mut command, log_path)?;
         let handover = std::env::var(rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV).ok();
-        let log = start_service_log(log_path, request, runtime, handover.as_deref())?;
-        command.stdout(Stdio::from(
-            log.try_clone().context("failed to clone log handle")?,
-        ));
-        command.stderr(Stdio::from(log));
+        write_bind_evidence(log_path, request, runtime, handover.as_deref());
     }
 
     command.spawn().map_err(|error| {
@@ -517,39 +590,44 @@ const HANDOVER_LINE_CHARS_KEPT: usize = 400;
 /// can put at the head of the log.
 const HANDOVER_LINES_KEPT: usize = 100;
 
-/// Create the service log and write the bind evidence as its first lines, for an
-/// engine that fails to bind its port (#1419). The server's own output follows
-/// through the returned handle.
+/// Write the bind evidence into the service log, as its first lines, for an
+/// engine that fails to bind its port (#1419). It is called after
+/// [`attach_service_log`] has started the log over and before the server is
+/// spawned, so the server's own output follows it.
 ///
 /// In order: the CLI's snapshot of the port from the moment it let go of it
 /// (`handover`, taken from the environment by the caller), whether this vLLM sets
 /// `SO_REUSEADDR` on its listener, and a snapshot taken last, as close to the
 /// server's start as this process can get. The probe runs first because it can
 /// take seconds, and the snapshot is only worth having if nothing sits between it
-/// and the spawn. A failed write or a failed probe costs only these lines.
-fn start_service_log(
+/// and the spawn. The lines are appended through `rocm_core::append_to_service_log`,
+/// the way the CLI and the daemon note a stop. A failed write or a failed probe
+/// costs only these lines.
+fn write_bind_evidence(
     log_path: &Path,
     request: &ServeHttpRequest,
     runtime: &VllmRuntime,
     handover: Option<&str>,
-) -> Result<fs::File> {
-    use std::io::Write as _;
-    let mut log = fs::File::create(log_path)
-        .with_context(|| format!("failed to create {}", log_path.display()))?;
+) {
     let probe = vllm_bind_options_evidence(runtime);
     if let Some(handover) = handover {
-        let _ = write!(log, "{}", handover_log_lines(handover));
+        let lines = handover_log_lines(handover);
+        if !lines.is_empty() {
+            rocm_core::append_to_service_log(log_path, lines.trim_end_matches('\n'));
+        }
     }
-    let _ = writeln!(log, "{}{probe}", rocm_core::port_sockets::LOG_LINE_PREFIX);
-    let _ = write!(
-        log,
-        "{}",
+    rocm_core::append_to_service_log(
+        log_path,
+        &format!("{}{probe}", rocm_core::port_sockets::LOG_LINE_PREFIX),
+    );
+    rocm_core::append_to_service_log(
+        log_path,
         rocm_core::port_sockets::port_snapshot_log_block(
             request.port,
             "just before the vLLM server starts",
         )
+        .trim_end_matches('\n'),
     );
-    Ok(log)
 }
 
 /// The `vllm serve` command for `request`, short of where its output goes:
@@ -579,7 +657,7 @@ fn vllm_server_command(
         ))
         .stdin(Stdio::null());
     apply_therock_env(&mut command, runtime)?;
-    // The CLI's port snapshot is written to the service log by `start_service_log`,
+    // The CLI's port snapshot is written to the service log by `write_bind_evidence`,
     // and the server must not inherit a copy of it.
     command.env_remove(rocm_engine_protocol::HANDOVER_PORT_SNAPSHOT_ENV);
     // After `apply_therock_env`, which may set its own `PYTHONPATH` entry.
@@ -2581,6 +2659,198 @@ mod tests {
         (status, worker_gone, elapsed)
     }
 
+    /// The server's output reaches the log through [`attach_service_log`], and a
+    /// line appended meanwhile, as a stop does, is still there after the
+    /// server's next write: its handle appends rather than keeping its own
+    /// offset.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_appended_beside_the_servers_log_handle_survives_its_next_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        let go = dir.path().join("go");
+        fs::write(&log, "an earlier run\n").expect("plant an old log");
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                r#"echo serving; while [ ! -e "$1" ]; do sleep 0.05; done; echo shutting down"#,
+                "sh",
+            ])
+            .arg(&go);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+        // Wait until the server has written its first line.
+        let started = Instant::now();
+        while fs::read_to_string(&log).expect("read log").is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        rocm_core::append_to_service_log(&log, "rocm: a stop was requested");
+        fs::write(&go, "").expect("let the server go on");
+        child.wait().expect("wait");
+
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            "serving\nrocm: a stop was requested\nshutting down\n",
+            "the log starts over for the run, and the note survives"
+        );
+    }
+
+    /// `serve_http`'s part after readiness, with a real server that is killed
+    /// from outside: the log ends with how it ended and the state reads `failed`.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_killed_from_outside_is_noted_in_the_log_and_recorded_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (log, state) = (dir.path().join("svc.log"), dir.path().join("state.json"));
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; kill -KILL $$"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status =
+            wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait for it");
+
+        assert_eq!(status.signal(), Some(9), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ")
+                && lines[1].ends_with("signal: 9 (SIGKILL)"),
+            "{text}"
+        );
+        let state = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(state["status"], "failed");
+    }
+
+    /// A clean exit is recorded `stopped`, and a server without a log path still
+    /// has its end recorded: the note is bookkeeping and never the record.
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_server_that_exits_cleanly_is_recorded_stopped_with_or_without_a_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state.json");
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, None).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+
+        let log = dir.path().join("svc.log");
+        let mut command = ProcessCommand::new("sh");
+        command.args(["-c", "echo serving; exit 0"]);
+        attach_service_log(&mut command, &log).expect("attach the log");
+        let mut child = command.spawn().expect("spawn sh");
+
+        let status = wait_for_ready_server_to_end(&mut child, &state, Some(&log)).expect("wait");
+
+        assert!(status.success(), "{status}");
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"serving"), "{text}");
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[1].starts_with("rocm: vLLM server (pid ") && lines[1].ends_with("exit status: 0"),
+            "{text}"
+        );
+        let recorded = crate::state::read_service_state(&state).expect("state");
+        assert_eq!(recorded["status"], "stopped");
+    }
+
+    /// The exit status of a real process that runs `script` under `sh`.
+    #[cfg(unix)]
+    fn exit_status_of(script: &str) -> std::process::ExitStatus {
+        ProcessCommand::new("sh")
+            .args(["-c", script])
+            .status()
+            .expect("run sh")
+    }
+
+    /// A server killed from outside, as the out-of-memory killer does, is named
+    /// by its signal; one that exits on its own is named by its code. The two
+    /// are what the service log could not tell apart before.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_names_the_signal_of_a_killed_server_and_the_code_of_one_that_exited() {
+        let killed = ready_server_exit_note(
+            4242,
+            Duration::from_millis(12_900),
+            exit_status_of("kill -KILL $$"),
+        );
+        assert_eq!(
+            killed,
+            "rocm: vLLM server (pid 4242) ended 12s after it reported ready: signal: 9 (SIGKILL)"
+        );
+
+        let exited = ready_server_exit_note(7, Duration::ZERO, exit_status_of("exit 3"));
+        assert_eq!(
+            exited,
+            "rocm: vLLM server (pid 7) ended 0s after it reported ready: exit status: 3"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_appended_after_what_the_server_printed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "INFO Application startup complete.\n").expect("write log");
+
+        note_ready_server_exit(
+            Some(&log),
+            4242,
+            Duration::from_secs(5),
+            exit_status_of("kill -TERM $$"),
+        );
+
+        let text = fs::read_to_string(&log).expect("read log");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"INFO Application startup complete."));
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[1].ends_with("signal: 15 (SIGTERM)"), "{text}");
+    }
+
+    /// A service without a log, or whose log cannot be opened, ends the same way
+    /// it always did: the note is bookkeeping and never an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_note_is_skipped_without_a_writable_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        note_ready_server_exit(None, 1, Duration::ZERO, exit_status_of("exit 0"));
+        // A directory where the log should be: opening it for append fails.
+        note_ready_server_exit(
+            Some(dir.path()),
+            1,
+            Duration::ZERO,
+            exit_status_of("exit 0"),
+        );
+        assert!(
+            fs::read_dir(dir.path()).expect("read dir").next().is_none(),
+            "nothing was written"
+        );
+
+        // The same call on a log that can be written does write, so the skip
+        // above is a failed attempt and not a call that does nothing.
+        let log = dir.path().join("svc.log");
+        fs::write(&log, "").expect("plant a log");
+        note_ready_server_exit(Some(&log), 1, Duration::ZERO, exit_status_of("exit 0"));
+        let text = fs::read_to_string(&log).expect("read log");
+        assert!(
+            text.starts_with("rocm: vLLM server (pid 1) ended 0s") && text.ends_with('\n'),
+            "{text:?}"
+        );
+    }
+
     /// The readiness-failure teardown with a real stop and a short grace: a
     /// server that ignores `SIGTERM`, and its worker, are killed, the teardown
     /// returns within about twice the grace period, and the service is recorded
@@ -3008,14 +3278,21 @@ mod tests {
         )?;
         let runtime = test_vllm_runtime(Some(python), None);
         let log_path = dir.path().join("service.log");
-        // A log left by an earlier launch is started afresh, not appended to.
-        fs::write(&log_path, "stale line from an earlier launch\n")?;
+        // The order a launch runs in: the log is started afresh (a log left by an
+        // earlier launch is not appended to), the evidence is written, and then the
+        // server spawns and writes through the handle it was given.
+        let launch = |handover: Option<&str>| -> Result<()> {
+            fs::write(&log_path, "stale line from an earlier launch\n")?;
+            let mut server = ProcessCommand::new("sh");
+            server.args(["-c", "echo 'server output'"]);
+            attach_service_log(&mut server, &log_path)?;
+            write_bind_evidence(&log_path, &keyed_launch_request(), &runtime, handover);
+            assert!(server.spawn()?.wait()?.success());
+            Ok(())
+        };
         // Text from the environment: an escape sequence and a line with no prefix.
         let handover = "rocm: socket snapshot, from the CLI:\n\u{1b}[31mport 8000: nothing\n";
-        let mut log =
-            start_service_log(&log_path, &keyed_launch_request(), &runtime, Some(handover))?;
-        // What the server writes through the same handle follows the evidence.
-        std::io::Write::write_all(&mut log, b"server output\n")?;
+        launch(Some(handover))?;
         let text = fs::read_to_string(&log_path)?;
         let lines: Vec<&str> = text.lines().collect();
         assert!(!text.contains("stale line"), "{text}");
@@ -3035,8 +3312,7 @@ mod tests {
         assert!(lines[4].starts_with("rocm: port 8000: "), "{text}");
         assert_eq!(lines.last(), Some(&"server output"), "{text}");
         // Without a handover there is no first block, and nothing else changes.
-        let log = start_service_log(&log_path, &keyed_launch_request(), &runtime, None)?;
-        drop(log);
+        launch(None)?;
         let text = fs::read_to_string(&log_path)?;
         assert!(text.starts_with("rocm: vllm 9: probe line\n"), "{text}");
         Ok(())

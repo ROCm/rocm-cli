@@ -15,8 +15,16 @@ Feature: Model serving
   # @expected-failure tags. Engine requirements are declared via @requires-engine
   # so the harness can skip a scenario whose engine can't start on this host.
 
-  @id:serve-short-name-expansion
+  # The vLLM half of short-name expansion: `rocm serve qwen2.5 --engine vllm` must
+  # print the full id of the build it will serve. That needs `a managed runtime is
+  # active` (the plan is printed only after the runtime is found) and a host vLLM
+  # can start on, which `@requires-gpu @requires-engine:vllm` selects; why, and
+  # which hosts skip, is in the doc comment of
+  # `the_short_name_scenarios_set_up_a_runtime_and_run_only_where_vllm_does` in
+  # tests/e2e-cucumber/src/expectation.rs. serve-33 holds the native-Windows refusal.
+  @id:serve-short-name-expansion @requires-gpu @requires-engine:vllm
   Scenario: serve-01 - Short model names are expanded to their full name
+    Given a managed runtime is active
     When the user serves a model using its short name
     Then the output shows the full model name
 
@@ -24,13 +32,17 @@ Feature: Model serving
   # of the same model per engine, so the names need not be identical -- what must
   # hold is that each engine names the build it will serve.
   #
-  # This discriminates nothing yet: the scenario is an expected failure on every
-  # host while its xfail row stands, and the vLLM run stops before printing a
-  # plan, so the step panics there whatever the lemonade half did. It becomes
-  # regression coverage when that row is narrowed. serve-60 and the unit tests in
-  # serve_cmd.rs are what hold the per-engine refs in the meantime.
-  @id:serve-short-name-consistent-across-engines
+  # Both engines run on one host, so it is gated and set up like serve-01 for the
+  # vLLM half. The lemonade half needs no runtime (`engine_manages_own_runtime` in
+  # apps/rocm/src/engine_install_env.rs). Each half is checked by the plan it
+  # printed, so a serve that is refused before its plan names the engine and
+  # the refusal rather than a name that was not expanded. The catalog side of the
+  # per-engine refs is held by
+  # `serve_small_assistant_resolves_the_gguf_build_on_lemonade` in
+  # apps/rocm/src/serve_engine_select.rs.
+  @id:serve-short-name-consistent-across-engines @requires-gpu @requires-engine:vllm
   Scenario: serve-02 - Every engine expands a short name rather than serving it
+    Given a managed runtime is active
     When the user serves the same short name with different engines
     Then every engine expands it to the full name of the model it will serve
 
@@ -83,11 +95,7 @@ Feature: Model serving
   # lemonade per-PR canary: one real lemonade serve runs on every PR (the
   # counterpart to the vLLM canary above).
   #
-  # ROCMAI-550's device-reporting Then is a live assertion on every lane that
-  # runs this scenario, lemonade+linux included: the ROCMAI-898 row that
-  # expected the whole scenario to fail there was deleted (#1185), so it is
-  # expected to pass, and expectations.toml's header gives the evidence. The
-  # device it checks is the one `reported_device` in
+  # ROCMAI-550's device-reporting Then checks the device `reported_device` in
   # engines/lemonade/src/device_policy.rs puts in the service's health report.
   @id:serve-lemonade-inference @requires-gpu @requires-engine:lemonade
   Scenario: serve-07 - A model served on lemonade responds to inference requests
@@ -283,9 +291,7 @@ Feature: Model serving
   # bus, so this skips on a lane whose job reaches a single GPU even when the
   # host has several. Where KFD lists no GPU node or cannot be read, the count
   # falls back to the amdgpu DRM cards, which can describe the whole host.
-  # Whether a lane runs it follows the count each job's probe reads, which can
-  # differ between runs of one lane (the comment on the `w7900` arm of `cap` in
-  # expectation.rs's tests records 1 and 4 on two days); a run's
+  # Whether a lane runs it follows the count each job's probe reads; a run's
   # `platform.json` lists the scenario, with the reason, where it was skipped.
   @id:serve-rocr-reindexed-gpu-index-rejected @requires-gpu @requires-multi-gpu @requires-os:linux
   Scenario: serve-20 - Serving pinned past the ROCR-reindexed visible set is refused
@@ -405,8 +411,7 @@ Feature: Model serving
   # E2E_INCLUDE_NIGHTLY is set (nightly.yml, or an include_nightly dispatch of
   # e2e-selfhosted.yml) on a host that has Docker and a supported GPU.
   # On a host without Docker they skip (the nightly job logs whether Docker is
-  # reachable). serve-27's stop failure on Strix Halo Ubuntu (rocm-cli#1058)
-  # passed on the 2026-11-15 and 2026-11-16 nightlies, so its xfail row is gone.
+  # reachable).
   # `@serve-timeout:1200`
   # widens both the harness's readiness poll and the CLI's own
   # ROCM_CLI_AIM_READY_TIMEOUT_SECS (see isolate_cmd) — a cold-start HF weight
@@ -428,9 +433,9 @@ Feature: Model serving
   # same serve+inference fixture `serve-26` uses, rather than adding a new
   # stop/restart mechanism just for AIM.
   #
-  # It stays expect-pass (no xfail row), but the stop it checks can race: after
-  # a deliberate stop, `stop_service` and the supervisor's `finish_after_exit`
-  # (both in engines/aim/src/process.rs) each remove the container, and Docker
+  # The stop it checks can race: after a deliberate stop, `stop_service` and the
+  # supervisor's `finish_after_exit` (both in engines/aim/src/process.rs) each
+  # remove the container, and Docker
   # refuses the second `docker rm -f` with `removal of container ... is already
   # in progress`. `remove` in engines/aim/src/docker.rs retries on that reply
   # until `REMOVAL_IN_PROGRESS_WAIT`; the unit tests
@@ -970,22 +975,13 @@ Feature: Model serving
     And no quantization is suggested for a repo the CLI has not inspected
     And no local server was recorded
 
-  # The pinned Lemonade catalog's smallest vision GGUF needs its mmproj file.
-  # Serving its registered name must retain the router, not flatten the entry
-  # into a single-checkpoint direct serve. Use a scenario-owned port and service;
-  # the additional model download stays off the ordinary per-PR path.
+  # Serving a registered vision GGUF by name must retain
+  # the router, not flatten the entry into a single-checkpoint direct serve. Use
+  # a scenario-owned port and service; the additional model download stays off
+  # the ordinary per-PR path.
   # Linux only: registered names take the router on Windows both with and
   # without the direct llama-server route, so a Windows run cannot tell the
   # two behaviours apart.
-  # No expectations row is added for this scenario. Its 11.5.1 catalog entry
-  # carries an mmproj file (as `COMPLEX_REGISTERED_MODEL` in serving_steps.rs
-  # records; not checked against the pinned catalog), and #1150, which sent
-  # simple `chat`-labelled registered GGUFs down the direct route, still sends
-  # such an entry to the router. So the lane evidence for deleting the
-  # ROCMAI-898 rows (see expectations.toml) does not cover it. It has failed in
-  # Strix Halo Ubuntu jobs of the Nightly workflow both before and after #1150;
-  # those failures were not diagnosed when the ROCMAI-898 rows were deleted, so
-  # whether it needs a row is not settled. It is nightly-only.
   @id:serve-lemonade-complex-registered-inference @requires-gpu @requires-os:linux @requires-engine:lemonade @nightly
   Scenario: serve-57 - A registered vision GGUF retains the Lemonade router and managed lifecycle
     Given a managed runtime is active

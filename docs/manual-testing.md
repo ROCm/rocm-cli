@@ -215,9 +215,16 @@ Expected result:
   `--approve-replacing-active-default` as the flag to add.
 - With `--approve-replacing-active-default`, the install proceeds without
   asking and prints a line crediting that flag by name — not `--yes`.
+- A finished install ends with two lines: `Installed ROCm SDK <version> for
+  <family> (now the active runtime).` and an indented ``next step: run `rocm help` ...``.
+  The version and family match the active runtime's row in `rocm runtimes list`,
+  and the package plan (`package_specs:`, `site_packages:`, `manifest:`) is not
+  printed. With `--verbose` it is printed, and the install still ends with those
+  two lines.
 - `rocm install sdk ... --dry-run` never prompts, whatever the active default
   is: the preview stops before the consent gate. It does refuse what the install
-  would refuse before that gate: see the no-GPU line below.
+  would refuse before that gate: see the no-GPU line below. It prints its whole
+  plan with or without `--verbose`.
 - Which source a preview reads follows the request, and the plan's
   `canonical_source:`, `index_url:` and `source_layout_generation:` lines say so.
   With no pin, `--channel release --family gfx1200` reads
@@ -260,17 +267,33 @@ Expected result:
   preview again, and it prints the complete plan; so does a preview with
   `ROCM_CLI_UV_BINARY` naming a `uv`.
 - On the same host, with a wheel runtime registered whose manifest records no
-  usable Python, `rocm update` (also `--json`, `--dry-run`, and the check the
-  CLI runs at startup) still reports. The text report gives the runtime's
-  verdict and a `python_note:` line saying an update would use `uv` to install
-  the managed Python, which the check did not do. Afterwards the data folder has
-  no `tools` folder and the config folder has no `config.json`. That holds for a
-  canonical-layout runtime; for a ROCm 10 or newer runtime the check resolves the
-  package versions only with a `uv` that is already there. With none, the startup
-  check never fetches one: it records a "needs uv" error and no `uv` appears in
-  the data folder. `rocm update` (also `--json` and `--dry-run`) can still
-  fetch the managed `uv` there, though never a Python. `rocm update --apply` on
-  the same host does prepare the Python, since the install needs it.
+  usable Python, `rocm update` (also `--json` and `--dry-run`) still reports.
+  The text report gives the runtime's verdict and a `python_note:` line saying
+  an update would use `uv` to install the managed Python, which the report did
+  not do. Afterwards the data folder has no `tools` folder and the config folder
+  has no `config.json`. That holds for a canonical-layout runtime; for a ROCm 10
+  or newer runtime these still resolve the package versions with `uv` and can
+  fetch the managed `uv` into the data folder, and `uv` itself downloads a
+  Python to run the compile when the machine has none (into the `python` folder
+  of the data folder, or the one `UV_PYTHON_INSTALL_DIR` names).
+  `rocm update --apply` on the same host does prepare the Python, since the
+  install needs it.
+- The check `rocm` runs before other commands (at most every 12 hours) prints
+  nothing and downloads no `uv` or Python. With the same runtime registered, no
+  check on record (no `therock/startup-update-check.json` in the cache folder)
+  and a file named `python3` on `PATH` that is not a working interpreter,
+  `rocm runtimes list` prints only its own listing, and afterwards the data
+  folder has no `tools` folder and no `python` folder (or, where
+  `UV_PYTHON_INSTALL_DIR` names one, that folder holds nothing new), and the
+  config folder has no `config.json`. With a ROCm 10 or newer runtime registered
+  and no `uv` installed, the check does not check it: the record reads
+  `"status": "error"` and says the runtime needs `uv`, and `rocm update` is what
+  checks that runtime (and can fetch `uv` to do it). With a `uv` installed, the
+  check runs it once, for `uv pip compile`, and tells it not to download a
+  Python: where the machine has a Python the record carries a verdict, and
+  where it has none `uv` cannot read an environment and the record reads
+  `"status": "error"`, with a message that starts "failed to resolve TheRock"
+  and does not carry `uv`'s own text, and the folders above are still empty.
 - With `ROCM_CLI_DISABLE_MANAGED_PYTHON_BOOTSTRAP=1`, or a
   `ROCM_CLI_MANAGED_PYTHON_VERSION` whose Python the layout does not accept
   (such as `3.13` for the canonical layout), on the same host the preview fails
@@ -1933,7 +1956,8 @@ rocm serve <model> --verbose
 
 Kill the engine from a second shell while the first is still streaming — on
 Windows, end the `rocm` child running `__engine-serve-http` in Task Manager; on
-Linux, `kill -9` that same pid (`rocm services list --all` names it).
+Linux, `kill -9` the `supervisor_pid` that `rocm services list --all --json`
+reports for the service (the text listing prints no pid).
 
 Expected result:
 
@@ -1941,11 +1965,22 @@ Expected result:
   not a bare `server process exited`;
 - it exits **non-zero** (`$LASTEXITCODE`, or `echo $?`);
 - `rocm services list --all` shows the record as `failed`, and `rocm services
-  logs <service-id>` ends with the engine's own error.
+  logs <service-id>` ends with the engine's own error. Killing that process
+  also kills the one that would write a `rocm:` note on how the server ended, so
+  there is none here.
+
+To see that note, serve with `--engine vllm` (Linux or WSL) and kill the vLLM
+server itself, the child of that process, after it has reported ready. On Linux
+that is the `engine_pid` that `rocm services list --all --json` reports for the
+service. The log then ends with a line like `rocm: vLLM server (pid <pid>) ended
+<n>s after it reported ready: signal: 9 (SIGKILL)`, and the record is `failed`.
+Only vLLM writes it.
 
 Then repeat, but stop it deliberately from the second shell with `rocm services
 stop <service-id>` instead of killing it. That is the control: the attached
-shell must exit **0** and report a stop rather than a crash.
+shell must exit **0** and report a stop rather than a crash. The log carries a
+`rocm: stop of service <service-id> requested by rocm (pid <pid>) at unix_ms=<n>`
+line, which is the stop being recorded and not a crash.
 
 On the record, expect the stop itself **not** to be what marks it `failed` — but
 do not read a `failed` record here as an automatic bug. The Lemonade and vLLM
@@ -2605,7 +2640,7 @@ Expected result:
   (`Scripts` on Windows) and run
   `/tmp/v/bin/rocm uninstall --dry-run --keep-config --keep-data --keep-cache`.
   A Windows `pipx` or `uv tool` launcher copied to a folder with no Python
-  environment around it is not recognised ([release-trust.md](release-trust.md)).
+  environment around it is not recognised.
 - On a home folder ROCm CLI never touched, the dry run says
   `Nothing managed by rocm-cli would be removed.` and leaves the home folder
   empty (scenario `uninstall-06`): run
