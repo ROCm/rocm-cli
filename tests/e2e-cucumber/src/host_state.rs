@@ -295,10 +295,16 @@ fn sockets_where(proc_net: &str, watch: &dyn Fn(u16) -> bool) -> Vec<String> {
 ///
 /// Anything else (empty, a different layout, a sandboxed `/proc`) is not a table
 /// that was read and found empty.
+///
+/// A copy of `rocm_core::port_sockets::is_socket_table`, held equal to it by
+/// `the_rocm_core_parser_reads_the_same_rows_as_this_one`.
 fn is_proc_net_table(text: &str) -> bool {
-    text.lines()
-        .next()
-        .is_some_and(|header| header.contains("local_address"))
+    text.lines().next().is_some_and(|header| {
+        header
+            .split_whitespace()
+            .take(2)
+            .eq(["sl", "local_address"])
+    })
 }
 
 /// The sockets of both address families, read through `read`.
@@ -749,6 +755,28 @@ mod tests {
             1,
             "the words table is read, so the comparison below is not vacuous"
         );
+        for table in [TCP, TCP6, bad.as_str(), states.as_str(), words.as_str()] {
+            assert!(is_proc_net_table(table), "{table}");
+        }
+        for text in [
+            "",
+            "\n",
+            header,
+            "sl local_address",
+            "  sl  local_address rem_address",
+            "x local_address",
+            "sl rem_address local_address",
+            "local_address sl",
+            "# local_address",
+            "sl\tlocal_address",
+            "Inter-|   Receive\n sl local_address",
+        ] {
+            assert_eq!(
+                is_proc_net_table(text),
+                rocm_core::port_sockets::is_socket_table(text),
+                "{text:?}"
+            );
+        }
         for table in [TCP, TCP6, bad.as_str(), states.as_str(), words.as_str()] {
             for port in ports {
                 let ours = sockets_where(table, &|p| p == port);

@@ -20,7 +20,7 @@
 //! stops after `HOLDER_SCAN_BUDGET` with a line saying so.
 //!
 //! The e2e harness reads the same two files for its own failure reports
-//! (`tcp_state_name`, `socket_address` and `sockets_where` in
+//! (`tcp_state_name`, `socket_address`, `sockets_where` and `is_proc_net_table` in
 //! `tests/e2e-cucumber/src/host_state.rs`) and keeps its own copy of the parsing:
 //! outside its tests the harness may not depend on this crate (see
 //! `xtask/src/crate_edges.rs`), and it spells states the way `ss` does
@@ -143,8 +143,8 @@ pub fn parse_proc_net_tcp(text: &str, port: u16) -> Vec<SocketRow> {
 /// Whether `text` starts with the column header every `/proc/net/tcp*` file has,
 /// so an empty file, a different layout or a sandboxed `/proc` is not read as a
 /// table with no row on the port.
-#[cfg(any(target_os = "linux", test))]
-fn is_socket_table(text: &str) -> bool {
+#[must_use]
+pub fn is_socket_table(text: &str) -> bool {
     text.lines().next().is_some_and(|header| {
         header
             .split_whitespace()
@@ -403,6 +403,16 @@ fn holders_by_inode_within(wanted: &BTreeSet<u64>, budget: std::time::Duration) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs on the non-Linux jobs, the only place the fallback is compiled in.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_platform_with_no_proc_says_so_in_one_line() {
+        assert_eq!(
+            port_socket_snapshot(11435),
+            "port 11435: no socket snapshot on this platform"
+        );
+    }
 
     const HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
