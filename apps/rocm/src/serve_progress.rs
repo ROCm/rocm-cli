@@ -325,12 +325,9 @@ pub(crate) fn latest_meaningful_log_line(
     let lines = rocm_core::tail_lines(path, LOG_TAIL_LINES, LOG_TAIL_BYTES).ok()?;
     lines.into_iter().rev().find_map(|line| {
         // Not the engine's: the port snapshots and the probe line a vLLM launch
-        // writes at the head of its log, which would otherwise be the label while
-        // the engine is silent.
-        if line
-            .trim_start()
-            .starts_with(rocm_core::port_sockets::LOG_LINE_PREFIX)
-        {
+        // writes at the head of its log, and the hint the supervisor writes back
+        // after a failed start, which would otherwise be the label.
+        if rocm_core::is_rocm_authored_log_line(line.trim_start()) {
             return None;
         }
         let sanitized = sanitize_log_line(&line, endpoint_api_key);
@@ -1458,6 +1455,32 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("INFO 12-17 Loading model weights took 1.2 GB")
+        );
+    }
+
+    /// After a failed start the supervisor writes the engine's bail, hint
+    /// included, back into the same log, and the engine's own line is the label,
+    /// not the hint quoted back as if the engine had said it.
+    #[test]
+    fn latest_meaningful_log_line_leaves_out_the_hint_rocm_wrote_after_a_failure() {
+        let engine = "ERROR 12-17 torch.OutOfMemoryError: HIP out of memory";
+        let log = format!(
+            "{engine}\n\
+             vLLM server process exited before becoming ready\n\
+             {}torch.OutOfMemoryError). Lower the memory reservation.\n\
+             For conditional remediation, run `{} 'torch.OutOfMemoryError'`.\n\
+             {}HSA_STATUS_ERROR_EXCEPTION) in the startup log; the server will not become ready\n",
+            rocm_core::VLLM_OOM_DETECTED_PREFIX,
+            rocm_core::VLLM_OOM_DIAGNOSE_COMMAND,
+            rocm_core::VLLM_FATAL_STARTUP_DETECTED_PREFIX,
+        );
+        let path = std::env::temp_dir().join(format!("serve-progress-{}.log", unique_suffix()));
+        std::fs::write(&path, log).unwrap();
+        let line = latest_meaningful_log_line(&path, None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            line.as_deref(),
+            Some("vLLM server process exited before becoming ready")
         );
     }
 

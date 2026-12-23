@@ -69,10 +69,13 @@ pub const VLLM_OOM_DIAGNOSE_COMMAND: &str = "rocm diagnose --symptom";
 /// `a_line_rocm_wrote_that_names_a_failure_marker_is_not_a_failure` there for the
 /// prefix.
 ///
-/// Public so the scans outside this crate leave such lines out too: the import
+/// Public so the readers outside this crate leave such lines out too: the import
 /// and extension-load scans in the vLLM adapter's `startup_diagnostics.rs`
-/// (`import_failure_line`, `extension_load_failure_hint`). The out-of-memory scan
-/// here and the fatal-startup scan in `crate::vllm_fatal` call it directly.
+/// (`import_failure_line`, `extension_load_failure_hint`) and the serve status
+/// label in `apps/rocm/src/serve_progress.rs` (`latest_meaningful_log_line`). The
+/// out-of-memory scan here and the fatal-startup scan in `crate::vllm_fatal` call
+/// it directly. A caller trims leading whitespace first, as the prefix test
+/// anchors at the start of the line.
 pub fn is_rocm_authored_log_line(segment: &str) -> bool {
     segment.contains(VLLM_OOM_DETECTED_PREFIX)
         || segment.contains(VLLM_OOM_DIAGNOSE_COMMAND)
