@@ -512,16 +512,21 @@ print("no create_server_socket under vllm/entrypoints (vllm %s at %s)" % (versio
 /// How much of a failed probe's output the evidence line keeps.
 const VLLM_BIND_OPTIONS_STDERR_KEPT: usize = 200;
 
-/// Another program's text or an error's, as one bounded line for the service log:
-/// control sequences and line breaks removed by `rocm_core::terminal`'s
-/// `strip_terminal_control_sequences`, the helper every log-line sanitiser in
-/// this change uses, so it cannot pass for a log line of its own, and cut at
-/// [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters.
-fn evidence_text(text: &str) -> String {
+/// Text that another program or the environment supplied, as bounded text for the
+/// service log: the ends trimmed, control sequences and line breaks removed by
+/// `rocm_core::terminal`'s `strip_terminal_control_sequences`, so it cannot pass
+/// for a log line of its own, and cut at `max_chars` characters.
+fn bounded_log_text(text: &str, max_chars: usize) -> String {
     rocm_core::terminal::strip_terminal_control_sequences(text.trim())
         .chars()
-        .take(VLLM_BIND_OPTIONS_STDERR_KEPT)
+        .take(max_chars)
         .collect()
+}
+
+/// A failed probe's output or an error, as one line for the service log, cut at
+/// [`VLLM_BIND_OPTIONS_STDERR_KEPT`] characters.
+fn evidence_text(text: &str) -> String {
+    bounded_log_text(text, VLLM_BIND_OPTIONS_STDERR_KEPT)
 }
 
 /// The one line [`VLLM_BIND_OPTIONS_SCRIPT`] prints, or why there is none.
@@ -560,8 +565,8 @@ fn vllm_bind_options_evidence_within(runtime: &VllmRuntime, timeout: Duration) -
     }
 }
 
-/// The CLI's handed-over snapshot as log lines of rocm's own: each line stripped
-/// of control sequences and cut to a bounded length, and started with
+/// The CLI's handed-over snapshot as log lines of rocm's own: each line bounded
+/// by [`bounded_log_text`] and started with
 /// [`rocm_core::port_sockets::LOG_LINE_PREFIX`] where it does not already. The
 /// text comes from the environment, which anything may have set, so it is not
 /// written as it stands.
@@ -571,8 +576,7 @@ fn handover_log_lines(handover: &str) -> String {
         .lines()
         .take(HANDOVER_LINES_KEPT)
         .map(|line| {
-            let line = rocm_core::terminal::strip_terminal_control_sequences(line);
-            let line: String = line.chars().take(HANDOVER_LINE_CHARS_KEPT).collect();
+            let line = bounded_log_text(line, HANDOVER_LINE_CHARS_KEPT);
             if line.starts_with(prefix) {
                 format!("{line}\n")
             } else {
