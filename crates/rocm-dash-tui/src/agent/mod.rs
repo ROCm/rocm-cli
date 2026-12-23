@@ -18,10 +18,13 @@
 //! Rig API verified against `rig-core = "=0.38.1"` (Context7 `/websites/rig_rs`
 //! and vendored source). The local-endpoint seam is the Chat Completions API
 //! (not the default Responses API), reached via `CompletionsClient`. Tool
-//! calling uses `agent.prompt(text).max_turns(N).with_history(history)` so the
-//! model can call tools and then answer — one final reply to the UI. A
-//! mutating tool never runs inside that loop: it posts its intent on the
-//! approval channel for the operator and the model is told it was surfaced.
+//! calling uses
+//! `agent.stream_prompt(text).multi_turn(N).with_history(history)` so the
+//! model can call tools and then answer, with the answer text reaching the UI
+//! through a [`DeltaSink`] as it is generated rather than in one lump at the
+//! end. A mutating tool never runs inside that loop: it posts its intent on
+//! the approval channel for the operator and the model is told it was
+//! surfaced.
 //!
 //! This file re-exports the submodules' public items, so the `crate::agent::*` paths
 //! that in-crate and cross-crate consumers use keep resolving.
@@ -126,15 +129,41 @@ pub struct StateSnapshot {
     pub bench_rows: Vec<BenchmarkRow>,
 }
 
+/// Where a backend pushes answer text while it is still being generated,
+/// ahead of the assembled reply [`AgentClient::complete`] finally returns.
+///
+/// A plain `Fn` rather than a channel, so the seam stays free of any runtime:
+/// the live path hands over a closure that posts a
+/// `ClientMsg::ChatDelta`, a test one that appends to a `Vec`, and a backend
+/// that cannot stream simply never calls it. The deltas are the answer text
+/// only — never reasoning, never tool chatter — and `complete` still returns
+/// the whole reply, so a caller that passes [`DISCARD_DELTAS`] gets the same
+/// `Result<String, AgentError>` it got before streaming existed. Only that
+/// return value: the request on the wire now carries `"stream": true`, and the
+/// error a failure is mapped from is `rig`'s streaming one rather than its
+/// prompt one.
+pub type DeltaSink<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// A [`DeltaSink`] that drops every delta, for a caller that wants only the
+/// assembled reply (the offline demo's own assertions, and tests that are
+/// about something other than the arrival order).
+pub const DISCARD_DELTAS: DeltaSink<'static> = &|_: &str| {};
+
 /// The swappable chat backend seam.
 #[async_trait]
 pub trait AgentClient: Send + Sync {
     /// Complete a conversation. `history` ends with the current user turn;
-    /// `snapshot` is the read-only telemetry view the tools may query.
+    /// `snapshot` is the read-only telemetry view the tools may query;
+    /// `deltas` receives the answer text as it is generated.
+    ///
+    /// The return value is the complete reply either way — the sink is an
+    /// early view of it, not a replacement — so the caller's annotate /
+    /// timeout / error handling is unchanged by whether a backend streams.
     async fn complete(
         &self,
         history: &[ChatTurn],
         snapshot: StateSnapshot,
+        deltas: DeltaSink<'_>,
     ) -> Result<String, AgentError>;
 
     /// The model id this backend actually sends with each request.

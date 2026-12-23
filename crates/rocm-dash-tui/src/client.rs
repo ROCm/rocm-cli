@@ -59,7 +59,21 @@ pub enum ClientMsg {
         elapsed_s: u64,
         total_s: u64,
     },
-    /// Chat agent produced a reply (TUI-internal — NOT a `core::protocol::Event`).
+    /// A piece of the in-flight chat reply, posted as the model generates it
+    /// (TUI-internal — NOT a `core::protocol::Event`).
+    ///
+    /// Rides the same channel as [`ClientMsg::ChatReply`] so the two cannot
+    /// arrive out of order: every delta for a request is delivered before the
+    /// reply that finalises it.
+    ChatDelta {
+        text: String,
+    },
+    /// Chat agent finished a reply (TUI-internal — NOT a `core::protocol::Event`).
+    ///
+    /// `text` is the WHOLE reply, not the last piece of it: it arrives after
+    /// any [`ClientMsg::ChatDelta`] for the same request and replaces what
+    /// they accumulated, so the transcript ends up holding the annotated
+    /// final answer whether or not the backend streamed.
     ChatReply {
         text: String,
     },

@@ -23,6 +23,12 @@ use crate::ui::theme::Theme;
 /// Block glyph used to mark the text-entry caret while focused.
 const CURSOR_GLYPH: &str = "▋";
 
+/// Shown in place of the waiting spinner once the reply has begun arriving:
+/// the transcript is already moving, so this only has to say the turn is not
+/// over — which is also what says a new message cannot be sent yet
+/// (`AppState::submit_chat` returns early while `chat_sending`).
+const STREAMING_HINT: &str = "▋ the reply is arriving above…";
+
 /// Transcript panel title when no backend is built and nothing can be named.
 const TITLE_PREFIX: &str = "Chat";
 /// Appended when the model id is the resolver's placeholder rather than a name
@@ -390,13 +396,25 @@ fn transcript_lines_from_turns<'a>(turns: &'a [ChatTurn], theme: &Theme) -> Vec<
 fn draw_input(f: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let health = state.chat_endpoint_health();
 
-    // While a request is in flight, show a spinner and suppress the caret —
-    // input is disabled until the reply or error turn lands. When the backing
-    // endpoint isn't ready yet, say so instead of an unexplained spinner.
+    // While a request is in flight the input line is replaced by a spinner and
+    // the caret is suppressed: sending is refused until the reply or error turn
+    // lands (`AppState::submit_chat` returns early while `chat_sending`). When
+    // the backing endpoint isn't ready yet, say so instead of an unexplained
+    // spinner.
+    //
+    // Once the answer starts arriving the transcript above IS the progress
+    // indicator, so the waiting spinner stands down and the panel says instead
+    // that the turn is not over. A model that is visibly answering also settles
+    // the `wait_reason` question (it cannot be unreachable), so streaming is
+    // checked first.
     if state.chat_sending {
-        let (title, body): (&str, String) = match health.wait_reason() {
-            Some(reason) => ("Message (waiting on the model)", format!("⠿ {reason}")),
-            None => ("Message (sending…)", "⠿ waiting for the agent…".to_owned()),
+        let (title, body): (&str, String) = if state.chat_streaming() {
+            ("Message (replying…)", STREAMING_HINT.to_owned())
+        } else {
+            match health.wait_reason() {
+                Some(reason) => ("Message (waiting on the model)", format!("⠿ {reason}")),
+                None => ("Message (sending…)", "⠿ waiting for the agent…".to_owned()),
+            }
         };
         let inner = panel::bento(f, area, Some(title), BoxRole::Warning, false, theme);
         let line = Line::from(Span::styled(body, Style::default().fg(theme.muted)));
@@ -1006,6 +1024,54 @@ mod tests {
         assert!(
             !out.contains("waiting for the agent"),
             "not the generic spinner"
+        );
+    }
+
+    /// Once the answer starts arriving the transcript IS the progress
+    /// indicator, so the waiting spinner stands down — but the panel still has
+    /// to say the turn is not over, which is the only thing on screen telling
+    /// the user the request has not finished.
+    ///
+    /// About what is DRAWN only. That sending stays refused for as long as
+    /// this panel is drawn is `submit_chat`'s doing, pinned by
+    /// `chat_submit_ignored_while_request_in_flight` in `app::actions`.
+    #[test]
+    fn a_streaming_reply_replaces_the_waiting_spinner_with_the_partial_answer() {
+        // A remote endpoint, so `wait_reason` has nothing to say and the
+        // generic spinner is what the waiting phase shows.
+        let mut s = AppState::new("t".into(), "default-dark".into());
+        s.active_tab = crate::app::ActiveTab::Chat;
+        s.set_chat_config(
+            Some(crate::llm::LlmConfig {
+                base_url: "https://gateway.example.com/v1".into(),
+                model: "m".into(),
+                model_named: true,
+                api_key: None,
+                auth_header: None,
+            }),
+            true,
+        );
+        s.chat.push(ChatTurn::user("how is gpu 0?"));
+        s.chat_sending = true;
+        assert!(
+            render_str(&mut s).contains("waiting for the agent"),
+            "precondition: nothing has arrived yet"
+        );
+
+        s.on_chat_delta("GPU 0 is healthy.".to_string());
+
+        let out = render_str(&mut s);
+        assert!(
+            out.contains("GPU 0 is healthy."),
+            "the partial answer is on screen before the reply lands:\n{out}"
+        );
+        assert!(
+            !out.contains("waiting for the agent"),
+            "nothing is being waited for once the model is answering:\n{out}"
+        );
+        assert!(
+            out.contains("replying"),
+            "the input panel must still say the turn is not over:\n{out}"
         );
     }
 
