@@ -3061,6 +3061,13 @@ sdk install
         body: &str,
         timeout_secs: Option<u64>,
     ) -> (Result<TheRockPipPackageVersions>, Duration) {
+        // The stand-in script finds `cat` and `sleep` through `PATH`, and
+        // `spawning_the_test_sleep_waits_while_another_test_has_replaced_path`
+        // empties it for a while: with the lock held, the script runs against
+        // the `PATH` the test process started with.
+        let _env = crate::test_support::PROCESS_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (root, paths) = super::super::super::test_support::test_paths(label);
         let uv = root.join("uv");
         rocm_core::fake_executable::write_fake_executable(&uv, format!("#!/bin/sh\n{body}"))

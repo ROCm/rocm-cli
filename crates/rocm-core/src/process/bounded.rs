@@ -398,8 +398,11 @@ fn spawn_captured(
             // Dropping `stdin` at the end of the thread is what delivers EOF. A
             // failed write is dropped: see `run_with_timeout_and_input`. The
             // thread ends when the child exits or is killed, because that closes
-            // the read end and fails any write still blocked on it.
-            let _ = stdin.write_all(&input);
+            // the read end and fails any write still blocked on it. `rocm` runs
+            // with SIGPIPE at its default action, under which that same closed
+            // pipe would end the whole process before the write could fail, so
+            // the write is guarded (see `crate::sigpipe`).
+            let _ = crate::with_sigpipe_ignored(|| stdin.write_all(&input));
         });
     }
     Ok((child, stdout, stderr))
@@ -894,18 +897,67 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
     }
 
+    /// The write to a child that has exited must not end a process that runs with
+    /// SIGPIPE at its default action, which `rocm` does. The test harness leaves
+    /// SIGPIPE ignored, so the check runs in a re-executed copy of this test
+    /// binary that installs the default action first, as
+    /// `engine_stdin_write_under_sig_dfl_is_guarded_not_fatal` in
+    /// [`crate::sigpipe`] does for the engine client.
+    #[cfg(unix)]
+    #[test]
+    #[allow(unsafe_code)] // libc::signal, to install the default action in the child
+    fn input_written_to_a_child_that_exited_does_not_kill_a_process_with_default_sigpipe() {
+        if std::env::var_os("ROCM_TEST_BOUNDED_SIGPIPE_ARM").is_some() {
+            // SAFETY: installing a signal disposition is always safe.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
+            let output = run_with_timeout_and_input(
+                Command::new("true"),
+                &input,
+                Duration::from_secs(10),
+                "process",
+            )
+            .expect("a child that exited without reading must not fail the call");
+            assert!(output.status.success(), "{output:?}");
+            // The writer meets the closed pipe on its own thread, after the call
+            // may already have returned: stay alive long enough for it to.
+            thread::sleep(Duration::from_millis(500));
+            return;
+        }
+
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "process::bounded::tests::input_written_to_a_child_that_exited_does_not_kill_a_process_with_default_sigpipe",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("ROCM_TEST_BOUNDED_SIGPIPE_ARM", "1")
+            .status()
+            .expect("re-exec the test arm in a child process");
+
+        assert!(
+            status.success(),
+            "the write to an exited child ended the process: {status:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_child_that_never_reads_its_input_still_ends_at_the_deadline() {
         for shell in grandchild_shells() {
-            // `sleep 30 & wait`, as in the timeout case above, leaves a
-            // grandchild that inherits the child's stdin read end. The input
-            // cannot be written past the pipe's capacity while that holds it
-            // open, so a call that waited for its write would wait out the
-            // 30 seconds.
+            // A non-interactive shell gives a background command `/dev/null` as
+            // its stdin, so a bare `sleep 30 &` would not hold the pipe. The
+            // shell saves its own stdin on descriptor 3 and the `sleep` is
+            // redirected from it, which makes the `sleep` a grandchild holding
+            // the input pipe's read end after the shell is killed at the
+            // deadline. The input cannot be written past the pipe's capacity
+            // while that is open, so a call that waited for its write would
+            // wait out the 30 seconds.
             let input = vec![b'x'; INPUT_LARGER_THAN_A_PIPE];
             let mut command = Command::new(shell);
-            command.args(["-c", "sleep 30 & wait"]);
+            command.args(["-c", "exec 3<&0; sleep 30 <&3 & wait"]);
 
             let started = Instant::now();
             let error =
