@@ -518,7 +518,13 @@ pub(super) fn detect_linux_amdgpu_driver_version() -> Option<String> {
             return Some(version.to_owned());
         }
     }
-    let capture = probe_exec::run("modinfo", &["amdgpu"], probe_exec::SHORT);
+    amdgpu_version_from_modinfo("modinfo", probe_exec::SHORT)
+}
+
+/// The `version:` line `modinfo amdgpu` prints, with the program and its limit
+/// passed in so a test runs a stand-in program and a limit it can wait out.
+fn amdgpu_version_from_modinfo(program: &str, timeout: std::time::Duration) -> Option<String> {
+    let capture = probe_exec::run(program, &["amdgpu"], timeout);
     if !capture.succeeded() {
         return None;
     }
@@ -1015,5 +1021,66 @@ mod tests {
         assert!(!kfd_gfx_target_version_is_gpu("not-a-number"));
         assert!(kfd_gfx_target_version_is_gpu("90402"));
         assert!(kfd_gfx_target_version_is_gpu("110000"));
+    }
+}
+
+/// What the `modinfo amdgpu` read makes of each way its program can end, run
+/// through the real executor against stand-in programs.
+#[cfg(test)]
+// Stand-in programs are shell scripts: a Unix test.
+#[cfg(unix)]
+mod modinfo_outcome_tests {
+    use super::*;
+    use crate::test_support::{Ending, plant_stand_in as plant};
+    use std::time::Duration;
+
+    const LISTING: &str = "filename: /lib/modules/6.8.0/updates/dkms/amdgpu.ko\nversion: 6.8.5\nlicense: GPL and additional rights";
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn read(ending: &Ending, text: &str) -> Option<String> {
+        let (_dir, program) = plant(ending, text);
+        amdgpu_version_from_modinfo(&program, LIMIT)
+    }
+
+    #[test]
+    fn a_modinfo_that_is_not_installed_reads_as_no_version() {
+        assert_eq!(read(&Ending::Missing, ""), None);
+    }
+
+    #[test]
+    fn a_modinfo_that_exits_non_zero_reads_as_no_version() {
+        assert_eq!(read(&Ending::PrintsThenExits(1), LISTING), None);
+    }
+
+    #[test]
+    fn a_modinfo_that_times_out_reads_as_no_version_even_after_printing_one() {
+        assert_eq!(read(&Ending::PrintsThenHangs, LISTING), None);
+    }
+
+    #[test]
+    fn a_modinfo_killed_by_a_signal_reads_as_no_version() {
+        assert_eq!(read(&Ending::Killed, LISTING), None);
+    }
+
+    #[test]
+    fn a_modinfo_that_exits_zero_gives_its_version_line() {
+        assert_eq!(
+            read(&Ending::PrintsThenExits(0), LISTING).as_deref(),
+            Some("6.8.5")
+        );
+    }
+
+    #[test]
+    fn a_modinfo_that_exits_zero_with_a_writer_left_behind_gives_the_version_that_arrived() {
+        assert_eq!(
+            read(&Ending::PrintsThenExitsLeavingAWriter, LISTING).as_deref(),
+            Some("6.8.5")
+        );
+    }
+
+    #[test]
+    fn an_in_tree_module_that_prints_no_version_line_reads_as_no_version() {
+        let listing = "filename: /lib/modules/6.8.0/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko\nlicense: GPL and additional rights";
+        assert_eq!(read(&Ending::PrintsThenExits(0), listing), None);
     }
 }
