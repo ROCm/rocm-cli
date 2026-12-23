@@ -3648,6 +3648,30 @@ mod tests {
         assert_eq!(line, None, "a confirmed stop reports nothing");
     }
 
+    /// The same for a child that exited when asked to stop while the tree under it
+    /// was not seen whole: the new outcome is reaped and reported as its own
+    /// label, and names a process under the child, not the child.
+    #[test]
+    fn a_termination_that_did_not_see_the_tree_whole_reaps_the_child_and_says_so() {
+        let (kill_fired, pid, still_there, line) = reap_after_a_reported_stop(
+            rocm_core::TerminationOutcome::TreeNotSeen,
+            "recovery supervisor",
+        );
+
+        assert!(
+            kill_fired,
+            "the reap returned while the child was still running: it did not wait"
+        );
+        assert!(!still_there, "the child must be waited for and reaped");
+        assert_eq!(
+            line,
+            Some(format!(
+                "terminating the recovery supervisor (pid {pid}) ended tree_not_seen: \
+                 a process under the recovery supervisor may still be running"
+            ))
+        );
+    }
+
     /// A termination that saw the child exit but could not account for the
     /// processes under it: the child is waited for and reaped, and the line
     /// names what may still be running — a process under it, not the child.

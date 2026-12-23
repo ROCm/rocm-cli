@@ -213,6 +213,21 @@ fn stop_members(
     }
 }
 
+/// Add to `members` each process of `now` that is not there already, by PID and
+/// start-time together: a PID listed again with another start-time is another
+/// process, which the stop then waits on as well.
+#[cfg(not(windows))]
+fn add_unseen(members: &mut Vec<ProcessIdentity>, now: Vec<ProcessIdentity>) {
+    for found in now {
+        if !members
+            .iter()
+            .any(|known| known.pid == found.pid && known.start_ticks == found.start_ticks)
+        {
+            members.push(found);
+        }
+    }
+}
+
 /// The verdict for a stop that did not see the tree under the root whole: a root
 /// that went away is still not a confirmed stop of what was under it. After
 /// `SIGTERM` alone it is [`TerminationOutcome::TreeNotSeen`], and after the
@@ -395,7 +410,8 @@ enum Signal {
 /// rather than pretending success.
 ///
 /// A tree that could not be seen whole is not reported as a confirmed stop: see
-/// [`TerminationOutcome::DescendantsUnconfirmed`].
+/// [`TerminationOutcome::DescendantsUnconfirmed`], for a stop that had to
+/// escalate, and [`TerminationOutcome::TreeNotSeen`], for one that did not.
 #[must_use]
 pub fn terminate_verified(
     id: &ProcessIdentity,
@@ -411,14 +427,17 @@ pub fn terminate_verified(
 /// [`terminate_verified`] with the read of the process tree supplied by the
 /// caller, so a test gives the stop every answer that read can give, an unlisted
 /// root included, and sees the verdict that comes out of the whole stop. `SIGTERM`
-/// goes to the members that read produced; the escalation to `SIGKILL` reads the
-/// tree again from the live root, which this does not supply.
+/// goes to the members the first read produced. The escalation to `SIGKILL` reads
+/// the tree again through the same `read_tree`, and what that read finds is part of
+/// the stop: a process that started during the grace period is signalled and
+/// waited on, and a second read that did not settle, or that could not list the
+/// root, leaves the tree not seen whole.
 fn terminate_verified_with(
     id: &ProcessIdentity,
     scope: KillScope,
     grace: Duration,
     force: bool,
-    read_tree: impl FnMut() -> crate::process::TreeRead,
+    mut read_tree: impl FnMut() -> crate::process::TreeRead,
 ) -> TerminationOutcome {
     if let Some(verdict) = refusal_before_signalling(identity_state(id)) {
         return verdict;
@@ -438,7 +457,7 @@ fn terminate_verified_with(
     let StopMembers { members, tree_read } = if tree {
         match stop_members(
             id,
-            crate::process::read_settled_tree(read_tree, || identity_state(id)),
+            crate::process::read_settled_tree(&mut read_tree, || identity_state(id)),
         ) {
             Ok(found) => found,
             Err(verdict) => return verdict,
@@ -449,6 +468,10 @@ fn terminate_verified_with(
             tree_read: true,
         }
     };
+
+    // The escalation adds to both below, so a stop on Unix owns them.
+    #[cfg(not(windows))]
+    let (mut members, mut tree_read) = (members, tree_read);
 
     // Unix can request a graceful shutdown before escalating. Windows has no
     // equivalent signal: do not burn the grace period on a no-op. A non-forced
@@ -478,13 +501,40 @@ fn terminate_verified_with(
 
     // Bounded escalation to a forced kill.
     //
-    // While the root is still ours, SIGKILL the live tree from it (re-enumerated,
-    // root verified) — the safest way to reach current children. Then catch any
-    // reparented survivor, but only one we can still *positively* re-verify: a
-    // member with no recorded start-time cannot be distinguished from a process
-    // that recycled its PID during the wait, so its PID is never targeted
-    // directly (it is left to time out rather than risk signalling a stranger).
+    // While the root is still ours, the tree is read again and SIGKILL goes to
+    // what that read adds to the snapshot as well as to the snapshot, each
+    // verified by start-time, so a process started during the grace period is
+    // killed and waited on, and the read's own settledness counts toward the
+    // verdict. Then catch any reparented survivor, but only one we can still
+    // *positively* re-verify: a member with no recorded start-time cannot be
+    // distinguished from a process that recycled its PID during the wait, so its
+    // PID is never targeted directly (it is left to time out rather than risk
+    // signalling a stranger).
     if matches!(identity_state(id), IdentityState::Matches) {
+        #[cfg(not(windows))]
+        if tree {
+            use crate::process::SettledTree;
+            match crate::process::read_settled_tree(&mut read_tree, || identity_state(id)) {
+                SettledTree::Listed {
+                    members: now,
+                    settled,
+                } => {
+                    add_unseen(&mut members, now);
+                    tree_read &= settled;
+                }
+                SettledTree::RootOnly => tree_read = false,
+                // The root stopped being the named process since the check just
+                // above: nothing new is known, and the loop below reaches what
+                // is already in the snapshot without signalling the root.
+                SettledTree::RootChanged | SettledTree::RootUnusable(_) => {}
+            }
+            if matches!(identity_state(id), IdentityState::Matches) {
+                crate::process::signal_snapshot(id.pid, &members, libc::SIGKILL);
+            }
+        } else {
+            send_signal(id, Signal::Kill, false);
+        }
+        #[cfg(windows)]
         send_signal(id, Signal::Kill, tree);
     }
     for member in &members {
@@ -1523,6 +1573,103 @@ mod tests {
         );
         reap(root_child);
         reap(other_child);
+    }
+
+    /// A root that ignores `SIGTERM`, and what the escalation's own read finds:
+    /// `reads_after_the_first` is what every read after the stop's first one
+    /// answers, as a function of the root and a second process that only that read
+    /// lists. The stop's own verdict, and whether that second process was
+    /// signalled and exited, come back with it.
+    #[cfg(target_os = "linux")]
+    fn escalate_with(
+        reads_after_the_first: impl Fn(ProcessIdentity, ProcessIdentity) -> crate::process::TreeRead,
+    ) -> (TerminationOutcome, bool) {
+        let (root_child, _) = spawn_ready("trap '' TERM; echo ready; exec sleep 300");
+        let (late_child, _) = spawn_ready("trap '' TERM; echo ready; exec sleep 300");
+        let root = ProcessIdentity::capture(root_child.id());
+        let late = ProcessIdentity::capture(late_child.id());
+        let reads = std::cell::Cell::new(0);
+
+        let outcome = terminate_verified_with(
+            &root,
+            KillScope::Tree,
+            Duration::from_millis(300),
+            true,
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    crate::process::TreeRead::Tree(vec![root])
+                } else {
+                    reads_after_the_first(root, late)
+                }
+            },
+        );
+        let late_exited = is_exited(identity_state(&late));
+        reap(root_child);
+        reap(late_child);
+        (outcome, late_exited)
+    }
+
+    /// A process born after the stop's snapshot and before the escalation, which
+    /// only the escalation's read lists, is killed and waited on, so the stop is
+    /// `forced` for a reason that is true. Without the read feeding the wait, the
+    /// process is not signalled at all (it is not under the root) and the stop is
+    /// still `forced`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_born_between_sigterm_and_sigkill_is_killed_and_waited_on() {
+        let (outcome, late_exited) =
+            escalate_with(|root, late| crate::process::TreeRead::Tree(vec![root, late]));
+
+        assert_eq!(outcome, TerminationOutcome::Forced);
+        assert!(late_exited, "the late process was killed and is gone");
+    }
+
+    /// An escalation read that never settles leaves the tree not seen whole, so a
+    /// stop that killed its root reports `descendants_unconfirmed`, not `forced`,
+    /// and what that read listed is still killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_escalation_read_that_never_settles_leaves_the_stop_unconfirmed() {
+        let (outcome, late_exited) =
+            escalate_with(|root, late| crate::process::TreeRead::Unsettled(vec![root, late]));
+
+        assert_eq!(outcome, TerminationOutcome::DescendantsUnconfirmed);
+        assert!(late_exited, "what the unsettled read listed is killed");
+    }
+
+    /// An escalation read that cannot list a root that is still the named process
+    /// leaves the tree not seen whole as well, and the root is still killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_escalation_read_that_cannot_list_the_root_leaves_the_stop_unconfirmed() {
+        let (outcome, late_exited) = escalate_with(|_, _| crate::process::TreeRead::RootUnlisted);
+
+        assert_eq!(outcome, TerminationOutcome::DescendantsUnconfirmed);
+        assert!(
+            !late_exited,
+            "the late process was never listed, so never signalled"
+        );
+    }
+
+    /// What a later read adds to the snapshot is what it lists that the snapshot
+    /// does not, by PID and start-time together.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_later_read_adds_only_the_processes_the_snapshot_lacks() {
+        let root = ProcessIdentity::new(10, Some(100));
+        let child = ProcessIdentity::new(11, Some(110));
+        let late = ProcessIdentity::new(12, Some(120));
+        let recycled = ProcessIdentity::new(11, Some(999));
+        let mut members = vec![root, child];
+
+        add_unseen(&mut members, vec![root, child, late, recycled]);
+
+        assert_eq!(
+            members,
+            [root, child, late, recycled],
+            "a known process is not added again; a PID with another start-time is another process"
+        );
     }
 
     /// A tree no read of which settled is not seen whole either.

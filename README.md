@@ -2828,7 +2828,9 @@ gone, while a process under it may still be running:
 - On Windows, taking them down found nothing, and no other recorded process is
   confirmed gone
 - On Linux, the processes under it were not all seen: the process table could
-  not be read for it, or kept changing while it was read
+  not be read for it, or kept changing while it was read. This is reported as
+  `exited when asked to stop` when `SIGTERM` was enough, and as `exited` like
+  the Windows cases when the stop had to use `SIGKILL`
 
 It names it because, in each case, one of the processes under it might still be
 running.

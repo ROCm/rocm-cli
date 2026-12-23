@@ -68,7 +68,7 @@ pub(crate) enum TreeRead {
 /// does not wait on a listing. A failure that lasts all of them ends in
 /// [`SettledTree::RootOnly`] for a root no read listed, and in the last read for
 /// one that never settled, rather than in more waiting.
-pub(crate) const TREE_READ_ATTEMPTS: u32 = 3;
+const TREE_READ_ATTEMPTS: u32 = 3;
 
 /// What [`read_settled_tree`] came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +185,12 @@ pub(crate) fn signal_process_scope(id: &ProcessIdentity, signal: i32, include_tr
 #[cfg(not(windows))]
 #[allow(unsafe_code)] // libc FFI
 pub(super) fn raw_kill(pid: u32, signal: i32) -> std::io::Result<()> {
-    let status = unsafe { libc::kill(pid.cast_signed(), signal) };
+    // A value `pid_t` cannot hold would wrap to a negative number, which `kill(2)`
+    // reads as a process group, or as every process: refuse it instead.
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    };
+    let status = unsafe { libc::kill(raw, signal) };
     if status == 0 {
         Ok(())
     } else {
@@ -196,7 +201,7 @@ pub(super) fn raw_kill(pid: u32, signal: i32) -> std::io::Result<()> {
 /// [`raw_kill`], where a process that is already gone (`ESRCH`) is not an error:
 /// the goal is met.
 #[cfg(not(windows))]
-pub(super) fn kill_pid(pid: u32, signal: i32) -> std::io::Result<()> {
+fn kill_pid(pid: u32, signal: i32) -> std::io::Result<()> {
     match raw_kill(pid, signal) {
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
         result => result,
@@ -786,14 +791,28 @@ mod tests {
         }
     }
 
-    /// A snapshot's members, as `(pid, start)` pairs, or what was found instead.
+    fn pairs(members: &[ProcessIdentity]) -> Vec<(u32, Option<u64>)> {
+        members
+            .iter()
+            .map(|member| (member.pid, member.start_ticks))
+            .collect()
+    }
+
+    /// The members of a read that settled, as `(pid, start)` pairs; anything else,
+    /// an unsettled read included, fails the test, so a test that names a settled
+    /// tree cannot pass on one that is not.
     fn members_of(read: &TreeRead) -> Vec<(u32, Option<u64>)> {
         match read {
-            TreeRead::Tree(members) | TreeRead::Unsettled(members) => members
-                .iter()
-                .map(|member| (member.pid, member.start_ticks))
-                .collect(),
-            other => panic!("expected a tree, got {other:?}"),
+            TreeRead::Tree(members) => pairs(members),
+            other => panic!("expected a settled tree, got {other:?}"),
+        }
+    }
+
+    /// The members of a read that did not settle, as `(pid, start)` pairs.
+    fn unsettled_members_of(read: &TreeRead) -> Vec<(u32, Option<u64>)> {
+        match read {
+            TreeRead::Unsettled(members) => pairs(members),
+            other => panic!("expected an unsettled read, got {other:?}"),
         }
     }
 
@@ -892,6 +911,19 @@ mod tests {
         );
     }
 
+    /// A PID that does not fit a `pid_t` is refused, not wrapped into a negative
+    /// number that `kill(2)` would read as a process group. Signal 0 delivers
+    /// nothing, so a wrapped value that was let through could not hurt here, and
+    /// the refusal is what the assertion is on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_that_does_not_fit_a_pid_t_is_refused() {
+        let error = raw_kill(u32::MAX, 0).expect_err("a wrapped PID is not signalled");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let error = kill_pid(u32::MAX, 0).expect_err("nor is it taken for a process that is gone");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     /// A signal to a process that is already gone is delivered as far as the goal
     /// goes, and the plain call reports it as it is: the difference between
     /// `kill_pid` and `raw_kill` that every caller of the first relies on.
@@ -971,9 +1003,10 @@ mod tests {
         let second = [row(10, 1, 100), row(20, 10, 999), row(21, 20, 210)];
         let read = verified_snapshot(&ProcessIdentity::new(10, Some(100)), &first, &second);
         assert_eq!(
-            members_of(&read),
+            unsettled_members_of(&read),
             [(10, Some(100))],
-            "20 was replaced between the reads, so it and what hangs off it are out"
+            "20 was replaced between the reads, so it and what hangs off it are out, \
+             and the read says it did not settle"
         );
     }
 
@@ -985,7 +1018,7 @@ mod tests {
         let first = [row(10, 1, 100), row(20, 10, 200), row(21, 20, 210)];
         let second = [row(10, 1, 100), row(21, 1, 210)];
         let read = verified_snapshot(&ProcessIdentity::new(10, Some(100)), &first, &second);
-        assert_eq!(members_of(&read), [(10, Some(100))]);
+        assert_eq!(unsettled_members_of(&read), [(10, Some(100))]);
     }
 
     /// The root has to be the process that was named, in both reads: one with
