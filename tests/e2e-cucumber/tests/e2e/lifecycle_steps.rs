@@ -90,6 +90,12 @@ pub struct LifecycleState {
     /// Set by the scenario where the machine has no GitHub CLI, so the
     /// installer's `PATH` is built without one instead of with `fake-gh`.
     gh_missing: bool,
+    /// Set when the install directory is already on the `PATH` of the terminal
+    /// the installer is run from, as for a user who installed before.
+    install_dir_on_terminal_path: bool,
+    /// Set to a folder holding a different `rocm`, which the terminal's `PATH`
+    /// lists before everything else, as for a user with an older install.
+    other_rocm_dir: Option<PathBuf>,
     /// What the installed `rocm examine --verbose` printed with no folder
     /// override set. Kept apart from `last_output` so a scenario can hold it
     /// against what the installer printed.
@@ -634,6 +640,8 @@ async fn given_release_tree(world: &mut E2eWorld) {
         signature_requirement: SignatureRequirement::Required,
         gh_stub_dir: None,
         gh_missing: false,
+        install_dir_on_terminal_path: false,
+        other_rocm_dir: None,
         default_folders_report: String::new(),
     });
 }
@@ -715,6 +723,39 @@ async fn given_fish_configured(world: &mut E2eWorld) {
     let contents = "# the user's own fish settings\nset -gx ROCM_E2E_USER_SETTING 1\n".to_owned();
     std::fs::write(&config, &contents).expect("failed to seed the fish config");
     state_mut(world).fish_config_before_install = Some(contents);
+}
+
+#[given("the shell profile cannot be created")]
+async fn given_profile_cannot_be_created(world: &mut E2eWorld) {
+    // The profile's folder is a file, so the installer cannot create it, as
+    // for a profile on a read-only or missing mount. This holds as root too.
+    let st = state_mut(world);
+    let blocker = st.home_dir.join("blocker");
+    std::fs::write(&blocker, "a file where a folder is needed\n")
+        .expect("failed to create the blocking file");
+    st.custom_profile = Some(blocker.join("profile"));
+}
+
+#[given("the install directory is already on the terminal's PATH")]
+async fn given_install_dir_on_terminal_path(world: &mut E2eWorld) {
+    state_mut(world).install_dir_on_terminal_path = true;
+}
+
+#[given("another rocm comes first on the terminal's PATH")]
+async fn given_other_rocm_first(world: &mut E2eWorld) {
+    let st = state_mut(world);
+    let dir = st.home_dir.join("other-rocm-bin");
+    std::fs::create_dir_all(&dir).expect("failed to create the other rocm's folder");
+    let other = dir.join("rocm");
+    std::fs::write(&other, "#!/bin/sh\necho another rocm\n")
+        .expect("failed to write the other rocm");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to make the other rocm executable");
+    }
+    st.other_rocm_dir = Some(dir);
 }
 
 #[given("the login shell is bash")]
@@ -915,6 +956,43 @@ async fn install_with_key_file(world: &mut E2eWorld) {
     state_mut(world).last_output = out;
 }
 
+/// The `PATH` of a terminal that already finds the installed binaries: the
+/// runner's own `PATH` with `install_dir` in front.
+fn terminal_path_with(install_dir: &Path) -> String {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let entries = std::iter::once(install_dir.to_path_buf()).chain(std::env::split_paths(&current));
+    std::env::join_paths(entries)
+        .expect("the install directory cannot be put on a PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The `PATH` the terminal the installer runs from has when a scenario says
+/// something about it: another `rocm`'s folder first, then the install
+/// directory, each only when the scenario set it, then the runner's own `PATH`.
+/// `None` when the scenario says nothing, so the installer keeps the runner's.
+fn terminal_path_for(st: &LifecycleState) -> Option<String> {
+    if st.other_rocm_dir.is_none() && !st.install_dir_on_terminal_path {
+        return None;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let entries = st
+        .other_rocm_dir
+        .iter()
+        .cloned()
+        .chain(
+            st.install_dir_on_terminal_path
+                .then(|| st.install_dir.clone()),
+        )
+        .chain(std::env::split_paths(&current));
+    Some(
+        std::env::join_paths(entries)
+            .expect("the terminal's PATH cannot be built")
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 async fn install_with_key_file_shell_profile(world: &mut E2eWorld) {
     let st = state(world);
     let install_dir = st.install_dir.clone();
@@ -932,6 +1010,9 @@ async fn install_with_key_file_shell_profile(world: &mut E2eWorld) {
             "ROCM_CLI_SHELL_PROFILE",
             profile.to_string_lossy().into_owned(),
         ));
+    }
+    if let Some(path) = terminal_path_for(st) {
+        shell_on.push(("PATH", path));
     }
     let (out, _ok) = run_installer(world, &install_dir, &download_base, &key_env, &shell_on);
     state_mut(world).last_output = out;
@@ -1455,6 +1536,155 @@ async fn then_shell_profile_updated(world: &mut E2eWorld) {
     assert!(
         out.contains("shell profile updated"),
         "installer did not report the shell profile update:\n{out}"
+    );
+}
+
+#[then("the installer reports the shell profile already configured")]
+async fn then_shell_profile_already_configured(world: &mut E2eWorld) {
+    let out = &state(world).last_output;
+    assert!(
+        out.contains("shell profile already configured"),
+        "installer did not report the shell profile already configured:\n{out}"
+    );
+}
+
+/// What the installer prints for the user whose terminal already finds rocm,
+/// and what it prints for one who must open a new terminal. The first claim is
+/// checked by running `rocm` by name on that terminal's `PATH`, the second by
+/// reading the profile in a new terminal, in the steps that follow.
+const NO_RESTART_NEEDED: &str = "No restart needed: rocm is already on your PATH.";
+const NEW_TERMINAL_ADVICE: &str = "Open a new terminal, then run: rocm examine";
+
+#[then("the installer says no restart is needed")]
+async fn then_installer_says_no_restart(world: &mut E2eWorld) {
+    let out = &state(world).last_output;
+    assert!(
+        out.contains(NO_RESTART_NEEDED) && out.contains("Run: rocm examine"),
+        "installer did not say no restart is needed:\n{out}"
+    );
+    assert!(
+        !out.contains(NEW_TERMINAL_ADVICE),
+        "installer asked for a new terminal that is not needed:\n{out}"
+    );
+}
+
+#[then("the installer does not ask for a new terminal")]
+async fn then_installer_does_not_ask_for_new_terminal(world: &mut E2eWorld) {
+    let out = &state(world).last_output;
+    assert!(
+        !out.contains(NEW_TERMINAL_ADVICE) && !out.contains(NO_RESTART_NEEDED),
+        "installer advised a new terminal, or claimed no restart was needed, when neither is true:\n{out}"
+    );
+}
+
+#[then("the installed rocm binary runs by its path")]
+async fn then_installed_rocm_runs_by_path(world: &mut E2eWorld) {
+    let rocm = installed_binary(&state(world).install_dir, "rocm");
+    let output = Command::new(&rocm)
+        .arg("version")
+        .env("HOME", &state(world).home_dir)
+        .output()
+        .expect("failed to run the installed rocm");
+    assert!(
+        output.status.success(),
+        "{} version failed:\n{}",
+        rocm.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[then("the installer asks for a new terminal")]
+async fn then_installer_asks_for_new_terminal(world: &mut E2eWorld) {
+    let out = &state(world).last_output;
+    assert!(
+        out.contains(NEW_TERMINAL_ADVICE),
+        "installer did not ask for a new terminal:\n{out}"
+    );
+    assert!(
+        !out.contains(NO_RESTART_NEEDED),
+        "installer claimed rocm was already on the PATH when it was not:\n{out}"
+    );
+}
+
+/// Run `script` in a POSIX shell with `HOME` set to the scenario's home, the
+/// given `PATH` and `args` as its positional parameters, and assert that it
+/// succeeded. The scripts below end in `rocm version` after checking that `rocm`
+/// resolves to the installed binary on a PATH they were given, which shows the
+/// claim holds for that PATH. The installer chooses its hint from what `rocm`
+/// resolves to on the PATH it started with, which the same check reproduces.
+fn assert_rocm_version_runs(world: &E2eWorld, script: &str, path: &str, args: &[&str]) {
+    let st = state(world);
+    let output = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .args(args)
+        .env("HOME", &st.home_dir)
+        .env("PATH", path)
+        .output()
+        .expect("failed to run a shell");
+    assert!(
+        output.status.success(),
+        "`{script}` did not run rocm by name:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[then("rocm runs by name in that same terminal")]
+async fn then_rocm_runs_by_name(world: &mut E2eWorld) {
+    let installed = installed_binary(&state(world).install_dir, "rocm")
+        .to_string_lossy()
+        .into_owned();
+    let path = terminal_path_with(&state(world).install_dir);
+    assert_rocm_version_runs(
+        world,
+        r#"[ "$(command -v rocm)" = "$1" ] && rocm version"#,
+        &path,
+        &[&installed],
+    );
+}
+
+#[then("rocm by name in that same terminal is still the other rocm")]
+async fn then_rocm_by_name_is_other(world: &mut E2eWorld) {
+    // The reason the installer asks for a new terminal: this one still runs the
+    // other `rocm`, so "no restart needed" would have been false.
+    let st = state(world);
+    let other = st
+        .other_rocm_dir
+        .as_ref()
+        .expect("the scenario names no other rocm")
+        .join("rocm")
+        .to_string_lossy()
+        .into_owned();
+    let path = terminal_path_for(st).expect("the scenario sets the terminal's PATH");
+    assert_rocm_version_runs(
+        world,
+        r#"[ "$(command -v rocm)" = "$1" ]"#,
+        &path,
+        &[&other],
+    );
+}
+
+#[then("a new terminal that reads the shell profile runs rocm by name")]
+async fn then_new_terminal_runs_rocm(world: &mut E2eWorld) {
+    // A fresh terminal starts from a PATH without the install directory and
+    // reads the profile the installer wrote. Where the scenario has another
+    // `rocm` earlier on the terminal's PATH, the fresh terminal starts with that
+    // folder first too, so the check shows that the profile entry puts the
+    // install directory ahead of it, not only that nothing else is on PATH.
+    let st = state(world);
+    let profile = shell_profile(st).to_string_lossy().into_owned();
+    let installed = installed_binary(&st.install_dir, "rocm")
+        .to_string_lossy()
+        .into_owned();
+    let start_path = match &st.other_rocm_dir {
+        Some(other) => format!("{}:/usr/bin:/bin", other.display()),
+        None => "/usr/bin:/bin".to_owned(),
+    };
+    assert_rocm_version_runs(
+        world,
+        r#". "$1" && [ "$(command -v rocm)" = "$2" ] && rocm version"#,
+        &start_path,
+        &[&profile, &installed],
     );
 }
 

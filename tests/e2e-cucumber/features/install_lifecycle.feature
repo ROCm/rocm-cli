@@ -969,3 +969,63 @@ Feature: Release install lifecycle
     When the release is packaged and signed with the private key file
     And the signed bundle is installed updating the user PATH
     Then the installer names the record of the edits it made
+
+  # `tests/install-sh/run.sh` covers the other combinations of what the closing
+  # hint is chosen from; see its closing-hint block.
+  @id:lifecycle-linux-install-no-restart-when-rocm-on-path @lifecycle @requires-os:linux
+  Scenario: lifecycle-79 - Linux - reinstalling where rocm already works says no restart is needed
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    And a signed bundle installed with the shell profile updated
+    And the install directory is already on the terminal's PATH
+    When the signed bundle is reinstalled with the shell profile updated
+    Then the installer reports the shell profile already configured
+    And the installer says no restart is needed
+    And rocm runs by name in that same terminal
+
+  @id:lifecycle-linux-install-new-terminal-when-path-changed @lifecycle @requires-os:linux
+  Scenario: lifecycle-80 - Linux - a first install that adds rocm to the PATH asks for a new terminal
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file updating the shell profile
+    Then the installer asks for a new terminal
+    And a new terminal that reads the shell profile runs rocm by name
+
+  @id:lifecycle-linux-install-unsaved-profile-names-the-binary @lifecycle @requires-os:linux
+  Scenario: lifecycle-81 - Linux - a profile that cannot be saved does not promise that a new terminal will help
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    And the shell profile cannot be created
+    When the release is packaged and signed with the private key file
+    And the signed bundle is installed with the public key file updating the shell profile
+    Then the installer does not ask for a new terminal
+    And the installer next-step hint names the installed rocm binary
+    And the installed rocm binary runs by its path
+
+  @id:lifecycle-linux-install-new-terminal-when-profile-predates-terminal @lifecycle @requires-os:linux
+  Scenario: lifecycle-82 - Linux - a profile set up before this terminal started still asks for a new terminal
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    And a signed bundle installed with the shell profile updated
+    When the signed bundle is reinstalled with the shell profile updated
+    Then the installer reports the shell profile already configured
+    And the installer asks for a new terminal
+    And a new terminal that reads the shell profile runs rocm by name
+
+  @id:lifecycle-linux-install-new-terminal-when-another-rocm-comes-first @lifecycle @requires-os:linux
+  Scenario: lifecycle-83 - Linux - a different rocm that comes first does not count as rocm already working
+    Given a freshly built release tree
+    And a generated signing keypair
+    And the login shell is bash
+    And a signed bundle installed with the shell profile updated
+    And the install directory is already on the terminal's PATH
+    And another rocm comes first on the terminal's PATH
+    When the signed bundle is reinstalled with the shell profile updated
+    Then the installer asks for a new terminal
+    And rocm by name in that same terminal is still the other rocm
+    And a new terminal that reads the shell profile runs rocm by name

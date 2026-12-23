@@ -618,16 +618,49 @@ install_fish_completions() {
   fi
 }
 
-ensure_installer_process_path() {
-  case ":${PATH}:" in
-    *:"${INSTALL_DIR}":*)
-      return 0
-      ;;
-    *)
-      export PATH="${INSTALL_DIR}:${PATH}"
-      return 0
-      ;;
+# Whether directory $2 is an entry of the colon-separated path list $1.
+path_list_has_dir() {
+  case ":$1:" in
+    *:"$2":*) return 0 ;;
+    *) return 1 ;;
   esac
+}
+
+ensure_installer_process_path() {
+  if ! path_list_has_dir "${PATH}" "${INSTALL_DIR}"; then
+    export PATH="${INSTALL_DIR}:${PATH}"
+  fi
+  return 0
+}
+
+# Whether the installer offers plain `rocm` in its closing output: shell
+# profile updating is on, and either the running shell already runs the
+# installed binary when asked for `rocm` or the login profile holds or mentions
+# the install directory (a plain text match, see profile_has_path_entry). With
+# profile updating off the full path is offered even where `rocm` already
+# resolves, as before.
+# Arguments: $1 is 1 when profile updating is on, $2 is 1 when `rocm` resolved
+# to the installed binary on the PATH the installer started with, $3 is 1 when
+# the login profile holds or mentions the install directory.
+rocm_runs_by_name() {
+  [ "$1" = "1" ] && { [ "$2" = "1" ] || [ "$3" = "1" ]; }
+}
+
+# The closing next-step line(s), from the same three values as
+# rocm_runs_by_name, so the advice cannot disagree with whether plain `rocm`
+# is offered: a new terminal is advised only when the running shell did not
+# already run the installed `rocm` but the login profile holds or mentions the
+# install directory (which it puts first on PATH).
+next_step_hint() {
+  if ! rocm_runs_by_name "$1" "$2" "$3"; then
+    printf 'Run: %s/rocm examine\n' "${INSTALL_DIR}"
+  elif [ "$2" = "1" ]; then
+    printf '%s\n%s\n' \
+      "No restart needed: rocm is already on your PATH." \
+      "Run: rocm examine"
+  else
+    printf 'Open a new terminal, then run: rocm examine\n'
+  fi
 }
 
 print_completion_banner() {
@@ -1004,6 +1037,30 @@ while IFS= read -r installed_path; do
 done < "${manifest_path}"
 info "install manifest: ${manifest_path}"
 
+# Read before ensure_installer_process_path puts the folder on the installer's
+# own PATH: whether asking for `rocm` on the PATH the installer inherited from
+# the user's shell runs the binary just installed (`-ef` also accepts another
+# spelling of the same file, such as a trailing slash or a symlinked folder;
+# tests/install-sh/run.sh covers both). This decides whether the closing hint
+# asks for a new terminal. Another `rocm` found first, or none, counts as not
+# found: a new terminal puts the install directory first on PATH.
+# This describes the terminal the installer runs from, not every terminal the
+# user will open (a login shell or an ssh session can start with another PATH).
+# `-ef` is not in POSIX `test`, but dash and bash have it. A shell without it
+# makes the test fail, which counts as not found, so the hint falls back to the
+# new-terminal or full-path advice and never claims `rocm` already works.
+if found_rocm="$(command -v rocm 2>/dev/null)" && [ -n "${found_rocm}" ] \
+  && [ "${found_rocm}" -ef "${INSTALL_DIR}/rocm" ]; then
+  rocm_found_at_start=1
+else
+  rocm_found_at_start=0
+fi
+# 1 once the login shell's profile was written with the PATH entry, or
+# profile_has_path_entry found its marker or the install directory in it. That
+# is a plain text match: a commented-out line, a block for another folder, or a
+# longer path that starts with this one counts.
+profile_holds_path=0
+
 ensure_installer_process_path
 
 case ":${PATH}:" in
@@ -1024,11 +1081,13 @@ case ":${PATH}:" in
       fi
       case "${profile_result}" in
         updated:*)
+          profile_holds_path=1
           ok "shell profile updated:"
           info "profile: ${profile_result#updated:}"
           info "new terminals can run: rocm"
           ;;
         unchanged:*)
+          profile_holds_path=1
           info "shell profile already configured:"
           info "profile: ${profile_result#unchanged:}"
           ;;
@@ -1062,11 +1121,10 @@ if [ "${PATH_EDIT_RECORDED}" -eq 1 ]; then
   info "install record of these edits: $(path_edit_record_path)"
 fi
 
-if [ "${UPDATE_SHELL_PATH}" -eq 1 ]; then
+if rocm_runs_by_name "${UPDATE_SHELL_PATH}" "${rocm_found_at_start}" "${profile_holds_path}"; then
   cmd="rocm"
-  next_hint="Open a new terminal, then run: rocm examine"
 else
   cmd="${INSTALL_DIR}/rocm"
-  next_hint="Run: ${cmd} examine"
 fi
+next_hint="$(next_step_hint "${UPDATE_SHELL_PATH}" "${rocm_found_at_start}" "${profile_holds_path}")"
 print_completion_banner "${cmd}" "${next_hint}"
