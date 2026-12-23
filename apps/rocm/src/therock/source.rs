@@ -13,7 +13,8 @@
 //! Depends on `version` for the pin grammar.
 
 use super::version::{
-    VersionStage, normalize_requested_build_date, parse_version, runtime_version_build_date,
+    VersionStage, is_stable_release_in_line, normalize_requested_build_date, parse_version_pin,
+    runtime_version_build_date,
 };
 use anyhow::{Result, bail};
 use clap::ValueEnum;
@@ -156,9 +157,39 @@ impl RuntimeVersionSelector {
         }
     }
 
+    /// Whether a published `version` is what this selector asked for.
+    ///
+    /// A version pin is the string the user typed, and it can mean one of two
+    /// things:
+    ///
+    /// * One exact build, when it names one: `10.1.0` matches `10.1.0` and
+    ///   nothing else, so an exact pin can never drift onto `10.1.2`. This is
+    ///   checked first, and on its own decides every pin that names a patch.
+    /// * A whole release line, when the pin is a bare `major.minor` and nothing
+    ///   else: `10.1` admits *every* final release of the 10.1 line. That is the
+    ///   ordinary way to ask for "the current 10.1", and a user who meant one
+    ///   build writes it out.
+    ///
+    /// This decides only which published versions a pin admits; which of them
+    /// wins is the caller's ordering. An exact pin admits one, so any ordering
+    /// serves it, but a line pin admits several and only the caller can promise
+    /// the newest — so a caller that orders a pinned listing by anything other
+    /// than the version (an archive's upload time, say) installs an older
+    /// release of the line than the one the pin names, and does it silently.
+    ///
+    /// Which of the two a pin is comes from the literal string, never from its
+    /// parsed order key — trailing-zero normalisation makes `10.1.0` and `10.1`
+    /// one key, and keying the line arm on that would turn every exact pin into
+    /// a line pin. [`is_stable_release_in_line`] owns the rest, including the
+    /// rule that a line pin never resolves to a prerelease.
     pub(super) fn matches_version(&self, version: &str) -> bool {
         match self {
-            Self::Version(requested) => version == requested,
+            Self::Version(requested) => {
+                version == requested
+                    || parse_version_pin(requested)
+                        .and_then(|pin| pin.release_line)
+                        .is_some_and(|line| is_stable_release_in_line(version, line))
+            }
             Self::BuildDate(date) => runtime_version_build_date(version).as_deref() == Some(date),
         }
     }
@@ -263,8 +294,13 @@ pub(super) fn resolve_source(channel: TheRockChannel, layout: SourceLayout) -> R
 ///   channel names a release, so it routes to the next layout, where
 ///   [`select_source_layout`] refuses it.
 ///
-/// A pin this CLI cannot read stays canonical: nothing can be said about where
-/// it lives, and the canonical lookup fails on it as it always has.
+/// A version pin is read by [`parse_version_pin`], which reads every shape the
+/// indexes publish — including a bare `major.minor` such as `10.1`, which names
+/// a release line rather than one build and is routed by that line's major like
+/// any other ROCm 10 pin.
+///
+/// A pin this CLI cannot read at all stays canonical: nothing can be said about
+/// where it lives, and the canonical lookup fails on it as it always has.
 pub(super) fn layout_serving(
     channel: TheRockChannel,
     selector: Option<&RuntimeVersionSelector>,
@@ -283,11 +319,11 @@ pub(super) fn layout_serving(
         (TheRockChannel::Nightly, RuntimeVersionSelector::BuildDate(date)) => by_build_date(date),
         (TheRockChannel::Release, RuntimeVersionSelector::BuildDate(_)) => SourceLayout::Canonical,
         (_, RuntimeVersionSelector::Version(version)) => {
-            let Some(parsed) = parse_version(version) else {
+            let Some(pin) = parse_version_pin(version) else {
                 return SourceLayout::Canonical;
             };
             let stable_next =
-                parsed.stage == VersionStage::Stable && parsed.major >= THEROCK_NEXT_MIN_MAJOR;
+                pin.stage == VersionStage::Stable && pin.major >= THEROCK_NEXT_MIN_MAJOR;
             match channel {
                 TheRockChannel::Release if stable_next => SourceLayout::Next,
                 TheRockChannel::Release => SourceLayout::Canonical,
@@ -318,12 +354,12 @@ pub(super) fn select_source_layout(
     }
     if let Some(RuntimeVersionSelector::Version(version)) = version_selector
         && matches!(channel, TheRockChannel::Nightly)
-        && let Some(parsed) = parse_version(version)
-        && parsed.stage == VersionStage::Stable
+        && let Some(pin) = parse_version_pin(version)
+        && pin.stage == VersionStage::Stable
     {
         bail!(
             "ROCm {} and newer stable releases are published only on the release channel; re-run `rocm install sdk --channel release --version {version}`",
-            parsed.major
+            pin.major
         );
     }
     if family_resolution.raw_arch.is_none() {
@@ -426,7 +462,10 @@ mod tests {
     /// Which layout serves a request, for every shape of request on both
     /// channels. A request with no pin reads the newest builds, which only the
     /// next layout publishes; a pin reads whichever layout holds that build, so
-    /// an earlier ROCm 7 release or nightly stays installable.
+    /// an earlier ROCm 7 release or nightly stays installable. A pin that names
+    /// a release line rather than a build (`10.1`) is routed by that line, not
+    /// treated as unreadable: routing it as unreadable sent it to the stream
+    /// that publishes no ROCm 10, where it could only ever fail.
     #[test]
     fn a_request_reads_the_layout_that_publishes_it() {
         use RuntimeVersionSelector::{BuildDate, Version};
@@ -442,6 +481,22 @@ mod tests {
             (TheRockChannel::Release, Some(v("10.0.0")), Next),
             (TheRockChannel::Release, Some(v("7.14.1")), Canonical),
             (TheRockChannel::Release, Some(v("7.9.0")), Canonical),
+            // A release-line pin names no patch, which is an ordinary way to
+            // ask for a release. It is routed by the same major as the builds
+            // it names, so `10.1` reaches the layout that publishes `10.1.0`
+            // instead of the stream that holds no ROCm 10 at all.
+            (TheRockChannel::Release, Some(v("10.1")), Next),
+            (TheRockChannel::Release, Some(v("10.0")), Next),
+            (TheRockChannel::Release, Some(v("7.9")), Canonical),
+            (TheRockChannel::Release, Some(v("7.14")), Canonical),
+            // Reading pins through the shared parser must not change what a
+            // prerelease pin means: it is not a release, so it is not next-only
+            // on the release channel whatever its major says.
+            (
+                TheRockChannel::Release,
+                Some(v("10.1.0a20260823")),
+                Canonical,
+            ),
             // Nightly pins: the last canonical build and the first next build
             // are adjacent days, so either side of that boundary is a row.
             (
@@ -461,7 +516,11 @@ mod tests {
             (TheRockChannel::Nightly, Some(d("2026-11-10")), Next),
             // A stable ROCm 10+ version on the nightly channel names a
             // release; it reaches the next layout so the refusal can say so.
+            // A release-line pin names a release too, so it must arrive at the
+            // same refusal rather than failing against the canonical index.
             (TheRockChannel::Nightly, Some(v("10.0.0")), Next),
+            (TheRockChannel::Nightly, Some(v("10.1")), Next),
+            (TheRockChannel::Nightly, Some(v("7.9")), Canonical),
             // A pin this CLI cannot read, or a build date on the release
             // channel (which has no dated builds), says nothing about where it
             // lives: it stays canonical and fails there as it always has.
@@ -476,6 +535,54 @@ mod tests {
                 "{channel:?} {selector:?}"
             );
         }
+    }
+
+    /// What each shape of version pin accepts from an index listing.
+    ///
+    /// The two arms are stated together because the risk is that one swallows
+    /// the other: a line pin that matched nothing left `--version 10.1`
+    /// unusable, and a line arm keyed on the parsed order key instead of the
+    /// literal pin would silently widen every exact pin into its whole line.
+    #[test]
+    fn a_version_pin_takes_one_build_and_a_release_line_pin_takes_its_line() {
+        let pin = |value: &str| RuntimeVersionSelector::version(value).unwrap();
+
+        let line = pin("10.1");
+        for release in ["10.1.0", "10.1.2", "10.1"] {
+            assert!(line.matches_version(release), "10.1 line takes {release}");
+        }
+        for other in [
+            // `10.10` shares the `10.1` prefix as text and is a different line.
+            "10.10.0",
+            "10.2.0",
+            "11.1.0",
+            // A line pin asks for a release, and the release channel's own
+            // stable filter is skipped once a pin is present, so the refusal
+            // of a prerelease has to happen here.
+            "10.1.0a20260823",
+            "10.1.0rc1",
+        ] {
+            assert!(
+                !line.matches_version(other),
+                "10.1 line must not take {other}"
+            );
+        }
+
+        // An exact pin stays exact: the line arm must not reach it, even though
+        // `10.1.0` and `10.1` share one parsed order key.
+        let exact = pin("10.1.0");
+        assert!(exact.matches_version("10.1.0"));
+        for other in ["10.1.2", "10.1", "10.1.0a20260823"] {
+            assert!(
+                !exact.matches_version(other),
+                "an exact 10.1.0 pin must not take {other}"
+            );
+        }
+
+        // A pin that names no version at all still matches only itself.
+        let unreadable = pin("main");
+        assert!(unreadable.matches_version("main"));
+        assert!(!unreadable.matches_version("10.1.0"));
     }
 
     /// The routing rule on real values: the last build the legacy host publishes
@@ -518,10 +625,29 @@ mod tests {
             select_source_layout(TheRockChannel::Release, &exact, Some(&new_pin)).unwrap(),
             SourceLayout::Next
         );
+        // A pin naming a release line selects the same layout as a build of
+        // that line, so the arch requirement and the refusals below apply to it
+        // on the same terms.
+        let line_pin = RuntimeVersionSelector::version("10.1").unwrap();
+        assert_eq!(
+            select_source_layout(TheRockChannel::Release, &exact, Some(&line_pin)).unwrap(),
+            SourceLayout::Next
+        );
+        assert!(
+            select_source_layout(TheRockChannel::Release, &grouped, Some(&line_pin))
+                .expect_err("a grouped family cannot select a device payload")
+                .to_string()
+                .contains("requires an exact GPU arch")
+        );
         // An earlier release needs no exact arch: the canonical layout serves
         // grouped families.
         assert_eq!(
             select_source_layout(TheRockChannel::Release, &grouped, Some(&old_pin)).unwrap(),
+            SourceLayout::Canonical
+        );
+        let old_line_pin = RuntimeVersionSelector::version("7.14").unwrap();
+        assert_eq!(
+            select_source_layout(TheRockChannel::Release, &grouped, Some(&old_line_pin)).unwrap(),
             SourceLayout::Canonical
         );
     }
@@ -787,9 +913,24 @@ mod tests {
             SourceLayout::Next
         );
 
+        // The interpreter is chosen from this answer before any index is read
+        // (`python_layout` in `therock.rs`), so a release-line pin that was
+        // read as unreadable here also got the earlier layout's Python. It has
+        // to route like the builds it names.
+        let next_line_pin = RuntimeVersionSelector::Version("10.1".to_owned());
+        assert_eq!(
+            requested_source_layout(TheRockChannel::Release, None, Some(&next_line_pin)),
+            SourceLayout::Next
+        );
+
         let old_pin = RuntimeVersionSelector::Version("7.2.3".to_owned());
         assert_eq!(
             requested_source_layout(TheRockChannel::Release, None, Some(&old_pin)),
+            SourceLayout::Canonical
+        );
+        let old_line_pin = RuntimeVersionSelector::Version("7.2".to_owned());
+        assert_eq!(
+            requested_source_layout(TheRockChannel::Release, None, Some(&old_line_pin)),
             SourceLayout::Canonical
         );
         assert_eq!(
