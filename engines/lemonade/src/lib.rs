@@ -1089,7 +1089,11 @@ fn stop_service(request: StopRequest) -> Result<StopResponse> {
     if stopped {
         crate::state::mark_json_status(&files.state_path, "stopped")?;
     }
-    Ok(StopResponse { stopped, graceful })
+    Ok(StopResponse {
+        stopped,
+        graceful,
+        descendants_unconfirmed: false,
+    })
 }
 
 pub(crate) fn current_unix_millis() -> u128 {

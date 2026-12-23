@@ -173,6 +173,76 @@ const fn refusal_before_signalling(state: IdentityState) -> Option<TerminationOu
     }
 }
 
+/// What a tree-scope stop accounts for: the processes to signal and wait on, and
+/// whether the tree under the root was seen whole.
+struct StopMembers {
+    members: Vec<ProcessIdentity>,
+    /// `false` when the tree under the root was not seen whole: no read listed a
+    /// root that its own identity confirms is running, so `members` is the root
+    /// alone, or no read of the tree settled, so `members` may be only part of
+    /// it. What is under the root is then not all accounted for.
+    tree_read: bool,
+}
+
+/// The processes a tree-scope stop of `id` accounts for, or the verdict that ends
+/// the stop before anything is signalled, from what
+/// [`read_settled_tree`](crate::process::read_settled_tree) came to. That function
+/// owns the reads, how often they are repeated and what a root that no read listed
+/// means; this only turns its answer into a stop.
+fn stop_members(
+    id: &ProcessIdentity,
+    settled: crate::process::SettledTree,
+) -> Result<StopMembers, TerminationOutcome> {
+    use crate::process::SettledTree;
+
+    match settled {
+        SettledTree::Listed { members, settled } => Ok(StopMembers {
+            members,
+            tree_read: settled,
+        }),
+        SettledTree::RootOnly => Ok(StopMembers {
+            members: vec![*id],
+            tree_read: false,
+        }),
+        SettledTree::RootChanged => Err(TerminationOutcome::IdentityMismatch),
+        // `Matches` is the one state the read does not end on, so this always
+        // refuses; `Unverified` is the answer to a state nothing could place.
+        SettledTree::RootUnusable(state) => {
+            Err(refusal_before_signalling(state).unwrap_or(TerminationOutcome::Unverified))
+        }
+    }
+}
+
+/// Add to `members` each process of `now` that is not there already, by PID and
+/// start-time together: a PID listed again with another start-time is another
+/// process, which the stop then waits on as well.
+#[cfg(not(windows))]
+fn add_unseen(members: &mut Vec<ProcessIdentity>, now: Vec<ProcessIdentity>) {
+    for found in now {
+        if !members
+            .iter()
+            .any(|known| known.pid == found.pid && known.start_ticks == found.start_ticks)
+        {
+            members.push(found);
+        }
+    }
+}
+
+/// The verdict for a stop that did not see the tree under the root whole: a root
+/// that went away is still not a confirmed stop of what was under it. After
+/// `SIGTERM` alone it is [`TerminationOutcome::TreeNotSeen`], and after the
+/// escalation to `SIGKILL` it is [`TerminationOutcome::DescendantsUnconfirmed`],
+/// so that [`RecordedPidStop::forced`] stays true of exactly the stops that sent
+/// `SIGKILL`. Every other verdict already denies the stop or says nothing was
+/// signalled, and stays as it is.
+const fn after_unread_tree(tree_read: bool, outcome: TerminationOutcome) -> TerminationOutcome {
+    match outcome {
+        TerminationOutcome::Graceful if !tree_read => TerminationOutcome::TreeNotSeen,
+        TerminationOutcome::Forced if !tree_read => TerminationOutcome::DescendantsUnconfirmed,
+        outcome => outcome,
+    }
+}
+
 /// Whether `state` means the recorded process is definitively no longer running.
 ///
 /// [`IdentityState::Indeterminate`] is intentionally excluded: a process we can
@@ -209,12 +279,28 @@ pub enum TerminationOutcome {
     /// At least one signalled process was still alive after the bounded deadline.
     TimedOut,
     /// The recorded process itself is gone (this stop's own wait saw it exit, or
-    /// it was already gone), but the separate kill of the processes under it did
-    /// not complete (on Windows, a `taskkill` that failed, stalled, or found no
-    /// such process while the root was still running), so one of them may still
-    /// be running and holding the device. Deliberately not
-    /// [`TimedOut`](Self::TimedOut): the root did not outlive any deadline.
+    /// it was already gone), but what was under it was not taken down and seen to
+    /// go, so one of those processes may still be running and holding the device.
+    /// Two causes, neither of which is a deadline the root outlived, which is
+    /// [`TimedOut`](Self::TimedOut):
+    ///
+    /// - on Windows, the separate kill of the processes under it did not complete
+    ///   (a `taskkill` that failed, stalled, or found no such process while the
+    ///   root was still running);
+    /// - on Unix, the stop escalated to `SIGKILL` and the tree under the root was
+    ///   not seen whole (see [`TreeNotSeen`](Self::TreeNotSeen) for what that
+    ///   means and for the stop that did not need to escalate).
     DescendantsUnconfirmed,
+    /// The recorded process exited when asked to stop, within the grace period,
+    /// but the tree under it was not seen whole, so a process under it may still
+    /// be running. Unix only. The tree was not seen whole when no read listed the
+    /// root although its own identity confirmed it (only the root was then waited
+    /// on), or when every read of the tree was unsettled (the verified members of
+    /// the last read were signalled and waited on, and others may have been
+    /// missed). The same as [`DescendantsUnconfirmed`](Self::DescendantsUnconfirmed)
+    /// for a stop that did not need `SIGKILL`: nothing was force-killed, so
+    /// [`RecordedPidStop::forced`] is `false` for it.
+    TreeNotSeen,
     /// The recorded process was gone by the time the separate kill of the
     /// processes under it ran (on Windows, `taskkill` found no such process and
     /// the root's re-read agrees): it exited by itself after the identity check.
@@ -230,9 +316,10 @@ impl TerminationOutcome {
     /// Is the recorded service confirmed to be no longer running as a result?
     ///
     /// `false` for [`TimedOut`](Self::TimedOut) (still alive),
-    /// [`Unverified`](Self::Unverified) (could not be confirmed either way) and
-    /// [`DescendantsUnconfirmed`](Self::DescendantsUnconfirmed) (the root is gone
-    /// but a process under it may not be) and
+    /// [`Unverified`](Self::Unverified) (could not be confirmed either way),
+    /// [`DescendantsUnconfirmed`](Self::DescendantsUnconfirmed) and
+    /// [`TreeNotSeen`](Self::TreeNotSeen) (the root is gone but a process under it
+    /// may not be) and
     /// [`ExitedBeforeTreeKill`](Self::ExitedBeforeTreeKill) (the root is gone and
     /// nothing says what was under it).
     #[must_use]
@@ -242,8 +329,19 @@ impl TerminationOutcome {
             Self::TimedOut
                 | Self::Unverified
                 | Self::DescendantsUnconfirmed
+                | Self::TreeNotSeen
                 | Self::ExitedBeforeTreeKill
         )
+    }
+
+    /// Did the stop end with the process gone but without the processes under it
+    /// confirmed gone: [`DescendantsUnconfirmed`](Self::DescendantsUnconfirmed)
+    /// and [`TreeNotSeen`](Self::TreeNotSeen). What an engine's own stop reports
+    /// to its caller, which cannot see the processes under the recorded one once
+    /// that one has exited.
+    #[must_use]
+    pub const fn descendants_unconfirmed(self) -> bool {
+        matches!(self, Self::DescendantsUnconfirmed | Self::TreeNotSeen)
     }
 
     /// Did the process stop without needing a forced kill (or was it already
@@ -272,6 +370,9 @@ impl TerminationOutcome {
             Self::DescendantsUnconfirmed => {
                 Some("it is gone, but a process under it may still be running")
             }
+            Self::TreeNotSeen => Some(
+                "it exited when asked to stop, but the processes under it were not all seen, so one of them may still be running",
+            ),
             Self::ExitedBeforeTreeKill => Some(
                 "it exited before the processes under it were stopped, and they may still be running",
             ),
@@ -290,6 +391,7 @@ impl TerminationOutcome {
             Self::Forced => "forced",
             Self::TimedOut => "timed_out",
             Self::DescendantsUnconfirmed => "descendants_unconfirmed",
+            Self::TreeNotSeen => "tree_not_seen",
             Self::ExitedBeforeTreeKill => "exited_before_tree_kill",
         }
     }
@@ -316,12 +418,36 @@ enum Signal {
 /// not exit in time, a forced stop (`force == true`) escalates to `SIGKILL` and
 /// waits again; a non-forced stop reports [`TerminationOutcome::TimedOut`]
 /// rather than pretending success.
+///
+/// A tree that could not be seen whole is not reported as a confirmed stop: see
+/// [`TerminationOutcome::DescendantsUnconfirmed`], for a stop that had to
+/// escalate, and [`TerminationOutcome::TreeNotSeen`], for one that did not.
 #[must_use]
 pub fn terminate_verified(
     id: &ProcessIdentity,
     scope: KillScope,
     grace: Duration,
     force: bool,
+) -> TerminationOutcome {
+    terminate_verified_with(id, scope, grace, force, || {
+        crate::process::process_tree_identities(id)
+    })
+}
+
+/// [`terminate_verified`] with the read of the process tree supplied by the
+/// caller, so a test gives the stop every answer that read can give, an unlisted
+/// root included, and sees the verdict that comes out of the whole stop. `SIGTERM`
+/// goes to the members the first read produced. The escalation to `SIGKILL` reads
+/// the tree again through the same `read_tree`, and what that read finds is part of
+/// the stop: a process that started during the grace period is signalled and
+/// waited on, and a second read that did not settle, or that could not list the
+/// root, leaves the tree not seen whole.
+fn terminate_verified_with(
+    id: &ProcessIdentity,
+    scope: KillScope,
+    grace: Duration,
+    force: bool,
+    mut read_tree: impl FnMut() -> crate::process::TreeRead,
 ) -> TerminationOutcome {
     if let Some(verdict) = refusal_before_signalling(identity_state(id)) {
         return verdict;
@@ -332,14 +458,30 @@ pub fn terminate_verified(
     // Snapshot the exact processes to account for while the root is still alive.
     // For a tree this binds each descendant PID to its own start-time, so a PID
     // recycled during the wait is never mistaken for a survivor.
-    let members: Vec<ProcessIdentity> = if tree {
-        crate::process::process_tree_pids(id.pid)
-            .into_iter()
-            .map(ProcessIdentity::capture)
-            .collect()
+    //
+    // The root is compared with `id` in the same read, so a root that exited and
+    // whose PID was taken after the check above is not mistaken for it, and neither
+    // are the processes under the process that took it. That holds against the
+    // start-time `id` records; a record with none only has its two reads compared
+    // with each other.
+    let StopMembers { members, tree_read } = if tree {
+        match stop_members(
+            id,
+            crate::process::read_settled_tree(&mut read_tree, || identity_state(id)),
+        ) {
+            Ok(found) => found,
+            Err(verdict) => return verdict,
+        }
     } else {
-        vec![*id]
+        StopMembers {
+            members: vec![*id],
+            tree_read: true,
+        }
     };
+
+    // The escalation adds to both below, so a stop on Unix owns them.
+    #[cfg(not(windows))]
+    let (mut members, mut tree_read) = (members, tree_read);
 
     // Unix can request a graceful shutdown before escalating. Windows has no
     // equivalent signal: do not burn the grace period on a no-op. A non-forced
@@ -347,9 +489,15 @@ pub fn terminate_verified(
     // to the verified kill path below.
     #[cfg(not(windows))]
     {
-        send_signal(id.pid, Signal::Term, tree);
+        // A tree is signalled as the snapshot the stop goes on to wait on, never
+        // as a second read of it, so what is waited on is what was asked to stop.
+        if tree {
+            crate::process::signal_snapshot(id.pid, &members, libc::SIGTERM);
+        } else {
+            send_signal(id, Signal::Term);
+        }
         if wait_for_all_exit(&members, grace) {
-            return TerminationOutcome::Graceful;
+            return after_unread_tree(tree_read, TerminationOutcome::Graceful);
         }
 
         if !force {
@@ -363,25 +511,53 @@ pub fn terminate_verified(
 
     // Bounded escalation to a forced kill.
     //
-    // While the root is still ours, SIGKILL the live tree from it (re-enumerated,
-    // root verified) — the safest way to reach current children. Then catch any
-    // reparented survivor, but only one we can still *positively* re-verify: a
-    // member with no recorded start-time cannot be distinguished from a process
-    // that recycled its PID during the wait, so its PID is never targeted
-    // directly (it is left to time out rather than risk signalling a stranger).
+    // While the root is still ours, the tree is read again and SIGKILL goes to
+    // what that read adds to the snapshot as well as to the snapshot, each
+    // verified by start-time, so a process started during the grace period is
+    // killed and waited on, and the read's own settledness counts toward the
+    // verdict. Then catch any reparented survivor, but only one we can still
+    // *positively* re-verify: a member with no recorded start-time cannot be
+    // distinguished from a process that recycled its PID during the wait, so its
+    // PID is never targeted directly (it is left to time out rather than risk
+    // signalling a stranger).
     if matches!(identity_state(id), IdentityState::Matches) {
-        send_signal(id.pid, Signal::Kill, tree);
+        #[cfg(not(windows))]
+        if tree {
+            use crate::process::SettledTree;
+            match crate::process::read_settled_tree(&mut read_tree, || identity_state(id)) {
+                SettledTree::Listed {
+                    members: now,
+                    settled,
+                } => {
+                    add_unseen(&mut members, now);
+                    tree_read &= settled;
+                }
+                SettledTree::RootOnly => tree_read = false,
+                // The root stopped being the named process since the check just
+                // above, and no read had listed anything under it: nothing new is
+                // known, and the loop below reaches what is already in the
+                // snapshot without signalling the root.
+                SettledTree::RootChanged | SettledTree::RootUnusable(_) => {}
+            }
+            if matches!(identity_state(id), IdentityState::Matches) {
+                crate::process::signal_snapshot(id.pid, &members, libc::SIGKILL);
+            }
+        } else {
+            send_signal(id, Signal::Kill);
+        }
+        #[cfg(windows)]
+        send_signal(id, Signal::Kill);
     }
     for member in &members {
         if member.pid == id.pid || member.start_ticks.is_none() {
             continue;
         }
         if matches!(identity_state(member), IdentityState::Matches) {
-            send_signal(member.pid, Signal::Kill, false);
+            send_signal(member, Signal::Kill);
         }
     }
     if wait_for_all_exit(&members, grace) {
-        TerminationOutcome::Forced
+        after_unread_tree(tree_read, TerminationOutcome::Forced)
     } else {
         TerminationOutcome::TimedOut
     }
@@ -447,6 +623,7 @@ impl RecordedPidStop {
                     | TerminationOutcome::Forced
                     | TerminationOutcome::TimedOut
                     | TerminationOutcome::DescendantsUnconfirmed
+                    | TerminationOutcome::TreeNotSeen
             )
         )
     }
@@ -455,6 +632,11 @@ impl RecordedPidStop {
     /// "the forced kill worked": a forced stop only reaches `timed_out` by way
     /// of the escalation, and [`stopped`](Self::stopped) says whether the
     /// process actually went away.
+    ///
+    /// [`DescendantsUnconfirmed`](TerminationOutcome::DescendantsUnconfirmed)
+    /// counts: its Windows cause is a forced tree kill, and its Unix cause is a
+    /// stop that escalated to `SIGKILL`. [`TreeNotSeen`](TerminationOutcome::TreeNotSeen)
+    /// does not: that stop only asked the process to stop.
     #[must_use]
     pub const fn forced(self) -> bool {
         matches!(
@@ -626,7 +808,7 @@ fn settle_roots_that_exited_alone(stops: &mut [RecordedPidStop]) {
 /// recorded identity is confirmed is ever reached by it.
 ///
 /// On Windows the descendants are taken separately, first. [`terminate_verified`]
-/// cannot walk a process tree there (`process_tree_pids` returns just the root),
+/// cannot walk a process tree there (`process_tree_identities` returns just the root),
 /// and the engine runs one level below the recorded PID, because the daemon
 /// launches it through an `__engine-serve-http` process: a root-only kill would
 /// leave the engine running and still holding the device.
@@ -970,18 +1152,18 @@ fn wait_for_all_exit(members: &[ProcessIdentity], grace: Duration) -> bool {
 }
 
 #[cfg(not(windows))]
-fn send_signal(pid: u32, signal: Signal, tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal) -> bool {
     let raw = match signal {
         Signal::Term => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
     };
-    crate::process::signal_process_scope(pid, raw, tree)
+    crate::process::signal_process(id.pid, raw)
 }
 
 #[cfg(windows)]
-fn send_signal(pid: u32, signal: Signal, _tree: bool) -> bool {
+fn send_signal(id: &ProcessIdentity, signal: Signal) -> bool {
     debug_assert!(matches!(signal, Signal::Kill));
-    crate::terminate_process(pid).is_ok()
+    crate::terminate_process(id.pid).is_ok()
 }
 
 /// Read the kernel start-time (field 22 of `/proc/<pid>/stat`) for `pid`.
@@ -992,7 +1174,7 @@ fn send_signal(pid: u32, signal: Signal, _tree: bool) -> bool {
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_start_ticks(&stat)
 }
 
@@ -1063,7 +1245,7 @@ pub fn process_start_ticks(_pid: u32) -> Option<u64> {
 /// reaped promptly, so this mainly guards the reaped-by-us and slow-init cases.
 #[cfg(target_os = "linux")]
 fn process_has_exited(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => parse_state_char(&stat) == Some('Z'),
         // No stat file: the process is gone; `process_is_running` handles the
         // authoritative check, so report "not a zombie" here.
@@ -1080,23 +1262,50 @@ fn process_has_exited(_pid: u32) -> bool {
     false
 }
 
+/// The text of one `/proc/<pid>/stat` after its `comm` field, where the process
+/// state is the first field, the parent PID the second and the start-time the
+/// twentieth.
+///
+/// The stat file is read as bytes and `comm` is skipped by its last `)`: a process
+/// name is whatever bytes the process gave itself, and can hold spaces,
+/// parentheses and bytes that are not UTF-8, so reading the file as a string would
+/// lose every process with such a name. Everything after `comm` is ASCII. The one
+/// place in `rocm-core` where `/proc/<pid>/stat` is cut apart, shared by the
+/// start-time, state and process-tree reads.
+#[cfg(any(not(windows), test))]
+pub(crate) fn stat_after_comm(stat: &[u8]) -> Option<&str> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[close + 1..]).ok()
+}
+
+/// The index of the start-time (field 22) in the text after `comm`
+/// ([`stat_after_comm`]), where the state (field 3) is index 0. One value for
+/// every reader of the stat file, so the field cannot be counted two ways.
+#[cfg(any(not(windows), test))]
+pub(crate) const STAT_START_TIME_INDEX: usize = 19;
+
 /// Parse the process state character (field 3) from `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
-fn parse_state_char(stat: &str) -> Option<char> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().next()?.chars().next()
+fn parse_state_char(stat: &[u8]) -> Option<char> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
 }
 
 /// Parse the `starttime` field (field 22) from the contents of
 /// `/proc/<pid>/stat`.
 ///
-/// The `comm` field (field 2) can contain spaces and parentheses, so parsing
-/// begins after the final `)`. From there, field 3 (`state`) is index 0, making
-/// `starttime` index 19.
+/// Parsing begins after `comm` ([`stat_after_comm`]). From there, field 3
+/// (`state`) is index 0, making `starttime` index [`STAT_START_TIME_INDEX`].
 #[cfg(any(target_os = "linux", test))]
-fn parse_start_ticks(stat: &str) -> Option<u64> {
-    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+fn parse_start_ticks(stat: &[u8]) -> Option<u64> {
+    stat_after_comm(stat)?
+        .split_whitespace()
+        .nth(STAT_START_TIME_INDEX)?
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
@@ -1130,20 +1339,428 @@ mod tests {
         // Fields 3..=22 after "(comm)"; field 22 (starttime) is the value 9988.
         let stat = "1234 (server) S 1 1234 1234 0 -1 4194304 100 0 0 0 5 6 0 0 20 0 1 0 9988 \
                     123456789 42 18446744073709551615 1 1 0 0 0 0 0 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(9988));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(9988));
     }
 
     #[test]
     fn parse_start_ticks_handles_comm_with_spaces_and_parens() {
         // A comm containing spaces and a ')' must not fool the parser.
         let stat = "42 (weird ) name) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 7777 0 0";
-        assert_eq!(parse_start_ticks(stat), Some(7777));
+        assert_eq!(parse_start_ticks(stat.as_bytes()), Some(7777));
     }
 
     #[test]
     fn parse_start_ticks_rejects_malformed() {
-        assert_eq!(parse_start_ticks("no parens here"), None);
-        assert_eq!(parse_start_ticks("123 (short) S 1 2 3"), None);
+        assert_eq!(parse_start_ticks(b"no parens here"), None);
+        assert_eq!(parse_start_ticks(b"123 (short) S 1 2 3"), None);
+    }
+
+    /// A process name is raw bytes, so a `comm` that is not UTF-8 must not hide
+    /// the process: the start-time is still read, as it is past a `comm` with
+    /// spaces and parentheses.
+    #[test]
+    fn parse_start_ticks_reads_past_a_comm_that_is_not_utf8() {
+        let stat = b"42 (sl\xffe) p) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 6161 0 0";
+        assert_eq!(parse_start_ticks(stat), Some(6161));
+    }
+
+    /// The same read on a real process whose `comm` is not UTF-8: the kernel takes
+    /// a process's name from the file it was started from, so a `sleep` linked
+    /// under such a name has one. Its start-time and state are read; a string read
+    /// of its stat file returns nothing for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_with_a_comm_that_is_not_utf8_has_a_start_time() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(sleep) = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.exists())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rocm-comm-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let link = dir.join(std::ffi::OsStr::from_bytes(b"sl\xffeep"));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(sleep, &link).expect("link sleep under the odd name");
+        let mut child = Command::new(&link).arg("30").spawn().expect("spawn it");
+        let pid = child.id();
+
+        // Until the child has exec'd it still carries its parent's name.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let is_utf8 = loop {
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("a live process has stat");
+            let is_utf8 = std::str::from_utf8(&stat).is_ok();
+            if !is_utf8 || std::time::Instant::now() >= deadline {
+                break is_utf8;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let ticks = process_start_ticks(pid);
+        let state = std::fs::read(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| parse_state_char(&stat));
+        child.kill().expect("kill it");
+        child.wait().expect("reap it");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !is_utf8,
+            "the process name is not UTF-8, which is what this test is about"
+        );
+        assert!(ticks.is_some(), "a start-time was read past the odd name");
+        assert!(
+            matches!(state, Some(running) if running != 'Z'),
+            "the state was read past the odd name, and a running process is not a zombie: {state:?}"
+        );
+    }
+
+    /// What a stop makes of each answer the tree read can come to: the processes it
+    /// accounts for, whether it saw the tree whole, or the verdict that ends it
+    /// before anything is signalled.
+    #[test]
+    fn each_settled_tree_becomes_the_members_or_the_verdict_of_a_stop() {
+        use crate::process::SettledTree;
+
+        let root = ProcessIdentity::new(10, Some(100));
+        let child = ProcessIdentity::new(11, Some(110));
+        let accounted = |settled| {
+            let found = stop_members(&root, settled).expect("the stop goes on");
+            (found.members, found.tree_read)
+        };
+        assert_eq!(
+            accounted(SettledTree::Listed {
+                members: vec![root, child],
+                settled: true,
+            }),
+            (vec![root, child], true)
+        );
+        assert_eq!(
+            accounted(SettledTree::Listed {
+                members: vec![root],
+                settled: false,
+            }),
+            (vec![root], false),
+            "a tree no read settled was not seen whole"
+        );
+        assert_eq!(
+            accounted(SettledTree::RootOnly),
+            (vec![root], false),
+            "a root no read listed stands alone, and what is under it was not seen"
+        );
+        for (settled, verdict) in [
+            (
+                SettledTree::RootChanged,
+                TerminationOutcome::IdentityMismatch,
+            ),
+            (
+                SettledTree::RootUnusable(IdentityState::Gone),
+                TerminationOutcome::AlreadyGone,
+            ),
+            (
+                SettledTree::RootUnusable(IdentityState::Recycled),
+                TerminationOutcome::IdentityMismatch,
+            ),
+            (
+                SettledTree::RootUnusable(IdentityState::Indeterminate),
+                TerminationOutcome::Unverified,
+            ),
+        ] {
+            assert_eq!(
+                stop_members(&root, settled.clone()).err(),
+                Some(verdict),
+                "{settled:?}"
+            );
+        }
+    }
+
+    /// A stop that did not see the tree whole does not claim to have stopped it: a
+    /// root that went away is `tree_not_seen` after `SIGTERM` and
+    /// `descendants_unconfirmed` after the escalation, so that the second is the
+    /// only one reported as force-signalled, and every other verdict stands.
+    #[test]
+    fn a_stop_that_never_saw_the_tree_is_not_a_confirmed_stop() {
+        for (outcome, unconfirmed, forced) in [
+            (
+                TerminationOutcome::Graceful,
+                TerminationOutcome::TreeNotSeen,
+                false,
+            ),
+            (
+                TerminationOutcome::Forced,
+                TerminationOutcome::DescendantsUnconfirmed,
+                true,
+            ),
+        ] {
+            assert_eq!(after_unread_tree(false, outcome), unconfirmed);
+            assert_eq!(after_unread_tree(true, outcome), outcome);
+            let stop = RecordedPidStop {
+                pid: SUPERVISOR_PID,
+                role: "supervisor",
+                outcome: RecordedPidOutcome::Terminated(unconfirmed),
+            };
+            assert_eq!(
+                (stop.signaled(), stop.forced(), stop.stopped()),
+                (true, forced, false),
+                "{outcome:?}: only a stop that sent SIGKILL is force-signalled"
+            );
+        }
+        assert_eq!(
+            after_unread_tree(false, TerminationOutcome::TimedOut),
+            TerminationOutcome::TimedOut
+        );
+    }
+
+    /// The same, through the whole stop: a real root that exits on `SIGTERM`, with
+    /// reads that never list it, is not reported `graceful`. This is what holds the
+    /// downgrade in place at the call that makes it, which the helper's own test
+    /// cannot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_whose_reads_never_list_its_root_is_unconfirmed_when_it_exits_on_sigterm() {
+        let (child, _) = spawn_ready("echo ready; exec sleep 300");
+        let id = ProcessIdentity::capture(child.id());
+
+        let outcome =
+            terminate_verified_with(&id, KillScope::Tree, Duration::from_secs(5), false, || {
+                crate::process::TreeRead::RootUnlisted
+            });
+
+        assert_eq!(outcome, TerminationOutcome::TreeNotSeen);
+        assert!(!outcome.stopped(), "what was under the root was never seen");
+        assert!(
+            is_exited(identity_state(&id)),
+            "the root was signalled and is gone, which is what the verdict says"
+        );
+        reap(child);
+    }
+
+    /// And after the escalation: a root that ignores `SIGTERM` and is killed is
+    /// likewise not reported `forced` while its tree was never seen.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_whose_reads_never_list_its_root_is_unconfirmed_when_it_is_killed() {
+        let (child, _) = spawn_ready("trap '' TERM; echo ready; exec sleep 300");
+        let id = ProcessIdentity::capture(child.id());
+
+        let outcome = terminate_verified_with(
+            &id,
+            KillScope::Tree,
+            Duration::from_millis(300),
+            true,
+            || crate::process::TreeRead::RootUnlisted,
+        );
+
+        assert_eq!(outcome, TerminationOutcome::DescendantsUnconfirmed);
+        assert!(is_exited(identity_state(&id)), "the kill reached the root");
+        reap(child);
+    }
+
+    /// `SIGTERM` goes to the members of the snapshot the stop waits on, and to no
+    /// other process: a second process the injected read lists is signalled and
+    /// exits with the root, which a fresh read of the real tree would not have
+    /// listed under it. The stop then waits on both and reports `graceful`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_signals_the_snapshot_it_waits_on() {
+        let (root_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let (other_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let root = ProcessIdentity::capture(root_child.id());
+        let other = ProcessIdentity::capture(other_child.id());
+
+        let outcome = terminate_verified_with(
+            &root,
+            KillScope::Tree,
+            Duration::from_secs(5),
+            false,
+            || crate::process::TreeRead::Tree(vec![root, other]),
+        );
+
+        assert_eq!(outcome, TerminationOutcome::Graceful);
+        assert!(
+            is_exited(identity_state(&other)),
+            "the member was signalled"
+        );
+        reap(root_child);
+        reap(other_child);
+    }
+
+    /// A root that ignores `SIGTERM`, and what the escalation's own read finds:
+    /// `reads_after_the_first` is what every read after the stop's first one
+    /// answers, as a function of the root and a second process that only that read
+    /// lists. The stop's own verdict, and whether that second process was
+    /// signalled and exited, come back with it.
+    #[cfg(target_os = "linux")]
+    fn escalate_with(
+        reads_after_the_first: impl Fn(ProcessIdentity, ProcessIdentity) -> crate::process::TreeRead,
+    ) -> (TerminationOutcome, bool) {
+        let (root_child, _) = spawn_ready("trap '' TERM; echo ready; exec sleep 300");
+        let (late_child, _) = spawn_ready("trap '' TERM; echo ready; exec sleep 300");
+        let root = ProcessIdentity::capture(root_child.id());
+        let late = ProcessIdentity::capture(late_child.id());
+        let reads = std::cell::Cell::new(0);
+
+        let outcome = terminate_verified_with(
+            &root,
+            KillScope::Tree,
+            Duration::from_millis(300),
+            true,
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    crate::process::TreeRead::Tree(vec![root])
+                } else {
+                    reads_after_the_first(root, late)
+                }
+            },
+        );
+        let late_exited = is_exited(identity_state(&late));
+        reap(root_child);
+        reap(late_child);
+        (outcome, late_exited)
+    }
+
+    /// A process born after the stop's snapshot and before the escalation, which
+    /// only the escalation's read lists, is killed and waited on, so the stop is
+    /// `forced` for a reason that is true. Without the read feeding the wait, the
+    /// process is not signalled at all (it is not under the root) and the stop is
+    /// still `forced`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_born_between_sigterm_and_sigkill_is_killed_and_waited_on() {
+        let (outcome, late_exited) =
+            escalate_with(|root, late| crate::process::TreeRead::Tree(vec![root, late]));
+
+        assert_eq!(outcome, TerminationOutcome::Forced);
+        assert!(late_exited, "the late process was killed and is gone");
+    }
+
+    /// An escalation read that never settles leaves the tree not seen whole, so a
+    /// stop that killed its root reports `descendants_unconfirmed`, not `forced`,
+    /// and what that read listed is still killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_escalation_read_that_never_settles_leaves_the_stop_unconfirmed() {
+        let (outcome, late_exited) =
+            escalate_with(|root, late| crate::process::TreeRead::Unsettled(vec![root, late]));
+
+        assert_eq!(outcome, TerminationOutcome::DescendantsUnconfirmed);
+        assert!(late_exited, "what the unsettled read listed is killed");
+    }
+
+    /// An escalation read that cannot list a root that is still the named process
+    /// leaves the tree not seen whole as well, and the root is still killed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_escalation_read_that_cannot_list_the_root_leaves_the_stop_unconfirmed() {
+        let (outcome, late_exited) = escalate_with(|_, _| crate::process::TreeRead::RootUnlisted);
+
+        assert_eq!(outcome, TerminationOutcome::DescendantsUnconfirmed);
+        assert!(
+            !late_exited,
+            "the late process was never listed, so never signalled"
+        );
+    }
+
+    /// What a later read adds to the snapshot is what it lists that the snapshot
+    /// does not, by PID and start-time together.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_later_read_adds_only_the_processes_the_snapshot_lacks() {
+        let root = ProcessIdentity::new(10, Some(100));
+        let child = ProcessIdentity::new(11, Some(110));
+        let late = ProcessIdentity::new(12, Some(120));
+        let recycled = ProcessIdentity::new(11, Some(999));
+        let mut members = vec![root, child];
+
+        add_unseen(&mut members, vec![root, child, late, recycled]);
+
+        assert_eq!(
+            members,
+            [root, child, late, recycled],
+            "a known process is not added again; a PID with another start-time is another process"
+        );
+    }
+
+    /// A tree no read of which settled is not seen whole either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_whose_reads_never_settle_is_unconfirmed() {
+        let (child, _) = spawn_ready("echo ready; exec sleep 300");
+        let id = ProcessIdentity::capture(child.id());
+
+        let outcome =
+            terminate_verified_with(&id, KillScope::Tree, Duration::from_secs(5), false, || {
+                crate::process::TreeRead::Unsettled(vec![id])
+            });
+
+        assert_eq!(outcome, TerminationOutcome::TreeNotSeen);
+        reap(child);
+    }
+
+    /// The same read after an unsettled one that listed a process under the root:
+    /// that process is still stopped, and the root, which another process holds,
+    /// is not signalled. The stop is not ended `identity_mismatch` over a process it
+    /// had seen running, and it did not see the tree whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_that_changes_after_an_unsettled_read_leaves_what_was_listed_to_be_stopped() {
+        let (root_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let (under_child, _) = spawn_ready("echo ready; exec sleep 300");
+        let root = ProcessIdentity::capture(root_child.id());
+        let under = ProcessIdentity::capture(under_child.id());
+        let reads = std::cell::Cell::new(0);
+
+        let outcome = terminate_verified_with(
+            &root,
+            KillScope::Tree,
+            Duration::from_secs(5),
+            false,
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    crate::process::TreeRead::Unsettled(vec![root, under])
+                } else {
+                    crate::process::TreeRead::RootChanged
+                }
+            },
+        );
+
+        assert_eq!(outcome, TerminationOutcome::TreeNotSeen);
+        assert!(
+            is_exited(identity_state(&under)),
+            "what was listed was stopped"
+        );
+        assert_eq!(
+            identity_state(&root),
+            IdentityState::Matches,
+            "the root was not signalled: the read said another process holds its PID"
+        );
+        reap(root_child);
+        reap(under_child);
+    }
+
+    /// A root the reads find another process on is not signalled: the stop ends
+    /// `identity_mismatch` and the process that is really there keeps running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_whose_read_finds_another_process_on_the_root_pid_signals_nothing() {
+        let (child, _) = spawn_ready("echo ready; exec sleep 300");
+        let id = ProcessIdentity::capture(child.id());
+
+        let outcome =
+            terminate_verified_with(&id, KillScope::Tree, Duration::from_secs(5), false, || {
+                crate::process::TreeRead::RootChanged
+            });
+
+        assert_eq!(outcome, TerminationOutcome::IdentityMismatch);
+        assert_eq!(
+            identity_state(&id),
+            IdentityState::Matches,
+            "nothing was signalled, so the process is still running"
+        );
+        reap(child);
     }
 
     #[test]
@@ -1166,6 +1783,9 @@ mod tests {
             TerminationOutcome::DescendantsUnconfirmed => {
                 Some("it is gone, but a process under it may still be running")
             }
+            TerminationOutcome::TreeNotSeen => Some(
+                "it exited when asked to stop, but the processes under it were not all seen, so one of them may still be running",
+            ),
             TerminationOutcome::ExitedBeforeTreeKill => Some(
                 "it exited before the processes under it were stopped, and they may still be running",
             ),
@@ -1182,6 +1802,7 @@ mod tests {
             TerminationOutcome::Forced,
             TerminationOutcome::TimedOut,
             TerminationOutcome::DescendantsUnconfirmed,
+            TerminationOutcome::TreeNotSeen,
             TerminationOutcome::ExitedBeforeTreeKill,
         ] {
             assert_eq!(
@@ -1217,6 +1838,28 @@ mod tests {
             TerminationOutcome::DescendantsUnconfirmed.as_str(),
             TerminationOutcome::TimedOut.as_str()
         );
+        // A root that exited when asked to, with the tree under it not seen whole:
+        // not a stop, not graceful, and its own label.
+        assert!(!TerminationOutcome::TreeNotSeen.stopped());
+        assert!(!TerminationOutcome::TreeNotSeen.graceful());
+        for outcome in [
+            TerminationOutcome::DescendantsUnconfirmed,
+            TerminationOutcome::TreeNotSeen,
+        ] {
+            assert!(outcome.descendants_unconfirmed(), "{outcome:?}");
+        }
+        for outcome in [
+            TerminationOutcome::AlreadyGone,
+            TerminationOutcome::IdentityMismatch,
+            TerminationOutcome::Unverified,
+            TerminationOutcome::Graceful,
+            TerminationOutcome::Forced,
+            TerminationOutcome::TimedOut,
+            TerminationOutcome::ExitedBeforeTreeKill,
+        ] {
+            assert!(!outcome.descendants_unconfirmed(), "{outcome:?}");
+        }
+        assert_eq!(TerminationOutcome::TreeNotSeen.as_str(), "tree_not_seen");
         // A root that exited by itself before its tree kill: not a stop alone.
         assert!(!TerminationOutcome::ExitedBeforeTreeKill.stopped());
         assert!(!TerminationOutcome::ExitedBeforeTreeKill.graceful());
@@ -1582,7 +2225,7 @@ mod tests {
     fn managed_stop_classifies_each_outcome_as_signaled_forced_and_stopped() {
         use TerminationOutcome::{
             AlreadyGone, DescendantsUnconfirmed, ExitedBeforeTreeKill, Forced, Graceful,
-            IdentityMismatch, TimedOut, Unverified,
+            IdentityMismatch, TimedOut, TreeNotSeen, Unverified,
         };
         let record = record_naming(SUPERVISOR_PID, None, None, None);
 
@@ -1596,6 +2239,9 @@ mod tests {
             (TimedOut, true, true, false),
             // Signalled and forced by the tree kill, but not confirmed gone.
             (DescendantsUnconfirmed, true, true, false),
+            // Asked to stop and exited, with its tree not seen whole: signalled,
+            // never force-killed, and not confirmed.
+            (TreeNotSeen, true, false, false),
             // Nothing signalled: the root was gone before the tree kill ran.
             (ExitedBeforeTreeKill, false, false, false),
         ];

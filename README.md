@@ -2821,14 +2821,23 @@ stderr and exits with an error. It keeps the record, which still names the
 processes, and any endpoint key, which the server might still be enforcing.
 
 It names each process that, or a process under it, did not exit after it was
-signaled. On Windows it also names a process that did exit (or was already
-gone) when taking the processes under it down:
+signaled. It also names a process that did exit, or on Windows was already
+gone, while a process under it may still be running:
 
-- Did not complete
-- Found nothing, and no other recorded process is confirmed gone
+- On Windows, taking the processes under it down did not complete
+- On Windows, taking them down found nothing, and no other recorded process is
+  confirmed gone
+- On Linux, the processes under it were not all seen: the process table could
+  not be read for it, or kept changing while it was read. This is reported as
+  `exited when asked to stop` when `SIGTERM` was enough, and as `exited` like
+  the Windows cases when the stop had to use `SIGKILL`
+- For an engine that ends its own process when asked to stop (vLLM), the
+  engine's own stop could not confirm that the processes under its process are
+  gone; this is reported as `the engine's own stop ended its process, but could
+  not confirm that the processes under it are gone`
 
-It names it because, in either case, one of the processes under it might
-still be running.
+It names it because, in each case, one of the processes under it might still be
+running.
 
 For a process it could not verify as the server's (its recorded start-time can
 no longer be read back, or, on Windows, `rocm` cannot query it at all), it

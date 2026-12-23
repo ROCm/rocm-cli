@@ -102,14 +102,15 @@ fn stop_recorded_processes(record: &ManagedServiceRecord) -> Vec<rocm_core::Reco
     })
 }
 
-/// E2E hook: when `ROCM_E2E_STOP_OUTCOME` is `timed_out` or `unverified`, a
-/// managed stop reports that outcome for every recorded PID without signalling
-/// anything.
+/// E2E hook: when `ROCM_E2E_STOP_OUTCOME` is `timed_out`, `unverified`,
+/// `tree_not_seen` or `descendants_unconfirmed`, a managed stop reports that
+/// outcome for every recorded PID without signalling anything.
 ///
-/// Neither outcome can be staged from outside the binary: `TimedOut` needs a
-/// process that survives `SIGKILL`, and `Unverified` one whose recorded
-/// start-time cannot be read back, or (on Windows) that cannot be queried at
-/// all. Without this seam the "stop not confirmed"
+/// None of the outcomes can be staged from outside the binary: `TimedOut` needs
+/// a process that survives `SIGKILL`, `Unverified` one whose recorded start-time
+/// cannot be read back, or (on Windows) that cannot be queried at all, and
+/// `TreeNotSeen` and `DescendantsUnconfirmed` a read of `/proc` that fails or
+/// never settles. Without this seam the "stop not confirmed"
 /// report, its exit status and what it keeps on disk have no live coverage.
 /// The recorded process is left untouched. Compiled only into the
 /// `e2e-test-hooks` binary; production builds never see it.
@@ -118,6 +119,8 @@ fn scripted_stop_outcome() -> Option<rocm_core::TerminationOutcome> {
     match std::env::var("ROCM_E2E_STOP_OUTCOME").ok()?.trim() {
         "timed_out" => Some(rocm_core::TerminationOutcome::TimedOut),
         "unverified" => Some(rocm_core::TerminationOutcome::Unverified),
+        "tree_not_seen" => Some(rocm_core::TerminationOutcome::TreeNotSeen),
+        "descendants_unconfirmed" => Some(rocm_core::TerminationOutcome::DescendantsUnconfirmed),
         _ => None,
     }
 }
@@ -125,6 +128,24 @@ fn scripted_stop_outcome() -> Option<rocm_core::TerminationOutcome> {
 #[cfg(not(feature = "e2e-test-hooks"))]
 const fn scripted_stop_outcome() -> Option<rocm_core::TerminationOutcome> {
     None
+}
+
+/// E2E hook: when `ROCM_E2E_ENGINE_STOP` is `descendants_unconfirmed`, the engine
+/// `Stop` of a managed stop answers that it ended the process but could not
+/// confirm the processes under it gone, as vLLM's does when its tree read did not
+/// settle. The recorded processes are stopped for real. A real engine answers it
+/// only from a read of the process table that cannot be made to fail from outside
+/// the binary. Compiled only into the `e2e-test-hooks` binary.
+#[cfg(feature = "e2e-test-hooks")]
+fn scripted_engine_stop() -> Option<StopResponse> {
+    match std::env::var("ROCM_E2E_ENGINE_STOP").ok()?.trim() {
+        "descendants_unconfirmed" => Some(StopResponse {
+            stopped: false,
+            graceful: false,
+            descendants_unconfirmed: true,
+        }),
+        _ => None,
+    }
 }
 
 fn stop_internal_managed_service(paths: &AppPaths, service_id: &str) -> Result<serde_json::Value> {
@@ -148,6 +169,33 @@ pub(crate) fn stop_internal_managed_service_with(
         .map(|(report, _)| report)
 }
 
+/// The engine `Stop` of a managed service, as `rocm` sends it: Lemonade's model
+/// is unloaded over HTTP, any other engine is asked through the engine protocol.
+/// The e2e seam below replaces the answer, never the request.
+fn request_engine_stop(paths: &AppPaths, stopping: &ManagedServiceRecord) -> Result<StopResponse> {
+    #[cfg(feature = "e2e-test-hooks")]
+    if let Some(answer) = scripted_engine_stop() {
+        return Ok(answer);
+    }
+    if stopping.engine == "lemonade" {
+        unload_lemonade_service_model(stopping).map(|()| StopResponse {
+            stopped: true,
+            graceful: true,
+            descendants_unconfirmed: false,
+        })
+    } else {
+        engine_request::<_, StopResponse>(
+            Some(paths),
+            &stopping.engine,
+            EngineMethod::Stop,
+            &StopRequest {
+                service_id: stopping.service_id.clone(),
+                force: true,
+            },
+        )
+    }
+}
+
 /// [`stop_internal_managed_service_with`], also returning whether the stop is
 /// confirmed: every process it handled is gone and the record still names
 /// them. The report's `status` cannot carry that on its own — a record that
@@ -157,6 +205,18 @@ fn stop_internal_managed_service_confirmed_with(
     paths: &AppPaths,
     service_id: &str,
     terminate: impl FnOnce(&ManagedServiceRecord) -> Vec<rocm_core::RecordedPidStop>,
+) -> Result<(serde_json::Value, bool)> {
+    stop_internal_managed_service_confirmed_via(paths, service_id, terminate, request_engine_stop)
+}
+
+/// [`stop_internal_managed_service_confirmed_with`], with the engine `Stop`
+/// supplied by the caller as well, so a test can give it every answer an engine
+/// can give, and see what the stop makes of it.
+fn stop_internal_managed_service_confirmed_via(
+    paths: &AppPaths,
+    service_id: &str,
+    terminate: impl FnOnce(&ManagedServiceRecord) -> Vec<rocm_core::RecordedPidStop>,
+    engine_stop: impl FnOnce(&AppPaths, &ManagedServiceRecord) -> Result<StopResponse>,
 ) -> Result<(serde_json::Value, bool)> {
     let mut stopping = load_managed_service(paths, service_id)?;
     // Record the request on disk before anything is stopped, not only after.
@@ -171,22 +231,7 @@ fn stop_internal_managed_service_confirmed_with(
     // Also in the service log, where the engine's own output is: the manifest
     // alone never reaches a reader of that log tail.
     stopping.note_stop_requested_in_log("rocm");
-    let engine_stop = if stopping.engine == "lemonade" {
-        unload_lemonade_service_model(&stopping).map(|()| StopResponse {
-            stopped: true,
-            graceful: true,
-        })
-    } else {
-        engine_request::<_, StopResponse>(
-            Some(paths),
-            &stopping.engine,
-            EngineMethod::Stop,
-            &StopRequest {
-                service_id: stopping.service_id.clone(),
-                force: true,
-            },
-        )
-    };
+    let engine_stop = engine_stop(paths, &stopping);
     let stops = terminate(&stopping);
     // Every PID that received a signal, including one that then outlived the
     // deadline: signalling was attempted even though the process was not
@@ -213,14 +258,23 @@ fn stop_internal_managed_service_confirmed_with(
     // the verdict says nothing about them, and claiming the service stopped or
     // dropping the key it serves with would both be false.
     //
-    // When a stop cannot confirm termination (rare: SIGKILL-resistant or
-    // unverifiable PID), leave the status so the standard liveness refresh
+    // When a stop cannot confirm termination (rare: a SIGKILL-resistant or
+    // unverifiable PID, or on Unix a process tree that could not be seen whole),
+    // leave the status so the standard liveness refresh
     // reconciles it to "stopped" once the process actually dies — rather than
     // asserting a stop that did not happen.
     // A container engine is stopped by its engine `Stop`, not by the PID of the
     // supervisor that follows it, so a failed `Stop` leaves the stop unconfirmed.
-    let engine_stop_confirms =
-        !rocm_core::engine_stop_decides_confirmation(&stopping.engine) || engine_stop.is_ok();
+    //
+    // The engine's `Stop` also decides when it says the processes under the one it
+    // stopped are not confirmed gone: it has ended the recorded process by the time
+    // `terminate` runs, so the recorded-process pass finds it gone and cannot see
+    // what was under it. vLLM's `EngineCore` worker is that case.
+    let engine_left_descendants_unconfirmed =
+        matches!(&engine_stop, Ok(response) if response.descendants_unconfirmed);
+    let engine_stop_confirms = (!rocm_core::engine_stop_decides_confirmation(&stopping.engine)
+        || engine_stop.is_ok())
+        && !engine_left_descendants_unconfirmed;
     let record_changed = !record.is_covered_by_stop_of(&stopping);
     let all_stopped = terminated_all && !record_changed && engine_stop_confirms;
     if all_stopped {
@@ -298,6 +352,7 @@ fn stop_internal_managed_service_confirmed_with(
             "attempted": true,
             "stopped": response.stopped,
             "graceful": response.graceful,
+            "descendants_unconfirmed": response.descendants_unconfirmed,
         }),
         Err(error) => serde_json::json!({
             "attempted": true,
@@ -315,7 +370,9 @@ fn stop_internal_managed_service_confirmed_with(
             .collect::<Vec<_>>(),
         "record_changed": record_changed,
         // A container engine is confirmed stopped by its own `Stop`; when that
-        // failed, the verdict is unconfirmed whatever the PIDs did.
+        // failed, the verdict is unconfirmed whatever the PIDs did. Any engine's
+        // `Stop` that could not confirm the processes under its own gone
+        // decides the same way.
         "engine_stop_unconfirmed": !engine_stop_confirms,
         "endpoint_key_kept": endpoint_key_kept,
         "stopped": all_stopped,
@@ -565,8 +622,8 @@ fn restart_internal_managed_service_inner(
     if !stopped {
         bail!(
             "did not restart `{service_id}`: its stop could not confirm that every recorded \
-             process exited (signalled pids: {}), so no new engine was started; the stop \
-             request stays recorded on the service",
+             process, and every process under one, exited (signalled pids: {}), so no new \
+             engine was started; the stop request stays recorded on the service",
             stop_report["signaled_pids"]
         );
     }
@@ -1904,6 +1961,72 @@ mod tests {
         assert_eq!(on_disk.restart_count, 1);
     }
 
+    /// An engine whose own `Stop` ended its process but could not confirm the
+    /// processes under it gone (vLLM and its `EngineCore` worker): the recorded
+    /// processes are then found already gone, which is a stop, and the engine's
+    /// word keeps the service unconfirmed. The claim and the state it implies are
+    /// checked together: the report's reason, the status, the marker and the key,
+    /// and that an engine that said nothing of the kind is confirmed.
+    #[test]
+    fn an_engine_stop_that_could_not_confirm_its_descendants_leaves_the_stop_unconfirmed() {
+        for (descendants_unconfirmed, confirmed) in [(true, false), (false, true)] {
+            let (root, paths) = test_paths("stop-engine-descendants-unconfirmed");
+            paths.ensure().unwrap();
+            let service_id = "svc-engine-descendants-unconfirmed";
+            let mut record = stop_test_record(&paths, service_id);
+            record.engine = "vllm".to_owned();
+            record.write().unwrap();
+            endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
+
+            let (report, all_stopped) = stop_internal_managed_service_confirmed_via(
+                &paths,
+                service_id,
+                |_| bare_termination(Vec::new(), true),
+                |_, _| {
+                    Ok(StopResponse {
+                        stopped: !descendants_unconfirmed,
+                        graceful: false,
+                        descendants_unconfirmed,
+                    })
+                },
+            )
+            .unwrap();
+            let on_disk = raw_manifest(&paths, service_id);
+            let key = endpoint_keys::endpoint_api_key(&paths, service_id);
+            let _ = fs::remove_dir_all(root);
+
+            assert_eq!(all_stopped, confirmed, "{report}");
+            assert_eq!(report["stopped"], confirmed, "{report}");
+            assert_eq!(report["engine_stop_unconfirmed"], !confirmed, "{report}");
+            assert_eq!(
+                key.is_none(),
+                confirmed,
+                "the key goes with a confirmed stop only"
+            );
+            if confirmed {
+                assert!(
+                    on_disk.stop_requested_unix_ms.is_none()
+                        && on_disk.settled_stop_unix_ms.is_some(),
+                    "a confirmed stop moves its marker to the settled one"
+                );
+                continue;
+            }
+            // The fixture record already reads `stopped`, so the marker, not the
+            // status, is what shows the stop was asked for and not confirmed.
+            assert!(on_disk.stop_requested_unix_ms.is_some());
+            let rendered =
+                render_service_action_result("stop_server", &internal_stop_server_value(report));
+            assert!(
+                rendered.contains("not confirmed: the engine's own stop ended its process, but could not confirm that the processes under it are gone"),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("the engine's own stop failed"),
+                "{rendered}"
+            );
+        }
+    }
+
     #[test]
     fn stop_of_a_container_engine_is_unconfirmed_when_the_engine_stop_fails() {
         // For `aim` the recorded PID is only the supervisor; killing it says
@@ -2441,6 +2564,44 @@ mod tests {
         assert_eq!(after_first.engine_pid, Some(engine_pid));
         assert_eq!(after_first.engine_start_ticks, Some(77));
         assert_eq!(signalled_in_all, 4, "each stop tried both processes");
+    }
+
+    /// The same refusal for a stop whose recorded process exited when asked to stop
+    /// with the tree under it not seen whole: nothing is started next to a process
+    /// that may still hold the device, the message says what was not confirmed (a
+    /// process under a recorded one, since the recorded one is gone), and the stop's
+    /// own state stands.
+    #[test]
+    fn restart_does_not_start_an_engine_over_a_stop_that_did_not_see_the_tree_whole() {
+        let (root, paths) = test_paths("restart-tree-not-seen");
+        paths.ensure().unwrap();
+        let service_id = "svc-restart-tree-not-seen";
+        let record = stop_test_record(&paths, service_id);
+        record.write().unwrap();
+        endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
+
+        let result = restart_internal_managed_service_with(&paths, service_id, None, |_| {
+            vec![stop_of(
+                999_999_999,
+                rocm_core::TerminationOutcome::TreeNotSeen,
+            )]
+        });
+
+        let on_disk = raw_manifest(&paths, service_id);
+        let key = endpoint_keys::endpoint_api_key(&paths, service_id);
+        let log_created = record.log_path.exists();
+        let _ = fs::remove_dir_all(root);
+        let error = result.expect_err("an unconfirmed stop must not be restarted over");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("and every process under one, exited"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("no new engine was started"), "{rendered}");
+        assert!(!log_created, "nothing was started");
+        assert_eq!(on_disk.restart_count, 0);
+        assert!(on_disk.stop_requested_unix_ms.is_some());
+        assert_eq!(key.as_deref(), Some("key-123"));
     }
 
     #[test]
@@ -4510,26 +4671,30 @@ mod tests {
         assert_eq!(second["pid_outcomes"], serde_json::json!([]), "{second}");
     }
 
-    /// A stop whose recorded process was seen to exit but whose tree kill did not
-    /// complete says so in those words, not as a timeout, and keeps what an
-    /// unconfirmed stop keeps: the claim and the state are checked together.
-    #[test]
-    fn a_stop_with_an_unconfirmed_tree_kill_says_what_happened_and_keeps_the_service() {
-        let (root, paths) = test_paths("services-stop-descendants-unconfirmed");
+    /// A stop whose recorded process was seen to exit but whose processes under it
+    /// were not all taken down and seen to exit says so in those words, not as a
+    /// timeout, and keeps what an unconfirmed stop keeps: the claim and the state
+    /// are checked together. Both outcomes a Unix stop reaches when it did not see
+    /// the tree whole, and the Windows one, come through here; the report is a
+    /// function of the outcome alone, so each injected outcome stands for its
+    /// causes.
+    fn assert_unconfirmed_tree_stop_says_what_happened_and_keeps_the_service(
+        name: &str,
+        outcome: rocm_core::TerminationOutcome,
+        expected_line: &str,
+    ) {
+        let (root, paths) = test_paths(name);
         paths.ensure().unwrap();
         let service_id = "svc-descendants-unconfirmed";
         stop_test_record(&paths, service_id).write().unwrap();
         endpoint_keys::store_endpoint_api_key(&paths, service_id, "key-123").unwrap();
 
         let report = stop_internal_managed_service_with(&paths, service_id, |_| {
-            vec![stop_of(
-                999_999_999,
-                rocm_core::TerminationOutcome::DescendantsUnconfirmed,
-            )]
+            vec![stop_of(999_999_999, outcome)]
         })
         .unwrap();
         let answer = internal_stop_server_value(report);
-        let outcome = finish_service_action(&paths, "stop_server", service_id, &answer);
+        let result = finish_service_action(&paths, "stop_server", service_id, &answer);
         let on_disk = raw_manifest(&paths, service_id);
         let key = endpoint_keys::endpoint_api_key(&paths, service_id);
         // What the report says about the warning, checked against what happens
@@ -4545,13 +4710,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
 
         assert_eq!(answer["status"], "stop_unconfirmed", "{answer}");
-        let rendered = format!("{:#}", outcome.expect_err("not a confirmed stop"));
-        assert!(
-            rendered.contains(
-                "not confirmed: process 999999999 (supervisor_and_engine) exited, but a process under it may still be running"
-            ),
-            "{rendered}"
-        );
+        let rendered = format!("{:#}", result.expect_err("not a confirmed stop"));
+        assert!(rendered.contains(expected_line), "{rendered}");
         assert!(
             rendered.contains("rocm does not keep this warning, so a later stop or listing will find the process gone and report the stop confirmed"),
             "the report must not imply the warning outlives this run: {rendered}"
@@ -4572,6 +4732,24 @@ mod tests {
         assert_eq!(on_disk.supervisor_pid, 999_999_999);
         assert!(on_disk.stop_requested_unix_ms.is_some());
         assert_eq!(key.as_deref(), Some("key-123"));
+    }
+
+    #[test]
+    fn a_stop_with_an_unconfirmed_tree_kill_says_what_happened_and_keeps_the_service() {
+        assert_unconfirmed_tree_stop_says_what_happened_and_keeps_the_service(
+            "services-stop-descendants-unconfirmed",
+            rocm_core::TerminationOutcome::DescendantsUnconfirmed,
+            "not confirmed: process 999999999 (supervisor_and_engine) exited, but a process under it may still be running, because not every process under it could be taken down and seen to exit",
+        );
+    }
+
+    #[test]
+    fn a_stop_that_did_not_see_the_tree_whole_says_what_happened_and_keeps_the_service() {
+        assert_unconfirmed_tree_stop_says_what_happened_and_keeps_the_service(
+            "services-stop-tree-not-seen",
+            rocm_core::TerminationOutcome::TreeNotSeen,
+            "not confirmed: process 999999999 (supervisor_and_engine) exited when asked to stop, but not every process under it could be seen, so one of them may still be running",
+        );
     }
 
     /// A root that exited by itself before its tree could be taken down confirms

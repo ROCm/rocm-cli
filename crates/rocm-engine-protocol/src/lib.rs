@@ -833,6 +833,15 @@ pub struct EndpointResponse {
 pub struct StopResponse {
     pub stopped: bool,
     pub graceful: bool,
+    /// The engine's own stop saw the process it stopped exit, but could not
+    /// confirm that the processes under it are gone, so one of them may still be
+    /// running and holding the device. `false` where the engine does not know of
+    /// processes under the one it stops, and on an answer from an engine that
+    /// predates the field. A caller does not report the stop confirmed while it
+    /// is set, whatever the recorded processes say: the engine's stop has already
+    /// ended the recorded process by then, so they only see it gone.
+    #[serde(default)]
+    pub descendants_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
