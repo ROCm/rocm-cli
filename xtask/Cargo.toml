@@ -27,6 +27,7 @@ full = [
     "dep:flate2",
     "dep:regex",
     "dep:rocm-core",
+    "dep:rocm-deps",
     "dep:tar",
     "dep:tempfile",
     "dep:zip",
@@ -59,6 +60,9 @@ proc-macro2.workspace = true
 quote = "1"
 regex = { version = "1", optional = true }
 rocm-core = { path = "../crates/rocm-core", optional = true }
+# `cargo xtask bump-pins` composes Lemonade archive names and URLs with the
+# functions the engine downloads with, rather than restating the shape.
+rocm-deps = { path = "../crates/rocm-deps", optional = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

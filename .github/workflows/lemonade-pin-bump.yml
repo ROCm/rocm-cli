@@ -1,0 +1,166 @@
+name: Lemonade pin bump
+
+# Keeps the Lemonade pin in runtime-deps.toml current. Each run does two things:
+#
+#   1. `cargo xtask bump-pins check` fails the run when the archives of the
+#      release that is pinned no longer resolve, so a taken-down asset reaches
+#      the team through a red run, not through a user's failed install.
+#   2. `cargo xtask bump-pins propose` rewrites the pin, the archive digests and
+#      the Linux host needs when a newer stable upstream release exists, and
+#      this workflow opens one pull request for it. Nothing is opened when the
+#      pin is current, and a bump already proposed (its branch exists, whether
+#      or not the pull request is still open) is not proposed again.
+#
+# The check runs first but does not stop the proposal: a pin that no longer
+# resolves is exactly when a newer release is wanted, and the run still ends
+# red.
+#
+# The pull request is opened with GITHUB_TOKEN, so GitHub does not start its
+# checks: a maintainer closes and reopens it to run them. That needs the
+# repository setting "Allow GitHub Actions to create and approve pull requests".
+# A bump pull request replaces any earlier open one, which is closed.
+#
+# Run it from a branch with `dry_run` set to see what a bump would change in the
+# job summary without opening anything.
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: >-
+          Show what a bump would change in the job summary and open nothing.
+          A run from any branch other than the default one is always a dry run.
+        type: boolean
+        default: false
+
+# No ambient access: the single job opts in to what it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  AWS_LC_SYS_USE_SYSTEM: "0"
+
+jobs:
+  bump:
+    name: Check the pin and propose a bump
+    runs-on: ubuntu-24.04 # one LTS: reads upstream and opens a pull request
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          cache-key: ubuntu-24.04
+
+      - name: Check that the pinned release resolves
+        run: cargo xtask bump-pins check
+
+      - name: Propose a bump
+        id: propose
+        if: ${{ !cancelled() }}
+        run: cargo xtask bump-pins propose --body-out "$RUNNER_TEMP/body.md"
+
+      # `!cancelled()` on every step after the check: a failed check must not
+      # skip the proposal or the pull request, only turn the run red.
+      - name: Show the bump
+        if: ${{ !cancelled() && steps.propose.outputs.bump == 'true' }}
+        env:
+          VERSION: ${{ steps.propose.outputs.version }}
+          PREVIOUS: ${{ steps.propose.outputs.previous }}
+        run: |
+          {
+            echo "### Lemonade ${PREVIOUS} to ${VERSION}"
+            echo
+            cat "$RUNNER_TEMP/body.md"
+            echo
+            echo '```diff'
+            git diff
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # createCommitOnBranch produces a GitHub web-flow-signed commit; the DCO
+      # trailer below covers sign-off, and expectedHeadOid makes the commit
+      # land on the commit this run read. The branch is created first because
+      # the mutation commits to an existing one.
+      - name: Open the pull request
+        if: >-
+          ${{ !cancelled()
+          && steps.propose.outputs.bump == 'true'
+          && !inputs.dry_run
+          && github.ref_name == github.event.repository.default_branch }}
+        env:
+          BASE: ${{ github.event.repository.default_branch }}
+          VERSION: ${{ steps.propose.outputs.version }}
+          PREVIOUS: ${{ steps.propose.outputs.previous }}
+        run: |
+          set -euo pipefail
+
+          branch="bump/lemonade-${VERSION}"
+          if gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --silent 2>/dev/null; then
+            echo "${branch} exists: the bump to ${VERSION} was proposed before"
+            exit 0
+          fi
+
+          base_sha=$(git rev-parse HEAD)
+          gh api --method POST "repos/${GH_REPO}/git/refs" \
+            -f ref="refs/heads/${branch}" -f sha="${base_sha}" --silent
+
+          base64 -w0 runtime-deps.toml > pin.b64
+          base64 -w0 engines/lemonade/src/install.rs > install.b64
+          jq -n \
+            --arg repo "$GH_REPO" \
+            --arg branch "$branch" \
+            --arg oid "$base_sha" \
+            --arg headline "build(lemonade): pin Lemonade ${VERSION}" \
+            --arg body "Up from ${PREVIOUS}. Opened by the lemonade-pin-bump workflow; the pull request says what it rewrote and what a reviewer still checks.
+
+          Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" \
+            --rawfile pin pin.b64 \
+            --rawfile install install.b64 \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {
+                input: {
+                  branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+                  expectedHeadOid: $oid,
+                  message: { headline: $headline, body: $body },
+                  fileChanges: {
+                    additions: [
+                      { path: "runtime-deps.toml", contents: $pin },
+                      { path: "engines/lemonade/src/install.rs", contents: $install }
+                    ]
+                  }
+                }
+              }
+            }' > payload.json
+          gh api graphql --input payload.json --silent
+
+          url=$(gh pr create \
+            --base "$BASE" --head "$branch" \
+            --title "build(lemonade): pin Lemonade ${VERSION}" \
+            --body-file "$RUNNER_TEMP/body.md")
+          echo "Opened ${url}"
+          new="${url##*/}"
+
+          for number in $(gh pr list --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("bump/lemonade-")) | .number'); do
+            if [ "$number" != "$new" ]; then
+              gh pr close "$number" --delete-branch \
+                --comment "Superseded by #${new}, which pins Lemonade ${VERSION}."
+            fi
+          done

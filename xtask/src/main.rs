@@ -12,6 +12,7 @@
 mod affected;
 mod amd_smi_launch_contract;
 mod ascii_output_contract;
+mod bump_pins;
 mod catalog;
 mod coverage;
 mod crate_edges;
@@ -127,6 +128,12 @@ pub(crate) enum Command {
     /// publishable file sits in the directory. This is not `release-readiness`,
     /// the nightly summary.
     VerifyDist(verify_dist::Args),
+    /// Keep the pinned Lemonade release current: `check` fails when the pinned
+    /// release's archives do not resolve, and `propose` rewrites the pin, the
+    /// archive digests and the Linux host needs to a newer stable upstream
+    /// release when there is one. The scheduled `lemonade-pin-bump` workflow
+    /// runs both.
+    BumpPins(bump_pins::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
     /// directory, and their transitive dependents) as `cargo`
@@ -496,6 +503,7 @@ fn run() -> Result<()> {
         } => signing::verify(public_key.as_deref(), &input, &signature)?,
         Command::VerifyPinnedKeys => verify_pinned_keys::run()?,
         Command::VerifyDist(args) => verify_dist::run(&args)?,
+        Command::BumpPins(args) => bump_pins::run(&args)?,
         Command::Affected { base } => affected::run(base)?,
         command @ Command::PrePushCheck { .. } => run_pre_push_check(command, prepush::run)?,
         Command::CheckCrateEdges => crate_edges::run()?,

@@ -58,7 +58,7 @@ const EMBEDDABLE_LINUX_SHA256: &str =
 /// raise them: the `lemond` of Lemonade 2026.45.3 and 2026.46.2 needs glibc 2.43
 /// and OpenSSL 3.2.0, which Ubuntu 24.04 does not have
 /// (<https://github.com/lemonade-sdk/lemonade/issues/4123>), so neither was
-/// pinned. 2026.47.1 is built on Ubuntu 24.04 again and needs what 2026.44.1 did.
+/// pinned.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const LINUX_LEMOND_NEEDS: crate::host_libraries::LemondHostNeeds =
     crate::host_libraries::LemondHostNeeds {
