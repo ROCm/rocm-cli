@@ -8,7 +8,8 @@
 use super::io::{linux_temp_dir, windows_temp_dir};
 use anyhow::{Context, Result, bail};
 use rocm_core::{
-    AppPaths, disk_space, runtime_is_windows, runtime_path_for_windows_child, uv_command_env,
+    AppPaths, CertificateClient, disk_space, runtime_is_windows, runtime_path_for_windows_child,
+    uv_command_env, with_conditional_uv_certificate_guidance, with_untrusted_certificate_guidance,
 };
 use std::cell::Cell;
 use std::fs;
@@ -301,6 +302,9 @@ fn run_progress_command(program: &Path, args: &[&str], context_text: &str) -> Re
     bail!("{context_text}: command exited with status {status}");
 }
 
+/// Runs `uv` with `env`, discarding its stdout and returning its stderr in the
+/// error, with the certificate advice when that stderr reports an untrusted
+/// issuer. Every caller runs `uv`, which is what that advice assumes.
 pub(super) fn run_command_with_env(
     program: &Path,
     args: &[&str],
@@ -325,11 +329,22 @@ pub(super) fn run_command_with_env(
     let detail = if stderr.is_empty() {
         format!("command exited with status {}", output.status)
     } else {
-        stderr
+        stderr.clone()
     };
-    bail!("{context_text}: {detail}")
+    bail!(
+        "{}",
+        with_untrusted_certificate_guidance(
+            format!("{context_text}: {detail}"),
+            &stderr,
+            CertificateClient::Uv,
+        )
+    )
 }
 
+/// Runs a `uv` install step with its output on this process's terminal, so `uv`
+/// keeps drawing its progress bars. The CLI therefore never reads what `uv`
+/// printed, and a failure ends with the certificate advice worded as applying
+/// only if that output reports an untrusted certificate.
 pub(super) fn run_uv_progress_command(
     paths: &AppPaths,
     uv: &Path,
@@ -350,7 +365,12 @@ pub(super) fn run_uv_progress_command(
     if status.success() {
         return Ok(());
     }
-    bail!("{context_text}: uv exited with status {status}");
+    bail!(
+        "{}",
+        with_conditional_uv_certificate_guidance(format!(
+            "{context_text}: uv exited with status {status}"
+        ))
+    );
 }
 
 /// Waits for `child` to exit, killing it and failing once `timeout` elapses.
@@ -801,6 +821,129 @@ mod tests {
         )
         .expect("a probe that finishes in time returns its output");
         assert_eq!(text.trim(), r#"{"ok": true}"#);
+    }
+    /// A stand-in `uv` running `script_body` and exiting `exit_code`, for the
+    /// helpers that run `uv`.
+    #[cfg(unix)]
+    fn fake_uv(
+        name: &str,
+        script_body: &str,
+        exit_code: i32,
+    ) -> (crate::test_support::TestRoot, AppPaths, std::path::PathBuf) {
+        let (root, paths) = test_paths(name);
+        fs::create_dir_all(&root).unwrap();
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(
+            &uv,
+            format!("#!/bin/sh\n{script_body}\nexit {exit_code}\n"),
+        )
+        .unwrap();
+        (root, paths, uv)
+    }
+
+    /// The failure text of the install step, whose `uv` gets this process's
+    /// terminal and so keeps its progress bars. The CLI cannot read what `uv`
+    /// printed, so the advice is the conditional hint, whatever it printed. Pinned
+    /// by its wording only: that the settings it names clear the failure is
+    /// shown by `runtime_setup.feature`'s scenario
+    /// `runtime-install-sdk-untrusted-certificate-names-the-fix`.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_uv_install_step_ends_with_the_conditional_hint() {
+        let (_root, paths, uv) = fake_uv("uv-progress-hint", "echo anything >&2", 1);
+        let message = format!(
+            "{:#}",
+            run_uv_progress_command(&paths, &uv, &["pip", "install", "x"], "install step")
+                .expect_err("a uv that exits 1 must fail")
+        );
+        assert!(
+            message.starts_with("install step: uv exited with status"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&rocm_core::conditional_uv_certificate_guidance(cfg!(
+                windows
+            ))),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_uv_install_step_that_succeeds_says_nothing_of_certificates() {
+        let (_root, paths, uv) = fake_uv("uv-progress-success", "echo done >&2", 0);
+        run_uv_progress_command(&paths, &uv, &["pip", "install", "x"], "install step")
+            .expect("a uv that exits 0 must succeed");
+    }
+
+    /// `uv`'s stderr is in hand here, so the advice follows what it said: only a
+    /// certificate failure gets it, and a failure that says anything else keeps
+    /// its own text alone. Reverting the classification to always-append, or to
+    /// never-append, fails one of the two halves.
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_uv_failure_gets_the_advice_only_when_it_reports_an_untrusted_certificate() {
+        let (_root, paths, uv) = fake_uv(
+            "uv-captured-certificate",
+            "echo 'Caused by: invalid peer certificate: UnknownIssuer' >&2",
+            1,
+        );
+        let message = format!(
+            "{:#}",
+            run_command_with_env(
+                &uv,
+                &["venv"],
+                &uv_command_env(&paths),
+                "create environment"
+            )
+            .expect_err("a uv that exits 1 must fail")
+        );
+        assert!(
+            message.contains("invalid peer certificate: UnknownIssuer"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&rocm_core::untrusted_certificate_guidance(
+                CertificateClient::Uv,
+                cfg!(windows)
+            )),
+            "{message}"
+        );
+
+        let (_root, paths, uv) = fake_uv("uv-captured-other", "echo 'No space left' >&2", 1);
+        let message = format!(
+            "{:#}",
+            run_command_with_env(
+                &uv,
+                &["venv"],
+                &uv_command_env(&paths),
+                "create environment"
+            )
+            .expect_err("a uv that exits 1 must fail")
+        );
+        assert!(message.ends_with(": No space left"), "{message}");
+        assert!(!message.contains("SSL_CERT_FILE"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_uv_failure_with_no_output_names_its_exit_status_without_advice() {
+        let (_root, paths, uv) = fake_uv("uv-captured-silent", "", 1);
+        let message = format!(
+            "{:#}",
+            run_command_with_env(
+                &uv,
+                &["venv"],
+                &uv_command_env(&paths),
+                "create environment"
+            )
+            .expect_err("a uv that exits 1 must fail")
+        );
+        assert!(
+            message.starts_with("create environment: command exited with status"),
+            "{message}"
+        );
+        assert!(!message.contains("SSL_CERT_FILE"), "{message}");
     }
 }
 

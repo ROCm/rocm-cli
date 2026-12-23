@@ -45,6 +45,11 @@
 //! `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS`, as real `uv` accepts. The files and
 //! stores those name are not read. Every other command behaves as without it.
 //!
+//! `FAKE_UV_REPORT_STDERR_TERMINAL` — when set, print `fake-uv: stderr is a
+//! terminal` or `fake-uv: stderr is not a terminal` to stderr first, so a scenario
+//! can show what the CLI gave `uv` to write its progress to. A real `uv` draws
+//! progress bars only on a terminal.
+//!
 //! A Rust binary rather than a shell script so the scenarios run on Windows
 //! too.
 
@@ -68,6 +73,15 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to open FAKE_UV_LOG {}: {e}", log.display()));
         writeln!(file, "{}", args.join(" "))
             .unwrap_or_else(|e| panic!("failed to write FAKE_UV_LOG {}: {e}", log.display()));
+    }
+    if std::env::var_os("FAKE_UV_REPORT_STDERR_TERMINAL").is_some() {
+        use std::io::IsTerminal as _;
+        let is = if std::io::stderr().is_terminal() {
+            "a"
+        } else {
+            "not a"
+        };
+        eprintln!("fake-uv: stderr is {is} terminal");
     }
     if reaches_untrusted_certificate() {
         eprintln!(
