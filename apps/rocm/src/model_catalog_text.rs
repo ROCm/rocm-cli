@@ -871,7 +871,7 @@ fn append_model_host_ram_fit_lines(
                 output,
                 "      system_ram_reason: host RAM {} meets recipe recommendation {}",
                 format_gib(available, GibRounding::Floor),
-                format_gib(f64::from(required), GibRounding::Floor)
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
         }
         Some(available) => {
@@ -880,12 +880,12 @@ fn append_model_host_ram_fit_lines(
                 output,
                 "      system_ram_reason: host RAM {} is below recipe recommendation {}",
                 format_gib(available, GibRounding::Floor),
-                format_gib(f64::from(required), GibRounding::Floor)
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
             let _ = writeln!(
                 output,
                 "      system_ram_action: consider a smaller recipe or a host with at least {} system RAM for smoother serving",
-                format_gib(f64::from(required), GibRounding::Floor)
+                format_gib(f64::from(required), GibRounding::Ceil)
             );
         }
         None => {
@@ -946,7 +946,7 @@ fn append_model_fit_lines(
                     output,
                     "      reason: {memory_label} {} meets recipe minimum {}",
                     format_gib(available, GibRounding::Floor),
-                    format_gib(f64::from(required), GibRounding::Floor)
+                    format_gib(f64::from(required), GibRounding::Ceil)
                 );
                 // The row a user acts on, and the last place this qualification
                 // was missing. `assess_model_readiness` answers `Degraded` for
@@ -988,7 +988,7 @@ fn append_model_fit_lines(
                     output,
                     "      reason: {memory_label} {} is below recipe minimum {}",
                     format_gib(available, GibRounding::Floor),
-                    format_gib(f64::from(required), GibRounding::Floor)
+                    format_gib(f64::from(required), GibRounding::Ceil)
                 );
                 // An integrated GPU's pool is BIOS and driver policy, not a
                 // card, so "use a GPU with at least N" is advice its owner
@@ -1006,7 +1006,7 @@ fn append_model_fit_lines(
                         output,
                         "      action: choose a recipe with min_gpu_mem <= {} or use a GPU with at least {} before serving",
                         format_gib(available, GibRounding::Floor),
-                        format_gib(f64::from(required), GibRounding::Floor)
+                        format_gib(f64::from(required), GibRounding::Ceil)
                     )
                 };
                 append_manual_alternative_lines(output, recipe, gpu_memory_gib);
@@ -1100,7 +1100,7 @@ fn manual_alternative_recommendations(
                     || "CPU-only".to_owned(),
                     |value| format!(
                         "{} min GPU",
-                        format_gib(f64::from(value), GibRounding::Floor)
+                        format_gib(f64::from(value), GibRounding::Ceil)
                     )
                 )
             )
@@ -1935,6 +1935,46 @@ mod tests {
             rendered.is_ascii(),
             "rocm model --verbose output must be ASCII-only; non-ASCII punctuation renders \
              as mojibake on a Windows console using the OEM code page (ROCMAI-543): {rendered}"
+        );
+    }
+
+    /// The artifact size is worded by the shared byte formatter: a count under
+    /// 1 KiB in `B`, a terabyte in `TiB` (it used to read `1024.0 GiB`), and an
+    /// unrecorded size as `<unknown>`.
+    #[test]
+    fn model_recipe_artifact_sizes_use_the_shared_byte_units() {
+        let artifact = |id: &str, size_bytes: Option<u64>| rocm_core::ModelRecipeArtifactRecord {
+            artifact_id: id.to_owned(),
+            kind: "huggingface".to_owned(),
+            uri: format!("https://huggingface.co/example/{id}"),
+            revision: None,
+            sha256: None,
+            size_bytes,
+            license: None,
+            gated: None,
+            quantization: None,
+            engines: Vec::new(),
+            source_policy: None,
+        };
+        let mut recipe = resolve_builtin_model_recipe("qwen").expect("qwen recipe");
+        recipe.artifacts = vec![
+            artifact("tiny", Some(512)),
+            artifact("huge", Some(1_099_511_627_776)),
+            artifact("unrecorded", None),
+        ];
+        let mut output = String::new();
+
+        append_model_artifact_lines(&mut output, &recipe, None);
+
+        assert!(
+            output.contains("artifact tiny ") && output.contains("size=512 B "),
+            "{output}"
+        );
+        assert!(output.contains("size=1.0 TiB "), "{output}");
+        assert!(output.contains("size=<unknown> "), "{output}");
+        assert!(
+            !output.contains("1024.0 GiB") && !output.contains("512 bytes"),
+            "{output}"
         );
     }
 

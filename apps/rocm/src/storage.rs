@@ -2394,6 +2394,13 @@ mod tests {
             "2.0 KiB or more (part unreadable)"
         );
         assert_eq!(usage(true, Some(2048), true).size_text(), "2.0 KiB");
+        // A count under 1 KiB is `B` (it was `bytes`), and a terabyte is a TiB
+        // (it was `1024.0 GiB`).
+        assert_eq!(usage(true, Some(512), true).size_text(), "512 B");
+        assert_eq!(
+            usage(true, Some(2 * 1_099_511_627_776), true).size_text(),
+            "2.0 TiB"
+        );
         assert_eq!(usage(false, None, false).size_text(), "not present");
         assert_eq!(
             size_or_floor(0, false, "unknown size (unreadable)"),

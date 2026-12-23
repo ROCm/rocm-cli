@@ -26,14 +26,15 @@
 //!
 //! [`format_gib`] leaves the decimal off a whole number (`8 GiB`);
 //! [`format_gib_tenths`] always prints it (`8.0 GiB`), for figures that sit in
-//! a column or a sum. [`format_gib_summary`] is the one deliberate variant: the
-//! `system_ram` line of `rocm examine` drops the decimal from 10 GiB up, so a
-//! summary line stays short and stable. A count of GiB that is already an
-//! integer from the catalog (a recipe's minimum) is printed as it is.
+//! a column or a sum. A whole number prints bare whatever the rounding, so a
+//! requirement that is a whole number of GiB reads the same under every
+//! [`GibRounding`]. [`format_gib_summary`] is the one deliberate variant: it
+//! drops the decimal from 10 GiB up, for a summary line that stays short and
+//! stable.
 //!
-//! The kernel-ceiling and RAM-share figures in `diagnose/linux.rs` are derived
-//! estimates written inline as `{:.1} GiB`, which is the nearest rounding
-//! spelled by hand; that file is at its size limit, so they stay as they are.
+//! The inline `{:.1} GiB` in `diagnose/linux.rs` is the nearest rounding written
+//! by hand; it is not moved only because of that file's size limit
+//! (`cargo xtask check-module-size`).
 //!
 //! **Shortened text** is cut by characters, never inside one, and a cut ends in
 //! [`ELLIPSIS`] (`...`, which a console on a legacy code page can show):
@@ -44,16 +45,13 @@
 //! - [`truncate_within`] never returns more than N characters, marker
 //!   included, unless N is smaller than the marker, when it returns the marker
 //!   alone. It is for a slot of fixed size, such as a progress label;
-//! - [`truncate_chars_with`] takes the marker, for `truncate_to_chars` in
-//!   `process/bounded.rs`, which quotes captured output with `...[truncated]`
-//!   so the cut cannot be taken for the output's own text.
+//! - [`truncate_chars_with`] takes the marker, for a caller that needs one other
+//!   than [`ELLIPSIS`]; `truncate_to_chars` in `process/bounded.rs` says why it
+//!   does.
 //!
-//! A cut written by hand elsewhere belongs here unless it is named below.
-//! `truncate_to_width` in `apps/rocm/src/cli_progress.rs` counts terminal
-//! columns, which `rocm-core` has no table for, and ends in the one-column `…`.
-//! `echoed_answer` in `confirm.rs` puts the marker after the closing quote of a
-//! typed answer, so it takes the cut from [`truncate_chars_with`] and adds the
-//! marker itself.
+//! A cut written by hand elsewhere belongs here. The exception is a cut that
+//! counts terminal columns rather than characters, `truncate_to_width` in
+//! `apps/rocm/src/cli_progress.rs`: `rocm-core` has no column-width table.
 
 /// The units [`format_bytes`] prints, smallest first.
 const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];

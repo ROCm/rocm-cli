@@ -582,7 +582,7 @@ fn assess(
                 "this recipe needs {}, but this host's GPU allocates from a pool it shares \
                  with the operating system and the figure for that pool could not be read here; \
                  there is nothing to run today that would change this answer",
-                format_gib(required, GibRounding::Floor)
+                format_gib(required, GibRounding::Ceil)
             ));
             readiness.fix = None;
         }
@@ -592,7 +592,7 @@ fn assess(
             readiness.evidence.push(format!(
                 "this recipe needs {}, but the GPU memory on this host could not be read; that \
                  is a gap in what the CLI can see, not a verdict about the model",
-                format_gib(required, GibRounding::Floor)
+                format_gib(required, GibRounding::Ceil)
             ));
             readiness.fix = Some(read_gpu_memory_fix(model_ref));
         }
@@ -600,7 +600,7 @@ fn assess(
             readiness.verdict = ModelVerdict::Blocked;
             readiness.evidence.push(format!(
                 "this recipe needs {}, and this host offers {}",
-                format_gib(required, GibRounding::Floor),
+                format_gib(required, GibRounding::Ceil),
                 format_gib(available, GibRounding::Floor)
             ));
             // A ceiling below the minimum blocks as firmly as a small card
@@ -627,7 +627,7 @@ fn assess(
         (Some(required), Some(available)) => {
             readiness.evidence.push(format!(
                 "this recipe needs {}, and this host offers {}",
-                format_gib(required, GibRounding::Floor),
+                format_gib(required, GibRounding::Ceil),
                 format_gib(available, GibRounding::Floor)
             ));
         }
@@ -650,7 +650,7 @@ fn assess(
         readiness.evidence.push(format!(
             "this recipe recommends {} of system RAM and this host has {}; it will run, with \
              slower loading and less headroom",
-            format_gib(recommended, GibRounding::Floor),
+            format_gib(recommended, GibRounding::Ceil),
             format_gib(actual, GibRounding::Floor)
         ));
         readiness.fix = Some(Fix {
@@ -1418,7 +1418,7 @@ pub fn render_model_readiness_text(readiness: &ModelReadiness) -> String {
         for alternative in &readiness.alternatives {
             let requirement = alternative.required_gpu_memory_gib.map_or_else(
                 || "no GPU minimum".to_owned(),
-                |value| format!("{} minimum", format_gib(value, GibRounding::Floor)),
+                |value| format!("{} minimum", format_gib(value, GibRounding::Ceil)),
             );
             let _ = writeln!(
                 out,
