@@ -40,13 +40,12 @@
 //! selection (`canonical_auto_select_needs_next_python`), get the same headline
 //! from `fetch`'s `headline_index_fetch_failure`.
 //!
-//! Builds on `family`, `fetch`, `process`, `python`, `source` and `version`, and
+//! Builds on `family`, `fetch`, `python`, `source` and `version`, and
 //! on `runtime_registry` for `WheelRuntimeComposition`; `slugify`, which keys
 //! the cached listing, stays in `therock.rs` with the other keys helpers.
 
 use super::super::family::resolve_family;
 use super::super::fetch::{download_text_cached, headline_index_fetch_failure};
-use super::super::process::wait_with_output_bounded;
 use super::super::python::WheelCompatibility;
 use super::super::slugify;
 use super::super::source::{
@@ -63,6 +62,7 @@ use super::uv_access::{
 use super::wheel_failure::{wheel_resolution_error, wheel_resolution_headline};
 use crate::runtime_registry::WheelRuntimeComposition;
 use anyhow::{Context, Result, bail};
+use rocm_core::process::run_with_timeout_and_input;
 use rocm_core::{
     AppPaths, CertificateClient, detect_host_gfx_target, ensure_uv_binary, extract_first_gfx_token,
     find_uv_binary, normalize_therock_family, reports_untrusted_certificate, uv_command_env,
@@ -70,7 +70,7 @@ use rocm_core::{
 };
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 /// The package names a canonical aggregate index links to, lowercased.
@@ -1217,36 +1217,23 @@ fn resolve_published_pip_package_versions(
             "--no-header",
             "--no-annotate",
         ])
-        .envs(uv_command_env(paths))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .envs(uv_command_env(paths));
     // The target Python is named by `--python-version`, but `uv` still looks for an
     // interpreter to read the environment from, and with none installed it downloads
     // one. A resolution that prepares no Python says so to `uv` as well.
     if !uv_may_download_python {
         command.env(rocm_core::uv::UV_PYTHON_DOWNLOADS_ENV, "never");
     }
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "failed to launch {} to look up the package metadata",
-            uv.display()
+    let output = match download_timeout_secs {
+        Some(secs) => run_with_timeout_and_input(
+            command,
+            requirements.as_bytes(),
+            Duration::from_secs(secs),
+            &uv.display().to_string(),
         )
-    })?;
-    // ponytail: written before `wait_with_output_bounded` spawns its stdout/
-    // stderr reader threads, so a child that fills its stdout pipe before this
-    // write returns would deadlock outside the timeout below. `requirements`
-    // is a handful of short lines today; move the write onto its own thread
-    // (or start the readers first) if it ever grows enough to matter.
-    child
-        .stdin
-        .take()
-        .context("uv metadata resolver stdin was unavailable")?
-        .write_all(requirements.as_bytes())
-        .context("failed to send the package requirements to uv")?;
-    let timeout = download_timeout_secs.map(Duration::from_secs);
-    let output = wait_with_output_bounded(child, timeout)
-        .context("failed to wait for the package metadata lookup")?;
+        .context("failed to look up the package metadata")?,
+        None => wait_for_metadata_lookup_unbounded(command, uv, requirements.as_bytes())?,
+    };
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         if reports_untrusted_certificate(&detail) {
@@ -1264,6 +1251,42 @@ fn resolve_published_pip_package_versions(
         bail!("the published package metadata is not jointly installable: {detail}");
     }
     parse_uv_compiled_package_versions(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The metadata lookup with no time limit, for an explicit user-invoked install
+/// that has no budget to respect: there is no timeout for a descendant holding
+/// the pipe to outlast, so this waits for `uv` as it always has.
+fn wait_for_metadata_lookup_unbounded(
+    mut command: Command,
+    uv: &Path,
+    requirements: &[u8],
+) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to launch {} to look up the package metadata",
+                uv.display()
+            )
+        })?;
+    // ponytail: written before `wait_with_output` starts reading `uv`'s stdout
+    // and stderr, so a child that fills its stdout pipe before this write
+    // returns would deadlock. `requirements` is a handful of short lines today;
+    // move the write onto its own thread if it ever grows enough to matter. The
+    // timed path above has no such window: `run_with_timeout_and_input` writes
+    // on its own thread after its readers are running.
+    child
+        .stdin
+        .take()
+        .context("uv metadata resolver stdin was unavailable")?
+        .write_all(requirements)
+        .context("failed to send the package requirements to uv")?;
+    child
+        .wait_with_output()
+        .context("failed to wait for the package metadata lookup")
 }
 
 fn select_matching_pip_package_versions(
@@ -3027,6 +3050,102 @@ sdk install
                 "{name} resolves a device target by hand; use AggregateDeviceTarget::prefer_recorded"
             );
         }
+    }
+
+    /// Runs `resolve_published_pip_package_versions` through a stand-in `uv`
+    /// whose script is `body`, with the lookup's timeout set to `timeout_secs`,
+    /// and says what came back and how long it took.
+    #[cfg(unix)]
+    fn resolve_through_stand_in_uv(
+        label: &str,
+        body: &str,
+        timeout_secs: Option<u64>,
+    ) -> (Result<TheRockPipPackageVersions>, Duration) {
+        let (root, paths) = super::super::super::test_support::test_paths(label);
+        let uv = root.join("uv");
+        rocm_core::fake_executable::write_fake_executable(&uv, format!("#!/bin/sh\n{body}"))
+            .expect("plant the stand-in uv");
+        let compatibility = WheelCompatibility {
+            python_tag: "cp312".to_owned(),
+            platform_tags: vec!["linux_x86_64".to_owned(), "any".to_owned()],
+        };
+        let started = std::time::Instant::now();
+        let result = resolve_published_pip_package_versions(
+            &paths,
+            &uv,
+            "https://index.example/current",
+            &["rocm".to_owned()],
+            &compatibility,
+            timeout_secs,
+            false,
+        );
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&root);
+        (result, elapsed)
+    }
+
+    /// What a stand-in `uv` prints for a resolution that succeeds.
+    #[cfg(unix)]
+    const COMPILED_VERSIONS_SCRIPT: &str = "printf '%s\\n' 'rocm==10.0.0' \
+        'torch==2.10.0+rocm10.0.0' 'torchvision==0.25.0+rocm10.0.0' \
+        'torchaudio==2.9.1+rocm10.0.0'\n";
+
+    /// A timed lookup returns once `uv` has exited even when a process `uv`
+    /// started is still holding its output pipes. Waiting for that process's end
+    /// of output made the timeout bound nothing (#623): the 20-second `sleep`
+    /// here is what the call used to wait for.
+    #[cfg(unix)]
+    #[test]
+    fn a_descendant_holding_uvs_pipes_does_not_outlast_the_lookup_timeout() {
+        let body = format!("cat > /dev/null\n{COMPILED_VERSIONS_SCRIPT}sleep 20 &\n");
+
+        let (result, elapsed) =
+            resolve_through_stand_in_uv("metadata-descendant-holds-pipes", &body, Some(10));
+
+        let versions = result.expect("a uv that exited 0 with its answer must not time out");
+        assert_eq!(versions.torch, "2.10.0+rocm10.0.0");
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "the lookup waited for the descendant instead of returning: {elapsed:?}"
+        );
+    }
+
+    /// A `uv` that outlives the lookup's timeout is ended and reported as a
+    /// timeout, with the time limit named.
+    #[cfg(unix)]
+    #[test]
+    fn a_uv_that_outlives_the_lookup_timeout_is_reported_as_a_timeout() {
+        let (result, elapsed) = resolve_through_stand_in_uv(
+            "metadata-uv-outlives-timeout",
+            "cat > /dev/null\nsleep 30 &\nwait\n",
+            Some(1),
+        );
+
+        let message = format!(
+            "{:#}",
+            result.expect_err("a uv that never answers must fail")
+        );
+        assert!(
+            message.contains("failed to look up the package metadata")
+                && message.contains("exceeded 1s timeout"),
+            "{message}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "the lookup took {elapsed:?}"
+        );
+    }
+
+    /// With no timeout the lookup still waits for `uv` and returns its answer.
+    #[cfg(unix)]
+    #[test]
+    fn an_untimed_lookup_returns_what_uv_resolved() {
+        let body = format!("cat > /dev/null\n{COMPILED_VERSIONS_SCRIPT}");
+
+        let (result, _) = resolve_through_stand_in_uv("metadata-untimed", &body, None);
+
+        let versions = result.expect("a uv that exits 0 with its answer must resolve");
+        assert_eq!(versions.torch, "2.10.0+rocm10.0.0");
     }
 
     /// What `resolve_published_pip_package_versions` reports when a `uv` that

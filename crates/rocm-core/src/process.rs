@@ -41,7 +41,7 @@ use windows_sys::Win32::System::Threading::{
 
 mod bounded;
 pub(crate) use bounded::{MAX_QUOTED_OUTPUT_CHARS, truncate_to_chars};
-pub use bounded::{run_bounded, run_with_timeout};
+pub use bounded::{run_bounded, run_with_timeout, run_with_timeout_and_input};
 
 /// Outcome of a detached Windows spawn that was briefly watched for an early exit.
 ///

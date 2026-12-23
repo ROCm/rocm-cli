@@ -12,13 +12,11 @@ use rocm_core::{
 };
 use std::cell::Cell;
 use std::fs;
-use std::io::Read;
 #[cfg(not(test))]
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 thread_local! {
     /// Set while work runs that must not write to stdout ahead of a command's
@@ -353,64 +351,6 @@ pub(super) fn run_uv_progress_command(
     bail!("{context_text}: uv exited with status {status}");
 }
 
-/// Waits for `child` to exit, killing it and failing once `timeout` elapses.
-///
-/// `None` waits unbounded, matching an explicit user-invoked install with no
-/// budget to respect. Reads stdout/stderr on background threads throughout the
-/// wait so a slow or silent child can't deadlock the poll on a full pipe.
-pub(super) fn wait_with_output_bounded(
-    mut child: Child,
-    timeout: Option<Duration>,
-) -> Result<Output> {
-    let Some(timeout) = timeout else {
-        return child
-            .wait_with_output()
-            .context("failed to wait for child process");
-    };
-    let stdout_reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stdout.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = stderr.read_to_end(&mut bytes);
-            bytes
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .context("failed to poll child process status")?
-        {
-            let stdout = stdout_reader
-                .map(|reader| reader.join().unwrap_or_default())
-                .unwrap_or_default();
-            let stderr = stderr_reader
-                .map(|reader| reader.join().unwrap_or_default())
-                .unwrap_or_default();
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "timed out after {}s waiting for child process",
-                timeout.as_secs()
-            );
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 fn extract_tarball(archive_path: &Path, target_dir: &Path) -> Result<()> {
     run_command(
         Path::new("tar"),
@@ -461,6 +401,7 @@ pub(super) fn extract_tarball_and_discard_archive(
 mod tests {
     use super::*;
     use crate::test_support::PROCESS_ENV_TEST_LOCK;
+    use std::time::Instant;
 
     fn test_paths(name: &str) -> (crate::test_support::TestRoot, AppPaths) {
         let root = crate::test_support::TestRoot::new(&format!("rocm-cli-process-test-{name}"));
@@ -589,34 +530,6 @@ mod tests {
             .expect("the spawn must wait for the lock instead of failing while PATH is replaced");
         child.kill().ok();
         child.wait().ok();
-    }
-
-    /// A budget-constrained caller (the startup update check) must get its
-    /// child back, not blocked past the budget it asked for.
-    #[test]
-    fn wait_with_output_bounded_kills_a_slow_child_at_the_deadline() {
-        let child = spawn_test_sleep(30);
-        let started = Instant::now();
-
-        let error = wait_with_output_bounded(child, Some(Duration::from_millis(200)))
-            .expect_err("a 30s sleep must not complete inside a 200ms budget");
-
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "kill was not prompt"
-        );
-        assert!(error.to_string().contains("timed out"), "{error}");
-    }
-
-    /// An unbounded wait (an explicit user-invoked install, not a budgeted
-    /// startup check) still returns the child's real output.
-    #[test]
-    fn wait_with_output_bounded_waits_unbounded_when_no_timeout_is_given() {
-        let child = spawn_test_sleep(1);
-
-        let output = wait_with_output_bounded(child, None).expect("child should exit");
-
-        assert!(output.status.success(), "{output:?}");
     }
 
     /// The downloaded archive is removed once it has been unpacked; keeping it
