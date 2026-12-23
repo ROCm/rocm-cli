@@ -103,10 +103,11 @@ The versions of the third-party runtimes rocm-cli downloads are pinned in
 [runtime-deps.toml](../runtime-deps.toml), whose header owns the single-source
 rule and what a bump also records. A Lemonade bump records its archive digests
 and the host library needs of its Linux `lemond` in
-[install.rs](../engines/lemonade/src/install.rs). The scheduled
-[lemonade-pin-bump](../.github/workflows/lemonade-pin-bump.yml) workflow opens a
-pull request that records all of that when a newer stable release exists, and
-fails its run when the pinned release's archives no longer resolve.
+[install.rs](../engines/lemonade/src/install.rs). `cargo xtask bump-pins`
+records all of that when a newer stable release exists and checks that the
+pinned release's archives still resolve; the
+[lemonade-pin-bump](../.github/workflows/lemonade-pin-bump.yml) workflow runs it
+and opens the pull request.
 
 A bump also means re-reading the `POST /api/v1/install` request and the
 `progress`, `complete` and `error` events that

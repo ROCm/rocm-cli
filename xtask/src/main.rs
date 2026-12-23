@@ -129,10 +129,9 @@ pub(crate) enum Command {
     /// the nightly summary.
     VerifyDist(verify_dist::Args),
     /// Keep the pinned Lemonade release current: `check` fails when the pinned
-    /// release's archives do not resolve, and `propose` rewrites the pin, the
-    /// archive digests and the Linux host needs to a newer stable upstream
-    /// release when there is one. The scheduled `lemonade-pin-bump` workflow
-    /// runs both.
+    /// release's archives do not resolve or no longer hash to the recorded
+    /// digests, and `propose` rewrites the pin, the archive digests and the
+    /// Linux host needs to a newer stable upstream release when there is one.
     BumpPins(bump_pins::Args),
     /// Print the workspace crates affected by a git range (changed crates, the
     /// crates whose tests read a changed file from outside their own
@@ -741,6 +740,32 @@ mod tests {
         assert_eq!(
             super::requested_exit_status(&anyhow::anyhow!("an ordinary failure")),
             None
+        );
+    }
+
+    #[test]
+    fn bump_pins_takes_a_mode_and_propose_takes_its_outputs() {
+        assert!(matches!(
+            Cli::try_parse_from(["xtask", "bump-pins", "check"])
+                .expect("check parses")
+                .command,
+            Command::BumpPins(_)
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "xtask",
+                "bump-pins",
+                "propose",
+                "--body-out",
+                "body.md",
+                "--github-output",
+                "out",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["xtask", "bump-pins"]).is_err(),
+            "a mode is required"
         );
     }
 

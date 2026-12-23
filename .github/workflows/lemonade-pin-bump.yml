@@ -3,13 +3,16 @@ name: Lemonade pin bump
 # Keeps the Lemonade pin in runtime-deps.toml current. Each run does two things:
 #
 #   1. `cargo xtask bump-pins check` fails the run when the archives of the
-#      release that is pinned no longer resolve, so a taken-down asset reaches
-#      the team through a red run, not through a user's failed install.
+#      release that is pinned no longer resolve or no longer hash to the digests
+#      recorded for them, so a taken-down or replaced asset fails this run
+#      instead of a user's install.
 #   2. `cargo xtask bump-pins propose` rewrites the pin, the archive digests and
 #      the Linux host needs when a newer stable upstream release exists, and
 #      this workflow opens one pull request for it. Nothing is opened when the
-#      pin is current, and a bump already proposed (its branch exists, whether
-#      or not the pull request is still open) is not proposed again.
+#      pin is current, and a bump already proposed (a pull request from its
+#      branch exists, open or closed) is not proposed again: closing the pull
+#      request declines that release. A branch without a pull request is what a
+#      run that failed part-way leaves, and the next run replaces it.
 #
 # The check runs first but does not stop the proposal: a pin that no longer
 # resolves is exactly when a newer release is wanted, and the run still ends
@@ -18,7 +21,9 @@ name: Lemonade pin bump
 # The pull request is opened with GITHUB_TOKEN, so GitHub does not start its
 # checks: a maintainer closes and reopens it to run them. That needs the
 # repository setting "Allow GitHub Actions to create and approve pull requests".
-# A bump pull request replaces any earlier open one, which is closed.
+# A bump pull request replaces any earlier open one that still holds only the
+# commit this workflow made, which is closed; one a maintainer has added
+# commits to is left for them.
 #
 # Run it from a branch with `dry_run` set to see what a bump would change in the
 # job summary without opening anything.
@@ -56,7 +61,6 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,6 +70,9 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           cache-key: ubuntu-24.04
+          # No rust-cache restore/save: this job holds a write token, so a
+          # poisoned cache entry must not reach it (zizmor cache-poisoning).
+          cache: false
 
       - name: Check that the pinned release resolves
         run: cargo xtask bump-pins check
@@ -73,6 +80,9 @@ jobs:
       - name: Propose a bump
         id: propose
         if: ${{ !cancelled() }}
+        # Only the release list needs the token; building xtask does not.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cargo xtask bump-pins propose --body-out "$RUNNER_TEMP/body.md"
 
       # `!cancelled()` on every step after the check: a failed check must not
@@ -95,8 +105,10 @@ jobs:
 
       # createCommitOnBranch produces a GitHub web-flow-signed commit; the DCO
       # trailer below covers sign-off, and expectedHeadOid makes the commit
-      # land on the commit this run read. The branch is created first because
-      # the mutation commits to an existing one.
+      # land on the commit the branch was just created at: a commit pushed to
+      # it first is refused, not built on. The branch is created first because
+      # the mutation commits to an existing one. The files committed are the
+      # ones `propose` changed in the checkout.
       - name: Open the pull request
         if: >-
           ${{ !cancelled()
@@ -104,6 +116,7 @@ jobs:
           && !inputs.dry_run
           && github.ref_name == github.event.repository.default_branch }}
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE: ${{ github.event.repository.default_branch }}
           VERSION: ${{ steps.propose.outputs.version }}
           PREVIOUS: ${{ steps.propose.outputs.previous }}
@@ -111,17 +124,38 @@ jobs:
           set -euo pipefail
 
           branch="bump/lemonade-${VERSION}"
-          if gh api "repos/${GH_REPO}/git/ref/heads/${branch}" --silent 2>/dev/null; then
-            echo "${branch} exists: the bump to ${VERSION} was proposed before"
+          proposed=$(gh pr list --state all --head "$branch" \
+            --json isCrossRepository --jq '[.[] | select(.isCrossRepository | not)] | length')
+          if [ "$proposed" != "0" ]; then
+            echo "a pull request from ${branch} exists: the bump to ${VERSION} was proposed before"
             exit 0
+          fi
+
+          # A branch with no pull request is what an earlier run left when it
+          # failed after creating it. Only a 404 means there is none.
+          if probe=$(gh api "repos/${GH_REPO}/git/ref/heads/${branch}" 2>&1); then
+            echo "${branch} has no pull request: replacing what a failed run left"
+            gh api --method DELETE "repos/${GH_REPO}/git/refs/heads/${branch}" --silent
+          elif ! grep -q 'HTTP 404' <<<"$probe"; then
+            echo "$probe" >&2
+            exit 1
           fi
 
           base_sha=$(git rev-parse HEAD)
           gh api --method POST "repos/${GH_REPO}/git/refs" \
             -f ref="refs/heads/${branch}" -f sha="${base_sha}" --silent
 
-          base64 -w0 runtime-deps.toml > pin.b64
-          base64 -w0 engines/lemonade/src/install.rs > install.b64
+          changed=$(git diff --name-only)
+          if [ -z "$changed" ]; then
+            echo "the bump to ${VERSION} changed no file" >&2
+            exit 1
+          fi
+          echo '[]' > additions.json
+          for file in $changed; do
+            jq --arg path "$file" --rawfile contents <(base64 -w0 "$file") \
+              '. + [{ path: $path, contents: $contents }]' additions.json > additions.next
+            mv additions.next additions.json
+          done
           jq -n \
             --arg repo "$GH_REPO" \
             --arg branch "$branch" \
@@ -130,8 +164,7 @@ jobs:
             --arg body "Up from ${PREVIOUS}. Opened by the lemonade-pin-bump workflow; the pull request says what it rewrote and what a reviewer still checks.
 
           Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>" \
-            --rawfile pin pin.b64 \
-            --rawfile install install.b64 \
+            --slurpfile additions additions.json \
             '{
               query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
               variables: {
@@ -139,12 +172,7 @@ jobs:
                   branch: { repositoryNameWithOwner: $repo, branchName: $branch },
                   expectedHeadOid: $oid,
                   message: { headline: $headline, body: $body },
-                  fileChanges: {
-                    additions: [
-                      { path: "runtime-deps.toml", contents: $pin },
-                      { path: "engines/lemonade/src/install.rs", contents: $install }
-                    ]
-                  }
+                  fileChanges: { additions: $additions[0] }
                 }
               }
             }' > payload.json
@@ -157,8 +185,15 @@ jobs:
           echo "Opened ${url}"
           new="${url##*/}"
 
-          for number in $(gh pr list --state open --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("bump/lemonade-")) | .number'); do
+          # Earlier bump pull requests of this repository that still hold only
+          # the commit this workflow made.
+          superseded=$(gh pr list --state open --json number,headRefName,isCrossRepository,commits \
+            --jq '.[]
+              | select((.isCrossRepository | not)
+                and (.headRefName | startswith("bump/lemonade-"))
+                and (.commits | length) == 1)
+              | .number')
+          for number in $superseded; do
             if [ "$number" != "$new" ]; then
               gh pr close "$number" --delete-branch \
                 --comment "Superseded by #${new}, which pins Lemonade ${VERSION}."

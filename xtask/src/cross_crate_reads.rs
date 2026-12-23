@@ -71,6 +71,9 @@ use crate::affected::{self, Graph, Selection};
 /// - `tests/e2e-cucumber/expectations.toml`: xtask's `xfail_hint` test parses the
 ///   committed matrix to check that the hint still reads every `bug` row the
 ///   e2e crate's rows carry.
+/// - `engines/lemonade/src/install.rs`: xtask's `bump_pins` tests run the
+///   patterns that rewrite the archive digests and host needs against it, and
+///   `check` reads the digests it records.
 pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("*.rs", &["xtask"]),
     ("README.md", &["rocm", "xtask"]),
@@ -89,6 +92,7 @@ pub(crate) const CROSS_CRATE_READS: &[(&str, &[&str])] = &[
     ("apps/rocm/src/serve_cmd.rs", &["rocm-engine-lemonade"]),
     ("apps/rocm/Cargo.toml", &["xtask"]),
     ("tests/e2e-cucumber/expectations.toml", &["xtask"]),
+    ("engines/lemonade/src/install.rs", &["xtask"]),
 ];
 
 fn read_pattern_matches(pattern: &str, file: &str) -> bool {

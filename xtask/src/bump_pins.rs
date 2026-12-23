@@ -5,23 +5,21 @@
 //! `cargo xtask bump-pins`: keep the pinned Lemonade release current.
 //!
 //! `check` downloads the archives of the release `runtime-deps.toml` pins and
-//! fails when either does not resolve, so a pin whose assets were taken down
-//! reaches the team instead of surfacing as a failed install on a user's host.
+//! fails when either does not resolve or no longer hashes to the digest
+//! `install.rs` records, so a taken-down or re-uploaded asset reaches the team
+//! instead of surfacing as a failed install on a user's host.
 //!
 //! `propose` reads the upstream release list, and when a stable release newer
 //! than the pin has both embeddable archives it records what a bump records
 //! (see the pinned-versions section of `docs/engine-plugins.md`): the version
 //! in `runtime-deps.toml`, the two archive digests, and the glibc and OpenSSL
 //! versions the Linux `lemond` links against, read with `objdump -T`. It
-//! rewrites those files and describes the change for a pull request; the
-//! workflow (`.github/workflows/lemonade-pin-bump.yml`) commits and opens it.
-//! What nothing can read from an archive (the install request and events
-//! `backend_install.rs` follows) stays with the reviewer, and the pull request
-//! text says so.
+//! rewrites those files in place and describes the change for a pull request.
 //!
-//! The archive names and URLs come from `rocm_deps`, the functions the
-//! downloader itself uses, so a check cannot request a name the engine never
-//! would. Any failed download counts as unreachable, whatever the status.
+//! The archive names and URLs come from `rocm_deps`; the host tokens in
+//! [`LINUX`] and [`WINDOWS`] are the engine's own, held equal by
+//! `the_rewrites_match_the_repository_files`. Any failed download counts as
+//! unreachable, whatever the status.
 //!
 //! Drafts, release candidates and pre-releases are never proposed, and the
 //! newest release is the highest version, not the latest publication, so a
@@ -55,8 +53,8 @@ const INSTALL_FILE: &str = "engines/lemonade/src/install.rs";
 /// How long one archive download may take.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
 
-/// The newest releases read from the release list. The list is newest
-/// published first, so a stable release is always among the latest hundred.
+/// How many releases one request reads; GitHub lists them newest published
+/// first and only this first page is read.
 const RELEASES_PER_PAGE: u32 = 100;
 
 /// An embeddable archive flavour: the host token and extension in its name.
@@ -195,7 +193,9 @@ fn download(url: &str, destination: &Path) -> Result<String> {
 }
 
 fn objdump(binary: &Path) -> Result<String> {
+    // The listing needs no credential, and the binary is upstream's.
     let output = Command::new("objdump")
+        .env_remove("GH_TOKEN")
         .arg("-T")
         .arg(binary)
         .output()
@@ -292,20 +292,35 @@ fn fetch(
 
 fn check_pinned(root: &Path, work: &Path, io: &Io<'_>) -> Result<()> {
     let pinned = pinned_version(&read(&root.join(PIN_FILE))?)?;
-    let mut unreachable = Vec::new();
-    for platform in [LINUX, WINDOWS] {
-        if let Err(error) = fetch(io, &pinned, platform, work) {
-            println!("::error title=Pinned Lemonade unreachable::{error:#}");
-            unreachable.push(format!("{error:#}"));
+    let install = read(&root.join(INSTALL_FILE))?;
+    let mut problems = Vec::new();
+    for (platform, digest_pattern, what) in [
+        (LINUX, &*LINUX_DIGEST, "EMBEDDABLE_LINUX_SHA256"),
+        (WINDOWS, &*WINDOWS_DIGEST, "EMBEDDABLE_WINDOWS_SHA256"),
+    ] {
+        let recorded = recorded_digest(&install, digest_pattern, what)?;
+        match fetch(io, &pinned, platform, work) {
+            Err(error) => problems.push(format!("{error:#}")),
+            Ok((_, sha256)) if sha256 != recorded => problems.push(format!(
+                "{} hashes to {sha256}, but {INSTALL_FILE} records {recorded} in {what}",
+                archive_url(&pinned, platform).1
+            )),
+            Ok(_) => {}
         }
     }
-    if !unreachable.is_empty() {
+    if !problems.is_empty() {
+        for problem in &problems {
+            println!(
+                "::error title=Pinned Lemonade does not resolve::{}",
+                problem.replace('\n', " ")
+            );
+        }
         bail!(
-            "the pinned Lemonade {pinned} is unreachable:\n{}",
-            unreachable.join("\n")
+            "the pinned Lemonade {pinned} does not resolve as recorded:\n{}",
+            problems.join("\n")
         );
     }
-    println!("the pinned Lemonade {pinned} resolves for both archives");
+    println!("the pinned Lemonade {pinned} resolves for both archives, at the recorded digests");
     Ok(())
 }
 
@@ -397,7 +412,7 @@ fn lemond_needs(archive: &Path, io: &Io<'_>) -> Result<LemondNeeds> {
 
 #[expect(
     clippy::expect_used,
-    reason = "a literal pattern; every one below is used by a test that runs on each test run"
+    reason = "a literal pattern; `needs_are_the_newest_versions_compared_numerically` and `the_rewrites_match_the_repository_files` compile every one on each test run"
 )]
 fn literal_pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a literal pattern is valid")
@@ -433,7 +448,7 @@ fn numeric_parts(version: &str) -> Vec<u64> {
 }
 
 /// `text` with the Lemonade version in `[runtime.lemonade]` replaced, and
-/// every other line, comments included, kept as it was.
+/// every other line, comment lines included, kept as it was.
 fn rewrite_pin_file(text: &str, version: &Version) -> Result<String> {
     let mut in_table = false;
     let mut replaced = false;
@@ -443,8 +458,17 @@ fn rewrite_pin_file(text: &str, version: &Version) -> Result<String> {
         if trimmed.starts_with('[') {
             in_table = trimmed == "[runtime.lemonade]";
         }
-        if in_table && !replaced && trimmed.starts_with("version") && trimmed.contains('=') {
-            let ending = if line.ends_with('\n') { "\n" } else { "" };
+        let is_version_key = trimmed
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim() == "version");
+        if in_table && !replaced && is_version_key {
+            let ending = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
             write!(out, "version = \"{version}\"{ending}")?;
             replaced = true;
         } else {
@@ -473,6 +497,20 @@ static LINUX_NEEDS: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?s)(const LINUX_LEMOND_NEEDS:.*?archive_sha256:\s*")[0-9a-f]{64}(".*?glibc:\s*")[^"]*(".*?openssl:\s*")[^"]*(")"#,
     )
 });
+
+/// The digest the one match of `pattern` in `text` records.
+fn recorded_digest(text: &str, pattern: &Regex, what: &str) -> Result<String> {
+    let mut matches = pattern.find_iter(text);
+    let (Some(found), None) = (matches.next(), matches.next()) else {
+        bail!("{INSTALL_FILE} does not record {what} exactly once; update bump_pins.rs");
+    };
+    found
+        .as_str()
+        .rsplit('"')
+        .nth(1)
+        .map(str::to_owned)
+        .with_context(|| format!("{what} in {INSTALL_FILE} has no digest"))
+}
 
 /// `install.rs` with the two archive digests and the Linux host needs
 /// replaced. A constant that is not found exactly once means the file changed
@@ -548,9 +586,12 @@ fn render_body(proposal: &Proposal) -> String {
     format!(
         "Pin Lemonade {version}, up from {previous}.\n\
          \n\
+         The workflow opened this pull request with its own token, so its checks do not start \
+         by themselves: close and reopen the pull request to run them.\n\
+         \n\
          Release notes: https://github.com/{LEMONADE_GITHUB_REPO}/releases/tag/v{version}\n\
          \n\
-         Opened by the scheduled `bump-pins` job, which rewrote what a bump records:\n\
+         It rewrote what a bump records:\n\
          \n\
          - `runtime-deps.toml`: the version\n\
          - `EMBEDDABLE_LINUX_SHA256` and `EMBEDDABLE_WINDOWS_SHA256` in \
@@ -559,17 +600,20 @@ fn render_body(proposal: &Proposal) -> String {
          - `LINUX_LEMOND_NEEDS` beside them: glibc {glibc}, OpenSSL {openssl}, from \
          `objdump -T lemond` on the Linux archive\n\
          \n\
-         The job cannot check these, so a reviewer does before merging:\n\
+         It cannot check these, so a reviewer does before merging:\n\
          \n\
          - [ ] the release notes name nothing that breaks rocm-cli's use of Lemonade\n\
          - [ ] the `POST /api/v1/install` request and the `progress`, `complete` and `error` \
          events that `engines/lemonade/src/backend_install.rs` sends and follows are still \
          what this release speaks\n\
-         - [ ] the checks below pass; a failing `linux_lemond_needs` test or host-library \
-         test means this release needs more of the host than a supported Linux has\n\
-         \n\
-         The job opened this pull request with the workflow's token, so its checks do not \
-         start by themselves: close and reopen the pull request to run them.\n",
+         - [ ] `the_pinned_lemond_runs_on_ubuntu_24_04` passes: when it fails, this release \
+         needs more of the host than a supported Linux has\n\
+         - [ ] where glibc or OpenSSL above differ from the old needs, the host floor stated \
+         in `README.md`, `docs/wsl.md`, `docs/manual-testing.md` and \
+         `.github/scripts/host-baseline.sh` says the same\n\
+         - [ ] what `git grep {previous}` finds still holds for this release, in particular the \
+         e2e expectations in `tests/e2e-cucumber/expectations.toml` that depend on what the \
+         release bundles\n",
         glibc = needs.glibc,
         openssl = needs.openssl,
     )
@@ -589,6 +633,10 @@ version = \"1.0.0\"
 [runtime.lemonade]
 # Lemonade embeddable release.
 version = \"2026.47.1\"
+version_note = \"kept\"
+
+[runtime.later]
+version = \"3.0.0\"
 ";
 
     const OLD_LINUX: &str = "ce6e044b8fa81040a9b0a7fdd8b41054629bdba905cb8a864fe04b0c9aa289a1";
@@ -661,6 +709,11 @@ version = \"2026.47.1\"
             out.contains("[runtime.other]\nversion = \"1.0.0\""),
             "{out}"
         );
+        assert!(
+            out.contains("[runtime.later]\nversion = \"3.0.0\""),
+            "{out}"
+        );
+        assert!(out.contains("version_note = \"kept\""), "{out}");
     }
 
     #[test]
@@ -713,6 +766,17 @@ version = \"2026.47.1\"
         };
         let install = read(&root.join(INSTALL_FILE)).expect("install.rs");
         assert!(rewrite_install_source(&install, OLD_LINUX, OLD_WINDOWS, &needs).is_ok());
+        // The tokens `LINUX` and `WINDOWS` restate the engine's.
+        for platform in [LINUX, WINDOWS] {
+            let pair = format!("(\"{}\", \"{}\")", platform.os_arch, platform.extension);
+            assert!(
+                install.contains(&pair),
+                "{INSTALL_FILE} does not name {pair}"
+            );
+        }
+        // And the digests it records are the ones `check` reads.
+        assert!(recorded_digest(&install, &LINUX_DIGEST, "linux").is_ok());
+        assert!(recorded_digest(&install, &WINDOWS_DIGEST, "windows").is_ok());
     }
 
     #[test]
@@ -738,9 +802,11 @@ version = \"2026.47.1\"
     #[test]
     fn a_listing_without_a_family_is_refused() {
         assert!(parse_needs("GLIBC_2.38 memcpy").is_err());
+        assert!(parse_needs("OPENSSL_3.0.0 EVP_MD_fetch").is_err());
     }
 
-    /// A gzipped tar holding a `lemond` at the depth the real archives place it.
+    /// A gzipped tar holding a `lemond` below a directory: the extraction finds
+    /// it by file name, wherever the archive roots it.
     fn archive_with_lemond() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -774,7 +840,12 @@ version = \"2026.47.1\"
     }
 
     fn releases_json(digest: Option<&str>) -> String {
-        let asset = |p: Platform| {
+        releases_json_with(digest, digest)
+    }
+
+    /// The release list with the digest GitHub reports for each archive.
+    fn releases_json_with(linux: Option<&str>, windows: Option<&str>) -> String {
+        let asset = |p: Platform, digest: Option<&str>| {
             let name = lemonade_archive_name("2026.51.5", p.os_arch, p.extension);
             serde_json::json!({ "name": name, "digest": digest })
         };
@@ -782,9 +853,13 @@ version = \"2026.47.1\"
             "tag_name": "v2026.51.5",
             "draft": false,
             "prerelease": false,
-            "assets": [asset(LINUX), asset(WINDOWS)],
+            "assets": [asset(LINUX, linux), asset(WINDOWS, windows)],
         }])
         .to_string()
+    }
+
+    fn windows_bytes() -> Vec<u8> {
+        b"windows archive".to_vec()
     }
 
     /// Downloads that write a real archive for Linux and bytes for Windows,
@@ -795,15 +870,17 @@ version = \"2026.47.1\"
             let bytes = if url.contains("ubuntu-x64") {
                 archive_with_lemond()
             } else {
-                b"windows archive".to_vec()
+                windows_bytes()
             };
             fs::write(destination, &bytes)?;
             Ok(rocm_core::crypto::sha256_hex(&bytes))
         }
     }
 
+    /// Needs that differ from `install_source`, so a rewrite that kept the old
+    /// ones would show.
     fn fake_objdump(_: &Path) -> Result<String> {
-        Ok("GLIBC_2.38 a\nOPENSSL_3.0.0 b\n".to_owned())
+        Ok("GLIBC_2.39 a\nOPENSSL_3.0.13 b\n".to_owned())
     }
 
     #[test]
@@ -826,7 +903,8 @@ version = \"2026.47.1\"
             proposal.linux_sha256,
             rocm_core::crypto::sha256_hex(archive_with_lemond())
         );
-        assert_eq!(proposal.needs.glibc, "2.38");
+        assert_eq!(proposal.needs.glibc, "2.39");
+        assert_eq!(proposal.needs.openssl, "3.0.13");
         // The names the downloader composes, under the release's own tag.
         assert_eq!(
             *urls.borrow(),
@@ -839,8 +917,18 @@ version = \"2026.47.1\"
         assert!(pin.contains("version = \"2026.51.5\""));
         let install = read(&fx.root.path().join(INSTALL_FILE)).expect("install.rs");
         assert!(install.contains(&proposal.linux_sha256));
+        assert!(install.contains(&proposal.windows_sha256));
         assert!(!install.contains(OLD_LINUX));
-        assert!(render_body(&proposal).contains("up from 2026.47.1"));
+        assert!(!install.contains(OLD_WINDOWS));
+        assert!(install.contains("glibc: \"2.39\""), "{install}");
+        assert!(install.contains("openssl: \"3.0.13\""), "{install}");
+        let body = render_body(&proposal);
+        assert!(
+            body.contains("Pin Lemonade 2026.51.5, up from 2026.47.1."),
+            "{body}"
+        );
+        assert!(body.contains("glibc 2.39, OpenSSL 3.0.13"), "{body}");
+        assert!(body.contains("git grep 2026.47.1"), "{body}");
     }
 
     #[test]
@@ -872,8 +960,50 @@ version = \"2026.47.1\"
         );
     }
 
+    /// A bump the digest GitHub reports for one archive disagrees with changes
+    /// nothing, whichever archive it is.
     #[test]
     fn a_digest_github_disagrees_with_stops_the_bump() {
+        let right_linux = format!(
+            "sha256:{}",
+            rocm_core::crypto::sha256_hex(archive_with_lemond())
+        );
+        let right_windows = format!("sha256:{}", rocm_core::crypto::sha256_hex(windows_bytes()));
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        for (linux, windows, named) in [
+            (&wrong, &right_windows, "ubuntu-x64"),
+            (&right_linux, &wrong, "windows-x64"),
+        ] {
+            let fx = fixture();
+            let urls = RefCell::new(Vec::new());
+            let download = fake_download(&urls);
+            let io = Io {
+                download: &download,
+                objdump: &fake_objdump,
+            };
+            let error = propose(
+                fx.root.path(),
+                &releases_json_with(Some(linux), Some(windows)),
+                fx.work.path(),
+                &io,
+            )
+            .expect_err("a digest mismatch");
+            let text = format!("{error:#}");
+            assert!(text.contains(named), "{text}");
+            assert!(text.contains("GitHub reports"), "{text}");
+            assert_eq!(
+                read(&fx.root.path().join(PIN_FILE)).expect("pin file"),
+                PIN_TOML
+            );
+            assert_eq!(
+                read(&fx.root.path().join(INSTALL_FILE)).expect("install.rs"),
+                install_source()
+            );
+        }
+    }
+
+    #[test]
+    fn digests_github_reports_and_the_download_matches_are_accepted() {
         let fx = fixture();
         let urls = RefCell::new(Vec::new());
         let download = fake_download(&urls);
@@ -881,28 +1011,39 @@ version = \"2026.47.1\"
             download: &download,
             objdump: &fake_objdump,
         };
-        let wrong = format!("sha256:{}", "0".repeat(64));
-        let result = propose(
+        let linux = format!(
+            "sha256:{}",
+            rocm_core::crypto::sha256_hex(archive_with_lemond())
+        );
+        let windows = format!("sha256:{}", rocm_core::crypto::sha256_hex(windows_bytes()));
+        let outcome = propose(
             fx.root.path(),
-            &releases_json(Some(&wrong)),
+            &releases_json_with(Some(&linux), Some(&windows)),
             fx.work.path(),
             &io,
-        );
-        assert!(result.is_err());
-        assert_eq!(
-            read(&fx.root.path().join(PIN_FILE)).expect("pin file"),
-            PIN_TOML
-        );
+        )
+        .expect("matching digests");
+        assert!(matches!(outcome, Outcome::Proposed(_)));
+    }
+
+    /// Downloads that yield the digests `install_source` records.
+    fn recorded_digests(url: &str, _: &Path) -> Result<String> {
+        Ok(if url.contains("ubuntu-x64") {
+            OLD_LINUX
+        } else {
+            OLD_WINDOWS
+        }
+        .to_owned())
     }
 
     #[test]
     fn an_unreachable_pinned_archive_is_reported_by_url() {
         let fx = fixture();
-        let download = |url: &str, _: &Path| -> Result<String> {
+        let download = |url: &str, destination: &Path| -> Result<String> {
             if url.contains("windows-x64") {
                 bail!("HTTP 404")
             }
-            Ok("0".repeat(64))
+            recorded_digests(url, destination)
         };
         let io = Io {
             download: &download,
@@ -919,11 +1060,50 @@ version = \"2026.47.1\"
     }
 
     #[test]
-    fn a_pin_whose_archives_resolve_passes() {
+    fn a_pinned_archive_that_no_longer_hashes_to_its_digest_is_reported() {
         let fx = fixture();
-        let download = |_: &str, _: &Path| -> Result<String> { Ok("0".repeat(64)) };
+        let download = |url: &str, destination: &Path| -> Result<String> {
+            if url.contains("ubuntu-x64") {
+                return Ok("0".repeat(64));
+            }
+            recorded_digests(url, destination)
+        };
         let io = Io {
             download: &download,
+            objdump: &fake_objdump,
+        };
+        let error = check_pinned(fx.root.path(), fx.work.path(), &io)
+            .expect_err("the Linux archive was replaced");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("lemonade-embeddable-2026.47.1-ubuntu-x64.tar.gz"),
+            "{text}"
+        );
+        assert!(text.contains(OLD_LINUX), "{text}");
+        assert!(!text.contains("windows-x64"), "{text}");
+    }
+
+    #[test]
+    fn both_failing_archives_are_reported_together() {
+        let fx = fixture();
+        let download = |_: &str, _: &Path| -> Result<String> { bail!("HTTP 404") };
+        let io = Io {
+            download: &download,
+            objdump: &fake_objdump,
+        };
+        let error = check_pinned(fx.root.path(), fx.work.path(), &io).expect_err("both fail");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("ubuntu-x64") && text.contains("windows-x64"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_pin_whose_archives_resolve_at_the_recorded_digests_passes() {
+        let fx = fixture();
+        let io = Io {
+            download: &recorded_digests,
             objdump: &fake_objdump,
         };
         check_pinned(fx.root.path(), fx.work.path(), &io).expect("both resolve");
@@ -942,5 +1122,288 @@ version = \"2026.47.1\"
         )
         .expect("outputs");
         assert_eq!(read(&path).expect("outputs"), "bump=false\n");
+
+        // What the workflow reads after a bump, appended to what is there.
+        let proposal = Proposal {
+            previous: v("1.0.0"),
+            version: v("1.1.0"),
+            linux_sha256: "a".repeat(64),
+            windows_sha256: "b".repeat(64),
+            needs: LemondNeeds {
+                glibc: "2.39".to_owned(),
+                openssl: "3.0.13".to_owned(),
+            },
+        };
+        write_outputs(&path, &Outcome::Proposed(proposal)).expect("outputs");
+        assert_eq!(
+            read(&path).expect("outputs"),
+            "bump=false\nbump=true\nversion=1.1.0\nprevious=1.0.0\n"
+        );
+    }
+    /// The `run:` script of the workflow step named `name`, dedented.
+    #[cfg(target_os = "linux")]
+    fn workflow_step_script(workflow: &str, name: &str) -> String {
+        let lines: Vec<&str> = workflow.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.trim() == format!("- name: {name}"))
+            .unwrap_or_else(|| panic!("the workflow has a step `{name}`"));
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let run = lines[at..]
+            .iter()
+            .position(|line| line.trim() == "run: |")
+            .map(|offset| at + offset)
+            .expect("the step runs a script");
+        let run_indent = indent(lines[run]);
+        let body: Vec<&str> = lines[run + 1..]
+            .iter()
+            .copied()
+            .take_while(|line| line.trim().is_empty() || indent(line) > run_indent)
+            .collect();
+        let pad = body
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| indent(line))
+            .min()
+            .expect("the script is not empty");
+        body.iter()
+            .map(|line| line.get(pad..).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// What the "Open the pull request" step did, against a `gh` that records
+    /// each call and answers from canned replies.
+    #[cfg(target_os = "linux")]
+    struct OpenRun {
+        status: i32,
+        stderr: String,
+        calls: Vec<String>,
+        payload: Option<String>,
+    }
+
+    /// Run the step's script in a checkout with two changed files. `proposed`
+    /// is what `gh pr list --state all` prints, `probe` how the branch lookup
+    /// answers (`ok`, `404`, or anything else for an API failure), and
+    /// `superseded` what the open-pull-request listing prints.
+    #[cfg(target_os = "linux")]
+    fn open_the_pull_request(proposed: &str, probe: &str, superseded: &str) -> OpenRun {
+        let workflow = fs::read_to_string(
+            paths::workspace_root()
+                .expect("the workspace root")
+                .join(".github/workflows/lemonade-pin-bump.yml"),
+        )
+        .expect("the workflow");
+        let script = workflow_step_script(&workflow, "Open the pull request");
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (bin, repo) = (dir.path().join("bin"), dir.path().join("repo"));
+        fs::create_dir_all(&bin).expect("bin");
+        fs::create_dir_all(&repo).expect("repo");
+        rocm_core::fake_executable::write_fake_executable(
+            &bin.join("gh"),
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"$STUB_DIR/calls\"\n\
+             case \"$*\" in\n\
+             'pr list'*'--state all'*) echo \"$PROPOSED\" ;;\n\
+             'pr list'*) echo \"$SUPERSEDED\" ;;\n\
+             'pr create'*) echo https://github.com/owner/repo/pull/9 ;;\n\
+             'api graphql'*) cp \"$PWD/payload.json\" \"$STUB_DIR/payload.json\" ;;\n\
+             'api repos/'*'/git/ref/heads/'*)\n\
+               case \"$PROBE\" in\n\
+               ok) ;;\n\
+               404) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n\
+               *) echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;\n\
+               esac ;;\n\
+             esac\n",
+        )
+        .expect("plant gh stub");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        fs::create_dir_all(repo.join("engines/lemonade/src")).expect("dirs");
+        fs::write(repo.join(PIN_FILE), "old\n").expect("pin");
+        fs::write(repo.join(INSTALL_FILE), "old\n").expect("install");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        fs::write(repo.join(PIN_FILE), "new pin\n").expect("pin");
+        fs::write(repo.join(INSTALL_FILE), "new install\n").expect("install");
+        fs::write(dir.path().join("body.md"), "body\n").expect("body");
+
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&repo)
+            .env("PATH", path)
+            .env("STUB_DIR", dir.path())
+            .env("PROPOSED", proposed)
+            .env("PROBE", probe)
+            .env("SUPERSEDED", superseded)
+            .env("GH_REPO", "owner/repo")
+            .env("BASE", "main")
+            .env("VERSION", "2026.51.5")
+            .env("PREVIOUS", "2026.47.1")
+            .env("RUNNER_TEMP", dir.path())
+            .output()
+            .expect("bash runs");
+        OpenRun {
+            status: out.status.code().expect("an exit status"),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls: fs::read_to_string(dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            payload: fs::read_to_string(dir.path().join("payload.json")).ok(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn made_a_call(run: &OpenRun, fragment: &str) -> bool {
+        run.calls.iter().any(|call| call.contains(fragment))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bump_that_has_a_pull_request_is_not_proposed_again() {
+        let run = open_the_pull_request("1", "ok", "");
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        assert!(!made_a_call(&run, "--method"), "{:?}", run.calls);
+        assert!(!made_a_call(&run, "pr create"), "{:?}", run.calls);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_branch_a_failed_run_left_is_replaced_not_trusted() {
+        let run = open_the_pull_request("0", "ok", "");
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        let delete = run
+            .calls
+            .iter()
+            .position(|call| {
+                call.contains("--method DELETE") && call.contains("bump/lemonade-2026.51.5")
+            })
+            .expect("the stale branch is deleted");
+        let create = run
+            .calls
+            .iter()
+            .position(|call| call.contains("--method POST") && call.contains("git/refs"))
+            .expect("the branch is created again");
+        assert!(delete < create, "{:?}", run.calls);
+        assert!(made_a_call(&run, "pr create"), "{:?}", run.calls);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_branch_lookup_stops_the_run_instead_of_reading_as_absent() {
+        let run = open_the_pull_request("0", "403", "");
+        assert_ne!(run.status, 0);
+        assert!(run.stderr.contains("HTTP 403"), "{}", run.stderr);
+        assert!(!made_a_call(&run, "--method"), "{:?}", run.calls);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_bump_commits_every_changed_file_and_closes_only_what_it_supersedes() {
+        let run = open_the_pull_request("0", "404", "7\n9\n");
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        assert!(!made_a_call(&run, "--method DELETE"), "{:?}", run.calls);
+        let payload: serde_json::Value =
+            serde_json::from_str(run.payload.as_deref().expect("the commit was sent"))
+                .expect("JSON");
+        let input = &payload["variables"]["input"];
+        assert_eq!(input["branch"]["branchName"], "bump/lemonade-2026.51.5");
+        let additions = input["fileChanges"]["additions"]
+            .as_array()
+            .expect("additions");
+        let mut paths: Vec<&str> = additions
+            .iter()
+            .map(|addition| addition["path"].as_str().expect("a path"))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [INSTALL_FILE, PIN_FILE]);
+        let pin = additions
+            .iter()
+            .find(|addition| addition["path"] == PIN_FILE)
+            .expect("the pin file");
+        assert_eq!(pin["contents"], "bmV3IHBpbgo=", "base64 of the new file");
+        let body = input["message"]["body"].as_str().expect("a body");
+        assert!(
+            body.lines().any(|line| line.starts_with("Signed-off-by: ")),
+            "{body}"
+        );
+        // The new pull request is #9; #7 is closed and #9 is left alone.
+        assert!(made_a_call(&run, "pr close 7"), "{:?}", run.calls);
+        assert!(!made_a_call(&run, "pr close 9"), "{:?}", run.calls);
+    }
+
+    /// The `--jq` filters that pick the pull requests, run on listings.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_this_repositorys_own_single_commit_bump_pull_requests_are_superseded() {
+        let workflow = fs::read_to_string(
+            paths::workspace_root()
+                .expect("the workspace root")
+                .join(".github/workflows/lemonade-pin-bump.yml"),
+        )
+        .expect("the workflow");
+        let script = workflow_step_script(&workflow, "Open the pull request");
+        let filter = |after: &str| {
+            let start = script.find(after).expect("the script has the call");
+            let rest = &script[start..];
+            let from = rest.find("--jq '").expect("a jq filter") + "--jq '".len();
+            let len = rest[from..].find('\'').expect("the filter ends");
+            rest[from..from + len].to_owned()
+        };
+        let run_jq = |filter: &str, input: &str| {
+            use std::io::Write as _;
+            let mut child = Command::new("jq")
+                .args(["-r", filter])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("jq is installed");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(input.as_bytes())
+                .expect("write");
+            let out = child.wait_with_output().expect("jq runs");
+            assert!(out.status.success(), "{filter}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let pr = |number: u32, head: &str, cross: bool, commits: usize| {
+            serde_json::json!({
+                "number": number,
+                "headRefName": head,
+                "isCrossRepository": cross,
+                "commits": vec![serde_json::json!({}); commits],
+            })
+        };
+        let listing = serde_json::json!([
+            pr(1, "bump/lemonade-2026.50.0", false, 1),
+            pr(2, "bump/lemonade-2026.50.1", false, 3),
+            pr(3, "bump/lemonade-2026.50.2", true, 1),
+            pr(4, "feat/other", false, 1),
+        ])
+        .to_string();
+        assert_eq!(run_jq(&filter("superseded=$("), &listing), "1\n");
+
+        let own = |cross: bool| serde_json::json!([{ "isCrossRepository": cross }]).to_string();
+        let proposed = filter("proposed=$(");
+        assert_eq!(run_jq(&proposed, &own(false)), "1\n");
+        assert_eq!(run_jq(&proposed, &own(true)), "0\n");
     }
 }

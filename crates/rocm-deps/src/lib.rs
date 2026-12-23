@@ -6,8 +6,9 @@
 //! helpers that derive artifact names and URLs from them.
 //!
 //! The pins live in the workspace-root `runtime-deps.toml` and are turned into
-//! the constants below by `build.rs`. Every consumer — the `rocm` binary and
-//! the Lemonade engine adapter — derives what it needs from those constants, so
+//! the constants below by `build.rs`. Every consumer — the `rocm` binary, the
+//! Lemonade engine adapter and `cargo xtask bump-pins` — derives what it needs
+//! from those constants and helpers, so
 //! a runtime version is spelled exactly once in the repository and two crates
 //! cannot disagree about it.
 
