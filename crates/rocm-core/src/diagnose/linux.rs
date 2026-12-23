@@ -15,6 +15,7 @@ use super::scoring::{
 };
 use super::{Diagnosis, Fix};
 use crate::examine::Examination;
+use crate::human_format::{GibRounding, format_gib_tenths};
 
 /// The phrase `check_3_rocm_kernel_unsupported` puts in its evidence when
 /// `amdgpu_loaded` is `Some(false)` and ROCm is installed.
@@ -1346,12 +1347,13 @@ pub(super) fn check_25_apu_unified_memory(e: &Examination, symptom: &str) -> Dia
                     // carve-out was told it "reports only 8 GiB" -- a figure that
                     // is both wrong and, read against the 8 GiB floor named in the
                     // same breath, self-contradictory.
-                    "This host reports only {ram_gib:.1} GiB of usable RAM, and no amdgpu.gttsize is \
+                    "This host reports only {} of usable RAM, and no amdgpu.gttsize is \
                  recommended for it. {}. Raising the aperture is \
                  therefore not the fix here: run a smaller or more heavily quantised model, or \
                  use a machine with more memory. The figure above is what the kernel reports as \
                  usable, which is already net of the BIOS carve-out, so lowering the carve-out \
                  in firmware gives some of it back.",
+                    format_gib_tenths(ram_gib, GibRounding::Floor),
                     // Which of the two reasons applies is a property of the host,
                     // not of the floor: the forced-arithmetic reason is only true
                     // below the break-even, and claiming it across the whole band
@@ -2930,6 +2932,28 @@ mod tests {
         for bad in [0.0, -1.0, f64::NAN, 0.5] {
             assert_eq!(recommended_limits(bad), None, "{bad}");
         }
+    }
+
+    /// The RAM figure is measured, so a host that reads 7.96 GiB is told 7.9,
+    /// not 8.0 beside the 8 GiB floor it is under.
+    #[test]
+    fn the_no_recommendation_summary_floors_a_ram_read_just_under_a_whole_number() {
+        let mut e = apu_host();
+        e.system_ram_gib = Some(7.96);
+        e.dmesg_amdgpu_tail = vec![
+            "[ 1234.567890] amdgpu: SVM mapping failed, exceeds resident system memory limit"
+                .to_owned(),
+        ];
+        let finding = check_25_apu_unified_memory(&e, "");
+        let summary = finding
+            .fix
+            .expect("a matched finding carries a fix")
+            .summary;
+        assert!(
+            summary.contains("only 7.9 GiB of usable RAM"),
+            "the measured figure must floor: {summary}"
+        );
+        assert!(!summary.contains("8.0 GiB of usable RAM"), "{summary}");
     }
 
     /// The no-recommendation summary has to state the RAM it actually read,

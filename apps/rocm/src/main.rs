@@ -174,7 +174,7 @@ use crate::freeform_execution::{prepare_freeform_execution, render_freeform_exec
 use crate::gpu_policy::parse_gpu_indices_arg;
 use crate::install_cmd::{install, therock_install_version_selector};
 use crate::model_catalog_text::{
-    format_bytes, render_model_registry_text_with_context_and_host,
+    render_model_registry_text_with_context_and_host,
     render_model_registry_verbose_text_with_context_and_host,
 };
 use crate::model_fit::{

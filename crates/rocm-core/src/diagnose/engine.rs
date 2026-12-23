@@ -516,7 +516,7 @@ pub(super) fn check_19_shm_too_small(e: &Examination, symptom: &str) -> Diagnosi
     let mut score = 60;
     let mut evidence = vec![format!(
         "{} is {}, and a serving workload needs gigabytes",
-        crate::disk_space::format_bytes(total),
+        crate::human_format::format_bytes(total),
         "the whole shared-memory allowance"
     )];
     if let Some(available) = e.shm_available_bytes
@@ -524,7 +524,7 @@ pub(super) fn check_19_shm_too_small(e: &Examination, symptom: &str) -> Diagnosi
     {
         evidence.push(format!(
             "{} of it is free",
-            crate::disk_space::format_bytes(available)
+            crate::human_format::format_bytes(available)
         ));
     }
     if e.in_container {
@@ -569,7 +569,7 @@ pub(super) fn check_19_shm_too_small(e: &Examination, symptom: &str) -> Diagnosi
             format!(
                 "This is reported below {}. Silence is not proof of enough: a container given \
                  2 GiB clears that bar and can still be too small for a large model.",
-                crate::disk_space::format_bytes(SHM_MIN_BYTES)
+                crate::human_format::format_bytes(SHM_MIN_BYTES)
             ),
         ],
         ..Fix::default()

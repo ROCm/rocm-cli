@@ -12,11 +12,12 @@ use anyhow::{Result, bail};
 use rocm_core::{
     AppPaths, AuditEventRecord, AutomationEventRecord, AutomationProposalRecord,
     AutomationRuntimeState, RocmCliConfig, WatcherMode, builtin_watcher, builtin_watchers,
-    load_recent_audit_events, load_recent_automation_events, load_recent_automation_proposals,
+    format_bytes, load_recent_audit_events, load_recent_automation_events,
+    load_recent_automation_proposals,
 };
 
+use crate::AutomationsCommand;
 use crate::service_launch::ensure_background_helper_running;
-use crate::{AutomationsCommand, format_bytes};
 
 pub(crate) fn automations(command: Option<AutomationsCommand>) -> Result<()> {
     let paths = AppPaths::discover()?;
@@ -521,6 +522,55 @@ mod tests {
         Ok(())
     }
 
+    /// An approved download cap is worded by the shared byte formatter: a cap
+    /// under 1 KiB in `B`, and one of a TiB or more in `TiB`.
+    #[test]
+    fn an_approved_download_cap_is_worded_in_the_shared_byte_units() -> Result<()> {
+        let (root, paths) = test_paths("automation-download-cap-units");
+        for (at_unix_ms, proposal_id, cap) in [
+            (50, "proposal-small", 512_u64),
+            (51, "proposal-large", 1_099_511_627_776),
+        ] {
+            rocm_core::append_automation_proposal(
+                &paths,
+                &AutomationProposalRecord {
+                    at_unix_ms,
+                    proposal_id: proposal_id.to_owned(),
+                    watcher_id: "cache-warm".to_owned(),
+                    action: "queue_prefetch_proposal".to_owned(),
+                    title: "queue prefetch proposal".to_owned(),
+                    message: "cache warm requested artifact prefetch".to_owned(),
+                    status: "pending".to_owned(),
+                    service_id: None,
+                    tool: Some("prefetch_artifact".to_owned()),
+                    arguments: serde_json::json!({
+                        "artifact_ref": "tiny/model#gguf",
+                        "allow_artifact_download": true,
+                        "artifact_max_bytes": cap
+                    }),
+                    reviewed_at_unix_ms: None,
+                },
+            )?;
+        }
+
+        let rendered = render_automations_text(&paths, &RocmCliConfig::default())?;
+        let _ = fs::remove_dir_all(root);
+
+        assert!(
+            rendered.contains("download: approved up to 512 B"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("download: approved up to 1.0 TiB"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("512 bytes") && !rendered.contains("1024.0 GiB"),
+            "{rendered}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn render_automations_text_uses_plain_proposal_history() -> Result<()> {
         let (root, paths) = test_paths("automation-plain-proposal-history");
@@ -620,7 +670,10 @@ mod tests {
         assert!(!rendered.contains("local_webhook_endpoint"));
         assert!(!rendered.contains("command id:"));
         assert!(!rendered.contains("mode:"));
-        assert!(!rendered.contains("1048576 bytes"));
+        assert!(
+            !rendered.contains("1048575"),
+            "no raw byte count: {rendered}"
+        );
         assert!(!rendered.contains("recent events:"));
         assert!(!rendered.contains("recent audit:"));
         assert!(!rendered.contains("tool:"));

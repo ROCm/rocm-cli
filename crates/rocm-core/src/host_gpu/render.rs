@@ -5,9 +5,9 @@
 //! The `rocm examine` text rendering of an [`ExamineSummary`].
 
 use super::ExamineSummary;
-use super::os_facts::format_gib_value;
 use super::vulkan::VulkanStatus;
 use crate::gfx_target::{GpuSupportLevel, gpu_support_level};
+use crate::human_format::format_gib_summary;
 
 /// What [`ExamineSummary::managed_sdk`] found: no managed SDK, one built for the
 /// GPU detected now, or one for another GPU family.
@@ -462,7 +462,7 @@ impl ExamineSummary {
             self.distro.as_deref().unwrap_or("<unknown>"),
             self.cpu.as_deref().unwrap_or("<unknown>"),
             self.system_ram_gib
-                .map_or_else(|| "<unknown>".to_owned(), format_gib_value),
+                .map_or_else(|| "<unknown>".to_owned(), format_gib_summary),
             interactive_terminal,
             self.default_engine,
             self.detected_gfx_target.as_deref().unwrap_or("<unknown>"),

@@ -45,7 +45,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::disk_space::format_bytes;
+use crate::human_format::format_bytes;
 
 /// Longest a [`StepProgress`] stays silent.
 ///

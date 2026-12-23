@@ -14,6 +14,7 @@
 //! — including a write failure and an EOF read — is unit-testable here
 //! without a controlled terminal.
 
+use crate::human_format::{ELLIPSIS, truncate_chars_with};
 use anyhow::{Result, bail};
 use std::io::{BufRead, IsTerminal, Write, stdin, stdout};
 
@@ -109,9 +110,13 @@ const MAX_ECHOED_ANSWER_CHARS: usize = 40;
 /// cut to [`MAX_ECHOED_ANSWER_CHARS`] characters (never in the middle of one), with
 /// `...` after the closing quote when there was more.
 fn echoed_answer(answer: &str) -> String {
-    let mut chars = answer.chars();
-    let shown: String = chars.by_ref().take(MAX_ECHOED_ANSWER_CHARS).collect();
-    let more = if chars.next().is_some() { "..." } else { "" };
+    // The marker goes outside the quotes so it cannot be read as typed text.
+    let shown = truncate_chars_with(answer, MAX_ECHOED_ANSWER_CHARS, "");
+    let more = if shown.len() < answer.len() {
+        ELLIPSIS
+    } else {
+        ""
+    };
     format!("{shown:?}{more}")
 }
 

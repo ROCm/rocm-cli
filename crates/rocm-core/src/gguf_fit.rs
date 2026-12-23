@@ -52,7 +52,8 @@
 
 use crate::gguf::{GgufHeader, MAX_BLOCK_COUNT};
 use crate::gguf_source::ProjectorNamed;
-use crate::model_readiness::{AcceleratorMemory, format_gib};
+use crate::human_format::{GibRounding, format_gib, format_gib_tenths};
+use crate::model_readiness::AcceleratorMemory;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 #[cfg(test)]
@@ -737,7 +738,7 @@ fn sizing(header: &GgufHeader, file_size: u64) -> Result<Sizing, (CannotEstimate
 
 /// A figure that has to cover a need, so it rounds up.
 fn need(bytes: f64) -> String {
-    format!("{:.1} GiB", (bytes / GIB * 10.0).ceil() / 10.0)
+    format_gib_tenths(bytes / GIB, GibRounding::Ceil)
 }
 
 fn gib(bytes: f64) -> f64 {
@@ -1249,13 +1250,13 @@ pub fn evidence_lines(estimate: &ContextEstimate) -> Vec<String> {
                 "{SHARED_POOL_OPENING}{offered} MiB ({}) in total; that is a ceiling it shares \
                  with the operating system, and memory other processes already hold is not \
                  subtracted",
-                format_gib(available)
+                format_gib(available, GibRounding::Floor)
             )
         } else {
             format!(
                 "{DEDICATED_VRAM_OPENING}{offered} MiB ({}) in total; memory other processes \
                  already hold is not subtracted",
-                format_gib(available)
+                format_gib(available, GibRounding::Floor)
             )
         });
         let conservative = if estimate.conservative_ceiling {

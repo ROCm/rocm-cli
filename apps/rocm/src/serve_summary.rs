@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rocm_core::AppPaths;
+use rocm_core::human_format::truncate_chars;
 
 use crate::providers::{self, ChatMessage, ChatRequest, ProviderStreamEvent};
 
@@ -171,13 +172,7 @@ fn one_line_reason(raw: &str) -> String {
     if rocm_dash_core::chat_error::is_context_overflow_message(&collapsed) {
         return collapsed;
     }
-    if collapsed.chars().count() > SMOKE_FAILURE_MAX_CHARS {
-        let mut cut: String = collapsed.chars().take(SMOKE_FAILURE_MAX_CHARS).collect();
-        cut.push_str("...");
-        cut
-    } else {
-        collapsed
-    }
+    truncate_chars(&collapsed, SMOKE_FAILURE_MAX_CHARS)
 }
 
 /// Render `Some(ttft)` as a human duration, or `n/a` when the probe did not

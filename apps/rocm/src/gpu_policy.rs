@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use rocm_core::AppPaths;
+use rocm_core::human_format::{GibRounding, format_gib_tenths};
 use rocm_engine_protocol::{DevicePolicy, GpuSelection};
 
 use crate::managed_service_status::load_managed_services;
@@ -928,8 +929,10 @@ fn gpu_low_memory_warning(gpu_indices: &[u32], vram: Option<&[GpuVramUsage]>) ->
             let free_gib = (usage.total_mb.saturating_sub(usage.used_mb)) as f64 / 1024.0;
             let total_gib = usage.total_mb as f64 / 1024.0;
             return Some(format!(
-                "warning: GPU {index} has only {free_gib:.1} GiB of {total_gib:.1} GiB free; \
-                 serving may fail on VRAM. Free it or pick another with `--gpu <index|auto>`."
+                "warning: GPU {index} has only {} of {} free; \
+                 serving may fail on VRAM. Free it or pick another with `--gpu <index|auto>`.",
+                format_gib_tenths(free_gib, GibRounding::Floor),
+                format_gib_tenths(total_gib, GibRounding::Floor),
             ));
         }
     }
@@ -2265,6 +2268,26 @@ mod tests {
         assert!(warning.contains("free"));
         assert!(gpu_low_memory_warning(&[1], Some(&usage)).is_none());
         assert!(gpu_low_memory_warning(&[0], None).is_none());
+    }
+
+    /// Both figures are measured, so they floor and keep their decimal: an
+    /// 8 GiB card reports 8176 MiB, which is not `8.0 GiB`, and a card that
+    /// reports a whole 8192 MiB still prints `8.0`.
+    #[test]
+    fn the_low_memory_warning_floors_the_measured_figures() {
+        let real_card = [vram(0, 7_000, 8_176)];
+        let warning = gpu_low_memory_warning(&[0], Some(&real_card)).expect("warning");
+        assert!(
+            warning.contains("GPU 0 has only 1.1 GiB of 7.9 GiB free;"),
+            "{warning}"
+        );
+
+        let round_card = [vram(0, 7_168, 8_192)];
+        let warning = gpu_low_memory_warning(&[0], Some(&round_card)).expect("warning");
+        assert!(
+            warning.contains("GPU 0 has only 1.0 GiB of 8.0 GiB free;"),
+            "{warning}"
+        );
     }
 
     fn host_gpu(gfx_target: &str) -> rocm_core::HostGpuSummary {

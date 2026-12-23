@@ -64,12 +64,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rocm_core::{AppPaths, daemon_binary_path};
+use rocm_core::{AppPaths, daemon_binary_path, format_bytes};
 
 use crate::disk_usage::{Measurement, measure_path};
 use crate::managed_service_status::load_managed_services;
 use crate::remove_with_fallback::first_then_on_failure;
-use crate::{format_bytes, python_install, remote, uninstall};
+use crate::{python_install, remote, uninstall};
 
 mod links;
 
@@ -3855,6 +3855,15 @@ mod tests {
         dir
     }
 
+    /// Whether the review gives any entry a size, in whichever unit
+    /// `format_bytes` picked. A check for one unit would pass vacuously on a
+    /// size that happened to land in another.
+    fn shows_a_size(text: &str) -> bool {
+        [" B)", " KiB)", " MiB)", " GiB)", " TiB)"]
+            .iter()
+            .any(|unit| text.contains(unit))
+    }
+
     fn entry_as(kind: &'static str, path: &Path, planned: PlannedAs) -> UninstallPlanEntry {
         UninstallPlanEntry {
             kind,
@@ -3896,7 +3905,7 @@ mod tests {
     }
 
     /// A tree with an unreadable part is a floor, and says so; a tree that could
-    /// not be opened at all is not "0 bytes or more".
+    /// not be opened at all is not "0 B or more".
     #[test]
     fn a_partly_or_wholly_unreadable_entry_is_not_given_a_size_it_does_not_have() {
         let dir = scratch("unreadable");
@@ -4040,7 +4049,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            !text.contains("bytes)") && !text.contains("(size unknown)"),
+            !shows_a_size(&text) && !text.contains("(size unknown)"),
             "{text}"
         );
     }
@@ -4059,7 +4068,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            text.contains(&format!("  - config: {} (0 bytes)\n", dir.display())),
+            text.contains(&format!("  - config: {} (0 B)\n", dir.display())),
             "{text}"
         );
     }
@@ -4108,20 +4117,18 @@ mod tests {
         let dry_no_terminal = render_for(dry(), false);
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(asked.contains("(1000 bytes)"), "{asked}");
+        assert!(asked.contains("(1000 B)"), "{asked}");
+        assert!(shows_a_size(&asked), "the size check misses a real size");
         assert!(
-            !approved.contains("bytes)"),
+            !shows_a_size(&approved),
             "a --yes run was measured:\n{approved}"
         );
-        assert!(approved_dry.contains("(1000 bytes)"), "{approved_dry}");
+        assert!(approved_dry.contains("(1000 B)"), "{approved_dry}");
         assert!(
-            !refused.contains("bytes)"),
+            !shows_a_size(&refused),
             "a run to be refused was measured:\n{refused}"
         );
-        assert!(
-            dry_no_terminal.contains("(1000 bytes)"),
-            "{dry_no_terminal}"
-        );
+        assert!(dry_no_terminal.contains("(1000 B)"), "{dry_no_terminal}");
     }
 
     /// "Already counted there" is only said when it is true: an outer folder that
@@ -4156,7 +4163,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!("  - cache: {} (512 bytes)\n", inner.display())),
+            text.contains(&format!("  - cache: {} (512 B)\n", inner.display())),
             "the inner folder's bytes are on no line:\n{text}"
         );
         assert!(!text.contains("already counted"), "{text}");
@@ -4198,7 +4205,7 @@ mod tests {
 
         assert_eq!(walks.get(), 1, "the one folder was walked twice:\n{text}");
         assert!(
-            text.contains(&format!("  - config: {} (512 bytes)\n", real.display())),
+            text.contains(&format!("  - config: {} (512 B)\n", real.display())),
             "{text}"
         );
         assert!(
@@ -4208,7 +4215,7 @@ mod tests {
             )),
             "{text}"
         );
-        assert_eq!(text.matches("512 bytes").count(), 1, "{text}");
+        assert_eq!(text.matches("512 B").count(), 1, "{text}");
     }
 
     /// A file of the plan that sits in a planned folder is counted in that folder
@@ -4282,10 +4289,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(&format!(
-                "  - cache: {} (512 bytes)\n",
-                real_inner.display()
-            )),
+            text.contains(&format!("  - cache: {} (512 B)\n", real_inner.display())),
             "{text}"
         );
     }
@@ -4476,7 +4480,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            text.contains(&format!("  - config: {} (1000 bytes)\n", dir.display())),
+            text.contains(&format!("  - config: {} (1000 B)\n", dir.display())),
             "{text}"
         );
     }
@@ -4543,7 +4547,7 @@ mod tests {
 
         assert!(
             preview.contains(&format!(
-                "  - config: {} (1000 bytes)\n",
+                "  - config: {} (1000 B)\n",
                 paths.config_dir.display()
             )),
             "{preview}"

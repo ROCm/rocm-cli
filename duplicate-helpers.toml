@@ -244,15 +244,6 @@ reason = "rocm-dash-tui and rocm-dash-daemon each keep this async helper. Neithe
 
 [[group]]
 kind = "shadow"
-name = "format_bytes"
-locations = [
-  "apps/rocm/src/model_catalog_text.rs",
-  "crates/rocm-core/src/disk_space.rs",
-]
-reason = "The two print different text: rocm-core's writes B and goes up to TiB, the CLI's writes bytes and stops at GiB, and the CLI's is used for the storage report and the automations history. Merging them changes output."
-
-[[group]]
-kind = "shadow"
 name = "parse"
 locations = [
   "crates/rocm-core/src/os_release.rs",

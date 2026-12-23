@@ -1801,9 +1801,9 @@ async fn preview_shows_config_size(world: &mut E2eWorld) {
     let text = preview_text(world);
     // The `Given` plants one file of this many bytes and nothing else.
     let line = format!(
-        "config: {} ({} bytes)",
+        "config: {} ({})",
         config_dir(world).display(),
-        "user data".len()
+        rocm_core::format_bytes("user data".len() as u64)
     );
     assert!(
         text.contains(&line),

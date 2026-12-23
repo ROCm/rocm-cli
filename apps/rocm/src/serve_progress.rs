@@ -36,6 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rocm_core::EndpointReadiness;
+use rocm_core::human_format::truncate_within;
 
 use crate::engine_runtime_select::{service_http_inference_answers, service_http_lists_model};
 use crate::service_hints::{service_logs_hint, service_stop_hint};
@@ -335,19 +336,10 @@ pub(crate) fn sanitize_log_line(raw: &str, endpoint_api_key: Option<&str>) -> St
     let stripped = rocm_core::terminal::strip_terminal_control_sequences(segment);
     let ascii: String = stripped.chars().filter(char::is_ascii).collect();
     let collapsed = ascii.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_label(&redact_log_line(&collapsed, endpoint_api_key))
-}
-
-fn truncate_label(line: &str) -> String {
-    if line.chars().count() <= MAX_LABEL_CHARS {
-        return line.to_owned();
-    }
-    let mut out: String = line
-        .chars()
-        .take(MAX_LABEL_CHARS.saturating_sub(3))
-        .collect();
-    out.push_str("...");
-    out
+    truncate_within(
+        &redact_log_line(&collapsed, endpoint_api_key),
+        MAX_LABEL_CHARS,
+    )
 }
 
 fn is_meaningful(line: &str) -> bool {

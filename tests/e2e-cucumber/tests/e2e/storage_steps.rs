@@ -60,8 +60,12 @@ fn report(world: &E2eWorld) -> &str {
         .expect("no CLI output captured - did the When step run?")
 }
 
-/// Size of the file planted in each shared cache.
-const CACHE_FILE_BYTES: usize = 4096;
+/// Size of the file planted in each shared cache, and how the report words it.
+/// Under 1 KiB on purpose: a size in KiB or above reads the same under every
+/// formatter this report has had, so only a sub-KiB size tells the unit the
+/// report writes for a small count (`B`, where it once said `bytes`).
+const CACHE_FILE_BYTES: usize = 512;
+const CACHE_FILE_TEXT: &str = "512 B";
 
 #[given("the caches shared with other tools hold a file each")]
 async fn shared_caches_hold_a_file_each(world: &mut E2eWorld) {
@@ -95,8 +99,9 @@ async fn assert_shared_caches_are_the_scenarios_own(world: &mut E2eWorld) {
         // The planted file is what was measured: a row that prints the path of
         // a folder it never walked says `not present` or a size of zero.
         assert!(
-            !row.contains("not present") && !row.contains(": 0 bytes"),
-            "the `{label}` row must have measured the {CACHE_FILE_BYTES} planted bytes:\n{row}"
+            !row.contains("not present") && row.contains(&format!(": {CACHE_FILE_TEXT} ")),
+            "the `{label}` row must have measured the {CACHE_FILE_BYTES} planted bytes \
+             (`{CACHE_FILE_TEXT}`):\n{row}"
         );
     }
 }

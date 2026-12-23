@@ -22,7 +22,7 @@ pub(crate) struct Measurement {
 
 impl Measurement {
     /// Nothing was read: `measure_path` reports a root it could not open at all
-    /// as an incomplete zero. A report must not word that as "0 bytes or more",
+    /// as an incomplete zero. A report must not word that as "0 B or more",
     /// which claims a reading it never had.
     pub(crate) const fn nothing_read(self) -> bool {
         !self.complete && self.bytes == 0

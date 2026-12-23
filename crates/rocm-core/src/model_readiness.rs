@@ -50,6 +50,7 @@ use crate::gguf_fit::{
 };
 use crate::gguf_repo_fit::{RepositoryFit, repository_fit_lines};
 use crate::gguf_source::{GgufRef, GgufSource, ProjectorNamed, parse_gguf_ref};
+use crate::human_format::{GibRounding, format_gib};
 use serde::{Deserialize, Serialize};
 
 /// How many fallback alternatives to offer when a recipe declares none that fit.
@@ -389,25 +390,6 @@ fn requires_gpu(recipe: &ModelRecipeRecord) -> bool {
     recipe.device_policy != "cpu_only"
 }
 
-/// Format a GiB figure for a verdict's evidence text.
-///
-/// The fractional branch floors to one decimal rather than rounding to
-/// nearest. A measured figure (`available`/`actual`) sits just under its
-/// nameplate size -- an 8 GiB card reports 8176 MiB, which is 7.9844 GiB -- and
-/// rounding to nearest would print "8.0 GiB" against an "8 GiB" recipe minimum
-/// on a BLOCKED verdict: evidence that reads as "the host has exactly what the
-/// recipe needs" while the verdict says otherwise. `required`/`recommended`
-/// values come from `u32` catalog fields, so they are always exact integers
-/// and never reach this branch; flooring only ever shades a measured figure
-/// down, never a minimum.
-pub(crate) fn format_gib(value: f64) -> String {
-    if value.fract().abs() < f64::EPSILON {
-        format!("{value:.0} GiB")
-    } else {
-        format!("{:.1} GiB", (value * 10.0).floor() / 10.0)
-    }
-}
-
 /// Answer "will this model run here", from the catalog and the host alone.
 ///
 /// Reads no file the caller did not already hand over and opens no socket. The
@@ -600,7 +582,7 @@ fn assess(
                 "this recipe needs {}, but this host's GPU allocates from a pool it shares \
                  with the operating system and the figure for that pool could not be read here; \
                  there is nothing to run today that would change this answer",
-                format_gib(required)
+                format_gib(required, GibRounding::Ceil)
             ));
             readiness.fix = None;
         }
@@ -610,7 +592,7 @@ fn assess(
             readiness.evidence.push(format!(
                 "this recipe needs {}, but the GPU memory on this host could not be read; that \
                  is a gap in what the CLI can see, not a verdict about the model",
-                format_gib(required)
+                format_gib(required, GibRounding::Ceil)
             ));
             readiness.fix = Some(read_gpu_memory_fix(model_ref));
         }
@@ -618,8 +600,8 @@ fn assess(
             readiness.verdict = ModelVerdict::Blocked;
             readiness.evidence.push(format!(
                 "this recipe needs {}, and this host offers {}",
-                format_gib(required),
-                format_gib(available)
+                format_gib(required, GibRounding::Ceil),
+                format_gib(available, GibRounding::Floor)
             ));
             // A ceiling below the minimum blocks as firmly as a small card
             // does: nothing frees memory past an aperture the driver will not
@@ -645,8 +627,8 @@ fn assess(
         (Some(required), Some(available)) => {
             readiness.evidence.push(format!(
                 "this recipe needs {}, and this host offers {}",
-                format_gib(required),
-                format_gib(available)
+                format_gib(required, GibRounding::Ceil),
+                format_gib(available, GibRounding::Floor)
             ));
         }
         (None, _) => {
@@ -668,8 +650,8 @@ fn assess(
         readiness.evidence.push(format!(
             "this recipe recommends {} of system RAM and this host has {}; it will run, with \
              slower loading and less headroom",
-            format_gib(recommended),
-            format_gib(actual)
+            format_gib(recommended, GibRounding::Ceil),
+            format_gib(actual, GibRounding::Floor)
         ));
         readiness.fix = Some(Fix {
             summary: "expect a slower load, or free system RAM before serving".to_owned(),
@@ -1436,7 +1418,7 @@ pub fn render_model_readiness_text(readiness: &ModelReadiness) -> String {
         for alternative in &readiness.alternatives {
             let requirement = alternative.required_gpu_memory_gib.map_or_else(
                 || "no GPU minimum".to_owned(),
-                |value| format!("{} minimum", format_gib(value)),
+                |value| format!("{} minimum", format_gib(value, GibRounding::Ceil)),
             );
             let _ = writeln!(
                 out,
@@ -2361,27 +2343,6 @@ mod tests {
                 alternative.model_ref
             );
         }
-    }
-
-    /// The defect a reviewer caught: a card's real VRAM total sits just under
-    /// its nameplate size (an 8 GiB card reports 8176 MiB, i.e. 7.9844 GiB), so
-    /// rounding to nearest prints "8.0 GiB" against an "8 GiB" recipe minimum --
-    /// evidence that reads as "the host has exactly what it needs" on a verdict
-    /// that says BLOCKED. Flooring instead keeps the displayed figure honestly
-    /// below the minimum it failed to meet. Were this still rounding to
-    /// nearest, the assertion below would see "8.0 GiB", not "7.9 GiB".
-    #[test]
-    fn format_gib_floors_a_measured_figure_rather_than_rounding_up_to_the_minimum() {
-        let real_eight_gib_card_mib = 8176.0 / 1024.0;
-        assert_eq!(format_gib(real_eight_gib_card_mib), "7.9 GiB");
-    }
-
-    /// A whole-number figure (every `required`/`recommended` minimum, and any
-    /// measured figure that happens to land exactly on an integer) is
-    /// unaffected by the floor: it still renders with no decimal at all.
-    #[test]
-    fn format_gib_renders_a_whole_number_with_no_decimal() {
-        assert_eq!(format_gib(8.0), "8 GiB");
     }
 
     // ----- GGUF estimate (models outside the catalog) -----------------------
