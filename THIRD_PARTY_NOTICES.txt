@@ -4275,7 +4275,7 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - reqwest 0.13.4 <https://github.com/seanmonstar/reqwest>
+  - reqwest 0.13.5 <https://github.com/seanmonstar/reqwest>
 
                               Apache License
                         Version 2.0, January 2004
@@ -6071,7 +6071,7 @@ The following component(s) are licensed under Apache License 2.0:
   - symlink 0.1.0 <https://gitlab.com/chris-morgan/symlink>
   - system-configuration-sys 0.6.0 <https://github.com/mullvad/system-configuration-rs>
   - system-configuration 0.7.0 <https://github.com/mullvad/system-configuration-rs>
-  - tar 0.4.46 <https://github.com/composefs/tar-rs>
+  - tar 0.4.47 <https://github.com/composefs/tar-rs>
   - tempfile 3.27.0 <https://github.com/Stebalien/tempfile>
   - thread_local 1.1.9 <https://github.com/Amanieu/thread_local-rs>
   - typed-builder-macro 0.23.2 <https://github.com/idanarye/rust-typed-builder>
@@ -8400,7 +8400,7 @@ The following component(s) are licensed under Apache License 2.0:
   - proc-macro2 1.0.107 <https://github.com/dtolnay/proc-macro2>
   - quote 1.0.47 <https://github.com/dtolnay/quote>
   - r-efi 6.0.0 <https://github.com/r-efi/r-efi>
-  - rand 0.10.4 <https://github.com/rust-random/rand>
+  - rand 0.10.5 <https://github.com/rust-random/rand>
   - rand 0.8.7 <https://github.com/rust-random/rand>
   - ref-cast-impl 1.0.25 <https://github.com/dtolnay/ref-cast>
   - ref-cast 1.0.25 <https://github.com/dtolnay/ref-cast>
@@ -8410,9 +8410,9 @@ The following component(s) are licensed under Apache License 2.0:
   - rustversion 1.0.22 <https://github.com/dtolnay/rustversion>
   - ryu 1.0.23 <https://github.com/dtolnay/ryu>
   - semver 1.0.28 <https://github.com/dtolnay/semver>
-  - serde 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_core 1.0.229 <https://github.com/serde-rs/serde>
-  - serde_derive 1.0.229 <https://github.com/serde-rs/serde>
+  - serde 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_core 1.0.230 <https://github.com/serde-rs/serde>
+  - serde_derive 1.0.230 <https://github.com/serde-rs/serde>
   - serde_derive_internals 0.29.1 <https://github.com/serde-rs/serde>
   - serde_json 1.0.157 <https://github.com/serde-rs/json>
   - serde_path_to_error 0.1.20 <https://github.com/dtolnay/path-to-error>
@@ -8518,7 +8518,7 @@ Apache License 2.0
 ================================================================================
 
 The following component(s) are licensed under Apache License 2.0:
-  - chrono 0.4.45 <https://github.com/chronotope/chrono>
+  - chrono 0.4.46 <https://github.com/chronotope/chrono>
 
 Rust-chrono is dual-licensed under The MIT License [1] and
 Apache 2.0 License [2]. Copyright (c) 2014--2026, Kang Seonghoon and
@@ -9855,15 +9855,15 @@ MIT License
 ================================================================================
 
 The following component(s) are licensed under MIT License:
-  - tracing-appender 0.2.5 <https://github.com/tokio-rs/tracing>
-  - tracing-attributes 0.1.31 <https://github.com/tokio-rs/tracing>
+  - tracing-appender 0.2.6 <https://github.com/tokio-rs/tracing>
+  - tracing-attributes 0.1.32 <https://github.com/tokio-rs/tracing>
   - tracing-core 0.1.36 <https://github.com/tokio-rs/tracing>
   - tracing-error 0.2.1 <https://github.com/tokio-rs/tracing>
   - tracing-futures 0.2.5 <https://github.com/tokio-rs/tracing>
   - tracing-log 0.2.0 <https://github.com/tokio-rs/tracing>
   - tracing-serde 0.2.0 <https://github.com/tokio-rs/tracing>
-  - tracing-subscriber 0.3.23 <https://github.com/tokio-rs/tracing>
-  - tracing 0.1.44 <https://github.com/tokio-rs/tracing>
+  - tracing-subscriber 0.3.24 <https://github.com/tokio-rs/tracing>
+  - tracing 0.1.45 <https://github.com/tokio-rs/tracing>
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -10835,7 +10835,7 @@ MIT License
 
 The following component(s) are licensed under MIT License:
   - tokio-util 0.7.20 <https://github.com/tokio-rs/tokio>
-  - tokio 1.54.1 <https://github.com/tokio-rs/tokio>
+  - tokio 1.54.2 <https://github.com/tokio-rs/tokio>
 
 MIT License
 
