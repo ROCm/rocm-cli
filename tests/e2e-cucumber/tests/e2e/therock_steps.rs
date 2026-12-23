@@ -33,6 +33,12 @@
 //! the package index from the loopback HTTPS fixture of `tls_fixture.rs`
 //! (runtime-47), each followed by a second preview run with the variable or file
 //! the failure named.
+//!
+//! And those of runtime-48, runtime-49 and runtime-50, the previews whose read of
+//! a package index or tarball catalog fails for a reason other than a
+//! certificate: a loopback server that has no such listing (runtime-48 and, by
+//! the pinned route, runtime-50) and a catalog address nothing listens on
+//! (runtime-49), with assertions on the sentence naming the step that failed.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -3413,5 +3419,111 @@ async fn second_preview_read_the_index(world: &mut E2eWorld) {
     assert_eq!(
         rejections, 1,
         "the second preview was logged refusing the server's certificate again"
+    );
+}
+
+/// The index base is served by a real loopback server that holds no listing at
+/// all, so every request for the index gets a 404 from the server itself.
+#[given("a release package index that has no listing for any package")]
+async fn release_pip_index_with_no_listing(world: &mut E2eWorld) {
+    let served = root(world).join("therock-pip-fixtures");
+    std::fs::create_dir_all(&served).expect("failed to create the empty index folder");
+    world.artifact_server = Some(LoopbackServer::start(&served));
+    arm_pip_fixture_env(world);
+}
+
+/// Port 1 is one nothing listens on, so the catalog read fails at the connect
+/// and not with an HTTP status. Both layouts' bases are set: an unpinned request
+/// for an exact arch resolves to the newer layout, and a base left unset would
+/// reach the live catalog.
+#[given("a release tarball catalog at an address nothing listens on")]
+async fn release_tarball_catalog_nothing_listens_on(world: &mut E2eWorld) {
+    allow_base_overrides(world);
+    world.command_env.push((
+        "ROCM_CLI_THEROCK_RELEASE_TARBALL_BASE",
+        "http://127.0.0.1:1/tarball/current/".into(),
+    ));
+    world.command_env.push((
+        "ROCM_CLI_THEROCK_NEXT_TARBALL_BASE",
+        "http://127.0.0.1:1/tarball/next/".into(),
+    ));
+}
+
+#[when("the user tries to preview a wheel SDK install for arch gfx1200 with no version pin")]
+async fn try_preview_unpinned_wheel_install_for_arch(world: &mut E2eWorld) {
+    preview(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "wheel",
+            "--family",
+            RAW_ARCH,
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[when("the user tries to preview a tarball SDK install for arch gfx1200 with no version pin")]
+async fn try_preview_unpinned_tarball_install_for_arch(world: &mut E2eWorld) {
+    preview(
+        world,
+        &[
+            "install",
+            "sdk",
+            "--channel",
+            "release",
+            "--format",
+            "tarball",
+            "--family",
+            RAW_ARCH,
+            "--dry-run",
+        ],
+    )
+    .await;
+}
+
+#[then(
+    "the failure names the step that read the package index and says the index answered not found"
+)]
+async fn failure_names_the_index_read_and_the_404(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    let headline =
+        out.find("failed to resolve TheRock release wheel runtime from canonical source");
+    let cause = out.find("HTTP 404");
+    assert!(
+        headline.is_some(),
+        "the failure does not name the step that read the index:\n{out}"
+    );
+    assert!(
+        cause.is_some(),
+        "the failure does not say the index answered not found:\n{out}"
+    );
+    assert!(
+        headline < cause,
+        "the cause comes before the step it belongs to:\n{out}"
+    );
+    assert!(
+        !out.contains("SSL_CERT_FILE") && !out.contains("UV_SYSTEM_CERTS"),
+        "a failure that is not a certificate one was given certificate advice:\n{out}"
+    );
+}
+
+#[then("the failure names the step that read the tarball catalog and the catalog's address")]
+async fn failure_names_the_catalog_read_and_its_address(world: &mut E2eWorld) {
+    let out = world.stdout_and_stderr();
+    assert!(
+        out.contains(
+            "failed to read the TheRock release tarball catalog at http://127.0.0.1:1/tarball/"
+        ),
+        "the failure does not name the step that read the catalog and its address:\n{out}"
+    );
+    assert!(
+        !out.contains("SSL_CERT_FILE") && !out.contains("UV_SYSTEM_CERTS"),
+        "a failure that is not a certificate one was given certificate advice:\n{out}"
     );
 }

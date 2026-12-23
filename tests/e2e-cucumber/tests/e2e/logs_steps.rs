@@ -414,12 +414,17 @@ async fn reports_no_matches(world: &mut E2eWorld) {
 #[then("the CLI refuses and explains only one may be used")]
 async fn refuses_conflict(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world)
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world
+            .stdout_and_stderr()
             .contains("accepts either --service <service-id> or a search query, not both"),
         "expected the service/search conflict message, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -431,17 +436,14 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}",
+        world.stdout_and_stderr()
+    );
     world.cli_output.clone().unwrap_or_default()
 }
 
@@ -557,10 +559,14 @@ async fn prints_and_fails(world: &mut E2eWorld) {
 #[then("the CLI refuses because --follow needs --service")]
 async fn refuses_follow(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world).contains("--service"),
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world.stdout_and_stderr().contains("--service"),
         "expected the error to name --service, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }

@@ -9,7 +9,8 @@
 //! root, `uv` and the CLI's own downloads fail with
 //! `invalid peer certificate: UnknownIssuer` and nothing says what to do.
 //! [`reports_untrusted_certificate`] is the one classifier; the guidance is
-//! appended to the caller's error by [`with_untrusted_certificate_guidance`],
+//! appended to a message the caller words by [`with_untrusted_certificate_guidance`]
+//! and to an error the caller only relays by [`advise_on_untrusted_issuer`],
 //! so the advice always follows the same decision the caller relied on.
 //!
 //! Only `UnknownIssuer` qualifies. An expired certificate or one issued for
@@ -122,6 +123,30 @@ pub fn with_untrusted_certificate_guidance(
     )
 }
 
+/// `error` with the guidance for `client` as the last thing its text says, when
+/// the error reports an untrusted issuer and does not carry guidance already;
+/// the error unchanged otherwise.
+///
+/// The error is flattened for the reason [`with_untrusted_certificate_guidance`]
+/// gives. A caller that relays an error it did not raise, as the CLI's own
+/// downloads do, uses this one where a caller that words its own message uses
+/// that one.
+pub fn advise_on_untrusted_issuer(
+    error: anyhow::Error,
+    client: CertificateClient,
+) -> anyhow::Error {
+    let chain_text = format!("{error:#}");
+    if !reports_untrusted_certificate(&chain_text)
+        || carries_untrusted_certificate_guidance(&chain_text)
+    {
+        return error;
+    }
+    anyhow::anyhow!(
+        "{}",
+        with_untrusted_certificate_guidance(chain_text.clone(), &chain_text, client)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +175,55 @@ mod tests {
         ] {
             assert!(!reports_untrusted_certificate(text), "{text}");
         }
+    }
+
+    const CLI_CERTIFICATE_TEXT: &str = "HTTP request failed for https://example.test/simple/: \
+         tls connection init failed: invalid peer certificate: UnknownIssuer";
+
+    #[test]
+    fn a_certificate_failure_ends_with_the_clients_guidance_once() {
+        let guided = advise_on_untrusted_issuer(
+            anyhow::anyhow!(CLI_CERTIFICATE_TEXT),
+            CertificateClient::RocmCli,
+        );
+        let message = format!("{guided:#}");
+
+        assert_eq!(
+            message,
+            format!(
+                "{CLI_CERTIFICATE_TEXT}\n\n{}",
+                untrusted_certificate_guidance(CertificateClient::RocmCli, cfg!(windows))
+            ),
+            "the failure, a blank line, then the guidance"
+        );
+
+        let twice = advise_on_untrusted_issuer(guided, CertificateClient::RocmCli);
+        assert_eq!(
+            format!("{twice:#}"),
+            message,
+            "the guidance is not repeated"
+        );
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_certificate_one_is_returned_unchanged() {
+        let error = anyhow::anyhow!("HTTP 404 while fetching https://example.test/simple/")
+            .context("failed to fetch https://example.test/simple/");
+        let before = format!("{error:?}");
+        let guided = advise_on_untrusted_issuer(error, CertificateClient::RocmCli);
+        assert_eq!(format!("{guided:?}"), before);
+    }
+
+    #[test]
+    fn a_failure_that_already_carries_the_other_clients_guidance_is_returned_unchanged() {
+        let uv_failure = with_untrusted_certificate_guidance(
+            "uv failed: invalid peer certificate: UnknownIssuer".to_owned(),
+            "invalid peer certificate: UnknownIssuer",
+            CertificateClient::Uv,
+        );
+        let guided =
+            advise_on_untrusted_issuer(anyhow::anyhow!("{uv_failure}"), CertificateClient::RocmCli);
+        assert_eq!(format!("{guided:#}"), uv_failure, "left as it was");
     }
 
     #[test]

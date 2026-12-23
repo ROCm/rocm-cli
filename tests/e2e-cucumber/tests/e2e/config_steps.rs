@@ -249,7 +249,7 @@ async fn confirm_key_save_failed(world: &mut E2eWorld) {
 
 #[then("the key value never appears in the output")]
 async fn confirm_key_not_echoed(world: &mut E2eWorld) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         !combined.contains(FAKE_PROVIDER_KEY),
         "the provider key leaked into the CLI output:\n{combined}"
@@ -441,7 +441,7 @@ async fn refuses_unreadable_settings(world: &mut E2eWorld) {
         assert!(
             stderr.contains(needle),
             "expected stderr to contain {needle:?}, got:\n{}",
-            combined_output(world)
+            world.stdout_and_stderr()
         );
     }
     // The file to rename is the exact one the CLI read — here under the
@@ -634,14 +634,14 @@ async fn refuses_to_change_setting(world: &mut E2eWorld) {
     assert!(
         stderr.contains("Repair that file") && stderr.contains(&rename),
         "expected the refusal to say {rename:?}, got:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
     // The user already set the folder the first refusal suggested, so being
     // told to set it again would be wrong.
     assert!(
         !stderr.contains("then also need the environment variable ROCM_CLI_DATA_DIR"),
         "the refusal repeated the ROCM_CLI_DATA_DIR advice the user already followed:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -883,16 +883,8 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn assert_output_contains(world: &E2eWorld, needle: &str) {
-    let combined = combined_output(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         combined.contains(needle),
         "expected output to contain {needle:?}, got:\n{combined}"
@@ -906,7 +898,7 @@ fn assert_ok_contains(world: &E2eWorld, needle: &str) {
         rc,
         0,
         "expected success, got rc={rc}:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
     assert_output_contains(world, needle);
 }
@@ -917,6 +909,6 @@ fn assert_failed(world: &E2eWorld) {
     assert!(
         rc != 0,
         "expected the command to fail, but it exited 0:\n{}",
-        combined_output(world)
+        world.stdout_and_stderr()
     );
 }

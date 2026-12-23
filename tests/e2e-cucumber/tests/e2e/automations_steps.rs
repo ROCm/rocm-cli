@@ -552,7 +552,7 @@ async fn no_second_daemon(world: &mut E2eWorld) {
     // ..." on failure) once it actually reaches the spawn. Its absence is the
     // observable proof that no second daemon was launched — the exact regression
     // a duplicate spawn in the spawn→publish window would introduce.
-    let combined = combined(world);
+    let combined = world.stdout_and_stderr();
     assert!(
         !combined.contains("background automation daemon"),
         "expected the enable to defer to the in-flight spawn without launching a \
@@ -628,7 +628,7 @@ async fn helper_started_and_running(world: &mut E2eWorld) {
         out.contains("helper: started background automation daemon"),
         "expected the enable to report starting the helper, got:
 {}",
-        combined(world)
+        world.stdout_and_stderr()
     );
     // The claim is checked against the process: the helper publishes a running
     // state under its own pid, and that pid is a live process.
@@ -704,11 +704,17 @@ async fn reports_binary_units(world: &mut E2eWorld) {
 #[then("the CLI refuses and names it as unknown")]
 async fn refuse_unknown(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert!(rc != 0, "expected refusal, got rc=0:\n{}", combined(world));
     assert!(
-        combined(world).contains("unknown watcher: e2e-no-such-watcher"),
+        rc != 0,
+        "expected refusal, got rc=0:\n{}",
+        world.stdout_and_stderr()
+    );
+    assert!(
+        world
+            .stdout_and_stderr()
+            .contains("unknown watcher: e2e-no-such-watcher"),
         "expected an unknown-watcher error, got:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
@@ -1178,16 +1184,13 @@ fn record(world: &mut E2eWorld, stdout: String, stderr: String, rc: i32) {
     world.cli_rc = Some(rc);
 }
 
-fn combined(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or(""),
-        world.cli_stderr.as_deref().unwrap_or("")
-    )
-}
-
 fn ok_output(world: &E2eWorld) -> String {
     let rc = world.cli_rc.expect("no command rc recorded");
-    assert_eq!(rc, 0, "expected success, got rc={rc}:\n{}", combined(world));
+    assert_eq!(
+        rc,
+        0,
+        "expected success, got rc={rc}:\n{}",
+        world.stdout_and_stderr()
+    );
     world.cli_output.clone().unwrap_or_default()
 }

@@ -595,12 +595,10 @@ async fn assert_rocm_unmanaged(world: &mut E2eWorld) {
 /// goes in `cli_other_output`.
 #[when("the user inspects that machine both in full detail and for scripting")]
 async fn user_inspects_planted_machine_both_ways(world: &mut E2eWorld) {
-    let env = world.command_env.clone();
-    let env_remove = world.command_env_remove.clone();
+    let env = world.save_scenario_env();
     let dir = world.command_dir.clone();
     let (text, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
-    world.command_env = env;
-    world.command_env_remove = env_remove;
+    world.restore_scenario_env(env);
     world.command_dir = dir;
     let (json, _, _) =
         crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
@@ -2380,13 +2378,13 @@ async fn machine_with_built_in_amdgpu(world: &mut E2eWorld) {
 /// them: `run_rocm_with_scenario_env` consumes it.
 #[when("the user inspects and diagnoses that machine")]
 async fn user_inspects_and_diagnoses_planted_machine(world: &mut E2eWorld) {
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (stdout, stderr, rc) =
         crate::run_rocm_with_scenario_env(world, &["examine", "--framework", "skip", "--json"]);
     world.cli_output = Some(stdout);
     world.cli_stderr = Some(stderr);
     world.cli_rc = Some(rc);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (diagnosis, _, diagnose_rc) =
         crate::run_rocm_with_scenario_env(world, &["diagnose", "--json"]);
     assert_eq!(diagnose_rc, 0, "diagnose is a query and exits 0");
@@ -6173,9 +6171,9 @@ async fn assert_short_report_exits_successfully(world: &mut E2eWorld) {
 /// report goes in `cli_output`, the full one in `cli_other_output`.
 #[when("the user checks the machine and then asks for the full report")]
 async fn user_checks_the_machine_then_asks_for_the_full_report(world: &mut E2eWorld) {
-    let env = world.command_env.clone();
+    let env = world.save_scenario_env();
     let (short, stderr, rc) = crate::run_rocm_with_scenario_env(world, &["examine"]);
-    world.command_env = env;
+    world.restore_scenario_env(env);
     let (full, _, full_rc) = crate::run_rocm_with_scenario_env(world, &["examine", "--verbose"]);
     assert_eq!(
         full_rc, 0,

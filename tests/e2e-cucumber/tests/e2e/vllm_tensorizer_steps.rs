@@ -318,14 +318,6 @@ fn run_engines_install(world: &mut E2eWorld, subcommand: &[&str], extra: &[&str]
     world.cli_rc = Some(rc);
 }
 
-fn combined(world: &E2eWorld) -> String {
-    format!(
-        "{}{}",
-        world.cli_output.as_deref().unwrap_or_default(),
-        world.cli_stderr.as_deref().unwrap_or_default()
-    )
-}
-
 fn uv_log(world: &E2eWorld) -> String {
     std::fs::read_to_string(runtime_dir(world).join("uv.log")).unwrap_or_default()
 }
@@ -416,13 +408,13 @@ async fn install_succeeds(world: &mut E2eWorld) {
         world.cli_rc,
         Some(0),
         "expected the install to succeed:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
 #[then("the user is told tensorizer was upgraded to 2.12.1")]
 async fn told_upgraded(world: &mut E2eWorld) {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains(UPGRADE_WARNING) && output.contains("tensorizer"),
         "expected the upgrade warning:\n{output}"
@@ -431,7 +423,7 @@ async fn told_upgraded(world: &mut E2eWorld) {
 
 #[then("the dependency check reports the tensorizer pin as an expected divergence")]
 async fn expected_divergence(world: &mut E2eWorld) {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("dependency_check: expected_divergence")
             && output.contains("requires `tensorizer==2.10.1`, but `2.12.1` is installed"),
@@ -482,15 +474,15 @@ async fn upgraded_once(world: &mut E2eWorld) {
         "no vLLM install or reinstall may run on the second install:\n{log}"
     );
     assert!(
-        !combined(world).contains(UPGRADE_WARNING),
+        !world.stdout_and_stderr().contains(UPGRADE_WARNING),
         "the second install must not report a second upgrade:\n{}",
-        combined(world)
+        world.stdout_and_stderr()
     );
 }
 
 #[then("the install warns that tensorizer still cannot be imported and shows the KeyError")]
 async fn warns_still_broken(world: &mut E2eWorld) {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("tensorizer still cannot be imported after upgrading")
             && output.contains("KeyError: 'crypto_stream_salsa20_NONCEBYTES'"),
@@ -511,7 +503,7 @@ async fn warns_still_broken(world: &mut E2eWorld) {
 
 #[then("the install warns that tensorizer could not be upgraded")]
 async fn warns_not_upgraded(world: &mut E2eWorld) {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("upgrading it to tensorizer==2.12.1 failed")
             && output.contains("network unreachable")
@@ -526,8 +518,8 @@ async fn warns_not_upgraded(world: &mut E2eWorld) {
 
 #[then("the install is refused because tensorizer could not be upgraded")]
 async fn refused_not_upgraded(world: &mut E2eWorld) {
-    assert_ne!(world.cli_rc, Some(0), "{}", combined(world));
-    let output = combined(world);
+    assert_ne!(world.cli_rc, Some(0), "{}", world.stdout_and_stderr());
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("upgrading it to tensorizer==2.12.1 failed")
             && output.contains("network unreachable"),
@@ -548,8 +540,8 @@ async fn refused_not_upgraded(world: &mut E2eWorld) {
 
 #[then("the install succeeds without changing tensorizer")]
 async fn succeeds_without_change(world: &mut E2eWorld) {
-    assert_eq!(world.cli_rc, Some(0), "{}", combined(world));
-    let output = combined(world);
+    assert_eq!(world.cli_rc, Some(0), "{}", world.stdout_and_stderr());
+    let output = world.stdout_and_stderr();
     assert!(
         !output.contains(UPGRADE_WARNING) && !uv_log(world).contains("tensorizer=="),
         "a failure that is not tensorizer's must leave it alone:\n{output}\n{}",
@@ -569,8 +561,8 @@ async fn succeeds_without_change(world: &mut E2eWorld) {
     "the refusal says the install ran and tensorizer still cannot be imported after the upgrade"
 )]
 async fn refusal_after_install_and_upgrade(world: &mut E2eWorld) {
-    assert_ne!(world.cli_rc, Some(0), "{}", combined(world));
-    let output = combined(world);
+    assert_ne!(world.cli_rc, Some(0), "{}", world.stdout_and_stderr());
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains(
             "vLLM was installed, but tensorizer still cannot be imported after upgrading"
@@ -587,8 +579,8 @@ async fn refusal_after_install_and_upgrade(world: &mut E2eWorld) {
 
 #[then("the violation is cleared and tensorizer is upgraded again after vLLM was reinstalled")]
 async fn violation_cleared_and_tensorizer_kept(world: &mut E2eWorld) {
-    assert_eq!(world.cli_rc, Some(0), "{}", combined(world));
-    let output = combined(world);
+    assert_eq!(world.cli_rc, Some(0), "{}", world.stdout_and_stderr());
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("dependency_check: expected_divergence"),
         "the repair must leave only the divergence:\n{output}"
@@ -620,7 +612,7 @@ async fn violation_cleared_and_tensorizer_kept(world: &mut E2eWorld) {
 
 /// The command the CLI printed beside the violation, as the `action:` line gives it.
 fn advised_command(world: &E2eWorld) -> Vec<String> {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     let line = output
         .lines()
         .find_map(|line| line.trim().strip_prefix("action: rocm "))
@@ -630,7 +622,7 @@ fn advised_command(world: &E2eWorld) -> Vec<String> {
 
 #[then("the install reports the violation and advises reinstalling vLLM")]
 async fn reports_violation_and_advises_reinstall(world: &mut E2eWorld) {
-    let output = combined(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("dependency_check: violated")
             && output.contains("violation: The package `vllm` requires `numpy")
@@ -666,8 +658,8 @@ async fn runs_advised_command(world: &mut E2eWorld) {
 
 #[then("the advised reinstall cleared the violation and tensorizer was upgraded after it")]
 async fn advised_reinstall_worked(world: &mut E2eWorld) {
-    assert_eq!(world.cli_rc, Some(0), "{}", combined(world));
-    let output = combined(world);
+    assert_eq!(world.cli_rc, Some(0), "{}", world.stdout_and_stderr());
+    let output = world.stdout_and_stderr();
     let (_, after) = output
         .split_once("dependency_check:")
         .expect("the dependency check ran");

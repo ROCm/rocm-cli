@@ -125,19 +125,10 @@ async fn install_vllm_approving_changes(world: &mut E2eWorld) {
     world.cli_rc = Some(rc);
 }
 
-/// Everything the CLI wrote to either stream, which is what a user sees.
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}{}",
-        world.cli_output.as_deref().unwrap_or_default(),
-        world.cli_stderr.as_deref().unwrap_or_default()
-    )
-}
-
 #[then("the CLI refuses instead of removing them")]
 async fn assert_refused(world: &mut E2eWorld) {
     let rc = world.cli_rc.expect("no exit code recorded");
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     assert!(
         rc != 0,
         "expected a non-zero exit for the refusal, got {rc}:\n{output}"
@@ -150,7 +141,7 @@ async fn assert_refused(world: &mut E2eWorld) {
 
 #[then("it does so before changing anything on the system")]
 async fn assert_refused_before_install(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     // The apt shim records nothing, so assert on the CLI's own account of what
     // it did: the refusal must precede the engine install it was guarding, or
     // the damage is already done by the time the user reads it.
@@ -166,7 +157,7 @@ async fn assert_refused_before_install(world: &mut E2eWorld) {
 
 #[then("it lists every ROCm package that would have been removed")]
 async fn assert_lists_removals(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     for package in REMOVED_ROCM {
         assert!(
             output.contains(package),

@@ -143,14 +143,6 @@ fn stdout(world: &E2eWorld) -> &str {
         .expect("no CLI output captured - did the When step run?")
 }
 
-fn combined_output(world: &E2eWorld) -> String {
-    format!(
-        "{}\n{}",
-        world.cli_output.as_deref().unwrap_or_default(),
-        world.cli_stderr.as_deref().unwrap_or_default()
-    )
-}
-
 #[given("the drive for a new Lemonade install cannot hold even Lemonade itself")]
 async fn install_drive_nearly_full(world: &mut E2eWorld) {
     world.command_env.push((
@@ -181,7 +173,7 @@ async fn user_reinstalls_lemonade(world: &mut E2eWorld) {
 
 #[then("the Lemonade install is refused before anything is downloaded")]
 async fn assert_lemonade_install_refused(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     // Without the hook the engine sees the real drive and starts a real
     // multi-gigabyte install. Name that cause rather than a baffling mismatch.
     assert!(
@@ -235,7 +227,7 @@ async fn host_libraries_too_old(world: &mut E2eWorld) {
 /// is true on disk.
 #[then("the Lemonade install is refused for the host's libraries before anything is downloaded")]
 async fn assert_lemonade_install_refused_for_host_libraries(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     // Without the hook the engine sees this host's real libraries and starts a
     // real install. Name that cause rather than a baffling mismatch.
     assert!(
@@ -287,7 +279,7 @@ async fn host_library_check_turned_off(world: &mut E2eWorld) {
 /// it; the next Then shows the install really went on (to the space check).
 #[then("the user is warned that the host's libraries are too old and the install went ahead")]
 async fn assert_host_library_warning(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("warning: this host's libraries are too old for the Lemonade "),
         "no host-library warning: the binary under test was probably built without \
@@ -315,10 +307,10 @@ async fn assert_host_library_warning(world: &mut E2eWorld) {
 /// A run consumes the scenario's environment, so the old-host hooks the Given
 /// before this one set are put back for the When.
 fn pinned_lemonade_version(world: &mut E2eWorld) -> String {
-    let scenario_env = world.command_env.clone();
+    let scenario_env = world.save_scenario_env();
     let (stdout, stderr, _) =
         crate::run_rocm_with_scenario_env(world, &["engines", "install", "lemonade", "--yes"]);
-    world.command_env = scenario_env;
+    world.restore_scenario_env(scenario_env);
     let output = format!("{stdout}\n{stderr}");
     output
         .split("too old for the Lemonade ")
@@ -384,7 +376,7 @@ async fn grow_planted_lemonade_install(world: &mut E2eWorld) {
 
 #[then("the Lemonade reinstall is refused and the installed copy is left as it is")]
 async fn assert_reinstall_refused_and_installed_copy_kept(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     assert_ne!(
         world.cli_rc,
         Some(0),
@@ -418,7 +410,7 @@ async fn assert_reinstall_refused_and_installed_copy_kept(world: &mut E2eWorld) 
     "the Lemonade install is refused for the host's libraries and the installed copy is left as it is"
 )]
 async fn assert_refused_and_installed_copy_kept(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     assert_ne!(
         world.cli_rc,
         Some(0),
@@ -457,7 +449,7 @@ async fn assert_refused_and_installed_copy_kept(world: &mut E2eWorld) {
 
 #[then("the user is told what the Lemonade install needs and where it would go")]
 async fn assert_lemonade_install_notice(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     let tree = data_folder_tree(world);
     for expected in [
         format!("into {}", tree.display()),
@@ -644,7 +636,7 @@ fn staged_roots(world: &E2eWorld) -> Vec<PathBuf> {
 
 #[then("the user is told the active ROCm SDK is offered to Lemonade as its ROCm runtime")]
 async fn assert_sdk_offered_notice(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     let expected =
         format!("The active ROCm SDK ({SDK_VERSION}) is offered to Lemonade as its ROCm runtime.");
     assert!(
@@ -689,7 +681,7 @@ async fn assert_no_root_staged(world: &mut E2eWorld) {
 
 #[then("the user is not told an ROCm SDK is offered to Lemonade and no root is staged")]
 async fn assert_sdk_not_offered(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     assert!(
         output.contains("Installing Lemonade"),
         "no install notice (see the other scenarios' note on the \
@@ -1028,7 +1020,7 @@ async fn assert_pinned_backend_reused(world: &mut E2eWorld) {
 /// reverted to, and the record that skipped the alignment is still there.
 /// `Err` carries what did not hold.
 fn check_pinned_backend_reused(world: &mut E2eWorld) -> Result<(), String> {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     // Before anything can fail, so the evidence can still be taken.
     world.lemonade_runtime_dir = find_env_path(stdout(world));
     if world.cli_rc != Some(0) {
@@ -1081,7 +1073,7 @@ fn check_pinned_backend_reused(world: &mut E2eWorld) -> Result<(), String> {
 /// `with_no_record_the_alignment_runs_as_before` in its `backend_alignment.rs`.
 #[then("the user is told the alignment failed and how to try it again")]
 async fn assert_alignment_retry_advice(world: &mut E2eWorld) {
-    let output = combined_output(world);
+    let output = world.stdout_and_stderr();
     for expected in [
         format!("could not be aligned to ROCm {UNPUBLISHED_ROCM_VERSION}"),
         "Run `rocm engines install lemonade --reinstall` to try again now".to_owned(),

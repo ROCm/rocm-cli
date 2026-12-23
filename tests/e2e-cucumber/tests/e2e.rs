@@ -565,6 +565,7 @@ impl Default for E2eWorld {
 }
 
 /// What [`E2eWorld::save_scenario_env`] set aside.
+#[derive(Clone)]
 pub struct SavedScenarioEnv {
     set: Vec<(&'static str, std::ffi::OsString)>,
     removed: Vec<&'static str>,

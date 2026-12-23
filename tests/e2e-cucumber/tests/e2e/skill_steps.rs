@@ -1029,9 +1029,9 @@ async fn agent_previews_then_applies_without_agreement(world: &mut E2eWorld) {
     // (`scenario_command` in `e2e.rs`), so the second run gets them back: asked
     // without them it would be a different machine, whose own user and `sudo` the
     // "Will run:" line and the refusal would name.
-    let planted = world.command_env.clone();
+    let planted = world.save_scenario_env();
     let mut run = |args: &[&str]| {
-        world.command_env = planted.clone();
+        world.restore_scenario_env(planted.clone());
         let (stdout, stderr, rc) = crate::run_rocm_with_scenario_env(world, args);
         Printed { stdout, stderr, rc }
     };
